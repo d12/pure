@@ -1,0 +1,232 @@
+; load: lib/bytes.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure
+; Internationalisation for the web framework (docs/i18n.md): locales, message catalogs, interpolation through the
+; safe HTML layer, plural rules, localized dates, numbers and time-in-words, and the locale from the request.
+;
+; Catalogs are code over a sum of keys.  An app declares its messages as a sum, each variant carrying its typed
+; arguments, and one function per locale that cases over it and returns a template:
+;   (sum msg (signed-in-as (name bytes)) (posts (n int)))
+;   (def msg.fr ((m msg)) bytes (case msg m (signed-in-as (name) "Connecté en tant que %1") (posts (n) "%1 publication|%1 publications")))
+; so a key missing from any catalog does not compile (case must cover every variant), which is stronger than a
+; check that every key exists in every catalog.  Templates are data: %1..%9 are the arguments, %% and %| are a
+; literal % and |, and | separates the plural forms in the order of the locale's categories (i18n.cats: zero, one,
+; two, few, many, other, those the language has).  (i18n.html tpl args) escapes the template's text and splices
+; the arguments as html, so a translation cannot inject markup and an argument is never escaped twice.
+;
+; A locale is an int: the language subtag packed into bytes ((i18n.code "pt-BR") = (i18n.code "pt")).  Regions
+; are ignored.  Built-in data (names, formats, separators, time in words): en fr de es pt ru ja; plural rules for
+; many more languages; anything else gets English data and the one/other rule.
+
+; ---- locales
+(def i18n.letter (c) (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))))
+(def i18n.code ((tag bytes)) ; the language subtag of a BCP 47 tag ("en", "pt-BR", "zh_Hant") as an int, 0 if malformed
+  (let e (while i 0 (len tag) r (len tag) (== r (len tag)) (if (i18n.letter (bget tag i 0)) (len tag) i))
+    (if (or (< e 2) (> e 3)) 0 (for i 0 e c 0 (bor (shl c 8) (bor (bget tag i 0) 32))))))
+(def i18n.tag (code) bytes (let n (if (>= code 65536) 3 2) (bytes n i (band (shr code (* 8 (- (- n 1) i))) 255))))
+(def i18n.en () 25966) (def i18n.fr () 26226) (def i18n.de () 25701) (def i18n.es () 25971)
+(def i18n.pt () 28788) (def i18n.ru () 29301) (def i18n.ja () 27233)
+(def i18n.in-list ((sup bytes) code) ; is code one of the space-separated tags in sup ("en fr de")
+  (== 1 (while i 0 (bytes.split-count sup 32) f 0 (== f 0) (== (i18n.code (bytes.split-nth sup 32 i)) code))))
+; Accept-Language (RFC 9110 12.5.4): the supported language with the highest q > 0, earlier entries winning ties;
+; * stands for dflt; nothing acceptable gives dflt.  At most 32 entries are read.
+(def i18n.q ((e bytes)) ; an entry's weight in thousandths: 1000 without q=
+  (let p (bytes.find e ";q=") (if (< p 0) 1000
+    (let v (bytes.trim (bytes.slice e (+ p 3) (len e))) (let c (bget v 0 0)
+      (if (== c 49) 1000 (if (!= c 48) 0
+        (for i 0 3 q 0 (let d (bget v (+ i 2) 48) (+ (* q 10) (if (and (== (bget v 1 0) 46) (and (>= d 48) (<= d 57))) (- d 48) 0)))))))))))
+(def i18n.negotiate ((header bytes) (sup bytes) dflt)
+  (band (for i 0 (min 32 (bytes.split-count header 44)) best dflt
+    (let e (bytes.trim (bytes.split-nth header 44 i)) (let q (i18n.q e) (let r (bytes.trim (bytes.split-nth e 59 0))
+      (let c (if (bytes.eq r "*") dflt (i18n.code r))
+        (if (and (and (> q (shr best 24)) (!= c 0)) (i18n.in-list sup c)) (bor (shl q 24) c) best))))))
+    16777215))
+; the request's locale, in Rails' usual order: an explicit choice (a ?locale= parameter), then a remembered one (a
+; cookie), then Accept-Language, then dflt; a choice outside sup is ignored
+(def i18n.pick ((param bytes) (cookie bytes) (header bytes) (sup bytes) dflt)
+  (let p (i18n.code param) (if (and (!= p 0) (i18n.in-list sup p)) p
+    (let c (i18n.code cookie) (if (and (!= c 0) (i18n.in-list sup c)) c (i18n.negotiate header sup dflt))))))
+
+; ---- plural rules (CLDR, integer counts).  Categories: 0 zero, 1 one, 2 two, 3 few, 4 many, 5 other.
+(def i18n.family (loc) ; 0 one/other (en de nl ...), 1 one for 0 and 1 (fr pt), 2 ru uk be, 3 pl, 4 cs sk, 5 ar, 6 he, 7 other only (ja zh ...), 8 lv, 9 ro
+  (let t (i18n.tag loc)
+    (if (or (or (bytes.eq t "fr") (bytes.eq t "pt")) (bytes.eq t "hy")) 1
+    (if (or (or (bytes.eq t "ru") (bytes.eq t "uk")) (bytes.eq t "be")) 2 (if (bytes.eq t "pl") 3 (if (or (bytes.eq t "cs") (bytes.eq t "sk")) 4
+    (if (bytes.eq t "ar") 5 (if (bytes.eq t "he") 6 (if (bytes.eq t "lv") 8 (if (bytes.eq t "ro") 9
+    (if (or (or (or (bytes.eq t "ja") (bytes.eq t "zh")) (or (bytes.eq t "ko") (bytes.eq t "vi"))) (or (or (bytes.eq t "th") (bytes.eq t "id")) (or (bytes.eq t "ms") (bytes.eq t "my")))) 7 0)))))))))))
+(def i18n.cats-of (f) ; the categories a family uses, as a bit mask
+  (if (== f 2) 26 (if (== f 3) 26 (if (== f 4) 42 (if (== f 5) 63 (if (== f 6) 38 (if (== f 7) 32 (if (== f 8) 35 (if (== f 9) 42 34)))))))))
+(def i18n.cats (loc) (i18n.cats-of (i18n.family loc)))
+(def i18n.rule (f n) ; the category of count n in family f
+  (let a (if (< n 0) (neg n) n) (let m10 (% a 10) (let m100 (% a 100) (let teen (and (>= m100 12) (<= m100 14))
+    (if (== f 1) (if (<= a 1) 1 5)
+    (if (== f 2) (if (and (== m10 1) (!= m100 11)) 1 (if (and (and (>= m10 2) (<= m10 4)) (not teen)) 3 4))
+    (if (== f 3) (if (== a 1) 1 (if (and (and (>= m10 2) (<= m10 4)) (not teen)) 3 4))
+    (if (== f 4) (if (== a 1) 1 (if (and (>= a 2) (<= a 4)) 3 5))
+    (if (== f 5) (if (== a 0) 0 (if (== a 1) 1 (if (== a 2) 2 (if (and (>= m100 3) (<= m100 10)) 3 (if (>= m100 11) 4 5)))))
+    (if (== f 6) (if (== a 1) 1 (if (== a 2) 2 5))
+    (if (== f 7) 5
+    (if (== f 8) (if (or (== m10 0) (and (>= m100 11) (<= m100 19))) 0 (if (and (== m10 1) (!= m100 11)) 1 5))
+    (if (== f 9) (if (== a 1) 1 (if (or (== a 0) (and (>= m100 2) (<= m100 19))) 3 5))
+    (if (== a 1) 1 5)))))))))))))))
+(def i18n.plural (loc n) (i18n.rule (i18n.family loc) n))
+(def i18n.form-index (loc n) ; which |-separated form a count takes: its category's rank among the locale's
+  (let f (i18n.family loc) (let m (band (i18n.cats-of f) (- (shl 1 (i18n.rule f n)) 1)) (for b 0 6 k 0 (+ k (band (shr m b) 1))))))
+(def i18n.forms (loc) (let m (i18n.cats loc) (for b 0 6 k 0 (+ k (band (shr m b) 1))))) ; how many forms a plural template needs
+
+; ---- templates
+(def i18n.pct-run ((s bytes) i) (while k 0 i r 0 (== r k) (if (== (bget s (- (- i k) 1) 0) 37) (+ r 1) r))) ; '%' bytes just before i
+(def i18n.bar ((s bytes) i) (and (== (bget s i 0) 124) (== (% (i18n.pct-run s i) 2) 0)))
+(def i18n.bar-pos ((s bytes) k) ; index of the k-th unescaped | (k from 1), or len s
+  (let r (while i 0 (len s) n 0 (>= n 0) (if (i18n.bar s i) (if (== n (- k 1)) (- -1 i) (+ n 1)) n)) (if (< r 0) (- -1 r) (len s))))
+(def i18n.form-count ((s bytes)) (+ 1 (for i 0 (len s) n 0 (+ n (i18n.bar s i)))))
+(def i18n.form ((s bytes) j) bytes ; form j (from 0); a template with fewer forms gives its last
+  (let k (max 0 (min j (- (i18n.form-count s) 1))) (bytes.slice s (if (== k 0) 0 (+ 1 (i18n.bar-pos s k))) (i18n.bar-pos s (+ k 1)))))
+(def i18n.choose (loc (tpl bytes) n) bytes (i18n.form tpl (i18n.form-index loc n))) ; the form for count n
+; byte i of a template: consumed by the % before it (an odd run of % precedes it), a literal, or a %-sequence;
+; %N with no N-th argument is kept as written, so a missing argument shows instead of vanishing
+(def i18n.arg-at ((s bytes) i) (if (and (== (bget s i 0) 37) (== (% (i18n.pct-run s i) 2) 0)) (let d (bget s (+ i 1) 0) (if (and (>= d 49) (<= d 57)) (- d 49) -1)) -1))
+(def i18n.piece ((s bytes) i (args (arr bytes))) bytes
+  (if (== (% (i18n.pct-run s i) 2) 1) ""
+    (let c (bget s i 0) (if (!= c 37) (bytes 1 k c)
+      (let a (i18n.arg-at s i) (if (and (>= a 0) (< a (len args))) (get args a "")
+        (let d (bget s (+ i 1) -1) (if (< d 0) "%" (if (or (== d 37) (== d 124)) (bytes 1 k d) (bytes 2 k (if (== k 0) 37 d)))))))))))
+(def i18n.fill ((tpl bytes) (args (arr bytes))) bytes (flat (len tpl) i (i18n.piece tpl i args))) ; plain text: mail, JSON, logs
+(def i18n.ph-pos ((s bytes) k) ; index of the k-th %N placeholder (k from 1), or len s
+  (let r (while i 0 (len s) n 0 (>= n 0) (if (>= (i18n.arg-at s i) 0) (if (== n (- k 1)) (- -1 i) (+ n 1)) n)) (if (< r 0) (- -1 r) (len s))))
+(def i18n.html ((tpl bytes) (args (arr html))) html ; the template's text escaped, each %N the N-th html argument as it is
+  (let k (for i 0 (len tpl) n 0 (+ n (>= (i18n.arg-at tpl i) 0))) ; pieces: text, placeholder, text, ..., text
+    (html.join (arr (+ 1 (* 2 k)) j (let m (/ j 2)
+      (if (== (% j 2) 0) (html.text (i18n.fill (bytes.slice tpl (if (== m 0) 0 (+ 2 (i18n.ph-pos tpl m))) (i18n.ph-pos tpl (+ m 1))) (arr 0 x "")))
+        (let p (i18n.ph-pos tpl (+ m 1)) (let a (i18n.arg-at tpl p) (if (< a (len args)) (get args a (html.empty)) (html.text (bytes.slice tpl p (+ p 2))))))))))))
+(def i18n.text1 ((tpl bytes) (a bytes)) html (i18n.html tpl (arr 1 i (html.text a)))) ; one text argument, escaped
+(def i18n.ok ((tpl bytes) nargs loc plural) ; a template is well-formed: every %N names an argument, % is never last,
+  (and (== 0 (for i 0 (len tpl) bad 0 (bor bad (let a (i18n.arg-at tpl i) ; and a plural one has the locale's form count
+    (and (and (== (bget tpl i 0) 37) (== (% (i18n.pct-run tpl i) 2) 0))
+      (or (>= a nargs) (and (< a 0) (not (let d (bget tpl (+ i 1) -1) (or (== d 37) (== d 124)))))))))))
+    (== (i18n.form-count tpl) (if plural (i18n.forms loc) 1))))
+
+; ---- locale data: names, date and time formats, digit grouping
+(def i18n.names (loc) time.names
+  (if (== loc (i18n.fr)) (new time.names "janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre"
+      "janv.|févr.|mars|avr.|mai|juin|juil.|août|sept.|oct.|nov.|déc." "dimanche|lundi|mardi|mercredi|jeudi|vendredi|samedi" "dim.|lun.|mar.|mer.|jeu.|ven.|sam." "AM|PM")
+  (if (== loc (i18n.de)) (new time.names "Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember"
+      "Jan.|Feb.|März|Apr.|Mai|Juni|Juli|Aug.|Sep.|Okt.|Nov.|Dez." "Sonntag|Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag" "So.|Mo.|Di.|Mi.|Do.|Fr.|Sa." "AM|PM")
+  (if (== loc (i18n.es)) (new time.names "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre"
+      "ene.|feb.|mar.|abr.|may.|jun.|jul.|ago.|sept.|oct.|nov.|dic." "domingo|lunes|martes|miércoles|jueves|viernes|sábado" "dom.|lun.|mar.|mié.|jue.|vie.|sáb." "a. m.|p. m.")
+  (if (== loc (i18n.pt)) (new time.names "janeiro|fevereiro|março|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro"
+      "jan.|fev.|mar.|abr.|mai.|jun.|jul.|ago.|set.|out.|nov.|dez." "domingo|segunda-feira|terça-feira|quarta-feira|quinta-feira|sexta-feira|sábado" "dom.|seg.|ter.|qua.|qui.|sex.|sáb." "AM|PM")
+  (if (== loc (i18n.ru)) (new time.names "января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря"
+      "янв.|февр.|мар.|апр.|мая|июн.|июл.|авг.|сент.|окт.|нояб.|дек." "воскресенье|понедельник|вторник|среда|четверг|пятница|суббота" "вс|пн|вт|ср|чт|пт|сб" "AM|PM")
+  (if (== loc (i18n.ja)) (new time.names "1月|2月|3月|4月|5月|6月|7月|8月|9月|10月|11月|12月" "1月|2月|3月|4月|5月|6月|7月|8月|9月|10月|11月|12月"
+      "日曜日|月曜日|火曜日|水曜日|木曜日|金曜日|土曜日" "日|月|火|水|木|金|土" "午前|午後")
+  (time.en))))))))
+; formats: style 0 default, 1 short, 2 long (Rails' date.formats and time.formats; rails-i18n for the others)
+(def i18n.date-formats (loc) bytes
+  (if (== loc (i18n.fr)) "%d/%m/%Y|%-d %b|%-d %B %Y" (if (== loc (i18n.de)) "%d.%m.%Y|%-d. %b|%-d. %B %Y"
+  (if (== loc (i18n.es)) "%d/%m/%Y|%-d %b|%-d de %B de %Y" (if (== loc (i18n.pt)) "%d/%m/%Y|%-d de %b|%-d de %B de %Y"
+  (if (== loc (i18n.ru)) "%d.%m.%Y|%-d %b|%-d %B %Y" (if (== loc (i18n.ja)) "%Y/%m/%d|%m/%d|%Y年%-m月%-d日" "%Y-%m-%d|%b %-d|%B %-d, %Y")))))))
+(def i18n.time-formats (loc) bytes
+  (if (== loc (i18n.fr)) "%-d %B %Y %H:%M:%S %z|%-d %b %H:%M|%-d %B %Y %H:%M" (if (== loc (i18n.de)) "%A, %d. %B %Y, %H:%M Uhr|%d. %B, %H:%M Uhr|%A, %d. %B %Y, %H:%M Uhr"
+  (if (== loc (i18n.es)) "%A, %-d de %B de %Y %H:%M:%S %z|%-d de %b %H:%M|%-d de %B de %Y %H:%M" (if (== loc (i18n.pt)) "%A, %d de %B de %Y, %H:%M:%S %z|%d de %B, %H:%M|%d de %B de %Y, %H:%M"
+  (if (== loc (i18n.ru)) "%a, %d %b %Y, %H:%M:%S %z|%d %b, %H:%M|%d %B %Y, %H:%M" (if (== loc (i18n.ja)) "%Y/%m/%d(%a) %H:%M:%S %z|%y/%m/%d %H:%M|%Y年%-m月%-d日(%a) %H時%M分"
+    "%a, %d %b %Y %H:%M:%S %z|%d %b %H:%M|%B %d, %Y %H:%M")))))))
+(def i18n.format (loc style) bytes (bytes.split-nth (i18n.time-formats loc) 124 (max 0 (min style 2))))
+(def i18n.date-format (loc style) bytes (bytes.split-nth (i18n.date-formats loc) 124 (max 0 (min style 2))))
+(def i18n.l (loc z t style) bytes (tz.format (i18n.format loc style) z t (i18n.names loc)))       ; a time in zone z: Rails' l(time)
+(def i18n.ld (loc z t style) bytes (tz.format (i18n.date-format loc style) z t (i18n.names loc))) ; its date: l(date)
+(def i18n.delimiter (loc) bytes ; thousands separator
+  (if (== loc (i18n.fr)) "\xe2\x80\xaf" (if (== loc (i18n.ru)) "\xc2\xa0" (if (or (or (== loc (i18n.de)) (== loc (i18n.es))) (== loc (i18n.pt))) "." ","))))
+(def i18n.number (loc n) bytes ; n with its digits grouped in threes: 1,234,567 / 1.234.567 / 1 234 567
+  (let s (bytes.format-int n) (let sg (== (bget s 0 0) 45) (let nd (- (len s) sg) (let d (i18n.delimiter loc)
+    (flat (len s) i (let k (- (- (len s) 1) i) ; digits to the right of byte i
+      (if (and (and (> k 0) (== (% k 3) 0)) (>= i sg)) (bytes.concat (bytes 1 j (bget s i 0)) d) (bytes 1 j (bget s i 0))))))))))
+
+; ---- time in words (Rails' distance_of_time_in_words): the framework's own catalog, written as an app writes one
+(sum i18n.dist (under-a-minute) (minutes (n int)) (about-hours (n int)) (days (n int)) (about-months (n int)) (months (n int))
+  (about-years (n int)) (over-years (n int)) (almost-years (n int)))
+(def i18n.dist-en ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "less than a minute") (minutes (n) "1 minute|%1 minutes")
+  (about-hours (n) "about 1 hour|about %1 hours") (days (n) "1 day|%1 days") (about-months (n) "about 1 month|about %1 months") (months (n) "1 month|%1 months")
+  (about-years (n) "about 1 year|about %1 years") (over-years (n) "over 1 year|over %1 years") (almost-years (n) "almost 1 year|almost %1 years")))
+(def i18n.dist-fr ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "moins d'une minute") (minutes (n) "%1 minute|%1 minutes")
+  (about-hours (n) "environ une heure|environ %1 heures") (days (n) "%1 jour|%1 jours") (about-months (n) "environ un mois|environ %1 mois") (months (n) "%1 mois|%1 mois")
+  (about-years (n) "environ un an|environ %1 ans") (over-years (n) "plus d'un an|plus de %1 ans") (almost-years (n) "presque un an|presque %1 ans")))
+(def i18n.dist-de ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "weniger als eine Minute") (minutes (n) "eine Minute|%1 Minuten")
+  (about-hours (n) "etwa eine Stunde|etwa %1 Stunden") (days (n) "ein Tag|%1 Tage") (about-months (n) "etwa ein Monat|etwa %1 Monate") (months (n) "ein Monat|%1 Monate")
+  (about-years (n) "etwa ein Jahr|etwa %1 Jahre") (over-years (n) "mehr als ein Jahr|mehr als %1 Jahre") (almost-years (n) "fast ein Jahr|fast %1 Jahre")))
+(def i18n.dist-es ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "menos de un minuto") (minutes (n) "1 minuto|%1 minutos")
+  (about-hours (n) "alrededor de 1 hora|alrededor de %1 horas") (days (n) "1 día|%1 días") (about-months (n) "alrededor de 1 mes|alrededor de %1 meses") (months (n) "1 mes|%1 meses")
+  (about-years (n) "alrededor de 1 año|alrededor de %1 años") (over-years (n) "más de 1 año|más de %1 años") (almost-years (n) "casi 1 año|casi %1 años")))
+(def i18n.dist-pt ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "menos de um minuto") (minutes (n) "%1 minuto|%1 minutos")
+  (about-hours (n) "aproximadamente %1 hora|aproximadamente %1 horas") (days (n) "%1 dia|%1 dias") (about-months (n) "aproximadamente %1 mês|aproximadamente %1 meses") (months (n) "%1 mês|%1 meses")
+  (about-years (n) "aproximadamente %1 ano|aproximadamente %1 anos") (over-years (n) "mais de %1 ano|mais de %1 anos") (almost-years (n) "quase %1 ano|quase %1 anos")))
+(def i18n.dist-ru ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "меньше минуты") (minutes (n) "%1 минуту|%1 минуты|%1 минут")
+  (about-hours (n) "около %1 часа|около %1 часов|около %1 часов") (days (n) "%1 день|%1 дня|%1 дней") (about-months (n) "около %1 месяца|около %1 месяцев|около %1 месяцев")
+  (months (n) "%1 месяц|%1 месяца|%1 месяцев") (about-years (n) "около %1 года|около %1 лет|около %1 лет") (over-years (n) "больше %1 года|больше %1 лет|больше %1 лет")
+  (almost-years (n) "почти %1 год|почти %1 года|почти %1 лет")))
+(def i18n.dist-ja ((m i18n.dist)) bytes (case i18n.dist m (under-a-minute () "1分以内") (minutes (n) "%1分") (about-hours (n) "約%1時間") (days (n) "%1日")
+  (about-months (n) "約%1ヶ月") (months (n) "%1ヶ月") (about-years (n) "約%1年") (over-years (n) "%1年以上") (almost-years (n) "%1年弱")))
+(def i18n.dist-tpl (loc (m i18n.dist)) bytes
+  (if (== loc (i18n.fr)) (i18n.dist-fr m) (if (== loc (i18n.de)) (i18n.dist-de m) (if (== loc (i18n.es)) (i18n.dist-es m)
+  (if (== loc (i18n.pt)) (i18n.dist-pt m) (if (== loc (i18n.ru)) (i18n.dist-ru m) (if (== loc (i18n.ja)) (i18n.dist-ja m) (i18n.dist-en m))))))))
+(def i18n.dist-n ((m i18n.dist)) (case i18n.dist m (under-a-minute () -1) (minutes (n) n) (about-hours (n) n) (days (n) n) (about-months (n) n) (months (n) n)
+  (about-years (n) n) (over-years (n) n) (almost-years (n) n)))
+(def i18n.rdiv (a b) (/ (+ a (/ b 2)) b)) ; a / b rounded half up, a >= 0
+(def i18n.dist-of (ms) i18n.dist ; Rails' buckets, by minutes rounded; years after 1 are about / over / almost by the remainder
+  (let mn (i18n.rdiv (if (< ms 0) (neg ms) ms) 60000)
+    (if (== mn 0) (make i18n.dist under-a-minute) (if (< mn 45) (make i18n.dist minutes mn) (if (< mn 90) (make i18n.dist about-hours 1)
+    (if (< mn 1440) (make i18n.dist about-hours (i18n.rdiv mn 60)) (if (< mn 2520) (make i18n.dist days 1) (if (< mn 43200) (make i18n.dist days (i18n.rdiv mn 1440))
+    (if (< mn 86400) (make i18n.dist about-months (i18n.rdiv mn 43200)) (if (< mn 525600) (make i18n.dist months (i18n.rdiv mn 43200))
+      (let y (/ mn 525600) (let r (% mn 525600)
+        (if (< r 131400) (make i18n.dist about-years y) (if (< r 394200) (make i18n.dist over-years y) (make i18n.dist almost-years (+ y 1))))))))))))))))
+(def i18n.distance (loc ms) bytes ; "about 3 hours", "3 часа"... for a duration of ms
+  (let m (i18n.dist-of ms) (let n (i18n.dist-n m) (i18n.fill (i18n.choose loc (i18n.dist-tpl loc m) n) (arr 1 i (i18n.number loc n))))))
+
+; ---- tests
+(def i18n-s ((h html)) bytes (html.bytes h))
+(test i18n-codes (and (and (and (== (i18n.code "en") (i18n.en)) (== (i18n.code "pt-BR") (i18n.pt))) (and (== (i18n.code "FR") (i18n.fr)) (== (i18n.code "zh_Hant") (i18n.code "zh"))))
+  (and (and (== (i18n.code "") 0) (== (i18n.code "e") 0)) (and (== (i18n.code "engl") 0) (bytes.eq (i18n.tag (i18n.code "fil")) "fil")))))
+(test i18n-negotiate (let s "en fr de" (and (and (and
+  (== (i18n.negotiate "fr-CH, fr;q=0.9, en;q=0.8, de;q=0.7, *;q=0.5" s (i18n.en)) (i18n.fr))
+  (== (i18n.negotiate "da, en-GB;q=0.8, de;q=0.9" s (i18n.en)) (i18n.de)))
+  (and (== (i18n.negotiate "" s (i18n.en)) (i18n.en)) (== (i18n.negotiate "ja, *;q=0.1" s (i18n.de)) (i18n.de))))
+  (and (and (== (i18n.negotiate "fr;q=0, de;q=0.001" s (i18n.en)) (i18n.de)) (== (i18n.negotiate "fr;q=0" s (i18n.en)) (i18n.en)))
+       (and (== (i18n.pick "de" "fr" "fr" s (i18n.en)) (i18n.de)) (== (i18n.pick "xx" "fr" "de" s (i18n.en)) (i18n.fr)))))))
+(test i18n-plural-rules (and (and (and (== (i18n.plural (i18n.en) 1) 1) (== (i18n.plural (i18n.en) 0) 5)) (and (== (i18n.plural (i18n.fr) 0) 1) (== (i18n.plural (i18n.fr) 2) 5)))
+  (and (and (and (== (i18n.plural (i18n.ru) 21) 1) (== (i18n.plural (i18n.ru) 11) 4)) (and (== (i18n.plural (i18n.ru) 22) 3) (== (i18n.plural (i18n.ru) 112) 4)))
+    (and (and (== (i18n.plural (i18n.code "ar") 102) 5) (== (i18n.plural (i18n.code "ar") 103) 3)) (and (== (i18n.plural (i18n.code "pl") 22) 3) (== (i18n.plural (i18n.ja) 1) 5))))))
+(test i18n-forms (let ru "%1 пост|%1 поста|%1 постов" (and (and (and
+  (bytes.eq (i18n.fill (i18n.choose (i18n.ru) ru 1) (arr 1 i "1")) "1 пост") (bytes.eq (i18n.fill (i18n.choose (i18n.ru) ru 3) (arr 1 i "3")) "3 поста"))
+  (and (bytes.eq (i18n.choose (i18n.ru) ru 25) "%1 постов") (bytes.eq (i18n.choose (i18n.en) "a|b%|c|d" 7) "b%|c")))
+  (and (and (== (i18n.forms (i18n.ru)) 3) (== (i18n.forms (i18n.code "ar")) 6)) (and (bytes.eq (i18n.choose (i18n.ja) "%1件" 5) "%1件") (bytes.eq (i18n.choose (i18n.code "ar") "x|y" 5) "y"))))))
+(test i18n-fill (and (and (bytes.eq (i18n.fill "%2 and %1, 100%% sure%|%" (arr 2 i (if (== i 0) "a" "b"))) "b and a, 100% sure|%")
+  (bytes.eq (i18n.fill "hi %1 %3 %x" (arr 1 i "<you>")) "hi <you> %3 %x")) (bytes.eq (i18n.fill "" (arr 0 i "")) "")))
+(test i18n-html (and (bytes.eq (i18n-s (i18n.html "<b>%1</b> & %2" (arr 2 i (if (== i 0) (html.text "<i>") (html.tag "em" (html.text "x")))))) "&lt;b&gt;&lt;i&gt;&lt;/b&gt; &amp; <em>x</em>")
+  (bytes.eq (i18n-s (i18n.text1 "Signed in as %1" "a\"b")) "Signed in as a&quot;b")))
+(test i18n-ok (and (and (i18n.ok "%1 post|%1 posts" 1 (i18n.en) 1) (not (i18n.ok "%1 post|%1 posts" 1 (i18n.ru) 1)))
+  (and (and (not (i18n.ok "%2" 1 (i18n.en) 0)) (not (i18n.ok "50%" 0 (i18n.en) 0))) (and (i18n.ok "50%% a%|b" 0 (i18n.en) 0) (not (i18n.ok "%q" 0 (i18n.en) 0))))))
+(test i18n-dates (let z (tz.find "Europe/Paris") (let t (time.at 2026 12 13 21 27 26) (and (and (and
+  (bytes.eq (i18n.l (i18n.en) z t 0) "Sun, 13 Dec 2026 22:27:26 +0100") (bytes.eq (i18n.l (i18n.fr) z t 2) "13 décembre 2026 22:27"))
+  (and (bytes.eq (i18n.ld (i18n.de) z t 2) "13. Dezember 2026") (bytes.eq (i18n.ld (i18n.ja) z t 2) "2026年12月13日")))
+  (and (bytes.eq (i18n.l (i18n.de) (tz.find "America/New_York") t 1) "13. Dezember, 16:27 Uhr") (bytes.eq (i18n.ld (i18n.code "xx") z t 1) "Dec 13"))))))
+(test i18n-number (and (and (and (bytes.eq (i18n.number (i18n.en) 1234567) "1,234,567") (bytes.eq (i18n.number (i18n.de) -1234) "-1.234"))
+  (and (bytes.eq (i18n.number (i18n.fr) 999) "999") (bytes.eq (i18n.number (i18n.fr) 1000) "1\xe2\x80\xaf000")))
+  (and (bytes.eq (i18n.number (i18n.en) -100000) "-100,000") (bytes.eq (i18n.number (i18n.en) -9223372036854775808) "-9,223,372,036,854,775,808"))))
+(test i18n-distance (and (and (and (bytes.eq (i18n.distance (i18n.en) 20000) "less than a minute") (bytes.eq (i18n.distance (i18n.en) 50000) "1 minute"))
+  (and (bytes.eq (i18n.distance (i18n.en) (* 44 60000)) "44 minutes") (bytes.eq (i18n.distance (i18n.en) (* 100 60000)) "about 2 hours")))
+  (and (and (bytes.eq (i18n.distance (i18n.ru) (* 3 86400000)) "3 дня") (bytes.eq (i18n.distance (i18n.fr) (* 40 86400000)) "environ un mois"))
+    (and (and (bytes.eq (i18n.distance (i18n.en) (* 400 86400000)) "about 1 year") (bytes.eq (i18n.distance (i18n.de) (* 600 86400000)) "mehr als ein Jahr"))
+         (and (bytes.eq (i18n.distance (i18n.en) (* 700 86400000)) "almost 2 years") (bytes.eq (i18n.distance (i18n.ja) (* -3 3600000)) "約3時間"))))))
+; every built-in catalog's template for every bucket is well-formed in its locale (the case over i18n.dist in each
+; catalog already makes every key exist in every catalog)
+(def i18n-dist-all (k) i18n.dist (if (== k 0) (make i18n.dist under-a-minute) (if (== k 1) (make i18n.dist minutes 2) (if (== k 2) (make i18n.dist about-hours 2)
+  (if (== k 3) (make i18n.dist days 2) (if (== k 4) (make i18n.dist about-months 2) (if (== k 5) (make i18n.dist months 2) (if (== k 6) (make i18n.dist about-years 2)
+  (if (== k 7) (make i18n.dist over-years 2) (make i18n.dist almost-years 2))))))))))
+(test i18n-catalogs-well-formed (== 0 (for k 0 63 bad 0 (bor bad (let loc (i18n.code (bytes.split-nth "en fr de es pt ru ja" 32 (/ k 9))) (let m (i18n-dist-all (% k 9))
+  (not (i18n.ok (i18n.dist-tpl loc m) (> (i18n.dist-n m) -1) loc (> (i18n.dist-n m) -1)))))))))
+
+; ---- proofs
+; a count always lands on a category its language has, so a template with i18n.forms forms has a form for it
+(prove i18n-plural-in-cats (f n) (or (or (< f 0) (> f 9)) (!= 0 (band (i18n.cats-of f) (shl 1 (i18n.rule f n))))))
+(prove i18n-form-index-in-range (f n) (or (or (< f 0) (> f 9)) (let m (band (i18n.cats-of f) (- (shl 1 (i18n.rule f n)) 1))
+  (< (for b 0 6 k 0 (+ k (band (shr m b) 1))) (for b 0 6 k 0 (+ k (band (shr (i18n.cats-of f) b) 1)))))))
+(prove i18n-east-slavic-one (n) (or (or (< n 0) (> n 1000000)) (== (== (i18n.rule 2 n) 1) (and (== (% n 10) 1) (!= (% n 100) 11)))))
+(prove wrong-i18n-one-is-only-1 (f n) (or (or (< f 0) (> f 9)) (== (== (i18n.rule f n) 1) (== n 1))))

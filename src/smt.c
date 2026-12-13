@@ -65,7 +65,8 @@ static void smt_sort(Buf *b, int t) {
 }
 /* the symbol too: records are hashed by structure, so (. R status r) over two records of the same shape has one
  * Merkle hash but two SMT sorts (types are numbered per record), and one name for both would clash */
-static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx_%d_%d%s", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b, d->sym, smt_epoch, smt_inline_ok && d->kind == D_PROVE ? "_i" : ""); }
+static int smt_search, smt_loops_seen; /* the search encoding of loops (smt_loop_abs): a last attempt, under names of its own */
+static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx_%d_%d%s%s", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b, d->sym, smt_epoch, smt_inline_ok && d->kind == D_PROVE ? "_i" : "", smt_search ? "_s" : ""); }
 static int smt_known(H k);
 static int smt_declared(const char *name) { return smt_known(hbytes(name, strlen(name))); } /* 1 if the solver already has it; else marks it */
 /* An uninterpreted function: a free array over a tuple of its argument sorts.  Every function in the language is
@@ -224,7 +225,18 @@ static int acc_reads(Node *e, int acc, int in) { if (!e) return 0; int n = in &&
     for (int i = 0; i < e->n; i++) n += acc_reads(e->kid[i], acc, w); return n; }
 static int smt_loop_abs(Buf *b, Node *e) {
     int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc]; Def *d = smt_cur;
-    int inv = smt_invariants(e); smt_nabs++; smt_abs_cur = 1;
+    /* a search: a while loop whose body never reads the accumulator and whose condition reads nothing else.  Its result
+     * is the body at the first index where the condition fails on the body's value (or at hi - 1 if there is none),
+     * so the remainder is exact given that index.  The index is one global function of (cut, hi, the stop predicate as
+     * an array), the same for every search in the query: two searches whose stop predicates agree everywhere stop at
+     * the same index (compare a b against compare b a, compare against eq), which no per-loop remainder can say. */
+    Buf sb = { 0 }, sc = { 0 }; int srch = 0;
+    if (e->kid[3] && smt_search) { u8 *fb = xcalloc(d->nloc + 1, 1), *fc = xcalloc(d->nloc + 1, 1); free_locals(e->kid[4], fb); free_locals(e->kid[3], fc);
+        int ok = !fb[acc]; for (int i = 0; i < d->nloc; i++) if (fc[i] && i != acc) ok = 0; free(fb); free(fc);
+        if (ok) { int nab0 = smt_nabs, abs0 = smt_abs_cur; u64 x0 = smt_xc; smt_open++; smt_lambda++; ok = smt(&sb, e->kid[4]) && smt(&sc, e->kid[3]); smt_lambda--; smt_open--;
+            if (smt_nabs != nab0) ok = 0; smt_abs_cur = abs0; smt_xc = x0; }
+        srch = ok; smt_loops_seen |= ok; if (!ok) { free(sb.p); free(sc.p); sb = (Buf){ 0 }; sc = (Buf){ 0 }; } }
+    int inv = srch ? 0 : smt_invariants(e); smt_nabs++; smt_abs_cur = 1;
     /* the remainder's inputs: free locals of cond and body (referenced, not bound inside them), but not the counter or accumulator */
     u8 *ref = xcalloc(d->nloc + 1, 1), *bnd = xcalloc(d->nloc + 1, 1); free_locals(e->kid[4], ref); if (e->kid[3]) free_locals(e->kid[3], ref);
     bound_locals(e->kid[4], bnd); if (e->kid[3]) bound_locals(e->kid[3], bnd); ref[acc] = ref[iv] = 0;
@@ -255,7 +267,14 @@ static int smt_loop_abs(Buf *b, Node *e) {
     int cv = smt_canon_open(b, at); smt_uf_open(b, N, 1); bput(b, args.p, args.n); smt_uf_close(b, 1); if (cv) smt_canon_close(b, at, NULL, cv); bput(b, ")", 1);
     if (inv && e->kid[3]) { bprintf(b, " (%s ", xv); smt_uf_open(b, X, 1); bput(b, args.p, args.n); smt_uf_close(b, 1); bput(b, ")", 1); }
     bprintf(b, ") (ite (and act%d (bvslt l%d hi%d)) ", lp, iv, lp); opened += 1; free(args.p);
-    if (!inv) bprintf(b, "%s", ov);
+    if (srch) {
+        { char *ss[3] = { "(_ BitVec 64)", "(_ BitVec 64)", "(Array (_ BitVec 64) (_ BitVec 1))" }; smt_uf_need("qfirst", 3, ss, "(_ BitVec 64)"); }
+        bprintf(b, "(let ((sp%d (lambda ((sj%d (_ BitVec 64))) (let ((l%d sj%d)) (let ((l%d %.*s)) (ite (= %.*s %s) #b1 #b0)))))) ", lp, lp, iv, lp, acc, (int)sb.n, sb.p, (int)sc.n, sc.p, ZERO);
+        bprintf(b, "(let ((sk%d ", lp); smt_uf_open(b, "qfirst", 3); bprintf(b, " l%d hi%d sp%d", iv, lp, lp); smt_uf_close(b, 3); bput(b, ")) ", 3);
+        bprintf(b, "(let ((kc%d (ite (and (bvsle l%d sk%d) (bvsle sk%d hi%d) (or (= sk%d hi%d) (= (select sp%d sk%d) #b1))) sk%d hi%d))) ", lp, iv, lp, lp, lp, lp, lp, lp, lp, lp, lp);
+        bprintf(b, "(ite (= %.*s %s) l%d (let ((l%d (ite (bvslt kc%d hi%d) kc%d (bvsub hi%d %s)))) %.*s)))))", (int)sc.n, sc.p, ZERO, acc, iv, lp, lp, lp, lp, ONE, (int)sb.n, sb.p);
+        free(sb.p); free(sc.p);
+    } else if (!inv) bprintf(b, "%s", ov);
     else {
         char I[64], ini[32], lo[32]; snprintf(ini, sizeof ini, "ini%d", lp); snprintf(lo, sizeof lo, "lo%d", lp);
         if (e->kid[3]) { snprintf(I, sizeof I, "ex%d", lp);
@@ -286,12 +305,20 @@ static int smt_ufcall(Buf *b, Def *c, Node *e) {
     for (int i = 0; i < nsums_of[c->sym]; i++) { Def *s = defs[sums_of[c->sym][i]]; if (s && s->sum_state == 2) smt_axiom(s); }
     int cv = smt_canon_open(b, c->rty);
     smt_uf_open(b, N, e->n); for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } smt_uf_close(b, e->n);
-    if (cv) smt_canon_close(b, c->rty, c->native && (!strcmp(sym_name[c->sym], "blake3") || !strcmp(sym_name[c->sym], "mac")) ? "#x0000000000000020" : NULL, cv); return 1;
+    const char *fl = 0, *nm = sym_name[c->sym]; /* natives whose results have a fixed length */
+    if (c->native) fl = !strcmp(nm, "blake3") || !strcmp(nm, "mac") ? "#x0000000000000020" : !strcmp(nm, "sign") ? "#x0000000000000040" : !strcmp(nm, "public-key") ? "#x0000000000000041" : 0;
+    if (cv) smt_canon_close(b, c->rty, fl, cv); return 1;
 }
 static int smt(Buf *b, Node *e) {
     switch (e->k) {
     case K_INT: bprintf(b, "#x%016llx", (unsigned long long)e->v); return 1;
-    case K_STR: { Buf s0 = { 0 }; bprintf(&s0, "((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00)");
+    case K_STR: if (e->v > 4096) { /* a large literal (a data table: lib/tzdata.pure) is an opaque constant of its exact length,
+         * named by its content so every occurrence agrees: spelling out 200 KB as nested stores took minutes per claim */
+            H h = hbytes((const char *)e->str, e->v); char N[64]; snprintf(N, sizeof N, "lit%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b);
+            Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p); smt_uf_need(N, 0, NULL, "(Array (_ BitVec 64) (_ BitVec 8))"); smt_abs_cur = 1;
+            char L[24]; snprintf(L, sizeof L, "#x%016llx", (unsigned long long)e->v); int cv = smt_canon_open(b, T_BYTES);
+            bprintf(b, "(mkT%d %s %s)", T_BYTES, L, N); if (cv) smt_canon_close(b, T_BYTES, L, cv); return 1; }
+        { Buf s0 = { 0 }; bprintf(&s0, "((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00)");
         for (i64 i = 0; i < e->v; i++) { Buf s1 = { 0 }; bprintf(&s1, "(store %.*s #x%016llx #x%02x)", (int)s0.n, s0.p, (unsigned long long)i, e->str[i]); free(s0.p); s0 = s1; }
         Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p);
         bprintf(b, "(mkT%d #x%016llx %.*s)", T_BYTES, (unsigned long long)e->v, (int)s0.n, s0.p); free(s0.p); return 1; }
@@ -423,7 +450,7 @@ static int smt_define(Def *d) {
      * still sound (a proof never depends on the body), and a summary can say what the caller needs of it. */
     if (!smt_xmax) { const char *v = getenv("PURE_SMT_MAX_EXPAND"); smt_xmax = v ? strtoull(v, 0, 10) : 4000000; }
     if (!ok || d->smt_x > smt_xmax) { free(body.p); return d->smt_state = -1; }
-    H nk = d->mk; nk.b ^= (u64)(d->sym + 1) * 0x9E3779B97F4A7C15ULL; nk.a ^= (u64)(smt_epoch + 1) * 0xC2B2AE3D27D4EB4FULL; if (smt_inline_ok && d->kind == D_PROVE) nk.a ^= 0x5bd1e995; /* the name: hash, symbol, epoch and mode, as fname */
+    H nk = d->mk; nk.b ^= (u64)(d->sym + 1) * 0x9E3779B97F4A7C15ULL; nk.a ^= (u64)(smt_epoch + 1) * 0xC2B2AE3D27D4EB4FULL; if (smt_inline_ok && d->kind == D_PROVE) nk.a ^= 0x5bd1e995; if (smt_search) nk.b ^= 0x27d4eb2f165667c5ULL; /* the name: hash, symbol, epoch and mode, as fname */
     H big = nk; big.b ^= 0xB16B16B16B16B16BULL; /* marks a definition left uninterpreted for its size */
     if (smt_known(nk)) { free(body.p); return d->smt_state = smt_has(big) ? -1 : 1; } /* a reverted edit: the solver already has it */
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
@@ -661,6 +688,11 @@ static int prove_go(Def *p, char *cex, int cexcap) {
         int st = p->smt_state; p->smt_state = 0; smt_inline_ok = 1; smt_inlined = 0;
         int ok = smt_define(p) > 0 && smt_inlined; char c1[4096] = ""; int r1 = ok ? prove_once(p, c1, sizeof c1) : -2;
         smt_inline_ok = 0; p->smt_state = st;
+        if (r1 == 1) return 1; if (r1 == 0) { if (cex) snprintf(cex, cexcap, "%s", c1); return 0; } }
+    if (r == -2 && !getenv("PURE_SMT_NO_SEARCH")) { /* again with searches encoded by their stop index (relational claims over two searches) */
+        int *st = xmalloc((nall + 1) * sizeof(int)); for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; st[i] = d ? d->smt_state : 0; if (d) d->smt_state = 0; }
+        smt_search = 1; smt_loops_seen = 0; char c1[4096] = ""; int ok = smt_define(p) > 0 && smt_loops_seen, r1 = ok ? prove_once(p, c1, sizeof c1) : -2; smt_search = 0;
+        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d) d->smt_state = st[i]; } free(st);
         if (r1 == 1) return 1; if (r1 == 0) { if (cex) snprintf(cex, cexcap, "%s", c1); return 0; } }
     if (r != -2 || !has_blocks(p)) return r;
     smt_maxlen = smt_unroll_sym; char c2[4096] = ""; int b = prove_once(p, c2, sizeof c2); smt_maxlen = 1ULL << 32;

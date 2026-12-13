@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure
 ; A small social feed served by `pure serve --db DIR --key session=FILE`: signup/login with bearer sessions,
 ; posts, follows and a paginated feed, as a JSON API, plus HTML pages with a signed session cookie and CSRF
 ; tokens (framework/html.pure, framework/session.pure). Written to dogfood Pure; docs/dogfood.md lists what hurt.
@@ -29,9 +29,10 @@
 ; Storage is typed tables (docs/tables.md): each (table ...) declares a record, its key and indexes, and
 ; expands to the codec, get/save/del that keep every index in step, lookups and pages. No handler writes a
 ; raw key (lib/jobs.pure keeps its own queue keys), so no index or mirror can drift from its rows.
-; csrf: the token the request carries (csrf.given); site: its sec-fetch-site header; blob: a spooled body's reference, else ""
+; csrf: the token the request carries (csrf.given); site: its sec-fetch-site header; blob: a spooled body's reference, else "";
+; lang: its accept-language header (framework/i18n.pure picks the page's locale from it, a ?locale= parameter or a cookie)
 (rec req (method bytes) (path bytes) (query bytes) (body bytes) (authorization bytes) (now int) (entropy bytes)
-  (content-type bytes) (cookie bytes) (site bytes) (csrf bytes) (blob bytes))
+  (content-type bytes) (cookie bytes) (site bytes) (csrf bytes) (blob bytes) (lang bytes))
 (rec res (db db) (http http.response))
 
 ; ---- tables
@@ -91,8 +92,8 @@
 ; Caching (docs/caching.md): a post's JSON is a function of its fields and its author's name only, so `pure serve`
 ; caches it by those bytes ((cached ...)).  The handler still reads the row and the name, so its read set stays
 ; exact; a changed post or a renamed author is simply another key, and nothing is ever invalidated.
-(def post-obj (id (author bytes) at (body bytes)) json
-  (json.obj (jf+ (jf+ (jf "id" (json.int id)) (jf "author" (json.str author))) (jf+ (jf "at" (json.int at)) (jf "body" (json.str body))))))
+(def post-obj (id (author bytes) at (body bytes)) json ; at: ms, and created_at: the same instant in ISO 8601 UTC, as Rails renders times
+  (json.obj (jf+ (jf+ (jf "id" (json.int id)) (jf "author" (json.str author))) (jf+ (jf+ (jf "at" (json.int at)) (jf "created_at" (json.str (time.iso at)))) (jf "body" (json.str body))))))
 (cached post-obj-cached post-obj)
 (def post-json ((d db) (p post)) json (post-obj-cached (. post id p) (user-name d (. post author p)) (. post at p) (. post body p)))
 
@@ -222,46 +223,73 @@
   (case storage.access (storage.decide d uid id) (allow (g) (new res (storage.confirm d g (. req now r)) (http.respond 202 ""))) (deny (s) (err d 404 "no such file"))))
 ;
 ; ---- HTML pages (framework/html.pure: text is always escaped; framework/session.pure: signed cookie, CSRF)
-(def layout ((body html)) html
-  (html.doc "Feed" (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width")))
-    (html.cat (html.el "h1" (html.no-attrs) (html.el "a" (html.attr "href" "/") (html.text "Feed"))) body)))
-(def page ((d db) status (body html)) res (web d (html.page status (layout body))))
+; Translations (framework/i18n.pure): the page's words are a sum of keys and one catalog per locale.  A key missing
+; from a catalog does not compile, and app-catalogs-well-formed checks every template's arguments and plural forms.
+(sum t (title) (name) (email) (password) (sign-in) (sign-up) (signed-in-as) (nothing-yet) (post) (sign-out) (avatar) (upload) (posts (n int)))
+(def t.en ((m t)) bytes (case t m (title () "Feed") (name () "Name") (email () "Email") (password () "Password") (sign-in () "Sign in") (sign-up () "Sign up")
+  (signed-in-as () "Signed in as %1") (nothing-yet () "Nothing here yet: follow someone.") (post () "Post") (sign-out () "Sign out")
+  (avatar () "Avatar") (upload () "Upload") (posts (n) "%1 post|%1 posts")))
+(def t.fr ((m t)) bytes (case t m (title () "Fil") (name () "Nom") (email () "E-mail") (password () "Mot de passe") (sign-in () "Se connecter") (sign-up () "S'inscrire")
+  (signed-in-as () "Connecté en tant que %1") (nothing-yet () "Rien pour l'instant : abonnez-vous à quelqu'un.") (post () "Publier") (sign-out () "Se déconnecter")
+  (avatar () "Avatar") (upload () "Envoyer") (posts (n) "%1 publication|%1 publications")))
+(def locales () bytes "en fr")
+(def tpl (loc (m t)) bytes (if (== loc (i18n.fr)) (t.fr m) (t.en m)))
+(def tr (loc (m t)) bytes (i18n.fill (tpl loc m) (arr 0 i "")))  ; a message without arguments, as text
+(def trn (loc (m t) n) html (i18n.html (i18n.choose loc (tpl loc m) n) (arr 1 i (html.text (i18n.number loc n))))) ; a counted one
+; the page's locale (?locale=, a locale cookie, Accept-Language, English) and time zone (a tz cookie the page's
+; script sets from the browser, else UTC)
+(rec view (loc int) (zone int))
+(def view-of ((r req)) view
+  (new view (i18n.pick (http.form-raw (. req query r) "locale") (cookie.in (. req cookie r) "locale") (. req lang r) (locales) (i18n.en))
+    (tz.zone (http.pct-decode (cookie.in (. req cookie r) "tz")))))
+(def layout ((v view) (body html)) html
+  (html.doc (tr (. view loc v) (make t title)) (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width")))
+    (html.cat (html.el "h1" (html.no-attrs) (html.el "a" (html.attr "href" "/") (html.text (tr (. view loc v) (make t title))))) body)))
+(def page ((d db) status (v view) (body html)) res
+  (web d (http.with-header (html.page status (layout v body)) "content-language" (i18n.tag (. view loc v)))))
 (def notice ((msg bytes)) html (if (== (len msg) 0) (html.empty) (html.el "p" (html.attr "class" "error") (html.text msg))))
-(def sign-in ((msg bytes)) html ; no session yet, so no CSRF token: SameSite cookies and the cross-site check cover these
+(def sign-in (loc (msg bytes)) html ; no session yet, so no CSRF token: SameSite cookies and the cross-site check cover these
   (html.cat3 (notice msg)
-    (html.form "/signin" "" (html.cat3 (html.input "text" "name" "Name") (html.input "password" "password" "Password") (html.button "Sign in")))
-    (html.form "/join" "" (html.cat4 (html.input "text" "name" "Name") (html.input "email" "email" "Email") (html.input "password" "password" "Password") (html.button "Sign up")))))
-(def post-li (id (author bytes) (body bytes)) html ; a fragment of its fields only, cached like post-obj
+    (html.form "/signin" "" (html.cat3 (html.input "text" "name" (tr loc (make t name))) (html.input "password" "password" (tr loc (make t password))) (html.button (tr loc (make t sign-in)))))
+    (html.form "/join" "" (html.cat4 (html.input "text" "name" (tr loc (make t name))) (html.input "email" "email" (tr loc (make t email))) (html.input "password" "password" (tr loc (make t password)))
+      (html.button (tr loc (make t sign-up)))))))
+; a fragment of its arguments only, cached like post-obj: the time is shown on the viewer's clock and in their
+; language, inside <time datetime="ISO 8601"> so scripts and crawlers read the instant
+(def post-li (id (author bytes) (body bytes) at loc zone) html
   (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int id)))
-    (html.cat3 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body))))
+    (html.cat4 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body)
+      (html.cat (html.text " ") (html.el "time" (html.attr "datetime" (time.iso at)) (html.text (i18n.l loc zone at 1)))))))
 (cached post-li-cached post-li)
-(def post-item ((d db) (p post)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p)))
-(def timeline ((d db) uid) html
+(def post-item ((d db) (p post) (v view)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p) (. post at p) (. view loc v) (. view zone v)))
+(def timeline ((d db) uid (v view)) html
   (let w (feed-walk d uid 9223372036854775807 20)
-    (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text "Nothing here yet: follow someone."))
-      (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i))))))))
+    (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text (tr (. view loc v) (make t nothing-yet))))
+      (html.cat (html.el "p" (html.attr "class" "count") (trn (. view loc v) (make t posts (. walk n w)) (. walk n w)))
+        (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i) v))))))))
 (def avatar-img ((d db) uid) html
   (if (< (storage.attached d (owner-key uid) "avatar") 0) (html.empty)
     (html.void "img" (html.attrs3 (html.attr "src" (bytes.cat3 "/users/" (user-name d uid) "/avatar")) (html.attr "alt" "") (html.attr "width" "48")))))
-(def avatar-form ((tok bytes)) html
-  (html.upload-form "/avatar" tok (html.cat (html.tag "label" (html.cat (html.text "Avatar ") (html.void "input" (html.attrs3 (html.attr "type" "file") (html.attr "name" "avatar") (html.attr "accept" "image/*")))))
-    (html.button "Upload"))))
-(def signed-in ((d db) uid (tok bytes) (msg bytes)) html
-  (html.cat6 (html.el "p" (html.no-attrs) (html.cat3 (avatar-img d uid) (html.text " Signed in as ") (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))
-    (avatar-form tok)
-    (notice msg)
-    (html.form "/new" tok (html.cat (html.el "textarea" (html.attrs+ (html.attr "name" "body") (html.attr "maxlength" "280")) (html.empty)) (html.button "Post")))
-    (timeline d uid)
-    (html.cat (html.form "/signout" tok (html.button "Sign out")) (html.el "script" (html.attr "src" "/live.js") (html.empty)))))
+(def avatar-form ((tok bytes) loc) html
+  (html.upload-form "/avatar" tok (html.cat (html.tag "label" (html.cat (html.text (bytes.concat (tr loc (make t avatar)) " ")) (html.void "input" (html.attrs3 (html.attr "type" "file") (html.attr "name" "avatar") (html.attr "accept" "image/*")))))
+    (html.button (tr loc (make t upload))))))
+(def signed-in ((d db) uid (tok bytes) (msg bytes) (v view)) html
+  (let loc (. view loc v)
+    (html.cat6 (html.el "p" (html.no-attrs) (html.cat3 (avatar-img d uid) (html.text " ")
+        (i18n.html (tpl loc (make t signed-in-as)) (arr 1 i (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))))
+      (avatar-form tok loc)
+      (notice msg)
+      (html.form "/new" tok (html.cat (html.el "textarea" (html.attrs+ (html.attr "name" "body") (html.attr "maxlength" "280")) (html.empty)) (html.button (tr loc (make t post)))))
+      (timeline d uid v)
+      (html.cat (html.form "/signout" tok (html.button (tr loc (make t sign-out)))) (html.el "script" (html.attr "src" "/live.js") (html.empty))))))
 (def csrf-token ((r req) (a session.auth)) bytes (case session.auth a (user (s) (csrf.token s (. req entropy r))) (anon () "") (forbidden () "")))
 (def home ((d db) (r req) (a session.auth) status (msg bytes)) res
-  (let uid (auth d r a) (page d status (if (< uid 0) (sign-in msg) (signed-in d uid (csrf-token r a) msg)))))
+  (let uid (auth d r a) (let v (view-of r) (page d status v (if (< uid 0) (sign-in (. view loc v) msg) (signed-in d uid (csrf-token r a) msg v))))))
 (def json-error ((o res)) bytes (json.get-str (http.body (. res http o)) "error")) ; the message of an err reply
 (def web-session ((o res) (r req)) res ; after a JSON signup or login: on success, set the cookie and go home
   (if (>= (http.status (. res http o)) 300) (home (. res db o) r (make session.auth anon) (http.status (. res http o)) (json-error o))
     (web (. res db o) (session.save (http.redirect "/") (cookie-name) (session.new (. req entropy r) (new-token r) (+ (. req now r) (ttl))) (. req now r)))))
 (def web-post ((d db) uid (r req) (a session.auth)) res
-  (let o (create-post d uid (new req (. req method r) (. req path r) "" (http.form (. req body r) "body") "" (. req now r) (. req entropy r) "" "" "" "" ""))
+  (let o (create-post d uid (new req (. req method r) (. req path r) "" (http.form (. req body r) "body") "" (. req now r) (. req entropy r) "" "" "" "" "" ""))
     (if (== (http.status (. res http o)) 201) (web (. res db o) (http.redirect "/")) (home d r a 400 (json-error o)))))
 (def web-logout ((d db) (r req) (a session.auth)) res (web (end-session d r a) (cookie.clear (http.redirect "/") (cookie-name))))
 
@@ -336,7 +364,8 @@
 (def to-req ((r http.request)) req
   (new req (. http.request method r) (. http.request path r) (. http.request query r) (. http.request body r)
     (http.header r "authorization") (. http.request now r) (. http.request entropy r)
-    (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r) (. http.request blob r)))
+    (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r) (. http.request blob r)
+    (http.header r "accept-language")))
 (def main ((d db) (x live.in)) live.out
   (if (live.ws x) (cable d x)
     (let r (http.parse (live.http x))
@@ -409,15 +438,15 @@
 (def tok (s) bytes (bytes.hex (bytes.slice (ent s) 16 32)))               ; so the token a signup or login with seed s issues
 (def call ((d db) (m bytes) (target bytes) (b bytes) s now) res ; target: path?query; s > 0: authenticated as the session from seed s
   (let qi (bytes.index-of-byte target 63) (let p (if (< qi 0) target (bytes.slice target 0 qi)) (let q (if (< qi 0) "" (bytes.slice target (+ qi 1) (len target)))
-    (handle d (new req m p q b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "application/x-www-form-urlencoded" "" "" "" ""))))))
+    (handle d (new req m p q b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "application/x-www-form-urlencoded" "" "" "" "" ""))))))
 (def st ((r res)) (http.status (. res http r)))
 (def bd ((r res)) bytes (http.body (. res http r)))
 (def has ((r res) (x bytes)) (bytes.contains (bd r) x))
-(def jcall ((d db) (m bytes) (p bytes) (b bytes) s) res (handle d (new req m p "" b (if (> s 0) (j "Bearer " (tok s)) "") 5000 (ent s) "application/json" "" "" "" "")))
+(def jcall ((d db) (m bytes) (p bytes) (b bytes) s) res (handle d (new req m p "" b (if (> s 0) (j "Bearer " (tok s)) "") 5000 (ent s) "application/json" "" "" "" "" "")))
 ; browser requests: a cookie jar of one cookie, the CSRF token a page carried, the entropy seed and the clock
 (rec browser (cookie bytes) (csrf bytes) (seed int) (now int))
 (def visit ((d db) (m bytes) (p bytes) (b bytes) (w browser)) res
-  (handle d (new req m p "" b "" (. browser now w) (ent (. browser seed w)) "application/x-www-form-urlencoded" (. browser cookie w) "same-origin" (. browser csrf w) "")))
+  (handle d (new req m p "" b "" (. browser now w) (ent (. browser seed w)) "application/x-www-form-urlencoded" (. browser cookie w) "same-origin" (. browser csrf w) "" "")))
 (def set-cookie ((r res)) bytes ; "s=VALUE" from the response's set-cookie header, "" if none
   (let h (. http.response headers (. res http r)) (let a (bytes.find h "set-cookie: ")
     (if (< a 0) "" (let v (bytes.slice h (+ a 12) (len h)) (bytes.slice v 0 (bytes.index-of-byte v 59)))))))
@@ -446,7 +475,7 @@
   (not (post.valid (db-put (world) (post.key 9) (post.enc (new post 9 1 0 ""))))))
 (test app-unknown-job-dead (let d (drain (jobs.enqueue (db-empty) 0 12345 "") 1000 (cfg-quiet)) (== (jobs.dead d) 1)))
 (test app-cached-is-the-function (and (bytes.eq (json.bytes (post-obj-cached 1 "ada" 2 "x")) (json.bytes (post-obj 1 "ada" 2 "x")))
-  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c")) (html.bytes (post-li 3 "a<b" "c")))))
+  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c" 4 (i18n.fr) (tz.zone "Asia/Tokyo"))) (html.bytes (post-li 3 "a<b" "c" 4 (i18n.fr) (tz.zone "Asia/Tokyo"))))))
 (test app-signup-short-password (== (st (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=x" 9 5)) 400))
 (test app-login (let r (call (world) "POST" "/login" "name=bob&password=hunter222" 7 9000)
   (and (== (st r) 200) (== (st (call (after r) "GET" "/me" "" 7 9001)) 200))))
@@ -465,7 +494,7 @@
   (and (== (st r) 200) (and (bytes.eq (bd r) "{\"id\":1,\"name\":\"ada\",\"followers\":1,\"following\":0}") (not (has r "example.com"))))))
 (test app-profile-missing (== (st (call (world) "GET" "/users/zed" "" 0 5000)) 404))
 (test app-show-post-escapes (bytes.eq (bd (call (world) "GET" "/posts/2" "" 0 5000))
-  "{\"id\":2,\"author\":\"ada\",\"at\":4000,\"body\":\"second \\\"post\\\"\\n\"}"))
+  "{\"id\":2,\"author\":\"ada\",\"at\":4000,\"created_at\":\"1970-01-01T00:00:04.000Z\",\"body\":\"second \\\"post\\\"\\n\"}"))
 (test app-feed (let r (call (world) "GET" "/feed" "" 2 5000)
   (and (== (st r) 200) (and (bytes.starts-with (bd r) "{\"posts\":[{\"id\":2,") (has r "\"next\":null")))))
 (test app-feed-pages (let d (world)
@@ -513,7 +542,7 @@
   (let d (web-world) (let other (signed-in-as d "eve" 5) (let d2 (after (visit d "POST" "/join" "name=eve&email=e%40e.f&password=hunter222" (new browser "" "" 5 1000)))
     (let t (page-token (visit d2 "GET" "/" "" other)) (== (st (visit d2 "POST" "/new" "body=hi" (with-token (dee) t 6000))) 403))))))
 (test app-web-cross-site-refused (let d (web-world) (let t (page-token (visit d "GET" "/" "" (dee)))
-  (== (st (handle d (new req "POST" "/new" "" "body=hi" "" 6000 (ent 4) "application/x-www-form-urlencoded" (. browser cookie (dee)) "cross-site" t ""))) 403))))
+  (== (st (handle d (new req "POST" "/new" "" "body=hi" "" 6000 (ent 4) "application/x-www-form-urlencoded" (. browser cookie (dee)) "cross-site" t "" ""))) 403))))
 (test app-web-forged-cookie (let d (web-world) (let c (. browser cookie (dee))
   (and (== (st (visit d "GET" "/me" "" (new browser (j (bytes.slice c 0 (- (len c) 1)) "0") "" 4 5000))) 401) (== (st (visit d "GET" "/me" "" (dee))) 200)))))
 (test app-web-cookie-expires (and (== (st (visit (web-world) "GET" "/me" "" (new browser (. browser cookie (dee)) "" 4 (+ 999 (ttl))))) 200)
@@ -527,6 +556,34 @@
   (and (has r "a &amp; b &quot;&lt;i&gt;&quot;") (has r "<a href=\"/users/ada\">ada</a>")))))
 
 ; background jobs: each tick is a call of `work`, outcomes are values, so a test walks a job through its life
+;; translations, time zones and local times (framework/i18n.pure, lib/tz.pure)
+(def visit-lang ((d db) (target bytes) (lang bytes) (w browser)) res ; a GET carrying an accept-language header
+  (let qi (bytes.index-of-byte target 63) (let p (if (< qi 0) target (bytes.slice target 0 qi)) (let q (if (< qi 0) "" (bytes.slice target (+ qi 1) (len target)))
+    (handle d (new req "GET" p q "" "" (. browser now w) (ent (. browser seed w)) "" (. browser cookie w) "same-origin" "" "" lang))))))
+(def anon-at (now) browser (new browser "" "" 0 now))
+(test app-home-in-french (let r (visit-lang (world) "/" "fr-CH, fr;q=0.9, en;q=0.8" (anon-at 5000))
+  (and (and (has r "Se connecter") (has r "<title>Fil</title>")) (bytes.contains (. http.response headers (. res http r)) "content-language: fr"))))
+(test app-locale-param-cookie-header (let w (new browser "locale=fr" "" 0 5000) (and (and
+  (has (visit-lang (world) "/" "" w) "Mot de passe") (has (visit-lang (world) "/?locale=en" "fr" w) "Password"))
+  (and (has (visit-lang (world) "/?locale=xx" "" (anon-at 5000)) "Password") (has (visit-lang (world) "/" "de, fr;q=0.5" (anon-at 5000)) "Mot de passe")))))
+(test app-timeline-local-time ; dee follows ada, whose posts are at 3 s and 4 s past the epoch: dee's page shows them on dee's clock (Tokyo), in French
+  (let d (web-world) (let d2 (after (visit d "POST" "/follow/ada" "" (with-token (dee) (page-token (visit d "GET" "/" "" (dee))) 7001)))
+    (let r (visit-lang d2 "/" "" (new browser (j (. browser cookie (dee)) "; tz=Asia%2FTokyo; locale=fr") "" 4 7002))
+      (and (and (has r "<time datetime=\"1970-01-01T00:00:04.000Z\">1 janv. 09:00</time>") (has r "<p class=\"count\">2 publications</p>"))
+           (has r "Connecté en tant que <strong>dee</strong>"))))))
+(test app-unknown-zone-is-utc (let d (web-world) (let d2 (after (visit d "POST" "/follow/ada" "" (with-token (dee) (page-token (visit d "GET" "/" "" (dee))) 7001)))
+  (let r (visit-lang d2 "/" "en" (new browser (j (. browser cookie (dee)) "; tz=Mars%2FOlympus") "" 4 7002))
+    (and (has r ">01 Jan 00:00</time>") (has r "<p class=\"count\">2 posts</p>"))))))
+(def t-all (k) t (if (== k 0) (make t title) (if (== k 1) (make t name) (if (== k 2) (make t email) (if (== k 3) (make t password) (if (== k 4) (make t sign-in)
+  (if (== k 5) (make t sign-up) (if (== k 6) (make t signed-in-as) (if (== k 7) (make t nothing-yet) (if (== k 8) (make t post) (if (== k 9) (make t sign-out)
+  (if (== k 10) (make t avatar) (if (== k 11) (make t upload) (make t posts 2))))))))))))))
+(def t-args ((m t)) (case t m (title () 0) (name () 0) (email () 0) (password () 0) (sign-in () 0) (sign-up () 0) (signed-in-as () 1) (nothing-yet () 0)
+  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1)))
+(def t-counted ((m t)) (case t m (title () 0) (name () 0) (email () 0) (password () 0) (sign-in () 0) (sign-up () 0) (signed-in-as () 0) (nothing-yet () 0)
+  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1)))
+(test app-catalogs-well-formed ; every template names only its arguments and has its locale's plural forms (case already makes every key exist)
+  (== 0 (for k 0 26 bad 0 (bor bad (let loc (if (< k 13) (i18n.en) (i18n.fr)) (let m (t-all (% k 13))
+    (not (i18n.ok (tpl loc m) (t-args m) loc (t-counted m)))))))))
 (def cfg () config (new config "test" "https://feed.test" 1 3600000))
 (def cfg-quiet () config (new config "test" "https://feed.test" 0 3600000))
 (def tick-at ((d db) now (c config)) work-out (work d (make work-ev tick (new tick.in now (ent 0))) c))
@@ -561,7 +618,7 @@
   (bytes.cat3 (bytes.cat3 "--XyZ\r\nContent-Disposition: form-data; name=\"" field "\"; filename=\"") (bytes.concat fname "\"\r\nContent-Type: image/png\r\n\r\n")
     (bytes.concat data "\r\n--XyZ--\r\n")))
 (def mcall ((d db) (p bytes) (b bytes) s now) res
-  (handle d (new req "POST" p "" b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "multipart/form-data; boundary=XyZ" "" "" "" "")))
+  (handle d (new req "POST" p "" b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "multipart/form-data; boundary=XyZ" "" "" "" "" "")))
 (def png () bytes (bytes.concat "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x30\x00\x00\x00\x30\x08\x02\x00\x00\x00" "pixels"))
 (def location ((r res)) bytes (let h (. http.response headers (. res http r)) (let a (bytes.find h "location: ")
   (if (< a 0) "" (let v (bytes.slice h (+ a 10) (len h)) (bytes.slice v 0 (bytes.index-of-byte v 13)))))))
@@ -628,6 +685,12 @@
 (summary app-login-status login ((d db) (r req)) o (ok-status o))
 (summary app-user-posts-status user-posts ((d db) (n bytes) (r req)) o (ok-status o))
 (summary app-show-post-status show-post ((d db) id) o (ok-status o))
+; a page answers the status it is given, whatever its body; and the localized views (words, zone, plural forms,
+; the timeline) are opaque to every other claim: inside home's they took the solver more than ten minutes
+(summary app-page-status page ((d db) status (v view) (body html)) o (== (http.status (. res http o)) status))
+(summary app-view-opaque view-of ((r req)) v 1)
+(summary app-sign-in-opaque sign-in (loc (msg bytes)) h 1)
+(summary app-signed-in-opaque signed-in ((d db) uid (tok bytes) (msg bytes) (v view)) h 1)
 (summary app-home-status home ((d db) (r req) (a session.auth) s (m bytes)) o (or (ok-status o) (or (< s 200) (>= s 500))))
 (summary app-web-session-status web-session ((o0 res) (r req)) o (or (ok-status o) (not (ok-status o0))))
 (summary app-logout-status logout ((d db) (r req) (a session.auth)) o (ok-status o))
@@ -685,7 +748,8 @@
       (let au (. post author (post.get d1 pid))
         (bytes.cat3 (tb (live.topic (ch-posts) au)) (tb (live.topic (ch-feed) au))
           (flat (follows.by-to.count d1 au) k (tb (live.topic (ch-feed) (. follows from (follows.by-to.nth d1 au k))))))))))))
-(def live-js () bytes "(function(){var ul=document.querySelector('ul.feed'),last=0;if(ul&&ul.firstElementChild)last=+ul.firstElementChild.id.slice(5);
+(def live-js () bytes "document.cookie='tz='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)+';path=/;samesite=lax';
+(function(){var ul=document.querySelector('ul.feed'),last=0;if(ul&&ul.firstElementChild)last=+ul.firstElementChild.id.slice(5);
 function go(){var ws=new WebSocket((location.protocol=='https:'?'wss://':'ws://')+location.host+'/cable');
 ws.onopen=function(){ws.send(JSON.stringify({command:'subscribe',channel:'feed',after:last}))};
 ws.onmessage=function(e){var m=JSON.parse(e.data);if(m.channel!='feed')return;
@@ -724,7 +788,7 @@ ws.onclose=function(e){setTimeout(go,e.code==1008?60000:2000)}}go()})();
 (def post-message ((d db) (p post)) json ; the post as JSON, with its rendered list item for pages
   (json.obj (jf+ (jf+ (jf+ (jf "id" (json.int (. post id p))) (jf "author" (json.str (user-name d (. post author p)))))
                       (jf+ (jf "at" (json.int (. post at p))) (jf "body" (json.str (. post body p)))))
-                 (jf "html" (json.str (html.bytes (post-item d p)))))))
+                 (jf "html" (json.str (html.bytes (post-item d p (new view (i18n.en) (tz.zone "UTC")))))))))
 ; a feed entry goes out only if the viewer may see it in their feed: their own post or one by someone they follow
 (def feed-message ((d db) pid) bytes (live.message "feed" (post-message d (post.get d pid))))
 (def feed-piece ((d db) viewer pid) bytes (if (keep d pid viewer 1) (feed-message d pid) ""))

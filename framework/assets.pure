@@ -220,4 +220,4 @@
 (prove assets-immutable-only-fingerprinted ((p bytes)) (or (assets.fingerprinted p) (not (bytes.eq (assets.cache p) (assets.immutable)))))
 ; a client that names no encoding gets the file as built, never a compressed variant it might not decode
 (prove assets-identity-unless-accepted ((f assets.file)) (== (assets.coding f "") 0))
-(prove wrong-assets-upper-hex-fingerprints (c) (or (< c 65) (or (> c 70) (not (assets.lhex c))))) ; deliberately false: A-F are not fingerprint digits
+(prove wrong-assets-upper-hex-fingerprints (c) (or (< c 65) (or (> c 70) (assets.lhex c)))) ; deliberately false: A-F are not fingerprint digits
