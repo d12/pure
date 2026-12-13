@@ -39,9 +39,41 @@ static B3Out b3_chunk(const u8 *p, size_t n, u64 chunk) { /* n in [0, 1024]; las
 static B3Out b3_parent(const u32 l[8], const u32 r[8]) {
     B3Out o; memcpy(o.cv, B3_IV, 32); memcpy(o.blk, l, 32); memcpy(o.blk + 8, r, 32); o.ctr = 0; o.blen = 64; o.flags = B3_PARENT; return o;
 }
+/* four whole chunks at once, one per vector lane (SSE2 on x86-64, NEON on ARM64, through GCC's vector
+ * extension): the chunks are independent until the CV tree, so this changes speed, not the hash */
+typedef u32 b3v __attribute__((vector_size(16)));
+#define B3R(x, r) (((x) >> (r)) | ((x) << (32 - (r))))
+#define B3GV(a, b, c, d, x, y) \
+    s[a] += s[b] + x; s[d] = B3R(s[d] ^ s[a], 16); s[c] += s[d]; s[b] = B3R(s[b] ^ s[c], 12); \
+    s[a] += s[b] + y; s[d] = B3R(s[d] ^ s[a], 8);  s[c] += s[d]; s[b] = B3R(s[b] ^ s[c], 7);
+static void b3_chunks4(const u8 *p, u64 chunk, u32 cv[4][8]) {
+    b3v h[8]; for (int i = 0; i < 8; i++) h[i] = (b3v){ B3_IV[i], B3_IV[i], B3_IV[i], B3_IV[i] };
+    b3v lo = { (u32)chunk, (u32)(chunk + 1), (u32)(chunk + 2), (u32)(chunk + 3) }, hi = { (u32)(chunk >> 32), (u32)((chunk + 1) >> 32), (u32)((chunk + 2) >> 32), (u32)((chunk + 3) >> 32) };
+    for (int k = 0; k < 16; k++) {
+        b3v m[16], t[16]; /* load four words of each chunk as a vector, then transpose 4x4 (the targets are little-endian) */
+        for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) memcpy(&t[4 * q + j], p + 1024 * j + 64 * k + 16 * q, 16);
+        for (int q = 0; q < 4; q++) { b3v a = t[4 * q], b = t[4 * q + 1], c = t[4 * q + 2], d = t[4 * q + 3];
+            b3v ab0 = __builtin_shuffle(a, b, (b3v){ 0, 4, 1, 5 }), ab1 = __builtin_shuffle(a, b, (b3v){ 2, 6, 3, 7 });
+            b3v cd0 = __builtin_shuffle(c, d, (b3v){ 0, 4, 1, 5 }), cd1 = __builtin_shuffle(c, d, (b3v){ 2, 6, 3, 7 });
+            m[4 * q] = __builtin_shuffle(ab0, cd0, (b3v){ 0, 1, 4, 5 }); m[4 * q + 1] = __builtin_shuffle(ab0, cd0, (b3v){ 2, 3, 6, 7 });
+            m[4 * q + 2] = __builtin_shuffle(ab1, cd1, (b3v){ 0, 1, 4, 5 }); m[4 * q + 3] = __builtin_shuffle(ab1, cd1, (b3v){ 2, 3, 6, 7 }); }
+        u32 f = (k == 0 ? B3_CHUNK_START : 0) | (k == 15 ? B3_CHUNK_END : 0);
+        b3v s[16] = { h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[0] - h[0] + B3_IV[0], h[0] - h[0] + B3_IV[1], h[0] - h[0] + B3_IV[2], h[0] - h[0] + B3_IV[3], lo, hi, (b3v){ 64, 64, 64, 64 }, (b3v){ f, f, f, f } };
+        for (int r = 0; r < 7; r++) { const u8 *q = B3_SCHED[r];
+            B3GV(0, 4, 8, 12, m[q[0]], m[q[1]]) B3GV(1, 5, 9, 13, m[q[2]], m[q[3]]) B3GV(2, 6, 10, 14, m[q[4]], m[q[5]]) B3GV(3, 7, 11, 15, m[q[6]], m[q[7]])
+            B3GV(0, 5, 10, 15, m[q[8]], m[q[9]]) B3GV(1, 6, 11, 12, m[q[10]], m[q[11]]) B3GV(2, 7, 8, 13, m[q[12]], m[q[13]]) B3GV(3, 4, 9, 14, m[q[14]], m[q[15]])
+        }
+        for (int i = 0; i < 8; i++) h[i] = s[i] ^ s[i + 8];
+    }
+    for (int j = 0; j < 4; j++) for (int i = 0; i < 8; i++) cv[j][i] = h[i][j];
+}
 static void blake3(const void *pv, size_t n, u8 *out, size_t outlen) {
     const u8 *p = pv; u32 stack[54][8]; int sn = 0; u64 chunk = 0; B3Out o;
     /* every chunk but the last is finalised and merged; the last one becomes the root's input */
+    while (n > 4096) { u32 cv4[4][8]; b3_chunks4(p, chunk, cv4); p += 4096; n -= 4096;
+        for (int j = 0; j < 4; j++) { u32 *cv = cv4[j]; chunk++;
+            for (u64 c = chunk; !(c & 1); c >>= 1) { o = b3_parent(stack[--sn], cv); b3_cv(&o, cv); }
+            memcpy(stack[sn++], cv, 32); } }
     while (n > 1024) {
         u32 cv[8]; o = b3_chunk(p, 1024, chunk); b3_cv(&o, cv); p += 1024; n -= 1024; chunk++;
         for (u64 c = chunk; !(c & 1); c >>= 1) { o = b3_parent(stack[--sn], cv); b3_cv(&o, cv); }
