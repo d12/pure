@@ -192,6 +192,15 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
     cbuf(&c->out, &c->nout, &c->capout, rb, rbn);
 }
 static u64 srv_requests;
+/* --health PATH: a GET of exactly PATH is answered by the server, never by the program (opt-in, so a
+ * program's routes are its own unless the operator reserves one).  200 means this worker's event loop runs
+ * and, with a database, that it can pin the current version: the commit and how many are durable. */
+static const char *srv_health; static size_t srv_healthn;
+static void health(Conn *c) {
+    char b[256]; int n = snprintf(b, sizeof b, "ok pid %d requests %llu", getpid(), (unsigned long long)srv_requests);
+    if (srv_dbf >= 0) { u64 s; i64 r = dbs_snap(&s); n += snprintf(b + n, sizeof b - n, " commit %llu durable %llu keys %lld", (unsigned long long)s, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r)); dbs_unpin(); }
+    snprintf(b + n, sizeof b - n, "\n"); respond_raw(c, 200, b);
+}
 /* parse every complete request in the input buffer (pipelining); returns -1 when the connection must close */
 static int process(Conn *c) {
     size_t off = 0;
@@ -215,7 +224,8 @@ static int process(Conn *c) {
         if (clen < 0 || clen > (1 << 24)) { c->close = 1; respond_raw(c, 413, "body too large\n"); break; }
         size_t total = (end + 4 - p) + clen; if (n < total) break;
         c->close = conn_close;
-        handle_one(c, p, sp1 - p, sp1 + 1, sp2 - sp1 - 1, hdr, hl, end + 4, clen);
+        if (srv_health && sp1 - p == 3 && !memcmp(p, "GET", 3) && (size_t)(sp2 - sp1 - 1) == srv_healthn && !memcmp(sp1 + 1, srv_health, srv_healthn)) health(c);
+        else handle_one(c, p, sp1 - p, sp1 + 1, sp2 - sp1 - 1, hdr, hl, end + 4, clen);
         srv_requests++; off += total;
     }
     memmove(c->in, c->in + off, c->nin - off); c->nin -= off;
