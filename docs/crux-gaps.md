@@ -12,8 +12,8 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 |---|---|---|---|
 | 1 | Static assets and the SPA shell | The product *is* a React SPA (210k lines of TS, 72 screens) plus a PWA service worker; Pure cannot serve a JS/CSS bundle or `serviceworker.js` today | S–M |
 | 2 | Sign in with Google and Apple (OIDC) | Crux has no passwords: every account signs in through Google or Apple, on the web and in the native shells | M |
-| 3 | Outgoing calls to URLs chosen at run time | Web Push endpoints, user-registered webhooks and per-user OAuth APIs (Patreon) are URLs from data; contracts bind endpoints at startup | M |
-| 4 | Push notifications (Web Push + FCM) | Teams, competitions, chat, comments and reminders all notify by push; needs ECDSA/RSA *signing* and P-256 ECDH, which `src/crypto.c` does not have | M |
+| 3 | ~~Outgoing calls to URLs chosen at run time~~ **done** | `--endpoint NAME=public`: the request's `origin`, an address policy after non-blocking resolution, pinned IPs, per-host pools; `lib/webhooks.pure` (`docs/effects.md`) | M |
+| 4 | ~~Push notifications (Web Push + FCM)~~ **done** | P-256 ECDH/ES256 and RS256 in `src/crypto.c`; `lib/webpush.pure` (RFC 8291/8292), `lib/fcm.pure` with `--sign NAME=gcp-sa:FILE` (`docs/effects.md`) | M |
 | 5 | Payments: Stripe | Gym plans, trials, payment links, billing portal, team dues through Stripe Connect, webhooks; all revenue | M |
 | 6 | Time zones and i18n | 10 languages, locale URLs, per-gym time zones for sessions and analytics; being built in a parallel thread, not on `main` yet | (in progress) |
 | 7 | Transactional email over Postmark, HTML and translated | 167 mail templates; Pure's mailer is plain text over Gmail | S–M |
@@ -104,17 +104,17 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 | About 85 Sidekiq jobs: notifications, imports, exports, billing sync, retention purges, MRR, analytics collection | `lib/jobs.pure` durable queue, retries, dead set, typed kinds | **yes** | Jobs that sweep big tables must work in batches with a cursor (one transaction is arena-bounded). |
 | Cron schedule (`config/aws_schedule.cron`: every 10 min, hourly, daily at fixed UTC times) | recurring jobs with cron-style slots | **yes** | |
 | Calls to the ML hold server (Python, GPU: hold prediction, hold scan tries, beta video, gym type classifier) | contracts | **by another route** | The hold server stays a separate service. |
-| Polling external systems (Patreon sync, imports from other climbing apps, Stripe dues sync, Postmark suppressions) | contracts in jobs | **yes** | Patreon's per-user tokens need gap 3. |
+| Polling external systems (Patreon sync, imports from other climbing apps, Stripe dues sync, Postmark suppressions) | contracts in jobs | **yes** | Patreon's per-user tokens go out as the program's own `authorization` header. |
 
 ### Messages to people
 
 | Crux uses | Pure today | Status | Notes |
 |---|---|---|---|
 | Transactional mail through Postmark: 167 HTML templates (layouts, translated), unsubscribe links, bounce and suppression webhooks, open tracking | `framework/mailer.pure`: plain text over the Gmail contract, at most once | **partial** (gap 7) | A Postmark contract (JSON API, bearer server token), HTML + text bodies from `framework/html.pure`, i18n of templates, the bounce webhook as an ordinary handler. |
-| Web Push (VAPID) to browsers and the Android PWA | none | **missing** (gap 4) | RFC 8291 payload encryption (P-256 ECDH, HKDF, AES-128-GCM) and RFC 8292 VAPID (an ES256 JWT): Pure has HKDF and AES-GCM, but no P-256 ECDH and no ECDSA signing. Each subscription is a different push service URL: gap 3. |
-| FCM for the iOS/Android shells | Google OAuth refresh-token signer exists | **missing** (gap 4) | FCM HTTP v1 authenticates with a service account: an RS256-signed JWT exchanged for an access token. Needs RSA signing (`--sign NAME=gcp-sa:FILE`). |
+| Web Push (VAPID) to browsers and the Android PWA | `lib/webpush.pure` over a public endpoint, `(sign "vapid" ...)` | **yes** | RFC 8291 example reproduced byte for byte; `tests/push.sh`. |
+| FCM for the iOS/Android shells | `lib/fcm.pure`, `--sign NAME=gcp-sa:FILE` | **yes** | The runtime signs the service account's RS256 JWT and holds the token. |
 | In-app notifications list, unread counts | tables | **yes** | |
-| Signed outgoing webhooks to URLs users register (with an SSRF guard that pins the resolved IP), test deliveries, retries | contracts to fixed endpoints only | **missing** (gap 3) | |
+| Signed outgoing webhooks to URLs users register (with an SSRF guard that pins the resolved IP), test deliveries, retries | `lib/webhooks.pure` over `--endpoint NAME=public` | **yes** | Same `t=,v1=` HMAC scheme and blocked ranges as Crux; a test delivery is an ordinary job. |
 | Discord announcements | contract | **by another route** | |
 | Live screens (competition leaderboard display, chat, dues status) refresh by polling | plain GET handlers; `(cached ...)`, ETags | **yes** | Pure's push (`docs/live.md`) could replace polling later; not needed for parity. |
 
@@ -125,7 +125,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 | Stripe: Checkout sessions, payment links, subscriptions, prices and coupons, invoices, billing portal, trials | contracts (`--sign NAME=bearer:ENVVAR`) | **missing as a library** (gap 5) | A `lib/stripe.pure` contract set: form-encoded bodies with nested keys (`line_items[0][price]`), idempotency keys, typed outcomes per call, as `lib/s3.pure` does for S3. |
 | Stripe webhooks: signature `t=..,v1=HMAC-SHA256(secret, t.body)`, tolerance window, event dedup | `mac` with the secret as a `--key`, `now`, tables | **by another route** | Works with today's primitives once the secret is loaded as a key. |
 | Stripe Connect for team dues: connected accounts, onboarding links, payouts, Connect webhooks | contracts with a `Stripe-Account` header | **missing as a library** → gap 5 | |
-| Patreon: OAuth connect per user, campaign webhook signed with **HMAC-MD5** | `mac` is HMAC-SHA256 only | **missing** (small) | MD5 in `src/crypto.c` plus a `mac` variant; per-user tokens need gap 3. |
+| Patreon: OAuth connect per user, campaign webhook signed with **HMAC-MD5** | `mac` is HMAC-SHA256 only | **missing** (small) | MD5 in `src/crypto.c` plus a `mac` variant; per-user tokens work (gap 3 done). |
 | Currency rates (Bank of Canada) for MRR | contract | **by another route** | |
 | iOS App Store rules (no selling in the iOS app) | client-side | **yes** | Frontend logic, unchanged. |
 
@@ -156,8 +156,8 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 
 1. **Static assets (framework, small host hook). S–M.** Serve a manifest of fingerprinted files with precompressed variants, `immutable` caching, `serviceworker.js` and `site.webmanifest` at fixed paths, and the HTML shell. The bytes should not pass through the arena per request: a host hook that maps a directory read-only at startup (or blobs, which already exist) and lets the framework answer with a reference. Unblocks the SPA, the gym admin pack, offline mode and the marketing site's CSS.
 2. **Sign-in with Google and Apple (core primitives + framework). M.** Core: `jwt-verify` against keys fetched from a JWKS endpoint (RS256, ES256; verification already exists in `src/crypto.c`), and ECDSA P-256 signing with a runtime-held key (Apple's client secret). Framework: the OIDC redirect/callback flow with state and nonce in the signed session.
-3. **Outgoing calls to run-time URLs (core). M.** A contract variant whose request names its host: resolution off the event loop, refusal of private and link-local addresses after resolution (Crux pins the resolved IP for the same reason), per-host connection pools with limits. Needed by Web Push, user webhooks and Patreon.
-4. **Push notifications (core crypto + lib). M.** P-256 ECDH, ECDSA signing (shared with 2), RSA PKCS#1 v1.5 signing for Google service accounts, then `lib/webpush.pure` (RFC 8291/8292) and an FCM contract.
+3. **Done:** outgoing calls to run-time URLs (core). M. A contract variant whose request names its host: resolution off the event loop, refusal of private and link-local addresses after resolution (Crux pins the resolved IP for the same reason), per-host connection pools with limits. Needed by Web Push, user webhooks and Patreon.
+4. **Done:** push notifications (core crypto + lib). M. P-256 ECDH, ECDSA signing (shared with 2), RSA PKCS#1 v1.5 signing for Google service accounts, then `lib/webpush.pure` (RFC 8291/8292) and an FCM contract.
 5. **Stripe (lib). M.** Form encoding with nested keys, the calls Crux uses (Checkout, PaymentLink, Subscription, Price, Coupon, Invoice, BillingPortal, Account/Connect), webhook verification with `mac`, outcomes as sums so handlers must `case` declines and errors.
 6. **Time zones and i18n.** In progress elsewhere; Crux needs locale routing, plurals and per-gym time zones from it.
 7. **Postmark and HTML mail (lib + framework). S–M.** A Postmark contract next to Gmail's, multipart (HTML + text) messages rendered with `framework/html.pure`, translated templates.

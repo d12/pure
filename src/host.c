@@ -139,7 +139,7 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
     return 0;
 }
 #include "client.c"
-typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* xin: the event variant also takes a fresh input (now, entropy) */
+typedef struct { int nxv, evv, ncv, origin; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* origin: the request field naming the host, for a public endpoint */ /* xin: the event variant also takes a fresh input (now, entropy) */
 static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16; static Def *fl_ev, *fl_nx;
 static char *fl_end[64], *fl_sign[64]; static int fl_nend, fl_nsign; static FILE *fl_vlog; static u64 fl_calls, fl_viol, fl_busy;
 static Endp fl_eps[64]; static int fl_neps;
@@ -159,7 +159,7 @@ static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code 
 static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
 /* the request record as an HTTP request: method, path, query and body by name, timeout-ms, every other non-empty bytes
  * field a header (CR and LF replaced, so no field can inject a header); signed as the endpoint's --sign says */
-static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
+static void fl_request(FlowK *k, Endp *e, i64 call, char *method, int *tmo, Buf *o) {
     Def *Q = k->req; Buf cl = { 0 }; size_t off[64][2]; int nh = 0; const char *hn[64]; size_t mo = 0, mn = 0, po = 0, pn = 0, qo = 0, qn = 0; const u8 *bdy = (const u8 *)""; i64 nb = 0; int bb = 0; *tmo = 5000;
     for (int i = 0; i < Q->nf; i++) { const char *f = sym_name[Q->fname[i]]; i64 v = ((i64 *)call)[1 + i];
         if (Q->fty[i] == T_INT) { if (!strcmp(f, "timeout-ms") && v > 0) *tmo = v > 600000 ? 600000 : v; continue; }
@@ -168,13 +168,18 @@ static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
         if (!strcmp(f, "body")) { if (!bb) { bdy = s; nb = n; } continue; }
         size_t at = cl.n; put_clean_buf(&cl, s, n);
         if (!strcmp(f, "method")) { mo = at; mn = n; } else if (!strcmp(f, "path")) { po = at; pn = n; } else if (!strcmp(f, "query")) { qo = at; qn = n; }
-        else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && strcmp(f, "authorization")) { hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
+        else if (i == k->origin) continue;
+        else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && (strcmp(f, "authorization") || !e->auth)) { /* the program's own credential only where the runtime signs nothing */ hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
     if (!mn || mn > 15) { strcpy(method, "GET"); } else { memcpy(method, cl.p + mo, mn); method[mn] = 0; }
     Hdr h[64]; for (int i = 0; i < nh; i++) h[i] = (Hdr){ hn[i], strlen(hn[i]), (u8 *)cl.p + off[i][0], off[i][1] };
-    build_req(k->e, method, (u8 *)cl.p + po, pn, (u8 *)cl.p + qo, qn, h, nh, bdy, nb, o); free(cl.p);
+    build_req(e, method, (u8 *)cl.p + po, pn, (u8 *)cl.p + qo, qn, h, nh, bdy, nb, o); free(cl.p);
+}
+static Endp *fl_target(FlowK *k, i64 call, int *why) {
+    i64 v = k->origin >= 0 ? ((i64 *)call)[1 + k->origin] : 0; return call_endp(k->e, v ? (const u8 *)v + 8 : (const u8 *)"", v ? *(i64 *)v : 0, why);
 }
 /* transport: 0 a response arrived, 1 could not connect or no request byte was sent (safe to retry), 2 timed out after
- * sending (the call may have taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect) */
+ * sending (the call may have taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect),
+ * 4 refused before anything was sent: a public endpoint's origin is malformed or its host is not allowed (permanent) */
 static i64 fl_raw(FlowK *k, int tr, Resp *r) {
     Def *W = k->raw; i64 raw = arena_block(W->nf, 0);
     for (int i = 0; i < W->nf; i++) { const char *f = sym_name[W->fname[i]]; i64 v = 0;
@@ -214,8 +219,10 @@ static void fl_advance(Flow *f) {
         i64 nx; if (!fl_call(hst_h->code[0], f->ev, &nx)) { fl_finish(f, 0, 500, "resource trap\n"); return; }
         i64 tag = ((i64 *)nx)[1]; if (tag == fl_reply_v) { fl_leave(f); fl_finish(f, ((i64 *)nx)[2], 0, 0); return; }
         FlowK *k = 0; for (int j = 0; j < fl_nk; j++) if (fl_k[j].nxv == tag) k = &fl_k[j];
-        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
-        Out *o = out_get(k->e);
+        f->k = k; f->nx = nx; int why; Endp *e = fl_target(k, ((i64 *)nx)[3], &why); fl_calls++;
+        if (!e) { if (!fl_outcome(f, why, 0)) return; continue; } /* refused by the address policy (4), or no room (1): nothing was sent */
+        char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, e, ((i64 *)nx)[3], m, &tmo, &rq);
+        Out *o = out_get(e);
         if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; } /* no socket or no route: nothing was sent */
         f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }
@@ -240,8 +247,9 @@ static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contrac
 static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and --tick alike */
     static int done; if (done) return; done = 1;
     for (int j = 0; j < fl_nend; j++) { char *eq = strchr(fl_end[j], '='); if (!eq || eq - fl_end[j] >= 64) die("--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT");
-        Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]); parse_url(eq + 1, e, 0, 0);
-        if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
+        Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]);
+        if (!strcmp(eq + 1, "public")) { e->pub = 1; cl_ca_load(); continue; } /* the host comes from each request (client.c) */
+        parse_url(eq + 1, e, 0, 0); if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
     for (int j = 0; j < fl_nsign; j++) { char *eq = strchr(fl_sign[j], '='); int hit = 0; if (!eq) die("--sign NAME=SPEC");
         for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
         if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }
@@ -261,7 +269,9 @@ static void fl_contracts(const char *hname, Def *E, Def *N, int skip, FlowK *ks,
         if (k->evv < 0 || (ne != 2 && !k->xin) || E->vfty[k->evv][0] != N->vfty[v][0] || E->vfty[k->evv][1] != rec_of(k->out->sym))
             die("serve: %s: the event sum needs (%s (st T) (o %s)%s) with the same T as the result variant", hname, cn, sym_name[k->out->sym], xin ? ", optionally with (x I) after it" : "");
         const char *dot = strchr(cn, '.'); int pl = dot ? (int)(dot - cn) : (int)strlen(cn);
-        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST or %.*s=HOST:PORT", cn, pl, cn, pl, cn); }
+        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST, %.*s=HOST:PORT or %.*s=public", cn, pl, cn, pl, cn, pl, cn);
+        k->origin = -1; for (int i = 0; i < k->req->nf; i++) if (!strcmp(sym_name[k->req->fname[i]], "origin") && k->req->fty[i] == T_BYTES) k->origin = i;
+        if (k->e->pub && k->origin < 0) die("serve: contract %s goes to a public endpoint, so its request record %s needs (origin bytes): https://HOST[:PORT]", cn, sym_name[k->req->sym]); }
 }
 static void fl_setup(const char *hname) {
     Def *E = defs[telem[hst_h->pty[0]]], *N = defs[telem[hst_h->rty]]; fl_ev = E; fl_nx = N; fl_on = 1;
@@ -410,8 +420,10 @@ static void tk_advance(Flow *f) {
         if (f->steps == 1) tk_again = 1; /* it found work: look for more at once */
         FlowK *k = 0; for (int j = 0; j < tk_nk; j++) if (tk_k[j].nxv == tag) k = &tk_k[j];
         if (hst_sync) { dbs_sync(hst_sync); hst_sync = 0; } /* the outbox: what this step committed is durable before its call leaves */
-        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
-        Out *o = out_get(k->e);
+        f->k = k; f->nx = nx; int why; Endp *e = fl_target(k, ((i64 *)nx)[3], &why); fl_calls++;
+        if (!e) { if (!fl_outcome(f, why, 0)) return; continue; }
+        char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, e, ((i64 *)nx)[3], m, &tmo, &rq);
+        Out *o = out_get(e);
         if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; }
         f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }

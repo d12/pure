@@ -241,7 +241,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -320,6 +320,20 @@ static i64 sign_prim(i64 nm, i64 m) { u8 tk[32], sig[64]; p256_sign(sig_key(nm, 
 static i64 signt_prim(i64 nm, i64 m) { DB_MARK(DB_SIGN); return sign_prim(nm, m); }
 static i64 pubkey_prim(i64 nm) { u8 tk[32], pub[65]; p256_pub(sig_key(nm, "public-key", tk), pub); return bytes_new(pub, 65); }
 static i64 pubkeyt_prim(i64 nm) { DB_MARK(DB_PUBKEY); return pubkey_prim(nm); }
+/* Crypto on keys that are values (keys the program may see: a webhook's signing secret, a Web Push subscription's
+ * keys, an ephemeral key drawn from entropy).  Each is a pure function of its arguments, so tests and the RFC
+ * vectors pin it exactly; malformed keys answer "" rather than trap. */
+static i64 hmac_prim(i64 k, i64 m) { u8 o[32]; hmac256((u8 *)k + 8, *(i64 *)k, (u8 *)m + 8, *(i64 *)m, o); return bytes_new(o, 32); }
+static i64 hmact_prim(i64 k, i64 m) { DB_MARK(DB_HMAC); return hmac_prim(k, m); }
+static i64 ecdh_prim(i64 d, i64 q) { u8 z[32]; if (*(i64 *)d != 32 || !p256_ecdh((u8 *)d + 8, (u8 *)q + 8, *(i64 *)q, z)) return bytes_new(z, 0); return bytes_new(z, 32); }
+static i64 ecdht_prim(i64 d, i64 q) { DB_MARK(DB_ECDH); return ecdh_prim(d, q); }
+static i64 ecpub_prim(i64 d) { u8 q[65]; if (*(i64 *)d != 32 || !p256_pub((u8 *)d + 8, q)) return bytes_new(q, 0); return bytes_new(q, 65); }
+static i64 ecpubt_prim(i64 d) { DB_MARK(DB_ECPUB); return ecpub_prim(d); }
+static i64 gcm_prim(i64 k, i64 iv, i64 m) { /* AES-128-GCM, no associated data: ciphertext ++ 16-byte tag; "" unless a 16-byte key and 12-byte nonce */
+    if (*(i64 *)k != 16 || *(i64 *)iv != 12) return bytes_new((u8 *)"", 0); i64 n = *(i64 *)m; u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 16 + 7) & ~7); if (c[0] > c[1]) __builtin_trap();
+    *(i64 *)r = n + 16; Gcm g; gcm_init(&g, (u8 *)k + 8); gcm_seal(&g, (u8 *)iv + 8, 0, 0, (u8 *)m + 8, n, (u8 *)r + 8); if ((n + 16) & 7) memset((u8 *)r + 8 + n + 16, 0, 8 - ((n + 16) & 7)); return r;
+}
+static i64 gcmt_prim(i64 k, i64 iv, i64 m) { DB_MARK(DB_GCM); return gcm_prim(k, iv, m); }
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
@@ -378,6 +392,10 @@ static void db_init(void) {
         [DB_SAME] = { "bytes-same", same_prim, samet_prim, 2, { T_BYTES, T_BYTES }, T_INT },
         [DB_SIGN] = { "sign", sign_prim, signt_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
         [DB_PUBKEY] = { "public-key", pubkey_prim, pubkeyt_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_HMAC] = { "hmac-sha256", hmac_prim, hmact_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ECDH] = { "p256-ecdh", ecdh_prim, ecdht_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ECPUB] = { "p256-public", ecpub_prim, ecpubt_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_GCM] = { "aes128gcm", gcm_prim, gcmt_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -423,7 +441,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;
     case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */
