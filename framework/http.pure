@@ -249,6 +249,6 @@ content-length: 0
 (test http-status-clamped (bytes.starts-with (http.render (http.respond 42 "") 0) "HTTP/1.1 500 "))
 ; ---- proofs
 (prove http-status-in-range (s) (let c (http.status-code s) (and (>= c 100) (<= c 999))))
-(prove bounded-http-clean-no-crlf ((s bytes)) (and (< (bytes.index-of-byte (http.clean s) 13) 0) (< (bytes.index-of-byte (http.clean s) 10) 0)))
+(prove http-clean-no-crlf ((s bytes)) (and (< (bytes.index-of-byte (http.clean s) 13) 0) (< (bytes.index-of-byte (http.clean s) 10) 0)))
 (prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))

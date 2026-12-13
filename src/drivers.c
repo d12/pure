@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
             char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
             printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
+        if (pcx_hits) fprintf(stderr, "%llu verdicts reused from the proof cache\n", (unsigned long long)pcx_hits);
         return bad != 0;
     } else if (!strcmp(argv[1], "migrate")) { /* src/migrate.c, docs/tables.md */
         const char *dbdir = NULL; int check = 0;
