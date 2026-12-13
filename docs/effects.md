@@ -1,6 +1,6 @@
 # Outgoing calls through contracts
 
-Status: the core is implemented. The `contract` form is checked by the compiler. `pure serve` runs flow handlers and makes their HTTP calls, molding each response into the contract's outcome sum and logging nonconforming responses as Pure fixtures. Tests, selection and proofs need no new machinery. `examples/effects.pure` is a document service that keeps its files in a fake S3-like store (`examples/objstore.pure`), and `examples/effects.edits` walks through edits to it. Sections marked *designed* are not built yet.
+Status: the core is implemented, including non-blocking calls, keep-alive pools, an in-tree TLS 1.3 client and AWS SigV4 / OAuth 2 signing. The `contract` form is checked by the compiler. `pure serve` runs flow handlers and makes their HTTP calls, molding each response into the contract's outcome sum and logging nonconforming responses as Pure fixtures. Tests, selection and proofs need no new machinery. `examples/effects.pure` is a document service that keeps its files in a fake S3-like store (`examples/objstore.pure`), and `examples/effects.edits` walks through edits to it. Sections marked *designed* are not built yet.
 
 ## The problem
 
@@ -44,7 +44,7 @@ Example, from `examples/effects.pure`:
 (contract store.put store.req store.put-out store.put-mold)
 ```
 
-A Gmail send would be another contract. Because a send is not idempotent, its outcome sum separates "certainly not sent" from "may have been sent":
+The Gmail send contract (`lib/gmail.pure`, below) is a send that is not idempotent, so its outcome sum separates "certainly not sent" from "may have been sent". Its first sketch:
 
 ```
 (sum gmail.send-out (sent (id bytes)) (rejected (reason bytes)) (rate-limited) (auth-expired)
@@ -158,20 +158,61 @@ Two encoding limits surfaced. A call to a zero-argument function (`(max-attempts
 
 `src/http.c`, flow section. For each step, the runtime calls the step's production code. If the result is a contract variant, the runtime builds the HTTP/1.1 request from the request record (CR and LF in values are replaced, so a field cannot inject a header), connects with the timeout, sends, reads to EOF (`connection: close`), checks `content-length`, fills the raw record in the arena, calls the mold's code, logs a `nonconforming` result, and builds the next event. Everything is in the request's arena, so a flow allocates nothing that outlives the request, as before. A trap anywhere in a flow answers 500 and commits nothing.
 
-The call is blocking: while a flow waits on S3, its worker serves no one else. Measured on the sandbox Xeon (4 vCPUs, one worker each, `build/http_load PORT PATH 16 5`, everything on the same machine):
+### Non-blocking calls, connection pools and TLS
+
+Calls do not block (`src/client.c`). A flow that returns a call **parks**: the call's connection joins the worker's epoll loop and the worker serves other requests until the response arrives. The flow's state, request and outcome are values in its own slice of the arena (256 slices per worker), so parking copies nothing. A connection whose flow is parked holds its later pipelined requests until the flow answers, so responses stay in order; with all 256 slices in use a worker answers 503. Connections are kept alive and pooled per endpoint (idle ones are dropped after 4 s or when the server closes them). A pooled connection the server had already closed is replayed once on a fresh one for idempotent methods (GET, HEAD, PUT, DELETE), only when no response byte arrived; a POST on such a connection reports transport 3, because it may have been processed. Responses are framed by content-length, chunked encoding or EOF; 1xx interim responses are skipped. Timeouts are per call (`timeout-ms`): transport 1 if no request byte had been sent (still connecting or in the TLS handshake), else 2.
+
+`--endpoint NAME=https://HOST[:PORT]` makes the endpoint TLS (`NAME=HOST:PORT` and `http://` stay plain). The TLS 1.3 client is in-tree (`src/tls.c` over `src/crypto.c`), with no dependency, in keeping with the rest of the toolchain: SHA-256/384/512, HMAC, HKDF, AES-128-GCM in the hardware AES unit (AES-NI, or the Armv8 crypto extension that Graviton and M2 have) with GHASH by PCLMUL on x86 and constant-time integer multiplies elsewhere, X25519 key exchange, and certificate verification (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256 and P-384) to a PEM trust store (`--ca FILE`, else `$SSL_CERT_FILE`, else the system bundle), with the host name checked against subjectAltName and every certificate's validity against the clock. It speaks only TLS 1.3 with `TLS_AES_128_GCM_SHA256`, the suite every TLS 1.3 server must offer; S3 serves TLS 1.3 on every endpoint and Google APIs do too. Choosing this over vendoring BearSSL or linking OpenSSL: about 600 dense lines that one can audit end to end, nothing a server can negotiate down, and the engine does no I/O (bytes in, bytes out), so the same code drives the epoll client and the blocking one. `make tls-check` checks it against published vectors (FIPS 180, RFC 4231, RFC 5869, the GCM specification, RFC 7748, the S3 SigV4 example) and `tests/tls-interop.sh` against OpenSSL 3.5 servers with RSA-2048, RSA-4096, ECDSA P-256 and P-384 chains, and that it refuses a wrong host name, an untrusted root and an expired certificate. It also completes handshakes through the sandbox's egress proxy (a different TLS stack).
+
+Not supported: TLS 1.2-only servers, a server that insists on a key exchange group other than X25519 (a HelloRetryRequest fails the handshake as transport 1, since nothing was sent), client certificates, session resumption, revocation checks and name constraints.
+
+### Signing
+
+`--sign NAME=aws4:REGION:SERVICE` signs every call to endpoint NAME with AWS Signature Version 4 (`src/sign.c`), from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. `--sign NAME=bearer:ENVVAR` sends a fixed bearer token, and `--sign NAME=oauth2:TOKEN_URL` refreshes an OAuth 2 access token (Google's is `https://oauth2.googleapis.com/token`) from `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` and `OAUTH_REFRESH_TOKEN`, a minute before it expires. The refresh is a blocking call, at most about once an hour per worker.
+
+This reverses the earlier plan to sign in Pure. A signature needs the secret key and the current time, and neither may become a value: a key that is a value can reach a response, a logged fixture or a test, and a clock that is a value breaks the rule that a test is a function of the code it ran. Credentials are deployment configuration, like addresses, so the same program and the same tests run against a fake and against AWS. The program writes the path and query percent-encoded, as on the wire; the signer signs the headers it sends.
+
+### Measurements
+
+Sandbox Xeon, one worker per server, `build/http_load PORT /docs/a.txt 16 4`, everything on the same machine:
 
 | path | req/s | p50 | p99 |
 |---|---:|---:|---:|
-| `GET /docs/a.txt` through the flow (one outgoing call, new TCP connection per call) | 10,900 | 1.31 ms | 3.45 ms |
-| the same object straight from `objstore.pure` | 66,200 | 0.22 ms | 0.48 ms |
-| `GET /nope` on the flow server (a flow that makes no call) | 68,600 | 0.21 ms | 0.46 ms |
+| `GET /docs/a.txt` through the flow (one call, pooled keep-alive connection) | 44,800 | 0.34 ms | 0.64 ms |
+| the same, before this change (blocking call, new connection each time) | 10,900 | 1.31 ms | 3.45 ms |
+| the same object straight from `objstore.pure` | 74,300 | 0.20 ms | 0.46 ms |
 
-So running a handler as a flow costs nothing measurable when it makes no call. The outgoing call costs a connection setup and a blocked worker. *Designed:* park the flow in the epoll loop while its call is in flight. The state is a value, so parking it is free. Add pooled keep-alive connections per endpoint, and TLS. Real S3 and Gmail need TLS and request signing. Signing is pure (HMAC over the request), so it belongs in a Pure library behind the contract, with only the key supplied as configuration.
+Eight concurrent calls to an object the stand-in answers after 2 s, through one worker with a 2,000 ms `timeout-ms`, all time out together at 2.00 s (504), and a request for another document made meanwhile is answered in 46 ms (a new TLS connection, since the pooled one is busy). `tls-check` measures AES-128-GCM at 590 MB/s and X25519 at 95 µs on the Xeon (46 MB/s and 430 µs under qemu ARM64, which emulates the crypto instructions). A handshake with RSA-2048 verification takes about 2 ms.
+
+## Real services: S3 and Gmail
+
+Two contract libraries in Pure, and a service over both. The runtime does TLS and signing; the libraries do everything that is specific to the service, as ordinary code with tests and proofs.
+
+- **`lib/codec.pure`**: percent-encoding (RFC 3986), base64url, and readers for the shapes the services answer with (`codec.json-str` gets the n-th `"key": "..."`, `codec.xml-text` the text of a tag). They are readers, not validating parsers: a mold that finds no field answers `nonconforming`, so a malformed answer is still an outcome.
+- **`lib/s3.pure`**: `s3.put`, `s3.get` and `s3.delete`, with outcomes by what the program must do: `stored (etag)` / `found (body etag)` / `missing` / `deleted`; `exists` (412, from `s3.create-req`, which sends `If-None-Match: *` so a retried create cannot overwrite a newer write); `throttled` (503 SlowDown, 429); `server-error` (500, 503 ServiceUnavailable); `denied (code)` (403 with S3's error code); `wrong-region` (301, or 400 AuthorizationHeaderMalformed); `no-bucket`; `unreachable (transport)`; `nonconforming`. A 404 that names neither NoSuchKey nor NoSuchBucket is nonconforming. Requests take a path: `s3.path` percent-encodes any key, and `s3.plain-path` is for keys the program checked with `s3.plain-key`, which keeps the flow inside the proof fragment (the encoder loops inside a `bytes` body, which proofs cannot yet see into).
+- **`lib/gmail.pure`**: `gmail.send` (`sent (id)`, `rejected (status reason)`, `rate-limited` (429, or 403 rateLimitExceeded / userRateLimitExceeded), `auth-expired`, `not-sent (transport)` for transport 1, `maybe-sent (transport status)` for transport 2 or 3 or any 5xx, `nonconforming`) and `gmail.list` (`listed (ids (arr bytes)) (next bytes)`, ...). `gmail.message` builds the RFC 5322 text with CR and LF replaced in the recipient and subject, so no argument can add a header such as `Bcc:`.
+- **`examples/receipts.pure`**: `PUT /receipts/NAME` creates the object only if absent and then mails a notification; `GET` and `DELETE` read and remove it; `GET /inbox/WORD` lists sent messages. A send is retried only when it certainly did not leave (`not-sent`, `rate-limited`), never after `maybe-sent`.
+
+Proofs, for every state and every outcome either service can produce (sandbox Xeon; the own solver answers the flow claims, Z3 the mold claims it leaves unknown):
+
+| claim | meaning | time |
+|---|---|---:|
+| `notify-only-after-stored` | mail is sent only after S3 confirmed the receipt is stored | 1 ms |
+| `maybe-sent-never-resent` | a message that may have gone out is never sent again | 0.2 ms |
+| `sends-bounded` | every resend raises the attempt, none happens at attempt 3 or later | 14 ms |
+| `put-never-500`, `send-never-500`, `get-never-500` | no answer from S3 or Gmail makes the service answer 500 | 1–6 ms |
+| `s3-5xx-never-found`, `s3-200-get-found`, `s3-transport-unreachable` | mold properties over every raw response | 0.06–0.8 s |
+| `gmail-5xx-maybe-sent`, `gmail-timeout-maybe-sent`, `gmail-no-response-not-sent` | the send mold keeps "not sent" and "may have been sent" apart for every body | 0.08–1.1 s |
+| `gmail-clean-no-newline` | no byte of a cleaned header value is CR or LF | 1 ms |
+| `wrong-not-sent-is-final` | deliberately false (a certain failure is retried); refuted | 6 ms |
+
+`tests/services.sh` runs the service live against `tests/fakes.py`, HTTPS stand-ins for S3, Gmail and Google's token endpoint behind a private CA (no account or credential is involved). The S3 stand-in checks every SigV4 signature with botocore, an independent implementation, and the payload hash, as S3 does; it answers GETs with chunked bodies and has keys that throttle, time out, reset or answer 418. The run covers create, read, 409 on a second create, a throttle retried, a nonconforming answer logged as a fixture, a reset connection, delete, a Gmail send through a refreshed OAuth token, a listing, a revoked token (202, the receipt stored), and backups shipped to and fetched from the S3 stand-in (`docs/backup.md`). Nothing here has been run against AWS or Google themselves: that needs an account and is the first thing to do with real credentials (TLS interop with the real endpoints was checked only through the sandbox's re-terminating proxy).
 
 ## Limits and next steps
 
-- **No TLS and no connection reuse**, and the call blocks its worker (above).
-- **Endpoints are IPv4 `HOST:PORT`.** The path is the request record's, so a base path prefix is the program's job.
+- **Endpoints are IPv4.** They are resolved at startup and again at most once a minute when a new connection is opened (a blocking lookup). The path is the request record's, so a base path prefix is the program's job.
+- **AWS keys** come from the environment or the EC2 instance role (IMDSv2, refreshed before expiry; blocking, a few times a day).
+- **No backoff delay between retries** yet (`delay-ms` is designed): a flow retrying a throttle retries at once.
 - **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable flows or flow-with-database yet** (designed above).
 - **Refuting claims over sum or record parameters with bytes fields** needs the own solver's array support, because Z3 answers `unknown` there.
 - **Only HTTP.** Other protocols (SMTP, a queue) would be the same shape: a request record, a raw record bound by field name, and a mold, with a different transport in the runtime.

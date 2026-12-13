@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -31,8 +31,8 @@ int main(int argc, char **argv) {
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
-        z3_start(); int bad = 0;
-        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE) continue;
+        z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */
+        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && strncmp(sym_name[d->sym], only, strlen(only)))) continue;
             char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
             printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
@@ -45,14 +45,20 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "serve")) {
         if (argc < 4) usage(); int port = 8080, workers = 1; const char *dbdir = NULL;
         for (int i = 4; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--workers")) workers = atoi(argv[i + 1]);
-            else if (!strcmp(argv[i], "--endpoint") && fl_nend < 64) fl_end[fl_nend++] = argv[i + 1]; else if (!strcmp(argv[i], "--max-steps")) fl_max = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--db")) dbdir = argv[i + 1]; else if (!strcmp(argv[i], "--health")) { srv_health = argv[i + 1]; srv_healthn = strlen(srv_health); }
+            else if (!strcmp(argv[i], "--endpoint") && fl_nend < 64) fl_end[fl_nend++] = argv[i + 1]; else if (!strcmp(argv[i], "--sign") && fl_nsign < 64) fl_sign[fl_nsign++] = argv[i + 1]; else if (!strcmp(argv[i], "--ca")) snprintf(cl_ca, sizeof cl_ca, "%s", argv[i + 1]); else if (!strcmp(argv[i], "--max-steps")) fl_max = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--db")) dbdir = argv[i + 1]; else if (!strcmp(argv[i], "--health")) { srv_health = argv[i + 1]; srv_healthn = strlen(srv_health); }
             else if (!strcmp(argv[i], "--violations")) { if (!(fl_vlog = fopen(argv[i + 1], "a"))) die("cannot open %s", argv[i + 1]); } else usage(); }
         return serve(argv[3], port, workers < 1 ? 1 : workers, dbdir);
     } else if (!strcmp(argv[1], "build")) {
+#if defined(__APPLE__)
+        int target = T_MACOS;
+#else
+        int target = T_LINUX;
+#endif
         if (argc < 6 || strcmp(argv[4], "-o")) usage();
+        if (argc >= 8 && !strcmp(argv[6], "--target")) { if (!strcmp(argv[7], "linux")) target = T_LINUX; else if (!strcmp(argv[7], "macos")) target = T_MACOS; else usage(); }
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
-        int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code);
-        fprintf(stderr, "%s: static ARM64 Linux ELF, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], size, code, nfn, (now() - t1) * 1e3);
+        int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code, target);
+        fprintf(stderr, "%s: %s, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], target == T_MACOS ? "ARM64 macOS Mach-O (ad-hoc signed)" : "static ARM64 Linux ELF", size, code, nfn, (now() - t1) * 1e3);
     } else usage();
     return 0;
 }

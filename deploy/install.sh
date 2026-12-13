@@ -9,6 +9,6 @@ install -m 0755 "$here/../build/pure-a64" /usr/local/bin/pure
 install -d -o root -g root -m 0755 /srv/pure/app
 install -m 0644 "$APP_DIR"/*.pure /srv/pure/app/
 install -d -o pure -g pure -m 0750 /var/lib/pure /var/lib/pure/backups /var/cache/pure
-install -m 0644 "$here/pure.service" "$here/pure-backup.service" "$here/pure-backup.timer" /etc/systemd/system/
+install -m 0644 "$here/pure.service" "$here/pure-backup.service" "$here/pure-backup-ship.service" "$here/pure-backup.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now pure.service pure-backup.timer
