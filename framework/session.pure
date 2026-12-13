@@ -96,7 +96,7 @@
 (def session-cookie () bytes (session.encode "s" (session-t)))
 (def session-live ((f session.found)) bytes (case session.found f (none () "-") (live (s) (session.data s))))
 (def session-auth ((a session.auth)) bytes (case session.auth a (anon () "anon") (user (s) (session.data s)) (forbidden () "403")))
-(def session-req ((m bytes) (h bytes) (body bytes)) http.request (new http.request m "/x" "" h body 1000 ""))
+(def session-req ((m bytes) (h bytes) (body bytes)) http.request (new http.request m "/x" "" h body 1000 "" ""))
 (test session-roundtrip (bytes.eq (session-live (session.decode "s" (session-cookie) 4999)) "uid=7"))
 (test session-expired (bytes.eq (session-live (session.decode "s" (session-cookie) 5000)) "-"))
 (test session-other-name (bytes.eq (session-live (session.decode "t" (session-cookie) 1000)) "-")) ; a value moved to another cookie fails

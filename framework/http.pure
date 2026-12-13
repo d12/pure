@@ -12,24 +12,31 @@
 ; Run with `pure serve lib/bytes.pure framework/http.pure APP.pure main --frame http.framer --trap http.trap`.
 
 ; What the host passes the entry, bound by field name: the bytes buffered on the connection, the wall clock
-; (ms since the epoch) and 32 fresh random bytes.  Clock and entropy are inputs, so handlers stay pure.
-(rec http.in (in bytes) (now int) (entropy bytes))
-(def http.input ((b bytes)) http.in (new http.in b 0 "")) ; for tests
-; A request: the request line split up, the raw header block ("name: value\r\n" lines), the body, and the
-; host's clock and entropy.  Headers are read with (http.header req "content-type"), case-insensitively.
-(rec http.request (method bytes) (path bytes) (query bytes) (headers bytes) (body bytes) (now int) (entropy bytes))
+; (ms since the epoch), 32 fresh random bytes, and the reference to a spooled body (src/blob.c), "" if none.
+; Clock and entropy are inputs, so handlers stay pure.
+(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes))
+(def http.input ((b bytes)) http.in (new http.in b 0 "" "")) ; for tests
+; A request: the request line split up, the raw header block ("name: value\r\n" lines), the body, the host's
+; clock and entropy, and blob: a body over http.inline-max is not in `body` (which is then "") but spooled to a
+; blob file as it arrived, and blob is its reference (lib/blob.pure); "" otherwise.  (http.body-ref r) is the
+; body as a blob either way.  Headers are read with (http.header req "content-type"), case-insensitively.
+(rec http.request (method bytes) (path bytes) (query bytes) (headers bytes) (body bytes) (now int) (entropy bytes) (blob bytes))
 ; A response: status, extra header lines (built with http.with-header) and the body.
 (rec http.response (status int) (headers bytes) (body bytes))
 (rec http.tx (db db) (res http.response)) ; a handler's database transaction: the new db and the response
 ; What the host binds by field name (docs/architecture.md, "The host").  The framer: the first `len` bytes are
-; one whole request; when len <= 0, send `out`, and wait for `need` bytes unless `close`.  The entry: send `out`,
-; then close if `close`; a db entry also returns the database to commit.
-(rec http.framing (len int) (need int) (close int) (out bytes))
+; one whole request; when len <= 0, send `out`, and wait for `need` bytes unless `close`.  When spool > 0, the
+; first `len` bytes are the head and the next `spool` bytes its body, which the host writes to a blob file as it
+; arrives (sending `out` first: 100 Continue) and passes as the input's `blob`.  The entry: send `out`, then
+; close if `close`; a db entry also returns the database to commit.
+(rec http.framing (len int) (need int) (close int) (out bytes) (spool int))
 (rec http.out (out bytes) (close int))
 (rec http.dbout (db db) (out bytes))
 
 (def http.max-head () 65536)    ; request line and headers
-(def http.max-body () 16777216) ; content-length
+(def http.max-body () 16777216) ; content-length of a body held in memory
+(def http.inline-max () 1048576)  ; a longer body is spooled to a blob, never buffered whole
+(def http.max-spool () 4294967296) ; and at most this long (pure serve refuses more than its --max-spool, default 4 GiB)
 
 ; ---- framing: how long is the first request in the buffer?
 (def http.head-end ((in bytes)) (bytes.find in "\r\n\r\n")) ; index of the blank line, or -1
@@ -39,26 +46,29 @@
 (def http.head-block ((in bytes)) bytes ; the header lines, each ending in \r\n ("" when there are none)
   (bytes.slice in (+ (http.line-end in) 1) (+ (http.head-end in) 2)))
 (def http.lower (c) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+(def http.line-start ((h bytes) i) (or (== i 0) (== (bget h (- i 1) 0) 10)))
 (def http.name-at ((h bytes) i (name bytes)) ; does a line "name:" start at i?  name is lower case
   (and (or (== i 0) (== (bget h (- i 1) 0) 10))
     (and (== (bget h (+ i (len name)) 0) 58)
       (== 0 (while j 0 (len name) d 0 (== d 0) (!= (http.lower (bget h (+ i j) 0)) (bget name j 0)))))))
 (def http.header-in ((h bytes) (name bytes)) bytes ; the first header of that name, trimmed; "" if absent
-  (let at (while i 0 (len h) r -1 (< r 0) (if (http.name-at h i name) (+ (+ i (len name)) 1) -1))
+  (let at (while i 0 (len h) r -1 (< r 0) (if (http.line-start h i) (if (http.name-at h i name) (+ (+ i (len name)) 1) -1) -1))
     (if (< at 0) ""
       (let nl (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 10) i -1))
         (bytes.trim (bytes.slice h at (if (< nl 0) (len h) nl)))))))
-(def http.digits ((s bytes)) ; a decimal content-length, -1 if not all digits, max-body + 1 if too large
+(def http.digits ((s bytes)) ; a decimal content-length, -1 if not all digits, more than max-spool if too large
   (if (== (len s) 0) -1
     (for i 0 (len s) n 0
       (let c (bget s i 0)
-        (if (< n 0) n (if (or (< c 48) (> c 57)) -1 (if (> n (http.max-body)) n (+ (* n 10) (- c 48)))))))))
+        (if (< n 0) n (if (or (< c 48) (> c 57)) -1 (if (> n (http.max-spool)) n (+ (* n 10) (- c 48)))))))))
 (def http.content-length ((h bytes)) ; 0 without the header, -1 if malformed
   (let v (http.header-in h "content-length") (if (and (== (len v) 0) (not (http.has-header h "content-length"))) 0 (http.digits v))))
 (def http.has-header ((h bytes) (name bytes))
-  (>= (while i 0 (len h) r -1 (< r 0) (if (http.name-at h i name) i -1)) 0))
+  (>= (while i 0 (len h) r -1 (< r 0) (if (http.line-start h i) (if (http.name-at h i name) i -1) -1)) 0))
 (def http.sp1 ((l bytes)) (bytes.index-of-byte l 32))
-(def http.sp2 ((l bytes)) (let a (http.sp1 l) (if (< a 0) -1 (let b (bytes.index-of-byte (bytes.slice l (+ a 1) (len l)) 32) (if (< b 0) -1 (+ (+ a 1) b))))))
+(def http.sp2 ((l bytes)) (http.sp2-after l (http.sp1 l)))
+(def http.sp2-after ((l bytes) a) ; the second space, given the first at a; -1 if either is missing
+  (if (< a 0) -1 (while i (+ a 1) (len l) r -1 (< r 0) (if (== (bget l i 0) 32) i -1))))
 ; > 0: the length of a complete first request.  0: incomplete.  -1: malformed (400).  -2: head or body too large (413).
 (def http.frame-bytes ((in bytes))
   (let e (http.head-end in)
@@ -71,25 +81,57 @@
 (def http.need ((in bytes)) ; bytes the host should buffer before calling again: the whole request once its head is in
   (let e (http.head-end in) (if (< e 0) 0 (let cl (http.content-length (http.head-block in)) (if (< cl 0) 0 (+ (+ e 4) cl))))))
 
-(def http.fail (status (body bytes)) http.framing (new http.framing 0 0 1 (http.render (http.text status body) 1)))
+; a body longer than inline-max (up to max-spool) is spooled: its content-length once the head is in, else 0
+(def http.spool-len ((in bytes))
+  (let e (http.head-end in)
+    (if (or (< e 0) (> e (http.max-head))) 0 (if (< (http.sp2 (http.req-line in)) 0) 0
+      (let cl (http.content-length (http.head-block in)) (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) cl 0))))))
+(def http.continue ((in bytes)) bytes (http.continue-h (http.head-block in)))
+(def http.continue-h ((h bytes)) bytes ; the interim reply a client that sent "expect: 100-continue" waits for
+  (if (bytes.starts-with (bytes.to-lower (http.header-in h "expect")) "100-continue") "HTTP/1.1 100 Continue\r\n\r\n" ""))
+(def http.fail (status (body bytes)) http.framing (new http.framing 0 0 1 (http.render (http.text status body) 1) 0))
+;
+; The framer runs on every request, so it finds the blank line, the request line, the header block and the
+; content-length once each and decides from them.  It answers exactly what http.framer-spec (the definition
+; from http.spool-len, http.frame-bytes and http.need) answers; the test http-framer-matches-spec checks that.
 (def http.framer ((x http.in)) http.framing ; --frame http.framer; after a request with connection: close, the host closes
-  (let in (. http.in in x) (let n (http.frame-bytes in)
-    (if (> n 0) (new http.framing n 0 (not (http.keep-alive in)) "")
-    (if (== n -1) (http.fail 400 "bad request\n") (if (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "")))))))
+  (let in (. http.in in x) (let e (http.head-end in)
+    (if (< e 0) (if (> (len in) (http.max-head)) (http.fail 413 "request too large\n") (new http.framing 0 0 0 "" 0))
+    (if (> e (http.max-head)) (http.fail 413 "request too large\n")
+    (let l (http.req-line in) (if (< (http.sp2 l) 0) (http.fail 400 "bad request\n")
+    (let h (bytes.slice in (+ (http.line-end in) 1) (+ e 2)) (let cl (http.content-length h)
+    (if (< cl 0) (http.fail 400 "bad request\n")
+    (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) (new http.framing (+ e 4) 0 (not (http.keep-alive-hl h l)) (http.continue-h h) cl)
+    (if (> cl (http.max-body)) (http.fail 413 "request too large\n")
+    (let t (+ (+ e 4) cl) (if (< (len in) t) (new http.framing 0 t 0 "" 0) (new http.framing t 0 (not (http.keep-alive-hl h l)) "" 0)))))))))))))))
+(def http.framer-spec ((x http.in)) http.framing ; the framer as first written: each question asked of the whole buffer
+  (let in (. http.in in x) (let sp (http.spool-len in)
+    (if (> sp 0) (new http.framing (+ (http.head-end in) 4) 0 (not (http.keep-alive in)) (http.continue in) sp)
+    (let n (http.frame-bytes in)
+    (if (> n 0) (new http.framing n 0 (not (http.keep-alive in)) "" 0)
+    (if (== n -1) (http.fail 400 "bad request\n") (if (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "" 0)))))))))
+(def http.framing-eq ((a http.framing) (b http.framing))
+  (and (and (== (. http.framing len a) (. http.framing len b)) (== (. http.framing need a) (. http.framing need b)))
+    (and (and (== (. http.framing close a) (. http.framing close b)) (== (. http.framing spool a) (. http.framing spool b))) (bytes.eq (. http.framing out a) (. http.framing out b)))))
+(def http.framer-agrees ((b bytes)) (http.framing-eq (http.framer (http.input b)) (http.framer-spec (http.input b))))
 
 ; ---- parsing a framed request: x holds exactly one whole request
 (def http.parse ((x http.in)) http.request
-  (let in (. http.in in x) (let n (len in) (let l (http.req-line in) (let a (http.sp1 l) (let b (http.sp2 l) (let e (http.head-end in)
+  (let in (. http.in in x) (let n (len in) (let le (http.line-end in) (let l (http.req-line in) (let a (http.sp1 l) (let b (http.sp2-after l a) (let e (http.head-end in)
     (let t (bytes.slice l (+ a 1) b) (let q (bytes.index-of-byte t 63)
       (new http.request (bytes.slice l 0 a)
         (if (< q 0) t (bytes.slice t 0 q)) (if (< q 0) "" (bytes.slice t (+ q 1) (len t)))
-        (http.head-block in) (bytes.slice in (+ e 4) n) (. http.in now x) (. http.in entropy x)))))))))))
+        (bytes.slice in (+ le 1) (+ e 2)) (bytes.slice in (+ e 4) n) (. http.in now x) (. http.in entropy x) (. http.in blob x))))))))))))
 (def http.header ((r http.request) (name bytes)) bytes (http.header-in (. http.request headers r) name))
-(def http.keep-alive ((in bytes)) ; HTTP/1.1 keeps the connection unless "connection: close"; 1.0 closes unless keep-alive
-  (let c (bytes.to-lower (http.header-in (http.head-block in) "connection")) (let l (http.req-line in)
+; the body as a blob reference: the spooled one, or the in-memory body made a blob (under pure serve, a durable file)
+(def http.body-ref ((r http.request)) bytes (if (> (len (. http.request blob r)) 0) (. http.request blob r) (blob-of (. http.request body r))))
+(def http.body-size ((r http.request)) (let b (. http.request blob r) (if (== (len b) 48) (max 0 (for i 0 8 n 0 (bor (shl n 8) (bget b (+ 40 i) 0)))) (len (. http.request body r)))))
+(def http.keep-alive ((in bytes)) (http.keep-alive-hl (http.head-block in) (http.req-line in)))
+(def http.keep-alive-hl ((h bytes) (l bytes)) ; HTTP/1.1 keeps the connection unless "connection: close"; 1.0 closes unless keep-alive
+  (let c (bytes.to-lower (http.header-in h "connection"))
     (if (bytes.starts-with c "close") 0
     (if (bytes.starts-with c "keep-alive") 1
-      (not (bytes.ends-with l "HTTP/1.0")))))))
+      (not (bytes.ends-with l "HTTP/1.0"))))))
 
 ; ---- responses
 (def http.status-code (s) (if (or (< s 100) (> s 999)) 500 s))
@@ -109,10 +151,22 @@
 (def http.json ((status int) (body bytes)) http.response (http.with-header (http.respond status body) "content-type" "application/json"))
 (def http.status ((r http.response)) (. http.response status r))
 (def http.body ((r http.response)) bytes (. http.response body r))
+; conditional GET (Rails' fresh_when): the validator is a hash of the body, so it changes exactly when the body does,
+; whatever the body was computed from.  inm: the request's if-none-match.  A 200 gets its etag; if inm names it, the
+; answer is 304 with no body (the client's copy is current).  The body is still computed: this saves bytes on the
+; wire, and (cached ...) is what saves the work (docs/caching.md).
+(test http-fresh (let r (http.text 200 "hi") (let e (http.etag "hi")
+  (and (bytes.contains (http.render (http.fresh "" r) 0) e) (bytes.starts-with (http.render (http.fresh (bytes.concat "W/" e) r) 0) "HTTP/1.1 304 Not Modified\r\ncontent-type")))))
+(def http.etag ((body bytes)) bytes (http.cat3 "\"" (bytes.hex (bytes.slice (blake3 body) 0 16)) "\""))
+(def http.fresh ((inm bytes) (r http.response)) http.response
+  (if (!= (. http.response status r) 200) r
+    (let e (http.etag (. http.response body r))
+      (if (bytes.contains inm e) (http.with-header (new http.response 304 (. http.response headers r) "") "etag" e) (http.with-header r "etag" e)))))
 (def http.render ((r http.response) close) bytes
   (let s (http.status-code (. http.response status r)) (let b (. http.response body r)
-    (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\ncontent-length: "))
-      (http.cat3 (bytes.format-int (len b)) "\r\n" (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
+    (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\n"))
+      (bytes.concat (if (== s 304) "" (http.cat3 "content-length: " (bytes.format-int (len b)) "\r\n")) ; a 304 has no body, nor a length claiming one
+        (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
       (bytes.concat "\r\n" b)))))
 
 ;
@@ -148,6 +202,12 @@
 (test http-need (== (http.need "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\npi") 43))
 (test http-frame-bad (and (== (http.frame-bytes "GARBAGE\r\n\r\n") -1) (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 4x\r\n\r\n") -1)))
 (test http-frame-big (and (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n") -2) (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n") -2)))
+(test http-framer-spools (let f (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 5000000\r\nexpect: 100-continue\r\n\r\nabc"))
+  (and (and (== (. http.framing len f) 66) (== (. http.framing spool f) 5000000)) (bytes.eq (. http.framing out f) "HTTP/1.1 100 Continue\r\n\r\n"))))
+(test http-framer-small-inline (let f (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc")) (and (== (. http.framing len f) 41) (== (. http.framing spool f) 0))))
+(test http-framer-too-big (bytes.starts-with (. http.framing out (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 4294967297\r\n\r\n"))) "HTTP/1.1 413 "))
+(test http-body-ref (let r (http.parse (http.input "POST /e HTTP/1.1\r\ncontent-length: 4\r\n\r\nping")) (and (bytes.eq (blob-read (http.body-ref r) 0 10) "ping") (== (http.body-size r) 4))))
+(test http-framer-matches-spec (and (and (and (and (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n")) (and (http.framer-agrees "") (and (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\nping") (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\npi")))) (and (and (http.framer-agrees "GARBAGE\r\n\r\n") (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 4x\r\n\r\n") (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n"))) (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n") (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 5000000\r\nexpect: 100-continue\r\n\r\nabc") (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 4294967297\r\n\r\n"))))) (and (and (and (http.framer-agrees "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.0\r\n\r\n") (http.framer-agrees "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"))) (and (http.framer-agrees "GET / HTTP/1.1\r\nconnection: close\r\nx-a: 1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\r\nx-content-length: 5\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\ncontent-length:\r\n\r\n")))) (and (and (http.framer-agrees "GET /x\r\n\r\n") (and (http.framer-agrees "\r\n\r\n") (http.framer-agrees "GET  HTTP/1.1\r\n\r\n"))) (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 1048577\r\nconnection: close\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\n\n") (http.framer-agrees "GET / HTTP/1.1\nhost: a\r\n\r\nxyz")))))))
 (test http-frame-pipelined (== (http.frame-bytes "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n") 19))
 (test http-parse
   (let r (http.parse (http.input "GET /users/7?x=1&q=2 HTTP/1.1
