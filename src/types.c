@@ -3,7 +3,18 @@
  * its callees' signatures only, so an edit re-checks the definition and its
  * direct callers (put_def does both). Types never reach codegen. */
 static const char *terr; static char terr_buf[512];
-static int *tc_lty;
+static int *tc_lty, tc_sym;
+/* Sealed fields: a field whose name starts with '_' can be read, and its record built with new, only by
+ * definitions in the record's module (the record's name up to its first '.', followed by '.').  So a module
+ * such as html can promise that every value of its type came from its own constructors (escaped text). */
+static int tc_sealed_ok(int rs) {
+    const char *r = sym_name[rs], *d = sym_name[tc_sym], *dot = strchr(r, '.'); size_t m = dot ? (size_t)(dot - r) : strlen(r);
+    return !strncmp(r, d, m) && d[m] == '.';
+}
+static int tc_seal_err(int rs, const char *what) {
+    const char *r = sym_name[rs], *dot = strchr(r, '.'); int m = dot ? (int)(dot - r) : (int)strlen(r);
+    snprintf(terr_buf, sizeof terr_buf, "%s has sealed fields; only %.*s.* definitions may %s", r, m, r, what); terr = terr_buf; return -1;
+}
 static int ty_str(char *b, int n, int t) { /* a type as source text, for error messages */
     int k = tkind[t]; if (k != 2) return snprintf(b, n, "%s", k == 0 ? "int" : k == 1 ? "bytes" : k == 4 ? "db" : sym_name[telem[t]]);
     int m = snprintf(b, n, "(arr "); m += ty_str(b + m, n > m ? n - m : 0, telem[t]); return m + snprintf(b + m, n > m ? n - m : 0, ")");
@@ -44,6 +55,7 @@ static int tc(Node *e) {
             for (int i = 1; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->vfty[v][i - 1]) { terr = "variant field type mismatch"; return -1; } }
             t = rec_of(e->a); break; }
     { Def *r = defs[e->a]; if (r->nv) { terr = "new takes a record; sums use make"; return -1; }
+        for (int i = 0; i < r->nf; i++) if (sym_name[r->fname[i]][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "build it");
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { terr = "field value type mismatch"; return -1; } }
         t = rec_of(e->a); break; }
     case K_FIELD: { Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { terr = "field access on a value of another type"; return -1; }
@@ -53,7 +65,8 @@ static int tc(Node *e) {
             e->op = 2; e->ix = 1 + e->aux; e->ty = 0; t = r->vfty[v][e->aux]; break; }
         if (r->nv) { terr = "a sum's fields are read with case"; return -1; }
         e->ix = -1; for (int i = 0; i < r->nf; i++) if (r->fname[i] == (int)e->v) e->ix = i;
-        if (e->ix < 0) { terr = "no such field"; return -1; } t = r->fty[e->ix]; break; }
+        if (e->ix < 0) { terr = "no such field"; return -1; }
+        if (sym_name[(int)e->v][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "read its sealed fields"); t = r->fty[e->ix]; break; }
     case K_ARR: case K_BYTES: WANT(0, T_INT, "length must be an int"); tc_lty[e->a] = T_INT; if (SUB(1) < 0) return -1;
         if (e->k == K_BYTES && a != T_INT) { terr = "bytes elements must be ints"; return -1; }
         t = e->k == K_ARR ? arr_of(a) : T_BYTES; break;
@@ -87,7 +100,7 @@ static int typecheck(Def *d) {
     for (int i = 0; i < d->np; i++) if (!type_ok(d->pty[i])) return 0;
     if (!type_ok(d->rty)) return 0;
     if (!d->lty) d->lty = xcalloc(d->nloc + 1, sizeof(int));
-    tc_lty = d->lty; for (int i = 0; i < d->np; i++) tc_lty[i] = d->pty[i];
+    tc_lty = d->lty; tc_sym = d->sym; for (int i = 0; i < d->np; i++) tc_lty[i] = d->pty[i];
     int t = tc(d->body); if (t < 0) return 0;
     if (t != d->rty) { terr = d->kind == D_FN ? "body type differs from the declared result type" : "tests and proofs must be ints"; return 0; }
     return 1;
