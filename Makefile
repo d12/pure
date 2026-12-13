@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
+.PHONY: all test prove check arm64 macos blake3-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
 
 all: $(PURE)
 
@@ -40,6 +40,13 @@ check: test prove
 arm64:
 	@mkdir -p build
 	$(A64CC) $(CFLAGS) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -o build/pure-a64 src/pure.c
+
+# macOS (Apple silicon) from Linux: zig cc carries the Darwin headers and libSystem stubs, so this compiles
+# and links the real port (src/os.c, the MAP_JIT path) without a Mac.  It cannot run here: docs/macos.md.
+ZIG ?= zig
+macos:
+	@mkdir -p build
+	$(ZIG) cc -target aarch64-macos -O2 -w -Werror=implicit-function-declaration -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-macos src/pure.c
 
 # src/blake3.c against the official test vectors.
 blake3-check:

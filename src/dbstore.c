@@ -71,7 +71,7 @@ static u8 *dbs_slot[2]; static u64 dbs_slotn, dbs_mygen, dbs_mydrop; static char
 static u64 dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
 static u64 dbs_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (u64)t.tv_sec * 1000000000ULL + t.tv_nsec; }
 static void dbs_pwrite_fd(int fd, const void *p, size_t n, u64 off) { const u8 *q = p; while (n) { ssize_t w = pwrite(fd, q, n, off); if (w <= 0) die("database write failed"); q += w; n -= w; off += w; } }
-static void dbs_fsync(void) { double t0 = now(); if (fdatasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; }
+static void dbs_fsync(void) { double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; }
 static void dbs_path(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", dbs_dir, name); }
 static void dbs_syncdir(void) { int d = open(dbs_dir, O_RDONLY); if (d >= 0) { fsync(d); close(d); } }
 /* finish the record that starts at the beginning of b (header space reserved) and append it to l */
@@ -84,7 +84,7 @@ static u64 dbs_append_to(DbLog *l, Buf *b, int kind, u64 seq, u64 aux, u64 time)
 /* the log is extended ahead of its end in 64 MB steps, so an append writes inside the file and its fdatasync
  * need not commit a size change (75 -> 42 us per sync on the sandbox's ext4); recovery stops at the zeros */
 static void dbs_prealloc(u64 need) { if (need <= dbs->alloc) return; u64 a = (need + (64UL << 20)) & ~((1UL << 20) - 1);
-    if (!fallocate(dbsf.fd, 0, dbs->alloc, a - dbs->alloc)) dbs->alloc = a; else dbs->alloc = ~0ULL; /* no fallocate here: plain appends */ }
+    if (!os_prealloc(dbsf.fd, dbs->alloc, a - dbs->alloc)) dbs->alloc = a; else dbs->alloc = ~0ULL; /* no fallocate here: plain appends */ }
 static u64 dbs_append(Buf *b, int kind, u64 seq, u64 aux) { dbs_prealloc(dbs->end + b->n + 8); DbLog l = { dbsf.fd, dbs->end, dbs->prev }; u64 at = dbs_append_to(&l, b, kind, seq, aux, dbs_now()); dbs->prev = l.prev; __atomic_store_n(&dbs->end, l.end, __ATOMIC_RELEASE); return at; } /* a compaction reads up to end without the lock */
 static void dbs_super(int fd, u64 seq, u64 ckpt, u64 n, u64 live) { DbSuper s = { { 0, 0 }, DBS_SUPM, seq, ckpt, n, { live, 0 } }; /* live: the size of the last compacted file */ s.hash = hbytes((u8 *)&s + 16, sizeof s - 16); dbs_pwrite_fd(fd, &s, sizeof s, 1024 + 64 * (n % 2)); }
 /* the record at off of the mapping at map if it is complete, intact and follows prev */
@@ -208,7 +208,7 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
     DbIt it; it_init(&it, root);
     for (; it.h; it_next(&it)) { DN *x = it.n[it.h - 1]; int i = it.i[it.h - 1]; cb_push(0, DK(x, i), em_blob(&m, DV(x, i)), 1); }
     u64 ro = cb_finish(); u64 at = dbs_append_to(&l, &b, REC_CKPT, seq, ro, dbs_now());
-    if (fdatasync(fd)) die("compaction fdatasync failed"); dbs_super(fd, seq, at, 1, l.end); if (fdatasync(fd)) die("compaction fdatasync failed");
+    if (os_datasync(fd)) die("compaction fdatasync failed"); dbs_super(fd, seq, at, 1, l.end); if (os_datasync(fd)) die("compaction fdatasync failed");
     u64 live = l.end, from = dbs->c_from, nops = 0; Buf w = { 0 };
     if (forked) { heap_base = NULL; heap_size = 1UL << 36; memset(&heap_local, 0, sizeof heap_local); hs = &heap_local; heap_map(0); }
     u64 nmn = dbs_slotn; u8 *nm = MAP_FAILED; for (; nmn >= 2 * l.end + (1UL << 30) && (nm = mmap(NULL, nmn, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED; nmn >>= 1) {}
@@ -223,7 +223,7 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
             Em c = { &l, &b, seq, 1, nm, nmn }; u64 r2; em_tree(&c, t, &r2); db_release(t); t = r2 ? (i64)(nm + r2) : 0; ro = r2; since = 0; }
     }
     if (since) { Em c = { &l, &b, seq, 1, nm, nmn }; u64 r2; em_tree(&c, t, &r2); db_release(t); ro = r2; }
-    if (fdatasync(fd)) die("compaction fdatasync failed"); munmap(nm, nmn); close(fd); free(b.p); free(w.p);
+    if (os_datasync(fd)) die("compaction fdatasync failed"); munmap(nm, nmn); close(fd); free(b.p); free(w.p);
     dbs->c_from = from; dbs->c_seq = seq; dbs->c_root = ro; dbs->c_end = l.end; dbs->c_prev = l.prev; dbs->c_live = live; dbs->c_secs = now() - t0;
     __atomic_store_n(&dbs->cstate, 2, __ATOMIC_RELEASE);
 }
@@ -248,7 +248,7 @@ static void dbs_switch(void) {
         off += n; }
     free(w.p);
     if (seq != dbs->seq) die("compaction: replayed to commit %llu, not %llu", (unsigned long long)seq, (unsigned long long)dbs->seq);
-    if (fdatasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
+    if (os_datasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
     if (flock(fd, LOCK_EX | LOCK_NB)) die("cannot lock the compacted database");
     close(dbsf.fd); dbsf.fd = fd; dbsf.map = b; dbs_mygen = g;
     dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->live = dbs->c_live; dbs->compactions++;
@@ -307,7 +307,7 @@ static void dbs_sync(u64 need) {
     pthread_mutex_lock(&dbs->synclock);
     if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE);
         dbs_maps(__atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE)); /* a record up to t in a newer file implies that file's generation is visible; older records were synced by the switch */
-        double t0 = now(); if (fdatasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t, __ATOMIC_RELEASE); }
+        double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&dbs->synclock);
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked
@@ -345,7 +345,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     if (writable) for (int i = 0; flock(dbsf.fd, LOCK_EX | LOCK_NB); i++) { /* after kill -9 the dying workers hold it while they unmap: wait up to 10 s */
         if (i == 200) die("database %s is in use by another process", path); usleep(50000); }
     struct stat st; fstat(dbsf.fd, &st); u64 size = st.st_size;
-    if (!size && writable) { u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(dbsf.fd, h, DBS_HDR, 0); if (fdatasync(dbsf.fd)) die("cannot write %s", path);
+    if (!size && writable) { u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(dbsf.fd, h, DBS_HDR, 0); if (os_datasync(dbsf.fd)) die("cannot write %s", path);
         int dfd = open(dir, O_RDONLY); if (dfd >= 0) { fsync(dfd); close(dfd); } size = DBS_HDR; }
     if (size < DBS_HDR) die("%s: not a database", path);
     /* two ranges reserved before any fork: generation g of the file lives at range g % 2 in every worker */
@@ -370,7 +370,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
         prev = r->hash; }
     if (off < size && !at_seq) { u64 z = off; while (z < size && z < off + 4096 && !dbsf.map[z]) z++; if (z == off + 4096) z = size; /* zeros: the preallocated tail, not a torn commit (garbage further on is harmless: it cannot continue the chain) */
         if (!quiet && z < size) fprintf(stderr, "%s: dropped %llu bytes of an incomplete commit after commit %llu\n", path, (unsigned long long)(size - off), (unsigned long long)seq);
-        if (writable && z < size) { if (ftruncate(dbsf.fd, off) || fdatasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
+        if (writable && z < size) { if (ftruncate(dbsf.fd, off) || os_datasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
     dbs->alloc = size; /* the zeros past end stay: appends overwrite them */
     dbs->verbose = !quiet;
     if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops);
