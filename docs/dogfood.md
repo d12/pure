@@ -49,14 +49,14 @@ On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /u
 | Claim | Result |
 |---|---|
 | `app-session-roundtrip`: a stored session names its user until it expires, then nobody | proved for every length, 1.8 s (own solver; was bounded over the `token` table) |
-| `bounded-app-logout-ends-session` (for `now >= 0`) | bounded, 11 s |
-| `app-sessions-independent`: storing one session never changes what another token resolves to | proved over raw keys; dropped with the move to tables (it needs `token.valid`'s invariants as hypotheses), checked by the `app-logout` test |
+| `app-logout-ends-session`: after logout the token has no session (assuming the `token` index is consistent at that hash, `token.by-hash.sound`) | proved for every length, 7.5 s |
+| `app-sessions-independent`: storing one session never adds or removes another token's session (assuming `token.fresh`) | proved, 4.4 s; that the other session's row reads back unchanged is still open (too large for the own solver), checked by the `app-logout` test |
 | generated per table (`docs/tables.md`): `T.save-has`, `T.save-finds-IX`, `T.del-removes`, `T.save-stays-inside`, `T.del-stays-inside`, `T.codec-F` | proved for every database and length; `user`'s later string fields' codec claims are bounded |
 | `app-gate-private`: a private route with no session is answered 401 | proved, 1 ms |
 | `app-only-gets-are-public`: no non-GET request except signup, login, join and signin reaches a public handler (the whole router), a `summary` of `classify` | proved, 0.65 s (was about 10.5 s) |
 | `app-private-routes-need-a-session`: a summary of `respond`: every private route without a live session answers 401, whatever the session check decided | proved, 28 ms |
 | `app-private-needs-credentials`: through `handle`, a private route with no bearer token and no cookie answers 400, 401 or 403 | proved, 1.3 s |
-| `app-no-5xx`: no request makes `handle` answer 5xx, except `direct-upload`'s 500 when storage refuses the upload it just made (not yet decidable) | proved, 2.8 s |
+| `app-no-5xx`: no request makes `handle` answer 5xx (`direct-upload`'s 500 is ruled out by `storage-direct-readable` in `framework/storage.pure`) | proved, 0.7 s |
 | `app-profile-ignores-email`: the public profile's status, length and every byte are the same whatever email is written | proved, 18 ms |
 | `app-*-status`: one status summary per handler (all but `delete-post`, whose writes `bounded-app-delete-others-noop` reads), then `run-pub`, `run-priv`; `app-param-opaque` makes request parameters opaque | proved, 2 ms to 1.9 s each |
 | `app-files-private`: a private file is decided readable for its owner only | proved, 3 ms |

@@ -450,7 +450,7 @@ static void smt_axiom(Def *s) {
     Buf post = { 0 }; int ok = smt(&post, let->kid[1]);
     ctx_pop(ctx_base); ctx_base = cb; ctx_frame = cf; ctx_root = cr; smt_open = so; smt_inl = si;
     smt_cur = sc; smt_lambda = sl; smt_abs_cur = sabs; smt_in_axiom = sax;
-    if (!ok) { free(post.p); return; }
+    if (!ok) { if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "summary %s: its statement is outside the fragment, no axiom\n", sym_name[s->sym]); free(post.p); return; }
     Buf d = { 0 }; bprintf(&d, "(define-fun %s (", A);
     for (int i = 0; i < s->np; i++) { bprintf(&d, "(l%d ", i); smt_sort(&d, s->pty[i]); bput(&d, ")", 1); }
     bprintf(&d, "(l%d ", r); smt_sort(&d, f->rty); bprintf(&d, ")) Bool (not (= %.*s %s)))\n", (int)post.n, post.p, ZERO); free(post.p);
@@ -587,21 +587,34 @@ static int prove_once(Def *p, char *cex, int cexcap);
 static int prove_go(Def *p, char *cex, int cexcap);
 static int prove(Def *p, char *cex, int cexcap);
 /* Before a claim: the summaries it may assume, each proved first (a proved one becomes an axiom), and its proof
- * key: the claim's Merkle hash (its whole closure) with every summary it may assume and whether that summary is
- * proved.  A function with summaries is seen only through them, so its summaries' hashes join the key of every
- * claim that reaches it, and a verdict is reused exactly when none of that changed. */
-static H prove_deps(Def *p) {
-    u8 *seen = xcalloc(MAXSYM, 1); int *st = NULL, sp = 0, cap = 0; Buf kb = { 0 }; merkle(p); bput(&kb, &p->mk, 16);
-#define PUSH(x) do { int x_ = (x); if (!seen[x_]) { seen[x_] = 1; if (sp == cap) { cap = 2 * cap + 64; st = realloc(st, cap * sizeof(int)); } st[sp++] = x_; } } while (0)
-    for (int i = 0; i < p->ncallees; i++) PUSH(p->callees[i]);
-    while (sp) { int c = st[--sp]; Def *d = defs[c]; if (!d || d->kind != D_FN || d->native) continue;
-        if (!nsums_of[c] || c + 1 == p->sumof) { for (int i = 0; i < d->ncallees; i++) PUSH(d->callees[i]); continue; }
+ * key.  The key names exactly what the encoding can see: every definition the claim reaches, by name and shallow
+ * hash (callees by name, and each of them is in the key too), except that a function with summaries is seen only
+ * through them, so for it the key holds its signature and each summary's own definition and verdict, never its body.
+ * A proved summary is thus a cached lemma: an edit to a summarized function re-proves its summaries (their key
+ * expands the function's body), and when they still hold, every claim that assumed them keeps its key and its
+ * verdict.  The summary's hash covers its statement and its callees by name; those callees are in the key too.
+ * The one exception is a refutation, which was confirmed by running the hidden bodies: *full gets the claim's
+ * whole Merkle closure as well, and refutations are kept under that. */
+static void vk_ty(int t, void (*push)(int, void *), void *cx) { if (tkind[t] == 2) vk_ty(telem[t], push, cx); else if (tkind[t] == 3) push(telem[t], cx); }
+typedef struct { u8 *seen; int *st, sp, cap; } VkS;
+static void vk_push(int x, void *v) { VkS *s = v; if (s->seen[x]) return; s->seen[x] = 1; if (s->sp == s->cap) { s->cap = 2 * s->cap + 64; s->st = realloc(s->st, s->cap * sizeof(int)); } s->st[s->sp++] = x; }
+static void vk_name(Buf *kb, int sym) { int n = strlen(sym_name[sym]); bput(kb, &n, 4); bput(kb, sym_name[sym], n); }
+static H prove_deps(Def *p, H *full) {
+    VkS s = { xcalloc(MAXSYM, 1), NULL, 0, 0 }; Buf kb = { 0 }; H h = def_hash(p, 0); bput(&kb, &h, 16); s.seen[p->sym] = 1;
+    for (int i = 0; i < p->ncallees; i++) vk_push(p->callees[i], &s);
+    while (s.sp) { int c = s.st[--s.sp]; Def *d = defs[c]; vk_name(&kb, c); if (!d) { bput(&kb, "?", 1); continue; }
+        if (d->fix) { bput(&kb, "F", 1); bput(&kb, &d->sh, 16); continue; }
+        if (d->native) { bput(&kb, "N", 1); continue; }
+        if (d->kind != D_FN || !nsums_of[c] || c + 1 == p->sumof) { h = def_hash(d, 0); bput(&kb, &h, 16); for (int i = 0; i < d->ncallees; i++) vk_push(d->callees[i], &s); continue; }
+        u8 hd[2] = { 'O', (u8)d->np }; bput(&kb, hd, 2); /* opaque: its signature, then its summaries */
+        Buf sg = { 0 }; for (int i = 0; i < d->np; i++) { ser_type(&sg, d->pty[i], 0); vk_ty(d->pty[i], vk_push, &s); } ser_type(&sg, d->rty, 0); vk_ty(d->rty, vk_push, &s);
+        bput(&kb, &sg.n, 4); bput(&kb, sg.p, sg.n); free(sg.p);
         for (int j = 0; j < nsums_of[c]; j++) { Def *S = defs[sums_of[c][j]]; if (!S) continue;
             if (!S->sum_state) { char cx[16]; prove(S, cx, sizeof cx); }
-            merkle(S); bput(&kb, &S->mk, 16); u8 ok = S->sum_state == 2; bput(&kb, &ok, 1);
-            for (int i = 0; i < S->ncallees; i++) PUSH(S->callees[i]); } }
-#undef PUSH
-    free(seen); free(st); H k = hbytes(kb.p, kb.n); free(kb.p); return k;
+            vk_name(&kb, S->sym); h = def_hash(S, 0); bput(&kb, &h, 16); u8 ok = S->sum_state == 2; bput(&kb, &ok, 1);
+            for (int i = 0; i < S->ncallees; i++) vk_push(S->callees[i], &s); } }
+    free(s.seen); free(s.st); H k = hbytes(kb.p, kb.n);
+    merkle(p); bput(&kb, &p->mk, 16); *full = hbytes(kb.p, kb.n); free(kb.p); return k;
 }
 typedef struct { H k; int r; char *cex; } PV; static PV *pv; static int npv, cappv;
 /* Verdicts persist across runs in $PURE_CACHE/proofs under the proof key and the compiler (PURE_BUILD_ID, which covers
@@ -631,9 +644,9 @@ static void pcx_put(H k, int r, const char *cex) {
 static int prove(Def *p, char *cex, int cexcap) {
     if (p->sumof) p->sum_state = 1; /* a summary does not assume itself */
     if (pcx_on < 0) pcx_load();
-    H k = pcx_key(prove_deps(p)); int r = -2, hit = 0;
-    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
-    if (!hit) { char c0[4096] = ""; r = prove_go(p, c0, sizeof c0); if (cex) snprintf(cex, cexcap, "%s", c0);
+    H full, k = pcx_key(prove_deps(p, &full)), kf = pcx_key(full); int r = -2, hit = 0;
+    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
+    if (!hit) { char c0[4096] = ""; r = prove_go(p, c0, sizeof c0); if (cex) snprintf(cex, cexcap, "%s", c0); if (r == 0) k = kf; /* a refutation ran the hidden bodies */
         if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); }
     if (p->sumof) { p->sum_state = r == 1 ? 2 : 3; if (r == 1) smt_axiom(p); }
     return r;

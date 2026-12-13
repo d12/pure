@@ -241,7 +241,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -260,6 +260,10 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
 
 /* (blake3 s): the 32-byte BLAKE3 hash of s, for password hashes and keyed tokens.  A primitive in C because
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
+/* (bytes-same a b): 1 if a and b hold the same bytes.  In SMT it is equality of the two values, which is observable
+ * equality because block values are canonical; a loop (bytes.eq's old body) made every claim about it need induction */
+static i64 same_prim(i64 a, i64 b) { i64 n = *(i64 *)a; return n == *(i64 *)b && !memcmp((u8 *)a + 8, (u8 *)b + 8, n); }
+static i64 samet_prim(i64 a, i64 b) { DB_MARK(DB_SAME); return same_prim(a, b); }
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
 /* (flat n i piece): the pieces for i in [0, n) concatenated, built in one pass.  Conversion (ast.c) makes it
@@ -353,6 +357,7 @@ static void db_init(void) {
         [DB_BLOB_READ] = { "blob-read", blob_read_prim, blob_readt_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_BLOB_FIND] = { "blob-find", blob_find_prim, blob_findt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_INT },
         [DB_PRESIGN] = { "presign", presign_prim, presignt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_BYTES },
+        [DB_SAME] = { "bytes-same", same_prim, samet_prim, 2, { T_BYTES, T_BYTES }, T_INT },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -397,6 +402,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_DEL: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " dbnone)", 8); return 1;
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
+    case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
     case DB_B3: case DB_MAC: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;

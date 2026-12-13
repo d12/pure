@@ -213,11 +213,11 @@
   (let a (storage.decide d uid id) (if (storage.allowed a) (web d (http.redirect (storage.link a (soon r)))) (err d 404 "no such file"))))
 (def direct-upload ((d db) uid (r req)) res ; JSON {"filename","content-type","size"}: the client PUTs to url, then POSTs /uploads/ID
   (let b (. req body r) (let size (json.get-int b "size" -1)
-    (if (or (< size 0) (> size (file-max))) (err d 400 "size: 0 to 100 MB")
+    (if (< uid 0) (err d 401 "sign in") (if (or (< size 0) (> size (file-max))) (err d 400 "size: 0 to 100 MB")
       (let m (storage.direct-create d (. req now r) (. req entropy r) (new storage.upload uid 0 (json.get-str b "filename") (json.get-str b "content-type") "") size)
         (case storage.access (storage.decide (. storage.made db m) uid (. storage.made id m))
           (allow (g) (reply (. storage.made db m) 201 (json.obj (jf+ (jf "id" (json.int (. storage.made id m))) (jf "url" (json.str (storage.upload-url g (. req now r))))))))
-          (deny (s) (err d 500 "upload"))))))))
+          (deny (s) (err d 500 "upload")))))))))
 (def confirm-upload ((d db) uid id (r req)) res
   (case storage.access (storage.decide d uid id) (allow (g) (new res (storage.confirm d g (. req now r)) (http.respond 202 ""))) (deny (s) (err d 404 "no such file"))))
 ;
@@ -601,13 +601,16 @@
 ; files: a private file is decided readable for its owner only (and storage-private-owner-only in framework/storage.pure)
 (prove app-files-private ((d db) uid id) (or (not (storage.allowed (storage.decide d uid id))) (or (!= (storage.public d id) 0) (== (storage.owner d id) uid))))
 ; sessions: a stored session names its user until it expires (unless the hash is already taken, which a fresh
-; 128-bit token's is not), and ending it ends it.  The roundtrip is proved for every length (the own solver, since
-; prefix-sum loops stopped being unrolled); the logout claim is still bounded.  "Storing one session never changes
-; what another token resolves to", proved over raw keys, needs token.valid's invariants as hypotheses and is out of
-; reach for now; app-logout checks it on the test world.
+; 128-bit token's is not), and ending it ends it.  Both hold for every length.  The logout claim assumes the
+; token table's by-hash index is consistent at th (token.by-hash.sound, an instance of token.valid that tables
+; generate for use as a hypothesis).  Storing one session never adds or removes another token's session
+; (app-sessions-independent, assuming token.fresh: the next id is unused); that the other session's row also
+; reads back unchanged is still out of reach (35 array equalities, past the own solver's limits).
 (prove app-session-roundtrip ((d db) (th bytes) uid exp now)
   (or (token.has-by-hash d th) (== (session-user (put-session d uid th exp) th now) (if (< now exp) uid -1))))
-(prove bounded-app-logout-ends-session ((d db) (th bytes) now) (or (< now 0) (== (session-user (drop-session d th) th now) -1))) ; now: ms since 1970
+(prove app-logout-ends-session ((d db) (th bytes)) (or (not (token.by-hash.sound d th)) (not (token.has-by-hash (drop-session d th) th)))) ; so session-user answers -1
+(prove app-sessions-independent ((d db) uid (th bytes) exp (th2 bytes))
+  (or (or (not (token.fresh d)) (bytes-same th th2)) (== (token.has-by-hash (put-session d uid th exp) th2) (token.has-by-hash d th2))))
 ; the gate: a private route with no live session is answered 401 before any handler runs
 (prove app-gate-private ((d db) (x aroute)) (== (gate d (make route priv x) -1) 401))
 ; routing: no request other than POST to /signup, /login, /join and /signin reaches a public handler unless it is a GET.
@@ -639,24 +642,20 @@
 (summary app-avatar-of-status avatar-of ((d db) (n bytes) (r req)) o (ok-status o))
 (summary app-upload-file-status upload-file ((d db) uid (r req)) o (ok-status o))
 (summary app-get-file-status get-file ((d db) uid id (r req)) o (ok-status o))
-; direct-upload answers 500 if storage refuses the upload it has just made; ruling that out needs claims about
-; framework/storage.pure that neither solver decides yet, so the 500 is named here and in every claim above it
-(summary app-direct-upload-status direct-upload ((d db) uid (r req)) o (or (ok-status o) (== (http.status (. res http o)) 500)))
-(def upload-500 ((x aroute) (o res)) (case aroute x (direct-upload () (== (http.status (. res http o)) 500)) (logout () 0) (me () 0) (create-post () 0)
-  (delete-post (i) 0) (follow (n) 0) (unfollow (n) 0) (feed () 0) (web-post () 0) (web-logout () 0) (set-avatar () 0) (upload-file () 0) (get-file (i) 0) (confirm-upload (i) 0)))
-(def route-ok ((rt route) (o res)) (or (ok-status o) (case route rt (priv (x) (upload-500 x o)) (pub (x) 0) (missing () 0) (bad-method () 0))))
+; direct-upload's 500 (storage refusing the upload it has just made) cannot happen: storage-direct-readable
+(summary app-direct-upload-status direct-upload ((d db) uid (r req)) o (ok-status o))
 (summary app-confirm-upload-status confirm-upload ((d db) uid id (r req)) o (ok-status o))
 (summary app-pub-status run-pub ((d db) (x proute) (r req) (a session.auth)) o (ok-status o))
-(summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (or (ok-status o) (upload-500 x o)))
+(summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (ok-status o))
 ; whatever the session check decided: a request that routes to a private handler without a live session is answered 401
 (summary app-private-routes-need-a-session respond ((d db) (r req) (a session.auth)) o
-  (and (route-ok (classify r) o) (case route (classify r) (priv (x) (or (>= (auth d r a) 0) (== (http.status (. res http o)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1))))
+  (and (ok-status o) (case route (classify r) (priv (x) (or (>= (auth d r a) 0) (== (http.status (. res http o)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1))))
 ; through the whole handler: a private route with no credentials at all (no bearer token, no cookie) is never served
 (prove app-private-needs-credentials ((d db) (r req))
   (or (or (> (len (. req authorization r)) 0) (> (len (. req cookie r)) 0))
     (case route (classify r) (priv (x) (let s (http.status (. res http (handle d r))) (or (== s 401) (or (== s 403) (== s 400))))) (pub (x) 1) (missing () 1) (bad-method () 1))))
-; and every response of the app is 2xx-4xx (but direct-upload's 500, above)
-(prove app-no-5xx ((d db) (r req)) (route-ok (classify r) (handle d r)))
+; and every response of the app is 2xx-4xx
+(prove app-no-5xx ((d db) (r req)) (ok-status (handle d r)))
 ; non-interference: the public profile is the same, byte for byte, whatever email a user has stored.  Over
 ; email.write, the database an accepted email.save returns: through the save's sum the stored row sits under the
 ; validation's conditions, which differ for the two emails, and the solver cannot then see the two user rows are one

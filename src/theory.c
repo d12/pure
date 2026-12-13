@@ -122,7 +122,7 @@ static void sv_datatypes(SV *x) {
 typedef struct { int read, side, aa, ab, wit; } SvVI;
 static SvVI *sv_vi; static int sv_nvi;
 typedef struct { int arr, idx, res; } SvRd;
-static SvRd *sv_rd; static int sv_nrd, sv_navar, sv_nbound;
+static SvRd *sv_rd; static int sv_nrd, sv_navar, sv_nbound, *sv_avrd, sv_capavrd; /* sv_avrd: the read a free array is a field of, + 1 */
 static int *sv_t2x, sv_capt2x; /* key term (closed O_ASEL / O_AEQ) -> read + 1 / var term + 1 */
 static int sv_t2x_get(int t) { return t < sv_capt2x ? sv_t2x[t] : 0; }
 static void sv_t2x_set(int t, int v) { if (t >= sv_capt2x) { int nc = 2 * t + 1024; sv_t2x = realloc(sv_t2x, nc * sizeof(int)); memset(sv_t2x + sv_capt2x, 0, (nc - sv_capt2x) * sizeof(int)); sv_capt2x = nc; } sv_t2x[t] = v; }
@@ -143,7 +143,8 @@ static int sv_vdflt(int s) {
 }
 static int sv_vfresh(int s, int read) {
     if (s <= 64) { int t = sv_newvar(s); sv_vinfo(t)->read = read; return t; }
-    if (SRT(s)->kind == 2) return sv_traw(O_AVAR, 255, -1, -1, -1, (u64)s << 32 | (u32)sv_navar++);
+    if (SRT(s)->kind == 2) { if (sv_navar >= sv_capavrd) { int nc = 2 * sv_capavrd + 64; sv_avrd = realloc(sv_avrd, nc * sizeof(int)); memset(sv_avrd + sv_capavrd, 0, (nc - sv_capavrd) * sizeof(int)); sv_capavrd = nc; }
+        sv_avrd[sv_navar] = read + 1; return sv_traw(O_AVAR, 255, -1, -1, -1, (u64)s << 32 | (u32)sv_navar++); }
     int nc = SRT(s)->nc, nf = SRT(s)->nf, *k = xmalloc((nf + 1) * sizeof(int)), tag;
     if (nc == 1) tag = sv_tconst(8, 0);
     else { tag = sv_newvar(8); SvVI *vi = sv_vinfo(tag); vi->read = read; vi->side = sv_tmk(O_ULT, 0, tag, sv_tconst(8, nc), -1, 0); }
@@ -295,9 +296,25 @@ static int *sv_inrd, sv_ninrd, *sv_inae, sv_ninae, *sv_extra, sv_nextra, sv_capx
 static int *sv_lastrd, sv_nlastrd, *sv_lastae, sv_nlastae;
 static void sv_push(int **a, int *n, int v) { if (!(*n & (*n - 1)) || !*n) *a = realloc(*a, (2 * *n + 16) * sizeof(int)); (*a)[(*n)++] = v; }
 static void sv_cvisit(int t);
-static void sv_cvisit_val(int t) { /* the bit-vector parts of a value; arrays are reached through reads */
+static int *sv_aw, sv_capaw, sv_deep, *sv_hid, sv_nhid; /* sv_deep: follow array values into the cone (a last attempt); else note what they hide */
+static void sv_cvisit_rd(int rd);
+static int *sv_ax, sv_nax, sv_nainst;
+/* deep 1: only reads of functions with summaries (their instances are what a claim through a summary needs); 2: all */
+static int sv_deep_ok(int rd) { if (sv_deep > 1) return 1; if (!sv_deep) return 0; int s = sv_tsort(sv_rd[rd].idx); for (int k = 0; k < sv_nax; k++) if (sv_ax[3 * k + 1] == s) return 1; return 0; }
+/* An array value's own variables: a read only inside a lambda (a key built from an id read out of a function's
+ * result) or a free array that is a field of a read's result must still bring that read into the cone, or the
+ * read's Ackermann constraints and axiom instances are missing and a "sat" is not a model of the theory. */
+static void sv_cvisit_arr(int t) {
+    if (t >= sv_capaw) { int nc = 2 * sv_ntm + 1024; sv_aw = realloc(sv_aw, nc * sizeof(int)); memset(sv_aw + sv_capaw, 0, (nc - sv_capaw) * sizeof(int)); sv_capaw = nc; }
+    if (sv_aw[t] == sv_csgen) return; sv_aw[t] = sv_csgen; SvTm x = sv_tm[t];
+    if (x.op == O_VAR) { SvVI *vi = sv_vinfo(t); if (vi && vi->read >= 0) { if (sv_deep_ok(vi->read)) sv_cvisit(t); else sv_push(&sv_hid, &sv_nhid, vi->read); } return; }
+    if (x.op == O_AVAR) { int a = (u32)x.v; if (a < sv_capavrd && sv_avrd[a] > 0) { if (sv_deep_ok(sv_avrd[a] - 1)) sv_cvisit_rd(sv_avrd[a] - 1); else sv_push(&sv_hid, &sv_nhid, sv_avrd[a] - 1); } return; }
+    if (x.op == O_TUP) { for (int i = 0; i < sv_tupn(t); i++) sv_cvisit_arr(sv_tupk(t, i)); return; }
+    for (int i = 0, n = sv_arity(x.op); i < n; i++) if (x.a[i] >= 0) sv_cvisit_arr(x.a[i]);
+}
+static void sv_cvisit_val(int t) { /* the bit-vector parts of a value, and the variables inside its arrays */
     if (sv_tm[t].op == O_TUP) { for (int i = 0; i < sv_tupn(t); i++) sv_cvisit_val(sv_tupk(t, i)); return; }
-    if (sv_tm[t].w != 255) sv_cvisit(t);
+    if (sv_tm[t].w != 255) sv_cvisit(t); else sv_cvisit_arr(t);
 }
 static void sv_cvisit(int t) {
     if (t >= sv_capcs) { int nc = 2 * sv_ntm + 1024; sv_cs = realloc(sv_cs, nc * sizeof(int)); memset(sv_cs + sv_capcs, 0, (nc - sv_capcs) * sizeof(int)); sv_capcs = nc; }
@@ -306,11 +323,15 @@ static void sv_cvisit(int t) {
     if (op >= O_TUP || op == O_PARAM) { sv_th_bad = 1; return; }
     if (op == O_VAR) { SvVI *vi = sv_vinfo(t); if (!vi) return; int rd = vi->read, side = vi->side, aa = vi->aa;
         if (rd >= 0) { if (rd >= sv_caprdin) { int nc = 2 * sv_nrd + 64; sv_rdin = realloc(sv_rdin, nc * sizeof(int)); memset(sv_rdin + sv_caprdin, 0, (nc - sv_caprdin) * sizeof(int)); sv_caprdin = nc; }
-            if (sv_rdin[rd] != sv_csgen) { sv_rdin[rd] = sv_csgen; sv_push(&sv_inrd, &sv_ninrd, rd); sv_cvisit_val(sv_rd[rd].idx); sv_cvisit_val(sv_rd[rd].res); } }
+            sv_cvisit_rd(rd); }
         if (side >= 0) { sv_push(&sv_extra, &sv_nextra, side); sv_cvisit(side); }
         if (aa >= 0) sv_push(&sv_inae, &sv_ninae, t);
         return; }
     for (int i = 0, n = sv_arity(op); i < n; i++) sv_cvisit(sv_tm[t].a[i]);
+}
+static void sv_cvisit_rd(int rd) {
+    if (rd >= sv_caprdin) { int nc = 2 * sv_nrd + 64; sv_rdin = realloc(sv_rdin, nc * sizeof(int)); memset(sv_rdin + sv_caprdin, 0, (nc - sv_caprdin) * sizeof(int)); sv_caprdin = nc; }
+    if (sv_rdin[rd] != sv_csgen) { sv_rdin[rd] = sv_csgen; sv_push(&sv_inrd, &sv_ninrd, rd); sv_cvisit_val(sv_rd[rd].idx); sv_cvisit_val(sv_rd[rd].res); sv_cvisit_arr(sv_rd[rd].arr); }
 }
 static void sv_cadd(int c) { sv_push(&sv_extra, &sv_nextra, c); sv_cvisit(c); }
 /* (e, i) pairs already instantiated in this check */
@@ -324,20 +345,35 @@ static int sv_pair_new(int e, int i) {
 }
 #define SV_TH_CAP 200000
 #define SV_TH_TERMS (8 << 20) /* terms the closure may add (~256 MB): past it the query is unknown, so auto hands it to Z3 instead of running out of memory */
-static int sv_xr, sv_retry; /* extensionality rounds for this attempt; whether its unknown may go away with more */
-static int *sv_ax, sv_nax; /* axioms: (bound variable, its sort, Bool body) triples */
+static int sv_xr, sv_retry, sv_shift, sv_hidden, sv_ext_inc; /* sv_ext_inc: the last unknown rests on extensionality (more rounds may help) */ /* sv_shift: also instance at the offsets lambdas read at (a last attempt) */ /* extensionality rounds for this attempt; whether its unknown may go away with more */
+/* sv_ax: axioms, (bound variable, its sort, Bool body) triples */
+/* Offsets a lambda reads its arrays at: (j - o) or (j + o) in the body of (lambda j ...), o closed.  A concatenation's
+ * data reads its right part at j - len a, so an equality of two concatenations must be instanced at i + len a for the
+ * indices i its parts are read at (a witness that the right parts differ); instances at the read indices alone never
+ * reach it, and "u/" ++ x = "u/" ++ y stayed unknown with x != y.  Up to 8 per array. */
+static int sv_lam_offs(int arr, int *off) {
+    if (sv_tm[arr].op != O_LAM) return 0; int b = (u32)sv_tm[arr].v, n = 0, st[256], sp = 0; st[sp++] = sv_tm[arr].a[0];
+    u8 seen[4096] = { 0 };
+    while (sp && n < 8) { int t = st[--sp]; if (t < 0) continue; u32 h = (u32)t * 2654435761u >> 20; if (seen[h & 4095] == 1 + (t & 127)) continue; seen[h & 4095] = 1 + (t & 127);
+        SvTm x = sv_tm[t]; if (t < sv_captfb && !sv_fb_has(sv_tfb[t], b)) continue; /* no bound variable below */
+        if ((x.op == O_SUB || x.op == O_ADD) && x.w == 64) for (int k = 0; k < 2; k++) { int v = x.a[k], o = x.a[1 - k];
+            if (sv_tm[v].op == O_BOUND && (u32)sv_tm[v].v == (u32)b && (o >= sv_captfb || !sv_tfb[o]) && (k == 0 || x.op == O_ADD)) {
+                int sh = x.op == O_SUB ? o : sv_tmk(O_NEG, 64, o, -1, -1, 0); int dup = 0; for (int q = 0; q < n; q++) dup |= off[q] == sh; if (!dup && n < 8) off[n++] = sh; } }
+        int na = sv_arity(x.op); if (x.op == O_TUP) continue; for (int k = 0; k < na && sp < 254; k++) st[sp++] = x.a[k]; }
+    return n;
+}
 static int sv_th_close(int root) {
-    sv_csgen++; sv_th_bad = sv_th_incomplete = 0; sv_ninrd = sv_ninae = sv_nextra = 0;
+    sv_csgen++; sv_th_bad = sv_th_incomplete = sv_ext_inc = sv_hidden = 0; sv_ninrd = sv_ninae = sv_nextra = sv_nhid = 0;
     if (sv_cappairs) memset(sv_pairs, 0, sv_cappairs * sizeof(u64)); sv_npairs = 0;
     sv_cvisit(root);
-    if (!sv_ninrd && !sv_ninae && !sv_nextra) { sv_nlastrd = sv_nlastae = 0; return sv_th_bad ? -1 : root; }
+    if (!sv_ninrd && !sv_ninae && !sv_nextra && !sv_nhid) { sv_nlastrd = sv_nlastae = 0; return sv_th_bad ? -1 : root; }
     int rdone = 0, adone = 0; int *wit = NULL, nwit = 0, ntm0 = sv_ntm;
     if (sv_stats) fprintf(stderr, "own solver: closure starts with %d reads, %d array equalities, %d side constraints, %d terms\n", sv_ninrd, sv_ninae, sv_nextra, sv_ntm);
     /* extensionality at a read index can read new indices through lambdas, and those feed it again: past sv_xr rounds
      * the rest is left out (sound for unsat; a sat answer is then only "unknown", and check-sat may retry with more) */
     int xrounds = sv_xr;
     for (int changed = 1, round = 0; changed && !sv_th_bad; round++) { changed = 0;
-        if (sv_nextra > SV_TH_CAP) { sv_th_incomplete = 1; break; }
+        if (sv_nextra > SV_TH_CAP) { sv_th_incomplete = sv_ext_inc = 1; break; }
         for (; rdone < sv_ninrd; rdone++) { changed = 1; SvRd r = sv_rd[sv_inrd[rdone]]; /* Ackermann against every earlier read of the same array */
             if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
             for (int j = 0; j < rdone && sv_nextra <= SV_TH_CAP && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); j++) { SvRd q = sv_rd[sv_inrd[j]]; if (q.arr != r.arr) continue;
@@ -345,23 +381,26 @@ static int sv_th_close(int root) {
         for (int k = 0; k < sv_nax && !sv_th_bad; k++) for (int m = 0; m < sv_ninrd && sv_nextra <= SV_TH_CAP; m++) { /* axiom instances at every read of their sort */
             int i = sv_rd[sv_inrd[m]].idx; if (sv_tsort(i) != sv_ax[3 * k + 1] || !sv_pair_new(-(k + 1), i)) continue; changed = 1;
             if ((sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS)) break;
-            int c = sv_bsub(sv_ax[3 * k + 2], sv_ax[3 * k], i); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); }
+            int c = sv_bsub(sv_ax[3 * k + 2], sv_ax[3 * k], i); sv_nainst++; if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); }
         for (; adone < sv_ninae; adone++) { changed = 1; int e = sv_inae[adone]; SvVI vi = *sv_vinfo(e); /* extensionality: a witness of a difference */
             if (vi.wit < 0) { vi.wit = sv_vfresh(SRT(sv_tsort(vi.aa))->idx, -1); sv_vinfo(e)->wit = vi.wit; }
             sv_push(&wit, &nwit, vi.wit); sv_cvisit_val(vi.wit);
             sv_cadd(sv_tor(e, sv_tnot(sv_veq(sv_asel(vi.aa, vi.wit), sv_asel(vi.ab, vi.wit))))); }
         if (round >= xrounds) { for (int k = 0; k < sv_ninae; k++) { int is = SRT(sv_tsort(sv_vinfo(sv_inae[k])->aa))->idx;
-                for (int m = 0; m < sv_ninrd + nwit; m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd]; if (sv_tsort(i) == is && sv_pair_new(sv_inae[k], i)) { sv_th_incomplete = 1; break; } } } continue; }
+                for (int m = 0; m < sv_ninrd + nwit; m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd]; if (sv_tsort(i) == is && sv_pair_new(sv_inae[k], i)) { sv_th_incomplete = sv_ext_inc = 1; break; } } } continue; }
         int nrd0 = sv_ninrd; /* the reads this round started with: instances made now do not feed themselves */
         for (int k = 0; k < sv_ninae && sv_nextra <= SV_TH_CAP; k++) { int e = sv_inae[k]; SvVI vi = *sv_vinfo(e); int is = SRT(sv_tsort(vi.aa))->idx;
             if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
-            for (int m = 0; m < nrd0 + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i = m < nrd0 ? sv_rd[sv_inrd[m]].idx : wit[m - nrd0];
-                if (sv_tsort(i) != is || !sv_pair_new(e, i)) continue; changed = 1;
-                int c = sv_tor(sv_tnot(e), sv_veq(sv_asel(vi.aa, i), sv_asel(vi.ab, i))); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } }
+            int off[16], noff = is == 64 && sv_shift ? sv_lam_offs(vi.aa, off) : 0; if (is == 64 && sv_shift) noff += sv_lam_offs(vi.ab, off + noff);
+            for (int m = 0; m < nrd0 + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i0 = m < nrd0 ? sv_rd[sv_inrd[m]].idx : wit[m - nrd0];
+                if (sv_tsort(i0) != is) continue;
+                for (int q = -1; q < noff; q++) { int i = q < 0 ? i0 : sv_tmk(O_ADD, 64, i0, off[q], -1, 0); if (!sv_pair_new(e, i)) continue; changed = 1;
+                    int c = sv_tor(sv_tnot(e), sv_veq(sv_asel(vi.aa, i), sv_asel(vi.ab, i))); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } } }
     }
     free(wit);
     if (sv_th_bad) return -1;
-    if (sv_stats) fprintf(stderr, "own solver: closure ends with %d reads, %d array equalities, %d constraints%s\n", sv_ninrd, sv_ninae, sv_nextra, sv_th_incomplete ? " (incomplete)" : "");
+    for (int k = 0; k < sv_nhid; k++) if (sv_hid[k] >= sv_caprdin || sv_rdin[sv_hid[k]] != sv_csgen) { sv_th_incomplete = sv_hidden = 1; break; } /* a read only an array value mentions */
+    if (sv_stats) fprintf(stderr, "own solver: closure ends with %d reads, %d array equalities, %d constraints, %d axioms, %d instances%s\n", sv_ninrd, sv_ninae, sv_nextra, sv_nax, sv_nainst, sv_th_incomplete ? " (incomplete)" : "");
     for (int i = 0; i < sv_nextra; i++) root = sv_tand(root, sv_extra[i]);
     sv_nlastrd = sv_ninrd; sv_lastrd = realloc(sv_lastrd, (sv_ninrd + 1) * sizeof(int)); memcpy(sv_lastrd, sv_inrd, sv_ninrd * sizeof(int));
     sv_nlastae = sv_ninae; sv_lastae = realloc(sv_lastae, (sv_ninae + 1) * sizeof(int)); memcpy(sv_lastae, sv_inae, sv_ninae * sizeof(int));
@@ -370,7 +409,7 @@ static int sv_th_close(int root) {
 /* a model is real unless it rests on an array equality (only its negation is witnessed) or a capped closure */
 static int sv_th_model_ok(void) {
     if (sv_th_incomplete) return 0;
-    for (int i = 0; i < sv_nlastae; i++) { u64 v = sv_tm[sv_lastae[i]].v; if (v < (u64)sv_nmodel && sv_model[v]) return 0; }
+    for (int i = 0; i < sv_nlastae; i++) { u64 v = sv_tm[sv_lastae[i]].v; if (v < (u64)sv_nmodel && sv_model[v]) return !(sv_ext_inc = 1); }
     return 1;
 }
 /* get-value of a structured term: datatypes as constructor applications, free arrays as stores over the reads in the last query */
