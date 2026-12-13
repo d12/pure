@@ -241,7 +241,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_FILE_REF, DB_SIGV, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -302,6 +302,19 @@ static i64 mac_prim(i64 nm, i64 m) {
     hmac256(k, kn, (u8 *)m + 8, *(i64 *)m, (u8 *)p + 8); return p;
 }
 static i64 mact_prim(i64 nm, i64 m) { DB_MARK(DB_MAC); return mac_prim(nm, m); }
+/* (sig-verify key msg sig): 1 if sig is a valid signature of msg under the public key, else 0, for every input.
+ * key: "R" be16(len n) n e, RSASSA-PKCS1-v1_5 with SHA-256 (JWS RS256), n of 2048 to 4096 bits; or "E" 04 X Y,
+ * ECDSA on P-256 with SHA-256 (ES256), sig the 64 bytes r || s.  Verification only: a public key is data, so it is
+ * a value (lib/jwt.pure builds it from a JWK).  In SMT an uninterpreted function: proofs reason about what a program
+ * does with the answer, never about the answer. */
+static i64 sigv_prim(i64 k, i64 m, i64 sg) {
+    size_t kn = *(i64 *)k, sn = *(i64 *)sg; const u8 *kp = (u8 *)k + 8, *sp = (u8 *)sg + 8; u8 h[32]; sha256((u8 *)m + 8, *(i64 *)m, h);
+    if (kn == 66 && kp[0] == 'E') return sn == 64 && ecdsa_verify(0, kp + 1, 65, h, 32, sp, 32, sp + 32, 32);
+    if (kn > 3 && kp[0] == 'R') { size_t nn = (size_t)kp[1] << 8 | kp[2]; if (nn < 256 || nn > 512 || 3 + nn >= kn || kn - 3 - nn > 8 || kp[3] == 0) return 0;
+        return rsa_pkcs1_verify(kp + 3, nn, kp + 3 + nn, kn - 3 - nn, 32, h, sp, sn); }
+    return 0;
+}
+static i64 sigvt_prim(i64 k, i64 m, i64 sg) { DB_MARK(DB_SIGV); return sigv_prim(k, m, sg); }
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
@@ -334,7 +347,7 @@ static int db_wlog_meets(i64 k) {
 }
 /* blobs and presigned URLs (src/blob.c, after the outgoing transport it signs with) */
 static i64 blob_of_prim(i64 b); static i64 blob_oft_prim(i64 b); static i64 blob_read_prim(i64 r, i64 o, i64 n); static i64 blob_readt_prim(i64 r, i64 o, i64 n);
-static i64 blob_find_prim(i64 r, i64 p, i64 f); static i64 blob_findt_prim(i64 r, i64 p, i64 f); static i64 presign_prim(i64 n, i64 t, i64 a); static i64 presignt_prim(i64 n, i64 t, i64 a);
+static i64 blob_find_prim(i64 r, i64 p, i64 f); static i64 file_ref_prim(i64 n, i64 p); static i64 file_reft_prim(i64 n, i64 p); static i64 blob_findt_prim(i64 r, i64 p, i64 f); static i64 presign_prim(i64 n, i64 t, i64 a); static i64 presignt_prim(i64 n, i64 t, i64 a);
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -358,6 +371,8 @@ static void db_init(void) {
         [DB_BLOB_FIND] = { "blob-find", blob_find_prim, blob_findt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_INT },
         [DB_PRESIGN] = { "presign", presign_prim, presignt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_BYTES },
         [DB_SAME] = { "bytes-same", same_prim, samet_prim, 2, { T_BYTES, T_BYTES }, T_INT },
+        [DB_FILE_REF] = { "file-ref", file_ref_prim, file_reft_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_SIGV] = { "sig-verify", sigv_prim, sigvt_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_INT },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -403,7 +418,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
+    case DB_B3: case DB_MAC: case DB_FILE_REF: case DB_SIGV: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;
     case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */
