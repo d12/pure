@@ -353,26 +353,40 @@ static int dbs_walk(i64 a, i64 bb, int (*f)(void *, i64, i64), void *ctx) {
     return n;
 }
 static int dbs_op_v(void *b, i64 k, i64 v) { dbs_op(b, k, v); return 0; }
+/* a write set as (key, value or 0) pointers into the result's nodes, valid while its snapshot is pinned: computed
+ * by a worker before it takes the commit lock, so the lock covers only the append and the publish */
+typedef struct { i64 *p; int n, cap; } DbWs;
+static int dbs_ws_v(void *w, i64 k, i64 v) { DbWs *x = w; if (x->n == x->cap) { x->cap = x->cap ? 2 * x->cap : 256; x->p = realloc(x->p, 16 * x->cap); } x->p[2 * x->n] = k; x->p[2 * x->n + 1] = v; x->n++; return 0; }
+static void dbs_ws(DbWs *w, i64 a, i64 b) { w->n = 0; if (a != b) dbs_walk(a, b, dbs_ws_v, w); }
+/* the same from the keys the handler put or deleted (db_wkeys), looked up in its result, whose new paths are
+ * still in cache: a superset of the diff (a key put back to its old value is written again, which replay and
+ * rebase both treat as a no-op, since a rebase requires that no commit since touched that key).  Every key at
+ * which b differs from a was put or deleted on the way, unless db-empty was used: then the diff. */
+static void dbs_ws_keys(DbWs *w, i64 a, i64 b) {
+    if (db_wk_full || db_wlog_full) { dbs_ws(w, a, b); return; }
+    w->n = 0; if (a == b) return;
+    for (int i = 0; i < db_wkn; i++) { i64 k = db_wkeys[i]; int dup = 0; for (int j = 0; j < i && !dup; j++) dup = !kcmp(db_wkeys[j], k); if (dup) continue; dbs_ws_v(w, k, db_find(b, k)); }
+}
 static int dbs_diff_ops(i64 a, i64 bb, Buf *b) { return dbs_walk(a, bb, dbs_op_v, b); }
 /* a handler ran on snapshot s (commit sseq) and returned nd, but commits up to c's moved the database meanwhile.
  * If none of their write sets (their TXN records, still in this file) touches what the handler read or wrote
  * (db_wlog), it would compute the same on c, so its own write set replayed onto c is exactly the rerun's result:
  * returns that, or -1 to rerun.  Under the lock, same file generation. */
 static int dbs_apply_v(void *x, i64 k, i64 v) { *(i64 *)x = v ? db_put(*(i64 *)x, k, v) : db_del(*(i64 *)x, k); return 0; }
-static i64 dbs_rebase(i64 s, u64 sseq, i64 nd, i64 c, u64 cseq) {
+static i64 dbs_rebase(DbWs *w, u64 sseq, i64 c, u64 cseq) {
     if (db_wlog_full || cseq - sseq > 1024 || !dbs_file) return -1;
     for (u64 j = sseq + 1; j <= cseq; j++) { DbRec *r = (DbRec *)(dbsf.map + dbs->roff[j & 1023]); if (r->seq != j || r->kind != REC_TXN) return -1;
         const u8 *p = (const u8 *)(r + 1), *e = p + r->len;
         while (p < e) { i64 k = (i64)p; if (db_wlog_meets(k)) return -1; p += (8 + *(i64 *)p + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; } }
-    i64 x = c; dbs_walk(s, nd, dbs_apply_v, &x); return x;
+    i64 x = c; for (int i = 0; i < w->n; i++) dbs_apply_v(&x, w->p[2 * i], w->p[2 * i + 1]); return x;
 }
 /* ---- commit, under the lock: start is the version the result was computed from (still current), nd the
  * result.  Appends the write set and publishes; returns the new seq, or 0 if nothing changed. */
-static u64 dbs_commit(i64 start, i64 nd) {
-    if (nd == start) return 0; u64 seq = dbs->seq + 1;
+static u64 dbs_commit_ws(i64 start, i64 nd, DbWs *w) { /* start: current; nd: start plus the write set w */
+    if (nd == start || !w->n) return 0; u64 seq = dbs->seq + 1;
     if (dbs_file) {
-        Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); int n = dbs_diff_ops(start, nd, b); if (!n) return 0;
-        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, n); dbs->since += b->n;
+        Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
+        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n;
     }
     dbs_publish(db_keep(nd), seq); dbs->commits++;
     __atomic_store_n(&dbs->written, seq, __ATOMIC_RELEASE);
@@ -382,6 +396,8 @@ static u64 dbs_commit(i64 start, i64 nd) {
         if (!dbs->cstate && dbs->drop_gen == dbs->gen && dbs->end > dbs_compact_ratio * dbs->live + dbs_compact_min) dbs_compact_start(); }
     return seq;
 }
+static DbWs dbs_ws1;
+static u64 dbs_commit(i64 start, i64 nd) { dbs_ws(&dbs_ws1, start, nd); return dbs_commit_ws(start, nd, &dbs_ws1); }
 /* wait until every commit up to need is on disk: whoever takes the sync lock first syncs for everyone
  * whose record was already appended (group commit).  need itself may be above `written`: a version is
  * published (and can be read) just before written moves, but its record was appended before either. */
@@ -391,6 +407,18 @@ static void dbs_sync(u64 need) {
     if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE);
         dbs_maps(__atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE)); /* a record up to t in a newer file implies that file's generation is visible; older records were synced by the switch */
         double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&dbs->synclock);
+}
+/* the same from a worker's sync thread (src/host.c), which must not remap the file under the event loop: it
+ * fsyncs its own descriptor of DIR/data, reopened when the generation moves.  The path names a generation at
+ * least as new as the one read after `written`, and records in an older one were synced by the switch. */
+static int dbs_sfd = -1; static u64 dbs_sgen;
+static void dbs_sync_bg(u64 need) {
+    if (!dbs_file || __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) >= need) return;
+    pthread_mutex_lock(&dbs->synclock);
+    if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE), g = __atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE);
+        if (dbs_sfd < 0 || g != dbs_sgen) { char p[4200]; dbs_path(p, sizeof p, "data"); int fd = open(p, O_RDWR); if (fd < 0) die("cannot reopen %s", p); if (dbs_sfd >= 0) close(dbs_sfd); dbs_sfd = fd; dbs_sgen = g; }
+        double t0 = now(); if (fdatasync(dbs_sfd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&dbs->synclock);
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked
@@ -415,7 +443,8 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
         if (heap_base) die("database heap mapped before the store"); hs = &dbs->heap; heap_map(1); }
     else { dbs = xcalloc(1, sizeof *dbs); if (!heap_base) heap_map(0); }
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); if (shared && pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED)) die("process-shared mutexes unsupported");
-    pthread_mutex_init(&dbs->lock, &a); pthread_mutex_init(&dbs->synclock, &a); pthread_mutexattr_destroy(&a);
+    pthread_mutex_init(&dbs->synclock, &a);
+    pthread_mutex_init(&dbs->lock, &a); pthread_mutexattr_destroy(&a);
     for (int w = 0; w < DBS_MAXW; w++) dbs->pins[w] = ~0ULL;
     const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
     if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_COMPACT_RATIO"))) dbs_compact_ratio = atof(e);

@@ -266,10 +266,15 @@ static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
  * conflict, which keeps the replayed write set equal to what a rerun would write. */
 #define DB_WLOG (1 << 14)
 static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
+/* the keys it put or deleted, in order: the candidates for its write set (src/host.c); full also after db-empty,
+ * whose result can drop keys nobody wrote */
+#define DB_WKEYS 64
+static i64 db_wkeys[DB_WKEYS]; static int db_wkn, db_wk_full;
+static inline void db_wk(i64 k) { if (db_wkn == DB_WKEYS) db_wk_full = 1; else db_wkeys[db_wkn++] = k; }
 static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
-static i64 dbl_empty(void) { db_wl(0, 0); return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
-static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); return db_put(d, k, v); }
-static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); return db_del(d, k); }
+static i64 dbl_empty(void) { db_wl(0, 0); db_wk_full = 1; return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
+static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); db_wk(k); return db_put(d, k, v); }
+static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); db_wk(k); return db_del(d, k); }
 static i64 dbl_get(i64 d, i64 k, i64 x) { db_wl(k, k); return db_get(d, k, x); }
 static i64 dbl_has(i64 d, i64 k) { db_wl(k, k); return db_has(d, k); }
 static i64 dbl_seek(i64 d, i64 k, i64 x) { i64 r = db_seek(d, k, 0); db_wl(k, r); return r ? r : x; }
