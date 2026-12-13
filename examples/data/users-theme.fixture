@@ -1,0 +1,6 @@
+; users.fixture plus a key that only the theme lookup and the db-count-bounded scan can observe
+("seq" "\x00\x00\x00\x00\x00\x00\x00\x02")
+("user/\x00\x00\x00\x00\x00\x00\x00\x01" "ada")
+("user/\x00\x00\x00\x00\x00\x00\x00\x02" "grace")
+("zzz" "not a user")
+("config/theme" "dark")
