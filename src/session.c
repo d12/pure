@@ -11,7 +11,21 @@
  * Early cutoff: if f is proved equal to its previous version on every input (with all callees at
  * their current definitions), every stale test would compute the same result, so none is rerun.
  * Their traces then take f's new hash plus the new body's static closure: the new body may call
- * definitions the old one did not, and a later edit to those must still select the test. */
+ * definitions the old one did not, and a later edit to those must still select the test.
+ *
+ * Cost model: a proof is only worth its time if it is cheaper than the reruns it would save.  Every test
+ * records the time of its last run, so the price R of rerunning the selected tests is known before
+ * deciding.  Trying a proof costs about c (the median of the session's recent attempts) and saves R with
+ * probability p (the share of attempts that proved equality, Laplace-smoothed), so it is tried only when
+ * p*R > c, and under a deadline of R (encoding included): past it the solver gives up and the tests
+ * rerun.  An edit therefore never costs more than about 2R, a cutoff always costs less than R, and when
+ * reruns take microseconds no proof is started.  --prove-always drops the model (no deadline, every edit). */
+static double pc_ring[32]; static int pc_n, pc_tries, pc_wins;
+static double proof_cost(void) { /* median of the last 32 attempts; 0 before the first, so the first is always tried */
+    int n = pc_n < 32 ? pc_n : 32; if (!n) return 0; double s[32]; memcpy(s, pc_ring, n * sizeof(double));
+    for (int i = 1; i < n; i++) for (int j = i; j && s[j - 1] > s[j]; j--) { double t = s[j]; s[j] = s[j - 1]; s[j - 1] = t; }
+    return s[n / 2];
+}
 static int has_z3(void) {
     const char *p = getenv("PATH"); if (!p) return 0; char buf[4096];
     while (*p) { const char *e = strchr(p, ':'); int n = e ? e - p : (int)strlen(p);
@@ -55,7 +69,7 @@ static int check_all(void) {
 static int dcmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
 enum { T_PARSE, T_HASH, T_GEN, T_PATCH, T_SEL, T_RUN, T_PROOF, T_FULL, NT };
 static const char *tnames[NT] = { "parse", "hash", "codegen", "patch", "select", "run", "proof", "full" };
-static int session(char **files, int nfiles, const char *edits, int check, int proofs) {
+static int session(char **files, int nfiles, const char *edits, int check, int proofs) { /* proofs: 0 off, 1 cost model, 2 always */
     size_t n;
     double t0 = now(); load_files(files, nfiles); double tload = now() - t0;
     double tc; int bytes = compile_all(0, &tc); double tc1; bytes += compile_all(1, &tc1); register_tests();
@@ -63,10 +77,12 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
     printf("load %d defs %.3f ms; compile %.3f ms (%d bytes; cache %llu hits, %llu misses; %llu from pack, opened in %.3f ms); %d tests %.3f ms, %d failing\n",
            nall, tload * 1e3, (tc + tc1) * 1e3, bytes, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, pack_secs * 1e3, ntests, trun * 1e3, fail);
     pack_flush();
-    if (proofs && !has_z3()) { proofs = 0; printf("z3 not on PATH: no early cutoff\n"); }
+    const char *ps = getenv("PURE_SOLVER"); /* only the z3 backend needs the binary up front */
+    if (proofs && ps && !strcmp(ps, "z3") && !has_z3()) { proofs = 0; printf("z3 not on PATH: no early cutoff\n"); }
     if (proofs) z3_start();
     char *es = read_file(edits, &n); rp = es; rend = es + n;
-    int ne = 0, nrej = 0, sel_total = 0, full_total = 0, ncut = 0, ntry = 0, bad = 0;
+    int ne = 0, nrej = 0, sel_total = 0, full_total = 0, ncut = 0, ntry = 0, bad = 0, nskip = 0, nlate = 0;
+    double tproof = 0, saved = 0, wasted = 0; /* proof time; reruns avoided; failed proof time */
     double *ts[NT]; int nts[NT] = { 0 }; for (int k = 0; k < NT; k++) ts[k] = xmalloc(sizeof(double) * (n / 4 + 1));
     for (;;) {
         skipws(); if (rp >= rend) break; ne++;
@@ -90,12 +106,17 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
         int nsel = fn || tst || rec ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
         b = now(); t[T_SEL] = b - a;
         const char *how = ""; char extra[4200] = "";
-        if (nsel && fn && old && proofs) {
-            ntry++; char cex[4096] = ""; int r = prove_equiv(old, d, cex, sizeof cex);
-            a = now(); t[T_PROOF] = a - b; b = a;
-            if (r == 1) { for (int i = 0; i < nsel; i++) extend_trace(sel_buf[i], d->sym); ncut++; how = " proved equal, reran none"; nsel = 0; }
-            else how = r == 0 ? " differs" : r == -1 ? " outside fragment" : " unknown";
+        double R = 0; for (int i = 0; i < nsel; i++) R += tests[sel_buf[i]].secs;
+        double pc = proof_cost(), pw = (pc_wins + 1.0) / (pc_tries + 2.0);
+        if (nsel && fn && old && proofs == 1 && pw * R <= pc) { nskip++; how = " proof skipped"; snprintf(extra, sizeof extra, "(reruns %.1f us x p %.2f <= proof %.1f us)", R * 1e6, pw, pc * 1e6); }
+        else if (nsel && fn && old && proofs) {
+            ntry++; char cex[4096] = ""; int r = prove_equiv(old, d, cex, sizeof cex, proofs == 1 ? R : 0);
+            a = now(); t[T_PROOF] = a - b; b = a; tproof += t[T_PROOF];
+            pc_ring[pc_n++ % 32] = t[T_PROOF]; pc_tries++; pc_wins += r == 1;
+            if (r == 1) { for (int i = 0; i < nsel; i++) extend_trace(sel_buf[i], d->sym); ncut++; saved += R; how = " proved equal, reran none"; nsel = 0; }
+            else { wasted += t[T_PROOF]; how = r == 0 ? " differs" : r == -1 ? " outside fragment" : proofs == 1 && t[T_PROOF] >= R ? " over deadline" : " unknown"; nlate += proofs == 1 && r == -2; }
             if (r == 0) snprintf(extra, sizeof extra, "%s", cex);
+            if (proofs == 1) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " (deadline %.1f us)", R * 1e6);
         }
         int nf = 0; for (int i = 0; i < nsel; i++) { Test *tt = &tests[sel_buf[i]]; int was = tt->ok || !tt->trace; run_test(sel_buf[i]); if (!tt->ok && was) nf++; }
         a = now(); t[T_RUN] = a - b;
@@ -115,6 +136,8 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
     }
     printf("%d edits (%d rejected): reran %d tests where a full rerun would run %d; %d of %d equivalence proofs cut off reruns",
            ne, nrej, sel_total, full_total, ncut, ntry);
+    if (proofs) printf(" (%d skipped by the cost model, %d unknown or over deadline); proofs %.1f ms, of which failed %.1f ms; reruns avoided %.1f ms",
+                       nskip, nlate, tproof * 1e3, wasted * 1e3, saved * 1e3);
     if (check) printf("; selection %s", bad ? "UNSOUND" : "sound on every edit");
     printf("\nmedian/mean us:");
     for (int k = 0; k < NT; k++) { if (!nts[k]) continue; qsort(ts[k], nts[k], sizeof(double), dcmp); double s = 0; for (int i = 0; i < nts[k]; i++) s += ts[k][i];

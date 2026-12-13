@@ -33,7 +33,10 @@ typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, 
 /* Sum types reuse records' nodes: K_NEW op 1 builds a variant (kid 0 is its tag), K_FIELD op 1 reads
  * the tag, op 2 reads field aux of variant v; K_INT op 1 is the tag of variant ix.  The type check
  * fills in tags and offsets from the sum's definition, which is a dependency like a record's. */
-static Node *mk(u8 k, int n) { Node *e = xcalloc(1, sizeof *e); e->k = k; e->n = n; if (n) e->kid = xcalloc(n, sizeof(Node *)); return e; }
+/* nodes are never freed (an edit keeps the old version as prev), so they come from a slab: no malloc per node */
+static char *nd_slab; static size_t nd_left;
+static void *nd_alloc(size_t n) { n = (n + 7) & ~(size_t)7; if (n > nd_left) { nd_left = n > (1 << 20) ? n : (1 << 20); nd_slab = xcalloc(1, nd_left); } void *r = nd_slab; nd_slab += n; nd_left -= n; return r; }
+static Node *mk(u8 k, int n) { Node *e = nd_alloc(sizeof *e); e->k = k; e->n = n; if (n) e->kid = nd_alloc(n * sizeof(Node *)); return e; }
 
 enum { D_FN, D_TEST, D_PROVE, D_REC };
 typedef struct Def {
@@ -153,12 +156,12 @@ static void ser(Buf *b, Node *e, int merkle) {
     for (int i = 0; i < e->n; i++) { if (e->kid[i]) ser(b, e->kid[i], merkle); else bput(b, "\xff\xff\xff\xff", 4); }
 }
 static H def_hash(Def *d, int merkle) {
-    Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2);
+    static Buf b; b.n = 0; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2); /* reused: merkle() recurses before, never during, a def_hash */
     if (d->kind == D_REC && d->nv) { bput(&b, &d->nv, 4); for (int v = 0; v < d->nv; v++) { ser_ref(&b, d->vname[v], 0); bput(&b, &d->vnf[v], 4);
             for (int i = 0; i < d->vnf[v]; i++) { ser_ref(&b, d->vfname[v][i], 0); ser_type(&b, d->vfty[v][i], merkle); } } }
     else if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
     else { for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i], merkle); ser_type(&b, d->rty, merkle); ser(&b, d->body, merkle); }
-    H h = hbytes(b.p, b.n); free(b.p); return h;
+    return hbytes(b.p, b.n);
 }
 static void merkle(Def *d) {
     if (d->mk_state == 2) return; if (d->mk_state == 1) die("recursion through %s", sym_name[d->sym]);

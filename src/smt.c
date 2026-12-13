@@ -423,18 +423,30 @@ static int prove_once(Def *p, char *cex, int cexcap) {
         else if (m < 0 && abs) res = -2; }     /* cannot confirm a model that may rely on the abstraction */
     fputs("(pop)\n", z3in); fflush(z3in); return res;
 }
-/* are two versions of a function equal on every input? same codes as prove */
-static int prove_equiv(Def *a, Def *b, char *cex, int cexcap) {
+/* verdicts by the pair of Merkle hashes: a Merkle hash fixes the whole call closure, so the verdict is a
+ * fact about the two closures and holds whenever the pair recurs (an edit reverted and re-applied) */
+typedef struct { H a, b; int r; } EqV; static EqV *eqv; static int eqv_n, eqv_cap;
+static int *eqv_find(H a, H b) { for (int i = 0; i < eqv_n; i++) if (heq(eqv[i].a, a) && heq(eqv[i].b, b)) return &eqv[i].r; return NULL; }
+/* are two versions of a function equal on every input? same codes as prove.  deadline (seconds, 0 none)
+ * bounds the whole call, encoding included: past it the answer is -2 (unknown) */
+static int prove_equiv(Def *a, Def *b, char *cex, int cexcap, double deadline) {
     if (a->np != b->np || a->rty != b->rty) return 0; for (int i = 0; i < a->np; i++) if (a->pty[i] != b->pty[i]) return 0;
+    double t0 = now();
     if (smt_define(a) < 0 || smt_define(b) < 0) return -1;
+    int *known = eqv_find(a->mk, b->mk); if (known) return *known;
+    double left = deadline - (now() - t0); if (deadline > 0 && left <= 0) return -2; /* the definitions stay with the solver for later queries */
     for (int i = 0; i < a->np; i++) { Buf t = { 0 }; smt_sort(&t, a->pty[i]); free(t.p); }
     Buf q = { 0 }; bput(&q, "(push)\n", 7);
     if (!smt_params(&q, a)) { free(q.p); return -1; }
     smt_apply(&q, a, "oa"); smt_apply(&q, b, "ob");
     bput(&q, "(assert (not (= (", 17); fname(&q, a); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); for (int i = 0; i < a->nor; i++) bprintf(&q, " oa%d", i);
-    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); for (int i = 0; i < b->nor; i++) bprintf(&q, " ob%d", i); bput(&q, "))))\n(check-sat)\n", 17);
+    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); for (int i = 0; i < b->nor; i++) bprintf(&q, " ob%d", i); bput(&q, "))))\n", 5);
+    if (deadline > 0) bprintf(&q, "(set-option :timeout %d)\n", (int)(left * 1e3) + 1);
+    bput(&q, "(check-sat)\n", 12);
     const char *r = z3_check(q.p); free(q.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (res == 0 && cex) get_cex(a, cex, cexcap);
-    fputs("(pop)\n", z3in); fflush(z3in); return res;
+    fputs(deadline > 0 ? "(pop)\n(set-option :timeout 10000)\n" : "(pop)\n", z3in); fflush(z3in);
+    if (res >= 0) { if (eqv_n == eqv_cap) { eqv_cap = 2 * eqv_cap + 64; eqv = realloc(eqv, eqv_cap * sizeof(EqV)); } eqv[eqv_n++] = (EqV){ a->mk, b->mk, res }; }
+    return res;
 }
 
