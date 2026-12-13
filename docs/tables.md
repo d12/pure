@@ -17,6 +17,7 @@ The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables
 - `(key f...)`: one to five `int` fields. A single key is an id; several make a composite key (a join table such as `(follows (from int) (to int) (key from to))`).
 - `(unique IX f...)` and `(index IX f...)`: up to 16 indexes of up to 4 fields each. A non-unique index is how has-many works: the posts of an author are the range of one `author` value.
 - `(check NAME RULE)`: up to 32 validations, enforced by every save (below).
+- `(search IX s... f...)`: a text search index: `int` scope fields, then the `bytes` fields searched; ranked substring search, every-word search and trigram similarity, kept in step by `save` and `del` (`docs/search.md`). Load `lib/search.pure` and what it loads.
 
 Fields are `int` or `bytes`; nested records, sums and arrays are not stored (encode them as bytes, or use another table).
 
