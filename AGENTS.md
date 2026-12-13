@@ -40,7 +40,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
 | `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
 | `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
-| `src/types.c` | Local type check (int, bytes, (arr T), records); codegen only uses the field indices it resolves. |
+| `src/types.c` | Local type check (int, bytes, (arr T), records, sums); codegen only uses the field indices and tags it resolves. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
@@ -48,9 +48,11 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
+| `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
-| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`); `#include`d by `pure.c`, not compiled separately. |
-| `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), and the 100k-definition scale driver (`gen_scale.py`, `scale.c`). Results are in `docs/design.md`. |
+| `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. |
+| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
+| `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
@@ -68,6 +70,7 @@ make prove      # run proofs; needs z3 on PATH
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
+make db-check      # src/db.c on 1M keys against a reference, with timings
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.

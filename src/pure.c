@@ -84,11 +84,14 @@ static i64 parse_arg(const char *s, int ty) {
 static void print_val(FILE *f, i64 v, int ty) {
     if (tkind[ty] == 0) { fprintf(f, "%lld", (long long)v); return; }
     if (tkind[ty] == 4) { db_print(f, v); return; }
-    i64 n = *(i64 *)v;
+    i64 n = *(i64 *)v; i64 v0 = v;
+    if (tkind[ty] == 3 && defs[telem[ty]]->nv) { Def *r = defs[telem[ty]]; i64 v = ((i64 *)v0)[1]; fprintf(f, "(%s.%s", sym_name[r->sym], sym_name[r->vname[v]]);
+        for (int i = 0; i < r->vnf[v]; i++) { fprintf(f, " %s=", sym_name[r->vfname[v][i]]); print_val(f, ((i64 *)v0)[2 + i], r->vfty[v][i]); } fputc(')', f); return; }
     if (tkind[ty] == 3) { Def *r = defs[telem[ty]]; fprintf(f, "(%s", sym_name[r->sym]);
         for (int i = 0; i < r->nf; i++) { fprintf(f, " %s=", sym_name[r->fname[i]]); print_val(f, ((i64 *)v)[1 + i], r->fty[i]); } fputc(')', f); return; }
     if (ty == T_BYTES) { fputc('"', f); for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f); return; }
     fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }
 #include "session.c"
+#include "http.c"
 #include "drivers.c"

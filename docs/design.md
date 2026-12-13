@@ -12,6 +12,9 @@ Where things now live:
 | `examples/basics.pure` | Example program with tests and proofs |
 | `examples/data.pure` | Arrays, bytes (strings) and proofs over them |
 | `examples/records.pure` | Records (an order/line-item model) and proofs over them |
+| `examples/sums.pure` | Sum types (shapes, an option, a parse result) and proofs over them |
+| `examples/db.pure` | The database as a value: a users API as `(db, request) -> (db', response)`, tests, proofs, and an HTTP handler for `pure serve` |
+| `docs/db.md` | Database design: persistent B+tree, commit out of the arena, disk layout, read sets and selection, SMT encoding, measurements |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
 | `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
@@ -36,6 +39,10 @@ make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure
 build/pure build examples/basics.pure count-primes -o build/count-primes
 qemu-aarch64 build/count-primes 200000           # 17984; runs natively on Graviton
 make blake3-check                                  # src/blake3.c against the official test vectors
+
+# HTTP/1.1 server over a pure handler (src/http.c); bench/http.sh compares it with Ruby
+build/pure serve examples/web.pure handle --port 8080 [--workers N]
+curl localhost:8080/users/42                       # {"id":42,"name":"user-42"}
 ```
 
 On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. The macOS path has been type-checked against stub Darwin declarations (`clang --target=aarch64-linux-gnu -D__APPLE__`) but not yet compiled with the real SDK or run on an M2.
@@ -60,6 +67,16 @@ A stale or diverged symbol table can only cost hits, never correctness: the key 
 
 `src/elf.c` writes a static ARM64 Linux ELF with no libc, loader or section headers: a 64-byte ELF header, two program headers, then code. The code is FN's static call closure, compiled by the same `codegen()` as the JIT in production mode, so what tests ran is byte-for-byte what ships. Calls still go through the slot table: the second segment is a zero-fill RW mapping at `SLOTS_P`, and `_start` fills each used slot with an `adr`-computed address, so the file needs no relocations. `_start` parses argv as decimal i64s (missing ones are 0), calls FN, writes the result and a newline with `write`, and exits 0 via `exit`. The output is identical whether built on x86-64 or ARM64.
 
+### The web layer (`pure serve`)
+
+A handler is an ordinary definition `(def handle ((req request)) response ...)`, where `request` and `response` are records the program declares; `examples/web.pure` routes seven paths (a path parameter, a query parameter, a POST body, a header, 400/404/405) in Pure. `src/http.c` binds by field name, so the program decides what a request carries and the runtime has no request type of its own: the bytes fields `method`, `path`, `query` and `body` get those parts of the request and any other bytes field the header of that name (case-insensitive, empty if absent); from the response it sends `status`, `body`, and every other non-empty bytes field as a header (CR/LF in values are replaced, so a handler cannot inject headers).
+
+The server is one epoll loop per worker: non-blocking accept, keep-alive and pipelining, HTTP/1.0 `connection: close`, 64 KB header and 16 MB body limits. For each request it resets the arena, builds the request record and its byte blocks in it, calls the production-mode JIT code and copies the response out; nothing survives a request but the bytes written back, so there is still no GC. An arena exhaustion or other trap inside the handler becomes a 500 (`sigsetjmp` around the call) instead of killing the server. `--workers N` forks after compiling; each worker has its own copy of the arena and its own `SO_REUSEPORT` socket.
+
+A handler may also take the database: `(def h ((d db) (req R)) S ...)` where `S` has a `db` field. The server passes the committed database, and after the call commits the result's `db` (copying its new nodes out of the arena) and releases the old root; a trap commits nothing. Such a handler runs in one worker. `pure serve examples/db.pure http` serves a users API this way; see `docs/db.md`.
+
+Integration tests are plain tests calling `handle` on `(new request ...)`, so they run exactly the code a live request runs and get exact selection: editing `user` reruns only the three tests whose requests reached it. Not yet: the `db` and `clock` arguments of step 8, HTTP/1.1 chunked request bodies, TLS (to sit behind a proxy), and URL percent-decoding (the handler sees the raw path).
+
 ## The language (native prototype)
 
 The surface syntax is an interchange format for agents. The canonical program is the store of definitions, keyed by hash.
@@ -67,9 +84,10 @@ The surface syntax is an interchange format for agents. The canonical program is
 ```
 (def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
 (rec R (field T) ...)       record type: a fixed-layout immutable block; records may nest but not cycle
+(sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
-T: int | bytes | (arr T) | R
+T: int | bytes | db | (arr T) | R | S
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0
@@ -80,7 +98,10 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (bget s i d)      byte i of bytes, zero-extended, or d if out of range
       (new R v...)      build a record
       (. R field e)     read a field (R is named so the offset depends on this body and R only)
+      (make S variant v...)                 build a variant
+      (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
+db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 ```
@@ -93,6 +114,8 @@ strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 
 **Loops with symbolic bounds are abstracted soundly.** A loop whose bounds are not small constants (`(for i 0 (len s) ...)`, `(for i 0 n ...)`) is encoded as its first 8 iterations exactly, then, if it is still running, a free *oracle* value for the rest. Every occurrence of such a loop in the fully expanded query has its own oracle: a definition takes its oracles as extra `define-fun` parameters and passes each call site a fresh slice, so there is no functional-consistency coupling and no uninterpreted function over arrays (with those, Z3 answered `unknown`). The real remainders are one assignment of the oracles, so `unsat` proves the claim for every input of any length. Loops inside an `arr`/`bytes` element body would need one oracle per element and stay outside the fragment.
 
+**Inductive invariants bound the oracles.** For an int accumulator, `smt_invariants` runs Houdini over seven interval templates in `A` (the accumulator) and `E = i - lo` (iterations done): `A >= init`, `A <= init`, `A >= 0`, `A <= init + E`, `A >= init - E`, `A <= 1`, `A <= init + 255 E`, each vacuous past 2^55 steps so no bound can wrap. A template survives if it holds at entry and every step from a state satisfying all survivors preserves it, with every variable the loop reads left free. At the cut-off the oracle is replaced by itself if it satisfies the survivors at the exit (`i = hi`, or for a `while` loop a second oracle between the cut-off and `hi`), else by the largest surviving lower bound, which every reachable exit also satisfies. So "a count never exceeds the length" and "a byte sum is at most 255 times the length" are proved for every length. Properties that relate elements (`upper` leaves no lowercase `a`) still need richer invariants and stay `bounded`. Inference costs a few Z3 queries per abstracted loop: `count-le-len` takes 0.4–0.6 s; `PURE_SMT_DEBUG=1` prints the surviving template mask per loop.
+
 `prove` then works in up to two rounds:
 
 1. The full query. `unsat` is **proved**. `sat` gives a model.
@@ -101,6 +124,8 @@ strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 **Every counterexample is confirmed on the machine.** The model is read back (a small parser for Z3's `as const`/`store`/`ite`/`let`/`lambda` array terms), the parameters are built in the arena exactly as the encoding describes them, and the claim's own compiled code is run on them. `REFUTED` is reported only when the real code returns 0. A model the code does not refute is `unknown` if it may rest on an oracle, and `MISMATCH` (an encoding bug, never a verdict) if no loop was abstracted. This also cross-checks the SMT encoding against both code generators on every refutation.
 
 **Cached code is keyed by the compiler too.** `code_key` includes `PURE_BUILD_ID`, a checksum of the compiler sources set by the Makefile, so a pack written by one compiler is never executed by another whose code generator differs.
+
+**Sum types are records with a tag.** A sum is a `[n][tag][fields]` block and a dependency of its users exactly like a record (same `D_REC` kind, same trace marks, code keys and re-checks). `case` desugars at conversion into a `let` and a chain of tag tests whose tag constants and field offsets the type check fills in from the sum's definition, so the code generator needed no new node kinds. The type check rejects a `case` that misses or repeats a variant; since an edit that adds a variant re-checks every user, it is rejected while any `case` is incomplete. In SMT a sum is a datatype with one constructor per variant; a `prove` parameter of a sum type is a free tag in `[0, nv)` choosing among canonically built variants. `examples/sums.edits` reorders variants (all tags change, 3 of 7 tests rerun), and drops or adds a variant (rejected, store unchanged).
 
 **Proofs cover data.** A block type `T` is an SMT datatype `(mkT len data)` with an `(Array (_ BitVec 64) E)` data field. Constructors are Z3 lambdas that put the default element outside `[0, len)`, so values are canonical and SMT equality is observable equality. A block parameter of a `prove` is built the same way from a free length in `[0, 2^32]` and a free array, and a record parameter from its fields, recursively. Arrays of blocks or records as parameters (`(arr (arr int))`, `(arr item)`) are outside the fragment for now, since every element would need to be canonical. Constructors with symbolic lengths are fine. In `examples/data.pure`, `cat-len`, `cat-right`, `upper-len` and `upper-idempotent` are proved for strings of every length in 1 to 94 ms each, and the first draft of `cat-right` was refuted with a real counterexample (a negative index).
 
@@ -130,7 +155,8 @@ From the native prototype, on this session's Xeon VM unless noted:
 
 - `basics.pure`: 7 of 7 tests pass on x86-64, and on ARM64 under qemu.
 - `data.pure`: 10 of 10 tests pass on x86-64 and on ARM64 under qemu; 24 definitions compile in 0.19 ms (3,880 bytes x86-64, 4,744 bytes ARM64). Proofs: 6 proved, `wrong-upper-first` refuted with `s = "pp"`.
-- Loop proofs (`data.pure`, Z3 5.5): `bounded-count-le-len` 314 ms, `bounded-upper-has-no-lower-a` 66 ms, `bounded-eq-refl` 4 ms; `wrong-upper-identity`, `wrong-few-x` (a string with 3+ `x`) and `wrong-sum-nonneg` refuted in 7–45 ms, each confirmed by running the compiled claim.
+- Loop proofs (`data.pure`, Z3 5.5): with invariant inference `count-le-len` (0.4–0.6 s) and `sum-bytes-le-255-len` (0.5 s) are proved for every length. Before inference, `count-le-len` was only bounded in 314 ms; `bounded-upper-has-no-lower-a` 66 ms, `bounded-eq-refl` 4 ms; `wrong-upper-identity`, `wrong-few-x` (a string with 3+ `x`) and `wrong-sum-nonneg` refuted in 7–45 ms, each confirmed by running the compiled claim.
+- `sums.pure`: 7 of 7 tests on x86-64 and ARM64 (qemu). Proofs: `or-else-some` 1 ms, `scale-zero` 107 ms, `perimeter-doubles` 235 ms, `index-in-range` (a `while` search, every length) 0.3–0.5 s; `wrong-scale-keeps-perimeter` refuted and confirmed in 77 ms. Non-linear claims (`area (scale s 1) = area s`, three multiplications) still time out in Z3.
 - `records.pure`: 5 of 5 tests on x86-64 and ARM64 (qemu). Proofs: `swap-twice` 10 ms, `line-total-no-qty` 2 ms, `rename-keeps-total` 0.3 ms, `manhattan-symmetric` 0.8 s; `wrong-discount-unbounded` refuted in 34 ms. Non-linear claims are where Z3 struggles: `(* s c) / 100 <= s` for `0 <= s <= 10^6` took 8.9 s, so it is left out of the example; it is a good benchmark for the in-tree solver.
 - Bytes throughput: build a 100 MB string, upper-case it, count one byte (`(count-byte (upper (bytes n i (+ 97 (% i 26)))) 65)`, n = 10^8): Pure 534 ms; the same loops in C take 513 ms at -O0 and 258 ms at -O2 (`gcc`, wall time including page faults). Pure is at C -O0 here; the gap to -O2 is per-element bounds checks, the `%` branch pair and no vectorisation.
   - 19 definitions compile in 0.11 ms (1,195 bytes of x86-64 code; 1,764 bytes on ARM64).
@@ -159,6 +185,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
   - Code cache: cold compile of all 212,000 code objects (both modes) 600–670 ms; warm from disk 55–100 ms for compile plus 60–95 ms to open the pack (symbol table 30 ms, index 30–60 ms). Pack 23 MB plus a 6.8 MB index. Parsing the 106,000-definition source file is now the largest cost of a process start, at 500–1,000 ms.
   - Running 6,000 tests (mean 6 definitions executed, static closure up to 31): 30–56 ms with closure-sized traces, against 120–158 ms when every test cleared and scanned the whole trace table.
   - `basics.pure` warm start: compile 0.007–0.02 ms from the pack, against 0.14–0.25 ms cold.
+
+- `web.pure`: 16 of 16 tests on x86-64 (0.04 ms for all of them). `curl` against `pure serve` returns the same bodies for `/`, `/hello/Nat`, `/users/42`, `/users/abc` (400), `/add/40/2`, `/search?q=pure`, `POST /echo`, `/agent`, `/nope` (404) and `DELETE /` (405). Proofs (Z3): `not-found-is-404`, `index-status`, `echo-status` proved in 6–12 ms; `bounded-echo-is-body` 0.17 s; `bounded-user-status` (every `user` response is 200 or 400) 11 s; `wrong-text-always-ok` refuted. The whole-router claim "every status of `handle` is 200, 400, 404 or 405" is `unknown` after 20 s, so it is not in the example: a target for the in-tree solver and loop induction. Loops inside a `bytes`/`arr` element are outside the fragment, which is why `digits` uses a loop-free `pow10`.
 
 ## Benchmarks (`bench/`)
 
@@ -238,6 +266,21 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
 - `put_def`'s recursion check clears a `nsym`-byte visited array for each callee: 2 × 106 KB per edit, most of its 23 µs median. An epoch-stamped visited array, as `closure()` already uses, would make it proportional to the reachable callees.
 - Cold builds cost about 8 µs per definition end to end (parse, check, hash, both compiles), about 0.8 s for 100k definitions in one thread. Re-reading the whole file costs about 0.5 s, so the edit loop must keep the live store and apply edits rather than reload the file.
 
+### HTTP (`bench/http.sh`)
+
+Keep-alive requests/s with `bench/http_load.c` (in-tree; no wrk or ab in the sandbox), 16 connections with one request in flight each, 5 s per row, server and load generator sharing the 4-vCPU sandbox Xeon (so these are floors, and the generator's 16 threads compete with the server). Ruby 3.3.6 without YJIT, Puma 8.2, the Rack app in `bench/hello.ru` (`[200, {...}, ["Hello, world!\n"]]`). Puma closes a keep-alive connection after 1,000 requests; the generator reconnects.
+
+| server | route | req/s | p50 | p99 |
+|---|---|---|---|---|
+| `pure serve`, 1 worker | `/hello/world` (routing + `cat`) | 68,600 | 216 µs | 473 µs |
+| `pure serve`, 1 worker | `/users/42` (parse + JSON) | 59,900 | 243 µs | 564 µs |
+| `pure serve`, 2 workers | `/hello/world` | 173,300 | 82 µs | 256 µs |
+| Puma, 1 process × 5 threads | `/` (constant body) | 8,500 | 1.7 ms | 4.0 ms |
+| Puma, 2 workers × 5 threads | `/` | 16,600 | 0.76 ms | 3.0 ms |
+| WEBrick | `/` | 352 | 44 ms | 52 ms |
+
+One Pure worker doing real routing serves 8× single-process Puma's constant hello-world, and 10× with two of each. WEBrick's 44 ms is a delayed-ACK stall per request (it writes headers and body separately), not compute. Two runs agreed within 10% except Puma 1-process (8.5k–9.1k). Not yet measured: Puma under YJIT, Graviton, and a load generator on a separate machine.
+
 ## Next steps (the plan when this was handed off)
 
 1. **Benchmarks and an edit-loop driver**:
@@ -248,10 +291,10 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
 5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
-   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Next: sum types/options, a standard library of string and array functions written in Pure, induction for loops with symbolic bounds (k-induction or invariant inference over the oracle encoding, so `bounded-*` claims become full proofs), in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
-   - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
+   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Next: a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n));
+   - the database as a persistent value (`Db -> Db` transactions): the in-memory core is done (`src/db.c`, `examples/db.pure`, design and measurements in `docs/db.md`): a `db` type, seven primitives, a persistent B+tree with path copying, commits out of the arena into a refcounted heap, read sets logged per test (`pure test --reads`), an SMT encoding for get/put/del/has, and `pure serve` committing a handler's database between requests. 1M keys: get 1.1 µs, put 3.6 µs in committed transactions, range scans 0.2–0.3 µs/key (`make db-check`). Next: the append-only on-disk node log with content-hashed roots, fixtures as data, read sets joined to traces for selection (checked by the session's full rerun), in-place update of nodes a transaction owns, and ordered queries in the proof fragment.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
-8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule.
+8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule. Done for `request -> response` (`pure serve`, `src/http.c`, `examples/web.pure`; see "The web layer" above). Next: the `clock` argument (the `db` argument is done: `(def h ((d db) (req R)) S)`, see `docs/db.md`), percent-decoding and form parsing in Pure, chunked bodies, a sequence-of-requests test form, routes as a sum type (sums landed in #11), and the HTTP benchmark on Graviton.
 
 ## Known limits and caveats
 
@@ -261,6 +304,6 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
 - **Trace cost scales with a test's static closure,** not with the work it does: a test whose body could reach most of the program but executes little still pays for the whole closure. Fixing that needs the prologue to append to a list on first entry (codegen change).
 - **The code pack only grows,** and concurrent processes that both add symbols keep only the first's symbol table (correct, fewer hits for the second).
 - **Array-building folds are O(n²).** `(for ... acc (arr ...))` copies the accumulator on every step until in-place update of uniquely owned blocks lands.
-- **`pure build` rejects block types and allocation** until the ELF sets up an arena.
+- **`pure build` takes int arguments and prints an int result.** Functions inside may allocate: the ELF maps a 1 GB zero-fill arena segment after the control page at `ARENA`, and exhaustion kills the process with SIGTRAP.
 - **Z3 is an external dependency,** and its first query is slow (~290 ms).
 - **ARM64 has only been tested under qemu,** not on real Graviton or M2 hardware.
