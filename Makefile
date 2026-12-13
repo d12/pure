@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 macos blake3-check tls-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
+.PHONY: all test prove check arm64 macos blake3-check tls-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE)
 
@@ -102,3 +102,8 @@ build/fuzz: tests/fuzz.c tests/fuzz-cov.c $(SRCS)
 	$(CC) $(SAN) -o $@ build/fuzz.o build/fuzz-cov.o
 fuzz: build/fuzz
 	@st=0; for t in $(FUZZ_TARGETS); do build/fuzz $$t $(FUZZ_SECS) build || st=1; done; exit $$st
+
+# Bounded memory-safety proofs of the shipped C with CBMC (apt-get install cbmc; docs/verify.md).  Each
+# harness in tests/verify/ includes src/pure.c unchanged.  CBMC_SOLVER=--z3 proves the same on Z3.
+verify:
+	@tests/verify/run.sh
