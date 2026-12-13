@@ -8,8 +8,8 @@ A JSON API for a social feed. Run it with a durable database and two workers:
 
 ```bash
 head -c 64 /dev/urandom > /tmp/session.key
-build/pure serve lib/bytes.pure lib/table.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure examples/app/feed.pure main \
-  --frame http.framer --trap http.trap --port 8080 --db /tmp/feeddb --workers 2 --key session=/tmp/session.key
+build/pure serve $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure main \
+  --frame live.framer --trap live.trap --push push --port 8080 --db /tmp/feeddb --workers 2 --key session=/tmp/session.key
 curl -X POST localhost:8080/signup -d 'name=ada&email=ada%40example.com&password=hunter222'   # {"id":1,"token":"..."}
 curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 ```
@@ -27,6 +27,7 @@ curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 | `GET /blobs/ID/UNTIL/SIG` | link | a signed link: 303 to a presigned S3 GET, or the bytes while the upload job is pending |
 | `GET /`, `POST /join`, `POST /signin` | no | HTML: sign-in forms, or your timeline with a post form; join and sign-in set a signed session cookie (`framework/session.pure`) |
 | `POST /new`, `POST /signout` | yes (cookie + CSRF token) | HTML forms: post, sign out (deletes the session and clears the cookie) |
+| `GET /cable`, `GET /live.js` | yes (cookie or bearer, same origin) | WebSocket: channels `feed` (your timeline) and `posts` (a user's); each new post is pushed to its followers as it commits, resumable by cursor (`docs/live.md`); `/live.js` is the page's client |
 
 Bodies are forms or JSON objects (`content-type: application/json`); invalid JSON is answered 400 before routing. Every non-GET request that carries the session cookie needs its CSRF token, checked in `handle` before routing (`session.decide`), so no handler can skip it. Pages are `framework/html.pure` templates, so post bodies and names are escaped by construction. See `docs/web.md`.
 
@@ -102,7 +103,7 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 | 11 | File uploads and storage (ActiveStorage) | bodies over 1 MiB spooled to disk by the host (never in memory), blob references outside the B+tree, `framework/multipart.pure`, `framework/storage.pure`: files in S3 by background job, direct uploads through presigned PUTs, owner-only access (proved), signed expiring links, type sniffing and image size, attachments; the feed app has avatars and private files (`docs/storage.md`) | done (first cut) | Variants (thumbnails); S3 multipart upload for objects over a few hundred MB (the PUT reads the blob into memory); other services; purging unattached files |
 | 12 | Time zones, dates, i18n | `now` in ms only | missing | Calendar and time-zone library in Pure (tz data as a fixture), date formatting, translation tables as data |
 | 13 | Caching (fragment, low-level, HTTP) | `(cached NAME F)`: `pure serve` caches F by the bytes of its (int and bytes, never db) arguments, so a hit is exactly the call and nothing is ever invalidated (`docs/caching.md`); `http.fresh`: ETag from a hash of the body, 304 when it matches; the feed caches post JSON and HTML fragments (2.8x on a post listing) | done (first cut) | Whole GET handlers cached by read set and commit (needs recent write sets in shared memory), a cache shared across workers, cache-control helpers |
-| 14 | WebSockets / ActionCable, SSE | none | missing | Long-lived connections in the event loop; a channel is a pure step function over messages; pub/sub across workers from db commits |
+| 14 | WebSockets / ActionCable, SSE | connection `state`, `topics`, `notify` and `--push` in the host; `framework/websocket.pure` (RFC 6455 in Pure) and `framework/live.pure` (channels, subscriptions with cursors, session re-checked on every push); the feed pushes each new post to followers' sockets as it commits, and the page prepends it (`docs/live.md`) | done (first cut) | Server heartbeats (a per-connection timer hook), an SSE helper, fragmented and binary messages, pub/sub across several servers |
 | 15 | Asset pipeline, JS, CSS (Propshaft, importmap) | none | missing | Static file serving with content-hashed names; precompiled assets embedded at build time |
 | 16 | Rate limiting, CORS, security headers | by hand | missing | Middleware as functions around `handle`; rate counters in the db or in worker memory |
 | 17 | Console, runner, seeds, admin | `pure run` on a fixed program; fixtures as data | partial | `pure console --db DIR` to evaluate expressions against a live snapshot; seeds as fixtures |

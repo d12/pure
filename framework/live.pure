@@ -1,0 +1,123 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/websocket.pure
+; Live updates (the Action Cable equivalent) over WebSockets, in Pure (docs/live.md).  The host gives every
+; connection a `state` (bytes) that it hands back on each call, indexes the connection under the `topics` a
+; call returns, publishes the `notify` topics after a call's commit, and then runs the program's --push
+; function on each connection that holds a published topic.  It knows nothing of WebSockets or channels:
+; this file is the protocol, and the app supplies authentication and what each channel sends.
+;
+;   pure serve FILES app.pure main --frame live.framer --trap live.trap --push push --db DIR --key session=FILE
+;
+; One port serves HTTP and WebSockets: while `state` is "", the connection speaks HTTP (http.framer); the app
+; answers an upgrade request with ws.handshake and the state live.open returns, and from then on the framer
+; reads frames.  The state of a WebSocket connection is
+;   "W" be64 ident, 1 byte n, n bytes cred, then subscriptions of 17 bytes: channel (1), key (be64), cursor (be64)
+; ident is who the connection acts for (a user id), cred what the app re-checks on every push (a session
+; token's hash, so a connection whose session ended hears nothing more), and each subscription is a channel,
+; the key it is about (a user id, a room id) and the cursor up to which it has been sent.  A subscription's
+; topic is channel << 56 | key, so subscribing is a value change and the host's index follows it.
+;
+; Pushes read what is new after the cursor from the database.  A push is not one per event: publications
+; between two pushes are one push, a client that reconnects sends the cursor it has, and nothing is lost when
+; a wake is coalesced, delayed or dropped (the ring overran), since the database, not the wake, holds the data.
+
+(rec live.in (in bytes) (now int) (entropy bytes) (blob bytes) (state bytes))
+(rec live.out (db db) (out bytes) (close int) (state bytes) (topics bytes) (notify bytes))
+(rec live.reply (out bytes) (close int)) ; --trap's answer
+(def live.input ((b bytes) (st bytes) now) live.in (new live.in b now "" "" st)) ; for tests
+(def live.http ((x live.in)) http.in (new http.in (. live.in in x) (. live.in now x) (. live.in entropy x) (. live.in blob x)))
+(def live.ws ((x live.in)) (== (bget (. live.in state x) 0 0) 87)) ; "W": the connection upgraded
+
+; ---- the host hooks
+(def live.framer ((x live.in)) http.framing ; --frame live.framer
+  (if (live.ws x)
+    (let n (ws.frame-bytes (. live.in in x))
+      (if (> n 0) (new http.framing n 0 0 "" 0)
+      (if (== n 0) (new http.framing 0 0 0 "" 0)
+        (new http.framing 0 0 1 (ws.close-frame (if (== n -1) 1002 1009) "") 0))))
+    (http.framer (live.http x))))
+(def live.trap ((x live.in)) live.reply ; --trap live.trap: a WebSocket gets close 1011, HTTP a 500
+  (if (live.ws x) (new live.reply (ws.close-frame 1011 "") 1) (new live.reply (http.render (http.text 500 "resource trap\n") 1) 1)))
+
+; ---- connection state
+(def live.be64 (n) bytes (bytes 8 i (shr n (* 8 (- 7 i)))))
+(def live.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def live.open (ident (cred bytes)) bytes ; the state of a new WebSocket connection; cred longer than 255 bytes is cut
+  (let c (bytes.slice cred 0 255) (bytes.cat3 "W" (live.be64 ident) (bytes.concat (bytes 1 i (len c)) c))))
+(def live.ident ((st bytes)) (live.at64 st 1))
+(def live.base ((st bytes)) (+ 10 (bget st 9 0)))
+(def live.cred ((st bytes)) bytes (bytes.slice st 10 (live.base st)))
+(def live.nsubs ((st bytes)) (/ (max 0 (- (len st) (live.base st))) 17))
+(def live.sub-at ((st bytes) i) (+ (live.base st) (* 17 i)))
+(def live.channel ((st bytes) i) (bget st (live.sub-at st i) 0))
+(def live.key ((st bytes) i) (live.at64 st (+ 1 (live.sub-at st i))))
+(def live.cursor ((st bytes) i) (live.at64 st (+ 9 (live.sub-at st i))))
+(def live.topic (ch key) (bor (shl (band ch 255) 56) (band key 72057594037927935)))
+(def live.find ((st bytes) ch key) ; the index of that subscription, or -1
+  (while i 0 (live.nsubs st) r -1 (< r 0) (if (and (== (live.channel st i) ch) (== (live.key st i) key)) i -1)))
+(def live.max-subs () 32)
+(def live.set-cursor ((st bytes) i c) bytes
+  (let o (+ 9 (live.sub-at st i)) (bytes (len st) k (if (and (>= k o) (< k (+ o 8))) (shr c (* 8 (- (+ o 7) k))) (bget st k 0)))))
+(def live.subscribe ((st bytes) ch key cursor) bytes ; add (at most max-subs), or move an existing one's cursor
+  (let i (live.find st ch key)
+    (if (>= i 0) (live.set-cursor st i cursor)
+      (if (>= (live.nsubs st) (live.max-subs)) st (bytes.concat st (bytes.cat3 (bytes 1 k ch) (live.be64 key) (live.be64 cursor)))))))
+(def live.unsubscribe ((st bytes) ch key) bytes
+  (let i (live.find st ch key) (if (< i 0) st (let a (live.sub-at st i) (bytes.concat (bytes.slice st 0 a) (bytes.slice st (+ a 17) (len st)))))))
+(def live.topics ((st bytes)) bytes (flat (live.nsubs st) i (live.be64 (live.topic (live.channel st i) (live.key st i)))))
+(def live.fired ((in bytes) t) (>= (while i 0 (/ (len in) 8) r -1 (< r 0) (if (== (live.at64 in (* 8 i)) t) i -1)) 0)) ; is t among a push's topics?
+
+; ---- reading a frame: text for the app; control frames answered here
+(sum live.msg (text (data bytes)) (reply (out bytes) (close int)))
+(def live.read ((x live.in)) live.msg ; x holds exactly one frame (live.framer)
+  (let f (ws.decode (. live.in in x)) (let op (. ws.frame op f)
+    (if (and (== op 1) (== (. ws.frame fin f) 1)) (make live.msg text (. ws.frame data f))
+    (if (== op 8) (make live.msg reply (ws.close-frame (ws.close-code f) "") 1)
+    (if (== op 9) (make live.msg reply (ws.pong (. ws.frame data f)) 0)
+    (if (== op 10) (make live.msg reply "" 0)
+      (make live.msg reply (ws.close-frame 1003 "text frames only, unfragmented") 1))))))))
+
+; ---- the message protocol (JSON text frames)
+;   client: {"command":"subscribe","channel":C, ...params}   {"command":"unsubscribe","channel":C, ...}
+;   server: {"type":"welcome"}  {"type":"confirm","channel":C}  {"type":"reject","channel":C}
+;           {"channel":C,"message":M}  {"type":"disconnect","reason":R} before closing
+(def live.command ((m bytes)) bytes (json.get-str m "command"))
+(def live.channel-name ((m bytes)) bytes (json.get-str m "channel"))
+(def live.typed ((t bytes) (ch bytes)) bytes (ws.text (json.bytes (json.obj (json.f+ (json.f "type" (json.str t)) (json.f "channel" (json.str ch)))))))
+(def live.welcome () bytes (ws.text "{\"type\":\"welcome\"}"))
+(def live.confirm ((ch bytes)) bytes (live.typed "confirm" ch))
+(def live.reject ((ch bytes)) bytes (live.typed "reject" ch))
+(def live.message ((ch bytes) (m json)) bytes (ws.text (json.bytes (json.obj (json.f+ (json.f "channel" (json.str ch)) (json.f "message" m))))))
+(def live.disconnect ((reason bytes)) bytes
+  (bytes.concat (ws.text (json.bytes (json.obj (json.f+ (json.f "type" (json.str "disconnect")) (json.f "reason" (json.str reason)))))) (ws.close-frame 1008 "")))
+
+; ---- results
+(def live.http-out ((d db) (out bytes) close) live.out (new live.out d out close "" "" ""))  ; an HTTP answer
+(def live.ws-out ((d db) (out bytes) (st bytes)) live.out (new live.out d out 0 st (live.topics st) "")) ; topics follow the state
+(def live.end ((d db) (out bytes)) live.out (new live.out d out 1 "" "" ""))
+(def live.with-notify ((o live.out) (n bytes)) live.out
+  (new live.out (. live.out db o) (. live.out out o) (. live.out close o) (. live.out state o) (. live.out topics o) n))
+
+(def live-st () bytes (live.subscribe (live.subscribe (live.open 7 "cred") 1 7 10) 2 42 5))
+(test live-state (let s (live-st)
+  (and (and (and (== (live.ident s) 7) (bytes.eq (live.cred s) "cred")) (and (== (live.nsubs s) 2) (== (live.find s 2 42) 1)))
+    (and (and (== (live.cursor s 1) 5) (== (live.cursor (live.set-cursor s 1 99) 1) 99)) (and (== (live.cursor (live.set-cursor s 1 99) 0) 10) (== (live.find s 2 41) -1))))))
+(test live-unsubscribe (let s (live.unsubscribe (live-st) 1 7) (and (== (live.nsubs s) 1) (and (== (live.key s 0) 42) (== (live.nsubs (live.unsubscribe s 1 7)) 1)))))
+(test live-topics (let s (live-st) (let t (live.topics s)
+  (and (== (len t) 16) (and (live.fired t (live.topic 2 42)) (and (live.fired t (live.topic 1 7)) (not (live.fired t (live.topic 1 42)))))))))
+(test live-max-subs (== (live.nsubs (for i 0 40 s (live.open 1 "") (live.subscribe s 1 i 0))) 32))
+(test live-framer (let x (live.input (ws.client-frame 1 "hi" "abcd") (live.open 1 "") 0)
+  (and (and (== (. http.framing len (live.framer x)) 8) (== (. http.framing len (live.framer (live.input "GET / HTTP/1.1\r\n\r\n" "" 0))) 18))
+    (and (== (. http.framing close (live.framer (live.input "\x81\x02hi" (live.open 1 "") 0))) 1) (== (. http.framing len (live.framer (live.input "\x81" (live.open 1 "") 0))) 0)))))
+(def live-kind ((m live.msg)) bytes (case live.msg m (text (d) d) (reply (o c) (if c "close" "reply"))))
+(test live-read (let s (live.open 1 "")
+  (and (and (bytes.eq (live-kind (live.read (live.input (ws.client-frame 1 "{}" "abcd") s 0))) "{}") (bytes.eq (live-kind (live.read (live.input (ws.client-frame 9 "p" "abcd") s 0))) "reply"))
+    (and (bytes.eq (live-kind (live.read (live.input (ws.client-frame 8 "" "abcd") s 0))) "close") (bytes.eq (live-kind (live.read (live.input (ws.client-frame 2 "b" "abcd") s 0))) "close")))))
+
+; Proofs: a subscription's topic names its channel and key; subscribing never drops another subscription.
+(prove live-topic-channel (ch key) (or (or (< ch 0) (> ch 255)) (== (band (shr (live.topic ch key) 56) 255) ch)))
+(prove live-topic-injective (a b k l) (or (or (or (< a 0) (> a 255)) (or (< b 0) (> b 255))) (or (or (or (< k 0) (>= k 72057594037927936)) (or (< l 0) (>= l 72057594037927936)))
+  (or (and (== a b) (== k l)) (!= (live.topic a k) (live.topic b l))))))
+(prove live-ws-state (ident (cred bytes)) (live.ws (live.input "" (live.open ident cred) 0)))
+(prove live-http-state ((b bytes)) (not (live.ws (live.input b "" 0))))
+(prove live-open-ident (ident (cred bytes)) (== (live.ident (live.open ident cred)) ident))
+(prove wrong-live-topic-any-key (ch k l) (or (== k l) (!= (live.topic ch k) (live.topic ch l))))
