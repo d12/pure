@@ -383,11 +383,11 @@ static void sv_uf_data(int x, int y) { /* x and y are compared or merged as valu
     sv_uf[b] = a; sv_ufbad[a] |= sv_ufbad[b]; if (sv_ufmax[b] > sv_ufmax[a]) sv_ufmax[a] = sv_ufmax[b];
 }
 static void sv_uf_bad(int x) { if (!TC(x)) sv_ufbad[sv_uf_find(x)] = 1; }
-static int *sv_cone, sv_ncone;
+static int *sv_tcone, sv_ntcone;
 static void sv_cone_go(int t) {
     sv_uf_touch(t); if (sv_ufbad[t] == 2 || sv_uf[t] != t) return; /* visited marker: bad = 2 before classes start */
     sv_ufbad[t] = 2; for (int i = 0, n = sv_arity(sv_tm[t].op); i < n; i++) sv_cone_go(sv_tm[t].a[i]);
-    sv_push(&sv_cone, &sv_ncone, t);
+    sv_push(&sv_tcone, &sv_ntcone, t);
 }
 static int *sv_wrmap, *sv_wrst, sv_capwr, sv_wrgen;
 static int sv_wr_go(int t) {
@@ -401,21 +401,21 @@ static int sv_wr_go(int t) {
 }
 static int sv_th_shrink(int root) {
     sv_nwr = 0; if (getenv("PURE_SOLVER_NOSHRINK")) return root;
-    sv_ufgen++; sv_ncone = 0; sv_cone_go(root);
-    for (int i = 0; i < sv_ncone; i++) sv_ufbad[sv_cone[i]] = 0;
-    for (int i = 0; i < sv_ncone; i++) { int t = sv_cone[i]; SvTm x = sv_tm[t]; int n = sv_arity(x.op);
+    sv_ufgen++; sv_ntcone = 0; sv_cone_go(root);
+    for (int i = 0; i < sv_ntcone; i++) sv_ufbad[sv_tcone[i]] = 0;
+    for (int i = 0; i < sv_ntcone; i++) { int t = sv_tcone[i]; SvTm x = sv_tm[t]; int n = sv_arity(x.op);
         if (x.op == O_ITE && x.w) { sv_uf_data(t, x.a[1]); sv_uf_data(t, x.a[2]); continue; }
         if ((x.op == O_EQ || x.op == O_SLT || x.op == O_ULT) && sv_tm[x.a[0]].w) { sv_uf_data(x.a[0], x.a[1]); continue; }
         for (int j = 0; j < n; j++) if (sv_tm[x.a[j]].w) sv_uf_bad(x.a[j]);
         if (x.w && x.op != O_VAR && x.op != O_CONST) sv_uf_bad(t); }
-    int *nv = xcalloc(sv_ncone, sizeof(int)); /* per class root (by cone position): variable count */
-    int *pos = xmalloc(sv_ncone * sizeof(int)); (void)pos;
+    int *nv = xcalloc(sv_ntcone, sizeof(int)); /* per class root (by cone position): variable count */
+    int *pos = xmalloc(sv_ntcone * sizeof(int)); (void)pos;
     /* count variables per class: index classes by their root term through a small hash */
-    int hc = 1; while (hc < 2 * sv_ncone + 2) hc *= 2; int *hk = xmalloc(hc * sizeof(int)), *hv = xcalloc(hc, sizeof(int)); memset(hk, -1, hc * sizeof(int));
-    for (int i = 0; i < sv_ncone; i++) { int t = sv_cone[i]; if (sv_tm[t].op != O_VAR || !sv_tm[t].w) continue; int r = sv_uf_find(t);
+    int hc = 1; while (hc < 2 * sv_ntcone + 2) hc *= 2; int *hk = xmalloc(hc * sizeof(int)), *hv = xcalloc(hc, sizeof(int)); memset(hk, -1, hc * sizeof(int));
+    for (int i = 0; i < sv_ntcone; i++) { int t = sv_tcone[i]; if (sv_tm[t].op != O_VAR || !sv_tm[t].w) continue; int r = sv_uf_find(t);
         u64 h = fmix((u64)r) & (hc - 1); while (hk[h] >= 0 && hk[h] != r) h = (h + 1) & (hc - 1); hk[h] = r; hv[h]++; }
     sv_wrgen++; int any = 0;
-    for (int i = 0; i < sv_ncone; i++) { int t = sv_cone[i]; if (sv_tm[t].op != O_VAR || !sv_tm[t].w) continue; int r = sv_uf_find(t);
+    for (int i = 0; i < sv_ntcone; i++) { int t = sv_tcone[i]; if (sv_tm[t].op != O_VAR || !sv_tm[t].w) continue; int r = sv_uf_find(t);
         if (sv_ufbad[r]) continue; u64 h = fmix((u64)r) & (hc - 1); while (hk[h] != r) h = (h + 1) & (hc - 1);
         int w = sv_tm[t].w, k = 2; u64 need = sv_ufmax[r] + (u64)hv[h] + 1; if (sv_ufmax[r] >= (1ULL << 40)) continue;
         while (k < 64 && (1ULL << (k - 1)) < need) k++;
@@ -424,7 +424,7 @@ static int sv_th_shrink(int root) {
         if (t >= sv_capwr) { int nc = 2 * sv_ntm + 1024; sv_wrmap = realloc(sv_wrmap, nc * sizeof(int)); sv_wrst = realloc(sv_wrst, nc * sizeof(int)); memset(sv_wrst + sv_capwr, 0, (nc - sv_capwr) * sizeof(int)); sv_capwr = nc; }
         sv_wrst[t] = sv_wrgen; sv_wrmap[t] = e; any = 1;
         sv_push(&sv_wrold, &sv_nwr, t); sv_nwr--; sv_push(&sv_wrnew, &sv_nwr, nvv); }
-    if (sv_stats) { int nvar = 0, maxk = 0; for (int i = 0; i < sv_ncone; i++) nvar += sv_tm[sv_cone[i]].op == O_VAR && sv_tm[sv_cone[i]].w;
+    if (sv_stats) { int nvar = 0, maxk = 0; for (int i = 0; i < sv_ntcone; i++) nvar += sv_tm[sv_tcone[i]].op == O_VAR && sv_tm[sv_tcone[i]].w;
         for (int i = 0; i < sv_nwr; i++) if (sv_tm[sv_wrnew[i]].w > maxk) maxk = sv_tm[sv_wrnew[i]].w;
         fprintf(stderr, "own solver: %d of %d bit-vector variables reduced to <= %d bits\n", sv_nwr, nvar, maxk); }
     free(nv); free(pos); free(hk); free(hv);

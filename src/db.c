@@ -24,24 +24,36 @@
 typedef struct DN { u32 rc; u8 leaf, pad; u16 n; u32 size; u16 cp, pad2; i64 cnt; i64 e[]; } DN;
 #define DS(x, i) ((u64)(x)->e[3 * (i)])
 #define DK(x, i) ((i64)(x) + (x)->e[3 * (i) + 1])
-#define DV(x, i) ((x)->e[3 * (i) + 2])
+/* children and values are self-relative (target minus the slot's address), so a tree means the same
+ * wherever it is mapped: an on-disk node log is searched in place (src/dbfile.c) */
+#define DVP(x, i) (&(x)->e[3 * (i) + 2])
+#define DV(x, i) ((i64)DVP(x, i) + *DVP(x, i))
+static void dv_set(DN *x, int i, i64 p) { *DVP(x, i) = p - (i64)DVP(x, i); }
 static u64 db_nodes_kept, db_nodes_freed;
 static int db_young(const void *p) { return (const u8 *)p >= arena_base && (const u8 *)p < arena_base + arena_size; }
-static void *db_alloc(size_t n) { u64 *c = arena_ctl; u64 p = c[0]; c[0] += (n + 7) & ~7UL; if (c[0] > c[1]) on_trap(0); return (void *)p; }
+static void *db_alloc(size_t n) { u64 *c = arena_ctl; u64 p = c[0]; c[0] += (n + 7) & ~7UL; if (c[0] > c[1]) __builtin_trap(); return (void *)p; } /* a resource trap: serve aborts the request */
 /* The committed heap: its own reserved region, so a block's owner is decided by its address.  Exact
- * 16-byte size classes up to 4 KB, powers of two above, a free list per class; a block is [class][user]. */
-static u8 *heap_base, *heap_top; static size_t heap_size = 1UL << 36; static void *heap_free[320];
-static int db_ours(const void *p) { return (const u8 *)p >= heap_base && (const u8 *)p < heap_top; }
-static void *heap_alloc(size_t n) {
-    if (!heap_base) { for (; heap_size >= 1UL << 26; heap_size >>= 1) { heap_base = mmap(NULL, heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (heap_base != MAP_FAILED) break; }
-        if (heap_base == MAP_FAILED) die("mmap db heap"); heap_top = heap_base; madvise(heap_base, heap_size, MADV_HUGEPAGE); /* fewer TLB misses on a random walk */ }
-    n += 8; int c; size_t sz;
-    if (n <= 4096) { sz = (n + 15) & ~15UL; c = sz / 16; } else { c = 256; for (sz = 8192; sz < n; sz <<= 1) c++; }
-    u64 *b = heap_free[c]; if (b) heap_free[c] = *(void **)(b + 1);
-    else { if (heap_top + sz > heap_base + heap_size) on_trap(0); b = (u64 *)heap_top; heap_top += sz; }
-    b[0] = c; return b + 1;
+ * 16-byte size classes up to 4 KB, powers of two above, a free list per class; a block is [class][user].
+ * The allocator's state is one struct that `pure serve` moves into shared memory before forking workers
+ * (src/dbstore.c), so every worker sees one heap at one address; it is only touched under the commit lock. */
+typedef struct { u8 *top; u64 used; void *free[320]; } HeapState;
+static HeapState heap_local, *hs = &heap_local;
+static u8 *heap_base; static size_t heap_size = 1UL << 36;
+static int db_ours(const void *p) { return (const u8 *)p >= heap_base && (const u8 *)p < heap_base + heap_size; }
+static void heap_map(int shared) {
+    for (; heap_size >= 1UL << 26; heap_size >>= 1) { heap_base = mmap(NULL, heap_size, PROT_READ | PROT_WRITE, (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (heap_base != MAP_FAILED) break; }
+    if (heap_base == MAP_FAILED) die("mmap db heap"); hs->top = heap_base; madvise(heap_base, heap_size, MADV_HUGEPAGE); /* fewer TLB misses on a random walk */
 }
-static void heap_release(void *p) { u64 *b = (u64 *)p - 1; *(void **)(b + 1) = heap_free[b[0]]; heap_free[b[0]] = b; }
+static size_t heap_class_size(int c) { return c <= 256 ? 16UL * c : 8192UL << (c - 257); }
+static void *heap_alloc(size_t n) {
+    if (!heap_base) heap_map(0);
+    n += 8; int c; size_t sz;
+    if (n <= 4096) { sz = (n + 15) & ~15UL; c = sz / 16; } else { c = 257; for (sz = 8192; sz < n; sz <<= 1) c++; }
+    u64 *b = hs->free[c]; if (b) hs->free[c] = *(void **)(b + 1);
+    else { if (hs->top + sz > heap_base + heap_size) on_trap(0); b = (u64 *)hs->top; hs->top += sz; }
+    hs->used += sz; b[0] = c; return b + 1; /* b[0] >> 16 is the block's offset in the database file once written there (src/dbfile.c) */
+}
+static void heap_release(void *p) { u64 *b = (u64 *)p - 1; int c = b[0] & 0xffff; hs->used -= heap_class_size(c); *(void **)(b + 1) = hs->free[c]; hs->free[c] = b; }
 static int kcmp(i64 a, i64 b) {
     i64 la = *(i64 *)a, lb = *(i64 *)b; int c = memcmp((u8 *)a + 8, (u8 *)b + 8, la < lb ? la : lb);
     return c ? c : (la > lb) - (la < lb);
@@ -55,7 +67,7 @@ static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the 
     while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
     x->cp = cp; size_t off = sizeof(DN) + 24 * n;
     for (int i = 0; i < n; i++) { i64 k = e[2 * i], l = *(i64 *)k; *(i64 *)((u8 *)x + off) = 0; memcpy((u8 *)x + off + 8, (void *)k, 8 + l);
-        x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; x->e[3 * i + 2] = e[2 * i + 1]; off += 16 + ((l + 7) & ~7); }
+        x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; dv_set(x, i, e[2 * i + 1]); off += 16 + ((l + 7) & ~7); }
     if (leaf) x->cnt = n; else if (cnt >= 0) x->cnt = cnt; else { x->cnt = 0; for (int i = 0; i < n; i++) x->cnt += ((DN *)DV(x, i))->cnt; }
     return x;
 }
@@ -135,6 +147,29 @@ static i64 db_seek(i64 d, i64 k, i64 dflt) {
     while (!x->leaf) { int i = child_ix(x, k); if (i + 1 < x->n) r = DK(x, i + 1); x = (DN *)DV(x, i); }
     int i = lower(x, k); return i < x->n ? DK(x, i) : r;
 }
+/* the least key > k (db-next) and the greatest key < k (db-prev), or dflt: one walk each.  A forward scan is
+ * a loop of db-next with no successor key to build; a backward scan (newest first) is a loop of db-prev. */
+static i64 db_next(i64 d, i64 k, i64 dflt) {
+    DN *x = (DN *)d; if (!x) return dflt; i64 r = dflt;
+    while (!x->leaf) { int i = child_ix(x, k); if (i + 1 < x->n) r = DK(x, i + 1); x = (DN *)DV(x, i); }
+    int i = rank(x, k, 1); return i < x->n ? DK(x, i) : r;
+}
+static i64 db_prev(i64 d, i64 k, i64 dflt) { /* separators are child minima: the child before the first separator >= k holds the answer */
+    DN *x = (DN *)d; if (!x) return dflt;
+    for (;;) { int i = rank(x, k, 0); if (!i) return dflt; if (x->leaf) return DK(x, i - 1); x = (DN *)DV(x, i - 1); }
+}
+/* the number of keys < k, and the key of rank i (0-based) or dflt: subtree counts make both one walk, so a
+ * range count is two ranks and offset pagination is one nth, at any size */
+static i64 db_rank(i64 d, i64 k) {
+    DN *x = (DN *)d; i64 r = 0; if (!x) return 0;
+    while (!x->leaf) { int i = child_ix(x, k); for (int j = 0; j < i; j++) r += ((DN *)DV(x, j))->cnt; x = (DN *)DV(x, i); }
+    return r + rank(x, k, 0);
+}
+static i64 db_nth(i64 d, i64 i, i64 dflt) {
+    DN *x = (DN *)d; if (!x || i < 0 || i >= x->cnt) return dflt;
+    while (!x->leaf) { int j = 0; for (; j < x->n - 1; j++) { i64 c = ((DN *)DV(x, j))->cnt; if (i < c) break; i -= c; } x = (DN *)DV(x, j); }
+    return DK(x, i);
+}
 static i64 db_count(i64 d) { return d ? ((DN *)d)->cnt : 0; }
 static i64 db_empty(void) { return 0; }
 
@@ -149,16 +184,16 @@ static i64 blob_keep(i64 b) {
 }
 static void blob_release(i64 b) { if (db_ours((void *)b) && --((i64 *)b)[-1] == 0) heap_release((i64 *)b - 1); }
 static DN *dn_keep(DN *x) {
-    if (!db_young(x)) { x->rc++; return x; }
+    if (!db_young(x)) { if (db_ours(x)) x->rc++; return x; } /* a node in a mapped file is immutable and uncounted */
     if (x->rc == 0xFFFFFFFFu) { DN *y = (DN *)x->cnt; y->rc++; return y; } /* already copied by this commit */
     DN *y = heap_alloc(x->size); memcpy(y, x, x->size); y->rc = 1; db_nodes_kept++;
-    for (int i = 0; i < x->n; i++) DV(y, i) = x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i));
+    for (int i = 0; i < x->n; i++) dv_set(y, i, x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i)));
     x->rc = 0xFFFFFFFFu; x->cnt = (i64)y; /* forwarding: the arena copy is dead once the call ends */
     return y;
 }
 static i64 db_keep(i64 d) { return d ? (i64)dn_keep((DN *)d) : 0; }
 static void db_release(i64 d) {
-    DN *x = (DN *)d; if (!x || --x->rc) return;
+    DN *x = (DN *)d; if (!x || !db_ours(x) || --x->rc) return;
     for (int i = 0; i < x->n; i++) { if (x->leaf) blob_release(DV(x, i)); else db_release(DV(x, i)); }
     heap_release(x); db_nodes_freed++;
 }
@@ -174,12 +209,13 @@ static void db_rlog_reset(void) { for (int i = 0; i < db_rlog_n; i++) { free((vo
 static int succ_of(i64 a, i64 b) { i64 la = *(i64 *)a, lb = *(i64 *)b; return la == lb + 1 && !((u8 *)a)[8 + lb] && !memcmp((u8 *)a + 8, (u8 *)b + 8, lb); }
 static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n) { DbRead *r = &db_rlog[db_rlog_n - 1]; /* a scan by successor extends one interval */
-        if (lo && r->hi && r->lo != r->hi && succ_of(lo, r->hi)) { free((void *)r->hi); r->hi = key_copy(hi); return; }
+        if (lo && r->hi && r->lo != r->hi && (succ_of(lo, r->hi) || !kcmp(lo, r->hi))) { free((void *)r->hi); r->hi = key_copy(hi); return; } /* forward: seek by successor, or next */
+        if (hi && lo != hi && r->lo && r->lo != r->hi && !kcmp(hi, r->lo)) { free((void *)r->lo); r->lo = key_copy(lo); return; } /* backward: prev */
         if (lo && hi == lo && r->lo == r->hi && r->lo && !kcmp(r->lo, lo)) return; }
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -190,6 +226,11 @@ static i64 dbt_has(i64 d, i64 k) { DB_MARK(DB_HAS); db_read(k, k); return db_has
 /* seek observes that no key lies in [k, result) and that result is one */
 static i64 dbt_seek(i64 d, i64 k, i64 x) { DB_MARK(DB_SEEK); i64 r = db_seek(d, k, 0); db_read(k, r); return r ? r : x; }
 static i64 dbt_count(i64 d) { DB_MARK(DB_COUNT); db_read(0, 0); return db_count(d); }
+/* next observes (k, result]; prev observes [result, k); rank observes every key below k; nth every key up to its result */
+static i64 dbt_next(i64 d, i64 k, i64 x) { DB_MARK(DB_NEXT); i64 r = db_next(d, k, 0); db_read(k, r); return r ? r : x; }
+static i64 dbt_prev(i64 d, i64 k, i64 x) { DB_MARK(DB_PREV); i64 r = db_prev(d, k, 0); db_read(r, k); return r ? r : x; }
+static i64 dbt_rank(i64 d, i64 k) { DB_MARK(DB_RANK); db_read(0, k); return db_rank(d, k); }
+static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 0); db_read(0, r); return r ? r : x; }
 
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
@@ -200,6 +241,10 @@ static void db_init(void) {
         [DB_HAS] = { "db-has", db_has, dbt_has, 2, { T_DB, T_BYTES }, T_INT },
         [DB_SEEK] = { "db-seek", db_seek, dbt_seek, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
         [DB_COUNT] = { "db-count", db_count, dbt_count, 1, { T_DB }, T_INT },
+        [DB_NEXT] = { "db-next", db_next, dbt_next, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_PREV] = { "db-prev", db_prev, dbt_prev, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_RANK] = { "db-rank", db_rank, dbt_rank, 2, { T_DB, T_BYTES }, T_INT },
+        [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -214,11 +259,11 @@ static void db_print_key(FILE *f, i64 k) {
     for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)k)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); }
     fputc('"', f);
 }
-static void db_print_reads(FILE *f) {
-    for (int i = 0; i < db_rlog_n; i++) { fputs(i ? " " : "  reads ", f);
-        if (db_rlog[i].lo && db_rlog[i].lo == db_rlog[i].hi) db_print_key(f, db_rlog[i].lo);
-        else { fputc('[', f); db_print_key(f, db_rlog[i].lo); fputc(' ', f); db_print_key(f, db_rlog[i].hi); fputc(']', f); } }
-    if (db_rlog_n) fputc('\n', f);
+static void db_print_set(FILE *f, DbRead *r, int n) {
+    for (int i = 0; i < n; i++) { fputs(i ? " " : "  reads ", f);
+        if (r[i].lo && r[i].lo == r[i].hi) db_print_key(f, r[i].lo);
+        else { fputc('[', f); db_print_key(f, r[i].lo); fputc(' ', f); db_print_key(f, r[i].hi); fputc(']', f); } }
+    if (n) fputc('\n', f);
 }
 
 /* ---- the SMT encoding: a database is (Array bytes DbE), DbE = dbnone | (dbsome value).  Stored

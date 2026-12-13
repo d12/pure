@@ -1,0 +1,15 @@
+; Edits for `pure session examples/inline.pure examples/inline.edits`: each must leave no stale
+; inlined copy (the full-rerun check also compares every installed code key with a fresh one).
+; 1. change an inlined helper: proved equal; norm2's production code (which inlined sq) is marked for rebuild
+(def sq (x) (* x (+ x 0)))
+; 2. a real change to sq: norm2-34 and sq-3 now fail; norm2's production copy is rebuilt before it runs
+(def sq (x) (+ (* x x) 1))
+; 3. fix it
+(def sq (x) (* x x))
+; 4. grow luma past the inlining limit: bright and count-bright go back to calling it
+(def luma ((p px)) (+ (* 3 (. px r p)) (+ (* 6 (. px g p)) (+ (. px b p) (for i 0 (. px r p) a 0 (+ a (* 0 (+ i (+ i (+ i (+ i (+ i (+ i (+ i (+ i (+ i (+ i i)))))))))))))))))
+; 5. small again: inlined again
+(def luma ((p px)) (+ (* 3 (. px r p)) (+ (* 6 (. px g p)) (. px b p))))
+; 6. reorder the record's fields: every inlined field read (luma inside bright) gets new offsets;
+;    count-bright-200 now builds different pixels and fails, as it would uninlined
+(rec px (b int) (r int) (g int))

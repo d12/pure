@@ -22,7 +22,7 @@ static const char *err;
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         if (!c) { err = "call to undefined function"; return 0; }
-        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : "call to a test or proof"; return 0; }
+        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
         if (c->np != e->n) { err = "arity mismatch"; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
         if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
@@ -30,7 +30,7 @@ static int check_calls(Node *e) {
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
-static int check_def(Def *d) { if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
+static int check_def(Def *d) { if (d->fix) return 1; if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
 static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
@@ -51,17 +51,33 @@ static int put_def(Def *d, int check) {
     else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
     defs[d->sym] = d; d->mk_state = 0;
     for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
+    inl_replaced(d, old); /* inliner sizes and expansion hashes read other definitions' bodies */
     return 1;
 }
+static const char *fix_dir;
+static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
 static void load_forms(const char *text, size_t n, const char *path) {
-    rp = text; rend = text + n;
+    set_fix_dir(path); rp = text; rend = text + n;
     for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
         if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
 }
+/* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
+ * lazily by merkle(); load only has to reject cycles, which merkle() used to find.  Colour DFS over the
+ * dependency graph, iterative so a long call chain cannot overflow the stack. */
+static void load_acyclic(void) {
+    u8 *col = xcalloc(MAXSYM, 1); int *st = xmalloc(2 * MAXSYM * sizeof(int));
+    for (int i = 0; i < nall; i++) { int r = all_syms[i]; if (col[r]) continue; int sp = 0; st[0] = r; st[1] = 0; sp = 1; col[r] = 1;
+        while (sp) { int s = st[2 * sp - 2], *k = &st[2 * sp - 1]; Def *d = defs[s];
+            if (d && *k < d->ncallees) { int c = d->callees[(*k)++];
+                if (col[c] == 1) die("recursion through %s", sym_name[c]);
+                if (!col[c]) { col[c] = 1; st[2 * sp] = c; st[2 * sp + 1] = 0; sp++; } }
+            else { col[s] = 2; sp--; } } }
+    free(col); free(st);
+}
 static void load_finish(void) {
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
-    for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
+    load_acyclic();
 }
 /* reloads replace definitions in place (bench/scale.c re-reads the whole program into the live store) */
 static void load_text(const char *text, size_t n) { load_forms(text, n, NULL); load_finish(); }

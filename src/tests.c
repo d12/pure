@@ -1,5 +1,5 @@
 /* ------------------------------------------------------------ tests with exact traces */
-typedef struct { int sym; i64 result; int ok; int *trace; H *trace_sh; int ntrace; } Test;
+typedef struct { int sym; i64 result; int ok; int *trace; H *trace_sh; int ntrace; double secs; } Test; /* secs: the last traced run, the price of rerunning it */
 static Test *tests; static int ntests, captests;
 static int *test_of_sym; /* sym -> test index + 1 */
 static int **rtest; static int *nrtest, *caprtest; /* sym -> tests whose trace contains it */
@@ -33,7 +33,7 @@ static i64 exec_traced(Test *t, int *nhit) {
     trace_bytes_scanned += n; qsort(tc_hit, h, sizeof(int), icmp); *nhit = h; return r;
 }
 static i64 run_test(int ti) {
-    Test *t = &tests[ti]; int n; i64 r = exec_traced(t, &n);
+    Test *t = &tests[ti]; int n; double t0 = now(); i64 r = exec_traced(t, &n); t->secs = now() - t0;
     int *tr = xmalloc(n * sizeof(int) + 1); H *sh = xmalloc(n * sizeof(H) + 1);
     for (int k = 0; k < n; k++) { int s = tc_hit[k]; tr[k] = s; sh[k] = defs[s]->sh;
         /* rtest already lists ti for anything in the previous trace */
@@ -41,7 +41,7 @@ static i64 run_test(int ti) {
         int dup = 0; for (int q = 0; q < nrtest[s]; q++) if (rtest[s][q] == ti) { dup = 1; break; }
         if (!dup) rtest_add(s, ti); }
     free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = n;
-    t->result = r; t->ok = r != 0; return r;
+    t->result = r; t->ok = r != 0; db_reads_save(ti); return r;
 }
 static int add_test(int sym) {
     if (ntests == captests) { captests = captests ? captests * 2 : 256; tests = realloc(tests, captests * sizeof(Test)); }
