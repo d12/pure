@@ -22,7 +22,7 @@
 #include <setjmp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; } Conn; /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; } Conn; /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy; } InK;           /* field indices, -1 when the record lacks one */
 typedef struct { Def *r; int used, out, close, need, db; } OutK;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
@@ -254,15 +254,16 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
     i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
-    typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0;
+    typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
     hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
-    if (nd != v.root) { dbs_lock(); hst_locked = 1;
+    if (nd != v.root) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); /* outside the lock: the lock covers only checking, appending and publishing */
+        dbs_lock(); hst_locked = 1;
         DbSnap cur = dbs_cur(); i64 rb;
-        /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation, so
-         * the diff skips shared subtrees), else rerun it serially on the current version */
-        if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(v.root, v.seq, nd, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
-        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf); }
-        u64 c = dbs_commit(v.root, nd); if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
+        /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation),
+         * else rerun it serially on the current version */
+        if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(&ws, v.seq, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
+        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf); dbs_ws(&ws, v.root, nd); }
+        u64 c = dbs_commit_ws(v.root, nd, &ws); if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
     return rs;
 }
@@ -402,14 +403,30 @@ static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; /* the flo
 static Conn hst_hc; /* the health socket's marker */
 static Conn *ready[1024]; static int rdead[1024], nready; static int srv_ep;
 static void ready_add(Conn *c, int dead) { for (int i = 0; i < nready; i++) if (ready[i] == c) { rdead[i] |= dead; return; } if (nready < 1024) { ready[nready] = c; rdead[nready++] = dead; } }
-static void conn_resume(Conn *c) { process(c); ready_add(c, 0); } /* a parked flow answered: later pipelined requests run now */
+static void run_conn(Conn *c) { hst_sync = 0; process(c); if (hst_sync > c->dneed) c->dneed = hst_sync; hst_sync = 0; } /* dneed: the commit its answers wait for */
+static void conn_resume(Conn *c) { run_conn(c); ready_add(c, 0); } /* a parked flow answered: later pipelined requests run now */
+/* group commit off the event loop: each worker's sync thread runs the fdatasync for the highest commit an answer
+ * waits for and wakes the loop through a pipe, so the loop keeps serving while the disk works and the requests
+ * that arrive meanwhile join the next sync.  Every request is answered with a wake, even when another worker's
+ * sync already covered it (that worker wakes only its own loop). */
+static Conn hst_sc; static int sy_pipe[2] = { -1, -1 };
+static pthread_mutex_t sy_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t sy_c = PTHREAD_COND_INITIALIZER; static u64 sy_want, sy_done;
+static void *sy_main(void *a) { (void)a;
+    for (;;) { pthread_mutex_lock(&sy_m); while (sy_want <= sy_done) pthread_cond_wait(&sy_c, &sy_m); u64 t = sy_want; pthread_mutex_unlock(&sy_m);
+        dbs_sync_bg(t); sy_done = t; char one = 1; if (write(sy_pipe[1], &one, 1)) {} }
+    return 0;
+}
 static void serve_loop(int ls) {
     int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0); if (hst_health >= 0) ev_add(ep, hst_health, OS_IN, &hst_hc);
     OsEvent evs[256];
+    if (hst_o.db >= 0) { if (pipe(sy_pipe)) die("serve: pipe"); fcntl(sy_pipe[0], F_SETFL, O_NONBLOCK); ev_add(ep, sy_pipe[0], OS_IN, &hst_sc);
+        sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
+        pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (;;) {
         int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1, k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
+            if (c == &hst_sc) { char b[256]; while (read(sy_pipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: the waiting answers are checked below */
             if (c == &hst_hc) { for (;;) { int fd = os_accept(hst_health); if (fd < 0) break; Conn *h = xcalloc(1, sizeof *h); h->kind = 2; h->fd = fd; ev_add(ep, fd, OS_IN, h); } continue; }
             if (!c) { for (;;) { int fd = os_accept(ls); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                     c = xcalloc(1, sizeof *c); c->fd = fd; ev_add(ep, fd, OS_IN, c); } continue; }
@@ -421,19 +438,28 @@ static void serve_loop(int ls) {
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
                 if (r > 0) { c->nin += r; if (c->nin > hst_max_in) { dead = 1; break; } continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
-            if (c->nin > hst_max_in) c->close = 1; else process(c);
+            if (c->nin > hst_max_in) c->close = 1; else run_conn(c);
+            if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
             ready_add(c, dead);
         }
         if (fl_on || tk_h) fl_timeouts();
         if (tk_h && !dbs_w) tk_run();
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
-        if (hst_sync) { dbs_sync(hst_sync); hst_sync = 0; }
+        /* group commit: no answer leaves before the commits it reports, or the versions it read, are durable */
+        u64 dur = hst_o.db >= 0 ? __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) : 0, want = 0; int np = 0;
+        /* no sync of ours in flight: sync here, as one loop turn did before (lowest latency for a lone request);
+         * one in flight: leave the rest to the thread and go on serving */
+        if (hst_o.db >= 0) { u64 mx = 0; for (int i = 0; i < nready; i++) if (ready[i]->dneed > mx) mx = ready[i]->dneed;
+            if (mx > dur) { pthread_mutex_lock(&sy_m); int idle = sy_want <= sy_done; pthread_mutex_unlock(&sy_m);
+                if (idle) { dbs_sync(mx); dur = __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE); } } }
         for (int i = 0; i < nready; i++) { Conn *c = ready[i]; int dead = rdead[i];
-            int r = flush_out(c);
+            if (c->dneed > dur) { ready[np] = c; rdead[np++] = dead; if (c->dneed > want) want = c->dneed; continue; }
+            c->dneed = 0; int r = flush_out(c);
             if (r < 0 || (r == 0 && ((c->close && !c->flow) || dead))) { conn_free(ep, c); continue; }
             if (r == 1) ev_mod(ep, c->fd, OS_OUT, c);
         }
-        nready = 0;
+        nready = np;
+        if (want) { pthread_mutex_lock(&sy_m); if (want > sy_want) { sy_want = want; pthread_cond_signal(&sy_c); } pthread_mutex_unlock(&sy_m); }
     }
 }
 static int srv_listen(int port) {
@@ -467,7 +493,9 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if (hst_o.db >= 0 || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
-    double tc; compile_all(0, &tc); pack_flush(); if (hst_o.db >= 0) db_serve_logged();
+    double tc; compile_all(0, &tc); pack_flush();
+    if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
+    if (hst_o.db >= 0) db_serve_logged();
     signal(SIGPIPE, SIG_IGN);
 #if defined(__APPLE__)
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */

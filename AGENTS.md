@@ -48,6 +48,8 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
+| `src/table.c` | `(table ...)` and `(migration ...)`: expanded at load into ordinary definitions (record, codec, save/del keeping indexes, lookups, pages, `T.valid`, claims). `docs/tables.md`. |
+| `src/migrate.c` | Layout stamps and `pure migrate FILES --db DIR [--check]`: runs pending migrations, `T.valid`, one durable commit; `pure serve --db` refuses mismatched layouts. |
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/solver.c` | Own SMT solver for QF_BV: SMT-LIB parsing, rewrites, bit-blasting, CDCL; serves `smt.c` in-process (`PURE_SOLVER`). |
@@ -74,7 +76,8 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `examples/app/` | `feed.pure`: a social-feed JSON API plus HTML pages (sessions, posts, follows, paginated feed; signed cookie, CSRF, templates, JSON bodies) built to dogfood Pure; run by `make check`. |
 | `docs/dogfood.md` | What building the app found missing, ranked, and the Rails-parity roadmap. |
-| `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`, `codec`, `json`, `jobs`; `s3` and `gmail` contracts), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
+| `docs/tables.md` | Typed tables and migrations: the form, generated definitions, key layout, claims, `pure migrate`, limits. |
+| `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`, `codec`, `json`, `jobs`, `table` (encodings behind typed tables); `s3` and `gmail` contracts), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/macos.md` | Building and running on Apple silicon: what was ported, how it was checked without a Mac, the steps to confirm on the M2. |
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |

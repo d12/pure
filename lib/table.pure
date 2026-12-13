@@ -1,0 +1,41 @@
+; Pure standard library: the encodings behind typed tables (`(table ...)`, docs/tables.md).
+; Load it beside any program that declares a table:  pure test lib/table.pure my.pure
+; Standalone (no other lib file needed), every function total.
+;
+; Keys sort bytewise, so table keys use order-preserving encodings:
+;   int    8 bytes big-endian with the sign bit flipped, so keys sort as signed integers
+;   bytes  8-byte big-endian length, then the bytes: equal values give equal prefixes, and no
+;          encoded value is a prefix of another (index ranges by exact value; order is (length, bytes))
+; Row values put every int field (8 bytes) and every bytes field's length (8 bytes) in a fixed header,
+; then the bytes fields' contents, so a decode is slices at computed offsets, with no loop.
+
+(def table.cat ((a bytes) (b bytes)) bytes
+  (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+(def table.slice ((s bytes) from to) bytes ; [from, to), both clamped to [0, len s]
+  (let lo (max 0 (min from (len s))) (let hi (max lo (min to (len s))) (bytes (- hi lo) i (bget s (+ lo i) 0)))))
+(def table.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def table.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def table.key-int (n) bytes (table.be64 (bxor n -9223372036854775808)))       ; order-preserving
+(def table.at-key-int ((s bytes) off) (bxor (table.at64 s off) -9223372036854775808))
+(def table.key-bytes ((s bytes)) bytes (table.cat (table.be64 (len s)) s))     ; self-delimiting
+; the field of a row value whose 8-byte header slot is at h: bytes fields' contents follow the header
+(def table.field ((v bytes) at n) bytes (table.slice v at (+ at n)))
+(def table.ones (n) bytes (bytes n i 255))
+; number of keys k with p <= k < p ++ ff^(m+1): every such key starts with p, and every p ++ x with |x| <= m is one
+(def table.span ((d db) (p bytes) m) (- (db-rank d (table.cat p (table.ones (+ m 1)))) (db-rank d p)))
+
+(test table-key-int-order
+  (and (and (< (table.compare (table.key-int -5) (table.key-int 3)) 0) (< (table.compare (table.key-int -9223372036854775808) (table.key-int -1)) 0))
+       (and (< (table.compare (table.key-int 0) (table.key-int 1)) 0) (< (table.compare (table.key-int 255) (table.key-int 256)) 0))))
+(def table.compare ((a bytes) (b bytes)) ; bytewise order of keys (as lib/bytes.pure's compare; kept here so this file stands alone)
+  (let r (while i 0 (min (len a) (len b)) d 0 (== d 0) (- (bget a i 0) (bget b i 0)))
+    (if (!= r 0) (if (< r 0) -1 1) (if (< (len a) (len b)) -1 (if (> (len a) (len b)) 1 0)))))
+(test table-key-int-roundtrip (and (== (table.at-key-int (table.key-int -7) 0) -7) (== (table.at-key-int (table.key-int 9223372036854775807) 0) 9223372036854775807)))
+(test table-span (let d (db-put (db-put (db-put (db-put (db-empty) "a" "") "ab" "") "abc" "") "b" "")
+  (and (== (table.span d "a" 1) 3) (and (== (table.span d "b" 0) 1) (== (table.span d "ab" 0) 2)))))
+
+(prove table-key-int-inverse (n) (== (table.at-key-int (table.key-int n) 0) n))
+(prove table-at64-inverse (n) (== (table.at64 (table.be64 n) 0) n))
+(prove table-cat-slice-left ((a bytes) (b bytes) i) (== (bget (table.slice (table.cat a b) 0 (len a)) i 0) (bget a i 0)))
+(prove table-cat-slice-right ((a bytes) (b bytes) i)
+  (== (bget (table.slice (table.cat a b) (len a) (+ (len a) (len b))) i 0) (bget b i 0)))
