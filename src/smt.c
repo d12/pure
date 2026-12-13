@@ -310,7 +310,13 @@ static int smt_ufcall(Buf *b, Def *c, Node *e) {
 static int smt(Buf *b, Node *e) {
     switch (e->k) {
     case K_INT: bprintf(b, "#x%016llx", (unsigned long long)e->v); return 1;
-    case K_STR: { Buf s0 = { 0 }; bprintf(&s0, "((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00)");
+    case K_STR: if (e->v > 4096) { /* a large literal (a data table: lib/tzdata.pure) is an opaque constant of its exact length,
+         * named by its content so every occurrence agrees: spelling out 200 KB as nested stores took minutes per claim */
+            H h = hbytes((const char *)e->str, e->v); char N[64]; snprintf(N, sizeof N, "lit%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b);
+            Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p); smt_uf_need(N, 0, NULL, "(Array (_ BitVec 64) (_ BitVec 8))"); smt_abs_cur = 1;
+            char L[24]; snprintf(L, sizeof L, "#x%016llx", (unsigned long long)e->v); int cv = smt_canon_open(b, T_BYTES);
+            bprintf(b, "(mkT%d %s %s)", T_BYTES, L, N); if (cv) smt_canon_close(b, T_BYTES, L, cv); return 1; }
+        { Buf s0 = { 0 }; bprintf(&s0, "((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00)");
         for (i64 i = 0; i < e->v; i++) { Buf s1 = { 0 }; bprintf(&s1, "(store %.*s #x%016llx #x%02x)", (int)s0.n, s0.p, (unsigned long long)i, e->str[i]); free(s0.p); s0 = s1; }
         Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p);
         bprintf(b, "(mkT%d #x%016llx %.*s)", T_BYTES, (unsigned long long)e->v, (int)s0.n, s0.p); free(s0.p); return 1; }

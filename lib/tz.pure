@@ -1,0 +1,108 @@
+; load: lib/bytes.pure lib/time.pure lib/tzdata.pure
+; Pure standard library: time zones (docs/time.md).  Load it after lib/time.pure and the generated database:
+;   pure test lib/bytes.pure lib/time.pure lib/tzdata.pure lib/tz.pure my.pure
+;
+; A zone is an int: the offset of its record in (tzdata.blob), from (tz.find "Europe/Paris") (-1 if unknown) or
+; (tz.zone name), which falls back to UTC.  The database is pinned data in the repository (lib/tzdata.pure, from
+; tools/tzgen.py), never the machine's /usr/share/zoneinfo, so a conversion gives the same answer on every
+; machine and in every test, and moving to a new tzdata release is an ordinary edit that reruns the zone tests.
+; Each zone keeps its recorded transitions, then its POSIX rule (US: second Sunday of March ...) for every later
+; instant, so there is no 2037 cliff.  Instants are UTC ms (lib/time.pure); wall-clock times are ms on the local
+; clock.  Local to UTC is the one conversion that is not a function of the instant: a wall time in a spring-forward
+; gap does not exist (it is read with the offset before the gap, so 02:30 becomes 03:30 EDT, as Rails and Java do),
+; and one in a fall-back overlap exists twice (the earlier instant is taken, as Rails does).
+
+(rec tz.period (off int) (dst int) (abbr bytes)) ; seconds east of UTC, whether DST is in force, "CET"
+
+(def tz.b (o) (bget (tzdata.blob) o 0))
+(def tz.u16 (o) (bor (shl (tz.b o) 8) (tz.b (+ o 1))))
+(def tz.u32 (o) (bor (shl (tz.u16 o) 16) (tz.u16 (+ o 2))))
+(def tz.i32 (o) (let v (tz.u32 o) (if (>= v 2147483648) (- v 4294967296) v)))
+(def tz.i64 (o) (bor (shl (tz.u32 o) 32) (tz.u32 (+ o 4))))
+; ---- names: binary search over the sorted index (u32 name offset, u8 length, u32 zone offset)
+(def tz.cmp ((s bytes) o n) ; s against the n blob bytes at o: -1, 0 or 1
+  (let r (while i 0 (min (len s) n) d 0 (== d 0) (- (bget s i 0) (tz.b (+ o i))))
+    (if (!= r 0) (if (< r 0) -1 1) (if (< (len s) n) -1 (if (> (len s) n) 1 0)))))
+(def tz.entry (k) (+ (tz.u32 8) (* 9 k)))
+(def tz.entry-cmp ((s bytes) k) (let e (tz.entry k) (tz.cmp s (tz.u32 e) (tz.b (+ e 4)))))
+(def tz.find ((name bytes)) ; the zone named name (IANA names and their links: "America/New_York", "UTC"), or -1
+  (let n (tz.u32 0) (let p (for t 0 12 p 0 (let b (shl 1 (- 11 t)) (if (and (<= (+ p b) n) (> (tz.entry-cmp name (- (+ p b) 1)) 0)) (+ p b) p)))
+    (if (and (< p n) (== (tz.entry-cmp name p) 0)) (tz.u32 (+ (tz.entry p) 5)) -1))))
+(def tz.zone ((name bytes)) (let z (tz.find name) (if (< z 0) (tz.find "UTC") z)))
+(def tz.count () (tz.u32 0))
+(def tz.name-at (k) bytes (let e (tz.entry k) (bytes (tz.b (+ e 4)) i (tz.b (+ (tz.u32 e) i))))) ; names in order, k < tz.count
+; ---- a zone's record (layout in tools/tzgen.py)
+(def tz.types (z) (+ z (if (== (tz.b (+ z 3)) 1) 22 6)))
+(def tz.off (z k) (tz.i32 (+ (tz.types z) (* 7 k))))
+(def tz.rule-day (y r) ; the day of the rule at r (month, week 1-5 with 5 = last, weekday) in year y
+  (let mo (tz.b r) (let first (time.days-from-civil y mo 1)
+    (let d (+ (+ first (time.fmod (- (tz.b (+ r 2)) (time.weekday first)) 7)) (* 7 (- (tz.b (+ r 1)) 1)))
+      (if (>= (- d first) (time.month-days y mo)) (- d 7) d)))))
+(def tz.rule-type (z s) ; the type the POSIX rule gives at unix second s: DST from the start rule (local standard
+  (let std (tz.b (+ z 6)) (let dst (tz.b (+ z 7)) (let so (tz.off z std) (let do (tz.off z dst) ; time) to the end rule (local DST time)
+    (let y (. time.date y (time.civil (time.fdiv (+ s so) 86400)))
+      (let a (- (+ (* (tz.rule-day y (+ z 8)) 86400) (tz.i32 (+ z 11))) so)
+        (let b (- (+ (* (tz.rule-day y (+ z 15)) 86400) (tz.i32 (+ z 18))) do)
+          (if (if (< a b) (and (<= a s) (< s b)) (or (< s b) (>= s a))) dst std)))))))))
+(def tz.type (z s) ; the local time type in force at unix second s
+  (let n (tz.u16 (+ z 1)) (let tr (+ z (tz.u16 (+ z 4)))
+    (let k (for t 0 17 p 0 (let b (shl 1 (- 16 t)) (if (and (<= (+ p b) n) (<= (tz.i64 (+ tr (* 8 (- (+ p b) 1)))) s)) (+ p b) p)))
+      (if (== k 0) 0 (if (and (== k n) (== (tz.b (+ z 3)) 1)) (tz.rule-type z s) (tz.b (+ (+ tr (* 8 n)) (- k 1)))))))))
+; ---- instants
+(def tz.period-at (z t) tz.period ; the zone's offset, DST flag and abbreviation at instant t (ms)
+  (if (< z 0) (new tz.period 0 0 "UTC")
+    (let e (+ (tz.types z) (* 7 (tz.type z (time.fdiv t 1000))))
+      (new tz.period (tz.i32 e) (tz.b (+ e 4)) (bytes (tz.b (+ e 6)) i (tz.b (+ (+ z (tz.b (+ e 5))) i)))))))
+(def tz.offset (z t) (if (< z 0) 0 (tz.off z (tz.type z (time.fdiv t 1000))))) ; seconds east of UTC at instant t
+(def tz.abbr (z t) bytes (. tz.period abbr (tz.period-at z t)))
+(def tz.local (z t) (+ t (* 1000 (tz.offset z t)))) ; the wall clock at instant t
+(def tz.utc (z w) ; the instant a wall-clock time names: the earlier of two in an overlap, shifted past a gap
+  (let oa (* 1000 (tz.offset z (- w 86400000))) (let ob (* 1000 (tz.offset z (+ w 86400000)))
+    (let ta (- w oa) (let tb (- w ob)
+      (let va (== (* 1000 (tz.offset z ta)) oa) (let vb (== (* 1000 (tz.offset z tb)) ob)
+        (if (and va vb) (min ta tb) (if vb tb ta)))))))))
+(def tz.at (z y mo d h mi) (tz.utc z (time.at y mo d h mi 0))) ; the instant of a local date and time
+(def tz.format ((f bytes) z t (nm time.names)) bytes ; strftime (time.format) on the zone's wall clock
+  (let p (tz.period-at z t) (time.format f (+ t (* 1000 (. tz.period off p))) (. tz.period off p) (. tz.period abbr p) nm)))
+(def tz.iso (z t) bytes (time.iso-at t (tz.offset z t))) ; 2026-12-13T16:27:26.000-05:00
+(def tz.parse (z (s bytes)) time.parsed ; ISO 8601; a text without offset is read on the zone's clock (Time.zone.parse)
+  (case time.parsed (time.parse-iso s) (at (t) (make time.parsed at t)) (wall (w) (make time.parsed at (tz.utc z w))) (bad () (make time.parsed bad))))
+; calendar arithmetic on the wall clock: one day later is the same wall time tomorrow, 23 or 25 hours away across DST
+(def tz.add-days (z t n) (tz.utc z (time.add-days (tz.local z t) n)))
+(def tz.add-months (z t n) (tz.utc z (time.add-months (tz.local z t) n)))
+(def tz.start-of-day (z t) (tz.utc z (time.start-of-day (tz.local z t))))
+(def tz.start-of-week (z t) (tz.utc z (time.start-of-week (tz.local z t))))
+(def tz.start-of-month (z t) (tz.utc z (time.start-of-month (tz.local z t))))
+(def tz.days-apart (z a b) (- (time.days (tz.local z b)) (time.days (tz.local z a)))) ; calendar days between two instants on z's clock
+
+; ---- tests
+(def tz.vectors () bytes "America/New_York 3476829624154 -18000 EST\nAmerica/New_York 3781732494049 -14400 EDT\nAmerica/New_York 2397089971548 -18000 EST\nAmerica/New_York -1804703342404 -18000 EST\nAmerica/New_York 2335081973519 -18000 EST\nAmerica/New_York -1286867123912 -18000 EST\nAmerica/New_York -346494757929 -18000 EST\nAmerica/New_York -1175349083436 -18000 EST\nAmerica/New_York 5925740838846 -14400 EDT\nAmerica/New_York 6531049935970 -18000 EST\nAmerica/New_York 13651183449642 -14400 EDT\nAmerica/New_York 12958074865599 -14400 EDT\nEurope/London -505259115001 0 GMT\nEurope/London -1259449583430 0 GMT\nEurope/London 1478105163296 0 GMT\nEurope/London -408800317447 0 GMT\nEurope/London 2591892288315 0 GMT\nEurope/London 720190484105 0 GMT\nEurope/London 535123655381 0 GMT\nEurope/London 2504439634729 3600 BST\nEurope/London 12962055991061 3600 BST\nEurope/London 6761070769508 3600 BST\nEurope/London 15614675028437 3600 BST\nEurope/London 11735584280476 0 GMT\nEurope/Berlin -262576719694 3600 CET\nEurope/Berlin 3152962551184 3600 CET\nEurope/Berlin -1160602244412 3600 CET\nEurope/Berlin 3375538645506 3600 CET\nEurope/Berlin 1549698119746 3600 CET\nEurope/Berlin -281260613377 3600 CET\nEurope/Berlin 2000830136120 7200 CEST\nEurope/Berlin -10254019832 3600 CET\nEurope/Berlin 11649307647155 3600 CET\nEurope/Berlin 12405777122431 3600 CET\nEurope/Berlin 6972410064782 3600 CET\nEurope/Berlin 15089296506808 3600 CET\nAustralia/Sydney -861453491289 36000 AEST\nAustralia/Sydney 3589983227508 39600 AEDT\nAustralia/Sydney -249601813140 36000 AEST\nAustralia/Sydney 2487970231276 39600 AEDT\nAustralia/Sydney 643523226062 36000 AEST\nAustralia/Sydney 3415732043591 39600 AEDT\nAustralia/Sydney 1321151269291 39600 AEDT\nAustralia/Sydney 868904146908 36000 AEST\nAustralia/Sydney 11269253662023 39600 AEDT\nAustralia/Sydney 12437466933363 39600 AEDT\nAustralia/Sydney 13414141670119 39600 AEDT\nAustralia/Sydney 6222840074223 39600 AEDT\nAsia/Kolkata 1090546753132 19800 IST\nAsia/Kolkata 962257766407 19800 IST\nAsia/Kolkata 3765094684892 19800 IST\nAsia/Kolkata -76508739830 19800 IST\nAsia/Kolkata -279743613438 19800 IST\nAsia/Kolkata 3279288479140 19800 IST\nAsia/Kolkata 1309791321884 19800 IST\nAsia/Kolkata 154186207723 19800 IST\nAsia/Kolkata 14233289792905 19800 IST\nAsia/Kolkata 5093515007084 19800 IST\nAsia/Kolkata 4859294192237 19800 IST\nAsia/Kolkata 6930752393012 19800 IST\nAmerica/Sao_Paulo 321277407269 -10800 -03\nAmerica/Sao_Paulo -998105539851 -10800 -03\nAmerica/Sao_Paulo 3885340015378 -10800 -03\nAmerica/Sao_Paulo 3454405237128 -10800 -03\nAmerica/Sao_Paulo -1977091098079 -11188 LMT\nAmerica/Sao_Paulo 193065032407 -10800 -03\nAmerica/Sao_Paulo -495387771894 -10800 -03\nAmerica/Sao_Paulo -489100793805 -10800 -03\nAmerica/Sao_Paulo 9294043146166 -10800 -03\nAmerica/Sao_Paulo 8869550585615 -10800 -03\nAmerica/Sao_Paulo 4328255325000 -10800 -03\nAmerica/Sao_Paulo 6536761878549 -10800 -03\nPacific/Auckland 2521764636372 46800 NZDT\nPacific/Auckland 426992672072 43200 NZST\nPacific/Auckland 1546240183628 46800 NZDT\nPacific/Auckland -593095989351 43200 NZST\nPacific/Auckland 3169417310355 43200 NZST\nPacific/Auckland 377780623485 46800 NZDT\nPacific/Auckland -1681385428131 41400 NZMT\nPacific/Auckland 1990728995491 46800 NZDT\nPacific/Auckland 10475466123087 46800 NZDT\nPacific/Auckland 4721424730767 43200 NZST\nPacific/Auckland 14163989118271 46800 NZDT\nPacific/Auckland 7074806006528 46800 NZDT\nAsia/Tokyo -2109793420027 32400 JST\nAsia/Tokyo -655273802294 32400 JST\nAsia/Tokyo 2202125101540 32400 JST\nAsia/Tokyo 3366263942658 32400 JST\nAsia/Tokyo 1498963986712 32400 JST\nAsia/Tokyo 1422180982530 32400 JST\nAsia/Tokyo 3660942103171 32400 JST\nAsia/Tokyo 3613681903228 32400 JST\nAsia/Tokyo 14979846308797 32400 JST\nAsia/Tokyo 10556479371651 32400 JST\nAsia/Tokyo 13650336066830 32400 JST\nAsia/Tokyo 14413305654822 32400 JST\nAmerica/St_Johns -1235150106470 -12652 NST\nAmerica/St_Johns -92506901252 -12600 NST\nAmerica/St_Johns 2210447286028 -12600 NST\nAmerica/St_Johns 1184525574483 -9000 NDT\nAmerica/St_Johns -1095843373291 -12600 NST\nAmerica/St_Johns -730313480173 -12600 NST\nAmerica/St_Johns 2034602348977 -9000 NDT\nAmerica/St_Johns 1976521162082 -9000 NDT\nAmerica/St_Johns 5049323264232 -12600 NST\nAmerica/St_Johns 6121422966345 -12600 NST\nAmerica/St_Johns 9275189011639 -12600 NST\nAmerica/St_Johns 8405608244931 -9000 NDT\nAfrica/Casablanca 595530553818 0 +00\nAfrica/Casablanca 553246847854 0 +00\nAfrica/Casablanca 628204985931 0 +00\nAfrica/Casablanca 3754726791728 0 +00\nAfrica/Casablanca 1012839954489 0 +00\nAfrica/Casablanca 1609284414444 3600 +01\nAfrica/Casablanca -780838278180 3600 +01\nAfrica/Casablanca 891224826474 0 +00\nAfrica/Casablanca 14416322638969 0 +00\nAfrica/Casablanca 13057104783162 0 +00\nAfrica/Casablanca 4648070452154 0 +00\nAfrica/Casablanca 6919334299626 0 +00\nPacific/Apia 2001393174673 46800 +13\nPacific/Apia 1817403498159 46800 +13\nPacific/Apia -1646417409986 -41400 -1130\nPacific/Apia 2527381113767 46800 +13\nPacific/Apia 1800899211444 46800 +13\nPacific/Apia 2922661492894 46800 +13\nPacific/Apia -1302568835743 -41400 -1130\nPacific/Apia -1295106546487 -41400 -1130\nPacific/Apia 10916140557265 46800 +13\nPacific/Apia 10735389422854 46800 +13\nPacific/Apia 4665401979931 46800 +13\nPacific/Apia 11575353114919 46800 +13\nEurope/Dublin 4053764941597 3600 IST\nEurope/Dublin 10482100846 3600 IST\nEurope/Dublin -54422986456 3600 IST\nEurope/Dublin 2738110811522 3600 IST\nEurope/Dublin 2166315277450 3600 IST\nEurope/Dublin 1126079762623 3600 IST\nEurope/Dublin 2102868369818 3600 IST\nEurope/Dublin -1565592024856 3600 BST\nEurope/Dublin 14726016054742 3600 IST\nEurope/Dublin 13209221213063 3600 IST\nEurope/Dublin 14092462053530 3600 IST\nEurope/Dublin 14971831735494 3600 IST\nAmerica/Santiago 2541714969573 -14400 -04\nAmerica/Santiago -1964937707805 -16965 SMT\nAmerica/Santiago -1019639023210 -14400 -04\nAmerica/Santiago 2505791249463 -14400 -04\nAmerica/Santiago 203620544778 -14400 -04\nAmerica/Santiago -1936821706667 -16965 SMT\nAmerica/Santiago -9272000291 -14400 -04\nAmerica/Santiago -1018485963480 -14400 -04\nAmerica/Santiago 14745529731964 -14400 -04\nAmerica/Santiago 13756052958535 -10800 -03\nAmerica/Santiago 8153745874860 -14400 -04\nAmerica/Santiago 6024563901426 -10800 -03\nAsia/Tehran -1686626479548 12344 TMT\nAsia/Tehran -851865899313 12600 +0330\nAsia/Tehran -1175453190926 12344 TMT\nAsia/Tehran 2999474222310 12600 +0330\nAsia/Tehran 1157990766918 12600 +0330\nAsia/Tehran 1127911282962 12600 +0330\nAsia/Tehran 626791343146 12600 +0330\nAsia/Tehran 3173068368140 12600 +0330\nAsia/Tehran 12552985311224 12600 +0330\nAsia/Tehran 8801677812906 12600 +0330\nAsia/Tehran 6195213914683 12600 +0330\nAsia/Tehran 7677767445165 12600 +0330\nPacific/Chatham 824647745527 49500 +1345\nPacific/Chatham -474639128569 45900 +1245\nPacific/Chatham -1368271849674 44100 +1215\nPacific/Chatham 2481948830374 45900 +1245\nPacific/Chatham -2125310250433 44100 +1215\nPacific/Chatham -239012854280 45900 +1245\nPacific/Chatham -2131327288661 44100 +1215\nPacific/Chatham 3354944225983 45900 +1245\nPacific/Chatham 4378571671940 49500 +1345\nPacific/Chatham 7488438352995 45900 +1245\nPacific/Chatham 7866520851086 45900 +1245\nPacific/Chatham 9538001959040 49500 +1345\nAmerica/Nuuk -1429231510227 -10800 -03\nAmerica/Nuuk 2642415387432 -3600 -01\nAmerica/Nuuk 1854056962415 -3600 -01\nAmerica/Nuuk 2727508958941 -3600 -01\nAmerica/Nuuk -804326152715 -10800 -03\nAmerica/Nuuk 2333052968704 -7200 -02\nAmerica/Nuuk -1421532166084 -10800 -03\nAmerica/Nuuk -1897972613040 -12416 LMT\nAmerica/Nuuk 12764671092090 -3600 -01\nAmerica/Nuuk 11840380686085 -7200 -02\nAmerica/Nuuk 5057679851270 -3600 -01\nAmerica/Nuuk 7808035076464 -3600 -01\nAsia/Gaza -2159397693434 7200 EET\nAsia/Gaza 3880245448937 7200 EET\nAsia/Gaza 3236427346132 10800 EEST\nAsia/Gaza 2271545531726 7200 EET\nAsia/Gaza 3110054027112 10800 EEST\nAsia/Gaza 1953748573268 7200 EET\nAsia/Gaza -1992609558794 7200 EET\nAsia/Gaza 1794981092643 7200 EET\nAsia/Gaza 14002367601777 10800 EEST\nAsia/Gaza 9281623648456 7200 EET\nAsia/Gaza 14840243572182 10800 EEST\nAsia/Gaza 9559296806822 7200 EET\nAmerica/Phoenix 2163988433256 -25200 MST\nAmerica/Phoenix -2050292543982 -25200 MST\nAmerica/Phoenix 2899687945486 -25200 MST\nAmerica/Phoenix 3141163994457 -25200 MST\nAmerica/Phoenix 2542453403838 -25200 MST\nAmerica/Phoenix 583195189672 -25200 MST\nAmerica/Phoenix 3774270325518 -25200 MST\nAmerica/Phoenix 3407896610220 -25200 MST\nAmerica/Phoenix 8321994785350 -25200 MST\nAmerica/Phoenix 16480231843746 -25200 MST\nAmerica/Phoenix 6833945018414 -25200 MST\nAmerica/Phoenix 12647016240055 -25200 MST\nUTC 1385848751014 0 UTC\nUTC 2389730662758 0 UTC\nUTC 1569956542441 0 UTC\nUTC -1507850322914 0 UTC\nUTC 3721853311518 0 UTC\nUTC 3296872718248 0 UTC\nUTC 766072860046 0 UTC\nUTC -235653414839 0 UTC\nUTC 9552915967003 0 UTC\nUTC 9528032473984 0 UTC\nUTC 5492012315035 0 UTC\nUTC 5431943006365 0 UTC\nAsia/Kathmandu -1423190638657 19800 +0530\nAsia/Kathmandu -569914995514 19800 +0530\nAsia/Kathmandu 3283968890671 20700 +0545\nAsia/Kathmandu -1345786035484 19800 +0530\nAsia/Kathmandu 1124928367093 20700 +0545\nAsia/Kathmandu 3220574342091 20700 +0545\nAsia/Kathmandu -1591092707400 20476 LMT\nAsia/Kathmandu -2030030590977 20476 LMT\nAsia/Kathmandu 9684382119644 20700 +0545\nAsia/Kathmandu 5102354288599 20700 +0545\nAsia/Kathmandu 13359182257914 20700 +0545\nAsia/Kathmandu 16468045181398 20700 +0545\nAustralia/Lord_Howe 1073703433737 39600 +11\nAustralia/Lord_Howe 2020390424153 39600 +11\nAustralia/Lord_Howe 3306507599633 39600 +11\nAustralia/Lord_Howe 553617716044 37800 +1030\nAustralia/Lord_Howe 3929570463717 37800 +1030\nAustralia/Lord_Howe 2684300122536 39600 +11\nAustralia/Lord_Howe 2155040532702 37800 +1030\nAustralia/Lord_Howe -1221400920969 36000 AEST\nAustralia/Lord_Howe 4282241160652 37800 +1030\nAustralia/Lord_Howe 8848024925855 37800 +1030\nAustralia/Lord_Howe 14631068279051 37800 +1030\nAustralia/Lord_Howe 6798684004641 37800 +1030\nEurope/Moscow -1158612976730 10800 MSK\nEurope/Moscow -2194753867184 9017 MMT\nEurope/Moscow 2387105229954 10800 MSK\nEurope/Moscow 89676924675 10800 MSK\nEurope/Moscow 50121699763 10800 MSK\nEurope/Moscow 955492970258 14400 MSD\nEurope/Moscow 1266579422866 10800 MSK\nEurope/Moscow -1068424899254 10800 MSK\nEurope/Moscow 7351335900236 10800 MSK\nEurope/Moscow 15869918988999 10800 MSK\nEurope/Moscow 10374557604865 10800 MSK\nEurope/Moscow 5745529553490 10800 MSK\nAmerica/Los_Angeles 3320004904047 -25200 PDT\nAmerica/Los_Angeles 551657180079 -25200 PDT\nAmerica/Los_Angeles 366725728339 -25200 PDT\nAmerica/Los_Angeles 3176643693761 -25200 PDT\nAmerica/Los_Angeles 766937457636 -25200 PDT\nAmerica/Los_Angeles 229529128012 -28800 PST\nAmerica/Los_Angeles -137007668503 -25200 PDT\nAmerica/Los_Angeles 3240348723688 -25200 PDT\nAmerica/Los_Angeles 13119810530222 -25200 PDT\nAmerica/Los_Angeles 11299554398297 -28800 PST\nAmerica/Los_Angeles 15736956828292 -25200 PDT\nAmerica/Los_Angeles 10393123870477 -25200 PDT\nAntarctica/Troll 1085980254915 0 -00\nAntarctica/Troll 149276862319 0 -00\nAntarctica/Troll 1992029261958 0 +00\nAntarctica/Troll -177704757704 0 -00\nAntarctica/Troll -237724101161 0 -00\nAntarctica/Troll 2062825005275 7200 +02\nAntarctica/Troll -547487789062 0 -00\nAntarctica/Troll -1304001407405 0 -00\nAntarctica/Troll 4490293644765 7200 +02\nAntarctica/Troll 10648257205975 7200 +02\nAntarctica/Troll 5646715663617 0 +00\nAntarctica/Troll 16215184638520 0 +00") ; zone, instant (ms), offset and abbreviation from Python's zoneinfo (tools/tzgen.py checks every zone the same way)
+(def tz.vector-ok ((l bytes))
+  (let z (tz.find (bytes.split-nth l 32 0)) (let p (tz.period-at z (bytes.parse-int (bytes.split-nth l 32 1)))
+    (and (>= z 0) (and (== (. tz.period off p) (bytes.parse-int (bytes.split-nth l 32 2))) (bytes.eq (. tz.period abbr p) (bytes.split-nth l 32 3)))))))
+(test tz-matches-zoneinfo (let v (tz.vectors) (== 0 (for i 0 (bytes.split-count v 10) bad 0 (bor bad (not (tz.vector-ok (bytes.split-nth v 10 i))))))))
+(test tz-names (and (and (and (>= (tz.find "America/New_York") 0) (< (tz.find "America/New_Yor") 0)) (and (< (tz.find "") 0) (< (tz.find "Mars/Olympus") 0)))
+  (and (and (== (tz.zone "nope") (tz.find "UTC")) (bytes.eq (tz.name-at 0) "Africa/Abidjan")) (bytes.eq (tzdata.version) "2026e"))))
+(test tz-every-name-found (== 0 (for k 0 (tz.count) bad 0 (bor bad (< (tz.find (tz.name-at k)) 0)))))
+(test tz-new-york (let z (tz.find "America/New_York") (and (and
+  (bytes.eq (tz.iso z (time.at 2026 12 13 21 27 26)) "2026-12-13T16:27:26.000-05:00") (bytes.eq (tz.iso z (time.at 2026 7 4 16 0 0)) "2026-07-04T12:00:00.000-04:00"))
+  (and (bytes.eq (tz.format "%a %b %-d %Y %-I:%M %p %Z" z (time.at 2026 7 4 16 0 0) (time.en)) "Sat Jul 4 2026 12:00 PM EDT")
+       (bytes.eq (tz.abbr z (time.at 2300 1 1 0 0 0)) "EST")))))
+(test tz-gap-and-overlap (let z (tz.find "America/New_York") (and (and
+  (== (tz.at z 2026 3 8 2 30) (time.at 2026 3 8 7 30 0))   ; 02:30 does not exist: read as EST, which is 03:30 EDT
+  (== (tz.at z 2026 11 1 1 30) (time.at 2026 11 1 5 30 0))) ; 01:30 happens twice: the first (EDT)
+  (and (== (tz.at z 2026 11 1 0 30) (time.at 2026 11 1 4 30 0)) (== (tz.at z 2026 11 1 2 30) (time.at 2026 11 1 7 30 0))))))
+(test tz-southern (let z (tz.find "Australia/Sydney") (and (and (== (tz.offset z (time.at 2026 1 15 0 0 0)) 39600) (== (tz.offset z (time.at 2026 7 15 0 0 0)) 36000))
+  (and (== (tz.offset (tz.find "Asia/Kolkata") 0) 19800) (bytes.eq (tz.abbr (tz.find "Europe/London") (time.at 2026 6 1 0 0 0)) "BST")))))
+(test tz-wall-roundtrip ; local -> utc -> local gives the wall clock back, every 3 hours over 3 years in 6 zones
+  (== 0 (for k 0 52596 bad 0 (bor bad (let z (tz.find (bytes.split-nth "America/New_York Europe/Berlin Australia/Lord_Howe Asia/Kathmandu America/Santiago Pacific/Chatham" 32 (% k 6)))
+    (let t (+ (time.at 2020 1 1 0 0 0) (* (/ k 6) 10800017)) (!= (tz.local z (tz.utc z (tz.local z t))) (tz.local z t))))))))
+(test tz-calendar (let z (tz.find "Europe/Berlin") (let t (tz.at z 2026 3 28 12 0)
+  (and (and (== (- (tz.add-days z t 1) t) (* 23 3600000)) (== (tz.local z (tz.add-days z t 1)) (time.at 2026 3 29 12 0 0)))
+       (and (and (== (tz.start-of-day z t) (time.at 2026 3 27 23 0 0)) (== (tz.days-apart z (time.at 2026 3 28 22 59 0) (time.at 2026 3 28 23 0 0)) 1))
+            (and (== (tz.add-months z t 1) (tz.at z 2026 4 28 12 0)) (time.at-is (tz.parse z "2026-03-28T12:00") t)))))))
+(test tz-utc-zone (let z (tz.find "UTC") (and (and (== (tz.offset z 123) 0) (bytes.eq (tz.abbr z 0) "UTC")) (== (tz.offset -1 5) 0))))
+
+; No proofs here: any claim that reaches a zone's record encodes the whole 200 KB literal (even a summary whose
+; post is 1 takes 220 s to prove), so zone code is checked by the tests above, and tools/tzgen.py checks every zone
+; against Python's zoneinfo at every transition (and a second either side) and 680 other instants from 1900 to 2100, before it writes lib/tzdata.pure.
