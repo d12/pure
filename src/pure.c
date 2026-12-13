@@ -53,6 +53,7 @@
 #include "smt.c"
 #include "db.c"
 #include "dbfile.c"
+#include "backup.c"
 #include "elf.c"
 /* ------------------------------------------------------------ drivers */
 static int compile_all(int trc, double *secs) {

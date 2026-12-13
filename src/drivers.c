@@ -1,9 +1,10 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE]\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
     pack_open(); sym_init(); runtime_init(); db_init();
+    if (!strcmp(argv[1], "backup")) return backup_main(argc, argv); /* no program: backups of database files (src/backup.c) */
     /* argv[2..] that end in .pure are the files; the remaining arguments shift down so argv[2] is the first of them */
     int nf = 0; while (2 + nf < argc && is_pure(argv[2 + nf])) nf++;
     if (!nf) usage();
