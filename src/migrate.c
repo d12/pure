@@ -8,6 +8,7 @@
 static Def *mg_fn(const char *t, const char *suffix) { char b[256]; snprintf(b, sizeof b, "%s%s", t, suffix); Def *d = defs[intern(b, strlen(b))]; if (!d || d->kind != D_FN || !d->code[0]) die("migrate: %s is missing (load lib/table.pure)", b); return d; }
 static i64 mg_call1(Def *d, i64 a) { return ((i64(*)(i64))d->code[0])(a); }
 /* 0: nothing to do; 1: the db changed (*out); -1: refused (message printed).  apply = 0 only stamps empty tables. */
+static int verify_all;
 static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
     if (!ntbls) return 0;
     i64 cur = root; int ran[256] = { 0 }, any = 0;
@@ -23,9 +24,11 @@ static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
         if (mg_call1(mg_fn(n, ".stamped"), cur)) continue;
         if (mg_call1(mg_fn(n, ".empty"), cur)) { cur = mg_call1(mg_fn(n, ".stamp"), cur); any = 1; continue; }
         fprintf(stderr, "migrate: table %s (prefix \"%s\"): the database holds another layout and no declared migration leads to this one; nothing was committed\n", n, t->pre); return -1; }
-    for (int i = 0; i < nmigrs; i++) if (ran[i]) { const char *b = sym_name[migrs[i].to]; double t0 = now();
-        if (!mg_call1(mg_fn(b, ".valid"), cur)) { fprintf(stderr, "migrate: %s after %s fails %s.valid; nothing was committed\n", b, sym_name[migrs[i].sym], b); return -1; }
-        if (!quiet) fprintf(stderr, "migrate: %s.valid in %.1f ms\n", b, (now() - t0) * 1e3); }
+    for (int i = 0; i < ntbls; i++) { Table *t = &tbls[i]; int wrote = 0; if (t->retired) continue; /* --check (verify_all): every live table, e.g. after pure backup import */
+        for (int j = 0; j < nmigrs; j++) wrote |= ran[j] && migrs[j].to == t->sym;
+        if (!wrote && !verify_all) continue; const char *b = sym_name[t->sym]; double t0 = now();
+        if (!mg_call1(mg_fn(b, ".valid"), cur)) { fprintf(stderr, "migrate: table %s fails %s.valid (a row that does not decode, an index entry missing or stray, or a row above the id sequence); nothing was committed\n", b, b); return -1; }
+        if (!quiet) fprintf(stderr, "migrate: %s.valid (%lld rows) in %.1f ms\n", b, (long long)mg_call1(mg_fn(b, ".count"), cur), (now() - t0) * 1e3); }
     *out = cur; return any;
 }
 /* run on the committed database under the commit lock; one durable transaction */
@@ -37,7 +40,7 @@ static int tables_commit(int apply, int commit, int quiet) {
 }
 static int migrate_main(const char *dbdir, int check) {
     if (!dbdir) die("usage: pure migrate FILES --db DIR [--check]");
-    double tc; compile_all(0, &tc); dbstore_open(dbdir, 0, 1, 0, 0);
+    double tc; compile_all(0, &tc); dbstore_open(dbdir, 0, 1, 0, 0); verify_all = check;
     int r = tables_commit(1, !check, 0);
     if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n");
     return r < 0;

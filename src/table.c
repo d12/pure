@@ -31,6 +31,7 @@ static const char *tn(Table *t) { return sym_name[t->sym]; }
 static void tb_enc_val(Buf *b, Table *t, int f, const char *x) { /* order-preserving key encoding of field f's value x */
     bprintf(b, t->fty[f] == T_INT ? "(table.key-int %s)" : "(table.key-bytes %s)", x);
 }
+static void bputs_(Buf *b, const char *s) { bput(b, s, strlen(s)); }
 static void tb_cats(Buf *b, int n) { for (int i = 1; i < n; i++) bprintf(b, "(table.cat "); }
 static void tb_parse(SX *f, Table *t) {
     memset(t, 0, sizeof *t);
@@ -59,7 +60,7 @@ static void tb_parse(SX *f, Table *t) {
     if (!t->npk) die("table %s: needs (key f...)", tn(t));
     for (int x = 0; x < t->ni; x++) if (t->inf[x] + (t->iuniq[x] ? 0 : t->npk) > 6) die("table %s: index %s: its fields plus (for a non-unique index) the key fields exceed 6", tn(t), sym_name[t->isym[x]]);
     /* the layout: everything that decides which bytes a row and its index entries occupy */
-    Buf l = { 0 }; bprintf(&l, "pure-table-1 %s", t->pre); bput(&l, "", 1);
+    Buf l = { 0 }; bprintf(&l, "pure-table-2 %s", t->pre); bput(&l, "", 1);
     for (int i = 0; i < t->nf; i++) bprintf(&l, "f %s %d;", sym_name[t->fsym[i]], t->fty[i]);
     for (int i = 0; i < t->npk; i++) bprintf(&l, "k %d;", t->pk[i]);
     for (int x = 0; x < t->ni; x++) { bprintf(&l, "%c %s", t->iuniq[x] ? 'u' : 'i', sym_name[t->isym[x]]); for (int j = 0; j < t->inf[x]; j++) bprintf(&l, " %d", t->ifl[x][j]); bput(&l, ";", 1); }
@@ -70,11 +71,12 @@ static void tb_names(Buf *b, Table *t, const int *fl, int n, const char *pfx) { 
 static void tb_params(Buf *b, Table *t, const int *fl, int n) { for (int i = 0; i < n; i++) bprintf(b, t->fty[fl[i]] == T_INT ? " %s" : " (%s bytes)", sym_name[t->fsym[fl[i]]]); }
 static void tb_fields_of(Buf *b, Table *t, const int *fl, int n, const char *r) { for (int i = 0; i < n; i++) bprintf(b, " (. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); }
 /* encoding of values named by args (each a printf %s of the field name): cat of key encodings */
-static void tb_encs(Buf *b, Table *t, const int *fl, int n, const char *r) {
+static void tb_encs_raw(Buf *b, Table *t, const int *fl, int n, const char *r, int rawlast) { /* rawlast: a bytes value that ends the key needs no length */
     if (!n) { bput(b, "\"\"", 2); return; }
     tb_cats(b, n); for (int i = 0; i < n; i++) { char x[160]; if (r) snprintf(x, sizeof x, "(. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); else snprintf(x, sizeof x, "%s", sym_name[t->fsym[fl[i]]]);
-        tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
+        if (rawlast && i == n - 1 && t->fty[fl[i]] == T_BYTES) bputs_(b, x); else tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
 }
+static void tb_encs(Buf *b, Table *t, const int *fl, int n, const char *r) { tb_encs_raw(b, t, fl, n, r, 0); }
 static void table_expand(SX *f, Buf *o) {
     if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); ntbls++;
     const char *T = tn(t); int npk = t->npk, kb = 8 * npk, onepk = npk == 1;
@@ -132,14 +134,24 @@ static void table_expand(SX *f, Buf *o) {
         bprintf(o, "(def %s.after ((d db) after limit) (arr %s) (let lo (db-rank d (table.cat (%s.key after) \"\\x00\")) (let hi (+ (db-rank d (%s.rows)) (%s.count d))\n"
                    "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (+ lo i) \"\"))))))\n", T, T, T, T, T, T);
     }
+    /* a composite key's leading field groups rows (has-many without an index): count, nth, and pages by the second */
+    if (npk >= 2) { const char *F = sym_name[t->fsym[t->pk[0]]]; int rest = 8 * (npk - 1);
+        bprintf(o, "(def %s.%s.count ((d db) v) (table.span d (table.cat (%s.rows) (table.key-int v)) %d))\n", T, F, T, rest);
+        bprintf(o, "(def %s.%s.nth ((d db) v i) %s (let p (table.cat (%s.rows) (table.key-int v)) (%s.at d (if (and (>= i 0) (< i (table.span d p %d))) (db-nth d (+ (db-rank d p) i) \"\") \"\"))))\n", T, F, T, T, T, rest);
+        if (npk == 2) {
+            bprintf(o, "(def %s.%s.before ((d db) v before limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let lo (db-rank d p) (let hi (db-rank d (table.cat p (table.key-int before)))\n"
+                       "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (- (- hi 1) i) \"\")))))))\n", T, F, T, T, T);
+            bprintf(o, "(def %s.%s.after ((d db) v after limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let lo (db-rank d (table.cat (table.cat p (table.key-int after)) \"\\x00\")) (let hi (+ (db-rank d p) (table.span d p 8))\n"
+                       "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (+ lo i) \"\")))))))\n", T, F, T, T, T); } }
     /* indexes */
     for (int x = 0; x < t->ni; x++) { const char *I = sym_name[t->isym[x]]; int n = t->inf[x]; const int *fl = t->ifl[x];
-        bprintf(o, "(def %s.%s.prefix (", T, I); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat "); tb_ixp(o, t, x); bput(o, " ", 1); tb_encs(o, t, fl, n, NULL); bprintf(o, "))\n");
+        /* a unique entry's key ends with its values, so a bytes value last needs no length (shorter keys, easier proofs) */
+        bprintf(o, "(def %s.%s.prefix (", T, I); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat "); tb_ixp(o, t, x); bput(o, " ", 1); tb_encs_raw(o, t, fl, n, NULL, t->iuniq[x]); bprintf(o, "))\n");
         if (t->iuniq[x]) {
             bprintf(o, "(def %s.%s.of ((r %s)) bytes (%s.%s.prefix", T, I, T, T, I); tb_fields_of(o, t, fl, n, "r"); bprintf(o, "))\n");
             bprintf(o, "(def %s.has-%s ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") (db-has d (%s.%s.prefix", T, I); tb_names(o, t, fl, n, ""); bprintf(o, ")))\n");
             bprintf(o, "(def %s.%s ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") %s (%s.at d (let v (db-get d (%s.%s.prefix", T, T, T, I); tb_names(o, t, fl, n, ""); bprintf(o, ") \"\") (if (== (len v) %d) (table.cat (%s.rows) v) \"\"))))\n", kb, T);
-            /* someone else holds r's value of this index */
+            /* r's value of this index is held by another key (checking that its row exists too made save-finds time out) */
             bprintf(o, "(def %s.%s.clash ((d db) (r %s)) (let v (db-get d (%s.%s.of r) \"\") (and (== (len v) %d) (not ", T, I, T, T, I, kb);
             for (int i = 1; i < npk; i++) bprintf(o, "(and "); for (int i = 0; i < npk; i++) { bprintf(o, "(== (table.at-key-int v %d) (. %s %s r))", 8 * i, T, sym_name[t->fsym[t->pk[i]]]); if (i) bput(o, ")", 1); }
             bprintf(o, "))))\n");
@@ -178,7 +190,8 @@ static void table_expand(SX *f, Buf *o) {
      * as there are rows: so the index entries are exactly the rows' (non-unique entries name their pk, unique ones are checked) */
     bprintf(o, "(def %s.valid ((d db)) (let lo (db-rank d (%s.rows)) (let n (- (db-rank d ", T, T); tb_pre(o, t, 1, "", 0); bprintf(o, ") lo)\n  ");
     for (int x = 0; x < t->ni; x++) { bprintf(o, "(and (== n (- (db-rank d "); { char k[1] = { (char)(x + 2) }; tb_pre(o, t, 1, k, 1); } bprintf(o, ") (db-rank d "); tb_ixp(o, t, x); bprintf(o, "))) "); }
-    bprintf(o, "(for i 0 n ok 1 (and ok (%s.row-ok d (db-nth d (+ lo i) \"\"))))", T); for (int x = 0; x < t->ni; x++) bput(o, ")", 1); bprintf(o, ")))\n");
+    if (onepk) bprintf(o, "(and (or (== n 0) (<= (table.at-key-int (db-nth d (+ lo (- n 1)) \"\") %d) (table.at64 (db-get d (%s.seq-key) \"\") 0))) ", rl, T); /* ids are never reused */
+    bprintf(o, "(for i 0 n ok 1 (and ok (%s.row-ok d (db-nth d (+ lo i) \"\"))))", T); if (onepk) bput(o, ")", 1); for (int x = 0; x < t->ni; x++) bput(o, ")", 1); bprintf(o, ")))\n");
     /* claims, for every database (no invariant assumed): a save that succeeds stores the row and its unique entries, a
      * delete removes the row, neither touches a key outside the table's prefix, and the codec gives back every field */
     char hyp[512]; { int n = 0, pl = strlen(t->pre); for (int i = 0; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, i + 1 < pl ? "(and (== (bget k %d 0) %d) " : "(== (bget k %d 0) %d)", i, (u8)t->pre[i]);
