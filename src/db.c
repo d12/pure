@@ -42,7 +42,7 @@ static u8 *heap_base; static size_t heap_size = 1UL << 36;
 static int db_ours(const void *p) { return (const u8 *)p >= heap_base && (const u8 *)p < heap_base + heap_size; }
 static void heap_map(int shared) {
     for (; heap_size >= 1UL << 26; heap_size >>= 1) { heap_base = mmap(NULL, heap_size, PROT_READ | PROT_WRITE, (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (heap_base != MAP_FAILED) break; }
-    if (heap_base == MAP_FAILED) die("mmap db heap"); hs->top = heap_base; madvise(heap_base, heap_size, MADV_HUGEPAGE); /* fewer TLB misses on a random walk */
+    if (heap_base == MAP_FAILED) die("mmap db heap"); hs->top = heap_base; os_hugepages(heap_base, heap_size); /* fewer TLB misses on a random walk */
 }
 static size_t heap_class_size(int c) { return c <= 256 ? 16UL * c : 8192UL << (c - 257); }
 static void *heap_alloc(size_t n) {
