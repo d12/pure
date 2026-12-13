@@ -38,7 +38,7 @@ The core calls a Pure entry point and binds its argument and result **by field n
 
 ```
 pure serve FILES ENTRY [--frame FN] [--trap FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
-           [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES]
+           [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--cache-mb N]
 ```
 
 The entry is one of:
@@ -66,6 +66,8 @@ Each may take one more parameter, last: the config record (below).
 **Keys (`--key NAME=FILE`).** The primitive `(mac name msg)` returns HMAC-SHA256 of `msg` under the key the runtime holds for `name`. The key is read from FILE at startup (at least 32 bytes, before workers fork) and is never a value: no primitive returns it, so it cannot reach a response, a log or the database. Under `pure serve` a name without a key traps (the `--trap` answer) and prints which `--key` is missing. Every other command (`test`, `run`, `prove`) uses a fixed public key derived from the name, so tests stay pure functions of the code and need no secret. This is the same rule as the outgoing transport's SigV4 and OAuth keys, and it is protocol-neutral: the framework uses it for signed cookies and CSRF tokens (`framework/session.pure`, `--key session=FILE`), and any program can use it for signed tokens or webhooks.
 
 **Config (`--config FILE`).** An entry's last parameter may be a record of `bytes` and `int` fields, which the host fills by field name from `name = value` files (later files override earlier ones: base, then environment). It is built once before the workers fork and passed to every call, so settings are values and the entry stays a pure function of its arguments. Startup refuses a field no file sets and a setting no field names. Secrets never go here: they are `--key` and `--sign`, which never become values (`docs/jobs.md`).
+
+**Cached functions (`(cached NAME F)`, `--cache-mb N`).** A language form, not a host hook: `NAME` is `F`, and the host only points `NAME`'s slot at a per-worker cache keyed by the bytes of its arguments (`F` takes no `db`, so nothing can go stale). It knows nothing of fragments or HTTP; the framework's ETags (`http.fresh`) are separate and in Pure (`docs/caching.md`).
 
 **Timed work (`--tick FN`).** `(def FN ((d db) (ev E)) T ...)`, where `E` has `(tick (x I))` and a variant per contract, and `T` is `(db db) (wait int) (next N)` with `N` of `(done)` and contract variants. Every worker (or the first `--tick-workers N`) runs FN as a database transaction when its `wait` is over, or within `--tick-ms` of another commit, the workers' polls spread evenly over that period; when `next` is a call, the host makes the commit durable before the call leaves, then feeds the outcome back as an event. It knows nothing of queues or mail: `lib/jobs.pure` builds a job queue on it, and `framework/mailer.pure` mailers on that (`docs/jobs.md`).
 
