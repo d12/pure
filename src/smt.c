@@ -14,6 +14,7 @@ static void z3_start(void) {
 #define ZERO "#x0000000000000000"
 #define ONE "#x0000000000000001"
 static int smt_tmp, smt_loop, smt_unroll = 64, smt_unroll_sym = 8;
+static u64 smt_xc, smt_xmax; /* expanded size of the encoding in progress; the most a callee may expand to (PURE_SMT_MAX_EXPAND) */
 /* locals in scope at the current point of the encoding, for loop abstraction */
 static Def *smt_cur; static int smt_lambda; /* the definition being encoded; lambda nesting depth */
 static int smt_abs_cur, smt_nabs, smt_in_axiom; /* the encoding being built abstracts something; loop remainders abstracted so far; encoding a summary's post */
@@ -76,9 +77,10 @@ static void smt_uf_fn(Def *c, char *N, int cap) {
 static void smt_axiom(Def *s);
 /* An uninterpreted value of a block type is made canonical as a parameter is (length in [0, 2^32], or exactly fixed
  * when it is known; data zero outside it): every real value is, so nothing true is lost, and lengths cannot wrap. */
-static int smt_canon_open(Buf *b, int t) { if (t != T_BYTES && !(tkind[t] == 2 && tkind[telem[t]] == 0)) return 0; bprintf(b, "(let ((cv%d ", smt_tmp); return 1; }
-static void smt_canon_close(Buf *b, int t, const char *fixlen) {
-    int k = smt_tmp++; Buf n = { 0 };
+/* open returns the wrapper's number + 1 (0: no wrapper) for close: the value between them may define callees, which take numbers too */
+static int smt_canon_open(Buf *b, int t) { if (t != T_BYTES && !(tkind[t] == 2 && tkind[telem[t]] == 0)) return 0; int k = smt_tmp++; bprintf(b, "(let ((cv%d ", k); return k + 1; }
+static void smt_canon_close(Buf *b, int t, const char *fixlen, int k1) {
+    int k = k1 - 1; Buf n = { 0 };
     if (fixlen) bprintf(&n, "%s", fixlen); else bprintf(&n, "(ite (bvule (lenT%d cv%d) #x%016llx) (lenT%d cv%d) %s)", t, k, 1ULL << 32, t, k, ZERO);
     bprintf(b, ")) (let ((cn%d %.*s)) (mkT%d cn%d (lambda ((cj%d (_ BitVec 64))) (ite (bvult cj%d cn%d) (select (datT%d cv%d) cj%d) %s)))))",
             k, (int)n.n, n.p, t, k, k, k, k, t, k, k, t == T_BYTES ? "#x00" : ZERO); free(n.p);
@@ -148,6 +150,8 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
  * function, kept between the cut-off point and hi).  "sat" may rest on a remainder no execution produces;
  * prove() settles it by running the machine code. */
 static void bound_locals(Node *e, u8 *b) { if (!e) return; if (e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) b[e->a] = 1; if (e->k == K_FOR) b[e->v] = 1; for (int i = 0; i < e->n; i++) bound_locals(e->kid[i], b); }
+static int acc_reads(Node *e, int acc, int in) { if (!e) return 0; int n = in && e->k == K_LOC && e->a == acc, w = in || e->k == K_ARR || e->k == K_BYTES;
+    for (int i = 0; i < e->n; i++) n += acc_reads(e->kid[i], acc, w); return n; }
 static int smt_loop_abs(Buf *b, Node *e) {
     int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc]; Def *d = smt_cur;
     int inv = smt_invariants(e); smt_nabs++; smt_abs_cur = 1;
@@ -163,13 +167,22 @@ static int smt_loop_abs(Buf *b, Node *e) {
     char ov[128], xv[128]; snprintf(ov, sizeof ov, "rm%d", lp); snprintf(xv, sizeof xv, "rx%d", lp);
     bprintf(b, "(let ((lo%d ", lp); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (hi%d ", lp); if (!smt(b, e->kid[1])) return 0;
     bprintf(b, ")) (let ((ini%d ", lp); if (!smt(b, e->kid[2])) return 0; bprintf(b, ")) (let ((l%d ini%d) (act%d true)) ", acc, lp, lp); opened += 3;
-    for (int k = 0; k < smt_unroll_sym; k++) {
+    /* Exact iterations multiply the body: a body that calls functions with loops of their own (JSON field lookup
+     * calls key comparison calls unescaping) grows as a product over the nesting.  Such a loop is left entirely to
+     * the remainder function; cheap bodies (byte scans, comparisons with literals) keep their exact iterations. */
+    int nun = smt_unroll_sym; { u64 sx = smt_xc; int st = smt_tmp, sl = smt_loop; smt_xc = 0; Buf t = { 0 }; int ok = smt(&t, e->kid[4]) && (!e->kid[3] || smt(&t, e->kid[3]));
+      static long cmax = -1; if (cmax < 0) { const char *v = getenv("PURE_SMT_UNROLL_COST"); cmax = v ? atol(v) : 100000; }
+      /* an element body reading a block accumulator twice (prefix sums by doubling) doubles the solver's reads per
+       * exact iteration once lambdas are beta-reduced: 2^8 per read, whatever the text size */
+      long cost = (long)(t.n + smt_xc); if ((ok && cost > cmax) || acc_reads(e->kid[4], acc, 0) > 1) nun = 0; free(t.p); smt_xc = sx; smt_tmp = st; smt_loop = sl;
+      if (getenv("PURE_SMT_DEBUG") && !nun) fprintf(stderr, "a loop in %s: body expands to %ld bytes, not unrolled\n", sym_name[d->sym], cost); }
+    for (int k = 0; k < nun; k++) {
         bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((go%d (and act%d (bvslt l%d hi%d)", iv, lp, (unsigned long long)k, lp, lp, iv, lp);
         if (e->kid[3]) { bput(b, " (not (= ", 9); if (!smt(b, e->kid[3])) return 0; bprintf(b, " %s))", ZERO); }
         bprintf(b, "))) (let ((l%d (ite go%d ", acc, lp); if (!smt(b, e->kid[4])) return 0; bprintf(b, " l%d)) (act%d go%d)) ", acc, lp, lp); opened += 3;
     }
-    bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((%s ", iv, lp, (unsigned long long)smt_unroll_sym, ov);
-    int cv = smt_canon_open(b, at); smt_uf_open(b, N, 1); bput(b, args.p, args.n); smt_uf_close(b, 1); if (cv) smt_canon_close(b, at, NULL); bput(b, ")", 1);
+    bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((%s ", iv, lp, (unsigned long long)nun, ov);
+    int cv = smt_canon_open(b, at); smt_uf_open(b, N, 1); bput(b, args.p, args.n); smt_uf_close(b, 1); if (cv) smt_canon_close(b, at, NULL, cv); bput(b, ")", 1);
     if (inv && e->kid[3]) { bprintf(b, " (%s ", xv); smt_uf_open(b, X, 1); bput(b, args.p, args.n); smt_uf_close(b, 1); bput(b, ")", 1); }
     bprintf(b, ") (ite (and act%d (bvslt l%d hi%d)) ", lp, iv, lp); opened += 1; free(args.p);
     if (!inv) bprintf(b, "%s", ov);
@@ -200,7 +213,7 @@ static int smt_ufcall(Buf *b, Def *c, Node *e) {
     for (int i = 0; i < nsums_of[c->sym]; i++) { Def *s = defs[sums_of[c->sym][i]]; if (s && s->sum_state == 2) smt_axiom(s); }
     int cv = smt_canon_open(b, c->rty);
     smt_uf_open(b, N, e->n); for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } smt_uf_close(b, e->n);
-    if (cv) smt_canon_close(b, c->rty, c->native && (!strcmp(sym_name[c->sym], "blake3") || !strcmp(sym_name[c->sym], "mac")) ? "#x0000000000000020" : NULL); return 1;
+    if (cv) smt_canon_close(b, c->rty, c->native && (!strcmp(sym_name[c->sym], "blake3") || !strcmp(sym_name[c->sym], "mac")) ? "#x0000000000000020" : NULL, cv); return 1;
 }
 static int smt(Buf *b, Node *e) {
     switch (e->k) {
@@ -237,7 +250,7 @@ static int smt(Buf *b, Node *e) {
         /* through the body, unless c has summaries (then only its own summaries' claims see the body) or the body is outside the fragment */
         int see = smt_cur && smt_cur->sumof == c->sym + 1 && !smt_in_axiom;
         if (c->fix || (nsums_of[c->sym] && !see) || smt_define(c) < 0) return smt_ufcall(b, c, e);
-        if (c->smt_abs) smt_abs_cur = 1;
+        if (c->smt_abs) smt_abs_cur = 1; smt_xc += c->smt_x;
         if (!e->n) { fname(b, c); return 1; } /* a constant: SMT-LIB has no (f) application */
         bput(b, "(", 1); fname(b, c);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
@@ -291,6 +304,10 @@ static int smt(Buf *b, Node *e) {
 static H *smt_names; static int smt_names_cap = 1 << 16, smt_names_n;
 /* the solver keeps every define-fun for the whole session; a re-created Def with an old Merkle hash
  * (an edit that reverts) must reuse the existing definition, not redeclare it */
+static int smt_has(H k) { /* lookup only */
+    if (!smt_names) return 0;
+    for (u64 i = k.a & (smt_names_cap - 1);; i = (i + 1) & (smt_names_cap - 1)) { if (heq(smt_names[i], k)) return 1; if (!(smt_names[i].a | smt_names[i].b)) return 0; }
+}
 static int smt_known(H k) {
     if (!smt_names || 2 * smt_names_n >= smt_names_cap) { H *o = smt_names; int oc = smt_names ? smt_names_cap : 0; if (o) smt_names_cap *= 2;
         smt_names = xcalloc(smt_names_cap, sizeof(H)); smt_names_n = 0; for (int i = 0; i < oc; i++) if (o[i].a | o[i].b) smt_known(o[i]); free(o); }
@@ -302,17 +319,30 @@ static int smt_define(Def *d) {
     if (d->smt_state) return d->smt_state; merkle(d);
     /* encode the body first (callees are defined mid-traversal, so save state) */
     Def *sc = smt_cur; int sl = smt_lambda, sabs = smt_abs_cur, sax = smt_in_axiom;
+    u64 sx = smt_xc; smt_xc = 0;
     smt_cur = d; smt_lambda = 0; smt_abs_cur = 0; smt_in_axiom = 0; d->smt_state = -1; /* while encoding: a cycle cannot happen, but be safe */
     Buf body = { 0 }; int ok = smt(&body, d->body);
-    d->smt_abs = smt_abs_cur;
-    smt_cur = sc; smt_lambda = sl; smt_abs_cur = sabs; smt_in_axiom = sax;
-    if (!ok) { free(body.p); return d->smt_state = -1; }
+    d->smt_abs = smt_abs_cur; d->smt_x = smt_xc + body.n;
+    smt_cur = sc; smt_lambda = sl; smt_abs_cur = sabs; smt_in_axiom = sax; smt_xc = sx;
+    /* A solver expands a defined function at every application, so a body whose loops (unrolled smt_unroll_sym
+     * times) call functions with loops grows as a product: JSON field lookup reached 6.6M terms and exhausted memory.
+     * Past smt_xmax the function is left undefined, an uninterpreted function of its arguments like any opaque call:
+     * still sound (a proof never depends on the body), and a summary can say what the caller needs of it. */
+    if (!smt_xmax) { const char *v = getenv("PURE_SMT_MAX_EXPAND"); smt_xmax = v ? strtoull(v, 0, 10) : 4000000; }
+    if (!ok || d->smt_x > smt_xmax) { free(body.p); return d->smt_state = -1; }
     H nk = d->mk; nk.b ^= (u64)(d->sym + 1) * 0x9E3779B97F4A7C15ULL; nk.a ^= (u64)(smt_epoch + 1) * 0xC2B2AE3D27D4EB4FULL; /* the name: hash, symbol and epoch, as fname */
-    if (smt_known(nk)) { free(body.p); return d->smt_state = 1; } /* a reverted edit: the solver already has it */
+    H big = nk; big.b ^= 0xB16B16B16B16B16BULL; /* marks a definition left uninterpreted for its size */
+    if (smt_known(nk)) { free(body.p); return d->smt_state = smt_has(big) ? -1 : 1; } /* a reverted edit: the solver already has it */
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
     for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
     bput(&b, ") ", 2); smt_sort(&b, d->rty); bprintf(&b, " %.*s)\n", (int)body.n, body.p); free(body.p);
-    fputs(b.p, z3in); free(b.p); return d->smt_state = 1;
+    int t0 = sv_ntm; fputs(b.p, z3in); fflush(z3in); free(b.p);
+    /* the own solver expands callees as it reads the definition: what it built is the true size (the byte count above
+     * only bounds what is sent); a definition past the limit stays in the solver but callers see an uninterpreted function */
+    static int tmax = -1; if (tmax < 0) { const char *v = getenv("PURE_SMT_MAX_TERMS"); tmax = v ? atoi(v) : 1000000; }
+    if (getenv("PURE_SMT_DEBUG") && sv_ntm - t0 > 10000) fprintf(stderr, "%s: definition built %d terms%s\n", sym_name[d->sym], sv_ntm - t0, sv_ntm - t0 > tmax ? ", left uninterpreted" : "");
+    if (sv_ntm - t0 > tmax && d->kind != D_PROVE) { smt_known(big); return d->smt_state = -1; }
+    return d->smt_state = 1;
 }
 /* A proved summary of f, as an axiom about f's uninterpreted function: at every application the solver meets (the own
  * solver instantiates it on each read of the function in the query's cone, Z3 by the pattern) the post holds of the
