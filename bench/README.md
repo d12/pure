@@ -7,7 +7,11 @@ bench/run.sh [RUBY]     # speed table; RUBY should be built with YJIT (default: 
 bench/size.sh           # code size of the kernels: Pure vs gcc .text, x86-64 and ARM64
 python3 bench/gen_scale.py build/bench/scale.pure build/bench/scale.edits   # 100k defs, 6k tests, 200 edits
 gcc -O2 -w -o build/bench/scale bench/scale.c && build/bench/scale build/bench/scale.pure build/bench/scale.edits
+python3 bench/fuzz.py REF NEW [FIRST [COUNT [deep]]]   # differential codegen fuzz: two compilers must agree
 ```
+
+Before changing `src/codegen.c`, keep a build of main (e.g. `cp build/pure /tmp/pure-ref`) and run the fuzzer against it
+on x86-64 and, with `make arm64`, as `"qemu-aarch64 build/pure-a64"`.
 
 The sandbox's Ruby has no YJIT; build one with `./configure --prefix=/opt/ruby-3.3.6-yjit --enable-yjit` from the
 ruby-3.3.6 tarball (needs rustc). `bench/kernels.pure` also holds tests: `build/pure test bench/kernels.pure`.
