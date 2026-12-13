@@ -19,6 +19,7 @@ typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int
     int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32]; } Table;
 typedef struct { int sym, from, to, via, vnp; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
+static int tb_editing, tb_pending = -1; /* pure session: a (table ...) edit expands into a scratch slot, kept by tb_commit only if the edit is accepted */
 static Table *table_named(int sym) { for (int i = 0; i < ntbls; i++) if (tbls[i].sym == sym) return &tbls[i]; return NULL; }
 static void tb_lit(Buf *b, const char *s, int n) { /* a Pure string literal for any bytes */
     bput(b, "\"", 1); for (int i = 0; i < n; i++) { u8 c = s[i]; if (c >= 32 && c < 127 && c != '"' && c != '\\') bput(b, &c, 1); else bprintf(b, "\\x%02x", c); } bput(b, "\"", 1);
@@ -66,7 +67,7 @@ static void tb_parse(SX *f, Table *t) {
     if (p->v < 1 || p->v > 32) die("table %s: prefix of 1 to 32 bytes", tn(t));
     for (int i = 0; i < p->v; i++) if (p->str[i] < 32 || p->str[i] > 126) die("table %s: prefix bytes are printable ASCII", tn(t));
     memcpy(t->pre, p->str, p->v);
-    for (int i = 0; i < ntbls; i++) if (tbls[i].sym == t->sym) die("table %s is already declared", tn(t));
+    if (!tb_editing) for (int i = 0; i < ntbls; i++) if (tbls[i].sym == t->sym) die("table %s is already declared", tn(t));
     for (int i = 3; i < f->n; i++) { SX *c = f->kid[i]; if (c->k != 2 || c->n < 2 || c->kid[0]->k != 1) die("table %s: clause (field T), (key f...), (unique ix f...) or (index ix f...)", tn(t));
         const char *h = sym_name[c->kid[0]->sym];
         if (!strcmp(h, "key")) { if (t->npk) die("table %s: one key clause", tn(t)); if (c->n - 1 > 5) die("table %s: at most 5 key fields", tn(t));
@@ -122,7 +123,7 @@ static void tb_checks(Buf *o, Table *t) {
     bprintf(o, "(def %s.ok ((d db) (r %s)) ", T, T); for (int x = 1; x < t->nc; x++) bprintf(o, "(and "); for (int x = 0; x < t->nc; x++) { bprintf(o, "(%s.ok.%s d r)", T, sym_name[t->csym[x]]); if (x) bput(o, ")", 1); } bprintf(o, ")\n");
 }
 static void table_expand(SX *f, Buf *o) {
-    if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); ntbls++;
+    if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); if (tb_editing) tb_pending = ntbls; else ntbls++;
     const char *T = tn(t); int npk = t->npk, kb = 8 * npk, onepk = npk == 1;
     int nv = 0, vf[TB_MAXF]; for (int i = 0; i < t->nf; i++) if (tb_ispk(t, i) < 0) vf[nv++] = i; /* value fields, in record order */
     int hdr = 8 * nv; char pkn[64]; snprintf(pkn, sizeof pkn, "%s", sym_name[t->fsym[t->pk[0]]]);
@@ -389,6 +390,10 @@ static void cached_expand(SX *f, Buf *o) {
     bprintf(o, "(def %s (", N); for (int i = 0; i < F->np; i++) bprintf(o, F->pty[i] == T_INT ? "%sp%d" : "%s(p%d bytes)", i ? " " : "", i);
     bprintf(o, ") %s (%s", F->rty == T_INT ? "int" : F->rty == T_BYTES ? "bytes" : sym_name[telem[F->rty]], sym_name[F->sym]);
     for (int i = 0; i < F->np; i++) bprintf(o, " p%d", i); bprintf(o, "))\n");
+}
+static void tb_commit(void) { /* the edit was accepted: the table's new declaration replaces its old one, or joins the list */
+    if (tb_pending < 0) return; int i = 0; while (i < ntbls && tbls[i].sym != tbls[tb_pending].sym) i++;
+    if (i < ntbls) tbls[i] = tbls[tb_pending]; else ntbls++; tb_pending = -1;
 }
 static int expand_form(SX *f, Buf *o) {
     if (f->k != 2 || f->n < 1 || f->kid[0]->k != 1) return 0; const char *h = sym_name[f->kid[0]->sym];
