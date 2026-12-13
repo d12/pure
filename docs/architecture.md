@@ -25,14 +25,18 @@ This document draws the line, names the interface between the two layers, and li
 
 - the HTTP/1.1 wire format: finding where a request ends (`http.framer`), parsing it (`http.parse`), header lookup (`http.header`), keep-alive, error replies for malformed or oversized requests, and rendering responses (`http.render`, `http.send`);
 - the shapes an application works with: `http.request`, `http.response`, `http.tx` (a database transaction's new db and response);
-- response helpers (`http.text`, `http.json`, `http.with-header`) and, as they are built, routing, sessions, cookies, forms, templating and the rest of the Rails-parity roadmap in `docs/dogfood.md`.
+- response helpers (`http.text`, `http.json`, `http.with-header`, `http.redirect`), forms and percent-decoding (`http.form`, `http.pct-decode`);
+- HTML templates (`framework/html.pure`) and cookies, signed cookie sessions and CSRF protection (`framework/session.pure`);
+- and, as they are built, routing and the rest of the Rails-parity roadmap in `docs/dogfood.md`.
+
+JSON is a data format, not a web one, so its encoder and validating reader are in the standard library (`lib/json.pure`), where contracts can use them too.
 
 ## The interface: the host contract
 
 The core calls a Pure entry point and binds its argument and result **by field name**. The records belong to the program (here, to the framework), not to the runtime, so the core has no request or response type.
 
 ```
-pure serve FILES ENTRY [--frame FN] [--trap FN] [--db DIR] [--workers N] [--health-port N] [--endpoint ...] [--sign ...]
+pure serve FILES ENTRY [--frame FN] [--trap FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
 ```
 
 The entry is one of:
@@ -52,6 +56,8 @@ The entry is one of:
 **Traps.** An arena exhaustion or other trap in Pure code, or a flow over `--max-steps`, calls `--trap FN` (same input record, a fresh arena, its database never committed) and sends its answer. Without `--trap`, the connection is closed.
 
 **Database.** If the entry takes a `db`, the host passes a pinned snapshot of the committed database and commits `O`'s `db` field when it differs, rerunning the call under the commit lock if another commit raced it. No reply leaves before the commit it reports is durable (group commit). This is unchanged from before the split (`docs/db.md`).
+
+**Keys (`--key NAME=FILE`).** The primitive `(mac name msg)` returns HMAC-SHA256 of `msg` under the key the runtime holds for `name`. The key is read from FILE at startup (at least 32 bytes, before workers fork) and is never a value: no primitive returns it, so it cannot reach a response, a log or the database. Under `pure serve` a name without a key traps (the `--trap` answer) and prints which `--key` is missing. Every other command (`test`, `run`, `prove`) uses a fixed public key derived from the name, so tests stay pure functions of the code and need no secret. This is the same rule as the outgoing transport's SigV4 and OAuth keys, and it is protocol-neutral: the framework uses it for signed cookies and CSRF tokens (`framework/session.pure`, `--key session=FILE`), and any program can use it for signed tokens or webhooks.
 
 **Operations port.** `--health-port N` answers every connection with one line, `ok pid P calls N [commit C durable D keys K]`, and closes. It is the host's port, not the program's, so the core does not speak the program's protocol on it (`curl --http0.9 -s localhost:N`).
 
@@ -108,6 +114,6 @@ Parsing in Pure costs about 10% on these small requests: two calls per request (
 
 ## Status and next steps
 
-Built: the host contract above, `framework/http.pure` with its tests and proofs, every serving example ported, deploy and benchmarks updated, and the fuzzer driving the Pure framer.
+Built: the host contract above, `framework/http.pure` with its tests and proofs, every serving example ported, deploy and benchmarks updated, and the fuzzer driving the Pure framer. Then forms and percent-decoding, HTML templates (`framework/html.pure`), cookies, signed sessions and CSRF (`framework/session.pure`, over the `mac` primitive and `--key`), and JSON (`lib/json.pure`); `examples/app/feed.pure` uses all of them.
 
-Next, all in `framework/`: routing helpers, URL percent-decoding, cookies and sessions, form and JSON bodies, chunked request bodies, and templating. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.
+Next, all in `framework/`: routing helpers and chunked request bodies. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.
