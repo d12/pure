@@ -1,0 +1,75 @@
+{
+  "total_tables": 191,
+  "observe_overhead_s": 0.04,
+  "files": {
+    "./spec/requests/health_spec.rb": {
+      "examples": 3,
+      "sql_statements": 20,
+      "pg_read": [
+        "climb_lists",
+        "users"
+      ],
+      "pg_written": [
+        "climb_lists",
+        "users"
+      ],
+      "pg_touched": 2,
+      "sql_read": [
+        "climb_lists",
+        "users"
+      ],
+      "sql_written": [
+        "climb_lists",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "climb_lists": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 6,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 200 when the database and Redis respond",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 7
+    },
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 503 naming the failed check, without reporting to Sen",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 7
+    },
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 503 when the database fails",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 6
+    }
+  ]
+}

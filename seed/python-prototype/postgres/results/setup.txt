@@ -1,0 +1,8 @@
+pg_dump plain (schema+0 rows): 133ms  522183 bytes
+pg_dump -Fc:                   138ms  709369 bytes
+psql load of schema.sql:       453ms
+169 of 188 sequences already advanced in the "empty" postgres_test; max last_value=19857
+seed.sql:                      548ms
+postgres_test|31604071|30 MB
+hermetic_tpl_empty|19225959|18 MB
+hermetic_tpl_seed|33374723|32 MB

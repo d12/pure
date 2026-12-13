@@ -1,0 +1,5 @@
+rails db:schema:load (incl. Rails boot): 2436ms
+rails db:schema:load (incl. Rails boot): 2249ms
+rails boot only (runner 1): 991ms
+191
+postgres_test pg_class before/after: 1722 1722

@@ -1,0 +1,16 @@
+{
+ "definitions": 3000,
+ "tests": 6000,
+ "hash_all_s": 0.08971884600009616,
+ "cold_run_s": 0.11587789600002907,
+ "first_memo_run_s": 0.1712706190000972,
+ "nothing_changed_run_s": 0.00821883000003254,
+ "one_edit": {
+  "mean_tests_static": 1710.575,
+  "mean_tests_traced": 8.6,
+  "mean_tests_changed": 8.6,
+  "mean_steps_pct_of_cold": 0.11407023282554471,
+  "mean_incremental_s": 0.04342454140003156,
+  "mean_full_rehash_s": 0.0992462688750038
+ }
+}

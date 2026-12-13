@@ -1,0 +1,46 @@
+== timings (ms) ==
+empty: template size MB                                                                         19.3
+empty: (a) BEGIN+ROLLBACK, empty txn                                                            n=500 min=0.06 median=0.07 p90=0.08 max=0.28
+empty: (a) small workload (9 stmts) inside txn                                                  n=500 min=1.25 median=1.36 p90=1.5 max=3.07
+empty: (a) ROLLBACK after small workload                                                        n=500 min=0.05 median=0.06 p90=0.07 max=1.06
+empty: (a) SAVEPOINT+workload+ROLLBACK TO, reset part only                                      n=300 min=0.05 median=0.06 p90=0.06 max=1.18
+empty: (b) CREATE DATABASE TEMPLATE default (WAL_LOG)                                           n=10 min=26.54 median=27.61 p90=36.1 max=36.1
+empty: (b) first connect+query on clone (default (WAL_LOG))                                     n=10 min=3.6 median=3.89 p90=4.92 max=4.92
+empty: (b) DROP DATABASE (default (WAL_LOG))                                                    n=10 min=7.67 median=8.37 p90=21.49 max=21.49
+empty: (b) CREATE DATABASE TEMPLATE WAL_LOG                                                     n=10 min=26.37 median=27.98 p90=29.77 max=29.77
+empty: (b) first connect+query on clone (WAL_LOG)                                               n=10 min=3.53 median=3.73 p90=3.93 max=3.93
+empty: (b) DROP DATABASE (WAL_LOG)                                                              n=10 min=7.56 median=7.96 p90=8.95 max=8.95
+empty: (b) CREATE DATABASE TEMPLATE FILE_COPY                                                   n=10 min=21.49 median=24.24 p90=26.74 max=26.74
+empty: (b) first connect+query on clone (FILE_COPY)                                             n=10 min=2.57 median=3.34 p90=4.33 max=4.33
+empty: (b) DROP DATABASE (FILE_COPY)                                                            n=10 min=6.77 median=7.43 p90=12.4 max=12.4
+empty: (c) TRUNCATE all 189 tables RESTART IDENTITY CASCADE (from template contents)            n=5 min=85.38 median=87.0 p90=94.54 max=94.54
+empty: (c) same, tables empty except small workload                                             n=5 min=79.28 median=82.65 p90=89.98 max=89.98
+empty: (c) TRUNCATE all, no RESTART IDENTITY                                                    n=5 min=66.75 median=71.08 p90=77.21 max=77.21
+empty: (c) DELETE FROM the 5 dirty tables only                                                  n=5 min=6.49 median=7.44 p90=8.25 max=8.25
+seed: template size MB                                                                          33.9
+seed: (a) BEGIN+ROLLBACK, empty txn                                                             n=500 min=0.01 median=0.06 p90=0.07 max=0.21
+seed: (a) small workload (9 stmts) inside txn                                                   n=500 min=1.22 median=1.33 p90=1.49 max=6.4
+seed: (a) ROLLBACK after small workload                                                         n=500 min=0.05 median=0.06 p90=0.08 max=0.15
+seed: (a) SAVEPOINT+workload+ROLLBACK TO, reset part only                                       n=300 min=0.05 median=0.07 p90=0.1 max=0.26
+seed: (b) CREATE DATABASE TEMPLATE default (WAL_LOG)                                            n=10 min=35.88 median=38.36 p90=50.47 max=50.47
+seed: (b) first connect+query on clone (default (WAL_LOG))                                      n=10 min=4.21 median=4.84 p90=6.06 max=6.06
+seed: (b) DROP DATABASE (default (WAL_LOG))                                                     n=10 min=8.17 median=9.3 p90=27.45 max=27.45
+seed: (b) CREATE DATABASE TEMPLATE WAL_LOG                                                      n=10 min=35.32 median=37.17 p90=43.84 max=43.84
+seed: (b) first connect+query on clone (WAL_LOG)                                                n=10 min=3.68 median=4.31 p90=5.35 max=5.35
+seed: (b) DROP DATABASE (WAL_LOG)                                                               n=10 min=7.97 median=8.56 p90=11.82 max=11.82
+seed: (b) CREATE DATABASE TEMPLATE FILE_COPY                                                    n=10 min=27.03 median=28.68 p90=34.85 max=34.85
+seed: (b) first connect+query on clone (FILE_COPY)                                              n=10 min=2.54 median=2.9 p90=4.38 max=4.38
+seed: (b) DROP DATABASE (FILE_COPY)                                                             n=10 min=7.91 median=8.45 p90=12.78 max=12.78
+seed: (c) TRUNCATE all 189 tables RESTART IDENTITY CASCADE (from template contents)             n=5 min=85.28 median=87.56 p90=91.32 max=91.32
+seed: (c) same, tables empty except small workload                                              n=5 min=81.12 median=85.34 p90=86.61 max=86.61
+seed: (c) TRUNCATE all, no RESTART IDENTITY                                                     n=5 min=70.7 median=73.38 p90=77.22 max=77.22
+seed: (c) DELETE FROM the 5 dirty tables only                                                   n=5 min=6.97 median=7.65 p90=7.96 max=7.96
+
+== state identical to template after reset? (logical rows of all tables + all sequences) ==
+fresh clone (default strategy), untouched                                   identical=true differing=[] []
+workload in txn + ROLLBACK                                                  identical=false differing=["__sequences"] ["climbs_id_seq=5001", "gyms_id_seq=51", "sends_id_seq=50002"]
+workload in txn + ROLLBACK + setval every sequence to template value        identical=true differing=[] []
+workload committed, then DROP + re-clone (FILE_COPY)                        identical=true differing=[] []
+[empty tpl] workload committed + TRUNCATE all (no RESTART IDENTITY)         identical=false differing=["__sequences"] ["climbs_id_seq=1", "gyms_id_seq=1", "sends_id_seq=2"]
+[empty tpl] workload committed + TRUNCATE all RESTART IDENTITY              identical=true differing=[] []
+[empty tpl] workload committed + DELETE FROM dirty tables                   identical=false differing=["__sequences"] ["climbs_id_seq=1", "gyms_id_seq=1", "sends_id_seq=2"]

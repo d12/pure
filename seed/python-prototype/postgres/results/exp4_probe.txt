@@ -1,0 +1,66 @@
+
+### P1 pg_stat_xact_user_tables inside the transaction, after the 9-statement small workload (before ROLLBACK)
+  climbs(seq=0,idx=5,ins=1,upd=1,del=0) gyms(seq=0,idx=1,ins=1,upd=0,del=0) sends(seq=0,idx=4,ins=2,upd=0,del=1) users(seq=0,idx=5,ins=1,upd=0,del=0)
+  next transaction, nothing run yet: [climbs(seq=0,idx=5,ins=1,upd=1,del=0) gyms(seq=0,idx=1,ins=1,upd=0,del=0) sends(seq=0,idx=4,ins=2,upd=0,del=1) users(seq=0,idx=5,ins=1,upd=0,del=0)]   <- P3: counters of the previous (rolled back) transaction still pending in this backend
+  after >1s idle + one more transaction:  []
+  with pg_stat_force_next_flush() before the previous ROLLBACK: []
+
+### P2 savepoints: do counters of a rolled-back subtransaction stay?
+  after ROLLBACK TO SAVEPOINT: gym_walls(seq=1,idx=0,ins=0,upd=0,del=0) gyms(seq=0,idx=0,ins=1,upd=0,del=0)
+
+### P4 cumulative view (pg_stat_user_tables) lag, seen from a second session
+  gym_walls.seq_scan before=1  right after the other session's autocommit SELECT=1
+  after 2 more scans, immediately=1
+  after 1.3s + the scanning session ran another statement=4
+  reader inside one transaction (stats_fetch_consistency=cache): first read=4, after another flushed scan=4 (cached), after pg_stat_clear_snapshot()=5
+
+### P5 what the counters do and don't see (each line: statement -> pg_stat_xact_user_tables delta in a fresh transaction)
+  INSERT into gym_walls (FK -> gyms)                                     -> [gym_walls(seq=0,idx=0,ins=1,upd=0,del=0) gyms(seq=1,idx=0,ins=0,upd=0,del=0)]
+  INSERT into gyms (unique index on url_slug, no conflict)               -> [gyms(seq=0,idx=0,ins=1,upd=0,del=0)]
+  INSERT ... ON CONFLICT DO NOTHING, conflicting                         -> [gyms(seq=0,idx=2,ins=0,upd=0,del=0)]
+  UPDATE matching 0 rows                                                 -> [gyms(seq=1,idx=0,ins=0,upd=0,del=0)]
+  SELECT ... WHERE false                                                 -> []
+  SELECT ... LIMIT 0                                                     -> []
+  join whose outer side is empty (inner never executed)                  -> [gyms(seq=1,idx=0,ins=0,upd=0,del=0)]
+  EXPLAIN only (planned, not executed)                                   -> []
+  planner probing an index for a range bound (EXPLAIN only)              -> [climbs(seq=0,idx=2,ins=0,upd=0,del=0) sends(seq=0,idx=3,ins=0,upd=0,del=0)]
+  index-only count                                                       -> [sends(seq=0,idx=1,ins=0,upd=0,del=0)]
+  TRUNCATE gym_walls CASCADE (400 rows)                                  -> [gym_walls(seq=3,idx=0,ins=0,upd=0,del=0) wall_photos(seq=3,idx=0,ins=0,upd=0,del=0)]
+  DELETE FROM gyms WHERE id = 50 (referenced by gym_walls FK)            -> [32 tables: active_users(seq=1,idx=0,ins=0,upd=0,del=0) activity_feed_items(seq=1,idx=0,ins=0,upd=0,del=0) comment_replies(seq=1,idx=0,ins=0,upd=0,del=0) email_domain_blocks(seq=1,idx=0,ins=0,upd=0,del=0) gym_admins(seq=1,idx=0,ins=0,upd=0,del=0) gym_checkout_trials(seq=1 ...]
+  SELECT nextval('gyms_id_seq') (sequence only)                          -> []
+  SELECT through a view-less function: count via plpgsql DO block        -> [climb_sessions(seq=1,idx=0,ins=0,upd=0,del=0)]
+  SELECT ... FOR UPDATE (row lock, no data change)                       -> [gyms(seq=1,idx=0,ins=0,upd=0,del=0)]
+
+### P6 column level: EXPLAIN (VERBOSE, FORMAT JSON) and auto_explain
+  query: SELECT u.name, count(s.id) FROM users u LEFT JOIN sends s ON s.user_id = u.id WHERE u.email LIKE 'user1%' AND s.created_at > '2026-03-01' GROUP BY u.name
+  columns per table recovered from the plan: {"sends" => ["id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle"], "users" => ["name", "id", "email"]}
+  (sends: the query only needs id, user_id, created_at; the Seq Scan node emits the whole row, so the plan over-reports)
+  auto_explain (session LOAD, plans sent to the client as LOG messages): 3 plans for 2 statements; relations named in them: ["gyms", "gym_walls", "sends", "users"]
+    (the INSERT's foreign-key check on gyms IS in the logged plans)
+
+### P7 row-level READ set: predicate locks under SERIALIZABLE (pg_locks, mode SIReadLock)
+  climb_sessions                           relation  locks=1 (e.g. page= tuple=)
+  gym_walls                                relation  locks=1 (e.g. page= tuple=)
+  gyms                                     relation  locks=1 (e.g. page= tuple=)
+  sends                                    tuple     locks=1 (e.g. page=0 tuple=5)
+  users                                    page      locks=1 (e.g. page=0 tuple=)
+  sends_pkey                               page      locks=1 (e.g. page=1 tuple=)
+  users_pkey                               page      locks=1 (e.g. page=1 tuple=)
+
+### P8 row-level WRITE set
+  rows whose xmin = this transaction (visible versions written by it): users=1 sends=1 climbs=1  (misses deletes; with savepoints the xmin is a subtransaction id, see below)
+  after one more INSERT inside a SAVEPOINT: users rows with xmin = txid_current(): 1 (the new row has xmin=10049, txid_current=10048)
+  logical decoding (test_decoding) for workload run once committed + once rolled back: 7 row changes: {"INSERT users" => 1, "INSERT gyms" => 1, "INSERT climbs" => 1, "INSERT sends" => 2, "UPDATE climbs" => 1, "DELETE sends" => 1}
+    e.g. table public.sends: DELETE: id[bigint]:50010
+    => exact row-level write set, but only for COMMITTED transactions: the rolled-back run produced nothing
+
+### P9 pg_stat_statements
+  10 entries for the 9 statements + BEGIN/ROLLBACK (normalised text, calls, rows, buffers; no table or column list):
+    calls=1 rows=0 blks=0 BEGIN
+    calls=1 rows=1 blks=7 DELETE FROM sends WHERE id = (SELECT max(id) FROM sends)
+    calls=1 rows=1 blks=281 INSERT INTO climbs (gym_id, poster_id, grade, name, created_at, updated_at) SELECT (SELECT
+    calls=1 rows=1 blks=125 INSERT INTO gyms (name, url_slug, created_at, updated_at) VALUES ($1, $2, $3, $4) RETURNIN
+
+### overhead of reading the counters
+  pg_stat_xact_user_tables (non-zero rows) query: {n: 200, min: 1.13, median: 1.2, p90: 1.25, max: 2.41}
+  pg_stat_clear_snapshot + cumulative JOIN xact views over all 191 tables: {n: 200, min: 1.82, median: 1.95, p90: 2.02, max: 2.67}
