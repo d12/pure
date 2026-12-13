@@ -60,7 +60,7 @@ A one-off ASan + UBSan build (`gcc -O1 -fsanitize=address,undefined`) ran the te
 
 ## What to do instead (cheap, in C)
 
-Done in PR #30; see `docs/fuzz.md` (the HTTP fuzzer found an out-of-bounds read in `Content-Length` parsing within 20 s).
+Done in PR #31; see `docs/fuzz.md` (the HTTP fuzzer found an out-of-bounds read in `Content-Length` parsing within 20 s).
 
 1. A `make asan` target (the one-line gcc command above) for agents to run on the tests they touch when changing parsers, recovery, the allocator or the arenas.
 2. Fuzz the three hostile-input parsers under ASan: HTTP requests, torn/corrupt node logs and dbstore files (`dbfile-check` and `dbstore-check` already generate thousands of damaged files; running them under ASan is a small step), backup streams.
