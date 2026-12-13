@@ -67,7 +67,7 @@ Measured on the sandbox Xeon, loopback, one worker (`curl --data-binary @200MB`)
 | `bounded-storage-lost-lease-noop`: an upload outcome recorded after the lease was lost changes no key | bounded, 1.8 s (needs `ulimit -s unlimited`: the prover recurses past the default stack on it) |
 | `blob-slice-within`: a slice is never longer than its reference | proved, 89 ms |
 | `app-files-private` (feed app): the same, through the app's types | proved, 3 ms |
-| `app-only-gets-are-public` (feed app, whole router, with the new routes) | still proved, 9.6 s (6.6 s before) |
+| `app-only-gets-are-public` (feed app, whole router, with the new routes) | still proved, 0.58 s (a summary of `classify`) |
 
 Tests: `lib/blob.pure` (6), `framework/multipart.pure` (7), `framework/storage.pure` (16: analysis, upload job, retries, purge during upload, decide, links, expiry and tampering, local serving, attachments, direct uploads), `lib/s3.pure` (head and put-blob), `framework/http.pure` (spool framing, 100 Continue, 413), and 9 request tests in the feed app (avatar upload and link following, non-images refused, owner-only files, HTML served as an attachment, the upload job to S3, direct uploads).
 

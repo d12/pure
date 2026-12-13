@@ -50,14 +50,18 @@ typedef struct Def {
     void *code[2]; int codelen[2]; /* [0] production, [1] traced */
     H ckey[2];            /* code_key the installed code was generated under */
     int esz; H ik; u8 esz_ok, ik_ok; /* inliner memos: expanded size and expansion hash (kept exact by inl_replaced) */
-    int nor, *orsort;     /* solver-side: loop-remainder oracles this definition's encoding takes (see smt_loop_abs) */
     int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
+    u8 smt_abs;           /* solver-side: the encoding abstracts something (a loop remainder, an opaque callee), so a model may be spurious */
+    int sumof;            /* a summary (summary NAME f params r post): 1 + f's symbol; its claim is (let r (f params...) post) */
+    u8 sum_state;         /* a summary: 0 not yet proved here, 1 being proved, 2 proved (assumed at f's call sites), 3 not proved */
     u8 native;            /* a primitive with C code and no body (src/db.c): 1 + its index */
     int fix; i64 froot;   /* a fixture (src/dbfile.c): 1 + its stub slot, and its database */
     struct Def *prev;     /* version this one replaced */
     char *src;
 } Def;
 static Def *defs[MAXSYM];
+/* summaries by the function they describe; smt_epoch changes whenever that relation does, since it decides which calls the solver sees through */
+static int *sums_of[MAXSYM], nsums_of[MAXSYM], smt_epoch;
 /* database hooks (src/db.c, included after smt.c) */
 static void db_rlog_reset(void); static void blob_reset(void); static void db_print(FILE *f, i64 d); static void db_reads_save(int ti); static void db_reads_widen(int ti); struct SX; static void db_fixture_parse(struct Def *d, struct SX *f);
 static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_smt_call(Buf *b, Node *e); static int db_smt_canon(Buf *decl, Buf *val, const char *path);
@@ -99,6 +103,15 @@ static Node *conv(SX *x) {
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); int acc; conv_bind(x->kid[4], 0, &acc); e->v = acc;
         e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; return e;
     }
+    static int S_flat; if (!S_flat) S_flat = intern("flat", 4);
+    if (h == S_flat) { /* (flat n i piece): pieces concatenated in one pass; a fold over primitives users cannot name (db.c) */
+        if (x->n != 4) die("(flat n i piece)");
+        int Sn = intern("flat nil", 8), Sl = intern("flat link", 9), Sj = intern("flat join", 9);
+        Node *f = mk(K_FOR, 5); f->kid[0] = mk(K_INT, 0); f->kid[1] = conv(x->kid[1]);
+        f->kid[2] = mk(K_CALL, 0); f->kid[2]->a = Sn; add_dep(Sn);
+        int save = env_n, a; conv_bind(x->kid[2], 0, &f->a); SX acc = { .k = 1, .sym = intern("flat acc", 8) }; conv_bind(&acc, 0, &a); f->v = a;
+        Node *ln = mk(K_CALL, 2); ln->a = Sl; add_dep(Sl); ln->kid[0] = mk(K_LOC, 0); ln->kid[0]->a = a; ln->kid[1] = conv(x->kid[3]); f->kid[4] = ln; env_n = save;
+        Node *j = mk(K_CALL, 1); j->a = Sj; add_dep(Sj); j->kid[0] = f; return j; }
     for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) {
         int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("%s takes %d", prim_names[p], ar);
         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
@@ -159,7 +172,7 @@ static void ser(Buf *b, Node *e, int merkle) {
     for (int i = 0; i < e->n; i++) { if (e->kid[i]) ser(b, e->kid[i], merkle); else bput(b, "\xff\xff\xff\xff", 4); }
 }
 static H def_hash(Def *d, int merkle) {
-    static Buf b; b.n = 0; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2); /* reused: merkle() recurses before, never during, a def_hash */
+    static Buf b; b.n = 0; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2); if (d->sumof) bput(&b, "S", 1); /* a summary also hides f from other proofs */ /* reused: merkle() recurses before, never during, a def_hash */
     if (d->kind == D_REC && d->nv) { bput(&b, &d->nv, 4); for (int v = 0; v < d->nv; v++) { ser_ref(&b, d->vname[v], 0); bput(&b, &d->vnf[v], 4);
             for (int i = 0; i < d->vnf[v]; i++) { ser_ref(&b, d->vfname[v][i], 0); ser_type(&b, d->vfty[v][i], merkle); } } }
     else if (d->kind == D_CONTRACT) { for (int i = 0; i < 3; i++) ser_ref(&b, d->callees[i], merkle); }
@@ -178,7 +191,19 @@ static Def *parse_def(SX *f) {
     int h = f->kid[0]->sym; Def *d = xcalloc(1, sizeof *d);
     if (f->kid[1]->k != 1) die("name expected"); d->sym = f->kid[1]->sym;
     env_n = 0; cur_nloc = 0; cl_n = 0; SX *body;
-    if (h == S_def || h == S_prove) { /* params: x (an int) or (x T); (def f params T body) gives a result type, default int */
+    if (!strcmp(sym_name[h], "summary")) { /* (summary NAME f params r post) = the claim (prove NAME params (let r (f params...) post)) */
+        if (f->n != 6 || f->kid[2]->k != 1 || f->kid[3]->k != 2 || f->kid[4]->k != 1) die("(summary name f (params) r post)");
+        SX *call = xcalloc(1, sizeof *call), *let = xcalloc(1, sizeof *let); int np = f->kid[3]->n;
+        call->k = 2; call->n = 1 + np; call->kid = xcalloc(1 + np, sizeof(SX *)); call->kid[0] = f->kid[2];
+        for (int i = 0; i < np; i++) { SX *p = f->kid[3]->kid[i]; call->kid[1 + i] = p->k == 2 && p->n == 2 ? p->kid[0] : p; }
+        let->k = 2; let->n = 4; let->kid = xcalloc(4, sizeof(SX *)); let->kid[0] = xcalloc(1, sizeof(SX)); let->kid[0]->k = 1; let->kid[0]->sym = S_let;
+        let->kid[1] = f->kid[4]; let->kid[2] = call; let->kid[3] = f->kid[5];
+        d->kind = D_PROVE; d->sumof = 1 + f->kid[2]->sym; d->np = np; if (np > 6) die("max 6 params");
+        for (int i = 0; i < np; i++) { SX *p = f->kid[3]->kid[i]; int ix;
+            if (p->k == 2) { if (p->n != 2) die("param: x or (x T)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; }
+            conv_bind(p, 0, &ix); }
+        d->rty = T_INT; body = let;
+    } else if (h == S_def || h == S_prove) { /* params: x (an int) or (x T); (def f params T body) gives a result type, default int */
         if ((f->n != 4 && !(h == S_def && f->n == 5)) || f->kid[2]->k != 2) die("(def name (params) [type] body)");
         d->kind = h == S_def ? D_FN : D_PROVE; d->np = f->kid[2]->n; if (d->np > 6) die("max 6 params");
         for (int i = 0; i < d->np; i++) { SX *p = f->kid[2]->kid[i]; int ix;

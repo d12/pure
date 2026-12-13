@@ -32,7 +32,7 @@ static int check_calls(Node *e) {
     return 1;
 }
 static int check_def(Def *d) { if (d->fix) return 1; if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
-static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
+static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; d->sum_state = 0; /* a summary is proved again for the new closure */ for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
     Def *old = defs[d->sym];
@@ -52,6 +52,10 @@ static int put_def(Def *d, int check) {
     else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
     defs[d->sym] = d; d->mk_state = 0;
     for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
+    if ((old ? old->sumof : 0) != d->sumof) { /* which functions are summarised changed: every solver definition may call through differently */
+        if (old && old->sumof) { int f = old->sumof - 1; for (int i = 0; i < nsums_of[f]; i++) if (sums_of[f][i] == d->sym) { sums_of[f][i] = sums_of[f][--nsums_of[f]]; break; } }
+        if (d->sumof) { int f = d->sumof - 1; sums_of[f] = realloc(sums_of[f], (nsums_of[f] + 1) * sizeof(int)); sums_of[f][nsums_of[f]++] = d->sym; }
+        smt_epoch++; for (int i = 0; i < nall; i++) if (defs[all_syms[i]]) defs[all_syms[i]]->smt_state = 0; }
     inl_replaced(d, old); /* inliner sizes and expansion hashes read other definitions' bodies */
     return 1;
 }
@@ -59,7 +63,11 @@ static const char *fix_dir;
 static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
 static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
+    for (;;) { skipws(); if (rp >= rend) break; SX *x = readx();
+        { Buf g = { 0 }; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
+            if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
+            const char *srp = rp, *srend = rend; load_forms(g.p, g.n, path); rp = srp; rend = srend; continue; } } /* g.p stays: defs point into it */
+        Def *d = parse_def(x);
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
         if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
 }
