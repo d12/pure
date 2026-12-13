@@ -413,14 +413,14 @@ Keep-alive requests/s with `bench/http_load.c` (in-tree; no wrk or ab in the san
 
 | server | route | req/s | p50 | p99 |
 |---|---|---|---|---|
-| `pure serve`, 1 worker | `/hello/world` (routing + `cat`) | 68,600 | 216 µs | 473 µs |
-| `pure serve`, 1 worker | `/users/42` (parse + JSON) | 59,900 | 243 µs | 564 µs |
+| `pure serve`, 1 worker | `/hello/world` (routing + `cat`) | 72,800–76,200 | 190–200 µs | 428–431 µs |
+| `pure serve`, 1 worker | `/users/42` (parse + JSON) | 72,900–73,100 | 198–201 µs | 424–439 µs |
 | `pure serve`, 2 workers | `/hello/world` | 173,300 | 82 µs | 256 µs |
 | Puma, 1 process × 5 threads | `/` (constant body) | 8,500 | 1.7 ms | 4.0 ms |
 | Puma, 2 workers × 5 threads | `/` | 16,600 | 0.76 ms | 3.0 ms |
 | WEBrick | `/` | 352 | 44 ms | 52 ms |
 
-One Pure worker doing real routing serves 8× single-process Puma's constant hello-world, and 10× with two of each. WEBrick's 44 ms is a delayed-ACK stall per request (it writes headers and body separately), not compute. Two runs agreed within 10% except Puma 1-process (8.5k–9.1k). Not yet measured: Puma under YJIT, Graviton, and a load generator on a separate machine.
+The 1-worker rows are from December 2026, after the host stopped making three system calls per request it did not need and the framer stopped re-scanning the head (`docs/architecture.md`, "Won back"; 58,000–63,000 req/s before, interleaved runs). One Pure worker doing real routing serves 8× single-process Puma's constant hello-world, and 10× with two of each. WEBrick's 44 ms is a delayed-ACK stall per request (it writes headers and body separately), not compute. Two runs agreed within 10% except Puma 1-process (8.5k–9.1k). Not yet measured: Puma under YJIT, Graviton, and a load generator on a separate machine.
 
 ## Next steps (the plan when this was handed off)
 
