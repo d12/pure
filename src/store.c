@@ -52,14 +52,29 @@ static int put_def(Def *d, int check) {
     for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
     return 1;
 }
-static void load_text(const char *text, size_t n) {
+static void load_forms(const char *text, size_t n, const char *path) {
     rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; put_def(parse_def(readx()), 0); }
+    for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
+        if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
+        put_def(d, 0); }
+}
+static void load_finish(void) {
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
     for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
 }
+/* reloads replace definitions in place (bench/scale.c re-reads the whole program into the live store) */
+static void load_text(const char *text, size_t n) { load_forms(text, n, NULL); load_finish(); }
 static char *read_file(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb"); if (!f) die("cannot open %s", path); fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
     char *s = xmalloc(*n + 1); if (fread(s, 1, *n, f) != *n) die("read"); s[*n] = 0; fclose(f); return s;
+}
+/* Several files load into one flat store.  Names are global and calls resolve by name, so a definition's
+ * shallow hash, Merkle hash, code key and traces are the same whichever file it came from and in whatever
+ * order the files are given; a file is only a way to ship definitions.  Hence no (use "path") form: it
+ * would make a definition's meaning depend on the file system at load time.  The only rule is that a
+ * name is defined once across all the files, checked here, so no file silently replaces another's code. */
+static void load_files(char **paths, int nfiles) {
+    for (int i = 0; i < nfiles; i++) { size_t n; char *src = read_file(paths[i], &n); load_forms(src, n, paths[i]); }
+    load_finish();
 }
 
