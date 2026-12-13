@@ -83,3 +83,17 @@
 (prove create-keeps-others ((d db) (id int) (name bytes)) ; creating a user never removes an existing one
   (or (not (db-has d (user-key id))) (db-has (after (create-user d name)) (user-key id))))
 (prove wrong-put-has-other ((k bytes) (j bytes)) (db-has (db-put (db-empty) k "") j))
+
+; Ordered access without building keys: (db-next d k x) least key > k, (db-prev d k x) greatest key < k,
+; (db-rank d k) number of keys < k, (db-nth d i x) the key of rank i. Subtree counts make rank and nth one
+; walk each, so counting a range and jumping to page n cost O(log n) at any size.
+(def users-in-range ((d db)) (- (db-rank d "user0") (db-rank d "user/"))) ; "user0" is the first key past the user/ prefix
+(def newest-user ((d db)) bytes (db-prev d "user0" ""))
+(test next-is-strict (eq (db-next (seed) (user-key 1) "") (user-key 2)))
+(test prev-newest-first (eq (newest-user (seed)) (user-key 2)))
+(test prev-none (eq (db-prev (seed) "seq" "none") "none"))
+(test rank-counts-range (== (users-in-range (seed)) 2))
+(test nth-page (and (eq (db-nth (seed) 1 "") (user-key 1)) (eq (db-nth (seed) 9 "none") "none")))
+(test rank-nth-many ; 1000 users: the 500th user by rank, and a range count, without a scan
+  (let d (for i 0 1000 d (seed) (db-put d (user-key (+ 100 i)) "x"))
+    (and (== (users-in-range d) 1002) (eq (db-nth d (+ 1 (db-rank d (user-key 600))) "") (user-key 601)))))

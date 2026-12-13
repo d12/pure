@@ -68,6 +68,16 @@ int main(int argc, char **argv) {
         for (int j = 0; j < 100 && q; j++) { CHECK(!kcmp(q, sk[a + j]), "range"); i64 l = *(i64 *)q; *(i64 *)succ = l + 1; memcpy((u8 *)succ + 8, (u8 *)q + 8, l); ((u8 *)succ)[8 + l] = 0; q = db_seek(root, succ, 0); } }
     double trange = now() - t;
     printf("range: full ordered scan of %d keys %.0f ms (%.0f ns/key); 10000 scans of 100 keys %.0f ms (%.0f ns/key)\n", n, tscan * 1e3, tscan * 1e9 / n, trange * 1e3, trange * 1e9 / 1e6);
+    /* next/prev/rank/nth against the sorted reference: every key's neighbours and rank, a full scan each way */
+    t = now(); for (int i = 0; i < N; i++) { i64 k = sk[i];
+        CHECK(db_rank(root, k) == i, "rank %d", i); CHECK(db_nth(root, i, 0) == db_seek(root, k, 0), "nth %d", i);
+        CHECK(i + 1 < N ? !kcmp(db_next(root, k, 0), sk[i + 1]) : !db_next(root, k, 0), "next %d", i);
+        CHECK(i ? !kcmp(db_prev(root, k, 0), sk[i - 1]) : !db_prev(root, k, 0), "prev %d", i);
+        CHECK(db_rank(root, ab[i]) == db_rank(root, db_seek(root, ab[i], 0) ? db_seek(root, ab[i], 0) : 0) || !db_seek(root, ab[i], 0), "rank absent"); }
+    double tord = now() - t; int nn = 0; t = now(); for (i64 q = db_nth(root, 0, 0); q; q = db_next(root, q, 0)) nn++; double tnext = now() - t;
+    int np = 0; t = now(); for (i64 q = db_nth(root, N - 1, 0); q; q = db_prev(root, q, 0)) np++; double tprev = now() - t;
+    CHECK(nn == N && np == N, "scans %d %d", nn, np); CHECK(db_nth(root, N, 0) == 0 && db_nth(root, -1, 0) == 0, "nth bounds");
+    printf("ordered: rank, nth, next and prev of every key checked (%.0f ns per key for all four); scan by next %.0f ns/key, by prev %.0f ns/key\n", tord * 1e9 / N, tnext * 1e9 / N, tprev * 1e9 / N);
 
     /* delete: half the keys in committed transactions, keeping the full snapshot alive, then the rest */
     i64 snap = db_keep(root); shuffle(ord, N); t = now();
