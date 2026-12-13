@@ -116,7 +116,7 @@
 
 (def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
   (let r (http.parse x) (let o (app d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))
-    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0)))))
+    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0) ""))))
 
 (def seeded (nu) db (. hres db (bulk (db-empty) 1 nu nu)))
 (def body-at ((r hres)) bytes (. hres body r))
