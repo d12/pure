@@ -34,6 +34,7 @@ build/pure test  examples/basics.pure                 # runs tests, records whic
 build/pure test  lib/bytes.pure lib/ints.pure examples/csv.pure   # several files load into one store
 build/pure run   examples/basics.pure count-primes 200000
 build/pure prove examples/basics.pure                 # own solver; PURE_SOLVER=auto|own|z3|check (see below)
+PURE_PROVE_ONLY=app- build/pure prove FILES           # only the claims whose names start with app-
 PURE_SHOW_MODEL=1 build/pure prove FILES             # also prints the solver model behind an `unknown` verdict
 build/pure disasm examples/basics.pure send-points    # writes x86-64 and ARM64 code to /tmp/pure_*.bin
 build/pure session examples/basics.pure examples/basics.edits   # the edit loop: one top-level form per edit
@@ -82,6 +83,8 @@ A stale or diverged symbol table can only cost hits, never correctness: the key 
 A handler is an ordinary definition `(def handle ((req request)) response ...)`, where `request` and `response` are records the program declares; `examples/web.pure` routes seven paths (a path parameter, a query parameter, a POST body, a header, 400/404/405) in Pure. `src/http.c` binds by field name, so the program decides what a request carries and the runtime has no request type of its own: the bytes fields `method`, `path`, `query` and `body` get those parts of the request and any other bytes field the header of that name (case-insensitive, empty if absent); from the response it sends `status`, `body`, and every other non-empty bytes field as a header (CR/LF in values are replaced, so a handler cannot inject headers).
 
 The server is one epoll loop per worker: non-blocking accept, keep-alive and pipelining, HTTP/1.0 `connection: close`, 64 KB header and 16 MB body limits. For each request it resets the arena, builds the request record and its byte blocks in it, calls the production-mode JIT code and copies the response out; nothing survives a request but the bytes written back, so there is still no GC. An arena exhaustion or other trap inside the handler becomes a 500 (`sigsetjmp` around the call) instead of killing the server. `--workers N` forks after compiling; each worker has its own copy of the arena and its own `SO_REUSEPORT` socket.
+
+Two request fields are filled by the server, never from headers: `(now int)` is wall-clock milliseconds and `(entropy bytes)` is 32 bytes from `getrandom`. They are inputs, so the handler stays pure, tests pass literal values, and a write that reruns after a race sees the same ones. `(blake3 s)` is a 32-byte BLAKE3 primitive (C code in the slot tables like the `db` primitives, outside the SMT fragment). `examples/app/feed.pure` uses all three for sessions; `docs/dogfood.md` lists what building it found missing.
 
 A handler may also take the database: `(def h ((d db) (req R)) S ...)` where `S` has a `db` field. The server passes the committed database, and after the call commits the result's `db` (copying its new nodes out of the arena) and releases the old root; a trap commits nothing. With `--db DIR` the database is durable (group-committed TXN records, checkpoints, crash recovery) and any number of `--workers` share it: reads run on pinned snapshots without locks, and a write that raced another commit reruns under the commit lock (see "The production database" in `docs/db.md`). `pure serve examples/db.pure http` serves a users API this way; see `docs/db.md`.
 
@@ -180,7 +183,7 @@ Written in Pure, each file standalone, every function total (indices clamp, miss
 | `z3` | The Z3 process, as before. |
 | `check` | Both on every query. Exits on any sat/unsat disagreement, and evaluates Z3's counterexamples under the own solver's semantics. |
 
-`PURE_SOLVER_STATS=1` prints per-query sizes and times; `PURE_SOLVER_LOG=file` saves the transcript.
+A `check-sat` that adds more than 4M terms (beta reduction and the theory closure can blow up) answers `unknown`, so `auto` hands it to Z3 rather than exhausting memory. `PURE_SOLVER_STATS=1` prints per-query sizes and times; `PURE_SOLVER_LOG=file` saves the transcript.
 
 Per `check-sat`:
 
