@@ -475,13 +475,14 @@ static void *sy_main(void *a) { (void)a;
         dbs_sync_bg(t); sy_done = t; char one = 1; if (write(sy_pipe[1], &one, 1)) {} }
     return 0;
 }
+static volatile sig_atomic_t hst_stop; static void hst_shutdown(void);
 static void serve_loop(int ls) {
     int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0); if (hst_health >= 0) ev_add(ep, hst_health, OS_IN, &hst_hc);
     OsEvent evs[256]; if (lv_r) ev_add(ep, lv_pipe[dbs_w][0], OS_IN, &lv_pc);
     if (hst_o.db >= 0) { if (pipe(sy_pipe)) die("serve: pipe"); fcntl(sy_pipe[0], F_SETFL, O_NONBLOCK); ev_add(ep, sy_pipe[0], OS_IN, &hst_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
-    for (;;) {
+    for (;;) { if (hst_stop) hst_shutdown();
         int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int rw = rl_wait_ms(); if (rw >= 0 && (tw < 0 || rw < tw)) tw = rw; int k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
@@ -551,6 +552,8 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
     if (hst_f && telem[hst_f->pty[0]] != hst_in.r->sym) die("serve: --frame %s must take the entry's input record %s", fname, sym_name[hst_in.r->sym]);
     struct sigaction sa = { 0 }; sa.sa_handler = hst_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
 }
+static void hst_stop_sig(int sig) { (void)sig; hst_stop = 1; }
+static void hst_shutdown(void) { if (hst_o.db >= 0 || tk_on()) dbs_shutdown(); _exit(0); }
 static const char *hst_push_name; /* --push FN */
 static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname); lv_setup(hst_push_name, workers);
@@ -568,6 +571,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (hst_o.db >= 0) db_serve_logged();
     rl_setup(); /* the app version, and --reload's view of the files (src/reload.c) */
     signal(SIGPIPE, SIG_IGN);
+    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); } /* no SA_RESTART: the wait returns EINTR */
 #if defined(__APPLE__)
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
     if (hport) hst_health = srv_listen(hport);
