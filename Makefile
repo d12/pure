@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check dbstore-check clean
+.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
 
 all: $(PURE)
 
@@ -47,7 +47,7 @@ blake3-check:
 	$(CC) -O2 -o build/blake3-check tests/blake3-check.c && build/blake3-check < tests/blake3-vectors.txt
 
 clean:
-	rm -f build/pure build/pure-a64 build/blake3-check
+	rm -f build/pure build/pure-a64 build/blake3-check build/pure-asan build/fuzz
 
 # src/db.c on 1M keys: put/get/delete/range against a reference, with timings.
 db-check:
@@ -68,3 +68,24 @@ backup-check:
 dbstore-check:
 	@mkdir -p build
 	$(CC) -O2 -w -o build/dbstore-check tests/dbstore-check.c && build/dbstore-check
+
+# ASan + UBSan build of the compiler/runtime, for running the tests you touch when changing parsers,
+# recovery, the allocator or the arenas: build/pure-asan test FILES.  (ASan does not see inside Pure's own
+# mmapped arenas, heap, node log or code region.)
+SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment
+asan:
+	@mkdir -p build
+	$(CC) $(SAN) -w -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-asan src/pure.c
+
+# Coverage-guided fuzzing (tests/fuzz.c, in-tree, no libFuzzer) of everything that reads bytes Pure did not
+# write: HTTP requests, node-log and dbstore recovery, backup restore.  FUZZ_SECS per target; inputs that
+# trigger a sanitizer report are saved under build/ with a replay command.
+FUZZ_SECS ?= 60
+FUZZ_TARGETS ?= http dbfile dbstore backup
+build/fuzz: tests/fuzz.c tests/fuzz-cov.c $(SRCS)
+	@mkdir -p build
+	$(CC) $(SAN) -w -fsanitize-coverage=trace-pc -DPURE_BUILD_ID=$(BUILD_ID)ULL -c -o build/fuzz.o tests/fuzz.c
+	$(CC) $(SAN) -c -o build/fuzz-cov.o tests/fuzz-cov.c
+	$(CC) $(SAN) -o $@ build/fuzz.o build/fuzz-cov.o
+fuzz: build/fuzz
+	@st=0; for t in $(FUZZ_TARGETS); do build/fuzz $$t $(FUZZ_SECS) build || st=1; done; exit $$st

@@ -248,6 +248,14 @@ static void dbs_replay(DbRec *r, i64 *root, u64 *nops) { /* uses the arena above
         if (++*nops % 4096 == 0) { i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = x = kept; } }
     i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = kept;
 }
+/* a TXN payload is [len][key] then [len][value] or a -1 tombstone, each padded to 8: checked before replay, because
+ * a record whose hash checks may still be one this code wrote wrongly, and replay would read past it (make fuzz) */
+static int dbs_txn_ok(DbRec *r) {
+    const u8 *p = (const u8 *)(r + 1), *e = p + r->len;
+    while (p < e) { if (e - p < 16) return 0; i64 kl = *(i64 *)p; if (kl < 0 || (u64)kl > (u64)(e - p) - 16) return 0; p += (8 + kl + 7) & ~7UL;
+        if (e - p < 8) return 0; i64 vl = *(i64 *)p; if (vl < -1 || (vl >= 0 && (u64)vl > (u64)(e - p) - 8)) return 0; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; }
+    return p == e;
+}
 static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, int quiet) {
     if (shared) { dbs = mmap(NULL, sizeof *dbs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dbs == MAP_FAILED) die("mmap db control");
         if (heap_base) die("database heap mapped before the store"); hs = &dbs->heap; heap_map(1); }
@@ -285,7 +293,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     arena_reset();
     for (DbRec *r; (r = dbs_rec(off, size, &prev)); off += sizeof *r + r->len) {
         if (at_seq && r->seq > at_seq) break;
-        if (r->kind == REC_TXN) { if (r->seq != seq + 1) break; dbs_replay(r, &root, &nops); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
+        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay(r, &root, &nops); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
         else if (r->kind == REC_CKPT) { db_release(root); root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = 0; }
         prev = r->hash; }
     if (off < size && !at_seq) { if (!quiet) fprintf(stderr, "%s: dropped %llu bytes of an incomplete commit after commit %llu\n", path, (unsigned long long)(size - off), (unsigned long long)seq);

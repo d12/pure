@@ -711,7 +711,7 @@ static Op gen(Node *e, int dst) {
     case K_STR: { /* immutable, so the block lives in the code itself: jump over it, take its address */
         int ldata = newlab(), lover = newlab(); jmp(lover);
         if (ARCH == A64) while (cpos & 3) e8(0); else while (cpos & 7) e8(0x90);
-        place(ldata); memcpy(cb + cpos, &e->v, 8); cpos += 8; memcpy(cb + cpos, e->str, e->v); cpos += e->v;
+        place(ldata); memcpy(cb + cpos, &e->v, 8); cpos += 8; if (e->v) memcpy(cb + cpos, e->str, e->v); cpos += e->v;
         if (ARCH == A64) while (cpos & 3) e8(0);
         place(lover);
         int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);

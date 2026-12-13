@@ -209,7 +209,7 @@ static Def *parse_def(SX *f) {
         d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0; return d; }
     else die("unknown top-level form %s", sym_name[h]);
     d->body = body ? conv(body) : NULL; d->nloc = cur_nloc;
-    d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); memcpy(d->callees, cl_buf, cl_n * sizeof(int));
+    d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); if (cl_n) memcpy(d->callees, cl_buf, cl_n * sizeof(int));
     d->sh = def_hash(d, 0);
     d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0;
     return d;

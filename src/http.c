@@ -213,14 +213,18 @@ static int process(Conn *c) {
         if (!sp1 || !sp2) { c->close = 1; respond_raw(c, 400, "bad request line\n"); break; }
         const char *ver = sp2 + 1; size_t vn = p + ln - ver;
         const char *hdr = l1 + 1; size_t hl = end + 2 > hdr ? (size_t)(end + 2 - hdr) : 0;
-        i64 clen = 0; int conn_close = vn == 8 && !memcmp(ver, "HTTP/1.0", 8), conn_ka = 0;
+        i64 clen = 0; int bad_len = 0, conn_close = vn == 8 && !memcmp(ver, "HTTP/1.0", 8), conn_ka = 0;
         for (const char *l = hdr, *e = hdr + hl; l < e;) {
             const char *nl = memchr(l, '\n', e - l); if (!nl) nl = e; const char *co = memchr(l, ':', nl - l);
             if (co) { const char *s = co + 1; while (s < nl && *s == ' ') s++;
-                if (hname_eq(l, co - l, "content-length")) clen = strtoll(s, 0, 10);
-                else if (hname_eq(l, co - l, "connection")) { if (!strncasecmp(s, "close", 5)) conn_close = 1; else if (!strncasecmp(s, "keep-alive", 10)) conn_ka = 1; } }
+                /* digits only, within this line: strtoll skipped "\r\n" and read the next line or past the buffer (found by make fuzz) */
+                if (hname_eq(l, co - l, "content-length")) { const char *t = s; clen = 0; while (t < nl && *t >= '0' && *t <= '9' && clen <= 1 << 24) clen = 10 * clen + (*t++ - '0');
+                    while (t < nl && *t >= '0' && *t <= '9') { t++; clen = 1 << 25; } /* too large: 413 below */
+                    int nd = t > s; while (t < nl && (*t == ' ' || *t == '\t' || *t == '\r')) t++; if (!nd || t != nl) bad_len = 1; }
+                else if (hname_eq(l, co - l, "connection")) { if (nl - s >= 5 && !strncasecmp(s, "close", 5)) conn_close = 1; else if (nl - s >= 10 && !strncasecmp(s, "keep-alive", 10)) conn_ka = 1; } }
             l = nl + 1; }
         if (conn_ka) conn_close = 0;
+        if (bad_len) { c->close = 1; respond_raw(c, 400, "bad content-length\n"); break; }
         if (clen < 0 || clen > (1 << 24)) { c->close = 1; respond_raw(c, 413, "body too large\n"); break; }
         size_t total = (end + 4 - p) + clen; if (n < total) break;
         c->close = conn_close;
