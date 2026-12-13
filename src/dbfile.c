@@ -54,7 +54,7 @@ static int dbf_root_ok(DbFile *f, u64 at, DbRoot *r) {
 static i64 dbfile_open(DbFile *f, const char *path, int writable, int quiet) {
     memset(f, 0, sizeof *f); f->fd = open(path, writable ? O_RDWR | O_CREAT : O_RDONLY, 0644); if (f->fd < 0) die("cannot open database %s", path);
     struct stat st; fstat(f->fd, &st); u64 size = st.st_size;
-    if (!size && writable) { u64 h[2] = { DBF_MAGIC, 0 }; if (pwrite(f->fd, h, 16, 0) != 16 || fdatasync(f->fd)) die("cannot write %s", path); size = 16; }
+    if (!size && writable) { u64 h[2] = { DBF_MAGIC, 0 }; if (pwrite(f->fd, h, 16, 0) != 16 || os_datasync(f->fd)) die("cannot write %s", path); size = 16; }
     if (size < 16) die("%s: not a database file", path);
     f->map = mmap(NULL, size, PROT_READ, MAP_SHARED, f->fd, 0); if (f->map == MAP_FAILED) die("cannot map %s", path); f->mapn = size;
     if (*(u64 *)f->map != DBF_MAGIC) die("%s: not a database file", path);
@@ -74,7 +74,7 @@ static void dbfile_close(DbFile *f) {
 static void dbfile_commit(DbFile *f, i64 root) {
     f->w.n = 0; u64 start = f->end, ro = root ? dbf_node(f, (DN *)root) : 0;
     DbRoot r = { DBR_MAGIC, ro, ++f->seq, db_count(root), start, 0 }; r.data = hbytes(f->w.p, f->w.n); r.self = hbytes(&r, offsetof(DbRoot, self)); bput(&f->w, &r, sizeof r);
-    double t0 = now(); if (pwrite(f->fd, f->w.p, f->w.n, f->end) != (ssize_t)f->w.n || fdatasync(f->fd)) die("database commit failed");
+    double t0 = now(); if (pwrite(f->fd, f->w.p, f->w.n, f->end) != (ssize_t)f->w.n || os_datasync(f->fd)) die("database commit failed");
     f->tsync += now() - t0; f->nsync++; f->nbytes += f->w.n; f->end += f->w.n;
 }
 

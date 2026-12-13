@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -49,10 +49,16 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--violations")) { if (!(fl_vlog = fopen(argv[i + 1], "a"))) die("cannot open %s", argv[i + 1]); } else usage(); }
         return serve(argv[3], port, workers < 1 ? 1 : workers, dbdir);
     } else if (!strcmp(argv[1], "build")) {
+#if defined(__APPLE__)
+        int target = T_MACOS;
+#else
+        int target = T_LINUX;
+#endif
         if (argc < 6 || strcmp(argv[4], "-o")) usage();
+        if (argc >= 8 && !strcmp(argv[6], "--target")) { if (!strcmp(argv[7], "linux")) target = T_LINUX; else if (!strcmp(argv[7], "macos")) target = T_MACOS; else usage(); }
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
-        int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code);
-        fprintf(stderr, "%s: static ARM64 Linux ELF, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], size, code, nfn, (now() - t1) * 1e3);
+        int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code, target);
+        fprintf(stderr, "%s: %s, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], target == T_MACOS ? "ARM64 macOS Mach-O (ad-hoc signed)" : "static ARM64 Linux ELF", size, code, nfn, (now() - t1) * 1e3);
     } else usage();
     return 0;
 }
