@@ -59,6 +59,27 @@ static int put_def(Def *d, int check) {
     inl_replaced(d, old); /* inliner sizes and expansion hashes read other definitions' bodies */
     return 1;
 }
+/* install several definitions as one edit (what a (table ...) form expands to): all or none.  They may refer
+ * to each other in any order, so all are put in place first and then checked together, with every existing
+ * user of any of them; on any error the previous definitions go back (and users' node types are restored by
+ * checking them again), so the store is as it was.  Only then is each installed by put_def without a check. */
+static int put_group(Def **ds, int n) {
+    Def **old = xmalloc(n * sizeof(Def *)); int ok = 1;
+    for (int i = 0; i < n; i++) { old[i] = defs[ds[i]->sym];
+        for (int j = 0; j < i; j++) if (ds[j]->sym == ds[i]->sym) { err = "a definition appears twice in one edit"; ok = 0; }
+        if (old[i] && old[i]->native) { err = "a primitive cannot be redefined"; ok = 0; }
+        if (old[i] && old[i]->kind != ds[i]->kind) { err = "an edit cannot change a definition's kind"; ok = 0; } }
+    if (!ok) { free(old); return 0; }
+    for (int i = 0; i < n; i++) defs[ds[i]->sym] = ds[i];
+    u8 *in = xcalloc(MAXSYM, 1); for (int i = 0; i < n; i++) in[ds[i]->sym] = 1;
+    for (int i = 0; ok && i < n; i++) ok = check_def(ds[i]);
+    for (int i = 0; ok && i < n; i++) for (int k = 0; ok && i < n && k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) ok = check_def(defs[u]); }
+    for (int i = 0; ok && i < n; i++) { Def *d = ds[i]; if (d->kind == D_FN || d->kind == D_REC) for (int c = 0; ok && c < d->ncallees; c++) if (reaches(d->callees[c], d->sym)) { ok = 0; err = d->kind == D_REC ? "records may not contain themselves" : "recursion is not allowed"; } }
+    for (int i = 0; i < n; i++) defs[ds[i]->sym] = old[i];
+    if (!ok) { for (int i = 0; i < n; i++) for (int k = 0; k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) typecheck(defs[u]); } }
+    else for (int i = 0; i < n; i++) put_def(ds[i], 0);
+    free(in); free(old); return ok;
+}
 static const char *fix_dir;
 static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
 static void load_forms(const char *text, size_t n, const char *path) {

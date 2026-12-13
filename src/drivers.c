@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES ENTRY [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure migrate FILES --db DIR [--check] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure serve FILES ENTRY [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure migrate FILES --db DIR [--check] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -10,9 +10,9 @@ int main(int argc, char **argv) {
     if (!nf) usage();
     char **files = xmalloc(nf * sizeof(char *)); memcpy(files, argv + 2, nf * sizeof(char *));
     for (int i = 2 + nf; i < argc; i++) argv[i - nf + 1] = argv[i]; argc -= nf - 1;
-    if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1;
-        for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else if (!strcmp(argv[i], "--prove-always")) proofs = 2; else usage(); }
-        return session(files, nf, argv[3], check, proofs); }
+    if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1, serial = 0;
+        for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--serial-proofs")) serial = 1; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else if (!strcmp(argv[i], "--prove-always")) proofs = 2; else usage(); }
+        return session(files, nf, argv[3], check, proofs, serial); }
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "run")) {
         if (argc < 4) usage();
@@ -26,9 +26,11 @@ int main(int argc, char **argv) {
         double tc; compile_all(1, &tc); pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
-        for (int i = 0; i < ntests; i++) { run_test(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
+        if (reads) tcx_open = 1; /* read sets are only known from a run */
+        for (int i = 0; i < ntests; i++) { run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
-        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
+        tcx_flush();
+        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
         z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */

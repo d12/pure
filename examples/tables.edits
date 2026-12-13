@@ -1,0 +1,14 @@
+; Edits to typed tables in `pure session` (docs/tables.md): each (table ...) form is one edit of every definition
+; it expands to, installed all together or not at all.
+;   pure session lib/table.pure examples/tables.pure examples/tables.edits
+; add an index: its new definitions arrive with the table's, and only the tests that ran a changed one rerun
+(table note "n" (id int) (owner int) (at int) (text bytes) (key id) (index by-owner owner) (index by-at at))
+(test note-by-at (let d (notes) (and (== (note.by-at.count d 200) 1) (== (note.by-at.count d 999) 0))))
+; the same declaration again: nothing changes, nothing reruns
+(table note "n" (id int) (owner int) (at int) (text bytes) (key id) (index by-owner owner) (index by-at at))
+; dropping a field that tests read: rejected as one edit, the store unchanged
+(table account "a" (id int) (name bytes) (email bytes) (key id) (unique by-name name) (unique by-email email))
+; a new key prefix changes every key: every note test reruns, the others do not
+(table note "nn" (id int) (owner int) (at int) (text bytes) (key id) (index by-owner owner) (index by-at at))
+; forms that expand into registries are not editable yet: rejected, store unchanged
+(codec account.saved)

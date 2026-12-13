@@ -161,6 +161,7 @@ static void db_reads_save(int ti) {
     DbReads *s = &db_treads[ti]; DbRead *o = s->r; int on = s->n;
     s->r = db_rlog; s->n = db_rlog_n; s->all = 0; db_rlog = o; db_rlog_n = on; db_rlog_cap = on; db_rlog_reset(); /* swap, then free the old set */
 }
+static int db_reads_empty(int ti) { return ti >= db_ntreads || (!db_treads[ti].all && !db_treads[ti].n); }
 static void db_reads_widen(int ti) { if (ti < db_ntreads) db_treads[ti].all = 1; }
 static int key_le(i64 a, i64 b) { return kcmp(a, b) <= 0; }
 /* does test ti's read set contain a key of the current diff? */
