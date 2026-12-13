@@ -533,9 +533,15 @@ static void inl_key(Buf *b, Def *d) { inl_used = 0; if (inl_on()) ik_walk(b, d->
  * size depends on sym's only through the clamped esize, so it is recomputed only while sizes
  * change: an edit pays for the callers its size change reaches, not for its whole caller cone. */
 static void ik_inval(int sym) { for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]]; if (u && u->ik_ok) { u->ik_ok = 0; ik_inval(u->sym); } } }
+/* An ik also records, at each call site, whether the callee is inlinable, so a callee whose size
+ * changes invalidates its direct callers' iks even when no body above it changed.  (Without this, a
+ * caller that had not inlined u kept a valid ik after u became inlinable, so its key no longer
+ * described its code: stale production code, and a key the code cache could match wrongly.) */
 static void esz_recheck(int sym) {
     for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]]; if (!u || !u->esz_ok) continue;
-        int o = u->esz; u->esz_ok = 0; if (esize(u) != o) esz_recheck(u->sym); }
+        int o = u->esz; u->esz_ok = 0; if (esize(u) == o) continue;
+        for (int j = 0; j < nrdeps[u->sym]; j++) { Def *p = defs[rdeps[u->sym][j]]; if (p && p->ik_ok) { p->ik_ok = 0; ik_inval(p->sym); } }
+        esz_recheck(u->sym); }
 }
 static void inl_replaced(Def *d, Def *old) {
     ik_inval(d->sym);
