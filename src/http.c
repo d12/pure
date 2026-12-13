@@ -181,8 +181,11 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
         const char *f = sym_name[srv_res->fname[i]]; i64 v = ((i64 *)rs)[1 + i];
         if (!strcmp(f, "status") && srv_res->fty[i] == T_INT) status = v;
         else if (srv_res->fty[i] == T_BYTES && !strcmp(f, "body")) { rbn = *(i64 *)v; rb = (u8 *)v + 8; }
-        else if (srv_res->fty[i] == T_BYTES && *(i64 *)v && n < 3000) {
-            i64 vn = *(i64 *)v; if (vn > 1000) vn = 1000; n += snprintf(h + n, sizeof h - n, "%s: ", f);
+        else if (srv_res->fty[i] == T_BYTES && *(i64 *)v) {
+            /* a header that does not fit in what is left of h is dropped: n < 3000 alone let a long field name
+             * plus a 1000-byte value run past h (found by tests/verify, docs/verify.md) */
+            i64 vn = *(i64 *)v; if (vn > 1000) vn = 1000; size_t fn = strlen(f); if (fn + vn + 4 > sizeof h - n) continue;
+            memcpy(h + n, f, fn); n += fn; h[n++] = ':'; h[n++] = ' ';
             for (i64 k = 0; k < vn; k++) { u8 ch = ((u8 *)v)[8 + k]; h[n++] = ch == '\r' || ch == '\n' ? ' ' : ch; } /* no header injection */
             h[n++] = '\r'; h[n++] = '\n'; }
     }

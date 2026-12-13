@@ -16,7 +16,9 @@
  * generation is unchanged, and the generated code already keeps the C calling convention (16-byte
  * aligned stack, callee-saved registers preserved).  The traced slot holds a wrapper that marks the
  * primitive as executed and appends what it read to the read log (the test's read set). */
+#ifndef DB_B /* the verification harnesses (verify/) shrink it so a small tree already splits and merges */
 #define DB_B 32 /* most entries per node; non-root nodes keep at least DB_B / 2 */
+#endif
 /* [rc][leaf][n][size][cp][count], n (slice, key offset, value|child) triples, then the keys: each a
  * block [len][data] after a zero word.  Every key of a node shares its first cp bytes (the common
  * prefix of the first and last key), and the slice is the next 8 bytes, big-endian, zero-padded: slices
