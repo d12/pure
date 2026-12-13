@@ -24,7 +24,11 @@
 typedef struct DN { u32 rc; u8 leaf, pad; u16 n; u32 size; u16 cp, pad2; i64 cnt; i64 e[]; } DN;
 #define DS(x, i) ((u64)(x)->e[3 * (i)])
 #define DK(x, i) ((i64)(x) + (x)->e[3 * (i) + 1])
-#define DV(x, i) ((x)->e[3 * (i) + 2])
+/* children and values are self-relative (target minus the slot's address), so a tree means the same
+ * wherever it is mapped: an on-disk node log is searched in place (src/dbfile.c) */
+#define DVP(x, i) (&(x)->e[3 * (i) + 2])
+#define DV(x, i) ((i64)DVP(x, i) + *DVP(x, i))
+static void dv_set(DN *x, int i, i64 p) { *DVP(x, i) = p - (i64)DVP(x, i); }
 static u64 db_nodes_kept, db_nodes_freed;
 static int db_young(const void *p) { return (const u8 *)p >= arena_base && (const u8 *)p < arena_base + arena_size; }
 static void *db_alloc(size_t n) { u64 *c = arena_ctl; u64 p = c[0]; c[0] += (n + 7) & ~7UL; if (c[0] > c[1]) on_trap(0); return (void *)p; }
@@ -39,9 +43,9 @@ static void *heap_alloc(size_t n) {
     if (n <= 4096) { sz = (n + 15) & ~15UL; c = sz / 16; } else { c = 256; for (sz = 8192; sz < n; sz <<= 1) c++; }
     u64 *b = heap_free[c]; if (b) heap_free[c] = *(void **)(b + 1);
     else { if (heap_top + sz > heap_base + heap_size) on_trap(0); b = (u64 *)heap_top; heap_top += sz; }
-    b[0] = c; return b + 1;
+    b[0] = c; return b + 1; /* b[0] >> 16 is the block's offset in the database file once written there (src/dbfile.c) */
 }
-static void heap_release(void *p) { u64 *b = (u64 *)p - 1; *(void **)(b + 1) = heap_free[b[0]]; heap_free[b[0]] = b; }
+static void heap_release(void *p) { u64 *b = (u64 *)p - 1; int c = b[0] & 0xffff; *(void **)(b + 1) = heap_free[c]; heap_free[c] = b; }
 static int kcmp(i64 a, i64 b) {
     i64 la = *(i64 *)a, lb = *(i64 *)b; int c = memcmp((u8 *)a + 8, (u8 *)b + 8, la < lb ? la : lb);
     return c ? c : (la > lb) - (la < lb);
@@ -55,7 +59,7 @@ static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the 
     while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
     x->cp = cp; size_t off = sizeof(DN) + 24 * n;
     for (int i = 0; i < n; i++) { i64 k = e[2 * i], l = *(i64 *)k; *(i64 *)((u8 *)x + off) = 0; memcpy((u8 *)x + off + 8, (void *)k, 8 + l);
-        x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; x->e[3 * i + 2] = e[2 * i + 1]; off += 16 + ((l + 7) & ~7); }
+        x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; dv_set(x, i, e[2 * i + 1]); off += 16 + ((l + 7) & ~7); }
     if (leaf) x->cnt = n; else if (cnt >= 0) x->cnt = cnt; else { x->cnt = 0; for (int i = 0; i < n; i++) x->cnt += ((DN *)DV(x, i))->cnt; }
     return x;
 }
@@ -149,16 +153,16 @@ static i64 blob_keep(i64 b) {
 }
 static void blob_release(i64 b) { if (db_ours((void *)b) && --((i64 *)b)[-1] == 0) heap_release((i64 *)b - 1); }
 static DN *dn_keep(DN *x) {
-    if (!db_young(x)) { x->rc++; return x; }
+    if (!db_young(x)) { if (db_ours(x)) x->rc++; return x; } /* a node in a mapped file is immutable and uncounted */
     if (x->rc == 0xFFFFFFFFu) { DN *y = (DN *)x->cnt; y->rc++; return y; } /* already copied by this commit */
     DN *y = heap_alloc(x->size); memcpy(y, x, x->size); y->rc = 1; db_nodes_kept++;
-    for (int i = 0; i < x->n; i++) DV(y, i) = x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i));
+    for (int i = 0; i < x->n; i++) dv_set(y, i, x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i)));
     x->rc = 0xFFFFFFFFu; x->cnt = (i64)y; /* forwarding: the arena copy is dead once the call ends */
     return y;
 }
 static i64 db_keep(i64 d) { return d ? (i64)dn_keep((DN *)d) : 0; }
 static void db_release(i64 d) {
-    DN *x = (DN *)d; if (!x || --x->rc) return;
+    DN *x = (DN *)d; if (!x || !db_ours(x) || --x->rc) return;
     for (int i = 0; i < x->n; i++) { if (x->leaf) blob_release(DV(x, i)); else db_release(DV(x, i)); }
     heap_release(x); db_nodes_freed++;
 }
@@ -214,11 +218,11 @@ static void db_print_key(FILE *f, i64 k) {
     for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)k)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); }
     fputc('"', f);
 }
-static void db_print_reads(FILE *f) {
-    for (int i = 0; i < db_rlog_n; i++) { fputs(i ? " " : "  reads ", f);
-        if (db_rlog[i].lo && db_rlog[i].lo == db_rlog[i].hi) db_print_key(f, db_rlog[i].lo);
-        else { fputc('[', f); db_print_key(f, db_rlog[i].lo); fputc(' ', f); db_print_key(f, db_rlog[i].hi); fputc(']', f); } }
-    if (db_rlog_n) fputc('\n', f);
+static void db_print_set(FILE *f, DbRead *r, int n) {
+    for (int i = 0; i < n; i++) { fputs(i ? " " : "  reads ", f);
+        if (r[i].lo && r[i].lo == r[i].hi) db_print_key(f, r[i].lo);
+        else { fputc('[', f); db_print_key(f, r[i].lo); fputc(' ', f); db_print_key(f, r[i].hi); fputc(']', f); } }
+    if (n) fputc('\n', f);
 }
 
 /* ---- the SMT encoding: a database is (Array bytes DbE), DbE = dbnone | (dbsome value).  Stored
