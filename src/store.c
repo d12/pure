@@ -59,9 +59,22 @@ static void load_forms(const char *text, size_t n, const char *path) {
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
         if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
 }
+/* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
+ * lazily by merkle(); load only has to reject cycles, which merkle() used to find.  Colour DFS over the
+ * dependency graph, iterative so a long call chain cannot overflow the stack. */
+static void load_acyclic(void) {
+    u8 *col = xcalloc(MAXSYM, 1); int *st = xmalloc(2 * MAXSYM * sizeof(int));
+    for (int i = 0; i < nall; i++) { int r = all_syms[i]; if (col[r]) continue; int sp = 0; st[0] = r; st[1] = 0; sp = 1; col[r] = 1;
+        while (sp) { int s = st[2 * sp - 2], *k = &st[2 * sp - 1]; Def *d = defs[s];
+            if (d && *k < d->ncallees) { int c = d->callees[(*k)++];
+                if (col[c] == 1) die("recursion through %s", sym_name[c]);
+                if (!col[c]) { col[c] = 1; st[2 * sp] = c; st[2 * sp + 1] = 0; sp++; } }
+            else { col[s] = 2; sp--; } } }
+    free(col); free(st);
+}
 static void load_finish(void) {
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
-    for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
+    load_acyclic();
 }
 /* reloads replace definitions in place (bench/scale.c re-reads the whole program into the live store) */
 static void load_text(const char *text, size_t n) { load_forms(text, n, NULL); load_finish(); }
