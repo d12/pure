@@ -57,9 +57,12 @@ static SV *sv_read(void) {
 
 /* ------------------------------------------------------------ terms */
 enum { O_CONST, O_VAR, O_PARAM, O_NOT, O_AND, O_ITE, O_EQ, O_BNOT, O_NEG, O_ADD, O_SUB, O_MUL, O_UDIV, O_UREM, O_SDIV, O_SREM,
-       O_BAND, O_BOR, O_BXOR, O_SHL, O_LSHR, O_ASHR, O_ULT, O_SLT, O_EXTRACT, O_CONCAT, O_SEXT, O_ZEXT };
+       O_BAND, O_BOR, O_BXOR, O_SHL, O_LSHR, O_ASHR, O_ULT, O_SLT, O_EXTRACT, O_CONCAT, O_SEXT, O_ZEXT,
+       /* structured values (datatypes, arrays): eliminated before bit-blasting, see "structured values" below */
+       O_TUP, O_BOUND, O_LAM, O_ACONST, O_AVAR, O_ASTORE, O_ASEL, O_FSEL, O_ISC, O_VEQ, O_AEQ };
 typedef struct { u8 op, w, par; int a[3]; u64 v; } SvTm; /* w = 0: Bool; par: mentions a define-fun parameter */
 static SvTm *sv_tm; static int sv_ntm, sv_captm, *sv_tht, sv_thtcap;
+static void sv_tmeta(int t); static int sv_smk(int op, int w, int a, int b, int c, u64 v);
 static u64 sv_mask(int w) { return w >= 64 ? ~0ULL : w ? (1ULL << w) - 1 : 1; }
 static i64 sv_sx(u64 x, int w) { return w >= 64 || !w ? (i64)x : (i64)(x << (64 - w)) >> (64 - w); }
 static u64 sv_th(int op, int w, int a, int b, int c, u64 v) { return fmix(((u64)op << 56 ^ (u64)w << 48 ^ (u64)(u32)a) * 0x9E3779B97F4A7C15ULL ^ fmix((u64)(u32)b << 32 ^ (u32)c) ^ fmix(v + 0x632BE59BD9B4E019ULL)); }
@@ -73,13 +76,14 @@ static int sv_traw(int op, int w, int a, int b, int c, u64 v) {
     if (sv_ntm == sv_captm) { sv_captm = sv_captm ? 2 * sv_captm : 1 << 14; sv_tm = realloc(sv_tm, sv_captm * sizeof(SvTm)); }
     SvTm *t = &sv_tm[sv_ntm]; t->op = op; t->w = w; t->a[0] = a; t->a[1] = b; t->a[2] = c; t->v = v;
     t->par = op == O_PARAM || (op > O_PARAM && ((a >= 0 && sv_tm[a].par) || (b >= 0 && sv_tm[b].par) || (c >= 0 && sv_tm[c].par)));
-    sv_tht[i] = sv_ntm + 1; return sv_ntm++;
+    sv_tmeta(sv_ntm); sv_tht[i] = sv_ntm + 1; return sv_ntm++;
 }
 #define TC(t) (sv_tm[t].op == O_CONST)
 static int sv_tconst(int w, u64 v) { return sv_traw(O_CONST, w, -1, -1, -1, v & sv_mask(w)); }
 static int sv_ttrue(void) { return sv_tconst(0, 1); }
 static int sv_tfalse(void) { return sv_tconst(0, 0); }
-static int sv_arity(int op) { return op <= O_PARAM ? 0 : op == O_ITE ? 3 : op == O_NOT || op == O_BNOT || op == O_NEG || op >= O_EXTRACT && op != O_CONCAT ? 1 : 2; }
+static int sv_arity(int op) { if (op >= O_TUP) return op == O_LAM || op == O_ACONST || op == O_FSEL || op == O_ISC ? 1 : op == O_ASTORE ? 3 : op == O_ASEL || op == O_VEQ || op == O_AEQ ? 2 : 0;
+    return op <= O_PARAM ? 0 : op == O_ITE ? 3 : op == O_NOT || op == O_BNOT || op == O_NEG || op >= O_EXTRACT && op != O_CONCAT ? 1 : 2; }
 
 /* concrete semantics, shared by constant folding and model checking */
 static u64 sv_udiv(u64 x, u64 y, int w) { return y ? x / y : sv_mask(w); }
@@ -151,6 +155,7 @@ static int sv_tlin(int w, int a, u64 ka, int b, u64 kb) { /* ka*a + kb*b in norm
     return c0 ? sv_traw(O_ADD, w, r, sv_tconst(w, c0), -1, 0) : r;
 }
 static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
+    if (op >= O_TUP || w == 255) return sv_smk(op, w, a, b, c, v);
     int n = sv_arity(op);
     if (n && TC(a) && (n < 2 || TC(b)) && (n < 3 || TC(c)))
         return sv_tconst(w, sv_ev(op, w, op == O_CONCAT ? sv_tm[a].w : sv_targw(op, a), sv_tm[a].v, n > 1 ? sv_tm[b].v : 0, n > 2 ? sv_tm[c].v : 0, v));
@@ -220,13 +225,15 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
 
 /* define-fun bodies are terms over O_PARAM leaves; application substitutes and re-simplifies */
 static int *sb_memo, *sb_stamp, sb_cap, sb_gen; static const int *sb_args;
+static int sv_tup_map(int t, int (*f)(int));
 static int sv_sb_go(int t) {
     if (!sv_tm[t].par) return t;
-    if (sv_tm[t].op == O_PARAM) return sb_args[sv_tm[t].v];
+    if (sv_tm[t].op == O_PARAM) return sb_args[(u32)sv_tm[t].v];
     if (t < sb_cap && sb_stamp[t] == sb_gen) return sb_memo[t];
-    SvTm x = sv_tm[t]; int n = sv_arity(x.op), k[3] = { -1, -1, -1 };
-    for (int i = 0; i < n; i++) k[i] = sv_sb_go(x.a[i]);
-    int r = sv_tmk(x.op, x.w, k[0], k[1], k[2], x.v);
+    SvTm x = sv_tm[t]; int n = sv_arity(x.op), k[3] = { -1, -1, -1 }, r;
+    if (x.op == O_TUP) r = sv_tup_map(t, sv_sb_go);
+    else { for (int i = 0; i < n; i++) k[i] = sv_sb_go(x.a[i]);
+        r = sv_tmk(x.op, x.w, k[0], k[1], k[2], x.v); }
     if (t >= sb_cap) { int nc = 2 * sv_ntm + 1024; sb_memo = realloc(sb_memo, nc * sizeof(int)); sb_stamp = realloc(sb_stamp, nc * sizeof(int)); memset(sb_stamp + sb_cap, 0, (nc - sb_cap) * sizeof(int)); sb_cap = nc; }
     sb_stamp[t] = sb_gen; sb_memo[t] = r; return r;
 }
@@ -265,10 +272,11 @@ static void sv_bind(int sym, int v) {
     sv_strail[sv_nstrail++] = sym; sv_strail[sv_nstrail++] = sv_sbind[sym]; sv_sbind[sym] = v;
 }
 static int sv_is(SV *x, const char *s) { return x->n < 0 && !strcmp(sv_name[x->sym], s); }
+#include "theory.c"
 static int sv_sort(SV *x) {
     if (sv_is(x, "Bool")) return 0;
     if (x->n == 3 && sv_is(x->kid[0], "_") && sv_is(x->kid[1], "BitVec")) { int w = atoi(sv_name[x->kid[2]->sym]); if (w >= 1 && w <= 64) return w; }
-    sv_fail("unsupported sort"); return 0;
+    return sv_sort_ext(x);
 }
 static int sv_lit(const char *s) {
     if (s[0] == '#' && (s[1] == 'x' || s[1] == 'b')) {
@@ -278,7 +286,7 @@ static int sv_lit(const char *s) {
     return -1;
 }
 static int sv_term(SV *x);
-static int sv_w(int t, int w) { if (sv_tm[t].w != w) sv_fail("sort mismatch"); return t; }
+static int sv_w(int t, int w) { if (sv_tsort(t) != w) sv_fail("sort mismatch"); return t; }
 static int sv_app(int op, SV *x) { /* left-associative chain over bit-vector arguments */
     if (x->n < 3) sv_fail("sv_arity"); int r = sv_term(x->kid[1]), w = sv_tm[r].w; if (!w) sv_fail("bit-vector expected");
     for (int i = 2; i < x->n; i++) r = sv_tmk(op, w, r, sv_w(sv_term(x->kid[i]), w), -1, 0);
@@ -294,12 +302,14 @@ static int sv_term(SV *x) {
         const char *s = sv_name[x->sym]; int t = sv_lit(s); if (t >= 0) return t;
         if (!strcmp(s, "true")) return sv_ttrue(); if (!strcmp(s, "false")) return sv_tfalse();
         for (int i = sv_nlet - 1; i >= 0; i--) if (sv_let_sym[i] == x->sym) return sv_let_t[i];
-        for (int i = 0; i < sv_fn_npar; i++) if (sv_fn_par_sym[i] == x->sym) return sv_traw(O_PARAM, sv_fn_parw[i], -1, -1, -1, i);
+        for (int i = 0; i < sv_fn_npar; i++) if (sv_fn_par_sym[i] == x->sym) return sv_tparam(sv_fn_parw[i], i);
         if (x->sym < sv_sbindcap && sv_sbind[x->sym] > 0) return sv_sbind[x->sym] - 1;
         if (x->sym < sv_sbindcap && sv_sbind[x->sym] < 0 && !sv_sfun[-sv_sbind[x->sym] - 1].np) { SvSFun *f = &sv_sfun[-sv_sbind[x->sym] - 1]; if (f->bad) sv_fail("callee outside fragment"); return f->body; }
+        { int t = sv_term_ext_atom(x); if (t >= 0) return t; }
         sv_fail("unknown symbol"); }
     if (!x->n) sv_fail("empty list");
     SV *h = x->kid[0];
+    { int t = sv_term_ext(x); if (t >= 0) return t; } /* datatypes, arrays, lambdas */
     if (h->n > 0) { /* indexed operators */
         if (h->n < 3 || !sv_is(h->kid[0], "_") || x->n != 2) sv_fail("unsupported indexed operator");
         int a = sv_term(x->kid[1]), aw = sv_tm[a].w, i = atoi(sv_name[h->kid[2]->sym]); if (!aw) sv_fail("bit-vector expected");
@@ -326,12 +336,12 @@ static int sv_term(SV *x) {
     if (!strcmp(s, "xor")) { if (x->n != 3) sv_fail("sv_arity"); return sv_tnot(sv_teq(sv_w(sv_term(x->kid[1]), 0), sv_w(sv_term(x->kid[2]), 0))); }
     if (!strcmp(s, "=") || !strcmp(s, "distinct")) {
         if (x->n < 3) sv_fail("sv_arity"); int d = s[0] == 'd', r = sv_ttrue(), k[64]; if (x->n > 65) sv_fail("sv_arity");
-        for (int i = 1; i < x->n; i++) { k[i] = sv_term(x->kid[i]); if (sv_tm[k[i]].w != sv_tm[k[1]].w) sv_fail("sort mismatch"); }
-        for (int i = 1; i < x->n; i++) for (int j = d ? i + 1 : i + 1; j < x->n && (d || j == i + 1); j++) r = sv_tand(r, d ? sv_tnot(sv_teq(k[i], k[j])) : sv_teq(k[i], k[j]));
+        for (int i = 1; i < x->n; i++) { k[i] = sv_term(x->kid[i]); if (sv_tsort(k[i]) != sv_tsort(k[1])) sv_fail("sort mismatch"); }
+        for (int i = 1; i < x->n; i++) for (int j = d ? i + 1 : i + 1; j < x->n && (d || j == i + 1); j++) r = sv_tand(r, d ? sv_tnot(sv_veq(k[i], k[j])) : sv_veq(k[i], k[j]));
         return r;
     }
     if (!strcmp(s, "ite")) { if (x->n != 4) sv_fail("sv_arity"); int c = sv_w(sv_term(x->kid[1]), 0), a = sv_term(x->kid[2]), b = sv_term(x->kid[3]);
-        if (sv_tm[a].w != sv_tm[b].w) sv_fail("sort mismatch"); return sv_tite(c, a, b); }
+        if (sv_tsort(a) != sv_tsort(b)) sv_fail("sort mismatch"); return sv_tite(c, a, b); }
     static const struct { const char *n; int op; } bin[] = { { "bvadd", O_ADD }, { "bvsub", O_SUB }, { "bvmul", O_MUL }, { "bvudiv", O_UDIV }, { "bvurem", O_UREM },
         { "bvsdiv", O_SDIV }, { "bvsrem", O_SREM }, { "bvand", O_BAND }, { "bvor", O_BOR }, { "bvxor", O_BXOR }, { "bvshl", O_SHL }, { "bvlshr", O_LSHR }, { "bvashr", O_ASHR } };
     for (int i = 0; i < (int)(sizeof bin / sizeof *bin); i++) if (!strcmp(s, bin[i].n)) return sv_app(bin[i].op, x);
@@ -389,13 +399,35 @@ static int sv_bb_put(const int *r, int w) {
 static void sv_bb_add(const int *a, const int *b, int c, int *r, int w) { for (int i = 0; i < w; i++) { int x = sv_g_xor(a[i], b[i]); r[i] = sv_g_xor(x, c); c = sv_g_or(sv_g_and(a[i], b[i]), sv_g_and(c, x)); } }
 static void sv_bb_neg(const int *a, int *r, int w) { int na[64], z[64]; for (int i = 0; i < w; i++) { na[i] = a[i] ^ 1; z[i] = 0; } sv_bb_add(na, z, 1, r, w); }
 static int sv_bb_ult(const int *a, const int *b, int w) { int c = 1; for (int i = 0; i < w; i++) c = sv_g_maj(a[i], b[i] ^ 1, c); return c ^ 1; } /* borrow of a - b */
+static void sv_bb_divrem_rel(const int *a, const int *b, int *q, int *r, int w);
 static void sv_bb_divrem(const int *a, const int *b, int *q, int *r, int w) { /* restoring division; b = 0 gives q = ~0, r = a as SMT-LIB requires */
+    { int k = 0; for (int i = 0; i < w; i++) k += b[i] > 1; if (k) { sv_bb_divrem_rel(a, b, q, r, w); return; } }
     for (int i = 0; i < w; i++) r[i] = 0;
     for (int i = w - 1; i >= 0; i--) {
         int top = r[w - 1]; for (int j = w - 1; j > 0; j--) r[j] = r[j - 1]; r[0] = a[i];
         int d[64], c = 1; for (int j = 0; j < w; j++) { int x = sv_g_xor(r[j], b[j] ^ 1); d[j] = sv_g_xor(x, c); c = sv_g_or(sv_g_and(r[j], b[j] ^ 1), sv_g_and(c, x)); }
         int ge = sv_g_or(top, c); q[i] = ge; for (int j = 0; j < w; j++) r[j] = sv_g_mux(ge, d[j], r[j]);
     }
+}
+/* division by a non-constant: fresh quotient and remainder bits tied to the operands by a relation
+ * (b = 0: q = ~0, r = a; else r < b and q*b + r = a with no overflow), instead of a restoring divider.
+ * The relation exposes r < b directly, which is what range claims about % need, and the circuit is about
+ * the size of the divider's.  The relation is conjoined to the query root (sv_bb_side). */
+static int *sv_bb_side, sv_nbbside;
+static void sv_bb_divrem_rel(const int *a, const int *b, int *q, int *r, int w) {
+    for (int i = 0; i < w; i++) { q[i] = sv_ag_input(); r[i] = sv_ag_input(); }
+    int bz = 1, zc = 1; for (int i = 0; i < w; i++) { bz = sv_g_and(bz, b[i] ^ 1); zc = sv_g_and(zc, sv_g_and(q[i], sv_g_xor(r[i], a[i]) ^ 1)); }
+    int lt = sv_bb_ult(r, b, w), so[65], p[65], ov = 0; so[w] = 0;
+    for (int j = w - 1; j >= 0; j--) so[j] = sv_g_or(so[j + 1], b[j]);
+    for (int i = 0; i < w; i++) ov = sv_g_or(ov, sv_g_and(q[i], so[w - i])); /* q_i b_j with i + j >= w: the product is >= 2^w */
+    for (int i = 0; i <= w; i++) p[i] = 0;
+    for (int i = 0; i < w; i++) { int c = 0; for (int k = i; k <= w; k++) { int y = k - i < w ? sv_g_and(q[i], b[k - i]) : 0, x = sv_g_xor(p[k], y);
+            int nc = sv_g_or(sv_g_and(p[k], y), sv_g_and(c, x)); p[k] = sv_g_xor(x, c); c = nc; } }
+    ov = sv_g_or(ov, p[w]);
+    int c = 0, eq = 1; for (int i = 0; i < w; i++) { int x = sv_g_xor(p[i], r[i]), s = sv_g_xor(x, c); c = sv_g_or(sv_g_and(p[i], r[i]), sv_g_and(c, x)); eq = sv_g_and(eq, sv_g_xor(s, a[i]) ^ 1); }
+    int nz = sv_g_and(lt, sv_g_and(ov ^ 1, sv_g_and(c ^ 1, eq)));
+    if (!(sv_nbbside & (sv_nbbside - 1))) sv_bb_side = realloc(sv_bb_side, (2 * sv_nbbside + 16) * sizeof(int));
+    sv_bb_side[sv_nbbside++] = sv_g_mux(bz, zc, nz);
 }
 static void sv_bb_shift(int op, const int *a, const int *s, int *r, int w) {
     int fill = op == O_ASHR ? a[w - 1] : 0, cw[64], t[64];
@@ -601,10 +633,13 @@ static int sv_holds(void) { /* every assertion evaluates to true under sv_model 
 static const char *sv_check_sat(void) {
     double t0 = now();
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) return "unknown"; root = sv_tand(root, sv_sasrt[i]); }
+    if ((root = sv_th_close(root)) < 0) return "unknown"; /* arrays and datatypes -> pure bit-vector constraints */
+    root = sv_th_shrink(root); /* order-only values -> a few bits */
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
     if (TC(root)) return sv_tm[root].v ? "sat" : "unsat";
     sv_ag_reset(); sv_bb_gen++; sv_bb_n = 0; if (sv_bb_capvar) memset(sv_bb_varbits, 0, sv_bb_capvar * sizeof(int));
-    int ro = sv_bb_go(root), rl = sv_bb_pool[ro];
+    sv_nbbside = 0; int ro = sv_bb_go(root), rl = sv_bb_pool[ro];
+    for (int i = 0; i < sv_nbbside; i++) rl = sv_g_and(rl, sv_bb_side[i]);
     if (rl == 0) return "unsat";
     /* Tseitin over the cone of the root: one SAT variable per reachable AND node and input */
     sv_ag_var = realloc(sv_ag_var, sv_ag_n * sizeof(int)); for (int i = 0; i < sv_ag_n; i++) sv_ag_var[i] = -1;
@@ -629,7 +664,9 @@ static const char *sv_check_sat(void) {
         int off = sv_bb_varbits[v] - 1, w = sv_tm[sv_svars[v]].w ? sv_tm[sv_svars[v]].w : 1; u64 x = 0;
         for (int i = 0; i < w; i++) x |= (u64)sv_litval(sv_bb_pool[off + i]) << i;
         sv_model[v] = x; }
+    sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
+    if (!sv_th_model_ok()) return "unknown";
     return "sat";
 }
 static void sv_value(Buf *o, u64 v, int w) {
@@ -655,6 +692,7 @@ static void sv_cmd(SV *x, Buf *o) {
         if (x->n != 3 + fun || (fun && x->kid[2]->n != 0) || setjmp(sv_jb)) { /* outside the fragment: uses answer unknown */
             static SvSFun bad = { 0, 0, 0, 0, 1 }; sv_sfun = realloc(sv_sfun, (sv_nsfun + 1) * sizeof(SvSFun)); sv_sfun[sv_nsfun] = bad; sv_bind(x->kid[1]->sym, -(++sv_nsfun)); return; }
         int w = sv_sort(x->kid[2 + fun]);
+        if (w > 64) { sv_bind(x->kid[1]->sym, sv_vfresh(w, -1) + 1); return; }
         if (sv_nsvars == sv_capvars) { sv_capvars = 2 * sv_capvars + 64; sv_svars = realloc(sv_svars, sv_capvars * sizeof(int)); }
         sv_svars[sv_nsvars] = sv_traw(O_VAR, w, -1, -1, -1, sv_nsvars); sv_bind(x->kid[1]->sym, sv_svars[sv_nsvars] + 1); sv_nsvars++; return;
     }
@@ -664,7 +702,7 @@ static void sv_cmd(SV *x, Buf *o) {
         else if (!setjmp(sv_jb)) {
             sv_fn_npar = 0; sv_nlet = 0;
             for (int i = 0; i < f.np; i++) { SV *p = x->kid[2]->kid[i]; if (p->n != 2) sv_fail("bad parameter"); sv_fn_par_sym[i] = p->kid[0]->sym; f.pw[i] = sv_fn_parw[i] = sv_sort(p->kid[1]); sv_fn_npar++; }
-            f.w = sv_sort(x->kid[3]); f.body = sv_term(x->kid[4]); if (sv_tm[f.body].w != f.w) sv_fail("sort mismatch");
+            f.w = sv_sort(x->kid[3]); f.body = sv_term(x->kid[4]); if (sv_tsort(f.body) != f.w) sv_fail("sort mismatch");
         } else f.bad = 1; /* outside the fragment: any query that uses it answers unknown */
         sv_fn_npar = 0; sv_nlet = 0;
         sv_sfun = realloc(sv_sfun, (sv_nsfun + 1) * sizeof(SvSFun)); sv_sfun[sv_nsfun] = f; sv_bind(x->kid[1]->sym, -(++sv_nsfun)); return;
@@ -674,13 +712,14 @@ static void sv_cmd(SV *x, Buf *o) {
         if (sv_nsasrt == sv_capasrt) { sv_capasrt = 2 * sv_capasrt + 64; sv_sasrt = realloc(sv_sasrt, sv_capasrt * sizeof(int)); }
         sv_sasrt[sv_nsasrt++] = t; sv_nlet = 0; return;
     }
+    if (!strcmp(c, "declare-datatypes")) { if (!setjmp(sv_jb)) sv_datatypes(x); return; }
     if (!strcmp(c, "check-sat")) { const char *r = sv_check_sat(); sv_last_sat = !strcmp(r, "sat"); bprintf(o, "%s\n", r); return; }
     if (!strcmp(c, "get-value")) {
         if (!sv_last_sat || x->n != 2 || x->kid[1]->n < 0) { bprintf(o, "(error \"model is not available\")\n"); return; }
         ev_model = sv_model; ev_nmodel = sv_nmodel; bput(o, "(", 1);
         for (int i = 0; i < x->kid[1]->n; i++) {
             SV *e = x->kid[1]->kid[i]; sv_nlet = 0; if (i) bput(o, " ", 1); bput(o, "(", 1); sv_print(o, e); bput(o, " ", 1);
-            if (setjmp(sv_jb)) bprintf(o, "?"); else { int t = sv_term(e); sv_value(o, sv_teval(t), sv_tm[t].w); }
+            if (setjmp(sv_jb)) bprintf(o, "?"); else sv_vprint(o, sv_term(e));
             bput(o, ")", 1);
         }
         bput(o, ")\n", 2); return;
@@ -731,7 +770,7 @@ static void sv_run(SV *x, const char *txt, size_t len) {
         Buf zb = { 0 }; sv_zsexp(&zb); if (!sv_last_sat) { free(zb.p); return; }
         const char *sp = sv_p, *se = sv_e; sv_p = zb.p; sv_e = zb.p + zb.n; SV *m = sv_read(); sv_p = sp; sv_e = se;
         u64 *sv_keep = xmalloc((sv_nsvars + 1) * sizeof(u64)); memcpy(sv_keep, sv_model, (sv_nsvars + 1) * sizeof(u64)); memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
-        int got = 0, need = 0; for (int s = 0; s < sv_sbindcap; s++) need += sv_sbind[s] > 0 && sv_tm[sv_sbind[s] - 1].op == O_VAR;
+        int got = 0, need = 0; for (int s = 0; s < sv_sbindcap; s++) need += sv_sbind[s] > 0 && (sv_tm[sv_sbind[s] - 1].op == O_VAR || sv_tm[sv_sbind[s] - 1].w == 255); /* array values are not read back: such a model is partial */
         for (int i = 0; i < m->n; i++) { SV *pr = m->kid[i]; if (pr->n != 2 || pr->kid[0]->n >= 0 || pr->kid[1]->n >= 0) continue; got++;
             int s = pr->kid[0]->sym; const char *v = sv_name[pr->kid[1]->sym]; if (s >= sv_sbindcap || sv_sbind[s] <= 0 || sv_tm[sv_sbind[s] - 1].op != O_VAR) continue;
             sv_model[sv_tm[sv_sbind[s] - 1].v] = v[0] == '#' ? strtoull(v + 2, 0, v[1] == 'x' ? 16 : 2) : !strcmp(v, "true"); }
