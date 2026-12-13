@@ -93,13 +93,14 @@ Built in `src/dbstore.c`, checked by `make dbstore-check`. `pure serve FILES H -
 | counts and pagination | `db-rank` (keys below k) and `db-nth` (key at rank i) are one walk each, from per-node subtree counts: a range count or a jump to page 5,000 costs O(log n), where SQL engines scan |
 | data larger than RAM | the tree lives in a file mapped in place; only the nodes changed since the last checkpoint are in memory |
 | backups | `pure backup` (`src/backup.c`, `docs/backup.md`) |
+| bounded disk use | compaction in a forked child, swapped in under the lock (below) |
 
 ### One file of chained records
 
 `DIR/data` is append-only. A 4 KB header (magic `PUREDB02`) holds two superblock slots; then records, each an 80-byte header `[hash][magic][kind][len][seq][time][aux][prev]` and a payload. `hash` is BLAKE3 over the rest of the header and the payload, and `prev` is the hash of the record before, so the records form a hash chain and each record's hash identifies the database's whole history up to it.
 
 - **TXN** records are the logical write set of one commit: the keys at which the new database differs from the one it replaced, each with its new value or a tombstone. They come from `db_diff` of the two versions (it skips every shared subtree, so it costs what changed) and are written as `[len][key][len][value]` blocks, so replay hands values to the tree by pointer, straight out of the mapped file.
-- **CKPT** records are the tree itself in `src/dbfile.c`'s node format (self-relative nodes, read in place), only the nodes not in the file already, with the root's offset in `aux`. After one is fdatasync'd, a superblock slot is pointed at it (alternating slots, each hashed).
+- **CKPT** records (with **NODES** records before them when a checkpoint is large) are the tree itself in `src/dbfile.c`'s node format (self-relative nodes, read in place), only the nodes not in the file already, with the root's offset in `aux`. After one is fdatasync'd, a superblock slot is pointed at it (alternating slots, each hashed).
 
 A commit writes one small record (about 150 bytes for `examples/db.pure`'s create-user, against 4.7 KB for appending its node path as `src/dbfile.c` does); node paths are written once per checkpoint (by default every 64 MB of TXN records or 1 GB of changed nodes in memory, `PURE_DB_CKPT_MB` and `PURE_DB_HEAP_MB`), so a node that many commits touch, the root first of all, is written once per checkpoint rather than once per commit. After a checkpoint the server swaps the heap root for the mapped one, and the heap nodes are freed once no reader holds them, so memory holds only what changed since the last checkpoint and the rest is paged by the kernel.
 
@@ -114,6 +115,18 @@ Workers are processes, because the arena and slot tables sit at fixed addresses.
 - **Group commit.** A worker runs every request that is ready in one `epoll` round, then makes sure the highest commit it wrote or read is durable before sending any of the responses: whoever takes the sync lock first runs one `fdatasync` covering every record already appended, for all workers. A read waits too if the version it read is not yet durable, so no client ever sees data a crash could take back.
 - A resource trap in a handler releases the lock and pin and commits nothing.
 
+### Compaction
+
+Superseded nodes and old TXN records are garbage in an append-only file. After a checkpoint, if the file is larger than twice the size of the last compacted file plus `PURE_DB_COMPACT_MB` (default 256 MB; the live size is kept in the superblock, so a restart does not forget it):
+
+1. The checkpoint has just left the current tree entirely in the file, so a forked child (a grandchild, adopted by init) copies exactly that tree into `DIR/data.new`, as NODES records of about 8 MB and a final CKPT, then a superblock and an `fdatasync`. It reads only the mapped file and touches no shared memory; workers keep committing to `DIR/data` meanwhile.
+2. The first commit after the child finishes, under the commit lock, copies the TXN records written since the copy began into the new file (re-chained, with their original sequence numbers and times), replays them onto the copied tree, syncs, renames `data.new` over `data`, syncs the directory, and publishes the result as a new *generation* followed by a checkpoint.
+3. The file of generation g is mapped at reserved range g mod 2 in every worker, so self-relative pointers between the shared heap and the file keep their meaning; a worker remaps when it first sees a new generation. A result computed on an older generation reruns (the commit token includes the generation). The previous range is unmapped, which frees the old file's blocks, once no worker pins a version from before the switch and every older version has been released; only then may another compaction reuse that range.
+
+A crash at any point leaves either the old file (an unfinished `data.new` is deleted at open) or the complete new one. Over HTTP (`PURE_DB_CKPT_MB=8 PURE_DB_COMPACT_MB=32`, 4 workers, 25 s of `POST /users` at 33,000/s): 38 MB compacted to 13 MB (copy 35 ms in the background, switch 4.3 ms under the lock with 1,072 commits replayed), 64 to 31 MB (79 ms, 8.9 ms), 94 to 52 MB (148 ms, 22 ms). The copy runs at about 350 MB/s here, so a 10 GB database compacts in about 30 s in the background; the pause is proportional to the commits that arrived during the copy.
+
+**Scrub.** Recovery checks every record after the newest checkpoint, which is where a crash can tear the file. A checkpoint also reuses nodes from older records, and those are checked by `dbs_scrub`, which walks the whole hash chain from the first record and returns the offset where it breaks. That is a check for media corruption rather than crashes, at the cost of reading the whole file. Per-node checksums verified on first read would make it incremental.
+
 ### Measured
 
 Sandbox Xeon (4 vCPUs, KVM, virtual disk where an `fdatasync` costs about 80 µs), `build/http_load` on the same 4 cores, `pure serve examples/db.pure http --db DIR`:
@@ -125,13 +138,12 @@ Sandbox Xeon (4 vCPUs, KVM, virtual disk where an `fdatasync` costs about 80 µs
 
 Every POST increments one counter key, so with 4 workers almost every write conflicts and reruns under the lock; writes are serial by design, and the 4-worker figure is the serial rate minus the wasted optimistic runs. 117k POSTs with a checkpoint every MB, `kill -9`, restart: the server replayed 6,454 commits after the last checkpoint and came back with all 116,838 users. The file grew by about 150 bytes per commit.
 
-`make dbstore-check`: 30 rounds of a writer committing deterministic transactions (one `fdatasync` per acknowledged commit, a checkpoint every 16 KB) killed with `SIGKILL` at a random moment; every reopen held every acknowledged commit and exactly the contents of the commit it reported, and the next writer continued from there. Each round also cut a copy at a random length and flipped a random bit in another; all 60 reopened at a consistent earlier commit. 4 workers doing 20,000 durable read-modify-writes of one counter lost no increment (16,500 commits/s, 1.7 commits per `fdatasync` because each worker syncs after every commit there), and the file reopened to the same database. A deliberately wrong check (requiring 1,000 more commits than acknowledged) fails, so the check is live.
+`make dbstore-check`: 30 rounds of a writer committing deterministic transactions (one `fdatasync` per acknowledged commit, a checkpoint every 16 KB, a compaction every ~100 KB of growth) killed with `SIGKILL` at a random moment; every reopen held every acknowledged commit and exactly the contents of the commit it reported, and the next writer continued from there. Each round also cuts a copy at a random length and flips a random bit after the newest checkpoint in another (all reopened at a consistent earlier commit), and flips a random bit anywhere after the header in a third (the scrub found every one). 4 workers doing 20,000 durable read-modify-writes of one counter, with checkpoints every 64 KB and 4 to 5 compactions in forked children during the run, lost no increment (17,000 commits/s, 1.7 commits per `fdatasync` because each worker syncs after every commit there), and the file reopened to the same database. A deliberately wrong check (requiring 1,000 more commits than acknowledged) fails, so the check is live.
 
 `make db-check` also checks `db-next`, `db-prev`, `db-rank` and `db-nth` for every key of a 1M-key tree against the sorted reference: 0.78 µs for all four per key; a scan by `db-next` costs 106 ns per key and by `db-prev` 117 ns (a scan by `db-seek` of a built successor key: 164 ns).
 
 ### Not yet
 
-- **Space is not reclaimed.** Superseded nodes and old TXN records stay in the file. Next: compaction that copies the live tree into a new file from a forked child (the root is fully checkpointed first, so the child touches no shared memory), replays the TXN records that arrived meanwhile, and renames it over `DIR/data`; workers remap at a reserved second address range.
 - **Hot keys serialize writes.** Rerunning is exact but wastes the optimistic run when every write conflicts (a global counter). Options: a worker that keeps conflicting takes the lock before running; or per-key commutative updates.
 - **Checkpoints run under the commit lock** (about 1 MB of nodes per ms of pause); a background checkpoint from a pinned version would remove the pause.
 - A worker that crashes while holding the commit lock (a bug in C, not a handler trap) leaves the shared state inconsistent; the server should then restart all workers, which recover from the file.

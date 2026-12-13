@@ -23,7 +23,7 @@ static i64 txn(i64 d, u64 j) {
 }
 static i64 reference(u64 n) { i64 root = 0; arena_reset(); i64 x = 0; for (u64 j = 1; j <= n; j++) { x = txn(x, j); if (j % 512 == 0) { i64 k = db_keep(x); db_release(root); root = x = k; arena_reset(); } }
     i64 k = db_keep(x); db_release(root); arena_reset(); return k; }
-static u64 commit1(u64 j) { u64 s; i64 d0 = dbs_snap(&s); arena_reset(); i64 nd = txn(d0, j); dbs_lock(); u64 c = dbs_commit(d0, nd); dbs_unlock(); dbs_unpin(); return c; }
+static u64 commit1(u64 j) { DbSnap v = dbs_snap(); arena_reset(); i64 nd = txn(v.root, j); dbs_lock(); if (dbs_cur().tok != v.tok) { v = dbs_cur(); arena_reset(); nd = txn(v.root, j); } u64 c = dbs_commit(v.root, nd); dbs_unlock(); dbs_unpin(); return c; }
 /* open dir in a child, check it against the reference: exit 0 if it holds commit >= need with exactly its contents */
 static int verify(const char *dir, u64 need, u64 *got) {
     int pfd[2]; if (pipe(pfd)) die("pipe"); pid_t p = fork();
@@ -34,51 +34,60 @@ static int verify(const char *dir, u64 need, u64 *got) {
 }
 static u64 rng = 88172645463325252ULL;
 static u64 rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
-static void copy_file(const char *from, const char *todir, u64 len, int flip) {
-    mkdir(todir, 0755); char to[4096]; snprintf(to, sizeof to, "%s/data", todir); size_t n; char *s = read_file(from, &n); if (len > n) len = n;
-    if (flip && len > DBS_HDR) s[DBS_HDR + rnd() % (len - DBS_HDR)] ^= 1 << (rnd() % 8);
-    FILE *f = fopen(to, "wb"); fwrite(s, 1, len, f); fclose(f); free(s);
+/* flip: a bit after the newest checkpoint (what recovery must catch), or anywhere after the header (what a scrub must catch) */
+static u64 copy_file(const char *from, const char *todir, u64 len, int flip) {
+    mkdir(todir, 0755); char to[4096]; snprintf(to, sizeof to, "%s/data", todir); size_t n; char *s = read_file(from, &n); if (len > n) len = n; u64 at = 0;
+    if (flip) { u64 lo = DBS_HDR; if (flip == 1) for (int i = 0; i < 2; i++) { DbSuper *sb = (DbSuper *)(s + 1024 + 64 * i); if (sb->magic == DBS_SUPM && sb->ckpt > lo && sb->ckpt < len) lo = sb->ckpt; }
+        if (len > lo) { at = lo + rnd() % (len - lo); s[at] ^= 1 << (rnd() % 8); } }
+    FILE *f = fopen(to, "wb"); fwrite(s, 1, len, f); fclose(f); free(s); return at;
 }
 int main(int argc, char **argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 30; const char *base = argc > 2 ? argv[2] : "build";
     sym_init(); runtime_init(); db_init();
-    char dir[4096], cut[4096], flip[4096], data[4096], cmd[8192];
-    snprintf(dir, sizeof dir, "%s/dbstore-data", base); snprintf(cut, sizeof cut, "%s/dbstore-cut", base); snprintf(flip, sizeof flip, "%s/dbstore-flip", base); snprintf(data, sizeof data, "%s/data", dir);
-    snprintf(cmd, sizeof cmd, "rm -rf %s %s %s", dir, cut, flip); if (system(cmd)) {}
+    char dir[4096], cut[4096], flip[4096], scrub[4096], data[4096], cmd[8192];
+    snprintf(dir, sizeof dir, "%s/dbstore-data", base); snprintf(cut, sizeof cut, "%s/dbstore-cut", base); snprintf(flip, sizeof flip, "%s/dbstore-flip", base); snprintf(scrub, sizeof scrub, "%s/dbstore-scrub", base); snprintf(data, sizeof data, "%s/data", dir);
+    snprintf(cmd, sizeof cmd, "rm -rf %s %s %s %s", dir, cut, flip, scrub); if (system(cmd)) {}
     printf("dbstore-check: %d kill -9 rounds in %s\n", rounds, dir);
-    u64 acked = 0, have = 0, cuts = 0, flips = 0, maxseq = 0;
+    u64 acked = 0, have = 0, cuts = 0, flips = 0, scrubs = 0, maxseq = 0;
     for (int r = 0; r < rounds; r++) {
         int pfd[2]; if (pipe(pfd)) die("pipe"); pid_t p = fork();
-        if (!p) { close(pfd[0]); dbs_ckpt_bytes = 16 << 10; dbstore_open(dir, 0, 1, 0, 1);
+        if (!p) { close(pfd[0]); dbs_ckpt_bytes = 16 << 10; dbs_compact_min = 96 << 10; dbstore_open(dir, 0, 1, 0, 1);
             for (u64 j = dbs->seq + 1;; j++) { u64 c = commit1(j); if (c != j) _exit(5); dbs_sync(c); if (write(pfd[1], &c, 8) != 8) _exit(6); } }
         close(pfd[1]); usleep(2000 + rnd() % 60000); kill(p, SIGKILL); int st; waitpid(p, &st, 0);
         for (u64 c; read(pfd[0], &c, 8) == 8;) acked = c; close(pfd[0]);
         CHECK(WIFSIGNALED(st), "round %d: writer exited with %d", r, WEXITSTATUS(st));
         struct stat sb; stat(data, &sb); u64 size = sb.st_size;
         copy_file(data, cut, DBS_HDR + rnd() % (size - DBS_HDR + 1), 0); copy_file(data, flip, size, 1);
+        { char sp[4200]; u64 at = copy_file(data, scrub, size, 2); snprintf(sp, sizeof sp, "%s/data", scrub); size_t n; char *m = read_file(sp, &n);
+          u64 bad = dbs_scrub((u8 *)m, n); CHECK(at && bad <= at, "round %d: scrub missed a flipped bit at %llu (chain checks to %llu)", r, (unsigned long long)at, (unsigned long long)bad); free(m); scrubs++; }
         int v = verify(dir, acked, &have); CHECK(!v, "round %d: reopen gave %d (commit %llu, acknowledged %llu)", r, v, (unsigned long long)have, (unsigned long long)acked);
         u64 got; v = verify(cut, 0, &got); CHECK(!v && got <= have, "round %d: cut copy gave %d at commit %llu", r, v, (unsigned long long)got); cuts++;
         v = verify(flip, 0, &got); CHECK(!v && got <= have, "round %d: flipped copy gave %d at commit %llu", r, v, (unsigned long long)got); flips++;
         if (have > maxseq) maxseq = have;
     }
-    printf("crash: %d rounds, %llu commits acknowledged, every reopen held them; %llu cut and %llu bit-flipped copies reopened at a consistent commit\n", rounds, (unsigned long long)maxseq, (unsigned long long)cuts, (unsigned long long)flips);
+    struct stat cs; stat(data, &cs);
+    printf("crash: %d rounds (compaction every ~100 KB of growth; file %.0f KB at the end, for TXN records alone of about %.0f KB), %llu commits acknowledged, every reopen held them; %llu cut copies and %llu copies with a bit flipped after the last checkpoint reopened at a consistent commit; a scrub found the flipped bit in all %llu copies flipped anywhere\n", rounds, cs.st_size / 1e3, maxseq * 216 / 1e3, (unsigned long long)maxseq, (unsigned long long)cuts, (unsigned long long)flips, (unsigned long long)scrubs);
 
     /* 2. concurrency through the serve protocol */
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir); if (system(cmd)) {}
-    int W = 4, M = 5000; dbstore_open(dir, 1, 1, 0, 1); double t = now();
+    int W = 4, M = 5000; dbs_ckpt_bytes = 64 << 10; dbs_compact_min = 512 << 10; dbstore_open(dir, 1, 1, 0, 1); double t = now();
     for (int w = 0; w < W; w++) if (!fork()) { dbs_w = w; char k[32], v[32];
-        for (int i = 0; i < M; i++) { u64 s; i64 d0 = dbs_snap(&s), nd = 0; arena_reset();
+        for (int i = 0; i < M; i++) { DbSnap sv = dbs_snap(); i64 d0 = sv.root, nd = 0; arena_reset();
             for (int pass = 0; pass < 2; pass++) { i64 c = db_get(d0, ab("counter"), 0); i64 n = c ? *(i64 *)(c + 8) : 0; i64 *nb = db_alloc(16); nb[0] = 8; nb[1] = n + 1;
                 snprintf(k, sizeof k, "w%d/%06d", w, i); snprintf(v, sizeof v, "%lld", (long long)n); nd = db_put(db_put(d0, ab("counter"), (i64)nb), ab(k), ab(v));
-                if (pass) break; dbs_lock(); if (dbs->seq == s) break; dbs->reruns++; d0 = dbs->root; s = dbs->seq; } /* second pass: rerun under the lock */
+                if (pass) break; dbs_lock(); if (dbs_cur().tok == sv.tok) break; dbs->reruns++; sv = dbs_cur(); d0 = sv.root; } /* second pass: rerun under the lock */
             u64 c = dbs_commit(d0, nd); dbs_unlock(); dbs_unpin(); dbs_sync(c); }
         _exit(0); }
     for (int w = 0; w < W; w++) { int st; wait(&st); CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "worker failed"); }
-    double tc = now() - t; u64 s; i64 root = dbs_snap(&s); i64 c = db_get(root, ab("counter"), 0);
+    double tc = now() - t; i64 root = dbs_snap().root; i64 c = db_get(root, ab("counter"), 0);
     CHECK(c && *(i64 *)(c + 8) == (i64)W * M, "counter %lld, want %lld", c ? (long long)*(i64 *)(c + 8) : -1LL, (long long)W * M);
     CHECK(db_count(root) == (i64)W * M + 1, "count %lld", (long long)db_count(root));
     printf("concurrency: %d workers x %d durable read-modify-write commits in %.0f ms (%.0f commits/s), %llu reruns under the lock, %llu fdatasyncs (%.1f commits per sync, %.0f us per sync)\n",
            W, M, tc * 1e3, W * M / tc, (unsigned long long)dbs->reruns, (unsigned long long)dbs->nsync, (double)dbs->commits / (dbs->nsync ? dbs->nsync : 1), dbs->tsync * 1e6 / (dbs->nsync ? dbs->nsync : 1));
+    struct stat fs; stat(data, &fs);
+    printf("concurrency: %llu checkpoints, %llu compactions (each copied the tree in a forked child while the workers committed); file %.1f MB at the end for %lld keys\n",
+           (unsigned long long)dbs->ckpts, (unsigned long long)dbs->compactions, fs.st_size / 1e6, (long long)db_count(root));
+    CHECK(dbs->compactions > 0, "no compaction ran");
     dbs_unpin(); flock(dbsf.fd, LOCK_UN);
     u64 got; int v = verify(dir, 0, &got); (void)v; /* contents differ from txn(); check counter by reopening */
     pid_t p = fork(); if (!p) { i64 r2 = dbstore_open(dir, 0, 1, 0, 1); i64 c2 = db_get(r2, ab("counter"), 0); _exit(c2 && *(i64 *)(c2 + 8) == (i64)W * M && db_diff(r2, root) == 0 ? 0 : 1); }
