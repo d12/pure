@@ -4,12 +4,14 @@
  * what a request carries: R's bytes fields `method`, `path`, `query` and `body` get those parts
  * of the request, and any other bytes field gets the header of that name (case-insensitive, so
  * (host bytes) is Host:, (content-type bytes) is Content-Type:), empty when absent. Int fields
- * are 0. From S the server reads `status` (int), `body` (bytes) and every other bytes field as a
+ * are 0, except (now int): wall-clock milliseconds since the epoch, and (entropy bytes) is 32 bytes from
+ * getentropy, never a header.  Both are inputs, so the handler stays a pure function of its request and a
+ * write that reruns after a race sees the same values.  From S the server reads `status` (int), `body` (bytes) and every other bytes field as a
  * response header of that name when non-empty. Requests are values built in the arena, the
  * arena is reset before each one, and nothing outlives a request but the bytes written back, so
  * a handler test calling (handle (new request ...)) runs exactly the code a live request does. */
 #include <sys/socket.h>
-#include <sys/epoll.h>
+#include <sys/random.h> /* getentropy, on Linux and macOS */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <fcntl.h>
@@ -190,12 +192,14 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
             else if (!strcmp(f, "path")) v = mkbytes(tgt, pn);
             else if (!strcmp(f, "query")) v = q ? mkbytes(q + 1, tn - pn - 1) : mkbytes("", 0);
             else if (!strcmp(f, "body")) v = mkbytes(body, bn);
+            else if (!strcmp(f, "entropy")) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); v = mkbytes((const char *)r, 32); }
             else { v = 0; for (const char *l = hdr, *e = hdr + hl; l < e && !v;) {
                     const char *nl = memchr(l, '\n', e - l); if (!nl) nl = e; const char *co = memchr(l, ':', nl - l);
                     if (co && hname_eq(l, co - l, f)) { const char *s = co + 1, *t = nl; while (s < t && (*s == ' ' || *s == '\t')) s++; while (t > s && (t[-1] == '\r' || t[-1] == ' ')) t--; v = mkbytes(s, t - s); }
                     l = nl + 1; }
                 if (!v) v = mkbytes("", 0); }
         }
+        else if (srv_req->fty[i] == T_INT && !strcmp(f, "now")) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); v = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
         ((i64 *)rq)[1 + i] = v;
     }
     i64 rs; int sig;
@@ -278,23 +282,23 @@ static int flush_out(Conn *c) {
         if (w < 0) { if (errno == EAGAIN) return 1; return -1; } c->sent += w; }
     c->nout = c->sent = 0; return 0;
 }
-static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; /* the flow finishes its calls; its answer is dropped */ epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, 0); close(c->fd); free(c->in); free(c->out); free(c); }
+static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn *ready[1024]; static int rdead[1024], nready; static int srv_ep;
 static void ready_add(Conn *c, int dead) { for (int i = 0; i < nready; i++) if (ready[i] == c) { rdead[i] |= dead; return; } if (nready < 1024) { ready[nready] = c; rdead[nready++] = dead; } }
 static void conn_resume(Conn *c) { process(c); ready_add(c, 0); } /* a parked flow answered: later pipelined requests run now */
 static void serve_loop(int ls) {
-    int ep = epoll_create1(0); srv_ep = cl_ep = ep; struct epoll_event ev = { .events = EPOLLIN, .data.ptr = 0 }; epoll_ctl(ep, EPOLL_CTL_ADD, ls, &ev);
-    struct epoll_event evs[256];
+    int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0);
+    OsEvent evs[256];
     for (;;) {
-        int k = epoll_wait(ep, evs, 256, fl_on ? fl_wait_ms() : -1); if (k < 0) { if (errno == EINTR) continue; die("epoll_wait"); }
+        int k = ev_wait_ms(ep, evs, 256, fl_on ? fl_wait_ms() : -1); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
-            Conn *c = evs[i].data.ptr;
-            if (!c) { for (;;) { int fd = accept4(ls, 0, 0, SOCK_NONBLOCK); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-                    c = xcalloc(1, sizeof *c); c->fd = fd; struct epoll_event e = { .events = EPOLLIN, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e); } continue; }
-            if (c->kind == 1) { out_event((Out *)c, evs[i].events); continue; }
-            if (evs[i].events & EPOLLOUT) { int r = flush_out(c); if (r < 0 || (r == 0 && c->close && !c->flow)) { conn_free(ep, c); continue; }
-                if (r == 0) { struct epoll_event e = { .events = EPOLLIN, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &e); } continue; }
+            Conn *c = ev_ptr(&evs[i]);
+            if (!c) { for (;;) { int fd = os_accept(ls); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    c = xcalloc(1, sizeof *c); c->fd = fd; ev_add(ep, fd, OS_IN, c); } continue; }
+            if (c->kind == 1) { out_event((Out *)c, ev_bits(&evs[i])); continue; }
+            if (ev_out(&evs[i])) { int r = flush_out(c); if (r < 0 || (r == 0 && c->close && !c->flow)) { conn_free(ep, c); continue; }
+                if (r == 0) ev_mod(ep, c->fd, OS_IN, c); continue; }
             int dead = 0;
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
@@ -307,10 +311,17 @@ static void serve_loop(int ls) {
         for (int i = 0; i < nready; i++) { Conn *c = ready[i]; int dead = rdead[i];
             int r = flush_out(c);
             if (r < 0 || (r == 0 && ((c->close && !c->flow) || dead))) { conn_free(ep, c); continue; }
-            if (r == 1) { struct epoll_event e = { .events = EPOLLOUT, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &e); }
+            if (r == 1) ev_mod(ep, c->fd, OS_OUT, c);
         }
         nready = 0;
     }
+}
+static int srv_listen(int port) {
+    int ls = os_listen_socket(), one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(ls, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 1024)) die("serve: cannot listen on port %d", port);
+    return ls;
 }
 static int serve(const char *hname, int port, int workers, const char *dbdir) {
     srv_h = defs[intern(hname, strlen(hname))];
@@ -325,11 +336,13 @@ static int serve(const char *hname, int port, int workers, const char *dbdir) {
     double tc; compile_all(0, &tc); pack_flush();
     struct sigaction sa = { 0 }; sa.sa_handler = srv_trap; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
     signal(SIGPIPE, SIG_IGN);
+#if defined(__APPLE__)
+    int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
+    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
+#else
     for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; } /* each worker owns its arena copy and its own listening socket */
-    int ls = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(ls, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 1024)) die("serve: cannot listen on port %d", port);
+    int ls = srv_listen(port); /* SO_REUSEPORT: the kernel balances connections over the workers' sockets */
+#endif
     fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "");
     serve_loop(ls); return 0;
 }

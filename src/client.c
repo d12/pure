@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------ outgoing HTTP/1.1 (and HTTPS) for contracts
  * An endpoint is deployment configuration (`--endpoint NAME=https://HOST[:PORT]`, or HOST:PORT for plain
  * HTTP), as is how it authenticates (`--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL`).
- * Calls are non-blocking: an Out is one connection driven by the serve loop's epoll, so a flow waiting on S3
+ * Calls are non-blocking: an Out is one connection driven by the serve loop's epoll (kqueue on macOS, src/os.c), so a flow waiting on S3
  * parks and its worker serves other requests.  Connections are kept alive and pooled per endpoint (TLS
  * handshakes are the expensive part).  Responses are framed by content-length, chunked encoding or EOF.
  * sync_call is the same client, blocking, for the runtime's own calls (OAuth token refresh, backups to S3). */
@@ -85,7 +85,7 @@ static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, co
 /* ---- the blocking client (runtime calls only, never a flow's) */
 static int sync_call(Endp *e, const char *method, Buf *req, int tmo_ms, Resp *r, Buf *raw) { /* 0 response, else transport 1/2/3 */
     if (e->tls) cl_ca_load(); if (!e->resolved && !ep_resolve(e)) return 1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0); struct timeval tv = { tmo_ms / 1000, (tmo_ms % 1000) * 1000 };
+    int fd = socket(AF_INET, SOCK_STREAM, 0); os_nosigpipe(fd); struct timeval tv = { tmo_ms / 1000, (tmo_ms % 1000) * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     if (connect(fd, (struct sockaddr *)&e->addr, sizeof e->addr)) { close(fd); return 1; }
     Tls *t = e->tls ? tls_new(e->host) : 0; int sent = 0, tr = 0, head = !strcmp(method, "HEAD"); raw->n = 0; u8 b[65536];
@@ -127,15 +127,15 @@ static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | 
 }
 
 /* ---- the non-blocking client */
-static void out_close(Out *o) { if (o->fd >= 0) { epoll_ctl(cl_ep, EPOLL_CTL_DEL, o->fd, 0); close(o->fd); } tls_free(o->t); free(o->req.p); free(o->in.p); free(o); }
+static void out_close(Out *o) { if (o->fd >= 0) { ev_del(cl_ep, o->fd); close(o->fd); } tls_free(o->t); free(o->req.p); free(o->in.p); free(o); }
 static void out_watch(Out *o) { int want_out = o->st == 0 || (o->t ? o->t->out.n > 0 : (o->st == 2 && o->roff < o->req.n));
-    struct epoll_event ev = { .events = EPOLLIN | (want_out ? EPOLLOUT : 0), .data.ptr = o }; epoll_ctl(cl_ep, EPOLL_CTL_MOD, o->fd, &ev); }
+    ev_mod(cl_ep, o->fd, OS_IN | (want_out ? OS_OUT : 0), o); }
 static Out *out_new(Endp *e) {
     if (now() - e->resolved > 60) ep_resolve(e); /* addresses move (S3 rotates them); blocking, at most once a minute */
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1; if (fd < 0) return 0; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int fd = os_nonblock(socket(AF_INET, SOCK_STREAM, 0)), one = 1; if (fd < 0) return 0; os_nosigpipe(fd); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (connect(fd, (struct sockaddr *)&e->addr, sizeof e->addr) && errno != EINPROGRESS) { close(fd); return 0; }
     Out *o = xcalloc(1, sizeof *o); o->kind = 1; o->fd = fd; o->e = e; e->opened++;
-    struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = o }; epoll_ctl(cl_ep, EPOLL_CTL_ADD, fd, &ev); return o;
+    ev_add(cl_ep, fd, OS_IN | OS_OUT, o); return o;
 }
 static Out *out_get(Endp *e) { /* a pooled connection the server has not closed and that has been idle under 4 s, or a new one */
     while (e->nidle) { Out *o = e->idle[--e->nidle]; if (now() - o->idle_since < 4) { e->reused++; o->reused = 1; return o; } out_close(o); }
@@ -167,12 +167,12 @@ static void out_event(Out *o, u32 ev) {
     if (o->st == 3) { /* idle in the pool: the server closed it or sent something unasked */
         Endp *e = o->e; for (int i = 0; i < e->nidle; i++) if (e->idle[i] == o) { e->idle[i] = e->idle[--e->nidle]; break; } out_close(o); return; }
     if (o->st == 0) { int err = 0; socklen_t l = sizeof err; getsockopt(o->fd, SOL_SOCKET, SO_ERROR, &err, &l);
-        if (err || (ev & (EPOLLERR | EPOLLHUP))) { out_finish(o, 1, 0); return; }
-        if (!(ev & EPOLLOUT)) return;
+        if (err || ((ev & EV_HUP) && !(ev & EV_OUTB))) { out_finish(o, 1, 0); return; }
+        if (!(ev & EV_OUTB)) return;
         if (o->e->tls) { o->t = tls_new(o->e->host); o->st = 1; } else o->st = 2; }
     if (o->st == 1 && o->t->st == 3) { tls_send(o->t, o->req.p, o->req.n); o->queued = 1; o->st = 2; }
     if (out_flush(o)) { out_finish(o, o->sent ? 3 : 1, 0); return; }
-    if (ev & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+    if (ev & (EV_IN | EV_HUP)) {
         u8 b[65536]; int eof = 0;
         for (;;) { ssize_t n = recv(o->fd, b, sizeof b, 0); if (n == 0) { eof = 1; break; } if (n < 0) { if (errno == EAGAIN) break; eof = 2; break; }
             if (o->t) { if (tls_feed(o->t, b, n)) { if (getenv("PURE_TLS_DEBUG")) fprintf(stderr, "tls %s: %s\n", o->e->host, o->t->err); out_finish(o, o->sent ? 3 : 1, 0); return; }

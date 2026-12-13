@@ -9,7 +9,7 @@
 #include <sys/random.h>
 #include <errno.h>
 #include <arpa/inet.h>
-static void rand_bytes(u8 *p, size_t n) { while (n) { ssize_t r = getrandom(p, n, 0); if (r <= 0) { if (errno == EINTR) continue; die("getrandom"); } p += r; n -= r; } }
+static void rand_bytes(u8 *p, size_t n) { while (n) { size_t k = n < 256 ? n : 256; if (getentropy(p, k)) die("getentropy"); p += k; n -= k; } } /* Linux and macOS */
 static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 static u64 be64(const u8 *p) { return (u64)be32(p) << 32 | be32(p + 4); }
 static void wbe32(u8 *p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
@@ -119,7 +119,11 @@ AES_ATTR static void aes_enc(const Aes *a, const u8 *in, u8 *out) {
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 typedef struct { uint8x16_t rk[11]; } Aes;
+#if defined(__clang__)
+#define AES_ATTR __attribute__((target("aes")))
+#else
 #define AES_ATTR __attribute__((target("+crypto")))
+#endif
 AES_ATTR static u32 aes_subword(u32 w) { return vgetq_lane_u32(vreinterpretq_u32_u8(vaeseq_u8(vreinterpretq_u8_u32(vdupq_n_u32(w)), vdupq_n_u8(0))), 0); } /* every column equal, so ShiftRows is the identity */
 AES_ATTR static void aes_init(Aes *a, const u8 *key) {
     static const u8 rc[10] = { 1, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36 }; u32 w[44]; memcpy(w, key, 16);
