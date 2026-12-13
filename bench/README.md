@@ -1,0 +1,13 @@
+# Benchmarks
+
+Results, machine and analysis are in `docs/design.md` under "Benchmarks". Everything builds into `build/bench/`.
+
+```bash
+bench/run.sh [RUBY]     # speed table; RUBY should be built with YJIT (default: ruby on PATH)
+bench/size.sh           # code size of the kernels: Pure vs gcc .text, x86-64 and ARM64
+python3 bench/gen_scale.py build/bench/scale.pure build/bench/scale.edits   # 100k defs, 6k tests, 200 edits
+gcc -O2 -w -o build/bench/scale bench/scale.c && build/bench/scale build/bench/scale.pure build/bench/scale.edits
+```
+
+The sandbox's Ruby has no YJIT; build one with `./configure --prefix=/opt/ruby-3.3.6-yjit --enable-yjit` from the
+ruby-3.3.6 tarball (needs rustc). `bench/kernels.pure` also holds tests: `build/pure test bench/kernels.pure`.
