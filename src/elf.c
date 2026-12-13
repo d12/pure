@@ -79,13 +79,15 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out, i
     /* _start: fill slots, parse argv, call, print, exit */
     int entry = img.n;
     if (target == T_MACOS) { /* main(argc, argv) called by dyld: keep the callee-saved registers, map the slots and arena */
-        ei(0xA9800000 | (u32)(-12 & 0x7f) << 15 | 30 << 10 | 31 << 5 | 29); ei(0x910003FD); /* stp x29, x30, [sp, #-96]!; mov x29, sp */
-        for (int r = 19; r < 29; r += 2) ei(0xA9000000 | (u32)((r - 17) & 0x7f) << 15 | (r + 1) << 10 | 31 << 5 | r); /* stp x19..x28 */
+        ei(0xA9800000 | (u32)(-14 & 0x7f) << 15 | 30 << 10 | 31 << 5 | 29); ei(0x910003FD); /* stp x29, x30, [sp, #-112]!; mov x29, sp */
+        for (int r = 19; r < 29; r += 2) ei(0xA9000000 | (u32)((r - 17) & 0x7f) << 15 | (r + 1) << 10 | 31 << 5 | r); /* stp x19..x28; [sp, #96] is scratch */
         a_mov(19, 0); a_mov(20, 1);
         u64 maps[2][2] = { { SLOTS_P, 8ULL * nsym }, { ARENA, 4096 + ELF_ARENA } };
-        for (int m = 0; m < 2; m++) { /* mmap(addr, len, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANON, -1, 0); trap unless it is at addr */
-            a_movimm(0, maps[m][0]); a_movimm(1, (maps[m][1] + 0x3fff) & ~0x3fffULL); a_movimm(2, 3); a_movimm(3, 0x1012); ei(0x92800004); a_movimm(5, 0);
-            a_movimm(16, 197); ei(0xD4001001); a_movimm(1, maps[m][0]); ei(0xEB01001F); ei(0x54000040); ei(0xD4200020); } /* cmp x0, x1; b.eq +2; brk */
+        for (int m = 0; m < 2; m++) { /* mach_vm_allocate(mach_task_self(), &addr, len, VM_FLAGS_FIXED) by Mach trap: exactly there or fail, never replace; brk on failure */
+            a_movimm(16, -28); ei(0xD4001001);                                   /* x0 = mach_task_self_trap() */
+            a_movimm(1, maps[m][0]); ei(0xF9000000 | 12 << 10 | 31 << 5 | 1); ei(0x910183E1); /* [sp, #96] = addr; x1 = sp + 96 */
+            a_movimm(2, (maps[m][1] + 0x3fff) & ~0x3fffULL); a_movimm(3, 0);
+            a_movimm(16, -10); ei(0xD4001001); ei(0x34000040); ei(0xD4200020); } /* _kernelrpc_mach_vm_allocate_trap; cbz w0, +2; brk */
     } else { ei(0xF9400000 | 31 << 5 | 19); ei(0x91000000 | 8 << 10 | 31 << 5 | 20); } /* x19 = argc; x20 = argv */
     a_movimm(1, ARENA); a_movimm(0, ARENA + 4096); ei(0xF9000000 | 1 << 5 | 0);          /* arena: bump pointer after the control page */
     a_movimm(0, ARENA + 4096 + ELF_ARENA); ei(0xF9000000 | 1 << 10 | 1 << 5 | 0);       /* and its limit */
@@ -109,7 +111,7 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out, i
     int callpr = img.n + cpos; ei(0x94000000);
     if (target == T_MACOS) { a_movimm(0, 0); /* return 0 to dyld, which exits */
         for (int r = 19; r < 29; r += 2) ei(0xA9400000 | (u32)((r - 17) & 0x7f) << 15 | (r + 1) << 10 | 31 << 5 | r);
-        ei(0xA8C00000 | 12 << 15 | 30 << 10 | 31 << 5 | 29); ei(0xD65F03C0); } /* ldp x29, x30, [sp], #96; ret */
+        ei(0xA8C00000 | 14 << 15 | 30 << 10 | 31 << 5 | 29); ei(0xD65F03C0); } /* ldp x29, x30, [sp], #112; ret */
     else { a_movimm(0, 0); a_movimm(8, 93); ei(0xD4000001); }                     /* exit(0) */
     elf_flush(&img); elf_patch_b(&img, callfn, at[root->sym], 2); elf_patch_b(&img, callpr, print, 2);
     if (target == T_MACOS) { int n = macho_finish(&img, entry, path); *nfn_out = nfn; *code_out = code; free(img.p); free(seen); free(order); free(at); return n; }

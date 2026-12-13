@@ -342,8 +342,9 @@
     (let r (http.parse (live.http x))
       (if (bytes.eq (. http.request path r) "/cable") (cable-open d r)
         (let o (handle d (to-req r))
-          ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body
-          (live.with-notify (live.http-out (. res db o) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0) 0)
+          ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body;
+          ; every answer names the app version that gave it (pure-version, docs/reload.md)
+          (live.with-notify (live.http-out (. res db o) (http.versioned (. live.in version x) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0)) 0)
             (post-topics d (. res db o))))))))
 
 ;

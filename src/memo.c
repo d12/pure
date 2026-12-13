@@ -69,5 +69,11 @@ static void memo_install(void) {
     if (!memo_budget) return;
     for (int i = 0; i < memo_n; i++) { Def *d = defs[memo_sym[i]]; if (!d || !d->code[0]) continue;
         memo_np[i] = d->np; for (int k = 0; k < d->np; k++) memo_pty[i][k] = d->pty[k]; memo_rty[i] = d->rty;
-        memo_orig[i] = (i64(*)(i64, i64, i64, i64, i64, i64))slots[0][d->sym]; slots[0][d->sym] = (u64)memo_tramp[i]; }
+        memo_orig[i] = (i64(*)(i64, i64, i64, i64, i64, i64))d->code[0]; slots[0][d->sym] = (u64)memo_tramp[i]; }
+}
+/* pure serve --reload: an accepted edit may change F, so a cached result may no longer be F's.  Drop every
+ * entry and point the slots at the trampolines again (a rebuild of NAME's code set its slot to the code). */
+static void memo_reset(void) {
+    for (int b = 0; b < MEMO_NB; b++) for (ME *e = memo_tab[b], *nx; e; e = nx) { nx = e->next; free(e->key); free(e->val); free(e); }
+    memset(memo_tab, 0, sizeof memo_tab); memo_bytes = 0; memo_install();
 }

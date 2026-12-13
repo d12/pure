@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <signal.h>
+#include <setjmp.h>
 
 
 /* Unity build: each section is its own file so parallel work rarely collides; order matters. */
