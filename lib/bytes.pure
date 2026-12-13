@@ -59,6 +59,45 @@
     (bytes k i (if (and ng (== i 0)) 45
       (let d (% (/ n (bytes.pow10 (- (- k 1) i))) 10) (+ 48 (if (< d 0) (neg d) d))))))))
 
+; Linear building blocks.  There is no mutation, so an output whose byte k depends on a variable-width piece of
+; the input is built in two steps: an inclusive prefix sum of the pieces' widths (lg n passes of n, Hillis-Steele,
+; so O(n log n) with no array-building fold), then for each output byte a binary search for its piece (lg n steps).
+(def bytes.lg (n) (for p 0 63 k 0 (+ k (< (shl 1 p) n)))) ; ceil(log2 n), 0 for n <= 1
+(def bytes.scan-sum ((a (arr int))) (arr int) ; s[i] = a[0] + ... + a[i]
+  (let n (len a) (for p 0 (bytes.lg n) s a (let w (shl 1 p) (arr n i (+ (get s i 0) (if (>= i w) (get s (- i w) 0) 0)))))))
+(def bytes.scan-max ((a (arr int))) (arr int) ; s[i] = max(a[0], ..., a[i])
+  (let n (len a) (for p 0 (bytes.lg n) s a (let w (shl 1 p) (arr n i (if (>= i w) (max (get s i 0) (get s (- i w) 0)) (get s i 0)))))))
+(def bytes.locate ((pre (arr int)) steps k) ; for a nondecreasing pre: how many entries are <= k (the piece holding output byte k);
+  (for t 0 steps p 0 (let b (shl 1 (- (- steps 1) t))  ; steps = (bytes.lg (+ (len pre) 1))
+    (if (and (<= (+ p b) (len pre)) (<= (get pre (- (+ p b) 1) 0) k)) (+ p b) p))))
+(def bytes.join ((parts (arr bytes))) bytes ; all parts in order, in O(total + n log n)
+  (let n (len parts) (let pre (bytes.scan-sum (arr n i (len (get parts i "")))) (let st (bytes.lg (+ n 1))
+    (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (bget (get parts i "") (- k (get pre (- i 1) 0)) 0)))))))
+(def bytes.cat3 ((a bytes) (b bytes) (c bytes)) bytes
+  (let x (len a) (let y (+ x (len b))
+    (bytes (+ y (len c)) i (if (< i x) (bget a i 0) (if (< i y) (bget b (- i x) 0) (bget c (- i y) 0)))))))
+
+; Hex (lower case) and its inverse; unhex answers "" unless s is an even number of hex digits.
+(def bytes.hex-digit (v) (if (< v 10) (+ 48 v) (+ 87 v)))
+(def bytes.hex ((s bytes)) bytes (bytes (* 2 (len s)) i (bytes.hex-digit (band (shr (bget s (shr i 1) 0) (* 4 (- 1 (band i 1)))) 15))))
+(def bytes.hex-val (c) (if (and (>= c 48) (<= c 57)) (- c 48) (if (and (>= c 97) (<= c 102)) (- c 87) (if (and (>= c 65) (<= c 70)) (- c 55) -1))))
+(def bytes.is-hex ((s bytes)) (and (== (band (len s) 1) 0) (== 0 (while i 0 (len s) bad 0 (== bad 0) (< (bytes.hex-val (bget s i 0)) 0)))))
+(def bytes.unhex-raw ((s bytes)) bytes (bytes (shr (len s) 1) i (bor (shl (bytes.hex-val (bget s (* 2 i) 0)) 4) (bytes.hex-val (bget s (+ (* 2 i) 1) 0)))))
+(def bytes.unhex ((s bytes)) bytes (if (bytes.is-hex s) (bytes.unhex-raw s) ""))
+; Constant-time equality for secrets (MAC tags, tokens): no early exit, so the time depends only on the lengths.
+(def bytes.ct-eq ((a bytes) (b bytes)) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (bxor (bget a i 0) (bget b i 0)))))))
+
+; UTF-8 (RFC 3629: no overlongs, no surrogates, at most U+10FFFF).  State: -1 invalid, else 8 * (continuation
+; bytes still due) + the range class of the next one (0: 80-BF, 1: A0-BF, 2: 80-9F, 3: 90-BF, 4: 80-8F).
+(def bytes.utf8-step (st c)
+  (if (< st 0) -1
+    (if (== (shr st 3) 0)
+      (if (< c 128) 0 (if (and (>= c 194) (<= c 223)) 8 (if (== c 224) 17 (if (== c 237) 18 (if (and (>= c 225) (<= c 239)) 16
+        (if (== c 240) 27 (if (and (>= c 241) (<= c 243)) 24 (if (== c 244) 28 -1))))))))
+      (let k (band st 7) (let lo (if (== k 1) 160 (if (== k 3) 144 128)) (let hi (if (== k 2) 159 (if (== k 4) 143 191))
+        (if (and (>= c lo) (<= c hi)) (* 8 (- (shr st 3) 1)) -1)))))))
+(def bytes.utf8-ok ((s bytes)) (== 0 (while i 0 (len s) st 0 (>= st 0) (bytes.utf8-step st (bget s i 0)))))
+
 (test bytes-eq (and (and (bytes.eq "abc" "abc") (not (bytes.eq "abc" "abd"))) (and (not (bytes.eq "ab" "abc")) (bytes.eq "" ""))))
 (test bytes-compare (and (and (== (bytes.compare "abc" "abd") -1) (== (bytes.compare "b" "abc") 1))
                    (and (and (== (bytes.compare "ab" "abc") -1) (== (bytes.compare "abc" "ab") 1))
@@ -94,6 +133,16 @@
                       (and (bytes.eq (bytes.format-int 9223372036854775807) "9223372036854775807")
                            (bytes.eq (bytes.format-int (- -9223372036854775807 1)) "-9223372036854775808"))))
 
+(test bytes-join (and (and (bytes.eq (bytes.join (arr 4 i (if (== i 0) "ab" (if (== i 1) "" (if (== i 2) "c" "def"))))) "abcdef")
+  (bytes.eq (bytes.join (arr 0 i "x")) "")) (and (bytes.eq (bytes.join (arr 1 i "solo")) "solo") (bytes.eq (bytes.join (arr 1000 i (if (== (% i 3) 0) "" "xy"))) (bytes 1332 i (if (band i 1) 121 120))))))
+(test bytes-scan (and (== (get (bytes.scan-sum (arr 100 i i)) 99 0) 4950) (and (== (get (bytes.scan-max (arr 9 i (% (* i 5) 7))) 8 0) 6) (== (get (bytes.scan-max (arr 9 i (% (* i 5) 7))) 1 0) 5))))
+(test bytes-cat3 (bytes.eq (bytes.cat3 "a" "" "bc") "abc"))
+(test bytes-hex (and (and (bytes.eq (bytes.hex "\x00\xffA") "00ff41") (bytes.eq (bytes.unhex "00fF41") "\x00\xffA")) (and (bytes.eq (bytes.unhex "0") "") (bytes.eq (bytes.unhex "zz") ""))))
+(test bytes-hex-all (let s (bytes 256 i i) (and (bytes.is-hex (bytes.hex s)) (bytes.eq (bytes.unhex (bytes.hex s)) s))))
+(test bytes-ct-eq (and (and (bytes.ct-eq "abc" "abc") (not (bytes.ct-eq "abc" "abd"))) (and (not (bytes.ct-eq "ab" "abc")) (bytes.ct-eq "" ""))))
+(test bytes-utf8 (and (and (and (bytes.utf8-ok "plain") (bytes.utf8-ok "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80")) (and (not (bytes.utf8-ok "\xc3")) (not (bytes.utf8-ok "\xc0\x80"))))
+  (and (and (not (bytes.utf8-ok "\xed\xa0\x80")) (not (bytes.utf8-ok "\xf4\x90\x80\x80"))) (and (not (bytes.utf8-ok "\xe0\x80\x80")) (not (bytes.utf8-ok "\xff"))))))
+
 ; Proofs.  Plain names are proved for blocks of every length; bounded-* ones need induction over a
 ; loop and are proved for every block of length <= 8 (see docs/design.md, loop abstraction).
 (prove bytes-slice-len ((s bytes) a b) (== (len (bytes.slice s a b)) (max 0 (- (max 0 (min b (len s))) (max 0 (min a (len s)))))))
@@ -115,4 +164,8 @@
 ; parse/format round trip: proved for 0..99 (about 6 s in Z3: wider ranges time out), and checked on
 ; every n in [-10000, 10000] plus the extremes by the test int-roundtrip-sweep.
 (prove bytes-int-roundtrip-0-99 (n) (or (or (< n 0) (> n 99)) (== (bytes.parse-int (bytes.format-int n)) n)))
+(prove bytes-hex-len ((s bytes)) (== (len (bytes.hex s)) (* 2 (len s))))
+(prove bytes-hex-digits ((s bytes) i) (or (or (< i 0) (>= i (len (bytes.hex s)))) (>= (bytes.hex-val (bget (bytes.hex s) i 0)) 0)))
+(prove bytes-hex-roundtrip ((s bytes) i) (and (== (len (bytes.unhex-raw (bytes.hex s))) (len s)) (== (bget (bytes.unhex-raw (bytes.hex s)) i 0) (bget s i 0))))
+(prove bounded-bytes-ct-eq-sound ((a bytes) (b bytes) i) (or (not (bytes.ct-eq a b)) (== (bget a i 0) (bget b i 0))))
 (prove wrong-bytes-trim-idempotent-len ((s bytes)) (< (len (bytes.trim s)) (len s)))

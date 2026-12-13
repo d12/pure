@@ -1,0 +1,77 @@
+# The web framework: templates, JSON, cookies, sessions and CSRF
+
+The framework (`framework/`, Pure only) sits on the language (`src/`, `lib/`); `docs/architecture.md` draws the line. This document covers what an app gets on top of `framework/http.pure`: HTML templates, JSON, forms, cookies, signed sessions and CSRF protection. `examples/app/feed.pure` uses all of them.
+
+```
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure
+pure serve lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure app.pure main \
+  --frame http.framer --trap http.trap --db DIR --key session=KEYFILE      # head -c 64 /dev/urandom > KEYFILE
+```
+
+## What the language provides
+
+Two small, protocol-neutral pieces of the core carry the guarantees below.
+
+**Sealed fields.** A record field whose name starts with `_` is sealed: only definitions in the record's module (the record's name up to its first `.`, then `.`) may build the record with `new` or read that field. The type checker enforces it (`src/types.c`), so it holds for every program, and an edit that breaks it is rejected like any type error. `html`, `json` and `session` use it: every value of those types was made by their own constructors.
+
+**Runtime-held keys.** `(mac name msg)` is HMAC-SHA256 of `msg` under the key the runtime holds for `name` (`src/db.c`, using `src/crypto.c`). `pure serve --key NAME=FILE` loads the key before the workers fork. The key is never a value: nothing returns it, so no response, log line, database row or backup can carry it. A name with no key traps under `pure serve` (and says which `--key` is missing); `pure test`, `run` and `prove` use a fixed public key derived from the name, so tests are pure functions of the code and never need the production secret. Like `blake3`, `mac` is outside the proof fragment: a claim that reaches it answers `outside fragment`, which is why the claims below are about the code around it.
+
+## HTML templates (`framework/html.pure`)
+
+A template is a function returning `html`; partials and layouts are functions too, so an edit to a partial reruns exactly the tests that rendered it.
+
+| | |
+|---|---|
+| `(html.text s)` | text, `& < > " '` as entities |
+| `(html.el tag attrs body)`, `(html.void tag attrs)`, `(html.tag tag body)` | elements; tag names reduced to `[a-z0-9-]` |
+| `(html.attr name value)`, `(html.flag name)`, `html.attrs+`, `html.attrs3`, `html.no-attrs` | attributes; values escaped |
+| `html.cat` ... `html.cat6`, `(html.join (arr html))`, `html.int`, `html.empty` | composition, linear |
+| `(html.doc title head body)`, `(html.form action csrf-token body)`, `html.input`, `html.hidden`, `html.button` | documents and forms |
+| `(html.page status h)` | the `http.response` (`text/html; charset=utf-8`, `nosniff`) |
+
+**No XSS by construction.** There is no raw-HTML constructor, and `html`'s field is sealed, so an application cannot put unescaped bytes into a page at all. Every byte of data reaches the output through `html.esc`, `html.name` or the URL filter:
+
+- text and attribute values: `& < > " '` become entities;
+- tag and attribute names: only `a-z 0-9 -` survive, so a name cannot close a tag or open a comment;
+- attributes named `on*` or `srcdoc` are renamed `x-on*`, `x-srcdoc`: data never becomes script through an attribute;
+- in URL attributes (`href src action formaction poster cite data background ping manifest`), a value whose scheme is not `http`, `https`, `mailto` or `tel` becomes `#`, so there are no `javascript:` or `data:` links. A value with no scheme (a path, query or fragment) is kept.
+
+Proofs (`PURE_PROVE_ONLY=html- build/pure prove lib/bytes.pure framework/http.pure framework/html.pure`): `html-escape-no-specials` (for every byte, its escape has no `< > " '`, and `&` only as the first byte of an entity), `html-escape-keeps-others`, `html-name-safe` (every byte of a cleaned name, every length), `html-no-event-attrs` (every length). What is not proved is that `html.esc` assembles those pieces correctly for strings of every length: its output byte k is found by a binary search inside a `bytes` element body, which is outside the fragment until function summaries land (gap 1 in `docs/dogfood.md`). A test runs every three-byte string with `&` in the middle (65,536 of them) through the same check instead.
+
+**Cost.** Escaping and joining are linear: prefix sums of the pieces' widths in lg n passes, then one binary search per output byte (`bytes.scan-sum`, `bytes.locate`, `bytes.join` in `lib/bytes.pure`). Text with nothing to escape is returned as it is. The feed's signed-out home page renders at 20,400 req/s on one worker (sandbox Xeon, `build/http_load PORT / 16 3`), against 48,100 for the JSON `/users/ada`.
+
+## JSON (`lib/json.pure`)
+
+JSON is a data format, not a web one, so it lives in the standard library.
+
+**Writing.** `json` values are sealed and made only by `json.str`, `json.int`, `json.bool`, `json.null`, `json.obj` (of `json.fields`, built with `json.f` and `json.f+`), `json.arr` (of `json.items`: `json.e`, `json.e+`) and `json.list` (an `(arr json)`, joined in linear time). So every `json` is well-formed. Strings escape `"` `\` and control bytes, and also `< > &` (as `<`...), so JSON can sit inside a `<script>` element; a string that is not valid UTF-8 has each byte above 127 replaced by `�`. Proved: the escape of every byte is valid inside a JSON string (`json-escape-valid`, by running the validator on it), contains no raw `< > &` or control byte, and has `"` only after a backslash.
+
+**Reading.** `json.valid` is a strict RFC 8259 validator: one pass, an int state (mode, depth, a stack of 40 object/array bits, UTF-8 state). The readers take the document and an index and return an index, so nothing is copied or built into a tree (Pure has no recursive types): `(json.field s 0 "user")`, `(json.at s i 3)`, `json.length`, `json.kind`, `json.str-at` (decodes escapes and surrogate pairs; a lone surrogate becomes U+FFFD), `json.int-at` (canonical integers that fit 64 bits, else the default), `json.bool-at`, and `json.get-str` / `json.get-int` for top-level members. Validate once at the edge: the feed answers 400 to any `application/json` body that `json.valid` rejects, before routing. Duplicate member names: the first wins. Decoding 1 MB of escaped string and validating 2 MB takes about 0.7 s in all (sandbox).
+
+## Forms (`framework/http.pure`)
+
+`(http.form body name)` and `(http.query req name)` return a decoded value; `http.form-raw` the encoded one. `http.pct-decode` is linear (it was quadratic in the feed): `%XY` with two hex digits is a byte, `+` a space, and anything else, a stray `%` included, is kept. `http.is-form`, `http.is-json`, `(http.redirect location)` (303).
+
+## Cookies, sessions and CSRF (`framework/session.pure`)
+
+**Cookies.** `(cookie.get req name)`, `(cookie.set res name value max-age)`, `(cookie.clear res name)`. Every cookie is `Path=/; HttpOnly; Secure; SameSite=Lax`. Names are reduced to token characters and values to cookie-octets, so neither can end the attribute list or split the header (proved for every length: `cookie-name-safe`, `cookie-value-safe`).
+
+**Signed sessions.** A session lives in a cookie: `hex(payload) "." hex(tag)`, where payload is a 16-byte session id, the expiry (ms) and the application's data, and tag is `(mac "session" ("cookie " ++ name ++ "=" ++ payload))`. The cookie's name is signed with it, so a value cannot be moved to another cookie. `session` is sealed: it is made only by `session.new` (a fresh id from the request's entropy) and by `session.decode`, after the tag matched in constant time (`session.eq32`: no early exit; proved sound) and the expiry is in the future. A handler that receives a `session` can trust its data. The data is signed, not encrypted: store an id or token, not a secret. Forging a cookie means computing HMAC-SHA256 under a key no program can read. Tests flip every hex digit of a cookie and alter its data: each is rejected.
+
+**CSRF.** `(session.check req name)` (or `session.decide` over the request's parts) classifies a request before any handler runs:
+
+| | safe method (GET, HEAD, OPTIONS) | unsafe method |
+|---|---|---|
+| no valid session cookie | `(anon)` | `(anon)`, or `(forbidden)` if `Sec-Fetch-Site: cross-site` |
+| valid session | `(user s)` | `(user s)` only with the session's token and not cross-site; else `(forbidden)` |
+
+The token is `(mac "session" ("csrf " ++ sid))`, masked with a fresh pad on every render (so it differs in every page, against BREACH), and travels as the form field `authenticity_token` (`html.form` adds it) or the header `x-csrf-token`. An anonymous request carries no ambient authority, so it needs no token; SameSite=Lax and the cross-site check cover login CSRF. Proved: `csrf-unsafe-needs-token` (the table above, for every session and flag), `csrf-mask-roundtrip`.
+
+**In an app.** The feed runs `session.decide` in `handle`, before routing, and answers 403 to `(forbidden)`; a handler is only reached with `(anon)` or `(user s)`. Its cookie session holds the same token as a bearer session, so logout (which deletes the token's database row) ends both, and the cookie is only a signed, expiring carrier for it.
+
+## Not yet
+
+- Key rotation: verifying with a second key (`--key session.old=FILE`) while signing with the new one.
+- Encrypted cookies (AES-GCM is in `src/crypto.c`; it would be one more keyed primitive).
+- Whole-string claims for `html.esc` and `json.quote`, and claims about handlers that call `mac`, wait for function summaries and uninterpreted primitives in the prover.
+- Per-form tokens, and a nonce-based Content-Security-Policy header with the `html.doc` it pairs with.

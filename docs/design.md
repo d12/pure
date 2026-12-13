@@ -92,7 +92,7 @@ An entry may take the database: `(def main ((d db) (x I)) O ...)`, where `O` has
 
 A flow step `(def main ((ev E)) N ...)` calls other services: `E`'s `start` carries the input record, and `N`'s `reply` carries the output record. See `docs/effects.md`.
 
-Not yet, all in `framework/`: chunked request bodies, URL percent-decoding, cookies, sessions, forms and templates. Inbound TLS would go in the host.
+Built in `framework/` since: forms and linear percent-decoding (`http.form`), HTML templates (`framework/html.pure`), cookies, signed cookie sessions and CSRF (`framework/session.pure`), all described in `docs/web.md`. Not yet: chunked request bodies. Inbound TLS would go in the host.
 
 ## The language (native prototype)
 
@@ -101,6 +101,8 @@ The surface syntax is an interchange format for agents. The canonical program is
 ```
 (def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
 (rec R (field T) ...)       record type: a fixed-layout immutable block; records may nest but not cycle
+                            a field named _x is sealed: only definitions named M.* (M = R up to its first ".")
+                            may build R with new or read _x, so a module controls every value of its type
 (sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
@@ -119,6 +121,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (make S variant v...)                 build a variant
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
+keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key)
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
@@ -157,10 +160,11 @@ Written in Pure, each file standalone, every function total (indices clamp, miss
 
 | file | functions | proofs |
 |---|---|---|
-| `lib/bytes.pure` | `eq compare match-at starts-with ends-with find contains index-of-byte count-byte slice concat split-count nth-byte-pos split-nth is-space trim to-upper to-lower is-int parse-int format-int` | proved: slice length and contents, concat length/left/right, upper length, upper∘lower = upper, trim never lengthens, split-count >= 1, format of 0..9999 is at most 4 long, **parse(format n) = n for 0..99** (4.3 s; wider ranges time out, so a test sweeps -10,000..10,000 and both extremes). Bounded: eq reflexive, compare = 0 iff eq, compare antisymmetric, p is a prefix of p ++ t, find's result really matches. |
+| `lib/bytes.pure` | `eq compare match-at starts-with ends-with find contains index-of-byte count-byte slice concat split-count nth-byte-pos split-nth is-space trim to-upper to-lower is-int parse-int format-int`, linear building (`scan-sum scan-max locate join cat3`: prefix sums by lg n passes, a binary search per output byte), `hex unhex ct-eq utf8-ok` | proved: slice length and contents, concat length/left/right, upper length, upper∘lower = upper, trim never lengthens, split-count >= 1, format of 0..9999 is at most 4 long, **parse(format n) = n for 0..99** (4.3 s; wider ranges time out, so a test sweeps -10,000..10,000 and both extremes). Proved: hex length, digits and round trip for every length. Bounded: eq reflexive, ct-eq sound, compare = 0 iff eq, compare antisymmetric, p is a prefix of p ++ t, find's result really matches. |
 | `lib/ints.pure` | `range slice concat reverse eq index-of contains count sum min max is-sorted insert-sorted insertion-sort merge-at merge-pass merge-sort` | proved: slice/concat/reverse lengths and contents, reverse twice = identity, min/max bound every element (arrays up to 8, 31 and 180 ms with the own solver; Z3 gives up on 8), and the two inductive steps of insertion sort: inserting into a sorted array keeps it sorted (up to 7 long, 4.3 s) and adds exactly one occurrence of x to the counts (up to 5, 1.7 s), so insertion sort's output is sorted and a permutation by induction over its fold. Bounded: index-of's result holds x. |
 | `lib/hash.pure` | `fnv1a ushr mix bytes bucket` | proved: bucket is in `[0, n)`, one-byte inputs never collide, logical shift via mask; FNV-1a and the finaliser match reference values. |
 | `lib/codec.pure` | `pct-encode b64url json-str json-count json-has xml-text` | proved: base64url length for every input. |
+| `lib/json.pure` | writing: sealed `json` values (`str int bool null obj f f+ arr e e+ list`), well-formed by construction; reading: `valid` (strict RFC 8259, one pass over an int state, depth 40), `field at length kind str-at int-at bool-at get-str get-int unescape`, by index into the document | proved: every byte's escape is valid inside a JSON string and has no raw `< > &` or control byte, quotes only escaped, closing a level pops it. Tests: every ASCII byte and 16k three-byte strings round-trip quote, validate, read. |
 | `lib/s3.pure`, `lib/gmail.pure` | contracts for S3 (put, create-if-absent, get, delete) and the Gmail API (send, list), molds and request builders (`docs/effects.md`) | proved: transport failures and 5xx keep their meaning in every mold, for every body. |
 
 - **Merge sort without mutation.** `ints.merge-sort` is bottom-up; each pass builds the merged array with one `(arr n k ...)`, computing output `k` alone by a merge-path binary search (p + 1 halving steps at width 2^p), so it is O(n log² n), stable and needs no in-place update. It sorts 10^6 ints in 0.88 s (insertion sort: 10^4 in 0.26 s, since every insert copies). Its claims are outside the proof fragment (a loop with a symbolic bound inside an `arr` element body), so `ints-sorts-agree` checks it equals insertion sort on 70 sizes and `ints-merge-sort-big` checks a sorted 20,000-element result with the same sum.
