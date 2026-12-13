@@ -625,7 +625,7 @@ static void dbs_sync_bg(u64 need) {
     pthread_mutex_lock(&dbs->synclock);
     if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE), g = __atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE);
         if (dbs_sfd < 0 || g != dbs_sgen) { char p[4200]; dbs_path(p, sizeof p, "data"); int fd = open(p, O_RDWR); if (fd < 0) die("cannot reopen %s", p); if (dbs_sfd >= 0) close(dbs_sfd); dbs_sfd = fd; dbs_sgen = g; }
-        double t0 = now(); if (fdatasync(dbs_sfd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
+        double t0 = now(); if (os_datasync(dbs_sfd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&dbs->synclock);
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked

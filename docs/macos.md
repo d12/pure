@@ -8,7 +8,7 @@ macOS on arm64 is the developer target (M2 Pro). Everything below was written an
 |---|---|---|---|
 | JIT code region | `mmap` RWX | `MAP_JIT`; `pthread_jit_write_protect_np` toggled around each write; `sys_icache_invalidate` | `src/runtime.c` |
 | Code pack (`$PURE_CACHE`) | executed in place from the file mapping | copied into the `MAP_JIT` region (unsigned file pages cannot execute) | `src/pack.c` |
-| Slot, trace and arena tables | `0x1000_0000` | `0x10_0000_0000` (the low 4 GB is `__PAGEZERO`) | `src/codegen.c` |
+| Slot, trace and arena tables | `0x1000_0000` | the first free 64 GB step from `0x10_0000_0000` up (the low 4 GB is `__PAGEZERO`; on macOS 26 something already sits at `0x10_0000_0000`), taken with `mach_vm_allocate(VM_FLAGS_FIXED)`, which fails rather than moves or replaces; code keys name the address | `src/codegen.c`, `src/runtime.c`, `src/os.c` |
 | Readiness in `pure serve` | epoll | kqueue (level-triggered, read or write interest, like the epoll use) | `src/os.c`, `src/host.c` |
 | `serve --workers N` | each worker binds its own `SO_REUSEPORT` socket, and the kernel balances connections across them | one listening socket bound before `fork` and shared (BSD `SO_REUSEPORT` sends every connection to one socket) | `src/host.c` |
 | Durable commit | `fdatasync` | `fcntl(F_FULLFSYNC)` (macOS `fsync` stops at the drive's cache); falls back to `fsync` | `src/os.c` |
@@ -19,7 +19,7 @@ macOS on arm64 is the developer target (M2 Pro). Everything below was written an
 
 ### The Mach-O (`pure build ... -o OUT`, default on a Mac; `--target macos` elsewhere)
 
-The kernel runs no static executables on Apple silicon, so the file is a minimal dynamic executable: `__PAGEZERO`, `__TEXT` (header and code), `__LINKEDIT` (empty symbol table and signature), `LC_LOAD_DYLINKER /usr/lib/dyld`, `LC_LOAD_DYLIB libSystem` (imported from nothing, bound to nothing), `LC_BUILD_VERSION` macOS 11.0, `LC_MAIN`. `main` saves x19–x30. It maps the slot table and the 1 GB arena at their fixed addresses with the `mmap` system call (`svc #0x80`, x16 = 197) and traps if it gets a different address. Segments would slide with the PIE image, so the tables cannot be segments. Then it fills the slots with `adr`, parses argv, calls FN, prints with `write` (x16 = 4) and returns 0 to dyld. The code is the same `codegen()` output as the ELF and the JIT.
+The kernel runs no static executables on Apple silicon, so the file is a minimal dynamic executable: `__PAGEZERO`, `__TEXT` (header and code), `__LINKEDIT` (empty symbol table and signature), `LC_LOAD_DYLINKER /usr/lib/dyld`, `LC_LOAD_DYLIB libSystem` (imported from nothing, bound to nothing), `LC_BUILD_VERSION` macOS 11.0, `LC_MAIN`. `main` saves x19–x30. It allocates the slot table and the 1 GB arena at the addresses the building `pure` chose, with the Mach traps `mach_task_self` (x16 = -28) and `_kernelrpc_mach_vm_allocate_trap` (x16 = -10, `VM_FLAGS_FIXED`), and traps if either is taken. Segments would slide with the PIE image, so the tables cannot be segments. Then it fills the slots with `adr`, parses argv, calls FN, prints with `write` (x16 = 4) and returns 0 to dyld. The code is the same `codegen()` output as the ELF and the JIT.
 
 Apple silicon runs no unsigned code. The file therefore carries an ad-hoc signature: a SuperBlob with one CodeDirectory (version 0x20400, flags adhoc | linker-signed, SHA-256 of each 16 KB page, exec segment = `__TEXT`, main binary). This is the form ld64 writes. SHA-256 is in-tree.
 
@@ -59,7 +59,7 @@ The script prints `PASS`/`FAIL` per step and exits with the number of failures. 
 
 | Symptom | Likely cause | What to look at |
 |---|---|---|
-| `mmap slots` / `mmap trace` / `mmap arena control` | something already occupies `0x10_0000_0000` (the dyld shared cache or the JIT region) | `vmmap <pid>` of a stopped `build/pure`. Move `SLOTS_P`..`ARENA` in `src/codegen.c` (keep them 16 KB aligned). |
+| `cannot map the slot tables` | no free 64 GB step below 64 TB (first M2 run, 2026-12-13: plain `mmap` treated `0x10_0000_0000` as a hint and moved, which `runtime_init` now avoids by probing) | `vmmap <pid>` of a stopped `build/pure`. |
 | `mmap code (MAP_JIT)`, or SIGBUS/SIGKILL on the first test | `MAP_JIT` refused (a hardened runtime without the `com.apple.security.cs.allow-jit` entitlement) | The clang build is ad-hoc signed without the hardened runtime, so this should not happen. Check with `codesign -d -v build/pure`. |
 | `process-shared mutexes unsupported` | `pthread_mutexattr_setpshared` refused | `src/dbstore.c`, `dbstore_open`: the `--workers N --db` path needs another lock (e.g. `os_unfair_lock` does not cross processes; a futex-like `__ulock` or a pipe token would). |
 | The built executable dies with `Killed: 9` | the kernel (AMFI) rejected the signature or the layout | `codesign -v -v OUT`; `log show --last 1m --predicate 'process == "kernel"' \| grep -i -e amfi -e "code sign"`. Re-sign with Apple's tool (`codesign -s - -f OUT`) and run again. If that runs, the bug is in `cs_sign`; if not, it is in the load commands (`src/macho.c`). |

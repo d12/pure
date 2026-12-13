@@ -11,10 +11,13 @@ static int ARCH;
 #if !defined(__aarch64__)
 #error "macOS is supported on arm64 only"
 #endif
-#define SLOTS_P 0x1000000000UL
-#define SLOTS_T 0x1004000000UL
-#define TRACE   0x1008000000UL
-#define ARENA   0x100C000000UL
+/* and the address is not fixed: what sits above 4 GB differs between releases (macOS 26 already has
+ * something at 0x10_0000_0000), so runtime_init takes the first free 64 GB step and code keys name it */
+static u64 tbase = 0x1000000000UL;
+#define SLOTS_P (tbase)
+#define SLOTS_T (tbase + 0x4000000UL)
+#define TRACE   (tbase + 0x8000000UL)
+#define ARENA   (tbase + 0xC000000UL)
 #else
 #define SLOTS_P 0x10000000UL
 #define SLOTS_T 0x14000000UL

@@ -3,7 +3,7 @@
  * with an empty symbol table, and an ad-hoc code signature: Apple silicon runs no unsigned code, and
  * an ad-hoc signature is what ld64 itself writes (a CodeDirectory of SHA-256 page hashes, no
  * certificate).  Code is position-independent (adr, bl, absolute table addresses), so the image may
- * slide; the slot table and arena are mapped at their fixed addresses by main, not by segments. */
+ * slide; the slot table and arena are allocated at their fixed addresses by main (Mach traps), not by segments. */
 /* page hashes use sha256 from src/crypto.c */
 static void cs_be32(Buf *b, u32 v) { u8 t[4] = { v >> 24, v >> 16, v >> 8, v }; bput(b, t, 4); }
 static void cs_be64(Buf *b, u64 v) { cs_be32(b, v >> 32); cs_be32(b, (u32)v); }
