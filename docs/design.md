@@ -11,6 +11,7 @@ Where things now live:
 | `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`, `build`), included by `pure.c` |
 | `examples/basics.pure` | Example program with tests and proofs |
 | `examples/data.pure` | Arrays, bytes (strings) and proofs over them |
+| `examples/records.pure` | Records (an order/line-item model) and proofs over them |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
 | `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
@@ -65,9 +66,10 @@ The surface syntax is an interchange format for agents. The canonical program is
 
 ```
 (def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
+(rec R (field T) ...)       record type: a fixed-layout immutable block; records may nest but not cycle
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
-T: int | bytes | (arr T)
+T: int | bytes | (arr T) | R
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0
@@ -76,6 +78,8 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (len a)           length of an (arr T) or bytes
       (get a i d)       element i of an (arr T), or d if i is out of range
       (bget s i d)      byte i of bytes, zero-extended, or d if out of range
+      (new R v...)      build a record
+      (. R field e)     read a field (R is named so the offset depends on this body and R only)
       (prim args) | (f args)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
@@ -85,7 +89,11 @@ strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 
 **The type check is local.** `src/types.c` checks a definition against its own annotations and its callees' signatures only; `put_def` re-checks the direct callers when a signature changes, and a failed check leaves the store untouched. Types never reach code generation: every operation that reads memory names its element width in the syntax (`get` versus `bget`), so the machine code of a definition still depends only on its own body. Parameter and result types are part of the shallow hash. Accessors are total: reads take an explicit default for out-of-range indices (one unsigned compare covers negative indices), and constructors clamp negative lengths to 0.
 
-**Proofs cover data.** A block type `T` is an SMT datatype `(mkT len data)` with an `(Array (_ BitVec 64) E)` data field. Constructors are Z3 lambdas that put the default element outside `[0, len)`, so values are canonical and SMT equality is observable equality. A block parameter of a `prove` is built the same way from a free length in `[0, 2^32]` and a free array. Nested block parameters (`(arr (arr int))`) are outside the fragment for now, as are loops whose bounds are not constants (`(for i 0 (len s) ...)`); constructors with symbolic lengths are fine. In `examples/data.pure`, `cat-len`, `cat-right`, `upper-len` and `upper-idempotent` are proved for strings of every length in 1 to 94 ms each, and the first draft of `cat-right` was refuted with a real counterexample (a negative index).
+**Records are dependencies like callees.** A record is a definition in the store. Users list it among their dependencies, so a record edit re-checks them (atomically), changes their Merkle hash, and enters their code-cache key (field offsets). For selection, a function's traced code also marks every record its body builds or reads as executed, one byte store each at entry; editing a record therefore reruns exactly the tests that ran code depending on its layout. Records are `[nfields][fields]` blocks; in SMT they are one-constructor datatypes. In `pure session`, a record edit recompiles and re-patches its direct users and selects the tests whose traces contain the record; `examples/records.edits` swaps fields, reorders an unused record (selects nothing) and adds a field (rejected, store unchanged), with selection sound on every edit.
+
+**Cached code is keyed by the compiler too.** `code_key` includes `PURE_BUILD_ID`, a checksum of the compiler sources set by the Makefile, so a pack written by one compiler is never executed by another whose code generator differs.
+
+**Proofs cover data.** A block type `T` is an SMT datatype `(mkT len data)` with an `(Array (_ BitVec 64) E)` data field. Constructors are Z3 lambdas that put the default element outside `[0, len)`, so values are canonical and SMT equality is observable equality. A block parameter of a `prove` is built the same way from a free length in `[0, 2^32]` and a free array, and a record parameter from its fields, recursively. Arrays of blocks or records as parameters (`(arr (arr int))`, `(arr item)`) are outside the fragment for now, since every element would need to be canonical, as are loops whose bounds are not constants (`(for i 0 (len s) ...)`); constructors with symbolic lengths are fine. In `examples/data.pure`, `cat-len`, `cat-right`, `upper-len` and `upper-idempotent` are proved for strings of every length in 1 to 94 ms each, and the first draft of `cat-right` was refuted with a real counterexample (a negative index).
 
 **Arithmetic follows the ARM64 hardware.** Arithmetic wraps at 64 bits; `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, and shift amounts are taken mod 64. This is the chosen target-specific design: ARM's `sdiv` and `msub` implement it with no branches, and SMT-LIB bit-vectors express it exactly, so proofs are about the real machine semantics. x86-64 emulates it with two branches around `idiv`.
 
@@ -113,6 +121,7 @@ From the native prototype, on this session's Xeon VM unless noted:
 
 - `basics.pure`: 7 of 7 tests pass on x86-64, and on ARM64 under qemu.
 - `data.pure`: 10 of 10 tests pass on x86-64 and on ARM64 under qemu; 24 definitions compile in 0.19 ms (3,880 bytes x86-64, 4,744 bytes ARM64). Proofs: 6 proved, `wrong-upper-first` refuted with `s = "pp"`.
+- `records.pure`: 5 of 5 tests on x86-64 and ARM64 (qemu). Proofs: `swap-twice` 10 ms, `line-total-no-qty` 2 ms, `rename-keeps-total` 0.3 ms, `manhattan-symmetric` 0.8 s; `wrong-discount-unbounded` refuted in 34 ms. Non-linear claims are where Z3 struggles: `(* s c) / 100 <= s` for `0 <= s <= 10^6` took 8.9 s, so it is left out of the example; it is a good benchmark for the in-tree solver.
 - Bytes throughput: build a 100 MB string, upper-case it, count one byte (`(count-byte (upper (bytes n i (+ 97 (% i 26)))) 65)`, n = 10^8): Pure 534 ms; the same loops in C take 513 ms at -O0 and 258 ms at -O2 (`gcc`, wall time including page faults). Pure is at C -O0 here; the gap to -O2 is per-element bounds checks, the `%` branch pair and no vectorisation.
   - 19 definitions compile in 0.11 ms (1,195 bytes of x86-64 code; 1,764 bytes on ARM64).
   - `count-primes 200000` returns 17,984, correct, in 19.8 ms natively and 48.8 ms under qemu.
@@ -152,7 +161,7 @@ From the Python prototype (`research/python-prototype/`, report 2):
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
 5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
-   - arrays, bytes/strings and the per-call arena: done (`examples/data.pure`). Next: records (named fixed-layout blocks whose layout hash joins the shallow hash of every user), sum types/options, a standard library of string and array functions written in Pure, bounded proofs over loops with symbolic bounds (`for i 0 (len s)` unrolled up to a declared maximum length, reported as "proved up to N"), in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
+   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Next: sum types/options, a standard library of string and array functions written in Pure, bounded proofs over loops with symbolic bounds (`for i 0 (len s)` unrolled up to a declared maximum length, reported as "proved up to N"), in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
 8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule.

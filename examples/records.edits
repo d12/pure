@@ -1,0 +1,12 @@
+; Edits for `pure session examples/records.pure examples/records.edits`.
+; 1. swap two int fields of item: construction is positional, so quantities and prices swap; every
+;    user's field offsets change, and exactly the tests that ran code using item rerun
+(rec item (sku bytes) (qty int) (cents int))
+; 2. swap them back: the same tests rerun and pass again
+(rec item (sku bytes) (cents int) (qty int))
+; 3. reorder point's fields: no test touches point, so nothing reruns
+(rec point (y int) (x int))
+; 4. add a field to money: total does not supply it, so the edit is rejected and the store is unchanged
+(rec money (cents int) (ok int) (currency bytes))
+; 5. a behaviour change through a record: line totals ignore quantity
+(def line-total ((i item)) (. item cents i))

@@ -1,6 +1,6 @@
 /* ------------------------------------------------------------ AST */
 enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR,
-       K_STR, K_LEN, K_GET, K_BGET, K_ARR, K_BYTES };
+       K_STR, K_LEN, K_GET, K_BGET, K_ARR, K_BYTES, K_NEW, K_FIELD };
 /* Types.  Values are 64-bit words: an int, or a pointer to an immutable block
  * [len][elements] in the per-call arena.  (arr T) elements are words, bytes
  * elements are bytes.  Every operation that reads memory names its element
@@ -8,15 +8,19 @@ enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR,
  * depends on another definition's types, only the type check does. */
 enum { T_INT, T_BYTES };
 #define MAXT 4096
-static int tkind[MAXT] = { 0, 1 }, telem[MAXT], ntypes = 2; /* kind: 0 int, 1 bytes, 2 arr */
-static int arr_of(int el) { for (int t = 2; t < ntypes; t++) if (telem[t] == el) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 2; telem[ntypes] = el; return ntypes++; }
-static void ser_type(Buf *b, int t) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t]); }
-static int S_int, S_bytes, S_arr, S_len, S_get, S_bget;
+static int tkind[MAXT] = { 0, 1 }, telem[MAXT], ntypes = 2; /* kind: 0 int, 1 bytes, 2 arr, 3 record (telem = its symbol) */
+static int arr_of(int el) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 2 && telem[t] == el) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 2; telem[ntypes] = el; return ntypes++; }
+static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 && telem[t] == sym) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 3; telem[ntypes] = sym; return ntypes++; }
+static void ser_ref(Buf *b, int sym, int merkle);
+static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
+static void add_dep(int sym);
+static int S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
     if (x->k == 2 && x->n == 2 && x->kid[0]->k == 1 && x->kid[0]->sym == S_arr) return arr_of(parse_type(x->kid[1]));
-    die("bad type: expected int, bytes or (arr T)"); return 0;
+    if (x->k == 1) { add_dep(x->sym); return rec_of(x->sym); } /* a record, checked to exist by the type check */
+    die("bad type: expected int, bytes, (arr T) or a record name"); return 0;
 }
 enum { P_ADD, P_SUB, P_MUL, P_DIV, P_MOD, P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_MIN, P_MAX,
        P_EQ, P_NE, P_LT, P_LE, P_GT, P_GE, P_NEG, P_NOT, NPRIM };
@@ -24,13 +28,14 @@ static const char *prim_names[NPRIM] = { "+", "-", "*", "/", "%", "band", "bor",
                                          "==", "!=", "<", "<=", ">", ">=", "neg", "not" };
 static int prim_sym[NPRIM];
 static int S_def, S_test, S_prove, S_if, S_let, S_for, S_while, S_and, S_or;
-typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty; u8 *str; } Node; /* ty: set by the type check */
+typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix; u8 *str; } Node; /* ty, ix (field index): set by the type check */
 static Node *mk(u8 k, int n) { Node *e = xcalloc(1, sizeof *e); e->k = k; e->n = n; if (n) e->kid = xcalloc(n, sizeof(Node *)); return e; }
 
-enum { D_FN, D_TEST, D_PROVE };
+enum { D_FN, D_TEST, D_PROVE, D_REC };
 typedef struct Def {
     int sym; u8 kind; int np, nloc; Node *body;
     int pty[6], rty; int *lty;   /* parameter, result and local types */
+    int nf, *fname, *fty;        /* records: field names and types */
     H sh;                 /* shallow hash: body with callees by name */
     H mk; u8 mk_state;    /* Merkle hash: callees by Merkle hash; 0 stale 1 busy 2 ok */
     int *callees; int ncallees;
@@ -82,13 +87,25 @@ static Node *conv(SX *x) {
         int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("%s takes %d", prim_names[p], ar);
         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
     }
+    if (h == S_new) { /* (new R field-values...) */
+        if (x->n < 2 || x->kid[1]->k != 1) die("(new R values...)"); Node *e = mk(K_NEW, x->n - 2); e->a = x->kid[1]->sym; add_dep(e->a);
+        for (int i = 2; i < x->n; i++) e->kid[i - 2] = conv(x->kid[i]); return e; }
+    if (h == S_dot) { /* (. R field e): naming R keeps the field offset a function of this body and R alone */
+        if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e)"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
+        add_dep(e->a); e->kid[0] = conv(x->kid[3]); return e; }
     Node *e = mk(K_CALL, x->n - 1); e->a = h;
     for (int i = 1; i < x->n; i++) e->kid[i - 1] = conv(x->kid[i]);
-    int seen = 0; for (int i = 0; i < cl_n; i++) if (cl_buf[i] == h) seen = 1;
-    if (!seen) { if (cl_n == cl_cap) { cl_cap = cl_cap ? cl_cap * 2 : 16; cl_buf = realloc(cl_buf, cl_cap * sizeof(int)); } cl_buf[cl_n++] = h; }
-    return e;
+    add_dep(h); return e;
 }
 
+static void add_dep(int h) { /* callees and records this definition depends on */
+    for (int i = 0; i < cl_n; i++) if (cl_buf[i] == h) return;
+    if (cl_n == cl_cap) { cl_cap = cl_cap ? cl_cap * 2 : 16; cl_buf = realloc(cl_buf, cl_cap * sizeof(int)); } cl_buf[cl_n++] = h;
+}
+static void ser_ref(Buf *b, int sym, int merkle) { /* another definition: by name (shallow) or by Merkle hash */
+    if (merkle) { Def *c = defs[sym]; bput(b, &c->mk, 16); }
+    else { int n = strlen(sym_name[sym]); bput(b, &n, 4); bput(b, sym_name[sym], n); }
+}
 /* serialisation for hashing */
 static void ser(Buf *b, Node *e, int merkle) {
     u8 hd[4] = { e->k, e->op, (u8)e->n, (u8)(e->n >> 8) }; bput(b, hd, 4);
@@ -96,15 +113,14 @@ static void ser(Buf *b, Node *e, int merkle) {
     if (e->k == K_STR) bput(b, e->str, e->v);
     if (e->k == K_LOC || e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) bput(b, &e->a, 4);
     if (e->k == K_FOR) bput(b, &e->v, 8);
-    if (e->k == K_CALL) {
-        if (merkle) { Def *c = defs[e->a]; bput(b, &c->mk, 16); }
-        else { int n = strlen(sym_name[e->a]); bput(b, &n, 4); bput(b, sym_name[e->a], n); }
-    }
+    if (e->k == K_CALL || e->k == K_NEW || e->k == K_FIELD) ser_ref(b, e->a, merkle);
+    if (e->k == K_FIELD) ser_ref(b, (int)e->v, 0);
     for (int i = 0; i < e->n; i++) { if (e->kid[i]) ser(b, e->kid[i], merkle); else bput(b, "\xff\xff\xff\xff", 4); }
 }
 static H def_hash(Def *d, int merkle) {
     Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2);
-    for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i]); ser_type(&b, d->rty); ser(&b, d->body, merkle);
+    if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
+    else { for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i], merkle); ser_type(&b, d->rty, merkle); ser(&b, d->body, merkle); }
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static void merkle(Def *d) {
@@ -125,9 +141,14 @@ static Def *parse_def(SX *f) {
             conv_bind(p, 0, &ix); }
         d->rty = f->n == 5 ? parse_type(f->kid[3]) : T_INT;
         body = f->kid[f->n - 1];
+    } else if (h == S_rec) { /* (rec R (field T) ...): a fixed-layout immutable block [nfields][fields] */
+        d->kind = D_REC; d->nf = f->n - 2; d->fname = xmalloc(d->nf * sizeof(int) + 1); d->fty = xmalloc(d->nf * sizeof(int) + 1);
+        for (int i = 0; i < d->nf; i++) { SX *p = f->kid[2 + i]; if (p->k != 2 || p->n != 2 || p->kid[0]->k != 1) die("(rec R (field T) ...)");
+            d->fname[i] = p->kid[0]->sym; for (int j = 0; j < i; j++) if (d->fname[j] == d->fname[i]) die("duplicate field"); d->fty[i] = parse_type(p->kid[1]); }
+        body = NULL;
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
     else die("unknown top-level form %s", sym_name[h]);
-    d->body = conv(body); d->nloc = cur_nloc;
+    d->body = body ? conv(body) : NULL; d->nloc = cur_nloc;
     d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); memcpy(d->callees, cl_buf, cl_n * sizeof(int));
     d->sh = def_hash(d, 0);
     d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0;

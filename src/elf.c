@@ -14,9 +14,10 @@ static void elf_patch_b(Buf *img, int at, int to, int kind) { /* kind 1: imm19 (
     w |= kind == 1 ? ((u32)off & 0x7ffff) << 5 : (u32)off & 0x3ffffff; memcpy(img->p + at, &w, 4);
 }
 static void elf_flush(Buf *img) { bput(img, cb, cpos); cpos = 0; }
-static int elf_allocates(Node *e) { if (e->k == K_ARR || e->k == K_BYTES) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && elf_allocates(e->kid[i])) return 1; return 0; }
+static int elf_allocates(Node *e) { if (e->k == K_ARR || e->k == K_BYTES || e->k == K_NEW) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && elf_allocates(e->kid[i])) return 1; return 0; }
 static int elf_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
+    if (d && d->kind == D_REC) return n;
     if (!d || d->kind != D_FN) die("%s: not a function", sym_name[s]);
     if (d->rty != T_INT || elf_allocates(d->body)) die("%s: ELF builds do not set up the arena yet (int-only, non-allocating functions)", sym_name[s]);
     for (int i = 0; i < d->np; i++) if (d->pty[i] != T_INT) die("%s: ELF builds take int arguments only", sym_name[s]);
