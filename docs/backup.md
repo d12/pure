@@ -94,7 +94,7 @@ With `-d`, files are named `SEQ.full.pbk` and `SEQ.inc.pbk` (`SEQ` is the commit
 
 ## Checked end to end
 
-`pure serve examples/db.pure http --db DIR --workers 2 --health /healthz` with 700 creates and 100 deletes over HTTP: a full backup taken while requests were writing (it captured commit 300), incrementals at 700 and 800, `--at-time` picked commit 600 (the time taken after the 600th create), `restore -d -o NEWDIR` and `--fixture` both reproduced the source's state hash, a full export of the restored directory and of the source at commit 800 had the same state, and a server on the restored directory answered the same users and continued at commit 801. A backup into the old directory then took a full (the base's record is not in the restored database).
+`pure serve lib/bytes.pure framework/http.pure examples/db.pure main --frame http.framer --db DIR --workers 2 --health-port 8081` with 700 creates and 100 deletes over HTTP: a full backup taken while requests were writing (it captured commit 300), incrementals at 700 and 800, `--at-time` picked commit 600 (the time taken after the 600th create), `restore -d -o NEWDIR` and `--fixture` both reproduced the source's state hash, a full export of the restored directory and of the source at commit 800 had the same state, and a server on the restored directory answered the same users and continued at commit 801. A backup into the old directory then took a full (the base's record is not in the restored database).
 
 ## Measurements
 
@@ -142,7 +142,7 @@ The data directory lives on its own volume so it can be snapshotted, resized and
 
 ### Units (`deploy/`)
 
-- `pure.service` runs `pure serve /srv/pure/app/*.pure http --db /var/lib/pure --workers $PURE_WORKERS --health /healthz --port 8080` as an unprivileged `pure` user with a hardened sandbox (no new privileges, read-only system, writes only to the data and cache directories). `Restart=always`; the database recovers on open, so a restart after a crash needs no step from anyone.
+- `pure.service` runs `pure serve /srv/pure/app/*.pure main --frame http.framer --trap http.trap --db /var/lib/pure --workers $PURE_WORKERS --health-port 8081 --port 8080` (install.sh copies `lib/bytes.pure` and `framework/http.pure` beside the app) as an unprivileged `pure` user with a hardened sandbox (no new privileges, read-only system, writes only to the data and cache directories). `Restart=always`; the database recovers on open, so a restart after a crash needs no step from anyone.
 - `pure-backup.service` and `pure-backup.timer` run `pure backup export /var/lib/pure -d /var/lib/pure/backups --full-every 24 --keep-fulls 7` every 5 minutes, as a separate process at low CPU and IO priority. It only reads the database, so it never blocks or slows a commit beyond the IO it costs, and a failure of the backup never touches the server.
 
 ### Startup recovery
@@ -162,7 +162,7 @@ Because the log is append-only and recovers to its last complete commit, a crash
 
 ### Health
 
-`pure serve ... --health PATH` answers a `GET` of exactly `PATH` itself, before the program sees it, with 200 and `ok pid P requests N commit C durable D keys K` from whichever worker took the connection: its event loop runs and it could pin the current version. The path is opt-in, so a program's routes stay its own unless the operator reserves one; the unit reserves `/healthz` for the load balancer's target-group check. Backup freshness is checked separately, from the newest file in `backups/` (`pure backup list`), so a backup problem raises an alert without taking the only node out of service.
+`pure serve ... --health-port N` opens a second port, the host's own operations port, separate from the program's: every connection to it gets one line, `ok pid P calls N commit C durable D keys K`, from whichever worker took it, and is closed: its event loop runs and it could pin the current version. The core speaks no protocol on it (docs/architecture.md), so read it with `curl --http0.9 -s localhost:8081` or `nc`; a load balancer uses a TCP check on the port, or an HTTP check on a route the app itself serves. Backup freshness is checked separately, from the newest file in `backups/` (`pure backup list`), so a backup problem raises an alert without taking the only node out of service.
 
 ## Shipping backups to object storage
 

@@ -1,3 +1,4 @@
+; load: lib/bytes.pure framework/http.pure
 ; The database is a value (docs/db.md): db is an immutable ordered map from bytes to bytes.
 ;   (db-empty)          the empty database
 ;   (db-put d k v)      d with k set to v          (db-del d k)     d without k
@@ -37,8 +38,9 @@
     (if (== m 4) (new tx d (new resp 200 (be64 (count-users d))))
     (new tx d (new resp 405 ""))))))))
 
-; Over HTTP (`pure serve examples/db.pure http --port 8080`): the server passes the committed
-; database and commits the db field of the result. GET/POST /users, GET/DELETE /users/N.
+; Over HTTP, through the web framework (framework/http.pure, docs/architecture.md):
+;   pure serve lib/bytes.pure framework/http.pure examples/db.pure main --frame http.framer --trap http.trap --db DIR --port 8080
+; The host passes the committed database and commits the db field of main's result. GET/POST /users, GET/DELETE /users/N.
 (rec hreq (method bytes) (path bytes) (body bytes))
 (rec hres (db db) (status int) (body bytes))
 (def p10 (k) (for i 0 k p 1 (* p 10)))
@@ -51,6 +53,10 @@
       (if (< (. req method r) 0) (new hres d 404 "not found\n")
         (let t (handle d r) (let s (status t)
           (new hres (after t) s (if (or (== s 201) (== (. req method r) 4)) (cat (fmt (unbe64 (body t))) "\n") (cat (body t) (if (== s 200) "\n" "")))))))))))
+
+(def main ((d db) (x http.in)) http.dbout
+  (let r (http.parse x) (let o (http d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))
+    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0)))))
 
 (def seed () db (db-put (db-put (db-put (db-put (db-empty) "seq" (be64 2)) (user-key 1) "ada") (user-key 2) "grace") "zzz" "not a user"))
 (def status ((t tx)) (. resp status (. tx resp t)))

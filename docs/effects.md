@@ -29,7 +29,7 @@ The result is that external calls add no new kind of test and no new selection r
 (contract C REQ OUT MOLD)
 ```
 
-- `REQ` is a record: the outgoing request. The runtime binds its fields by name, the same convention `pure serve` uses for incoming requests. The bytes fields `method`, `path`, `query` and `body` form the request line and body. The int field `timeout-ms` sets the send and receive timeout (default 5000). Every other non-empty bytes field is sent as a header of that name.
+- `REQ` is a record: the outgoing request. The runtime binds its fields by name to HTTP (the outgoing transport is the core's one protocol exception, `docs/architecture.md`). The bytes fields `method`, `path`, `query` and `body` form the request line and body. The int field `timeout-ms` sets the send and receive timeout (default 5000). Every other non-empty bytes field is sent as a header of that name.
 - `OUT` is a sum: the outcomes. It **must** have a variant named `nonconforming`.
 - `MOLD` is a function `(def m ((r RAW)) OUT ...)`, where `RAW` is a record the program declares and the runtime fills by field name. The int field `transport` gets 0 if a response arrived, 1 if the connection failed (nothing was sent), 2 if the call timed out after sending (the call may have taken effect), and 3 if the connection broke or the reply was not HTTP. The int field `status` gets the HTTP status, the bytes field `body` gets the body, and every other bytes field gets the response header of that name (empty if absent). So a contract that needs `ETag` or `Location` declares an `etag` or `location` field, and the runtime parses nothing else.
 
@@ -60,25 +60,27 @@ The compiler cannot make a program retry safely, but it can make the program una
 A flow handler is one step function over two sums the program declares:
 
 ```
-(sum event (start (req request))
+(sum event (start (x http.in))
            (store.put (st put-st) (o store.put-out))
            (store.get (st get-st) (o store.get-out)))
-(sum next  (reply (res response))
+(sum next  (reply (res http.response))
            (store.put (st put-st) (call store.req))
            (store.get (st get-st) (call store.req)))
 (def step ((ev event)) next ...)
+(sum wire  (reply (o http.out)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
+(def main ((ev event)) wire ...)   ; step, with the reply rendered by the web framework
 ```
 
-- `event` has `(start (req R))`. `next` has `(reply (res S))`. `R` and `S` are the request and response records, bound by name as in `pure serve`.
+- `event` has `(start (x I))` and the host's entry sum has `(reply (o O))`, where `I` and `O` are the host's input and output records, bound by name (`docs/architecture.md`). With the web framework, `I` is `http.in` (one whole request, found by `--frame http.framer`) and `O` is `http.out`. The program keeps its own `next`, whose reply is an `http.response` value, so tests and proofs see responses. `main` maps `next` to `wire` with `http.send`.
 - Every other variant of `next` is named after a contract and holds the flow's state and the outgoing request. `event` has a variant with the same name, holding the same state type and that contract's outcome.
 
-The runtime calls `step` on `(start req)`. When the result is a `reply`, it answers. When the result is a contract variant, it makes the call, runs the mold, and calls `step` again with `(C st outcome)`. There are no closures. The flow's state is a value of a type the program declares, so a multi-step flow is a state machine: `examples/effects.pure` copies a document with a get followed by a put, and retries throttled puts.
+The runtime calls the entry on `(start x)`. When the result is a `reply`, it answers. When the result is a contract variant, it makes the call, runs the mold, and calls `step` again with `(C st outcome)`. There are no closures. The flow's state is a value of a type the program declares, so a multi-step flow is a state machine: `examples/effects.pure` copies a document with a get followed by a put, and retries throttled puts.
 
 `pure serve` checks the shape at startup and refuses a variant that names no contract, has the wrong field types, or has no endpoint:
 
 ```
-pure serve lib/bytes.pure examples/objstore.pure store --port 9001
-pure serve lib/bytes.pure examples/effects.pure step --port 8080 --endpoint store=127.0.0.1:9001 [--violations FILE] [--max-steps N]
+pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001
+pure serve lib/bytes.pure framework/http.pure examples/effects.pure main --frame http.framer --trap http.trap --port 8080 --endpoint store=127.0.0.1:9001 [--violations FILE] [--max-steps N]
 ```
 
 `--endpoint NAME=HOST:PORT` binds a contract, or every contract whose name starts with `NAME.`, to a service. Addresses are deployment configuration, not code, so the same program runs against a fake store in development and the real one in production.
@@ -156,7 +158,7 @@ Two encoding limits surfaced. A call to a zero-argument function (`(max-attempts
 
 ## Runtime
 
-`src/http.c`, flow section. For each step, the runtime calls the step's production code. If the result is a contract variant, the runtime builds the HTTP/1.1 request from the request record (CR and LF in values are replaced, so a field cannot inject a header), connects with the timeout, sends, reads to EOF (`connection: close`), checks `content-length`, fills the raw record in the arena, calls the mold's code, logs a `nonconforming` result, and builds the next event. Everything is in the request's arena, so a flow allocates nothing that outlives the request, as before. A trap anywhere in a flow answers 500 and commits nothing.
+`src/host.c`, flow section (the outgoing transport is `src/client.c`; why it is in the core is in `docs/architecture.md`). For each step, the runtime calls the step's production code. If the result is a contract variant, the runtime builds the HTTP/1.1 request from the request record (CR and LF in values are replaced, so a field cannot inject a header), connects with the timeout, sends, reads to EOF (`connection: close`), checks `content-length`, fills the raw record in the arena, calls the mold's code, logs a `nonconforming` result, and builds the next event. Everything is in the request's arena, so a flow allocates nothing that outlives the request, as before. A trap anywhere in a flow answers 500 and commits nothing.
 
 ### Non-blocking calls, connection pools and TLS
 
