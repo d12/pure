@@ -28,8 +28,54 @@ static void blob_dir_init(const char *dbdir) {
     if (dbdir && !strcmp(blob_dir, dbdir)) snprintf(blob_dir, sizeof blob_dir, "%s/blobs", dbdir);
     mkdir(blob_dir, 0700); struct stat st; if (stat(blob_dir, &st) || !S_ISDIR(st.st_mode)) die("serve: cannot use blob directory %s", blob_dir);
 }
+/* ---- read-only file directories: pure serve --files NAME=DIR (a built front end, say).  Before the workers fork, every
+ * regular file under DIR (names starting with '.' skipped) is mapped read-only for the life of the process and hashed,
+ * and (file-ref name path) answers its blob reference: the same 48 bytes as a blob's, so blob-read, blob-find, a
+ * contract's body-blob and an output's out-blob all take it, and the file's content hash is in it (an ETag needs no
+ * more).  path is relative to DIR, without a leading slash; anything not indexed at startup, "../x" included, is "".
+ * Under test and run there are no directories, so file-ref is "" and a test of a file handler uses blob-of. */
+static i64 blob_bytes(const u8 *p, size_t n); static i64 blob_mkref(const u8 *h, u64 n);
+typedef struct { char *k; size_t kn; u8 h[32]; const u8 *p; size_t n; } FsE;
+static FsE *fs_e; static int fs_n, fs_cap; static int *fs_byk, *fs_byh; static u64 fs_mask;
+static u64 fs_hk(const char *k, size_t n) { u64 h = 0x9e3779b97f4a7c15ULL; for (size_t i = 0; i < n; i++) h = fmix(h ^ (u8)k[i]); return h; }
+static void fs_walk(const char *name, const char *root, const char *rel, int depth) {
+    char d[4200]; snprintf(d, sizeof d, "%s%s%s", root, *rel ? "/" : "", rel); DIR *dp = opendir(d); if (!dp) die("--files %s: cannot read %s", name, d);
+    struct dirent *de; while ((de = readdir(dp))) { if (de->d_name[0] == '.') continue;
+        char r[4200], f[8400]; snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", de->d_name); snprintf(f, sizeof f, "%s/%s", root, r); struct stat st; if (stat(f, &st)) continue;
+        if (S_ISDIR(st.st_mode)) { if (depth < 32) fs_walk(name, root, r, depth + 1); continue; } if (!S_ISREG(st.st_mode)) continue;
+        int fd = open(f, O_RDONLY); if (fd < 0) die("--files: cannot open %s", f); size_t n = st.st_size; const u8 *m = (const u8 *)"";
+        if (n) { m = mmap(0, n, PROT_READ, MAP_SHARED, fd, 0); if (m == MAP_FAILED) die("--files: cannot map %s", f); } close(fd);
+        if (fs_n == fs_cap) { fs_cap = fs_cap ? 2 * fs_cap : 256; fs_e = realloc(fs_e, fs_cap * sizeof *fs_e); if (!fs_e) die("oom"); }
+        FsE *e = &fs_e[fs_n++]; e->kn = strlen(name) + 1 + strlen(r); e->k = xmalloc(e->kn + 1); snprintf(e->k, e->kn + 1, "%s/%s", name, r);
+        sha256(m, n, e->h); e->p = m; e->n = n; }
+    closedir(dp);
+}
+static void fs_add(const char *spec) { /* NAME=DIR; call fs_index once all are added */
+    const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || memchr(spec, '/', eq - spec)) die("--files NAME=DIR (NAME without '/')");
+    char nm[64]; memcpy(nm, spec, eq - spec); nm[eq - spec] = 0; struct stat st; if (stat(eq + 1, &st) || !S_ISDIR(st.st_mode)) die("--files %s: %s is not a directory", nm, eq + 1);
+    fs_walk(nm, eq + 1, "", 0);
+}
+static void fs_index(void) { /* two open-addressing tables over the entries: by name/path and by content hash */
+    if (!fs_n) return; u64 sz = 16; while (sz < 2 * (u64)fs_n) sz *= 2; fs_mask = sz - 1; fs_byk = xmalloc(sz * sizeof *fs_byk); fs_byh = xmalloc(sz * sizeof *fs_byh);
+    for (u64 i = 0; i < sz; i++) fs_byk[i] = fs_byh[i] = -1;
+    for (int i = 0; i < fs_n; i++) { u64 j = fs_hk(fs_e[i].k, fs_e[i].kn) & fs_mask; while (fs_byk[j] >= 0) j = (j + 1) & fs_mask; fs_byk[j] = i;
+        u64 h; memcpy(&h, fs_e[i].h, 8); j = h & fs_mask; while (fs_byh[j] >= 0) j = (j + 1) & fs_mask; fs_byh[j] = i; }
+}
+static FsE *fs_by_hash(const u8 *h) { if (!fs_n) return 0; u64 x; memcpy(&x, h, 8); for (u64 j = x & fs_mask; fs_byh[j] >= 0; j = (j + 1) & fs_mask) if (!memcmp(fs_e[fs_byh[j]].h, h, 32)) return &fs_e[fs_byh[j]]; return 0; }
+static i64 file_ref_prim(i64 nm, i64 path) {
+    size_t a = *(i64 *)nm, b = *(i64 *)path; if (!fs_n || a + 1 + b > 8400) return blob_bytes(0, 0); char k[8400]; memcpy(k, (u8 *)nm + 8, a); k[a] = '/'; memcpy(k + a + 1, (u8 *)path + 8, b);
+    for (u64 j = fs_hk(k, a + 1 + b) & fs_mask; fs_byk[j] >= 0; j = (j + 1) & fs_mask) { FsE *e = &fs_e[fs_byk[j]]; if (e->kn == a + 1 + b && !memcmp(e->k, k, e->kn)) return blob_mkref(e->h, e->n); }
+    return blob_bytes(0, 0);
+}
+static i64 file_reft_prim(i64 nm, i64 path) { DB_MARK(DB_FILE_REF); return file_ref_prim(nm, path); }
+/* a reference's slice when it names a --files file: a pointer into a mapping that is never unmapped; else 0 */
+static const u8 *fs_slice(i64 r, size_t *n) {
+    const u8 *rp = (u8 *)r + 8; FsE *e = fs_by_hash(rp); if (!e) return 0; u64 off = rd64(rp + 32), len = rd64(rp + 40);
+    size_t s = off < e->n ? off : e->n; *n = len < e->n - s ? len : e->n - s; return e->p + s;
+}
 /* the bytes behind a hash: a cached read-only mapping under serve (a file never changes once named), else memory */
 static const u8 *blob_get(const u8 *h, size_t *n) {
+    FsE *fe = fs_by_hash(h); if (fe) { *n = fe->n; return fe->p; }
     for (int i = 0; i < blob_nm; i++) if (!memcmp(blob_m[i].h, h, 32)) { *n = blob_m[i].n; return blob_m[i].p ? blob_m[i].p : (const u8 *)""; }
     if (!blob_serving) return 0;
     char p[600]; blob_path(h, p, sizeof p); int fd = open(p, O_RDONLY); if (fd < 0) return 0;

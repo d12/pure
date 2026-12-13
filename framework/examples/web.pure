@@ -39,8 +39,8 @@
 
 ; responses
 ; constant header lines rather than http.text/http.json, so whole-router proofs need not reason about building them
-(def text ((status int) (body bytes)) http.response (new http.response status "content-type: text/plain\r\n" body))
-(def json ((status int) (body bytes)) http.response (new http.response status "content-type: application/json\r\n" body))
+(def text ((status int) (body bytes)) http.response (new http.response status "content-type: text/plain\r\n" body ""))
+(def json ((status int) (body bytes)) http.response (new http.response status "content-type: application/json\r\n" body ""))
 (def not-found ((req http.request)) http.response (text 404 (cat (cat "no route for " (. http.request path req)) "\n")))
 (def is ((req http.request) (m bytes)) (bytes.eq (. http.request method req) m))
 

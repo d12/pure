@@ -1,0 +1,224 @@
+; load: lib/bytes.pure lib/json.pure lib/codec.pure lib/jwt.pure framework/http.pure framework/session.pure
+; Sign in with Google and Sign in with Apple (OpenID Connect), as Crux has them: no passwords, the provider's
+; account picker, back to the page the visitor was on (docs/signin.md).  Load with lib/bytes.pure lib/json.pure
+; lib/codec.pure lib/jwt.pure framework/http.pure framework/session.pure.
+;
+; The flow (both providers):
+;   GET /login/google  -> (oidc.start p redirect-uri return-to entropy now): a 303 to the provider's authorize URL with
+;       a fresh state and nonce, response_type id_token (Apple: "code id_token") and response_mode form_post, and a
+;       signed oidc_state cookie holding the state, provider and return path for 10 minutes.
+;   POST /auth/google/callback (the provider's form_post) -> (oidc.callback q p jwks) verifies, in one request and
+;       with no outgoing call: the cookie's MAC and expiry, the form's state against the cookie's (constant time), the
+;       ID token's signature against the provider's keys (lib/jwt.pure; the JWKS document is cached in the database by
+;       a background job, oidc.due / oidc.keys-req / oidc.after-keys), its issuer, audience (the app's client id),
+;       expiry and nonce (bound to the state by a MAC, so it cannot be replayed into another sign-in).
+;   The answer is (signed-in who return-to) with a sealed oidc.identity, or (failed why).  Only oidc.* definitions
+;   can make an oidc.identity, and only oidc.callback does, after jwt.verify said ok: an app that creates sessions
+;   from an identity (examples/signin.pure) cannot create one without a verified token.
+; The callback is a cross-site POST from the provider, so the state cookie is SameSite=None (it must come back on
+; it) and the app routes the callback before session.check's CSRF rule; the state is what protects it.
+;
+; Apple: the form also carries an authorization code, and on the first sign-in only, the person's name (the `user`
+; field).  Exchanging the code for a refresh token (oidc.apple-token-req, in a job) needs a client secret: an ES256
+; JWT signed with the app's key (oidc.apple-secret over (sign "apple" ...), pure serve --key apple=AuthKey.p8), the
+; key never a value.  The refresh token is what account deletion revokes (oidc.apple-revoke-req), as Apple requires.
+
+(rec oidc.provider (name bytes) (authorize bytes) (issuer bytes) (issuer2 bytes) (client-id bytes) (scope bytes) (response-type bytes) (extra bytes) (keys-path bytes))
+(def oidc.google ((client-id bytes)) oidc.provider
+  (new oidc.provider "google" "https://accounts.google.com/o/oauth2/v2/auth" "https://accounts.google.com" "accounts.google.com" client-id
+    "openid email profile" "id_token" "&prompt=select_account" "/oauth2/v3/certs"))
+(def oidc.apple ((service-id bytes)) oidc.provider
+  (new oidc.provider "apple" "https://appleid.apple.com/auth/authorize" "https://appleid.apple.com" "" service-id
+    "name email" "code id_token" "" "/auth/keys"))
+
+; A verified identity.  Sealed: only oidc.* definitions make or read one.
+(rec oidc.identity (_provider bytes) (_sub bytes) (_email bytes) (_verified int) (_name bytes) (_code bytes))
+(def oidc.provider-of ((i oidc.identity)) bytes (. oidc.identity _provider i))
+(def oidc.sub ((i oidc.identity)) bytes (. oidc.identity _sub i))       ; the provider's stable account id
+(def oidc.email ((i oidc.identity)) bytes (. oidc.identity _email i))
+(def oidc.email-verified ((i oidc.identity)) (. oidc.identity _verified i))
+(def oidc.name ((i oidc.identity)) bytes (. oidc.identity _name i))     ; Apple sends it on the first sign-in only
+(def oidc.code ((i oidc.identity)) bytes (. oidc.identity _code i))     ; Apple's authorization code, "" for Google
+(sum oidc.result (signed-in (who oidc.identity) (return-to bytes)) (failed (why int)))
+; why: 1-9 as jwt.why-name; 10 no or expired state cookie, 11 state mismatch, 12 wrong provider, 13 cancelled at the provider
+(def oidc.why-name (w) bytes (if (== w 10) "no sign-in in progress" (if (== w 11) "state mismatch" (if (== w 12) "wrong provider" (if (== w 13) "cancelled" (jwt.why-name w))))))
+
+; ---- state: a signed cookie (session.encode under the runtime's session key), data = provider "\n" return path
+(def oidc.cookie () bytes "oidc_state")
+(def oidc.ttl () 600000)
+(def oidc.state ((s session)) bytes (bytes.hex (session.id s)))
+(def oidc.nonce ((s session)) bytes (bytes.hex (bytes.slice (mac (session.key) (bytes.concat "oidc nonce " (session.id s))) 0 16)))
+; a return path is a local path: "/..." but not "//host" or "/\host", no CR/LF; anything else is "/"
+(def oidc.safe-path ((p bytes))
+  (and (and (== (bget p 0 0) 47) (not (or (== (bget p 1 0) 47) (== (bget p 1 0) 92))))
+    (and (< (bytes.index-of-byte p 13) 0) (< (bytes.index-of-byte p 10) 0))))
+(def oidc.return-path ((p bytes)) bytes (if (oidc.safe-path p) p "/"))
+(def oidc.cookie-line ((value bytes) max-age) bytes
+  (bytes.cat3 (bytes.cat3 (oidc.cookie) "=" (cookie.clean-value value)) "; Path=/; Max-Age=" (bytes.concat (bytes.format-int (max 0 max-age)) "; HttpOnly; Secure; SameSite=None")))
+(def oidc.q ((name bytes) (v bytes)) bytes (bytes.cat3 (bytes.concat "&" name) "=" (codec.pct-encode v 0)))
+(def oidc.authorize-url ((p oidc.provider) (redirect-uri bytes) (s session)) bytes
+  (bytes.join (arr 9 i
+    (if (== i 0) (bytes.concat (. oidc.provider authorize p) "?client_id=") (if (== i 1) (codec.pct-encode (. oidc.provider client-id p) 0)
+    (if (== i 2) (oidc.q "redirect_uri" redirect-uri) (if (== i 3) (oidc.q "response_type" (. oidc.provider response-type p))
+    (if (== i 4) "&response_mode=form_post" (if (== i 5) (oidc.q "scope" (. oidc.provider scope p))
+    (if (== i 6) (oidc.q "state" (oidc.state s)) (if (== i 7) (oidc.q "nonce" (oidc.nonce s)) (. oidc.provider extra p))))))))))))
+(def oidc.start ((p oidc.provider) (redirect-uri bytes) (return-to bytes) (entropy bytes) now) http.response
+  (let s (session.new entropy (bytes.cat3 (. oidc.provider name p) "\n" (oidc.return-path return-to)) (+ now (oidc.ttl)))
+    (http.with-header (http.with-header (http.with-header (http.respond 303 "") "location" (oidc.authorize-url p redirect-uri s))
+      "set-cookie" (oidc.cookie-line (session.encode (oidc.cookie) s) (/ (oidc.ttl) 1000))) "cache-control" "no-store")))
+; after the callback, whatever it answered: the state is used up
+(def oidc.done ((r http.response)) http.response (http.with-header r "set-cookie" (oidc.cookie-line "" 0)))
+
+; ---- the callback
+(def oidc.bool-claim ((c bytes) (name bytes)) (let at (json.field c 0 name) (if (== (json.kind c at) 4) (bytes.eq (json.str-at c at) "true") (and (== (json.kind c at) 2) (json.bool-at c at 0)))))
+(def oidc.apple-name ((user bytes)) bytes ; {"name":{"firstName":"Ada","lastName":"L"},"email":"..."}, the first time only
+  (if (not (json.valid user)) "" (let n (json.field user 0 "name")
+    (bytes.trim (bytes.cat3 (json.str-at user (json.field user n "firstName")) " " (json.str-at user (json.field user n "lastName")))))))
+(def oidc.identity-of ((p oidc.provider) (c bytes) (form bytes)) oidc.identity
+  (new oidc.identity (. oidc.provider name p) (jwt.claim-str c "sub") (jwt.claim-str c "email") (oidc.bool-claim c "email_verified")
+    (if (bytes.eq (. oidc.provider name p) "apple") (oidc.apple-name (http.form form "user")) (jwt.claim-str c "name"))
+    (http.form form "code")))
+(def oidc.expect ((p oidc.provider) (s session) now) jwt.expect
+  (new jwt.expect (. oidc.provider issuer p) (. oidc.provider issuer2 p) (. oidc.provider client-id p) (oidc.nonce s) now 60))
+; the decision over the state check and the token's verdict; the only place a signed-in result is made
+(def oidc.decide ((p oidc.provider) (f session.found) (state bytes) (cancelled int) (v jwt.verdict) (form bytes)) oidc.result
+  (case session.found f
+    (none () (make oidc.result failed 10))
+    (live (s)
+      (let d (session.data s) (let nl (bytes.index-of-byte d 10)
+        (if cancelled (make oidc.result failed 13)
+          (if (not (bytes.ct-eq state (oidc.state s))) (make oidc.result failed 11)
+            (if (not (bytes.eq (bytes.slice d 0 (max nl 0)) (. oidc.provider name p))) (make oidc.result failed 12)
+              (case jwt.verdict v
+                (bad (w) (make oidc.result failed w))
+                (ok (c) (make oidc.result signed-in (oidc.identity-of p c form) (oidc.return-path (bytes.slice d (+ nl 1) (len d))))))))))))))
+(def oidc.callback ((q http.request) (p oidc.provider) (jwks bytes)) oidc.result
+  (let form (. http.request body q) (let now (. http.request now q)
+    (let f (session.load q (oidc.cookie))
+      (let v (case session.found f (none () (make jwt.verdict bad 10)) (live (s) (jwt.verify jwks (http.form form "id_token") (oidc.expect p s now))))
+        (oidc.decide p f (http.form form "state") (> (len (http.form form "error")) 0) v form))))))
+(def oidc.signed-in ((r oidc.result)) (case oidc.result r (signed-in (w t) 1) (failed (y) 0)))
+(def oidc.needs-keys ((r oidc.result)) (case oidc.result r (signed-in (w t) 0) (failed (y) (== y (jwt.no-key)))))
+
+; ---- the providers' keys: fetched by a background job through these contracts, kept in the database
+;   pure serve ... --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
+(rec oidc.req (method bytes) (path bytes) (query bytes) (body bytes) (content-type bytes) (timeout-ms int))
+(rec oidc.raw (transport int) (status int) (body bytes))
+(sum oidc.keys-out (keys (doc bytes)) (unavailable (status int)) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def oidc.keys-mold ((r oidc.raw)) oidc.keys-out
+  (let b (. oidc.raw body r) (let st (. oidc.raw status r)
+    (if (!= (. oidc.raw transport r) 0) (make oidc.keys-out unreachable (. oidc.raw transport r))
+      (if (and (== st 200) (and (json.valid b) (> (json.length b (json.field b 0 "keys")) 0))) (make oidc.keys-out keys b)
+        (if (or (== st 429) (>= st 500)) (make oidc.keys-out unavailable st) (make oidc.keys-out nonconforming st b)))))))
+(contract oidc.google.keys oidc.req oidc.keys-out oidc.keys-mold)
+(contract oidc.apple.keys oidc.req oidc.keys-out oidc.keys-mold)
+(def oidc.keys-req ((p oidc.provider)) oidc.req (new oidc.req "GET" (. oidc.provider keys-path p) "" "" "" 10000))
+(def oidc.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def oidc.at64 ((s bytes)) (for i 0 8 n 0 (bor (shl n 8) (bget s i 0))))
+(def oidc.kkey ((p oidc.provider)) bytes (bytes.concat "~oidc/k/" (. oidc.provider name p)))
+(def oidc.tkey ((p oidc.provider)) bytes (bytes.concat "~oidc/t/" (. oidc.provider name p))) ; be64 when to fetch next
+(def oidc.fkey ((p oidc.provider)) bytes (bytes.concat "~oidc/f/" (. oidc.provider name p))) ; be64 when last fetched
+(def oidc.keys ((d db) (p oidc.provider)) bytes (db-get d (oidc.kkey p) ""))
+(def oidc.refresh-ms () 3600000) ; Google rotates its keys over weeks and publishes new ones well before use
+(def oidc.retry-ms () 60000)
+(def oidc.due ((d db) (p oidc.provider) now) (<= (oidc.at64 (db-get d (oidc.tkey p) (oidc.be64 0))) now))
+; before the call leaves (the tick's outbox): no other worker starts the same fetch, and a lost call is retried in a minute
+(def oidc.fetching ((d db) (p oidc.provider) now) db (db-put (db-put d (oidc.tkey p) (oidc.be64 (+ now (oidc.retry-ms)))) (oidc.fkey p) (oidc.be64 now)))
+(def oidc.after-keys ((d db) (p oidc.provider) (o oidc.keys-out) now) db
+  (case oidc.keys-out o
+    (keys (doc) (db-put (db-put d (oidc.kkey p) doc) (oidc.tkey p) (oidc.be64 (+ now (oidc.refresh-ms)))))
+    (unavailable (s) d) (unreachable (t) d) (nonconforming (s b) d)))
+; a token named a key we do not have (a rotation): fetch again soon, but not more than once a minute whatever clients send
+(def oidc.refresh-soon ((d db) (p oidc.provider) now) db
+  (let due (max now (+ (oidc.at64 (db-get d (oidc.fkey p) (oidc.be64 0))) (oidc.retry-ms)))
+    (if (< due (oidc.at64 (db-get d (oidc.tkey p) (oidc.be64 0)))) (db-put d (oidc.tkey p) (oidc.be64 due)) d)))
+
+; ---- Apple's client secret, code exchange and revocation (https://developer.apple.com/documentation/sign_in_with_apple)
+(rec oidc.apple-app (team-id bytes) (key-id bytes) (service-id bytes) (redirect-uri bytes))
+; an ES256 JWT, 5 minutes long, signed by the runtime's "apple" key (pure serve --key apple=AuthKey_KEYID.p8)
+(def oidc.apple-secret ((a oidc.apple-app) now) bytes
+  (let t (/ now 1000)
+    (jwt.es256 "apple" (. oidc.apple-app key-id a)
+      (bytes.join (arr 6 i (if (== i 0) (bytes.cat3 "{\"iss\":" (json.quote (. oidc.apple-app team-id a)) ",\"iat\":") (if (== i 1) (bytes.format-int t)
+        (if (== i 2) ",\"exp\":" (if (== i 3) (bytes.format-int (+ t 300)) (if (== i 4) ",\"aud\":\"https://appleid.apple.com\",\"sub\":" (bytes.concat (json.quote (. oidc.apple-app service-id a)) "}")))))))))))
+(sum oidc.token-out (tokens (refresh bytes)) (rejected (error bytes)) (unavailable (status int)) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def oidc.token-mold ((r oidc.raw)) oidc.token-out
+  (let b (. oidc.raw body r) (let st (. oidc.raw status r)
+    (if (!= (. oidc.raw transport r) 0) (make oidc.token-out unreachable (. oidc.raw transport r))
+      (if (and (== st 200) (json.valid b)) (make oidc.token-out tokens (json.get-str b "refresh_token"))
+        (if (and (== st 400) (json.valid b)) (make oidc.token-out rejected (json.get-str b "error"))
+          (if (or (== st 429) (>= st 500)) (make oidc.token-out unavailable st) (make oidc.token-out nonconforming st b))))))))
+(contract oidc.apple.token oidc.req oidc.token-out oidc.token-mold)
+(contract oidc.apple.revoke oidc.req oidc.token-out oidc.token-mold)
+(def oidc.form-req ((path bytes) (body bytes)) oidc.req (new oidc.req "POST" path "" body "application/x-www-form-urlencoded" 15000))
+(def oidc.apple-token-req ((a oidc.apple-app) (code bytes) now) oidc.req
+  (oidc.form-req "/auth/token" (bytes.join (arr 5 i (if (== i 0) (bytes.concat "grant_type=authorization_code&client_id=" (codec.pct-encode (. oidc.apple-app service-id a) 0))
+    (if (== i 1) (oidc.q "client_secret" (oidc.apple-secret a now)) (if (== i 2) (oidc.q "code" code) (if (== i 3) (oidc.q "redirect_uri" (. oidc.apple-app redirect-uri a)) ""))))))))
+(def oidc.apple-revoke-req ((a oidc.apple-app) (refresh bytes) now) oidc.req
+  (oidc.form-req "/auth/revoke" (bytes.join (arr 4 i (if (== i 0) (bytes.concat "client_id=" (codec.pct-encode (. oidc.apple-app service-id a) 0))
+    (if (== i 1) (oidc.q "client_secret" (oidc.apple-secret a now)) (if (== i 2) (oidc.q "token" refresh) "&token_type_hint=refresh_token")))))))
+
+; ---- tests.  The test "providers" sign with the test keys for "google-test" and "apple" (the sign primitive's key
+; derived from the name), so a whole sign-in runs here: start, a token the provider would post, the callback.
+(def oidc.t-google () oidc.provider (oidc.google "client-1.apps.googleusercontent.com"))
+(def oidc.t-jwks () bytes (bytes.cat3 "{\"keys\":[" (jwt.es256-jwk "google-test" "g1") "]}"))
+(def oidc.t-start (now) http.response (oidc.start (oidc.t-google) "https://app.example/auth/google/callback" "/app/gyms/12" (bytes 32 i (+ i 1)) now))
+(def oidc.t-cookie ((r http.response)) bytes ; the cookie a browser would send back
+  (let h (. http.response headers r) (let at (bytes.find h "oidc_state=") (bytes.slice h at (+ at (bytes.index-of-byte (bytes.slice h at (len h)) 59))))))
+(def oidc.t-session () session (case session.found (session.decode (oidc.cookie) (bytes.slice (oidc.t-cookie (oidc.t-start 1000000)) 11 4096) 1000001) (live (s) s) (none () (session.new "" "" 0))))
+(def oidc.t-token ((nonce bytes) exp-s) bytes
+  (jwt.es256 "google-test" "g1" (bytes.join (arr 3 i (if (== i 0) "{\"iss\":\"https://accounts.google.com\",\"aud\":\"client-1.apps.googleusercontent.com\",\"sub\":\"1098\",\"email\":\"ada@example.com\",\"email_verified\":true,\"name\":\"Ada\",\"iat\":1000,\"exp\":"
+    (if (== i 1) (bytes.format-int exp-s) (bytes.concat (bytes.concat ",\"nonce\":" (json.quote nonce)) "}")))))))
+(def oidc.t-post ((cookie bytes) (state bytes) (token bytes) now) http.request
+  (new http.request "POST" "/auth/google/callback" "" (bytes.cat3 "content-type: application/x-www-form-urlencoded\r\ncookie: " cookie "\r\n")
+    (bytes.cat3 (bytes.concat "state=" state) "&id_token=" token) now "" ""))
+(def oidc.t-why ((r oidc.result)) (case oidc.result r (signed-in (w t) 0) (failed (y) y)))
+(test oidc-start-redirects (let r (oidc.t-start 1000000) (let loc (http.header-in (. http.response headers r) "location")
+  (and (and (== (http.status r) 303) (bytes.starts-with loc "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fapp.example%2Fauth%2Fgoogle%2Fcallback"))
+    (and (and (bytes.contains loc "&response_type=id_token&response_mode=form_post&scope=openid%20email%20profile&state=") (bytes.contains loc (bytes.concat "&nonce=" (oidc.nonce (oidc.t-session)))))
+      (bytes.contains (. http.response headers r) "SameSite=None"))))))
+(test oidc-callback-signs-in (let s (oidc.t-session)
+  (case oidc.result (oidc.callback (oidc.t-post (oidc.t-cookie (oidc.t-start 1000000)) (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) (oidc.t-google) (oidc.t-jwks))
+    (signed-in (w t) (and (and (bytes.eq (oidc.sub w) "1098") (bytes.eq (oidc.email w) "ada@example.com")) (and (oidc.email-verified w) (and (bytes.eq t "/app/gyms/12") (bytes.eq (oidc.name w) "Ada")))))
+    (failed (y) 0))))
+(test oidc-callback-refuses (let s (oidc.t-session) (let c (oidc.t-cookie (oidc.t-start 1000000)) (let g (oidc.t-google) (let k (oidc.t-jwks)
+  (and (and (and (== (oidc.t-why (oidc.callback (oidc.t-post "" (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) g k)) 10)       ; no cookie
+              (== (oidc.t-why (oidc.callback (oidc.t-post c "00" (oidc.t-token (oidc.nonce s) 2000) 1500000) g k)) 11))                     ; wrong state
+         (and (== (oidc.t-why (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token "other" 2000) 1500000) g k)) 9)                     ; replayed token
+              (== (oidc.t-why (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 2100000) g k)) 10)))           ; cookie expired
+    (and (and (== (oidc.t-why (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) g "{\"keys\":[]}")) 3)  ; key unknown
+              (oidc.needs-keys (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) g "")))
+         (and (== (oidc.t-why (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) (oidc.apple "client-1.apps.googleusercontent.com") k)) 12)
+              (== (oidc.t-why (oidc.callback (oidc.t-post c (oidc.state s) (oidc.t-token (oidc.nonce s) 2000) 1500000) (oidc.google "client-2") k)) 6)))))))))
+(test oidc-safe-path (and (and (bytes.eq (oidc.return-path "/app") "/app") (bytes.eq (oidc.return-path "//evil.example") "/"))
+  (and (bytes.eq (oidc.return-path "https://evil.example") "/") (bytes.eq (oidc.return-path "/\\evil") "/"))))
+(test oidc-apple-name (bytes.eq (oidc.apple-name "{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"Lovelace\"},\"email\":\"a@b\"}") "Ada Lovelace"))
+(test oidc-keys-cycle (let p (oidc.t-google) (let d0 (oidc.fetching (db-empty) p 1000)
+  (and (and (oidc.due (db-empty) p 0) (not (oidc.due d0 p 1000)))
+    (let d1 (oidc.after-keys d0 p (oidc.keys-mold (new oidc.raw 0 200 (oidc.t-jwks))) 1200)
+      (and (and (bytes.eq (oidc.keys d1 p) (oidc.t-jwks)) (not (oidc.due d1 p 3600000)))
+        (and (oidc.due (oidc.refresh-soon d1 p 1300) p 61000) (not (oidc.due (oidc.refresh-soon d1 p 1300) p 60999)))))))))
+(test oidc-keys-mold (and (and (case oidc.keys-out (oidc.keys-mold (new oidc.raw 0 200 "{\"keys\":[]}")) (nonconforming (s b) 1) (keys (d) 0) (unavailable (s) 0) (unreachable (t) 0))
+    (case oidc.keys-out (oidc.keys-mold (new oidc.raw 1 0 "")) (unreachable (t) (== t 1)) (keys (d) 0) (unavailable (s) 0) (nonconforming (s b) 0)))
+  (case oidc.keys-out (oidc.keys-mold (new oidc.raw 0 503 "")) (unavailable (s) 1) (keys (d) 0) (unreachable (t) 0) (nonconforming (s b) 0))))
+; the client secret verifies under the apple key's public half, with Apple's audience
+(test oidc-apple-secret (let a (new oidc.apple-app "TEAM123456" "KEY1234567" "com.example.web" "https://app.example/auth/apple/callback")
+  (let jwks (bytes.cat3 "{\"keys\":[" (jwt.es256-jwk "apple" "KEY1234567") "]}")
+    (case jwt.verdict (jwt.verify jwks (oidc.apple-secret a 1000000) (new jwt.expect "TEAM123456" "" "https://appleid.apple.com" "" 1000000 0))
+      (ok (c) (and (bytes.eq (jwt.claim-str c "sub") "com.example.web") (== (jwt.claim-int c "exp") 1300))) (bad (w) 0)))))
+(test oidc-apple-token-req (let q (oidc.apple-token-req (new oidc.apple-app "T" "K" "com.example.web" "https://app.example/cb") "c0de" 1000000)
+  (and (and (bytes.eq (. oidc.req path q) "/auth/token") (bytes.starts-with (. oidc.req body q) "grant_type=authorization_code&client_id=com.example.web&client_secret=ey"))
+    (bytes.ends-with (. oidc.req body q) "&code=c0de&redirect_uri=https%3A%2F%2Fapp.example%2Fcb"))))
+
+; ---- proofs, for every provider, cookie, state, verdict and form
+; no identity without a token jwt.verify accepted: a bad verdict always fails, whatever the state and cookie
+(prove oidc-bad-token-never-signs-in ((p oidc.provider) (f session.found) (state bytes) cancelled why (form bytes))
+  (not (oidc.signed-in (oidc.decide p f state cancelled (make jwt.verdict bad why) form))))
+; and none without the sign-in's own state cookie: no cookie (or an expired one) always fails
+(prove oidc-no-cookie-never-signs-in ((p oidc.provider) (state bytes) cancelled (v jwt.verdict) (form bytes))
+  (not (oidc.signed-in (oidc.decide p (make session.found none) state cancelled v form))))
+; a cancelled sign-in at the provider never signs in, even with a valid token in the form
+(prove oidc-cancelled-never-signs-in ((p oidc.provider) (f session.found) (state bytes) (v jwt.verdict) (form bytes))
+  (not (oidc.signed-in (oidc.decide p f state 1 v form))))
+(prove wrong-oidc-good-token-always-signs-in ((p oidc.provider) (f session.found) (state bytes) (c bytes) (form bytes))
+  (oidc.signed-in (oidc.decide p f state 0 (make jwt.verdict ok c) form)))

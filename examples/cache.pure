@@ -15,7 +15,7 @@
 
 (def main ((x http.in)) http.out
   (let r (http.parse x) (let p (. http.request path r)
-    (new http.out (http.render (http.fresh (http.header r "if-none-match") (http.text 200 (bytes.concat (render-cached p 100000) (. card text (card-cached p))))) 0) 0))))
+    (new http.out (http.render (http.fresh (http.header r "if-none-match") (http.text 200 (bytes.concat (render-cached p 100000) (. card text (card-cached p))))) 0) 0 ""))))
 
 (test cache-is-the-function (and (bytes.eq (render-cached "abc" 10) (render "abc" 10)) (bytes.eq (. card text (card-cached "x")) "card:x")))
 (prove cache-same ((s bytes)) (== (. card n (card-cached s)) (. card n (make-card s)))) ; NAME is F, for every argument
