@@ -77,6 +77,7 @@ static void code_for(Def *d, int trc) {
  * copied it in, transitively, and recompile them before production code next runs (prod_sync).
  * A caller whose key is unchanged did not inline sym, so neither did its callers through it, and
  * the walk stops there.  Traced code never inlines, so the edit loop pays only these key checks. */
+static void perfmap(Def *d, int trc);
 static int *dirty, ndirty, capdirty, reinlined;
 static void reinline(int sym) {
     for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]];
@@ -86,10 +87,15 @@ static void reinline(int sym) {
 }
 static void prod_sync(void) {
     for (int i = 0; i < ndirty; i++) { Def *u = defs[dirty[i]];
-        if (u && u->code[0] && !heq(code_key(u, HOST, 0), u->ckey[0])) { code_for(u, 0); slots[0][u->sym] = (u64)u->code[0]; reinlined++; } }
+        if (u && u->code[0] && !heq(code_key(u, HOST, 0), u->ckey[0])) { code_for(u, 0); slots[0][u->sym] = (u64)u->code[0]; perfmap(u, 0); reinlined++; } }
     ndirty = 0;
 }
-static int compile_def(Def *d, int trc) { code_for(d, trc); slots[trc][d->sym] = (u64)d->code[trc]; return d->codelen[trc]; }
+/* PURE_PERFMAP=1: name the generated code for `perf report` (/tmp/perf-PID.map, perf's JIT convention) */
+static void perfmap(Def *d, int trc) {
+    static FILE *f; static int on = -1; if (on < 0) { on = getenv("PURE_PERFMAP") != NULL; if (on) { char p[64]; snprintf(p, sizeof p, "/tmp/perf-%d.map", (int)getpid()); f = fopen(p, "w"); } }
+    if (f && d->code[trc]) { fprintf(f, "%lx %x %s%s\n", (unsigned long)d->code[trc], d->codelen[trc], sym_name[d->sym], trc ? "@t" : ""); fflush(f); }
+}
+static int compile_def(Def *d, int trc) { code_for(d, trc); slots[trc][d->sym] = (u64)d->code[trc]; perfmap(d, trc); return d->codelen[trc]; }
 static void runtime_init(void) {
     for (int t = 0; t < 2; t++) {
         void *p = mmap((void *)(t ? SLOTS_T : SLOTS_P), 8UL * MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
