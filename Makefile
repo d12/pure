@@ -3,7 +3,7 @@ CC       ?= gcc
 CFLAGS   ?= -O2 -w
 A64CC    ?= aarch64-linux-gnu-gcc
 PURE      := build/pure
-SRCS     := src/pure.c src/drivers.c
+SRCS     := $(wildcard src/*.c)
 EXAMPLES := $(wildcard examples/*.pure)
 
 .PHONY: all test prove check arm64 clean

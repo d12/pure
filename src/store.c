@@ -1,0 +1,53 @@
+/* ------------------------------------------------------------ program store */
+static int *all_syms; static int nall, capall;
+static void add_rdep(int callee, int caller) {
+    for (int i = 0; i < nrdeps[callee]; i++) if (rdeps[callee][i] == caller) return;
+    if (nrdeps[callee] == caprdeps[callee]) { caprdeps[callee] = caprdeps[callee] ? caprdeps[callee] * 2 : 4; rdeps[callee] = realloc(rdeps[callee], caprdeps[callee] * sizeof(int)); }
+    rdeps[callee][nrdeps[callee]++] = caller;
+}
+static void del_rdep(int callee, int caller) {
+    for (int i = 0; i < nrdeps[callee]; i++) if (rdeps[callee][i] == caller) { rdeps[callee][i] = rdeps[callee][--nrdeps[callee]]; return; }
+}
+static int reaches(int from, int target, u8 *seen) {
+    if (from == target) return 1; if (seen[from]) return 0; seen[from] = 1; Def *d = defs[from]; if (!d) return 0;
+    for (int i = 0; i < d->ncallees; i++) if (reaches(d->callees[i], target, seen)) return 1;
+    return 0;
+}
+static const char *err;
+static int check_calls(Node *e) {
+    if (e->k == K_CALL) { Def *c = defs[e->a];
+        if (!c) { err = "call to undefined function"; return 0; }
+        if (c->kind != D_FN) { err = "call to a test or proof"; return 0; }
+        if (c->np != e->n) { err = "arity mismatch"; return 0; } }
+    for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
+    return 1;
+}
+static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
+/* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
+static int put_def(Def *d, int check) {
+    Def *old = defs[d->sym];
+    if (check) {
+        defs[d->sym] = d;
+        int ok = check_calls(d->body);
+        if (ok && old && d->kind == D_FN) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_calls(defs[rdeps[d->sym][i]]->body);
+        if (ok && d->kind == D_FN) { static u8 *seen; if (!seen) seen = xmalloc(MAXSYM);
+            for (int i = 0; ok && i < d->ncallees; i++) { memset(seen, 0, nsym); if (reaches(d->callees[i], d->sym, seen)) { ok = 0; err = "recursion is not allowed"; } } }
+        if (!ok) { defs[d->sym] = old; return 0; }
+    }
+    if (old) { for (int i = 0; i < old->ncallees; i++) del_rdep(old->callees[i], d->sym); invalidate_merkle(d->sym); d->prev = old; }
+    else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
+    defs[d->sym] = d; d->mk_state = 0;
+    for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
+    return 1;
+}
+static void load_text(const char *text, size_t n) {
+    rp = text; rend = text + n;
+    for (;;) { skipws(); if (rp >= rend) break; put_def(parse_def(readx()), 0); }
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_calls(d->body)) die("%s: %s", sym_name[d->sym], err); }
+    for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
+}
+static char *read_file(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb"); if (!f) die("cannot open %s", path); fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *s = xmalloc(*n + 1); if (fread(s, 1, *n, f) != *n) die("read"); s[*n] = 0; fclose(f); return s;
+}
+
