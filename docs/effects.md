@@ -44,7 +44,7 @@ Example, from `examples/effects.pure`:
 (contract store.put store.req store.put-out store.put-mold)
 ```
 
-A Gmail send would be another contract. Because a send is not idempotent, its outcome sum separates "certainly not sent" from "may have been sent":
+The Gmail send contract (`lib/gmail.pure`, below) is a send that is not idempotent, so its outcome sum separates "certainly not sent" from "may have been sent". Its first sketch:
 
 ```
 (sum gmail.send-out (sent (id bytes)) (rejected (reason bytes)) (rate-limited) (auth-expired)
@@ -184,10 +184,35 @@ Sandbox Xeon, one worker per server, `build/http_load PORT /docs/a.txt 16 4`, ev
 
 Eight concurrent calls to an object the stand-in answers after 2 s, through one worker with a 2,000 ms `timeout-ms`, all time out together at 2.00 s (504), and a request for another document made meanwhile is answered in 46 ms (a new TLS connection, since the pooled one is busy). `tls-check` measures AES-128-GCM at 590 MB/s and X25519 at 95 µs on the Xeon (46 MB/s and 430 µs under qemu ARM64, which emulates the crypto instructions). A handshake with RSA-2048 verification takes about 2 ms.
 
+## Real services: S3 and Gmail
+
+Two contract libraries in Pure, and a service over both. The runtime does TLS and signing; the libraries do everything that is specific to the service, as ordinary code with tests and proofs.
+
+- **`lib/codec.pure`**: percent-encoding (RFC 3986), base64url, and readers for the shapes the services answer with (`codec.json-str` gets the n-th `"key": "..."`, `codec.xml-text` the text of a tag). They are readers, not validating parsers: a mold that finds no field answers `nonconforming`, so a malformed answer is still an outcome.
+- **`lib/s3.pure`**: `s3.put`, `s3.get` and `s3.delete`, with outcomes by what the program must do: `stored (etag)` / `found (body etag)` / `missing` / `deleted`; `exists` (412, from `s3.create-req`, which sends `If-None-Match: *` so a retried create cannot overwrite a newer write); `throttled` (503 SlowDown, 429); `server-error` (500, 503 ServiceUnavailable); `denied (code)` (403 with S3's error code); `wrong-region` (301, or 400 AuthorizationHeaderMalformed); `no-bucket`; `unreachable (transport)`; `nonconforming`. A 404 that names neither NoSuchKey nor NoSuchBucket is nonconforming. Requests take a path: `s3.path` percent-encodes any key, and `s3.plain-path` is for keys the program checked with `s3.plain-key`, which keeps the flow inside the proof fragment (the encoder loops inside a `bytes` body, which proofs cannot yet see into).
+- **`lib/gmail.pure`**: `gmail.send` (`sent (id)`, `rejected (status reason)`, `rate-limited` (429, or 403 rateLimitExceeded / userRateLimitExceeded), `auth-expired`, `not-sent (transport)` for transport 1, `maybe-sent (transport status)` for transport 2 or 3 or any 5xx, `nonconforming`) and `gmail.list` (`listed (ids (arr bytes)) (next bytes)`, ...). `gmail.message` builds the RFC 5322 text with CR and LF replaced in the recipient and subject, so no argument can add a header such as `Bcc:`.
+- **`examples/receipts.pure`**: `PUT /receipts/NAME` creates the object only if absent and then mails a notification; `GET` and `DELETE` read and remove it; `GET /inbox/WORD` lists sent messages. A send is retried only when it certainly did not leave (`not-sent`, `rate-limited`), never after `maybe-sent`.
+
+Proofs, for every state and every outcome either service can produce (sandbox Xeon; the own solver answers the flow claims, Z3 the mold claims it leaves unknown):
+
+| claim | meaning | time |
+|---|---|---:|
+| `notify-only-after-stored` | mail is sent only after S3 confirmed the receipt is stored | 1 ms |
+| `maybe-sent-never-resent` | a message that may have gone out is never sent again | 0.2 ms |
+| `sends-bounded` | every resend raises the attempt, none happens at attempt 3 or later | 14 ms |
+| `put-never-500`, `send-never-500`, `get-never-500` | no answer from S3 or Gmail makes the service answer 500 | 1–6 ms |
+| `s3-5xx-never-found`, `s3-200-get-found`, `s3-transport-unreachable` | mold properties over every raw response | 0.06–0.8 s |
+| `gmail-5xx-maybe-sent`, `gmail-timeout-maybe-sent`, `gmail-no-response-not-sent` | the send mold keeps "not sent" and "may have been sent" apart for every body | 0.08–1.1 s |
+| `gmail-clean-no-newline` | no byte of a cleaned header value is CR or LF | 1 ms |
+| `wrong-not-sent-is-final` | deliberately false (a certain failure is retried); refuted | 6 ms |
+
+`tests/services.sh` runs the service live against `tests/fakes.py`, HTTPS stand-ins for S3, Gmail and Google's token endpoint behind a private CA (no account or credential is involved). The S3 stand-in checks every SigV4 signature with botocore, an independent implementation, and the payload hash, as S3 does; it answers GETs with chunked bodies and has keys that throttle, time out, reset or answer 418. The run covers create, read, 409 on a second create, a throttle retried, a nonconforming answer logged as a fixture, a reset connection, delete, a Gmail send through a refreshed OAuth token, a listing, a revoked token (202, the receipt stored), and backups shipped to and fetched from the S3 stand-in (`docs/backup.md`). Nothing here has been run against AWS or Google themselves: that needs an account and is the first thing to do with real credentials (TLS interop with the real endpoints was checked only through the sandbox's re-terminating proxy).
+
 ## Limits and next steps
 
 - **Endpoints are IPv4.** They are resolved at startup and again at most once a minute when a new connection is opened (a blocking lookup). The path is the request record's, so a base path prefix is the program's job.
-- **No instance-role credentials yet** (EC2 IMDS); AWS keys come from the environment.
+- **AWS keys** come from the environment or the EC2 instance role (IMDSv2, refreshed before expiry; blocking, a few times a day).
+- **No backoff delay between retries** yet (`delay-ms` is designed): a flow retrying a throttle retries at once.
 - **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable flows or flow-with-database yet** (designed above).
 - **Refuting claims over sum or record parameters with bytes fields** needs the own solver's array support, because Z3 answers `unknown` there.
 - **Only HTTP.** Other protocols (SMTP, a queue) would be the same shape: a request record, a raw record bound by field name, and a mold, with a different transport in the runtime.

@@ -1,0 +1,84 @@
+; load: lib/bytes.pure lib/codec.pure
+; The Gmail API as contracts (docs/effects.md): send a message, list message ids.  Load with
+; lib/bytes.pure and lib/codec.pure.  The runtime speaks TLS and keeps the OAuth 2 token fresh:
+;   pure serve ... --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
+;   (with OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_REFRESH_TOKEN in the environment)
+; Sending is not idempotent, so its outcomes separate "certainly not sent" from "may have been sent":
+; a flow cannot ignore the difference, because every case must handle both.
+(rec gmail.req (method bytes) (path bytes) (query bytes) (body bytes) (content-type bytes) (timeout-ms int))
+(rec gmail.raw (transport int) (status int) (body bytes))
+
+(sum gmail.send-out (sent (id bytes))
+  (rejected (status int) (reason bytes))   ; 400 or 403 other than a rate limit: the message is wrong, resending will not help
+  (rate-limited)                           ; 429, or 403 rateLimitExceeded / userRateLimitExceeded: not sent, retry later
+  (auth-expired)                           ; 401: not sent; the runtime refreshes tokens, so this means the grant was revoked
+  (not-sent (transport int))               ; transport 1: nothing left the machine, safe to retry
+  (maybe-sent (transport int) (status int)) ; transport 2 or 3, or a 5xx: the message may have gone; never blindly resend
+  (nonconforming (status int) (body bytes)))
+(sum gmail.list-out (listed (ids (arr bytes)) (next bytes))
+  (rate-limited) (auth-expired) (failed (status int) (reason bytes)) (unreachable (transport int))
+  (nonconforming (status int) (body bytes)))
+
+; ---- requests.  Header values are cleaned of CR and LF, so no argument can add a header to the message.
+(def gmail.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c))))
+(def gmail.message ((to bytes) (subject bytes) (text bytes)) bytes ; RFC 5322, plain text
+  (bytes.concat (bytes.concat (bytes.concat (bytes.concat (bytes.concat "To: " (gmail.clean to)) "\r\nSubject: ") (gmail.clean subject))
+    "\r\nContent-Type: text/plain; charset=UTF-8\r\nMIME-Version: 1.0\r\n\r\n") text))
+(def gmail.send-req ((to bytes) (subject bytes) (text bytes)) gmail.req
+  (new gmail.req "POST" "/gmail/v1/users/me/messages/send" "" (bytes.concat (bytes.concat "{\"raw\":\"" (codec.b64url (gmail.message to subject text))) "\"}") "application/json" 15000))
+(def gmail.list-req ((q bytes) max (page bytes)) gmail.req
+  (new gmail.req "GET" "/gmail/v1/users/me/messages"
+    (bytes.concat (bytes.concat (bytes.concat "maxResults=" (bytes.format-int max)) (bytes.concat "&q=" (codec.pct-encode q 0)))
+      (if (> (len page) 0) (bytes.concat "&pageToken=" (codec.pct-encode page 0)) ""))
+    "" "" 10000))
+
+; ---- molds.  Google errors are {"error": {"code": N, "message": "...", "errors": [{"reason": "..."}]}}.
+(def gmail.reason ((r gmail.raw)) bytes (codec.json-str (. gmail.raw body r) "reason" 0))
+(def gmail.rate-limit ((r gmail.raw))
+  (or (== (. gmail.raw status r) 429) (and (== (. gmail.raw status r) 403) (or (bytes.eq (gmail.reason r) "rateLimitExceeded") (bytes.eq (gmail.reason r) "userRateLimitExceeded")))))
+(def gmail.send-mold ((r gmail.raw)) gmail.send-out
+  (let s (. gmail.raw status r) (let t (. gmail.raw transport r) (let id (codec.json-str (. gmail.raw body r) "id" 0)
+    (if (== t 1) (make gmail.send-out not-sent 1)
+    (if (!= t 0) (make gmail.send-out maybe-sent t 0)
+    (if (and (== s 200) (> (len id) 0)) (make gmail.send-out sent id)
+    (if (gmail.rate-limit r) (make gmail.send-out rate-limited)
+    (if (== s 401) (make gmail.send-out auth-expired)
+    (if (or (== s 400) (== s 403)) (make gmail.send-out rejected s (codec.json-str (. gmail.raw body r) "message" 0))
+    (if (and (>= s 500) (<= s 599)) (make gmail.send-out maybe-sent 0 s)
+      (make gmail.send-out nonconforming s (. gmail.raw body r)))))))))))))
+(def gmail.list-mold ((r gmail.raw)) gmail.list-out
+  (let s (. gmail.raw status r) (let b (. gmail.raw body r)
+    (if (!= (. gmail.raw transport r) 0) (make gmail.list-out unreachable (. gmail.raw transport r))
+    (if (and (== s 200) (codec.json-has b "resultSizeEstimate"))
+      (make gmail.list-out listed (arr (codec.json-count b "id") i (codec.json-str b "id" i)) (codec.json-str b "nextPageToken" 0))
+    (if (gmail.rate-limit r) (make gmail.list-out rate-limited)
+    (if (== s 401) (make gmail.list-out auth-expired)
+    (if (or (== s 400) (or (== s 403) (and (>= s 500) (<= s 599)))) (make gmail.list-out failed s (gmail.reason r))
+      (make gmail.list-out nonconforming s b)))))))))
+(contract gmail.send gmail.req gmail.send-out gmail.send-mold)
+(contract gmail.list gmail.req gmail.list-out gmail.list-mold)
+
+; ---- tests: responses as the Gmail API sends them
+(def gmail.send-kind ((o gmail.send-out)) (case gmail.send-out o (sent (i) 1) (rejected (s r) 2) (rate-limited () 3) (auth-expired () 4) (not-sent (t) 5) (maybe-sent (t s) 6) (nonconforming (s b) 7)))
+(def gmail.gerr (code (reason bytes)) bytes (bytes.concat (bytes.concat (bytes.concat "{\n  \"error\": {\n    \"code\": " (bytes.format-int code)) ",\n    \"message\": \"Rate Limit Exceeded\",\n    \"errors\": [\n      {\n        \"message\": \"m\",\n        \"domain\": \"usageLimits\",\n        \"reason\": \"") (bytes.concat reason "\"\n      }\n    ]\n  }\n}\n")))
+(test gmail-sent (case gmail.send-out (gmail.send-mold (new gmail.raw 0 200 "{\n  \"id\": \"18c2a1f0e7b3d4c5\",\n  \"threadId\": \"18c2a1f0e7b3d4c5\",\n  \"labelIds\": [\n    \"SENT\"\n  ]\n}\n"))
+  (sent (i) (bytes.eq i "18c2a1f0e7b3d4c5")) (rejected (s r) 0) (rate-limited () 0) (auth-expired () 0) (not-sent (t) 0) (maybe-sent (t s) 0) (nonconforming (s b) 0)))
+(test gmail-200-without-id (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 200 "{}"))) 7))
+(test gmail-rate (and (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 403 (gmail.gerr 403 "userRateLimitExceeded")))) 3) (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 429 (gmail.gerr 429 "rateLimitExceeded")))) 3)))
+(test gmail-rejected (and (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 403 (gmail.gerr 403 "insufficientPermissions")))) 2) (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 400 (gmail.gerr 400 "invalidArgument")))) 2)))
+(test gmail-auth (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 401 (gmail.gerr 401 "authError")))) 4))
+(test gmail-transport (and (== (gmail.send-kind (gmail.send-mold (new gmail.raw 1 0 ""))) 5) (and (== (gmail.send-kind (gmail.send-mold (new gmail.raw 2 0 ""))) 6) (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 503 (gmail.gerr 503 "backendError")))) 6))))
+(test gmail-list (case gmail.list-out (gmail.list-mold (new gmail.raw 0 200 "{\n  \"messages\": [\n    {\n      \"id\": \"m2\",\n      \"threadId\": \"t2\"\n    },\n    {\n      \"id\": \"m1\",\n      \"threadId\": \"t1\"\n    }\n  ],\n  \"nextPageToken\": \"p9\",\n  \"resultSizeEstimate\": 2\n}\n"))
+  (listed (ids n) (and (and (== (len ids) 2) (bytes.eq (get ids 0 "") "m2")) (and (bytes.eq (get ids 1 "") "m1") (bytes.eq n "p9"))))
+  (rate-limited () 0) (auth-expired () 0) (failed (s r) 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test gmail-list-empty (case gmail.list-out (gmail.list-mold (new gmail.raw 0 200 "{\n  \"resultSizeEstimate\": 0\n}\n"))
+  (listed (ids n) (and (== (len ids) 0) (== (len n) 0))) (rate-limited () 0) (auth-expired () 0) (failed (s r) 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test gmail-message (let m (gmail.message "a@example.com\r\nBcc: x@evil.test" "hi" "body")
+  (and (bytes.starts-with m "To: a@example.com  Bcc: x@evil.test\r\nSubject: hi\r\n") (bytes.ends-with m "\r\n\r\nbody"))))
+(test gmail-list-req (bytes.eq (. gmail.req query (gmail.list-req "from:a b" 5 "")) "maxResults=5&q=from%3Aa%20b"))
+
+; ---- proofs: whatever Gmail answers, the outcome keeps "not sent" and "may have been sent" apart
+(prove gmail-no-response-not-sent ((b bytes)) (== (gmail.send-kind (gmail.send-mold (new gmail.raw 1 0 b))) 5))
+(prove gmail-timeout-maybe-sent (t (b bytes)) (or (< t 2) (or (> t 3) (== (gmail.send-kind (gmail.send-mold (new gmail.raw t 0 b))) 6))))
+(prove gmail-5xx-maybe-sent (s (b bytes)) (or (< s 500) (or (> s 599) (== (gmail.send-kind (gmail.send-mold (new gmail.raw 0 s b))) 6))))
+(prove gmail-clean-no-newline ((s bytes) i) (let c (bget (gmail.clean s) i 0) (and (!= c 13) (!= c 10))))

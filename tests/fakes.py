@@ -45,6 +45,8 @@ class H(BaseHTTPRequestHandler):
         f = dict(p.strip().split("=", 1) for p in auth[17:].split(","))
         akid, date, region, service, _ = f["Credential"].split("/")
         if akid != AKID: return self.s3err(403, "InvalidAccessKeyId")
+        tok = self.headers.get("x-amz-security-token")
+        if tok is not None and (tok != ROLE_TOKEN or "x-amz-security-token" not in f["SignedHeaders"]): return self.s3err(403, "InvalidToken")
         if region != REGION: return self.s3err(400, "AuthorizationHeaderMalformed")
         if self.headers.get("x-amz-content-sha256") != hashlib.sha256(b).hexdigest(): return self.s3err(400, "XAmzContentSHA256Mismatch")
         signed = f["SignedHeaders"].split(";")
@@ -60,6 +62,15 @@ class H(BaseHTTPRequestHandler):
         if base.startswith("teapot-"): return self.send(418, b"I'm a teapot")
         if base.startswith("throttle-") and (self.command, key) not in seen:
             seen.add((self.command, key)); return self.s3err(503, "SlowDown")
+        if key == "" and self.command == "GET" and "list-type=2" in u.query:  # ListObjectsV2, two keys a page
+            q = dict(urllib.parse.parse_qsl(u.query)); pre = q.get("prefix", ""); ks = sorted(k for k in objects if k.startswith(pre))
+            start = int(q.get("continuation-token", "0")); page = ks[start:start + 2]; more = start + 2 < len(ks)
+            body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult><Name>b</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><IsTruncated>%s</IsTruncated>%s%s</ListBucketResult>" % (
+                pre, len(page), "true" if more else "false", "<NextContinuationToken>%d</NextContinuationToken>" % (start + 2) if more else "",
+                "".join("<Contents><Key>%s</Key><Size>%d</Size></Contents>" % (k, len(objects[k])) for k in page))
+            return self.send(200, body.encode(), [("Content-Type", "application/xml")])
+        cs = self.headers.get("x-amz-checksum-sha256")
+        if cs and cs != base64.b64encode(hashlib.sha256(b).digest()).decode(): return self.s3err(400, "BadDigest")
         if self.command == "PUT":
             with lock:
                 if self.headers.get("If-None-Match") == "*" and key in objects: return self.s3err(412, "PreconditionFailed")
@@ -82,6 +93,7 @@ class H(BaseHTTPRequestHandler):
     def gerr(self, code, reason, msg):
         self.send(code, json.dumps({"error": {"code": code, "message": msg, "errors": [{"message": msg, "domain": "global", "reason": reason}]}}, indent=2).encode(), [("Content-Type", "application/json; charset=UTF-8")])
     def gmail(self, u, b):
+        if u.path == "/gmail/v1/fake/expire-token": state["token"] = "revoked"; return self.send(200, b"ok")
         if not state["token"] or self.headers.get("Authorization") != "Bearer " + state["token"]: return self.gerr(401, "authError", "Invalid Credentials")
         if u.path == "/gmail/v1/users/me/messages/send" and self.command == "POST":
             try: raw = base64.urlsafe_b64decode(json.loads(b)["raw"]).decode()
@@ -98,10 +110,27 @@ class H(BaseHTTPRequestHandler):
             ids = ["18c%013x" % (i + 1) for i, m in enumerate(mail) if q.get("q", "") in m][::-1][:n]
             out = {"messages": [{"id": i, "threadId": i} for i in ids], "resultSizeEstimate": len(ids)} if ids else {"resultSizeEstimate": 0}
             return self.send(200, json.dumps(out, indent=2).encode(), [("Content-Type", "application/json; charset=UTF-8")], chunked=True)
-        if u.path == "/gmail/v1/fake/expire-token": state["token"] = "expired"; return self.send(200, b"ok")
         return self.gerr(404, "notFound", "Not Found")
 
+class Imds(BaseHTTPRequestHandler):  # EC2 instance metadata (IMDSv2): the instance role's temporary keys
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_PUT(self):
+        ok = self.path == "/latest/api/token" and self.headers.get("x-aws-ec2-metadata-token-ttl-seconds")
+        self.reply(200 if ok else 400, b"imds-session-token" if ok else b"")
+    def do_GET(self):
+        if self.headers.get("x-aws-ec2-metadata-token") != "imds-session-token": return self.reply(401, b"")
+        if self.path == "/latest/meta-data/iam/security-credentials/": return self.reply(200, b"pure-node")
+        if self.path == "/latest/meta-data/iam/security-credentials/pure-node":
+            exp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 6 * 3600))
+            return self.reply(200, json.dumps({"Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": AKID, "SecretAccessKey": SECRET, "Token": ROLE_TOKEN, "Expiration": exp}, indent=2).encode())
+        self.reply(404, b"")
+ROLE_TOKEN = "role-session-token"
+
 port, cert, key = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+if len(sys.argv) > 4: threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", int(sys.argv[4])), Imds).serve_forever, daemon=True).start()
 srv = ThreadingHTTPServer(("127.0.0.1", port), H); srv.daemon_threads = True
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert, key); srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()

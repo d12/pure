@@ -1,0 +1,22 @@
+# Ship new backup files to S3 after each backup (docs/backup.md, "Shipping backups to object storage").
+# Started by pure-backup.service on success; needs /etc/pure/backup.env with PURE_BACKUP_URL, e.g.
+#   PURE_BACKUP_URL=https://my-bucket.s3.us-east-1.amazonaws.com/node-1
+# Keys come from the instance role (IMDSv2); AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in the file override it.
+[Unit]
+Description=Ship Pure backups to S3
+ConditionPathExists=/etc/pure/backup.env
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pure
+Group=pure
+EnvironmentFile=/etc/pure/backup.env
+ExecStart=/usr/local/bin/pure backup ship /var/lib/pure/backups ${PURE_BACKUP_URL}
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/pure/backups
