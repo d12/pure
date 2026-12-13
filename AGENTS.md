@@ -48,7 +48,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
-| `src/table.c` | `(table ...)` (with `(check ...)` validations), `(migration ...)`, `(codec S)` (stable encodings of sums: job kinds) and `(cached NAME F)`: expanded at load into ordinary definitions (record, codec, save/del keeping indexes and checks, lookups, pages, `T.valid`, claims). `docs/tables.md`, `docs/caching.md`. |
+| `src/table.c` | `(table ...)` (with `(check ...)` validations, `(search ...)` text indexes and `(rollup ...)` maintained aggregates), `(migration ...)`, `(codec S)` (stable encodings of sums: job kinds) and `(cached NAME F)`: expanded at load into ordinary definitions (record, codec, save/del keeping indexes and checks, lookups, pages, `T.valid`, claims). `docs/tables.md`, `docs/caching.md`. |
 | `src/memo.c` | `(cached NAME F)` under `pure serve`: NAME's production slot goes to a per-worker cache keyed by the bytes of its int/bytes arguments, CLOCK eviction under `--cache-mb`. `docs/caching.md`. |
 | `src/migrate.c` | Layout stamps and `pure migrate FILES --db DIR [--check]`: runs pending migrations, `T.valid`, one durable commit; `pure serve --db` refuses mismatched layouts. |
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
