@@ -7,6 +7,7 @@
  * assertion with the concrete semantics below, so a bit-blasting bug cannot produce a wrong counterexample.
  * The concrete semantics (sv_ev) are the SMT-LIB ones, which smt.c already maps to ARM64's. */
 #include <setjmp.h>
+#include <pthread.h>
 /* runs inside a stdio cookie callback: exit() would re-enter it while flushing smt.c's stream, so leave with _exit */
 static void sv_die(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); fflush(stdout); _exit(1); }
 
@@ -374,6 +375,7 @@ static void sv_ag_reset(void) {
     sv_ag_l[0] = sv_ag_r[0] = -1; if (!sv_ag_ht) { sv_ag_htcap = 1 << 17; sv_ag_ht = xmalloc(sv_ag_htcap * sizeof(int)); } memset(sv_ag_ht, 0, sv_ag_htcap * sizeof(int));
 }
 static int sv_ag_new(int l, int r) {
+    if (sv_ag_n >= 1 << 23) sv_fail("AIG limit (8M nodes)"); /* a query this size would take gigabytes in the SAT core; the next query rebuilds the AIG */
     if (sv_ag_n == sv_ag_cap) { sv_ag_cap *= 2; sv_ag_l = realloc(sv_ag_l, sv_ag_cap * sizeof(int)); sv_ag_r = realloc(sv_ag_r, sv_ag_cap * sizeof(int)); }
     sv_ag_l[sv_ag_n] = l; sv_ag_r[sv_ag_n] = r; return sv_ag_n++;
 }
@@ -851,8 +853,19 @@ static void sv_run(SV *x, const char *txt, size_t len) {
         memcpy(sv_model, sv_keep, (sv_nsvars + 1) * sizeof(u64)); free(sv_keep); free(zb.p);
     }
 }
+static void sv_write_go(void);
+/* The solver's walks (reading nested lets, bit-blasting, closure) recurse along term depth, and a JSON handler's terms
+ * nest hundreds of thousands deep: they run on a thread with a 1 GB stack, reserved once (pages are touched only as used). */
+static void *sv_write_th(void *a) { (void)a; sv_write_go(); return 0; }
 static ssize_t sv_write(void *ck, const char *p, size_t n) {
     (void)ck; bput(&sv_in, p, n);
+    static void *stk; static size_t ssz = (size_t)1 << 30;
+    if (!stk) { stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) stk = 0; }
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+    if (stk && !pthread_attr_setstack(&at, stk, ssz) && !pthread_create(&th, &at, sv_write_th, 0)) pthread_join(th, 0); else sv_write_go();
+    pthread_attr_destroy(&at); return n;
+}
+static void sv_write_go(void) {
     size_t i = 0, start = 0; int d = 0;
     while (i < sv_in.n) {
         char ch = sv_in.p[i];
@@ -864,7 +877,7 @@ static ssize_t sv_write(void *ck, const char *p, size_t n) {
         } else if (!d && isspace((u8)ch)) start = i + 1;
         i++;
     }
-    memmove(sv_in.p, sv_in.p + start, sv_in.n - start); sv_in.n -= start; return n;
+    memmove(sv_in.p, sv_in.p + start, sv_in.n - start); sv_in.n -= start;
 }
 static ssize_t sv_readf(void *ck, char *p, size_t n) {
     (void)ck; size_t k = sv_out.n - sv_outpos; if (k > n) k = n;

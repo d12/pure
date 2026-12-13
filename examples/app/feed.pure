@@ -448,21 +448,55 @@
 
 ; ---- proofs
 ; sessions: a stored session names its user until it expires (unless the hash is already taken, which a fresh
-; 128-bit token's is not), and ending it ends it. Bounded since sessions became a table: each step is proved for
-; every length by the generated token.* claims (save-finds-by-hash, codec-*, stays-inside), but Z3 often times out
-; on the composition; function summaries (gap 1) would make them whole. "Storing one session never changes what
-; another token resolves to", proved over raw keys, needs token.valid's invariants as hypotheses and is out of
+; 128-bit token's is not), and ending it ends it.  The roundtrip is proved for every length (the own solver, since
+; prefix-sum loops stopped being unrolled); the logout claim is still bounded.  "Storing one session never changes
+; what another token resolves to", proved over raw keys, needs token.valid's invariants as hypotheses and is out of
 ; reach for now; app-logout checks it on the test world.
-(prove bounded-app-session-roundtrip ((d db) (th bytes) uid exp now)
+(prove app-session-roundtrip ((d db) (th bytes) uid exp now)
   (or (token.has-by-hash d th) (== (session-user (put-session d uid th exp) th now) (if (< now exp) uid -1))))
 (prove bounded-app-logout-ends-session ((d db) (th bytes) now) (or (< now 0) (== (session-user (drop-session d th) th now) -1))) ; now: ms since 1970
 ; the gate: a private route with no live session is answered 401 before any handler runs
 (prove app-gate-private ((d db) (x aroute)) (== (gate d (make route priv x) -1) 401))
-; routing: no request other than POST to /signup, /login, /join and /signin reaches a public handler unless it is a GET
-(prove app-only-gets-are-public ((r req))
+; routing: no request other than POST to /signup, /login, /join and /signin reaches a public handler unless it is a GET.
+; A summary: proved once against classify's body, then every other proof sees classify only through it.
+(summary app-only-gets-are-public classify ((r req)) rt
   (or (or (bytes.eq (. req method r) "GET") (or (or (bytes.eq (. req path r) "/signup") (bytes.eq (. req path r) "/login"))
                                              (or (bytes.eq (. req path r) "/join") (bytes.eq (. req path r) "/signin"))))
-    (case route (classify r) (pub (x) 0) (priv (x) 1) (missing () 1) (bad-method () 1))))
+    (case route rt (pub (x) 0) (priv (x) 1) (missing () 1) (bad-method () 1))))
+; request parameters as opaque values: no status claim depends on how a body is parsed, only on what validation decides
+(summary app-param-opaque param ((r req) (name bytes)) v 1)
+; every handler answers 2xx-4xx.  Each summary is proved once against its handler's body; the routers' summaries are then
+; proved from the handlers' summaries alone, and the whole-app claims below from the routers' (no claim re-reads a handler).
+(def ok-status ((o res)) (let s (http.status (. res http o)) (and (>= s 200) (< s 500))))
+(summary app-signup-status signup ((d db) (r req)) o (ok-status o))
+(summary app-login-status login ((d db) (r req)) o (ok-status o))
+(summary app-user-posts-status user-posts ((d db) (n bytes) (r req)) o (ok-status o))
+(summary app-show-post-status show-post ((d db) id) o (ok-status o))
+(summary app-home-status home ((d db) (r req) (a session.auth) s (m bytes)) o (or (ok-status o) (or (< s 200) (>= s 500))))
+(summary app-web-session-status web-session ((o0 res) (r req)) o (or (ok-status o) (not (ok-status o0))))
+(summary app-logout-status logout ((d db) (r req) (a session.auth)) o (ok-status o))
+(summary app-me-status me ((d db) uid) o (ok-status o))
+(summary app-create-post-status create-post ((d db) uid (r req)) o (ok-status o))
+(summary app-follow-status follow ((d db) uid (n bytes)) o (ok-status o))
+(summary app-unfollow-status unfollow ((d db) uid (n bytes)) o (ok-status o))
+(summary app-feed-status feed ((d db) uid (r req)) o (ok-status o))
+(summary app-web-post-status web-post ((d db) uid (r req) (a session.auth)) o (ok-status o))
+(summary app-web-logout-status web-logout ((d db) (r req) (a session.auth)) o (ok-status o))
+(summary app-pub-status run-pub ((d db) (x proute) (r req) (a session.auth)) o (ok-status o))
+(summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (ok-status o))
+; whatever the session check decided: a request that routes to a private handler without a live session is answered 401
+(summary app-private-routes-need-a-session respond ((d db) (r req) (a session.auth)) o
+  (and (ok-status o) (case route (classify r) (priv (x) (or (>= (auth d r a) 0) (== (http.status (. res http o)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1))))
+; through the whole handler: a private route with no credentials at all (no bearer token, no cookie) is never served
+(prove app-private-needs-credentials ((d db) (r req))
+  (or (or (> (len (. req authorization r)) 0) (> (len (. req cookie r)) 0))
+    (case route (classify r) (priv (x) (let s (http.status (. res http (handle d r))) (or (== s 401) (or (== s 403) (== s 400))))) (pub (x) 1) (missing () 1) (bad-method () 1))))
+; and every response of the app is 2xx-4xx
+(prove app-no-5xx ((d db) (r req)) (ok-status (handle d r)))
+; non-interference: the public profile is the same, byte for byte, whatever a user's email is
+(prove app-profile-ignores-email ((d db) (n bytes) id (e1 bytes) (e2 bytes) k)
+  (let a (. res http (profile (email-put d id e1) n)) (let b (. res http (profile (email-put d id e2) n))
+    (and (== (http.status a) (http.status b)) (and (== (len (http.body a)) (len (http.body b))) (== (bget (http.body a) k 0) (bget (http.body b) k 0)))))))
 ; deleting a post someone else wrote changes no key of the database
 (prove bounded-app-delete-others-noop ((d db) uid pid (k bytes))
   (or (== (. post author (post.get d pid)) uid) (bytes.eq (db-get (after (delete-post d uid pid)) k "?") (db-get d k "?"))))
