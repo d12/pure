@@ -664,13 +664,14 @@ static void sv_def_clause(int *L, int n) {
     if (!k) sv_die("own solver: definitional clauses unsatisfiable");
     if (k == 1) sv_enq(L[0], -1); else sv_clause_new(L, k, 0, 0);
 }
-static const char *sv_check_sat_go(void) {
-    double t0 = now(), budget = sv_timeout > 0 && sv_timeout < sv_budget ? sv_timeout : sv_budget; sv_late = 0;
-    int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) return "unknown"; root = sv_tand(root, sv_sasrt[i]); }
-    if ((root = sv_th_close(root)) < 0) return "unknown"; /* arrays and datatypes -> pure bit-vector constraints */
+
+static const char *sv_check_sat_once(void) {
+    sv_retry = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < sv_budget ? sv_timeout : sv_budget; sv_late = 0;
+    int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) { if (sv_stats) fprintf(stderr, "own solver: an assertion is outside the fragment\n"); return "unknown"; } root = sv_tand(root, sv_sasrt[i]); }
+    if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
     root = sv_th_shrink(root); /* order-only values -> a few bits */
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
-    if (TC(root)) return sv_tm[root].v ? "sat" : "unsat";
+    if (TC(root)) { if (sv_tm[root].v && sv_th_incomplete) { sv_retry = 1; return "unknown"; } return sv_tm[root].v ? "sat" : "unsat"; }
     if (sv_simulate(root) && (sv_th_model_fix(), sv_th_model_ok())) { /* a hit resting on an array equality goes to the SAT core */
         sv_sim_sat++; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat by simulation in %.3f ms\n", sv_ntm, (now() - t0) * 1e3); return "sat"; }
     sv_nq++;
@@ -708,15 +709,23 @@ static const char *sv_check_sat_go(void) {
         sv_model[v] = x; }
     sv_backtrack(0);
     if (res == 10) return "unsat";
-    if (res == 0) { sv_late = budget < sv_budget; return "unknown"; }
+    if (res == 0) { sv_late = budget < sv_budget; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
-    if (!sv_th_model_ok()) return "unknown";
+    if (!sv_th_model_ok()) { sv_retry = 1; return "unknown"; }
     return "sat";
+}
+/* Extensionality is instantiated lazily: first with witnesses only (cheap, and enough for most unsat answers), then,
+ * if the answer rests on an array equality the model cannot back, again with one and two rounds of instances. */
+static const char *sv_check_sat_go(void) {
+    static int maxr = -1; if (maxr < 0) { const char *v = getenv("PURE_SOLVER_EXT_ROUNDS"); maxr = v ? atoi(v) : 2; }
+    const char *r = "unknown";
+    for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; }
+    return r;
 }
 /* beta reduction and the theory closure can blow up: past 4M new terms (128 MB, plus the hash table) the query answers unknown, so auto asks Z3 instead of running out of memory */
 static const char *sv_check_sat(void) {
-    sv_tmlim = sv_ntm + (4 << 20); if (setjmp(sv_jb)) { sv_tmlim = 0x7fffffff; return "unknown"; }
+    sv_tmlim = sv_ntm + (4 << 20); if (setjmp(sv_jb)) { sv_tmlim = 0x7fffffff; if (sv_stats) fprintf(stderr, "own solver: unknown: %s (closure: %d reads, %d array equalities, %d constraints)\n", sv_err, sv_ninrd, sv_ninae, sv_nextra); return "unknown"; }
     const char *r = sv_check_sat_go(); sv_tmlim = 0x7fffffff; return r;
 }
 static void sv_value(Buf *o, u64 v, int w) {
@@ -753,12 +762,25 @@ static void sv_cmd(SV *x, Buf *o) {
             sv_fn_npar = 0; sv_nlet = 0;
             for (int i = 0; i < f.np; i++) { SV *p = x->kid[2]->kid[i]; if (p->n != 2) sv_fail("bad parameter"); sv_fn_par_sym[i] = p->kid[0]->sym; f.pw[i] = sv_fn_parw[i] = sv_sort(p->kid[1]); sv_fn_npar++; }
             f.w = sv_sort(x->kid[3]); f.body = sv_term(x->kid[4]); if (sv_tsort(f.body) != f.w) sv_fail("sort mismatch");
-        } else f.bad = 1; /* outside the fragment: any query that uses it answers unknown */
+        } else { f.bad = 1; if (sv_stats) fprintf(stderr, "own solver: define-fun %s outside the fragment: %s\n", sv_name[x->kid[1]->sym], sv_err); } /* outside the fragment: any query that uses it answers unknown */
         sv_fn_npar = 0; sv_nlet = 0;
         sv_sfun = realloc(sv_sfun, (sv_nsfun + 1) * sizeof(SvSFun)); sv_sfun[sv_nsfun] = f; sv_bind(x->kid[1]->sym, -(++sv_nsfun)); return;
     }
+    if (!strcmp(c, "assert") && x->n == 2 && x->kid[1]->n == 3 && x->kid[1]->kid[0]->n < 0 && !strcmp(sv_name[x->kid[1]->kid[0]->sym], "forall")) {
+        /* (forall ((x S)) body): an axiom, instantiated at check-sat on every index of sort S read from a free array in the
+         * query's cone (smt.c emits these only for proved function summaries, one tuple sort per function).  Each instance
+         * is a consequence of the axiom, so "unsat" stays sound; a form we cannot read is dropped, which only weakens. */
+        SV *q = x->kid[1]; sv_nlet = 0;
+        if (q->kid[1]->n == 1 && q->kid[1]->kid[0]->n == 2 && !setjmp(sv_jb)) {
+            SV *p = q->kid[1]->kid[0], *body = q->kid[2];
+            if (body->n >= 2 && body->kid[0]->n < 0 && !strcmp(sv_name[body->kid[0]->sym], "!")) body = body->kid[1];
+            int is = sv_sort(p->kid[1]), id = sv_nbound++, bt = sv_traw(O_BOUND, sv_tw(is), -1, -1, -1, sv_tv(is) | (u32)id);
+            sv_let_sym[0] = p->kid[0]->sym; sv_let_t[0] = bt; sv_nlet = 1; int t = sv_term(body); sv_nlet = 0;
+            if (!sv_tm[t].w) { sv_ax = realloc(sv_ax, (sv_nax + 1) * 3 * sizeof(int)); sv_ax[3 * sv_nax] = id; sv_ax[3 * sv_nax + 1] = is; sv_ax[3 * sv_nax + 2] = t; sv_nax++; } }
+        sv_nlet = 0; return;
+    }
     if (!strcmp(c, "assert")) {
-        static int t; t = -1; sv_nlet = 0; if (!setjmp(sv_jb) && x->n == 2) { t = sv_term(x->kid[1]); if (sv_tm[t].w) t = -1; }
+        static int t; t = -1; sv_nlet = 0; if (!setjmp(sv_jb) && x->n == 2) { t = sv_term(x->kid[1]); if (sv_tm[t].w) t = -1; } else if (sv_stats) fprintf(stderr, "own solver: assert outside the fragment: %s\n", sv_err);
         if (sv_nsasrt == sv_capasrt) { sv_capasrt = 2 * sv_capasrt + 64; sv_sasrt = realloc(sv_sasrt, sv_capasrt * sizeof(int)); }
         sv_sasrt[sv_nsasrt++] = t; sv_nlet = 0; return;
     }
