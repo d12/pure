@@ -1,6 +1,7 @@
 # One backup of the live database (docs/backup.md).  Reads the database only: it never blocks a commit.
 [Unit]
 Description=Pure database backup
+OnSuccess=pure-backup-ship.service
 After=pure.service
 RequiresMountsFor=/var/lib/pure
 
