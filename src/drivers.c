@@ -31,8 +31,8 @@ int main(int argc, char **argv) {
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
-        z3_start(); int bad = 0;
-        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE) continue;
+        z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */
+        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && strncmp(sym_name[d->sym], only, strlen(only)))) continue;
             char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
             printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }

@@ -4,11 +4,14 @@
  * what a request carries: R's bytes fields `method`, `path`, `query` and `body` get those parts
  * of the request, and any other bytes field gets the header of that name (case-insensitive, so
  * (host bytes) is Host:, (content-type bytes) is Content-Type:), empty when absent. Int fields
- * are 0. From S the server reads `status` (int), `body` (bytes) and every other bytes field as a
+ * are 0, except (now int): wall-clock milliseconds since the epoch, and (entropy bytes) is 32 bytes from
+ * getentropy, never a header.  Both are inputs, so the handler stays a pure function of its request and a
+ * write that reruns after a race sees the same values.  From S the server reads `status` (int), `body` (bytes) and every other bytes field as a
  * response header of that name when non-empty. Requests are values built in the arena, the
  * arena is reset before each one, and nothing outlives a request but the bytes written back, so
  * a handler test calling (handle (new request ...)) runs exactly the code a live request does. */
 #include <sys/socket.h>
+#include <sys/random.h> /* getentropy, on Linux and macOS */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <fcntl.h>
@@ -156,12 +159,14 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
             else if (!strcmp(f, "path")) v = mkbytes(tgt, pn);
             else if (!strcmp(f, "query")) v = q ? mkbytes(q + 1, tn - pn - 1) : mkbytes("", 0);
             else if (!strcmp(f, "body")) v = mkbytes(body, bn);
+            else if (!strcmp(f, "entropy")) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); v = mkbytes((const char *)r, 32); }
             else { v = 0; for (const char *l = hdr, *e = hdr + hl; l < e && !v;) {
                     const char *nl = memchr(l, '\n', e - l); if (!nl) nl = e; const char *co = memchr(l, ':', nl - l);
                     if (co && hname_eq(l, co - l, f)) { const char *s = co + 1, *t = nl; while (s < t && (*s == ' ' || *s == '\t')) s++; while (t > s && (t[-1] == '\r' || t[-1] == ' ')) t--; v = mkbytes(s, t - s); }
                     l = nl + 1; }
                 if (!v) v = mkbytes("", 0); }
         }
+        else if (srv_req->fty[i] == T_INT && !strcmp(f, "now")) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); v = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
         ((i64 *)rq)[1 + i] = v;
     }
     i64 rs; int sig;
