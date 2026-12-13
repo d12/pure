@@ -43,7 +43,8 @@ aarch64-linux-gnu-objdump -D -b binary -m aarch64 /tmp/pure_a64.bin
 # ARM64 under emulation (apt-get install qemu-user gcc-aarch64-linux-gnu)
 make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure
 
-# Standalone static ARM64 Linux executable (no libc): runs FN on argv ints, prints the result
+# Standalone ARM64 executable: runs FN on argv ints, prints the result. The host's format by default:
+# static ELF on Linux, ad-hoc signed Mach-O on macOS (--target linux|macos to choose)
 build/pure build examples/basics.pure count-primes -o build/count-primes
 qemu-aarch64 build/count-primes 200000           # 17984; runs natively on Graviton
 make blake3-check                                  # src/blake3.c against the official test vectors
@@ -53,7 +54,7 @@ build/pure serve examples/web.pure handle --port 8080 [--workers N]
 curl localhost:8080/users/42                       # {"id":42,"name":"user-42"}
 ```
 
-On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. The macOS path has been type-checked against stub Darwin declarations (`clang --target=aarch64-linux-gnu -D__APPLE__`) but not yet compiled with the real SDK or run on an M2.
+On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. Every other OS difference is in `src/os.c`: kqueue for epoll, `F_FULLFSYNC` for `fdatasync` (on macOS `fsync` stops at the drive's cache), no `fallocate` (the log appends), one listening socket shared by the `serve` workers (BSD `SO_REUSEPORT` does not balance). The whole tree, including the `tests/*-check.c` drivers, compiles and links against the real Darwin headers and libSystem with `zig cc -target aarch64-macos` (`make macos`), but has not yet run on an M2: `docs/macos.md` and `tests/macos-smoke.sh` are the confirmation steps.
 
 ### The edit loop (`pure session`)
 
@@ -75,7 +76,7 @@ A stale or diverged symbol table can only cost hits, never correctness: the key 
 
 ### Native executables (`pure build`)
 
-`src/elf.c` writes a static ARM64 Linux ELF with no libc, loader or section headers: a 64-byte ELF header, two program headers, then code. The code is FN's static call closure, compiled by the same `codegen()` as the JIT in production mode, so what tests ran is byte-for-byte what ships. Calls still go through the slot table: the second segment is a zero-fill RW mapping at `SLOTS_P`, and `_start` fills each used slot with an `adr`-computed address, so the file needs no relocations. `_start` parses argv as decimal i64s (missing ones are 0), calls FN, writes the result and a newline with `write`, and exits 0 via `exit`. The output is identical whether built on x86-64 or ARM64.
+`src/elf.c` writes a static ARM64 Linux ELF with no libc, loader or section headers: a 64-byte ELF header, two program headers, then code. The code is FN's static call closure, compiled by the same `codegen()` as the JIT in production mode, so what tests ran is byte-for-byte what ships. Calls still go through the slot table: the second segment is a zero-fill RW mapping at `SLOTS_P`, and `_start` fills each used slot with an `adr`-computed address, so the file needs no relocations. `_start` parses argv as decimal i64s (missing ones are 0), calls FN, writes the result and a newline with `write`, and exits 0 via `exit`. The output is identical whether built on x86-64 or ARM64. On macOS (`--target macos`, the default there) `src/macho.c` wraps the same code in a Mach-O: the kernel runs no static executable, so it names dyld and libSystem but imports and binds nothing; the entry is `LC_MAIN`, so `main` saves the callee-saved registers, maps the slot table and arena at their fixed addresses with the `mmap` system call (`svc #0x80`; segments would slide with the PIE image), and returns 0 to dyld. Apple silicon runs no unsigned code, so the file carries an ad-hoc signature (a CodeDirectory of SHA-256 hashes of 16 KB pages, SHA-256 in-tree): for a zig-linked binary it reproduces ld64's signature byte for byte. A Mach-O of `send-points` is 16.6 KB, most of it the 16 KB page padding of `__TEXT`. Not yet run on a Mac.
 
 ### The web layer (`pure serve`)
 
@@ -395,8 +396,8 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
    - *Scale mode* and *speed*: done, in `bench/` (see Benchmarks above), and the codegen weaknesses they showed are fixed, including inlining (production code), loop strength reduction, unchecked reads in counted loops and constant division: Pure is within 1.1× of gcc -O2 on four of five kernels. Next: rerun on Graviton and the M2, then the remaining weaknesses listed there (vectorisation, tuning the inlining limits, variable division).
 2. **Proof-driven early cutoff**: done, with a cost model and verdicts cached by the pair of Merkle hashes (see "Making proofs pay"). Next: run proofs in the background while the selected tests run, cancelling the reruns they make redundant (then a proof only has to beat the slowest test, not the sum); predict a proof's cost from the size of its new closure rather than the session median; and relational loop invariants, so refactorings of loops are proved by rewriting too.
 3. **A persistent code cache on disk**: done (`src/pack.c`). Parsing is 2.3× faster (see "Making proofs pay"). Next: persist the parsed definition store too, so a warm start skips re-reading the source (still the dominant start-up cost, with BLAKE3 of every shallow hash its largest part), and compact the pack (it only grows).
-4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
-5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
+4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`), and the Mach-O counterpart with an ad-hoc code signature (`src/macho.c`). Still to do: running the ELF on real Graviton and the Mach-O on the M2.
+5. **macOS support**: written and cross-compiled against the real Darwin headers (`make macos`): the `MAP_JIT` JIT, kqueue serving, `F_FULLFSYNC` durability, Mach-O builds. Needs one run of `tests/macos-smoke.sh` on the M2 (`docs/macos.md`).
 6. **Data types beyond i64:**
    - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Standard library: done (`lib/`, above). Next: richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n));
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
@@ -415,4 +416,4 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
 - **Array-building folds are O(n²).** `(for ... acc (arr ...))` copies the accumulator on every step until in-place update of uniquely owned blocks lands.
 - **`pure build` takes int arguments and prints an int result.** Functions inside may allocate: the ELF maps a 1 GB zero-fill arena segment after the control page at `ARENA`, and exhaustion kills the process with SIGTRAP.
 - **Z3 is no longer needed by any claim in the repository**; it stays as the `auto` fallback for queries the own solver leaves `unknown` (some random nested-division claims it finds counterexamples to in 0.1–1.5 s) and as the `check` oracle.
-- **ARM64 has only been tested under qemu,** not on real Graviton or M2 hardware.
+- **ARM64 has only been tested under qemu,** not on real Graviton or M2 hardware; the macOS build has been compiled and linked (zig cc, real Darwin headers) but not run.

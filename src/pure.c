@@ -41,6 +41,7 @@
 
 /* Unity build: each section is its own file so parallel work rarely collides; order matters. */
 #include "base.c"
+#include "os.c"
 #include "blake3.c"
 #include "ast.c"
 #include "types.c"
@@ -56,6 +57,7 @@
 #include "dbstore.c"
 #include "backup.c"
 #include "elf.c"
+#include "macho.c"
 /* ------------------------------------------------------------ drivers */
 static int compile_all(int trc, double *secs) {
     double t0 = now(); int bytes = 0;
