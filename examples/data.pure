@@ -36,10 +36,13 @@
 (prove upper-idempotent ((s bytes) i) (== (bget (upper (upper s)) i 0) (bget (upper s) i 0)))
 (prove wrong-upper-first ((s bytes)) (== (bget (upper s) 0 0) (bget s 0 0)))
 
-; Loops whose bound is a length: the first 8 iterations are exact, the rest is a free oracle value.
-; Claims that need induction come out "bounded" (proved for every block of length <= 8); every
-; counterexample is confirmed by running the compiled claim on it.
-(prove bounded-count-le-len ((s bytes) c) (and (>= (count-byte s c) 0) (<= (count-byte s c) (len s))))
+; Loops whose bound is a length: the first 8 iterations are exact, the rest is a free oracle value
+; bounded by the loop's inferred inductive invariants, so these are proofs for every length.
+(def sum-bytes ((s bytes)) (for i 0 (len s) t 0 (+ t (bget s i 0))))
+(prove sum-bytes-le-255-len ((s bytes)) (and (>= (sum-bytes s) 0) (<= (sum-bytes s) (* 255 (len s)))))
+(prove count-le-len ((s bytes) c) (and (>= (count-byte s c) 0) (<= (count-byte s c) (len s))))
+; Claims that need an invariant relating elements come out "bounded" (proved for every block of
+; length <= 8); every counterexample is confirmed by running the compiled claim on it.
 (prove bounded-upper-has-no-lower-a ((s bytes)) (== (count-byte (upper s) 97) 0))
 (prove bounded-eq-refl ((s bytes)) (bytes-eq s s))
 (prove wrong-upper-identity ((s bytes)) (bytes-eq (upper s) s))
