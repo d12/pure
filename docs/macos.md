@@ -1,6 +1,6 @@
 # Pure on macOS (Apple silicon)
 
-macOS on arm64 is the developer target (M2 Pro). Everything below was written and checked without a Mac. Each part compiles and links against the real Darwin headers and libSystem, and the parts that can be checked elsewhere have been. None of it has run on macOS yet. The last section is the one-session confirmation to run on the M2.
+macOS on arm64 is the developer target (M2 Pro). Everything below was written and checked without a Mac. Each part compiles and links against the real Darwin headers and libSystem, and the parts that can be checked elsewhere have been. It was then confirmed on Nat's M2 (macOS 26, Apple clang 21) on 2026-12-13: every step of `tests/macos-smoke.sh` passes (results below). The last section is the confirmation to re-run after changes.
 
 ## What differs from Linux
 
@@ -66,4 +66,17 @@ The script prints `PASS`/`FAIL` per step and exits with the number of failures. 
 | The built executable dies with `Trace/BPT trap` before printing | its `mmap` of the tables returned another address | the same as the first row, for the built program |
 | db checks are slow | `F_FULLFSYNC` costs milliseconds per commit on Apple SSDs, where Linux `fdatasync` costs about 40 µs | Expected: this is real durability. Measure and record it in `docs/db.md`. |
 
-When everything passes, record the result (the machine, macOS version and timings) in `docs/design.md` under the known limits and the roadmap, and delete "not yet run" from this file.
+## Results on the M2 (2026-12-13, macOS 26, Apple clang 21.0)
+
+All 26 steps pass, after two fixes from the first run:
+- The first run failed with `mmap slots` everywhere: something on macOS 26 occupies `0x10_0000_0000`, and `mmap` without `MAP_FIXED` treated the address as a hint and moved. The tables are now probed with `mach_vm_allocate(VM_FLAGS_FIXED)` (PR #70).
+- `dbstore-check` failed its scrub check in its first two rounds. That was a test artifact: with `F_FULLFSYNC`, the writer could be killed before it wrote any record, which left nothing to flip. Rounds with nothing to flip are now skipped.
+
+Durability costs much more on macOS. In `dbstore-check`, with 4 workers doing durable read-modify-write commits:
+
+| Machine | Sync call | Time per sync | Commits/s |
+|---|---|---|---|
+| M2 | `F_FULLFSYNC` | 4.3 ms | 438 |
+| Sandbox Xeon | `fdatasync` | 68 µs | 18,065 |
+
+Group commit only averages 2 commits per sync at this rate. The M2 is a development machine, so this is acceptable. Production on Graviton uses `fdatasync`.
