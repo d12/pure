@@ -243,6 +243,20 @@ static int sv_sb_go(int t) {
     sb_stamp[t] = sb_gen; sb_memo[t] = r; return r;
 }
 static int sv_tsubst(int body, const int *args) { sb_args = args; sb_gen++; return sv_sb_go(body); }
+/* An application whose bit-vector argument is a small ite tree is pushed through it: f(ite(c, a, b)) = ite(c, f(a), f(b)).
+ * A loop's result (one leaf per unrolled exit) passed to a function the loop body also called then expands to the very
+ * terms the body built, so structural hashing equates them instead of the SAT core proving two copies equivalent. */
+#ifndef SV_PUSH_LEAVES
+#define SV_PUSH_LEAVES 64
+#endif
+static int sv_ite_nc; /* leaves that are not constants: each pushed copy of the body over one is new work for the SAT core */
+static int sv_ite_leaves(int t, int lim) { if (sv_tm[t].op != O_ITE || !sv_tm[t].w) { sv_ite_nc += sv_tm[t].op != O_CONST; return 1; } int n = sv_ite_leaves(sv_tm[t].a[1], lim); return n > lim ? n : n + sv_ite_leaves(sv_tm[t].a[2], lim - n); }
+static int sv_ite_push_ok(int t) { if (sv_tm[t].op != O_ITE || !sv_tm[t].w) return 0; sv_ite_nc = 0; return sv_ite_leaves(t, SV_PUSH_LEAVES) <= SV_PUSH_LEAVES && sv_ite_nc <= 4; }
+static int sv_apply_ite(int body, int *args, int i) { /* one argument only, so the expansion is at most 16 bodies */
+    int a = args[i]; if (sv_tm[a].op != O_ITE || !sv_tm[a].w) return sv_tsubst(body, args);
+    int r[2]; for (int k = 0; k < 2; k++) { args[i] = sv_tm[a].a[1 + k]; r[k] = sv_apply_ite(body, args, i); }
+    args[i] = a; return sv_tite(sv_tm[a].a[0], r[0], r[1]);
+}
 
 /* concrete evaluation under a model (memoised over the DAG) */
 static u64 *ev_val, *ev_model; static int *ev_stamp, ev_cap, ev_gen, ev_nmodel;
@@ -361,6 +375,7 @@ static int sv_term(SV *x) {
         SvSFun *f = &sv_sfun[-sv_sbind[h->sym] - 1]; int args[64]; if (f->bad) sv_fail("callee outside fragment");
         if (x->n - 1 != f->np) sv_fail("sv_arity");
         for (int i = 0; i < f->np; i++) args[i] = sv_w(sv_term(x->kid[i + 1]), f->pw[i]);
+        for (int i = 0; i < f->np; i++) if (sv_ite_push_ok(args[i])) return sv_apply_ite(f->body, args, i);
         return sv_tsubst(f->body, args);
     }
     sv_fail("unsupported operator"); return -1;
@@ -445,10 +460,23 @@ static void sv_bb_shift(int op, const int *a, const int *s, int *r, int w) {
     int over = sv_bb_ult(s, cw, w) ^ 1; for (int i = 0; i < w; i++) r[i] = sv_g_mux(over, fill, r[i]);
 }
 static int *sv_bb_varbits; static int sv_bb_capvar; /* var id -> pool offset + 1 */
+/* bit-blasting is post-order over the term DAG with an explicit stack: whole-app terms are tens of thousands of
+ * nodes deep, and a recursive walk with 3 KB frames overflowed the default 8 MB stack */
+#define SV_BB_DONE(t) ((t) < sv_bb_cap && sv_bb_stamp[t] == sv_bb_gen)
+static int sv_bb_node(int t);
+static int *sv_bb_st, sv_bb_stcap;
 static int sv_bb_go(int t) {
-    if (t < sv_bb_cap && sv_bb_stamp[t] == sv_bb_gen) return sv_bb_off[t];
+    if (SV_BB_DONE(t)) return sv_bb_off[t];
+    int sp = 0; if (!sv_bb_stcap) { sv_bb_stcap = 1024; sv_bb_st = malloc(sv_bb_stcap * sizeof(int)); } sv_bb_st[sp++] = t;
+    while (sp) { int u = sv_bb_st[sp - 1]; if (SV_BB_DONE(u)) { sp--; continue; }
+        int n = sv_arity(sv_tm[u].op), pend = 0;
+        for (int i = n - 1; i >= 0; i--) { int c = sv_tm[u].a[i]; if (!SV_BB_DONE(c)) { if (sp == sv_bb_stcap) { sv_bb_stcap *= 2; sv_bb_st = realloc(sv_bb_st, sv_bb_stcap * sizeof(int)); } sv_bb_st[sp++] = c; pend = 1; } }
+        if (!pend) { sv_bb_node(u); sp--; } }
+    return sv_bb_off[t];
+}
+static int sv_bb_node(int t) {
     SvTm x = sv_tm[t]; int w = x.w ? x.w : 1, n = sv_arity(x.op), o[3] = { 0, 0, 0 }, r[64];
-    for (int i = 0; i < n; i++) o[i] = sv_bb_go(x.a[i]);
+    for (int i = 0; i < n; i++) o[i] = sv_bb_off[x.a[i]];
     int A[64], B[64], C[64], aw = n ? (sv_tm[x.a[0]].w ? sv_tm[x.a[0]].w : 1) : 0, bw = n > 1 ? (sv_tm[x.a[1]].w ? sv_tm[x.a[1]].w : 1) : 0;
     if (n > 0) memcpy(A, sv_bb_pool + o[0], aw * sizeof(int));
     if (n > 1) memcpy(B, sv_bb_pool + o[1], bw * sizeof(int));
