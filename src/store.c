@@ -35,6 +35,7 @@ static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state =
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
     Def *old = defs[d->sym];
+    if (old && old->native) { err = "a primitive cannot be redefined"; return 0; }
     if (check) {
         defs[d->sym] = d;
         int ok = check_def(d);
@@ -54,7 +55,7 @@ static int put_def(Def *d, int check) {
 }
 static void load_text(const char *text, size_t n) {
     rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; put_def(parse_def(readx()), 0); }
+    for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx()); if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
     for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
 }

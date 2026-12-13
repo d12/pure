@@ -18,6 +18,7 @@ static int elf_allocates(Node *e) { if (e->k == K_ARR || e->k == K_BYTES || e->k
 static int elf_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
     if (d && d->kind == D_REC) return n;
+    if (d && d->native) die("%s: ELF builds have no database yet", sym_name[s]);
     if (!d || d->kind != D_FN) die("%s: not a function", sym_name[s]);
     if (d->rty != T_INT || elf_allocates(d->body)) die("%s: ELF builds do not set up the arena yet (int-only, non-allocating functions)", sym_name[s]);
     for (int i = 0; i < d->np; i++) if (d->pty[i] != T_INT) die("%s: ELF builds take int arguments only", sym_name[s]);
