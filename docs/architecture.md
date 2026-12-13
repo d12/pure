@@ -28,6 +28,7 @@ This document draws the line, names the interface between the two layers, and li
 - the shapes an application works with: `http.request`, `http.response`, `http.tx` (a database transaction's new db and response);
 - response helpers (`http.text`, `http.json`, `http.with-header`, `http.redirect`), forms and percent-decoding (`http.form`, `http.pct-decode`);
 - HTML templates (`framework/html.pure`) and cookies, signed cookie sessions and CSRF protection (`framework/session.pure`);
+- WebSockets (`framework/websocket.pure`: handshake, SHA-1 for the accept key, frames) and live channels over them (`framework/live.pure`; `docs/live.md`);
 - and, as they are built, routing and the rest of the Rails-parity roadmap in `docs/dogfood.md`.
 
 JSON is a data format, not a web one, so its encoder and validating reader are in the standard library (`lib/json.pure`), where contracts can use them too.
@@ -37,7 +38,7 @@ JSON is a data format, not a web one, so its encoder and validating reader are i
 The core calls a Pure entry point and binds its argument and result **by field name**. The records belong to the program (here, to the framework), not to the runtime, so the core has no request or response type.
 
 ```
-pure serve FILES ENTRY [--frame FN] [--trap FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
+pure serve FILES ENTRY [--frame FN] [--trap FN] [--push FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
            [--config FILE]... [--tick FN [--tick-ms N] [--jobs N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES]
 ```
 
@@ -51,13 +52,15 @@ The entry is one of:
 
 Each may take one more parameter, last: the config record (below).
 
-**Input record `I`.** The host fills `(in bytes)`, plus `(now int)` (wall-clock milliseconds), `(entropy bytes)` (32 random bytes) and `(blob bytes)` (a spooled body's reference, below; "" otherwise) if the record has them. Any other field is refused at startup. Clock and entropy are inputs, so the entry stays a pure function of its argument, and a transaction that reruns after a race sees the same values.
+**Input record `I`.** The host fills `(in bytes)`, plus `(now int)` (wall-clock milliseconds), `(entropy bytes)` (32 random bytes), `(blob bytes)` (a spooled body's reference, below; "" otherwise) and `(state bytes)` (the connection's state, below) if the record has them. Any other field is refused at startup. Clock and entropy are inputs, so the entry stays a pure function of its argument, and a transaction that reruns after a race sees the same values.
 
 **Without `--frame` (stream mode),** `in` is every byte buffered on the connection and not yet consumed. `O` has `(used int)` and `(out bytes)`, and may have `(close int)` and `(need int)`. The host sends `out`, drops `used` bytes, and calls again while bytes remain and the entry consumes some. When a call consumes nothing, the host waits until `need` bytes are buffered (or one more byte). After `close`, it sends `out` and closes.
 
 **With `--frame FN` (message mode),** the host first calls `(def FN ((x I)) F ...)` on the buffered bytes. `F` has `(len int)` and `(out bytes)`, and may have `(close int)` and `(need int)`. When `len > 0`, the first `len` bytes are one message: the host calls the entry with `in` set to exactly that message, sends the entry's `out`, consumes the message, and closes the connection afterwards if `F` or the entry said `close`. When `len <= 0`, the host sends `F`'s `out` (an error reply, say) and closes or waits for `need` bytes. In this mode `O` has `(out bytes)` and may have `(close int)`. Message mode exists so that flows, whose reply comes several steps after the request, never have to carry the connection's framing state.
 
 **Spooled bodies (`spool`).** The framer's result may have `(spool int)`. When `len > 0` and `spool > 0`, the first `len` bytes are the message's head and the next `spool` bytes its body: the host sends `F`'s `out` (an interim reply), writes the body to a file in the blob directory as it arrives (SHA-256 as it goes, durable under its hash), and calls the entry with `in` = the head and `blob` = the body's 48-byte reference. The body is never buffered whole (`--max-spool`, default 4 GiB). The primitives `(blob-read ref off n)`, `(blob-find ref pat from)` and `(blob-of b)` read and make references; a contract request's `(body-blob bytes)` field sends a referenced slice as the body; `(presign name target now)` makes a presigned URL for an `aws4`-signed endpoint with a key no value holds. All of it is protocol-neutral; `docs/storage.md` describes it and the framework's use of it.
+
+**Long-lived connections (`state`, `topics`, `notify`, `--push FN`).** An output record may have `(state bytes)`, kept for the connection and passed back as the input's `state` to every later call on it (framer, entry, push; "" at first); `(topics bytes)`, 8-byte topic ids that replace the connection's subscriptions; and `(notify bytes)`, topic ids to publish once the call's commit is done (a `--tick` result may have `notify` too). `--push FN` is `(def FN ((d db) (x I)) P ...)` over the entry's input record: the host runs it on each connection holding a published topic, with `in` = the topics that fired, on a snapshot that contains the publishing commit, and applies `P` (`out`, `close`, `state`, `topics`, `notify`, db) as for a framed entry. Publication crosses workers through a ring in shared memory. Wakes coalesce, so a push reads what is new from the database after a cursor in its state. Nothing here knows WebSockets or channels: `framework/websocket.pure` and `framework/live.pure` build them, and a line protocol or SSE could use the same fields (`docs/live.md`).
 
 **Traps.** An arena exhaustion or other trap in Pure code, or a flow over `--max-steps`, calls `--trap FN` (same input record, a fresh arena, its database never committed) and sends its answer. Without `--trap`, the connection is closed.
 
@@ -129,5 +132,7 @@ Built: the host contract above, `framework/http.pure` with its tests and proofs,
 Then background work and settings: the `--tick` and `--config` hooks above, the queue in `lib/jobs.pure` and mailers in `framework/mailer.pure` (`docs/jobs.md`).
 
 Then file uploads and storage: the `spool` framing field and blob references in the host, multipart forms and Active Storage in `framework/` (`docs/storage.md`).
+
+Then live updates: connection `state`, `topics`, `notify` and `--push` in the host (`src/live.c`), WebSockets and channels in `framework/` (`docs/live.md`).
 
 Next, all in `framework/`: routing helpers and chunked request bodies. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.
