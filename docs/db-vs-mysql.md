@@ -133,7 +133,7 @@ MySQL is 2-3x behind Postgres on this harness, which is more than a MySQL engine
 ### Where Pure loses or ties
 
 - **Write-heavy concurrency.** All commits pass through one commit lock (about 28 µs held per write). A handler that raced another commit is rebased if their keys do not overlap, otherwise rerun serially. At 16 connections Pure only ties Postgres on writes, and Postgres without fsync is faster still (23,300/s at 1M). Hot rows (one counter every write touches) serialize completely: correct, but no row-level parallelism like InnoDB's.
-- **Disk space.** Every index entry is a full key. At 1M users: Pure 4.9-5.4 GB fresh, 6.5-7.0 GB after the runs; Postgres 4.45 GB plus WAL; InnoDB 3.5 GB data and indexes plus 2 GB redo. No prefix compression or page compression yet.
+- **Disk under sustained writes.** Since compact leaves (PR 81), Pure is the smallest of the three when fresh (2.09 GB at 1M users against InnoDB's 3.5 GB), but an append-only file carries garbage until checkpoints reclaim it: 3.16 GB after 2 minutes of the write mix. It stays below InnoDB's data plus redo, but it moves, and InnoDB's footprint does not.
 - **Loading through the application.** Loading 1M users over HTTP through the handler takes 232 s and leaves a file 2-3x its live size until segment cleaning catches up; the fast path is the offline `pure backup import`.
 
 ## Bulk load
@@ -142,7 +142,7 @@ MySQL is 2-3x behind Postgres on this harness, which is more than a MySQL engine
 
 | | time |
 |---|---:|
-| Pure, `dbload kv | pure backup import` (sorts, builds the tree bottom-up, 30/32-full nodes) | **27-33 s** |
+| Pure, `dbload kv | pure backup import` (sorts, builds the tree bottom-up, 30/32-full nodes) | **25 s** (27-33 s before compact leaves) |
 | Postgres, `COPY` then indexes, `vacuum analyze` | 66-85 s |
 | MySQL, `LOAD DATA` then `alter table add index`, `analyze table` | 116-121 s |
 | Pure, through the running app over HTTP, 200 users per transaction | 232 s |
@@ -167,15 +167,15 @@ Pure checkpoints every 50,000 commits or 64 MB of log, which bounds replay. A cl
 
 | | 200k users (fresh) | 1M users (fresh) | 1M users after the benchmark |
 |---|---:|---:|---:|
-| Pure | 1.05 GB | 4.91 GB | 6.5-7.0 GB |
+| Pure | 0.42 GB | **2.09 GB** | 3.16 GB (after 125 s of write 16) |
 | Postgres | 0.95 GB + 0.87 GB WAL | 4.45 GB + up to 8 GB WAL | |
 | MySQL | 0.71 GB data + indexes (3.1 GB datadir with 2 GB redo) | 3.5 GB + 2 GB redo | |
 
-InnoDB's clustered index is the most compact of the three. Pure's file is one append-only log of records; space is reclaimed in place: per-8 MB-segment live-byte accounting at each checkpoint, cleaning of sparse segments, and `fallocate(PUNCH_HOLE)` of dead ones, with a full background compaction as the fallback. Under sustained writes at 200k users the file stays between 1.4x and 2.5x its live size.
+Pure's numbers are with compact leaves (PR 81): a leaf stores the keys' common prefix once, then each entry as a varint suffix length, the suffix, a varint value length and the value inline, which took the 1M-user import from 4.91 GB to 2.09 GB (the 200k figure was measured for this document on the same commit). Before that change InnoDB's clustered index was the most compact of the three; now Pure's fresh file is about 60% of InnoDB's data and indexes, without counting InnoDB's 2 GB redo. Pure has no WAL beside the data: the log records are in the same file and are reclaimed with it. Pure's file is one append-only log of records; space is reclaimed in place: per-8 MB-segment live-byte accounting at each checkpoint, cleaning of sparse segments, and `fallocate(PUNCH_HOLE)` of dead ones, with a full background compaction as the fallback. Under sustained writes at 200k users the file stays between 1.4x and 2.5x its live size.
 
 ## Bigger than RAM
 
-Each server in a 2 GB memory cgroup that also charges page cache, buffer pools 512 MB, 1M users (about 5 GB of data), one run, p99s of 50 ms to 3 s: treat as orders of magnitude.
+Each server in a 2 GB memory cgroup that also charges page cache, buffer pools 512 MB, 1M users (about 5 GB of data in Pure's format before compact leaves; not rerun since, and a 2 GB file would now nearly fit), one run, p99s of 50 ms to 3 s: treat as orders of magnitude.
 
 | | read, 16 | write, 16 |
 |---|---:|---:|
@@ -233,4 +233,4 @@ Everything becomes bound by the sandbox's random reads. Pure relies on the kerne
 
 ## In one paragraph
 
-On one machine, with the data in RAM and durable commits on both sides, Pure's embedded database answers this web workload 2x faster than Postgres and 4-5x faster than MySQL as configured here, with lower tails, ties Postgres on write-heavy load, loads 2.5-4x faster offline and recovers from `kill -9` 8-9x faster. Most of that comes from not being a separate server: no protocol, parser or planner, and readers that never lock. It costs what a MySQL engineer would guess: no SQL or ad hoc access, no joins or aggregates without code, no replication, binlog or online DDL, no introspection, one commit lock, more disk, and untuned behaviour beyond RAM. The MySQL numbers are from a near-default configuration on a 4-vCPU sandbox and should be read as a floor; the next fair step is a MySQL-tuned rerun (log writer threads off, prepared statements, a thread pool) on real Graviton hardware with EBS.
+On one machine, with the data in RAM and durable commits on both sides, Pure's embedded database answers this web workload 2x faster than Postgres and 4-5x faster than MySQL as configured here, with lower tails, ties Postgres on write-heavy load, loads 3-5x faster offline and recovers from `kill -9` 8-9x faster. Most of that comes from not being a separate server: no protocol, parser or planner, and readers that never lock. It costs what a MySQL engineer would guess: no SQL or ad hoc access, no joins or aggregates without code, no replication, binlog or online DDL, no introspection, one commit lock, and untuned behaviour beyond RAM. On disk it is now the smallest of the three fresh (2.09 GB against InnoDB's 3.5 GB at 1M users), though an append-only file grows under writes until checkpoints reclaim it. The MySQL numbers are from a near-default configuration on a 4-vCPU sandbox and should be read as a floor; the next fair step is a MySQL-tuned rerun (log writer threads off, prepared statements, a thread pool) on real Graviton hardware with EBS.
