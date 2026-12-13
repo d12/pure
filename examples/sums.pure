@@ -1,0 +1,35 @@
+; Sum types: (sum S (variant (field T) ...) ...) is a tagged immutable block [n][tag][fields].
+; (make S variant v...) builds one; (case S e (variant (x ...) body) ...) must have exactly one
+; arm per variant, binding that variant's fields by position. Like records, a sum is a dependency
+; of the code that uses it, so editing it reruns exactly the tests that ran that code.
+(sum shape (circle (r int)) (rect (w int) (h int)) (dot))
+(sum opt-int (none) (some (v int)))
+(sum parsed (ok (value int) (rest int)) (err (at int) (why bytes)))
+
+(def area ((s shape)) (case shape s (rect (w h) (* w h)) (circle (r) (* 3 (* r r))) (dot () 0)))
+(def scale ((s shape) (k int)) shape
+  (case shape s (circle (r) (make shape circle (* r k))) (rect (w h) (make shape rect (* w k) (* h k))) (dot () s)))
+(def perimeter ((s shape)) (case shape s (rect (w h) (* 2 (+ w h))) (circle (r) (* 6 r)) (dot () 0)))
+(def or-else ((o opt-int) (d int)) (case opt-int o (none () d) (some (v) v)))
+(def first-index ((s bytes) (c int)) opt-int ; the first i with s[i] = c
+  (let i (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i r))
+    (if (< i 0) (make opt-int none) (make opt-int some i))))
+(def digit ((c int)) (and (>= c 48) (<= c 57)))
+(def parse-nat ((s bytes)) parsed ; leading decimal digits of s
+  (let n (while i 0 (len s) n 0 (digit (bget s i 0)) (+ n 1))
+    (if (== n 0) (make parsed err 0 "expected a digit")
+      (make parsed ok (for i 0 n v 0 (+ (* v 10) (- (bget s i 0) 48))) n))))
+
+(test area-rect (== (area (make shape rect 3 4)) 12))
+(test area-dot (== (area (make shape dot)) 0))
+(test scale-rect (== (area (scale (make shape rect 1 2) 3)) 18))
+(test index-found (== (or-else (first-index "hello" 108) -1) 2))
+(test index-missing (== (or-else (first-index "hello" 122) -1) -1))
+(test parse-ok (case parsed (parse-nat "1234abc") (ok (v r) (and (== v 1234) (== r 4))) (err (a w) 0)))
+(test parse-err (case parsed (parse-nat "x1") (ok (v r) 0) (err (a w) (== (bget w 0 0) 101))))
+
+(prove scale-zero ((s shape)) (== (area (scale s 0)) 0))
+(prove perimeter-doubles ((s shape)) (== (perimeter (scale s 2)) (* 2 (perimeter s))))
+(prove or-else-some (v d) (== (or-else (make opt-int some v) d) v))
+(prove index-in-range ((s bytes) c) (case opt-int (first-index s c) (none () 1) (some (i) (and (>= i 0) (< i (len s))))))
+(prove wrong-scale-keeps-perimeter ((s shape) k) (== (perimeter (scale s k)) (perimeter s)))

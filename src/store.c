@@ -26,7 +26,7 @@ static int check_calls(Node *e) {
         if (c->np != e->n) { err = "arity mismatch"; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
         if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
-        if (e->k == K_NEW && r->nf != e->n) { err = "new: wrong number of fields"; return 0; } }
+        if (e->k == K_NEW && !r->nv && r->nf != e->n) { err = "new: wrong number of fields"; return 0; } }
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }

@@ -14,7 +14,7 @@ static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 
 static void ser_ref(Buf *b, int sym, int merkle);
 static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
 static void add_dep(int sym);
-static int S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot;
+static int S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
@@ -28,7 +28,10 @@ static const char *prim_names[NPRIM] = { "+", "-", "*", "/", "%", "band", "bor",
                                          "==", "!=", "<", "<=", ">", ">=", "neg", "not" };
 static int prim_sym[NPRIM];
 static int S_def, S_test, S_prove, S_if, S_let, S_for, S_while, S_and, S_or;
-typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix; u8 *str; } Node; /* ty, ix (field index): set by the type check */
+typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix, aux; u8 *str; int *arms; } Node; /* ty, ix (field index): set by the type check */
+/* Sum types reuse records' nodes: K_NEW op 1 builds a variant (kid 0 is its tag), K_FIELD op 1 reads
+ * the tag, op 2 reads field aux of variant v; K_INT op 1 is the tag of variant ix.  The type check
+ * fills in tags and offsets from the sum's definition, which is a dependency like a record's. */
 static Node *mk(u8 k, int n) { Node *e = xcalloc(1, sizeof *e); e->k = k; e->n = n; if (n) e->kid = xcalloc(n, sizeof(Node *)); return e; }
 
 enum { D_FN, D_TEST, D_PROVE, D_REC };
@@ -36,6 +39,7 @@ typedef struct Def {
     int sym; u8 kind; int np, nloc; Node *body;
     int pty[6], rty; int *lty;   /* parameter, result and local types */
     int nf, *fname, *fty;        /* records: field names and types */
+    int nv, *vname, *vnf, **vfname, **vfty; /* sums (kind D_REC, nv > 0): variants and their fields */
     H sh;                 /* shallow hash: body with callees by name */
     H mk; u8 mk_state;    /* Merkle hash: callees by Merkle hash; 0 stale 1 busy 2 ok */
     int *callees; int ncallees;
@@ -91,6 +95,29 @@ static Node *conv(SX *x) {
     if (h == S_new) { /* (new R field-values...) */
         if (x->n < 2 || x->kid[1]->k != 1) die("(new R values...)"); Node *e = mk(K_NEW, x->n - 2); e->a = x->kid[1]->sym; add_dep(e->a);
         for (int i = 2; i < x->n; i++) e->kid[i - 2] = conv(x->kid[i]); return e; }
+    if (h == S_make) { /* (make S variant field-values...) */
+        if (x->n < 3 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(make S variant values...)");
+        Node *e = mk(K_NEW, x->n - 2); e->op = 1; e->a = x->kid[1]->sym; add_dep(e->a);
+        Node *t = mk(K_INT, 0); t->op = 1; t->a = e->a; t->ix = x->kid[2]->sym; e->kid[0] = t;
+        for (int i = 3; i < x->n; i++) e->kid[i - 2] = conv(x->kid[i]); return e; }
+    if (h == S_case) { /* (case S e (variant (binders...) body) ...): exhaustive; desugars to a tag test chain */
+        if (x->n < 4 || x->kid[1]->k != 1) die("(case S e (variant (x...) body)...)"); int S = x->kid[1]->sym; add_dep(S);
+        Node *scr = conv(x->kid[2]); int save = env_n; SX tmpname = { .k = 1, .sym = intern("$case", 5) }; int tv; conv_bind(&tmpname, 0, &tv);
+        Node *let = mk(K_LET, 2); let->a = tv; let->kid[0] = scr; Node **hole = &let->kid[1];
+        int narms = x->n - 3; let->arms = xmalloc(narms * sizeof(int)); let->aux = narms;
+        for (int k = 0; k < narms; k++) { SX *arm = x->kid[3 + k];
+            if (arm->k != 2 || arm->n != 3 || arm->kid[0]->k != 1 || arm->kid[1]->k != 2) die("case arm: (variant (x...) body)");
+            int vsym = arm->kid[0]->sym, s2 = env_n; Node *body = NULL, **bh = &body;
+            for (int i = 0; i < arm->kid[1]->n; i++) { /* (let x (field i of variant) ...) */
+                Node *f = mk(K_FIELD, 1); f->op = 2; f->a = S; f->v = vsym; f->aux = i; f->kid[0] = mk(K_LOC, 0); f->kid[0]->a = tv;
+                Node *l = mk(K_LET, 2); l->kid[0] = f; conv_bind(arm->kid[1]->kid[i], 0, &l->a); *bh = l; bh = &l->kid[1]; }
+            *bh = conv(arm->kid[2]); env_n = s2; let->arms[k] = vsym;
+            if (k == narms - 1) { *hole = body; break; } /* exhaustive (the type check insists), so the last arm needs no test */
+            Node *c = mk(K_IF, 3), *eq = mk(K_PRIM, 2); eq->op = P_EQ; c->kid[0] = eq;
+            Node *tg = mk(K_FIELD, 1); tg->op = 1; tg->a = S; tg->kid[0] = mk(K_LOC, 0); tg->kid[0]->a = tv; eq->kid[0] = tg;
+            Node *tc0 = mk(K_INT, 0); tc0->op = 1; tc0->a = S; tc0->ix = vsym; eq->kid[1] = tc0;
+            c->kid[1] = body; *hole = c; hole = &c->kid[2]; }
+        env_n = save; return let; } /* a K_LET with aux arms: the type check verifies exhaustiveness */
     if (h == S_dot) { /* (. R field e): naming R keeps the field offset a function of this body and R alone */
         if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e)"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
         add_dep(e->a); e->kid[0] = conv(x->kid[3]); return e; }
@@ -110,17 +137,21 @@ static void ser_ref(Buf *b, int sym, int merkle) { /* another definition: by nam
 /* serialisation for hashing */
 static void ser(Buf *b, Node *e, int merkle) {
     u8 hd[4] = { e->k, e->op, (u8)e->n, (u8)(e->n >> 8) }; bput(b, hd, 4);
-    if (e->k == K_INT || e->k == K_STR) bput(b, &e->v, 8);
+    if ((e->k == K_INT && e->op != 1) || e->k == K_STR) bput(b, &e->v, 8);
+    if (e->k == K_INT && e->op == 1) { ser_ref(b, e->a, merkle); ser_ref(b, e->ix, 0); }
+    if (e->k == K_FIELD && e->op == 2) bput(b, &e->aux, 4);
     if (e->k == K_STR) bput(b, e->str, e->v);
     if (e->k == K_LOC || e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) bput(b, &e->a, 4);
     if (e->k == K_FOR) bput(b, &e->v, 8);
     if (e->k == K_CALL || e->k == K_NEW || e->k == K_FIELD) ser_ref(b, e->a, merkle);
-    if (e->k == K_FIELD) ser_ref(b, (int)e->v, 0);
+    if (e->k == K_FIELD && e->op != 1) ser_ref(b, (int)e->v, 0);
     for (int i = 0; i < e->n; i++) { if (e->kid[i]) ser(b, e->kid[i], merkle); else bput(b, "\xff\xff\xff\xff", 4); }
 }
 static H def_hash(Def *d, int merkle) {
     Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2);
-    if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
+    if (d->kind == D_REC && d->nv) { bput(&b, &d->nv, 4); for (int v = 0; v < d->nv; v++) { ser_ref(&b, d->vname[v], 0); bput(&b, &d->vnf[v], 4);
+            for (int i = 0; i < d->vnf[v]; i++) { ser_ref(&b, d->vfname[v][i], 0); ser_type(&b, d->vfty[v][i], merkle); } } }
+    else if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
     else { for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i], merkle); ser_type(&b, d->rty, merkle); ser(&b, d->body, merkle); }
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
@@ -146,6 +177,15 @@ static Def *parse_def(SX *f) {
         d->kind = D_REC; d->nf = f->n - 2; d->fname = xmalloc(d->nf * sizeof(int) + 1); d->fty = xmalloc(d->nf * sizeof(int) + 1);
         for (int i = 0; i < d->nf; i++) { SX *p = f->kid[2 + i]; if (p->k != 2 || p->n != 2 || p->kid[0]->k != 1) die("(rec R (field T) ...)");
             d->fname[i] = p->kid[0]->sym; for (int j = 0; j < i; j++) if (d->fname[j] == d->fname[i]) die("duplicate field"); d->fty[i] = parse_type(p->kid[1]); }
+        body = NULL;
+    } else if (h == S_sum) { /* (sum S (variant (field T) ...) ...): a tagged block [n][tag][fields] */
+        d->kind = D_REC; d->nv = f->n - 2; d->vname = xmalloc(d->nv * sizeof(int)); d->vnf = xmalloc(d->nv * sizeof(int));
+        d->vfname = xmalloc(d->nv * sizeof(int *)); d->vfty = xmalloc(d->nv * sizeof(int *));
+        for (int v = 0; v < d->nv; v++) { SX *p = f->kid[2 + v]; if (p->k != 2 || p->n < 1 || p->kid[0]->k != 1) die("(sum S (variant (field T)...)...)");
+            d->vname[v] = p->kid[0]->sym; for (int j = 0; j < v; j++) if (d->vname[j] == d->vname[v]) die("duplicate variant");
+            d->vnf[v] = p->n - 1; d->vfname[v] = xmalloc(d->vnf[v] * sizeof(int) + 1); d->vfty[v] = xmalloc(d->vnf[v] * sizeof(int) + 1);
+            for (int i = 0; i < d->vnf[v]; i++) { SX *q = p->kid[1 + i]; if (q->k != 2 || q->n != 2 || q->kid[0]->k != 1) die("variant field: (name T)");
+                d->vfname[v][i] = q->kid[0]->sym; d->vfty[v][i] = parse_type(q->kid[1]); } }
         body = NULL;
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
     else die("unknown top-level form %s", sym_name[h]);
