@@ -1,0 +1,21 @@
+; load: lib/bytes.pure framework/http.pure
+; Cached functions (docs/caching.md).  (cached NAME F) makes NAME mean exactly F; under `pure serve` NAME's calls
+; go through a per-worker cache keyed by the bytes of the arguments.  F takes int and bytes only (never a db), so
+; its result depends on nothing else and no entry can go stale: nothing is ever invalidated.  Tests, traces and
+; proofs see the plain call.
+;   pure serve lib/bytes.pure framework/http.pure examples/cache.pure main --frame http.framer --health-port 8081
+;   curl localhost:8080/hello   (the second time, from the cache; the health port counts cache-hits)
+
+(def render ((s bytes) rounds) bytes ; stands in for an expensive fragment: rounds of mixing per output byte
+  (bytes (len s) i (for k 0 rounds h (bget s i 0) (band (+ (* h 31) k) 255))))
+(cached render-cached render)
+(rec card (n int) (text bytes))      ; a record of int and bytes fields can be cached too (html and json are such records)
+(def make-card ((s bytes)) card (new card (len s) (bytes.concat "card:" s)))
+(cached card-cached make-card)
+
+(def main ((x http.in)) http.out
+  (let r (http.parse x) (let p (. http.request path r)
+    (new http.out (http.render (http.fresh (http.header r "if-none-match") (http.text 200 (bytes.concat (render-cached p 100000) (. card text (card-cached p))))) 0) 0))))
+
+(test cache-is-the-function (and (bytes.eq (render-cached "abc" 10) (render "abc" 10)) (bytes.eq (. card text (card-cached "x")) "card:x")))
+(prove cache-same ((s bytes)) (== (. card n (card-cached s)) (. card n (make-card s)))) ; NAME is F, for every argument
