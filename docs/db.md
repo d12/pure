@@ -160,18 +160,18 @@ Every POST increments one counter key, so with 4 workers almost every write conf
 
 `bench/db/` (see its README) runs one social-app workload three ways: users, sessions, posts, follows and feeds, with point reads, a unique secondary key, newest-first prefix scans, a fan-in feed (k-way merge in Pure, a join with `order by ... limit 20` in SQL) and multi-key write transactions. Every engine gets the same data from the same generator and gives byte-identical answers (`dbload check`: one digest over 3,000 operations of every kind). The SQL engines get every advantage that is fair: one round trip per operation (single statements and stored procedures), Unix sockets where Pure pays for HTTP over TCP, 4 GB buffer pools, `vacuum analyze`, and a 20 s warm-up. Durability is equal: Postgres `fsync` and `synchronous_commit` on, InnoDB `flush_log_at_trx_commit=1` (binlog off), Pure `--db` (fdatasync per acknowledged commit, group commit).
 
-Setup: sandbox Xeon (4 vCPUs, KVM, 15 GB RAM, virtual disk where `fdatasync` takes about 50 µs, where EBS gp3 takes 0.5 to 1 ms), Postgres 16.16, MySQL 8.0.46, Pure at PR 32 with `--workers 3`. Servers on CPUs 0-2, load generator on CPU 3. 1,000,000 users, 10M posts, 20M follows: 63.6M keys in Pure, 4.45 GB in Postgres. `U=1000000 SECS=20 bench/db/run.sh`, then `MEM=2G bench/db/bigdata.sh`. One run each; the sandbox varies by up to 1.7x between runs.
+Setup: sandbox Xeon (4 vCPUs, KVM, 15 GB RAM, virtual disk where `fdatasync` takes about 50 µs, where EBS gp3 takes 0.5 to 1 ms), Postgres 16.16, MySQL 8.0.46, Pure at PR 35 with `--workers 3`. Servers on CPUs 0-2, load generator on CPU 3. 1,000,000 users, 10M posts, 20M follows: 63.6M keys in Pure, 4.45 GB in Postgres. `U=1000000 SECS=20 bench/db/run.sh` (Pure loaded through its handler over HTTP), `PURE_LOAD=import ... run.sh pure` (Pure served from `pure backup import`'s file, the counterpart of loading Postgres by `COPY`), then `MEM=2G bench/db/bigdata.sh`. All four columns come from one session, one run each; the sandbox varies by up to 1.7x between runs.
 
 **Mixes** (ops/s, p50 and p99 latency in µs; `read` is 90% reads, `write` 50% writes):
 
-| mix, connections | Pure | Postgres | MySQL | Postgres, no fsync | MySQL, no fsync |
-|---|---:|---:|---:|---:|---:|
-| read, 16 | **35,600** (379 / 1,634) | 20,900 (509 / 3,841) | 7,700 (706 / 16,471) | 21,500 | 9,300 |
-| write, 16 | 15,000 (786 / 3,142) | **15,700** (747 / 4,445) | 5,700 (1,956 / 13,787) | 19,400 | 8,600 |
-| read, 1 | **6,200** (55 / 1,510) | 5,900 (65 / 725) | 2,400 (170 / 1,869) | 6,400 | 2,900 |
-| write, 1 | **6,700** (137 / 567) | 5,100 (134 / 749) | 1,700 (362 / 3,145) | 7,100 | 3,300 |
+| mix, connections | Pure, imported | Pure, HTTP-loaded | Postgres | MySQL | Postgres, no fsync | MySQL, no fsync |
+|---|---:|---:|---:|---:|---:|---:|
+| read, 16 | **43,800** (314 / 1,114) | 37,000 (331 / 1,336) | 22,200 (489 / 3,546) | 7,900 (697 / 15,519) | 22,100 | 9,400 |
+| write, 16 | 17,800 (655 / 2,598) | 12,800 (965 / 3,436) | **17,800** (692 / 3,667) | 5,700 (1,973 / 13,661) | 23,300 | 9,000 |
+| read, 1 | 11,200 (46 / 444) | **11,700** (44 / 377) | 5,300 (67 / 706) | 2,600 (167 / 1,613) | 6,900 | 3,000 |
+| write, 1 | **6,100** (125 / 466) | 5,800 (137 / 914) | 5,500 (135 / 663) | 1,700 (439 / 2,531) | 7,000 | 3,400 |
 
-The same Pure mixes before PR 32 (compaction pausing writes for up to 18 s, no log preallocation): read 16 at 41,000/s (p99 1.1 ms), write 16 at 15,900/s. A rerun after PR 32 that overlapped a 34 s background compaction: read 16 at 19,700/s with p99 5.2 ms, write 16 at 11,500/s.
+The HTTP-loaded file is the slower one because it is 18.6 GB after the load (3.4x its live data) and compaction, now paced to 64 MB/s at idle priority, was still working through it during the runs (22.2 GB after them); the imported file starts compact (5.5 GB) and grew to 6.9 GB. Earlier runs, for the trend: before PR 32 (compaction paused writes for up to 18 s) read 16 was 41,000/s and write 16 15,900/s; at PR 32 a run that overlapped an unpaced 34 s compaction fell to 19,700/s and 11,500/s.
 
 **One operation on one connection** (p50 µs; this is mostly round-trip time below 60 µs):
 
@@ -186,15 +186,17 @@ The feed is where the shapes differ most: Postgres fetches every post of every f
 
 | | Pure | Postgres | MySQL |
 |---|---:|---:|---:|
-| initial load | 274 s (HTTP, 200 users per transaction; 398 s before PR 32) | 66 s (`COPY`, then indexes) | 121 s (`LOAD DATA`, then indexes) |
-| on disk | 6.2 GB after compaction; 23 GB at the end of the load, before compaction caught up | 4.45 GB, plus up to 8 GB of WAL | 3.5 GB data and indexes, plus 2 GB redo |
-| `kill -9` during the write mix, to the first answer | **3.0 s** (153,566 commits replayed) | 12.0 s (9 s of redo) | 14.8 s |
+| initial load | **33 s** (`dbload kv` piped into `pure backup import`); 232 s through the handler over HTTP, 200 users per transaction | 85 s (`COPY`, then indexes, `vacuum analyze`) | 116 s (`LOAD DATA`, then indexes) |
+| on disk | 5.44 GB imported, 6.9 GB after the runs; the HTTP-loaded file 18.6 to 22 GB while compaction catches up | 4.45 GB, plus up to 8 GB of WAL | **3.5 GB** data and indexes, plus 2 GB redo |
+| `kill -9` during the write mix, to the first answer | **1.6 s** imported, 4.0 s HTTP-loaded | 12.4 s (9.7 s of redo) | 15.7 s |
+
+(The per-operation table above is from the PR 32 session.)
 
 **Bigger than RAM** (each server in a 2 GB memory cgroup that also charges page cache, buffer pools 512 MB): every engine becomes bound by the sandbox's random reads. read 16: Pure 1,130/s, Postgres 37/s, MySQL 270/s; write 16: Pure 530/s, Postgres 260/s, MySQL 1,250/s. One run, with p99s of 50 ms to 3 s; treat these as orders of magnitude.
 
-What this says. With durable commits on both sides, Pure serves the read-heavy mix at 1.7x Postgres and 4.6x MySQL and with lower tails, wins every single-connection operation, and recovers from a crash 4x faster. It does not yet win the write-heavy mix at 16 connections (0.96x Postgres), and it loses clearly on bulk load (4x slower), on space (1.4x Postgres, 1.8x InnoDB, and 3.7x the compacted size transiently during a load), and on throughput while a background compaction runs. Those are the open items:
+What this says. With durable commits on both sides and the data loaded the fast way on every engine, Pure serves the read-heavy mix at 2.0x Postgres and 5.5x MySQL with a third of Postgres' p99, ties Postgres on the write-heavy mix at 16 connections with lower tails (17,800/s each; 3.1x MySQL), is ahead on both mixes on one connection, loads 2.6x faster than `COPY`, and recovers from a crash 8x faster. Postgres without fsync still writes faster (23,300/s), which is the headroom group commit leaves on this fast disk. It still loses on space (5.4 to 6.9 GB against 4.45 and 3.5 GB) and, after a large load through the handler, on everything until compaction catches up. The open items:
 
-- **Compaction competes with serving.** A forked copy of a 10 GB file takes 34 to 63 s of one CPU and the page cache; on 3 server CPUs that halved read throughput and quadrupled p99. Addressed after this run: the copy now runs at idle CPU and I/O priority, paced by `sync_file_range` and 64 MB/s by default (Compaction, above); a 200k-user rerun showed no measurable loss during a copy.
+- **Compaction competes with serving.** A forked copy of a 10 GB file takes 34 to 63 s of one CPU and the page cache; on 3 server CPUs that halved read throughput and quadrupled p99. Addressed after this run: the copy now runs at idle CPU and I/O priority, paced by `sync_file_range` and 64 MB/s by default (Compaction, above); a 200k-user rerun showed no measurable loss during a copy. At 1M users the pacing has the opposite cost: after a 232 s load through the handler the file stayed at 18.6 to 22 GB through 3 minutes of runs, and that file served 15 to 28% less than the compact one. Pacing by the ratio of file to live size, rather than a fixed 64 MB/s, would catch up after a bulk write.
 - **Space.** 63.6M keys for what SQL stores as 31M rows plus indexes: every index entry is a full key with its own slot. Empty values no longer take space in the file, and an import fills nodes 30/32: `pure backup import` of the 1M-user data set writes 5.44 GB (6.2 GB compacted before). Prefix compression within a node would close most of the rest of the gap.
 - **Bulk load.** Over HTTP, 4.3 µs per key end to end. `pure backup import` is the counterpart of `COPY`: `build/dbload kv pure 1000000 | pure backup import - -o DIR` loads the same 63,000,001 keys in **27.0 s** (read 7.5 s, sort 10.4 s, build and write 9.0 s; Postgres `COPY` plus indexes 66 s, MySQL 121 s), with the same state hash as the HTTP load (checked at 200k users with `pure backup export` of both). Served from that file in one run on the sandbox: read 16 at 56,100/s (p99 0.75 ms), write 16 at 22,800/s (p99 1.4 ms), `dbload check` with no errors. One run, not a rerun of the whole table.
 - **Write-heavy concurrency.** Writes are serial under one lock with 3 workers; Postgres overlaps its writers' work and only serializes the WAL flush. Measured at 200k users, write 16: 53% of commits rerun under the lock (every post reads the global post-id counter `q`, as a SQL sequence would not), 1.65 commits per `fdatasync` of about 75 µs, and the workers use about 55% of their CPUs each, so neither the CPU, the lock nor the disk is saturated. Moving each worker's `fdatasync` into a thread so the event loop kept serving was measured and gave nothing (26.5k and 23.9k/s against 26.0k and 23.0k/s) while it cost the single connection about 15 µs, so it was dropped. What should help is not rerunning a raced handler whose reads the intervening commits did not touch (validate its read set against their diff, then replay its writes), and a non-transactional id allocator for counters like `q`.
