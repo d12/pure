@@ -14,8 +14,8 @@
 ; What the host passes the entry, bound by field name: the bytes buffered on the connection, the wall clock
 ; (ms since the epoch), 32 fresh random bytes, and the reference to a spooled body (src/blob.c), "" if none.
 ; Clock and entropy are inputs, so handlers stay pure.
-(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes))
-(def http.input ((b bytes)) http.in (new http.in b 0 "" "")) ; for tests
+(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes) (version bytes) (stale bytes)) ; version, stale: the app version and why a request cannot run (docs/reload.md)
+(def http.input ((b bytes)) http.in (new http.in b 0 "" "" "" "")) ; for tests
 ; A request: the request line split up, the raw header block ("name: value\r\n" lines), the body, the host's
 ; clock and entropy, and blob: a body over http.inline-max is not in `body` (which is then "") but spooled to a
 ; blob file as it arrived, and blob is its reference (lib/blob.pure); "" otherwise.  (http.body-ref r) is the
@@ -29,7 +29,7 @@
 ; first `len` bytes are the head and the next `spool` bytes its body, which the host writes to a blob file as it
 ; arrives (sending `out` first: 100 Continue) and passes as the input's `blob`.  The entry: send `out`, then
 ; close if `close`; a db entry also returns the database to commit.
-(rec http.framing (len int) (need int) (close int) (out bytes) (spool int))
+(rec http.framing (len int) (need int) (close int) (out bytes) (spool int) (want bytes)) ; want: the app version the request needs
 (rec http.out (out bytes) (close int))
 (rec http.dbout (db db) (out bytes))
 
@@ -89,27 +89,32 @@
 (def http.continue ((in bytes)) bytes (http.continue-h (http.head-block in)))
 (def http.continue-h ((h bytes)) bytes ; the interim reply a client that sent "expect: 100-continue" waits for
   (if (bytes.starts-with (bytes.to-lower (http.header-in h "expect")) "100-continue") "HTTP/1.1 100 Continue\r\n\r\n" ""))
-(def http.fail (status (body bytes)) http.framing (new http.framing 0 0 1 (http.render (http.text status body) 1) 0))
+(def http.fail (status (body bytes)) http.framing (new http.framing 0 0 1 (http.render (http.text status body) 1) 0 ""))
 ;
 ; The framer runs on every request, so it finds the blank line, the request line, the header block and the
 ; content-length once each and decides from them.  It answers exactly what http.framer-spec (the definition
 ; from http.spool-len, http.frame-bytes and http.need) answers; the test http-framer-matches-spec checks that.
+; A request may name the app version it needs (docs/reload.md): "pure-want-version: V" with V a version from
+; `pure version FILES` (8 to 32 hex digits) or "latest" (whatever the files hold now).  The framer hands it to the
+; host as want; under pure serve --reload the host runs the request on that version or later, waiting for a save
+; still to come, and answers 409 through http.trap when it cannot (a rejected or unknown version).
+(def http.want ((h bytes)) bytes (http.header-in h "pure-want-version"))
 (def http.framer ((x http.in)) http.framing ; --frame http.framer; after a request with connection: close, the host closes
   (let in (. http.in in x) (let e (http.head-end in)
-    (if (< e 0) (if (> (len in) (http.max-head)) (http.fail 413 "request too large\n") (new http.framing 0 0 0 "" 0))
+    (if (< e 0) (if (> (len in) (http.max-head)) (http.fail 413 "request too large\n") (new http.framing 0 0 0 "" 0 ""))
     (if (> e (http.max-head)) (http.fail 413 "request too large\n")
     (let l (http.req-line in) (if (< (http.sp2 l) 0) (http.fail 400 "bad request\n")
     (let h (bytes.slice in (+ (http.line-end in) 1) (+ e 2)) (let cl (http.content-length h)
     (if (< cl 0) (http.fail 400 "bad request\n")
-    (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) (new http.framing (+ e 4) 0 (not (http.keep-alive-hl h l)) (http.continue-h h) cl)
+    (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) (new http.framing (+ e 4) 0 (not (http.keep-alive-hl h l)) (http.continue-h h) cl (http.want h))
     (if (> cl (http.max-body)) (http.fail 413 "request too large\n")
-    (let t (+ (+ e 4) cl) (if (< (len in) t) (new http.framing 0 t 0 "" 0) (new http.framing t 0 (not (http.keep-alive-hl h l)) "" 0)))))))))))))))
+    (let t (+ (+ e 4) cl) (if (< (len in) t) (new http.framing 0 t 0 "" 0 "") (new http.framing t 0 (not (http.keep-alive-hl h l)) "" 0 (http.want h))))))))))))))))
 (def http.framer-spec ((x http.in)) http.framing ; the framer as first written: each question asked of the whole buffer
   (let in (. http.in in x) (let sp (http.spool-len in)
-    (if (> sp 0) (new http.framing (+ (http.head-end in) 4) 0 (not (http.keep-alive in)) (http.continue in) sp)
+    (if (> sp 0) (new http.framing (+ (http.head-end in) 4) 0 (not (http.keep-alive in)) (http.continue in) sp "")
     (let n (http.frame-bytes in)
-    (if (> n 0) (new http.framing n 0 (not (http.keep-alive in)) "" 0)
-    (if (== n -1) (http.fail 400 "bad request\n") (if (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "" 0)))))))))
+    (if (> n 0) (new http.framing n 0 (not (http.keep-alive in)) "" 0 "")
+    (if (== n -1) (http.fail 400 "bad request\n") (if (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "" 0 "")))))))))
 (def http.framing-eq ((a http.framing) (b http.framing))
   (and (and (== (. http.framing len a) (. http.framing len b)) (== (. http.framing need a) (. http.framing need b)))
     (and (and (== (. http.framing close a) (. http.framing close b)) (== (. http.framing spool a) (. http.framing spool b))) (bytes.eq (. http.framing out a) (. http.framing out b)))))
@@ -138,8 +143,8 @@
 (def http.reason (s) bytes
   (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
   (if (== s 303) "See Other" (if (== s 304) "Not Modified" (if (== s 400) "Bad Request" (if (== s 401) "Unauthorized" (if (== s 403) "Forbidden"
-  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 413) "Payload Too Large" (if (== s 422) "Unprocessable Content"
-  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status")))))))))))))))))))
+  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 422) "Unprocessable Content"
+  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))
 (def http.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c)))) ; no header injection
 (def http.cat3 ((a bytes) (b bytes) (c bytes)) bytes (bytes.concat (bytes.concat a b) c))
 (def http.line ((name bytes) (value bytes)) bytes (http.cat3 (http.clean name) ": " (bytes.concat (http.clean value) "\r\n")))
@@ -193,9 +198,20 @@
 ; ---- answering the host
 (def http.send ((r http.response)) http.out (new http.out (http.render r 0) 0))
 (def http.send-tx ((t http.tx)) http.dbout (new http.dbout (. http.tx db t) (http.render (. http.tx res t) 0)))
-(def http.trap ((x http.in)) http.out (new http.out (http.render (http.text 500 "resource trap\n") 1) 1)) ; --trap http.trap
+(def http.trap ((x http.in)) http.out ; --trap http.trap: a trap is a 500; a request whose wanted version cannot run is a 409 saying why
+  (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n")) (http.text 500 "resource trap\n")) 1) 1)))
+; the response with "pure-version: V" after its status line, V the app version that answered (docs/reload.md)
+(def http.versioned ((v bytes) (out bytes)) bytes
+  (let e (bytes.find out "\r\n") (if (or (== (len v) 0) (< e 0)) out (http.cat3 (bytes.slice out 0 (+ e 2)) (http.cat3 "pure-version: " v "\r\n") (bytes.slice out (+ e 2) (len out))))))
+(def http.stamp ((x http.in) (o http.out)) http.out (new http.out (http.versioned (. http.in version x) (. http.out out o)) (. http.out close o)))
 
 ; ---- tests
+(test http-want (and (bytes.eq (. http.framing want (http.framer (http.input "GET / HTTP/1.1\r\npure-want-version: latest\r\n\r\n"))) "latest")
+  (bytes.eq (. http.framing want (http.framer (http.input "GET / HTTP/1.1\r\nhost: x\r\n\r\n"))) "")))
+(test http-trap-stale (and (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" "version 0123abcd was not loaded"))) "HTTP/1.1 409 ")
+  (bytes.starts-with (. http.out out (http.trap (http.input ""))) "HTTP/1.1 500 ")))
+(test http-versioned (and (bytes.eq (http.versioned "v1" "HTTP/1.1 200 OK\r\nx: y\r\n\r\n") "HTTP/1.1 200 OK\r\npure-version: v1\r\nx: y\r\n\r\n")
+  (bytes.eq (http.versioned "" "HTTP/1.1 200 OK\r\n\r\n") "HTTP/1.1 200 OK\r\n\r\n")))
 (test http-frame-get (== (http.frame-bytes "GET / HTTP/1.1\r\nhost: x\r\n\r\n") 27))
 (test http-frame-incomplete (and (== (http.frame-bytes "GET / HTTP/1.1\r\nhost: x\r\n") 0) (== (http.frame-bytes "") 0)))
 (test http-frame-body (and (== (http.frame-bytes "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\nping") 43) (== (http.frame-bytes "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\npi") 0)))
@@ -250,5 +266,7 @@ content-length: 0
 ; ---- proofs
 (prove http-status-in-range (s) (let c (http.status-code s) (and (>= c 100) (<= c 999))))
 (prove http-clean-no-crlf ((s bytes)) (and (< (bytes.index-of-byte (http.clean s) 13) 0) (< (bytes.index-of-byte (http.clean s) 10) 0)))
+(prove http-versioned-unversioned-kept ((o bytes)) (bytes.eq (http.versioned "" o) o)) ; no version: the response is untouched
+(prove http-stale-is-409 ((st bytes)) (or (== (len st) 0) (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" st))) "HTTP/1.1 409 ")))
 (prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))

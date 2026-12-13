@@ -20,23 +20,23 @@
 ; between two pushes are one push, a client that reconnects sends the cursor it has, and nothing is lost when
 ; a wake is coalesced, delayed or dropped (the ring overran), since the database, not the wake, holds the data.
 
-(rec live.in (in bytes) (now int) (entropy bytes) (blob bytes) (state bytes))
+(rec live.in (in bytes) (now int) (entropy bytes) (blob bytes) (state bytes) (version bytes) (stale bytes))
 (rec live.out (db db) (out bytes) (close int) (state bytes) (topics bytes) (notify bytes))
 (rec live.reply (out bytes) (close int)) ; --trap's answer
-(def live.input ((b bytes) (st bytes) now) live.in (new live.in b now "" "" st)) ; for tests
-(def live.http ((x live.in)) http.in (new http.in (. live.in in x) (. live.in now x) (. live.in entropy x) (. live.in blob x)))
+(def live.input ((b bytes) (st bytes) now) live.in (new live.in b now "" "" st "" "")) ; for tests
+(def live.http ((x live.in)) http.in (new http.in (. live.in in x) (. live.in now x) (. live.in entropy x) (. live.in blob x) (. live.in version x) (. live.in stale x)))
 (def live.ws ((x live.in)) (== (bget (. live.in state x) 0 0) 87)) ; "W": the connection upgraded
 
 ; ---- the host hooks
 (def live.framer ((x live.in)) http.framing ; --frame live.framer
   (if (live.ws x)
     (let n (ws.frame-bytes (. live.in in x))
-      (if (> n 0) (new http.framing n 0 0 "" 0)
-      (if (== n 0) (new http.framing 0 0 0 "" 0)
-        (new http.framing 0 0 1 (ws.close-frame (if (== n -1) 1002 1009) "") 0))))
+      (if (> n 0) (new http.framing n 0 0 "" 0 "")
+      (if (== n 0) (new http.framing 0 0 0 "" 0 "")
+        (new http.framing 0 0 1 (ws.close-frame (if (== n -1) 1002 1009) "") 0 ""))))
     (http.framer (live.http x))))
-(def live.trap ((x live.in)) live.reply ; --trap live.trap: a WebSocket gets close 1011, HTTP a 500
-  (if (live.ws x) (new live.reply (ws.close-frame 1011 "") 1) (new live.reply (http.render (http.text 500 "resource trap\n") 1) 1)))
+(def live.trap ((x live.in)) live.reply ; --trap live.trap: a WebSocket gets close 1011, HTTP what http.trap answers (a 500, or a 409 for a version that cannot run)
+  (if (live.ws x) (new live.reply (ws.close-frame 1011 "") 1) (let o (http.trap (live.http x)) (new live.reply (. http.out out o) 1))))
 
 ; ---- connection state
 (def live.be64 (n) bytes (bytes 8 i (shr n (* 8 (- 7 i)))))
