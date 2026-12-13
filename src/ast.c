@@ -50,7 +50,8 @@ typedef struct Def {
     void *code[2]; int codelen[2]; /* [0] production, [1] traced */
     H ckey[2];            /* code_key the installed code was generated under */
     int esz; H ik; u8 esz_ok, ik_ok; /* inliner memos: expanded size and expansion hash (kept exact by inl_replaced) */
-    int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
+    int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment or too big (then an uninterpreted function) */
+    u64 smt_x;            /* the size of the body's encoding with every defined callee expanded (see smt_define) */
     u8 smt_abs;           /* solver-side: the encoding abstracts something (a loop remainder, an opaque callee), so a model may be spurious */
     int sumof;            /* a summary (summary NAME f params r post): 1 + f's symbol; its claim is (let r (f params...) post) */
     u8 sum_state;         /* a summary: 0 not yet proved here, 1 being proved, 2 proved (assumed at f's call sites), 3 not proved */

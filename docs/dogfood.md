@@ -48,16 +48,21 @@ On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /u
 
 | Claim | Result |
 |---|---|
-| `bounded-app-session-roundtrip`: a stored session names its user until it expires, then nobody | bounded (proved in 6 ms over raw keys; over the `token` table Z3 sometimes proves it, often times out on the composition) |
-| `bounded-app-logout-ends-session` (for `now >= 0`) | bounded (as above) |
+| `app-session-roundtrip`: a stored session names its user until it expires, then nobody | proved for every length, 1.8 s (own solver; was bounded over the `token` table) |
+| `bounded-app-logout-ends-session` (for `now >= 0`) | bounded, 11 s |
 | `app-sessions-independent`: storing one session never changes what another token resolves to | proved over raw keys; dropped with the move to tables (it needs `token.valid`'s invariants as hypotheses), checked by the `app-logout` test |
 | generated per table (`docs/tables.md`): `T.save-has`, `T.save-finds-IX`, `T.del-removes`, `T.save-stays-inside`, `T.del-stays-inside`, `T.codec-F` | proved for every database and length; `user`'s later string fields' codec claims are bounded |
 | `app-gate-private`: a private route with no session is answered 401 | proved, 1 ms |
-| `app-only-gets-are-public`: no non-GET request except signup and login reaches a public handler (the whole router), now a `summary` of `classify` | proved, 0.46 s |
+| `app-only-gets-are-public`: no non-GET request except signup, login, join and signin reaches a public handler (the whole router), a `summary` of `classify` | proved, 0.65 s (was about 10.5 s) |
+| `app-private-routes-need-a-session`: a summary of `respond`: every private route without a live session answers 401, whatever the session check decided | proved, 28 ms |
+| `app-private-needs-credentials`: through `handle`, a private route with no bearer token and no cookie answers 400, 401 or 403 | proved, 1.3 s |
+| `app-no-5xx`: no request makes `handle` answer 5xx, except `direct-upload`'s 500 when storage refuses the upload it just made (not yet decidable) | proved, 2.8 s |
+| `app-profile-ignores-email`: the public profile's status, length and every byte are the same whatever email is written | proved, 18 ms |
+| `app-*-status`: one status summary per handler (all but `delete-post`, whose writes `bounded-app-delete-others-noop` reads), then `run-pub`, `run-priv`; `app-param-opaque` makes request parameters opaque | proved, 2 ms to 1.9 s each |
 | `app-files-private`: a private file is decided readable for its owner only | proved, 3 ms |
-| `bounded-app-delete-others-noop`: deleting someone else's post changes no key | bounded |
+| `bounded-app-delete-others-noop`: deleting someone else's post changes no key | bounded, 0.27 s (10 s before) |
 
-Function summaries, uninterpreted loops and calls, and `flat` landed in PR 54 (`docs/design.md`, Function summaries). On the app as it stood before the HTML pages, session framework and tables (commit d609819), 23 app claims proved with the own solver in 1.0 s, including "every private route answers 401 without a session through `handle`", "no request gets a 5xx" and "the public profile ignores the email" (`examples/summaries.pure` keeps small versions). Re-stating them on the current app is the next step.
+All 32 `app-` claims prove with the own solver in 13.6 s and 1.25 GB: `PURE_PROVE_ONLY=app- build/pure prove $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure`. Function summaries, uninterpreted loops and calls, and `flat` (PR 54, `docs/design.md`, Function summaries) closed gaps 1, 2 (for deterministic code) and 4.
 
 ## Fixed while building it (in this change)
 
