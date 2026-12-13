@@ -54,7 +54,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
 | `src/backup.c` | `pure backup`: logical full and incremental backups, and `import` (an initial load from entries in any order) of a database directory (`--db`) or node log (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
-| `deploy/` | Single-node deployment: systemd units for the server and the backup timer, `install.sh`. |
+| `deploy/` | Single-node deployment: systemd units for the server, the backup timer and shipping backups to S3, `install.sh`. |
 | `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, compaction, forward-replay recovery, scrub, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations); lays out the Mach-O image too. |
 | `src/macho.c` | ARM64 macOS Mach-O for `pure build --target macos` (the default on a Mac): load commands, in-tree SHA-256, ad-hoc code signature. |
@@ -68,7 +68,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `examples/app/` | `feed.pure`: a social-feed JSON API (sessions, posts, follows, paginated feed) built to dogfood Pure; run by `make check`. |
 | `docs/dogfood.md` | What building the app found missing, ranked, and the Rails-parity roadmap. |
-| `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
+| `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`, `codec`; `s3` and `gmail` contracts), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/macos.md` | Building and running on Apple silicon: what was ported, how it was checked without a Mac, the steps to confirm on the M2. |
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
@@ -92,6 +92,7 @@ make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-
 make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
 make tls-check     # crypto/TLS/SigV4 vectors, then TLS 1.3 interop against OpenSSL (tests/tls-interop.sh)
+tests/services.sh  # examples/receipts.pure and backup ship/fetch live against HTTPS stand-ins for S3, Gmail, OAuth, IMDS (needs botocore)
 make db-check      # src/db.c on 1M keys against a reference, with timings
 make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers

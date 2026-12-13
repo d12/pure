@@ -20,7 +20,7 @@ struct Out {
     int kind, fd, st; Endp *e; Tls *t; /* kind 1 (a Conn is 0); st: 0 connecting, 1 TLS handshake, 2 request in flight, 3 idle in the pool */
     Buf req; size_t roff; Buf in; int reused, queued, sent, head, idem; double deadline, idle_since; void *f;
 };
-static int cl_ep = -1; static char cl_ca[1024]; static int cl_ca_loaded;
+static int cl_ep = -1; static int cl_ca_loaded; /* cl_ca (--ca) is declared in src/backup.c */
 static void cl_ca_load(void) {
     if (cl_ca_loaded) return; cl_ca_loaded = 1;
     const char *p = cl_ca[0] ? cl_ca : getenv("SSL_CERT_FILE") ? getenv("SSL_CERT_FILE") : "/etc/ssl/certs/ca-certificates.crt";
@@ -64,6 +64,35 @@ static int resp_parse(const char *p, size_t n, int head, int eof, Resp *r) {
         if (!eof) return bn > (1u << 25) ? -1 : 0; r->keep = 0; bput(&r->body, b, bn); return 1; }
 }
 
+/* ---- AWS credentials: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (/ AWS_SESSION_TOKEN) from the environment, or else the
+ * EC2 instance role through IMDSv2, refreshed five minutes before they expire (a blocking call, a few times a day).
+ * The role is how a node should hold keys: nothing on disk, and they rotate. $PURE_IMDS=HOST:PORT points elsewhere (tests). */
+static char aws_id[256], aws_secret[256], aws_token[4096]; static double aws_exp;
+static int sync_call(Endp *e, const char *method, Buf *req, int tmo_ms, Resp *r, Buf *raw);
+static int json_get(const char *s, const char *k, char *out, size_t on) { /* "k" : "value" (no escapes in what IMDS returns) */
+    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k); const char *p = strstr(s, pat); if (!p) return 0; p = strchr(p + strlen(pat), '"'); if (!p) return 0; p++;
+    const char *z = strchr(p, '"'); if (!z || (size_t)(z - p) >= on) return 0; memcpy(out, p, z - p); out[z - p] = 0; return 1;
+}
+static int aws_creds(void) {
+    const char *id = getenv("AWS_ACCESS_KEY_ID"), *sec = getenv("AWS_SECRET_ACCESS_KEY");
+    if (id && sec) { snprintf(aws_id, sizeof aws_id, "%s", id); snprintf(aws_secret, sizeof aws_secret, "%s", sec); const char *t = getenv("AWS_SESSION_TOKEN"); snprintf(aws_token, sizeof aws_token, "%s", t ? t : ""); aws_exp = 1e18; return 1; }
+    if (aws_id[0] && now() < aws_exp - 300) return 1;
+    Endp m = { 0 }; parse_url(getenv("PURE_IMDS") ? getenv("PURE_IMDS") : "169.254.169.254:80", &m, 0, 0); Resp r = { 0 }; Buf raw = { 0 }, rq = { 0 }; char tok[256] = "", role[256], path[400]; int ok = 0;
+    bprintf(&rq, "PUT /latest/api/token HTTP/1.1\r\nhost: %s\r\nx-aws-ec2-metadata-token-ttl-seconds: 21600\r\ncontent-length: 0\r\n\r\n", m.host);
+    if (!sync_call(&m, "PUT", &rq, 2000, &r, &raw) && r.status == 200 && r.body.n < sizeof tok) { memcpy(tok, r.body.p, r.body.n); tok[r.body.n] = 0; }
+    for (int step = 0; tok[0] && step < 2; step++) { rq.n = 0; raw.n = 0; free(r.body.p); r = (Resp){ 0 };
+        snprintf(path, sizeof path, "/latest/meta-data/iam/security-credentials/%s", step ? role : "");
+        bprintf(&rq, "GET %s HTTP/1.1\r\nhost: %s\r\nx-aws-ec2-metadata-token: %s\r\n\r\n", path, m.host, tok);
+        if (sync_call(&m, "GET", &rq, 2000, &r, &raw) || r.status != 200) break; bput(&r.body, "", 0);
+        if (!step) { size_t n = strcspn(r.body.p, "\r\n"); if (!n || n >= sizeof role) break; memcpy(role, r.body.p, n); role[n] = 0; continue; }
+        char ex[64] = ""; ok = json_get(r.body.p, "AccessKeyId", aws_id, sizeof aws_id) && json_get(r.body.p, "SecretAccessKey", aws_secret, sizeof aws_secret) && json_get(r.body.p, "Token", aws_token, sizeof aws_token);
+        json_get(r.body.p, "Expiration", ex, sizeof ex); struct tm t = { 0 }; aws_exp = now() + 3600;
+        if (strptime(ex, "%Y-%m-%dT%H:%M:%S", &t)) aws_exp = now() + (double)(timegm(&t) - time(0)); }
+    free(rq.p); free(raw.p); free(r.body.p);
+    if (!ok) { fprintf(stderr, "pure: no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run on EC2 with an instance role\n"); aws_exp = now() + 310; }
+    return ok;
+}
+
 /* ---- requests.  h: the program's header fields (lower-case names, CR/LF already cleaned). */
 static int oauth_refresh(Endp *e);
 static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, const u8 *query, size_t qn, Hdr *h, int nh, const u8 *body, size_t bn, Buf *o) {
@@ -74,8 +103,8 @@ static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, co
     if (bn || !strcmp(method, "POST") || !strcmp(method, "PUT") || !strcmp(method, "PATCH")) all[na++] = (Hdr){ "content-length", 14, (u8 *)cl, snprintf(cl, sizeof cl, "%zu", bn) };
     if (e->auth == 1) { time_t t = time(0); struct tm g; gmtime_r(&t, &g); strftime(amz, sizeof amz, "%Y%m%dT%H%M%SZ", &g); u8 d[32]; sha256(body, bn, d); hex_lower(d, 32, ph);
         all[na++] = (Hdr){ "x-amz-content-sha256", 20, (u8 *)ph, 64 }; all[na++] = (Hdr){ "x-amz-date", 10, (u8 *)amz, 16 };
-        const char *tk = getenv("AWS_SESSION_TOKEN"); if (tk && *tk) all[na++] = (Hdr){ "x-amz-security-token", 20, (u8 *)tk, strlen(tk) };
-        aws4_sign(getenv("AWS_ACCESS_KEY_ID"), getenv("AWS_SECRET_ACCESS_KEY"), e->region, e->service, amz, method, pn ? path : (u8 *)"/", pn ? pn : 1, query, qn, all, na, ph, &auth); }
+        aws_creds(); if (aws_token[0]) all[na++] = (Hdr){ "x-amz-security-token", 20, (u8 *)aws_token, strlen(aws_token) };
+        aws4_sign(aws_id, aws_secret, e->region, e->service, amz, method, pn ? path : (u8 *)"/", pn ? pn : 1, query, qn, all, na, ph, &auth); }
     else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
     bput(o, method, strlen(method)); bput(o, " ", 1); if (pn) bput(o, path, pn); else bput(o, "/", 1); if (qn) { bput(o, "?", 1); bput(o, query, qn); } bput(o, " HTTP/1.1\r\n", 11);
     for (int i = 0; i < na; i++) { bput(o, all[i].n, all[i].nn); bput(o, ": ", 2); bput(o, all[i].v, all[i].vn); bput(o, "\r\n", 2); }
@@ -120,7 +149,7 @@ static int oauth_refresh(Endp *e) {
 static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL */
     if (!strncmp(spec, "aws4:", 5)) { const char *c = strchr(spec + 5, ':'); if (!c || c - spec - 5 >= 32 || strlen(c + 1) >= 32) die("--sign NAME=aws4:REGION:SERVICE");
         memcpy(e->region, spec + 5, c - spec - 5); e->region[c - spec - 5] = 0; strcpy(e->service, c + 1); e->auth = 1;
-        if (!getenv("AWS_ACCESS_KEY_ID") || !getenv("AWS_SECRET_ACCESS_KEY")) die("--sign %s=aws4: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY", e->name); }
+        if (!aws_creds()) die("--sign %s=aws4: no credentials", e->name); }
     else if (!strncmp(spec, "bearer:", 7)) { const char *v = getenv(spec + 7); if (!v || strlen(v) >= sizeof e->tok) die("--sign %s=bearer:%s: the variable is not set", e->name, spec + 7); strcpy(e->tok, v); e->auth = 2; }
     else if (!strncmp(spec, "oauth2:", 7)) { e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(spec + 7, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 3; }
     else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL");
@@ -185,4 +214,64 @@ static void out_event(Out *o, u32 ev) {
             if (k < 0 || eof) { out_finish(o, o->in.n || o->sent ? 3 : 1, 0); return; } }
         else if (eof) { out_finish(o, 1, 0); return; } }
     out_watch(o);
+}
+
+/* ---- backups to S3 (`pure backup ship DIR URL`, `pure backup fetch URL DIR`; docs/backup.md)
+ * URL: https://BUCKET.s3.REGION.amazonaws.com/PREFIX.  Files are immutable once written, so shipping is upload-only:
+ * every file the bucket lacks, oldest first, so a base always lands before the incrementals on top of it.  Each
+ * upload carries x-amz-checksum-sha256, so S3 refuses a damaged transfer; restore re-verifies the BLAKE3 frames. */
+static int s3_call(Endp *e, const char *method, const char *path, const char *query, Hdr *h, int nh, const u8 *body, size_t bn, Resp *r, Buf *raw) {
+    for (int a = 0;; a++) { Buf rq = { 0 }; build_req(e, method, (const u8 *)path, strlen(path), (const u8 *)query, strlen(query), h, nh, body, bn, &rq);
+        int tr = sync_call(e, method, &rq, 120000, r, raw); free(rq.p);
+        int again = (tr == 1 || (!tr && (r->status == 500 || r->status == 503 || r->status == 429)) || ((tr == 2 || tr == 3) && strcmp(method, "POST")));
+        if (!again || a == 4) return tr; /* every call here is idempotent: a PUT of the same immutable bytes, a GET, a list */
+        free(r->body.p); r->body = (Buf){ 0 }; sleep(1 << a); }
+}
+static void s3_endpoint(const char *url, Endp *e, char *prefix, size_t pn) {
+    char path[1024]; memset(e, 0, sizeof *e); strcpy(e->name, "backup"); parse_url(url, e, path, sizeof path);
+    const char *h = strstr(e->host, ".s3."), *region = getenv("AWS_REGION");
+    char rg[32] = "us-east-1"; if (region) snprintf(rg, sizeof rg, "%s", region); else if (h) { const char *s = h + 4, *d = strchr(s, '.'); if (d && d - s < 32 && strncmp(s, "amazonaws", 9)) { memcpy(rg, s, d - s); rg[d - s] = 0; } }
+    char spec[80]; snprintf(spec, sizeof spec, "aws4:%s:s3", rg); endpoint_sign(e, spec);
+    const char *p = path; while (*p == '/') p++; snprintf(prefix, pn, "%s", p); size_t l = strlen(prefix); while (l && prefix[l - 1] == '/') prefix[--l] = 0;
+}
+static int s3_list(Endp *e, const char *prefix, char ***names) { /* object names under PREFIX/ (ListObjectsV2, every page); -1 on failure */
+    int n = 0; char tok[1024] = ""; *names = 0;
+    for (;;) { Buf q = { 0 }; char pf[1100]; snprintf(pf, sizeof pf, "%s%s", prefix, *prefix ? "/" : "");
+        if (tok[0]) { bput(&q, "continuation-token=", 19); uri_enc(&q, (u8 *)tok, strlen(tok), 0); bput(&q, "&", 1); }
+        bput(&q, "list-type=2&prefix=", 19); uri_enc(&q, (u8 *)pf, strlen(pf), 0);
+        Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(e, "GET", "/", q.p, 0, 0, (u8 *)"", 0, &r, &raw); free(q.p);
+        if (tr || r.status != 200) { fprintf(stderr, "list %s: transport %d, status %d\n", prefix, tr, r.status); free(raw.p); free(r.body.p); return -1; }
+        bput(&r.body, "", 0); char *s = r.body.p;
+        for (char *k = s; (k = strstr(k, "<Key>"));) { k += 5; char *z = strstr(k, "</Key>"); if (!z) break; const char *b = k + strlen(pf);
+            if ((size_t)(z - k) > strlen(pf) && !memchr(b, '/', z - b)) { *names = realloc(*names, (n + 1) * sizeof(char *)); (*names)[n++] = strndup(b, z - b); } k = z; }
+        char *t = strstr(s, "<NextContinuationToken>"); int more = strstr(s, "<IsTruncated>true</IsTruncated>") != 0; tok[0] = 0;
+        if (more && t) { t += 23; char *z = strstr(t, "</"); if (z && z - t < (long)sizeof tok) { memcpy(tok, t, z - t); tok[z - t] = 0; } }
+        free(raw.p); free(r.body.p); if (!more || !tok[0]) return n; }
+}
+static int bk_ship(const char *dir, const char *url) {
+    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); BkFile *fl; int nf = bk_list(dir, &fl); char **have; int nh = s3_list(&e, prefix, &have);
+    if (nh < 0) return 1; int up = 0, bad = 0; u64 bytes = 0; double t0 = now();
+    for (int i = 0; i < nf; i++) { int there = 0; for (int j = 0; j < nh && !there; j++) there = !strcmp(have[j], fl[i].name); if (there) continue;
+        char p[4200], key[2200]; snprintf(p, sizeof p, "%s/%s", dir, fl[i].name); FILE *f = fopen(p, "rb"); if (!f) { bad++; continue; }
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); u8 *d = xmalloc(n ? n : 1); size_t got = fread(d, 1, n, f); fclose(f); if (got != (size_t)n) { free(d); bad++; continue; }
+        u8 h[32]; sha256(d, n, h); static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; char c64[48]; int o = 0;
+        for (int k = 0; k < 33; k += 3) { u32 w = h[k] << 16 | (k + 1 < 32 ? h[k + 1] << 8 : 0) | (k + 2 < 32 ? h[k + 2] : 0); c64[o++] = b64[w >> 18 & 63]; c64[o++] = b64[w >> 12 & 63]; c64[o++] = k + 1 < 32 ? b64[w >> 6 & 63] : '='; c64[o++] = k + 2 < 32 ? b64[w & 63] : '='; }
+        c64[o] = 0; Hdr hd[2] = { { "content-type", 12, (u8 *)"application/octet-stream", 24 }, { "x-amz-checksum-sha256", 21, (u8 *)c64, 44 } };
+        Buf kb = { 0 }; bput(&kb, "/", 1); snprintf(key, sizeof key, "%s%s%s", prefix, *prefix ? "/" : "", fl[i].name); uri_enc(&kb, (u8 *)key, strlen(key), 1);
+        Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(&e, "PUT", kb.p, "", hd, 2, d, n, &r, &raw);
+        if (tr || r.status != 200) { fprintf(stderr, "upload %s: transport %d, status %d %.*s\n", fl[i].name, tr, r.status, (int)(r.body.n < 300 ? r.body.n : 300), r.body.p ? r.body.p : ""); bad++; free(d); free(kb.p); free(raw.p); free(r.body.p); break; } /* stop: later files depend on this one */
+        up++; bytes += n; free(d); free(kb.p); free(raw.p); free(r.body.p); }
+    printf("shipped %d of %d files (%llu bytes) to %s in %.2f s; %d already there%s\n", up, nf, (unsigned long long)bytes, url, now() - t0, nf - up - bad, bad ? "; FAILED" : "");
+    return bad != 0;
+}
+static int bk_fetch(const char *url, const char *dir) {
+    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); char **have; int nh = s3_list(&e, prefix, &have); if (nh < 0) return 1;
+    mkdir(dir, 0755); int got = 0, bad = 0;
+    for (int i = 0; i < nh; i++) { char p[4200], tmp[4300], key[2200]; snprintf(p, sizeof p, "%s/%s", dir, have[i]); if (!access(p, F_OK)) continue;
+        Buf kb = { 0 }; bput(&kb, "/", 1); snprintf(key, sizeof key, "%s%s%s", prefix, *prefix ? "/" : "", have[i]); uri_enc(&kb, (u8 *)key, strlen(key), 1);
+        Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(&e, "GET", kb.p, "", 0, 0, (u8 *)"", 0, &r, &raw); free(kb.p);
+        if (tr || r.status != 200) { fprintf(stderr, "download %s: transport %d, status %d\n", have[i], tr, r.status); bad++; }
+        else { snprintf(tmp, sizeof tmp, "%s.part", p); FILE *f = fopen(tmp, "wb"); if (!f || fwrite(r.body.p, 1, r.body.n, f) != r.body.n || fclose(f) || rename(tmp, p)) { bad++; unlink(tmp); } else got++; }
+        free(raw.p); free(r.body.p); }
+    printf("fetched %d of %d files from %s into %s%s\n", got, nh, url, dir, bad ? "; FAILED" : ""); return bad != 0;
 }
