@@ -33,7 +33,7 @@ static void b3_cv(const B3Out *o, u32 cv[8]) { u32 t[16]; b3_compress(o->cv, o->
 static B3Out b3_chunk(const u8 *p, size_t n, u64 chunk) { /* n in [0, 1024]; last block left pending */
     B3Out o; memcpy(o.cv, B3_IV, 32); u32 start = B3_CHUNK_START; u8 buf[64];
     while (n > 64) { b3_words(p, o.blk); u32 t[16]; b3_compress(o.cv, o.blk, chunk, 64, start, t); memcpy(o.cv, t, 32); start = 0; p += 64; n -= 64; }
-    memset(buf, 0, 64); memcpy(buf, p, n); b3_words(buf, o.blk);
+    memset(buf, 0, 64); if (n) memcpy(buf, p, n); b3_words(buf, o.blk);
     o.ctr = chunk; o.blen = (u32)n; o.flags = start | B3_CHUNK_END; return o;
 }
 static B3Out b3_parent(const u32 l[8], const u32 r[8]) {

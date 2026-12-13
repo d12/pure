@@ -9,7 +9,7 @@ static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s); if (!
 typedef struct { char *p; size_t n, cap; } Buf;
 static void bput(Buf *b, const void *s, size_t n) {
     if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); }
-    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+    if (n) memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
 }
 static void bprintf(Buf *b, const char *f, ...) {
     char tmp[256]; va_list a; va_start(a, f); int n = vsnprintf(tmp, sizeof tmp, f, a); va_end(a);
