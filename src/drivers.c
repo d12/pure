@@ -1,8 +1,8 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE [--reads] | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
-    pack_open(); sym_init(); runtime_init();
+    pack_open(); sym_init(); runtime_init(); db_init();
     if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1;
         for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); }
         return session(argv[2], argv[3], check, proofs); }
@@ -19,7 +19,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "test")) {
         double tc; compile_all(1, &tc); pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
-        for (int i = 0; i < ntests; i++) { run_test(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
+        int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
+        for (int i = 0; i < ntests; i++) { run_test(i); if (reads && db_rlog_n) { printf("%s\n", sym_name[tests[i].sym]); db_print_reads(stdout); } if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
         return fail != 0;

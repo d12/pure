@@ -24,7 +24,7 @@ static int tc(Node *e) {
     case K_CALL: { Def *c = defs[e->a];
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { terr = "argument type mismatch"; return -1; } }
         t = c->rty; break; }
-    case K_LEN: if (SUB(0) < 0) return -1; if (tkind[a] == 0) { terr = "len takes an array or bytes"; return -1; } t = T_INT; break;
+    case K_LEN: if (SUB(0) < 0) return -1; if (tkind[a] == 0 || tkind[a] == 4) { terr = "len takes an array or bytes"; return -1; } t = T_INT; break;
     case K_GET: if (SUB(0) < 0) return -1; if (tkind[a] != 2) { terr = "get takes an (arr T); use bget for bytes"; return -1; }
         t = telem[a]; WANT(1, T_INT, "index must be an int"); WANT(2, t, "get default must have the element type"); break;
     case K_BGET: WANT(0, T_BYTES, "bget takes bytes"); WANT(1, T_INT, "index must be an int"); WANT(2, T_INT, "bget default must be an int"); t = T_INT; break;
