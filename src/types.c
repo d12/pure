@@ -62,7 +62,21 @@ static int type_ok(int t) {
     if (tkind[t] == 3 && (!defs[telem[t]] || defs[telem[t]]->kind != D_REC)) { terr = "unknown record type"; return 0; }
     return 1;
 }
+/* A contract (docs/effects.md) ties an outgoing request record to the closed set of outcomes the program
+ * may observe, and to the mold: a total Pure function from the raw response (a record the runtime fills by
+ * field name) to that set.  The outcome sum must have a `nonconforming` variant, so a response the contract
+ * does not describe is still a value every caller handles, and the runtime can see that it happened. */
+static int typecheck_contract(Def *d) {
+    Def *rq = defs[d->callees[0]], *o = defs[d->callees[1]], *m = defs[d->callees[2]];
+    if (!rq || rq->kind != D_REC || rq->nv) { terr = "contract: the request must be a record"; return 0; }
+    if (!o || o->kind != D_REC || !o->nv) { terr = "contract: the outcome must be a sum"; return 0; }
+    int nc = 0; for (int v = 0; v < o->nv; v++) nc |= !strcmp(sym_name[o->vname[v]], "nonconforming");
+    if (!nc) { terr = "contract: the outcome sum needs a nonconforming variant"; return 0; }
+    if (!m || m->kind != D_FN || m->np != 1 || tkind[m->pty[0]] != 3 || !defs[telem[m->pty[0]]] || defs[telem[m->pty[0]]]->nv || m->rty != rec_of(o->sym)) { terr = "contract: the mold must be (def m ((r RAW)) OUT ...) with a record RAW"; return 0; }
+    return 1;
+}
 static int typecheck(Def *d) {
+    if (d->kind == D_CONTRACT) return typecheck_contract(d);
     if (d->kind == D_REC) { for (int i = 0; i < d->nf; i++) if (!type_ok(d->fty[i])) return 0;
         for (int v = 0; v < d->nv; v++) for (int i = 0; i < d->vnf[v]; i++) if (!type_ok(d->vfty[v][i])) return 0; return 1; }
     for (int i = 0; i < d->np; i++) if (!type_ok(d->pty[i])) return 0;
