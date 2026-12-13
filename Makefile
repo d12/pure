@@ -23,11 +23,10 @@ $(PURE): $(SRCS)
 test: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
 
-# Run proofs (needs z3 on PATH). Claims named bounded-* may be proved only up to the
+# Run proofs (own solver; z3 on PATH is needed only for array/datatype claims). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
 # refuted; every other claim must be proved.
 prove: $(PURE)
-	@command -v z3 >/dev/null || { echo "z3 not on PATH (pip install z3-solver)"; exit 1; }
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
 	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \
 	  if echo "$$out" | grep -v '^wrong-' | grep -v '^bounded-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
