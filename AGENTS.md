@@ -65,6 +65,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `docs/fuzz.md` | Sanitizers and the in-tree fuzzer (`tests/fuzz.c`): targets, the hash-fixup boundary, findings. |
+| `docs/verify.md` | Whether the C implementation can be proved free of memory bugs (CBMC with SAT or Z3): what was proved, the limits, a plan. Harnesses in `research/verify/`. |
 | `docs/rust.md` | Why the implementation stays in C rather than Rust: measured port of the SAT core, memory-bug history, what would change the decision. |
 | `research/reports/` | Two research reports on precise test selection that led to this design. |
 | `research/notes/` | Sourced notes behind the reports. |
