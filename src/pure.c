@@ -104,4 +104,5 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "tls.c"
 #include "sign.c"
 #include "host.c"
+#include "blob.c"
 #include "drivers.c"

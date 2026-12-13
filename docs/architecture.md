@@ -37,7 +37,7 @@ The core calls a Pure entry point and binds its argument and result **by field n
 
 ```
 pure serve FILES ENTRY [--frame FN] [--trap FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
-           [--config FILE]... [--tick FN [--tick-ms N] [--jobs N]]
+           [--config FILE]... [--tick FN [--tick-ms N] [--jobs N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES]
 ```
 
 The entry is one of:
@@ -50,11 +50,13 @@ The entry is one of:
 
 Each may take one more parameter, last: the config record (below).
 
-**Input record `I`.** The host fills `(in bytes)`, plus `(now int)` (wall-clock milliseconds) and `(entropy bytes)` (32 random bytes) if the record has them. Any other field is refused at startup. Clock and entropy are inputs, so the entry stays a pure function of its argument, and a transaction that reruns after a race sees the same values.
+**Input record `I`.** The host fills `(in bytes)`, plus `(now int)` (wall-clock milliseconds), `(entropy bytes)` (32 random bytes) and `(blob bytes)` (a spooled body's reference, below; "" otherwise) if the record has them. Any other field is refused at startup. Clock and entropy are inputs, so the entry stays a pure function of its argument, and a transaction that reruns after a race sees the same values.
 
 **Without `--frame` (stream mode),** `in` is every byte buffered on the connection and not yet consumed. `O` has `(used int)` and `(out bytes)`, and may have `(close int)` and `(need int)`. The host sends `out`, drops `used` bytes, and calls again while bytes remain and the entry consumes some. When a call consumes nothing, the host waits until `need` bytes are buffered (or one more byte). After `close`, it sends `out` and closes.
 
 **With `--frame FN` (message mode),** the host first calls `(def FN ((x I)) F ...)` on the buffered bytes. `F` has `(len int)` and `(out bytes)`, and may have `(close int)` and `(need int)`. When `len > 0`, the first `len` bytes are one message: the host calls the entry with `in` set to exactly that message, sends the entry's `out`, consumes the message, and closes the connection afterwards if `F` or the entry said `close`. When `len <= 0`, the host sends `F`'s `out` (an error reply, say) and closes or waits for `need` bytes. In this mode `O` has `(out bytes)` and may have `(close int)`. Message mode exists so that flows, whose reply comes several steps after the request, never have to carry the connection's framing state.
+
+**Spooled bodies (`spool`).** The framer's result may have `(spool int)`. When `len > 0` and `spool > 0`, the first `len` bytes are the message's head and the next `spool` bytes its body: the host sends `F`'s `out` (an interim reply), writes the body to a file in the blob directory as it arrives (SHA-256 as it goes, durable under its hash), and calls the entry with `in` = the head and `blob` = the body's 48-byte reference. The body is never buffered whole (`--max-spool`, default 4 GiB). The primitives `(blob-read ref off n)`, `(blob-find ref pat from)` and `(blob-of b)` read and make references; a contract request's `(body-blob bytes)` field sends a referenced slice as the body; `(presign name target now)` makes a presigned URL for an `aws4`-signed endpoint with a key no value holds. All of it is protocol-neutral; `docs/storage.md` describes it and the framework's use of it.
 
 **Traps.** An arena exhaustion or other trap in Pure code, or a flow over `--max-steps`, calls `--trap FN` (same input record, a fresh arena, its database never committed) and sends its answer. Without `--trap`, the connection is closed.
 
@@ -71,8 +73,8 @@ Each may take one more parameter, last: the config record (below).
 The framework provides the records and functions this contract asks for:
 
 ```
-(rec http.in (in bytes) (now int) (entropy bytes))
-(rec http.framing (len int) (need int) (close int) (out bytes))   ; http.framer's result
+(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes))
+(rec http.framing (len int) (need int) (close int) (out bytes) (spool int))   ; http.framer's result
 (rec http.out (out bytes) (close int))
 (rec http.dbout (db db) (out bytes))
 ```
@@ -124,5 +126,7 @@ Parsing in Pure costs about 10% on these small requests: two calls per request (
 Built: the host contract above, `framework/http.pure` with its tests and proofs, every serving example ported, deploy and benchmarks updated, and the fuzzer driving the Pure framer. Then forms and percent-decoding, HTML templates (`framework/html.pure`), cookies, signed sessions and CSRF (`framework/session.pure`, over the `mac` primitive and `--key`), and JSON (`lib/json.pure`); `examples/app/feed.pure` uses all of them.
 
 Then background work and settings: the `--tick` and `--config` hooks above, the queue in `lib/jobs.pure` and mailers in `framework/mailer.pure` (`docs/jobs.md`).
+
+Then file uploads and storage: the `spool` framing field and blob references in the host, multipart forms and Active Storage in `framework/` (`docs/storage.md`).
 
 Next, all in `framework/`: routing helpers and chunked request bodies. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.

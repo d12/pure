@@ -71,6 +71,30 @@
 (contract s3.get s3.req s3.get-out s3.get-mold)
 (contract s3.delete s3.req s3.delete-out s3.delete-mold)
 
+; ---- blobs (lib/blob.pure) and object metadata, for framework/storage.pure
+; s3.put-blob: PUT with a blob slice as the body (`body-blob`, a reference: the runtime sends the bytes behind
+; it, which are never a value); same outcomes as s3.put.  The timeout grows with the size: at least 1 MB/s.
+(rec s3.blob-req (method bytes) (path bytes) (query bytes) (body-blob bytes) (content-type bytes) (timeout-ms int))
+(def s3.put-blob-req ((path bytes) (ref bytes) (content-type bytes) size) s3.blob-req (new s3.blob-req "PUT" path "" ref content-type (+ 30000 (/ (max 0 size) 1000))))
+(contract s3.put-blob s3.blob-req s3.put-out s3.put-mold)
+; s3.head: does the object exist, and how long is it (after a direct upload through a presigned URL)
+(rec s3.head-raw (transport int) (status int) (body bytes) (etag bytes) (content-length bytes) (x-amz-bucket-region bytes))
+(sum s3.head-out (found (size int) (etag bytes)) (missing) (throttled) (server-error (status int)) (denied (code bytes)) (wrong-region (region bytes))
+  (no-bucket) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def s3.head-req ((path bytes)) s3.req (new s3.req "HEAD" path "" "" "" "" 10000))
+(def s3.size ((s bytes)) (if (and (bytes.is-int s) (> (len s) 0)) (bytes.parse-int s) -1))
+(def s3.head-mold ((h s3.head-raw)) s3.head-out ; a HEAD answer has no body, so no error code: 404 is missing (NoSuchBucket looks the same)
+  (let s (. s3.head-raw status h) (let t (. s3.head-raw transport h)
+    (if (!= t 0) (make s3.head-out unreachable t)
+    (if (or (== s 429) (== s 503)) (make s3.head-out throttled)
+    (if (== s 500) (make s3.head-out server-error s)
+    (if (== s 403) (make s3.head-out denied "")
+    (if (or (== s 301) (== s 400)) (make s3.head-out wrong-region (. s3.head-raw x-amz-bucket-region h))
+    (if (== s 404) (make s3.head-out missing)
+    (if (and (== s 200) (>= (s3.size (. s3.head-raw content-length h)) 0)) (make s3.head-out found (s3.size (. s3.head-raw content-length h)) (s3.unquote (. s3.head-raw etag h)))
+      (make s3.head-out nonconforming s "")))))))))))
+(contract s3.head s3.req s3.head-out s3.head-mold)
+
 ; ---- mold tests: raw responses as S3 sends them (bodies from the S3 error-response reference)
 (def s3.err ((code bytes)) bytes (bytes.concat (bytes.concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>" code) "</Code><Message>m</Message><RequestId>4442587FB7D0A2F9</RequestId></Error>"))
 (def s3.put-kind ((o s3.put-out)) (case s3.put-out o (stored (e) 1) (exists () 2) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
@@ -93,6 +117,12 @@
 (test s3-delete (and (== (s3.del-kind (s3.delete-mold (new s3.raw 0 204 "" "" ""))) 1) (== (s3.del-kind (s3.delete-mold (new s3.raw 2 0 "" "" ""))) 8)))
 (test s3-path (and (bytes.eq (. s3.req path (s3.get-req (s3.path "a b/c+d.txt"))) "/a%20b/c%2Bd.txt") (bytes.eq (. s3.req if-none-match (s3.create-req (s3.path "k") "" "")) "*")))
 (test s3-plain-key (and (s3.plain-key "receipts/r-1_a.txt") (and (not (s3.plain-key "a b")) (not (s3.plain-key "a?b")))))
+
+(def s3.head-kind ((o s3.head-out)) (case s3.head-out o (found (n e) 1) (missing () 2) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
+(test s3-head-found (case s3.head-out (s3.head-mold (new s3.head-raw 0 200 "" "\"e9\"" "1234" "")) (found (n e) (and (== n 1234) (bytes.eq e "e9")))
+  (missing () 0) (throttled () 0) (server-error (s) 0) (denied (c) 0) (wrong-region (g) 0) (no-bucket () 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test s3-head-missing (and (== (s3.head-kind (s3.head-mold (new s3.head-raw 0 404 "" "" "" ""))) 2) (== (s3.head-kind (s3.head-mold (new s3.head-raw 0 200 "" "" "" ""))) 9)))
+(test s3-put-blob-req (let q (s3.put-blob-req "/k" "REF" "image/png" 5000000) (and (== (. s3.blob-req timeout-ms q) 35000) (bytes.eq (. s3.blob-req body-blob q) "REF"))))
 
 ; ---- proofs over every raw response
 (prove s3-transport-unreachable ((r s3.raw)) (or (== (. s3.raw transport r) 0) (== (s3.put-kind (s3.put-mold r)) 8)))
