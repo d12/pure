@@ -48,6 +48,7 @@
 #include "pack.c"
 #include "store.c"
 #include "tests.c"
+#include "solver.c"
 #include "smt.c"
 #include "db.c"
 #include "elf.c"

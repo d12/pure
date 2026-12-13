@@ -29,7 +29,7 @@ make                                               # builds build/pure
 build/pure test  examples/basics.pure                 # runs tests, records which definitions each executed
 build/pure test  lib/bytes.pure lib/ints.pure examples/csv.pure   # several files load into one store
 build/pure run   examples/basics.pure count-primes 200000
-build/pure prove examples/basics.pure                 # needs `z3` on PATH (pip install z3-solver)
+build/pure prove examples/basics.pure                 # own solver; PURE_SOLVER=auto|own|z3|check (see below)
 PURE_SHOW_MODEL=1 build/pure prove FILES             # also prints the solver model behind an `unknown` verdict
 build/pure disasm examples/basics.pure send-points    # writes x86-64 and ARM64 code to /tmp/pure_*.bin
 build/pure session examples/basics.pure examples/basics.edits   # the edit loop: one top-level form per edit
@@ -155,10 +155,34 @@ Written in Pure, each file standalone, every function total (indices clamp, miss
 
 - **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `src/tests.c` implement this, with a reverse index from each definition to its tests (`rtest`).
 - **One edit recompiles one function.** Every call goes through a slot table at a fixed address (`SLOTS_P`/`SLOTS_T`). Machine code therefore depends only on its own body, and the code cache key (`code_key`) is the shallow hash plus slot ids, target and mode. Relinking is one pointer store.
-- **Proofs are cached by content.** Each definition is defined in a long-running Z3 process exactly once, under its Merkle hash (`smt_define`). Equivalence of two versions of a function is one query (`prove_equiv`). Loops with constant bounds of at most 64 iterations are unrolled; anything else reports "outside fragment".
+- **Proofs are cached by content.** Each definition is defined in the long-running solver exactly once, under its Merkle hash (`smt_define`). Equivalence of two versions of a function is one query (`prove_equiv`). Loops with constant bounds of at most 64 iterations are unrolled; anything else reports "outside fragment".
 - **Proof-driven early cutoff.** Between edits every test's trace is fresh, so after an edit to `f` the stale tests are exactly those whose trace contains `f`, and only because of `f`. If `f` is proved equal to its previous version on every input (callees at their current definitions), each of those tests would compute the same result, so none reruns. Their traces then take `f`'s new hash *plus the static closure of the new body*: the new body may call definitions the old one did not, and a later edit to one of those must still select the test. `extend_trace()` does this; the session's full-rerun check verifies it.
 - **Traces cost O(static closure), not O(symbols).** A test can only execute definitions in the static call closure of its body, so `exec_traced()` clears and scans the trace bytes of that closure alone (epoch-marked DFS), instead of the whole 1M-entry table.
 - **Edits are atomic.** `put_def` checks callees exist, arity matches for the definition and its callers, and no recursion. A failing edit leaves the store untouched, so it is always well-formed.
+
+## The own solver (`src/solver.c`)
+
+`smt.c` writes SMT-LIB text to a `FILE *` and reads replies from another. `solver_open()` makes that pair an in-process stdio cookie, so `smt.c` does not know which backend answers. `PURE_SOLVER` picks one:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Own solver. A query it cannot express (arrays, datatypes, lambdas) or does not finish within 1 s is handed to Z3, which is started only then and replayed the transcript. Without `z3` on PATH such queries answer `unknown`. |
+| `own` | Own solver only; `unknown` outside QF_BV or after 10 s. |
+| `z3` | The Z3 process, as before. |
+| `check` | Both on every query. Exits on any sat/unsat disagreement, and evaluates Z3's counterexamples under the own solver's semantics. |
+
+`PURE_SOLVER_STATS=1` prints per-query sizes and times; `PURE_SOLVER_LOG=file` saves the transcript.
+
+Per `check-sat`:
+
+1. **Terms.** Commands are parsed to hash-consed terms (Bool and bit-vectors of width 1 to 64; all of QF_BV that `smt.c` emits, plus the unsigned operations, `extract`, `concat` and the extensions). A `define-fun` body is a term over parameter leaves, and a call substitutes its arguments, so every definition is inlined and shared as a DAG.
+2. **Rewrites at construction.** Constant folding with the same concrete semantics used for checking, Boolean and `ite` simplification, and `(= (ite c k1 x) k)` collapsing, which removes the 0/1 Booleans `smt.c` emits around every comparison. Sums of constant multiples of atoms are put in a linear normal form, so `(g+1)*100` and `g*100+100` are the same term and `points-rewrite` is proved before any bit-blasting.
+3. **Bit-blasting** to an And-Inverter Graph with structural hashing: ripple-carry adders, shift-and-add multipliers (rows taken from the operand with more constant-zero bits), restoring division with SMT-LIB's divide-by-zero results, and barrel shifters with the over-width case.
+4. **Tseitin CNF** over the cone of the assertions only.
+5. **CDCL:** two watched literals with blockers, first-UIP learning with clause minimisation, VSIDS on a heap, phase saving, Luby restarts and LBD-based deletion of learnt clauses.
+6. **Model check.** A `sat` model is re-evaluated against every assertion with the concrete semantics, so a bit-blasting bug cannot produce a wrong counterexample. `prove` then also runs the model on the compiled claim (`run_cex`).
+
+Soundness evidence: random int-only claims (helpers, `if`/`let`/`and`/`or`, all primitives, loops with constant and symbolic bounds) were run in `check` mode, with no sat/unsat disagreement in about 6,700 claims; Z3's counterexamples satisfied the own semantics wherever they were complete. The fuzzing also found two emitter bugs that made Z3 itself give wrong answers by desynchronising its replies: `K_IF` dropped a space (`(=l0 ...`), and two definitions with equal bodies were declared twice (also fixed independently in the data-types work). Both are fixed.
 
 ## Code generation
 
@@ -181,10 +205,14 @@ From the native prototype, on this session's Xeon VM unless noted:
 - Bytes throughput: build a 100 MB string, upper-case it, count one byte (`(count-byte (upper (bytes n i (+ 97 (% i 26)))) 65)`, n = 10^8): Pure 534 ms; the same loops in C take 513 ms at -O0 and 258 ms at -O2 (`gcc`, wall time including page faults). Pure is at C -O0 here; the gap to -O2 is per-element bounds checks, the `%` branch pair and no vectorisation.
   - 19 definitions compile in 0.11 ms (1,195 bytes of x86-64 code; 1,764 bytes on ARM64).
   - `count-primes 200000` returns 17,984, correct, in 19.8 ms natively and 48.8 ms under qemu.
-- Proofs:
-  - `points-rewrite` proved in 0.7 ms.
-  - `penalty-bounded` proved in 292 ms; it is the first query and includes Z3 warm-up.
-  - `wrong-claim` (`x+1 > x`) refuted in 5 ms with the counterexample `x = 0x7fffffffffffffff`.
+- Proofs on `basics.pure` (sandbox Xeon, own solver against Z3 5.5.0; `pure prove`, 3 runs each, `PURE_SOLVER=own` and `=z3`):
+  - `penalty-bounded` 0.7 ms (Z3 10–11 ms; it is the first query, so this includes Z3 warm-up, measured at 290 ms on an earlier machine). 1,168 AIG nodes, 3,285 clauses, 7 conflicts.
+  - `points-rewrite` under 0.1 ms, decided by the linear normal form (Z3 0.3–0.4 ms; without the normal form our CDCL needed 122k conflicts and 8 s).
+  - `wrong-claim` (`x+1 > x`) refuted in 1.0 ms (Z3 4.2–4.4 ms) with the counterexample `x = 0x7fffffffffffffff`.
+  - Whole process: 3.6 ms per `pure prove` against 18 ms with Z3 (mean of 20). Verdicts are identical.
+  - 1,800 random int claims (300 fuzz files): total 12.0 s against 24.6 s, median 0.20 ms against 1.40 ms, p99 85 ms against 143 ms, max 2.05 s against 2.82 s.
+  - Session proofs (`pure session`, `PURE_CACHE=off --no-check`): on `basics.edits` median 0.13 ms against 0.52 ms; on the 100k-definition scale program (`bench/gen_scale.py`, 111 equivalence proofs) median 54 ms against 336 ms, mean 437 ms against 1,426 ms.
+  - Weak spot: division and remainder by a variable. One fuzz claim (`(% x y)` inside a comparison) is not decided by our CDCL in 10 s, which Z3 proves in 0.5 s; `auto` hands it to Z3 after 1 s. With symbolic loop bounds, our models sometimes pick a bound so large that `run_cex` cannot replay it within its 2 s deadline, so the verdict is `unknown` where Z3's smaller model is confirmed (2 of 360 fuzz claims); preferring small models (minimising the magnitude of loop-bound variables after `sat`) is the fix.
 
 From the Python prototype (`research/python-prototype/`, report 2):
 
@@ -315,7 +343,7 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
    - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Next: a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n));
    - the database as a persistent value (`Db -> Db` transactions): the in-memory core is done (`src/db.c`, `examples/db.pure`, design and measurements in `docs/db.md`): a `db` type, seven primitives, a persistent B+tree with path copying, commits out of the arena into a refcounted heap, read sets logged per test (`pure test --reads`), an SMT encoding for get/put/del/has, and `pure serve` committing a handler's database between requests. 1M keys: get 1.1 µs, put 3.6 µs in committed transactions, range scans 0.2–0.3 µs/key (`make db-check`). Next: the append-only on-disk node log with content-hashed roots, fixtures as data, read sets joined to traces for selection (checked by the session's full rerun), in-place update of nodes a transaction owns, and ordered queries in the proof fragment.
-7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
+7. **An own solver** to drop the Z3 dependency: done for QF_BV (see "The own solver"); the default for every int-only query. Next: arrays and datatypes (expand lambdas with known lengths, Ackermannise selects of free arrays), so `auto` never needs Z3; word-level preprocessing for division (Z3 wins there); recursive clause minimisation and inprocessing in the SAT core; incremental solving across the queries of a session (keep the AIG and learnt clauses of shared definitions); and e-graph rewrites for equivalence proofs before any bit-blasting.
 8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule. Done for `request -> response` (`pure serve`, `src/http.c`, `examples/web.pure`; see "The web layer" above). Next: the `clock` argument (the `db` argument is done: `(def h ((d db) (req R)) S)`, see `docs/db.md`), percent-decoding and form parsing in Pure, chunked bodies, a sequence-of-requests test form, routes as a sum type (sums landed in #11), and the HTTP benchmark on Graviton.
 
 ## Known limits and caveats
@@ -327,5 +355,5 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
 - **The code pack only grows,** and concurrent processes that both add symbols keep only the first's symbol table (correct, fewer hits for the second).
 - **Array-building folds are O(n²).** `(for ... acc (arr ...))` copies the accumulator on every step until in-place update of uniquely owned blocks lands.
 - **`pure build` takes int arguments and prints an int result.** Functions inside may allocate: the ELF maps a 1 GB zero-fill arena segment after the control page at `ARENA`, and exhaustion kills the process with SIGTRAP.
-- **Z3 is an external dependency,** and its first query is slow (~290 ms).
+- **Z3 is still needed for queries over arrays and datatypes** (the `auto` fallback); int-only proofs no longer use it.
 - **ARM64 has only been tested under qemu,** not on real Graviton or M2 hardware.
