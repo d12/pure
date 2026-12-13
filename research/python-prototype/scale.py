@@ -1,7 +1,7 @@
 """Overhead at size: a generated layered program (structure is synthetic, so the
 selection ratios mean little; the hashing and memo-validation costs are real)."""
 import json, random, time
-from kx import Sym, parse, Program, Machine
+from pure import Sym, parse, Program, Machine
 rng = random.Random(3); N, T = 3000, 6000
 forms = []
 for i in range(N):

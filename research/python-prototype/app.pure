@@ -1,4 +1,4 @@
-; A slice of a climbing app, written in kx. Pure functions over a database value.
+; A slice of a climbing app, written in Pure. Pure functions over a database value.
 
 ; ---- scalar rules
 (def clamp (x lo hi) (max lo (min x hi)))

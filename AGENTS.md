@@ -12,7 +12,7 @@ These rules come from Nat and override anything below that conflicts with them, 
 
 ## What we are building
 
-A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the native prototype in `src/` (the `pure` binary; source files use `.pure`). The language was called kx until 2026-12-13; the frozen material under `research/` still uses that name. It is described in `docs/design.md`.
+A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the native prototype in `src/` (the `pure` binary; source files use `.pure`). It is described in `docs/design.md`.
 
 Optimise, in this order of concern:
 
