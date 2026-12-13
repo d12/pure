@@ -1,6 +1,7 @@
-/* ------------------------------------------------------------ proofs (Z3 over 64-bit bit-vectors) */
+/* ------------------------------------------------------------ proofs (SMT-LIB over 64-bit bit-vectors; own solver or Z3) */
 static FILE *z3in, *z3out; static double z3_time; static int z3_queries;
 static void z3_start(void) {
+    if (solver_open(&z3in, &z3out)) return; /* PURE_SOLVER=auto (default) | own | check; z3 falls through */
     int a[2], b[2]; if (pipe(a) || pipe(b)) die("pipe");
     pid_t pid = fork(); if (pid < 0) die("fork");
     if (!pid) { dup2(a[0], 0); dup2(b[1], 1); close(a[1]); close(b[0]); execlp("z3", "z3", "-in", "-smt2", NULL); _exit(127); }
