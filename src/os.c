@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+/* ev_bits: what an event reports, the same on both: EV_IN readable (or closed), EV_OUTB writable, EV_HUP closed or failed */
+enum { EV_IN = 1, EV_OUTB = 2, EV_HUP = 8 };
 #if defined(__APPLE__)
 #include <sys/event.h>
 #ifndef MAP_NORESERVE
@@ -30,10 +32,13 @@ enum { OS_IN = 1, OS_OUT = 2 };
 typedef struct kevent OsEvent;
 static int ev_open(void) { return kqueue(); }
 static void ev_ctl(int q, int fd, int filt, int flags, void *p) { struct kevent e; EV_SET(&e, fd, filt, flags, 0, 0, p); kevent(q, &e, 1, 0, 0, 0); }
-static void ev_add(int q, int fd, int ev, void *p) { ev_ctl(q, fd, ev == OS_IN ? EVFILT_READ : EVFILT_WRITE, EV_ADD, p); }
-static void ev_mod(int q, int fd, int ev, void *p) { ev_ctl(q, fd, ev == OS_IN ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0); ev_add(q, fd, ev, p); }
+static void ev_add(int q, int fd, int ev, void *p) { if (ev & OS_IN) ev_ctl(q, fd, EVFILT_READ, EV_ADD, p); if (ev & OS_OUT) ev_ctl(q, fd, EVFILT_WRITE, EV_ADD, p); }
+static void ev_mod(int q, int fd, int ev, void *p) { /* interest may be both (outgoing connections): one filter each */
+    ev_ctl(q, fd, EVFILT_READ, ev & OS_IN ? EV_ADD : EV_DELETE, p); ev_ctl(q, fd, EVFILT_WRITE, ev & OS_OUT ? EV_ADD : EV_DELETE, p); }
 static void ev_del(int q, int fd) { (void)q; (void)fd; } /* close() removes a descriptor's kevents */
 static int ev_wait(int q, OsEvent *e, int n) { return kevent(q, 0, 0, e, n, 0); }
+static int ev_wait_ms(int q, OsEvent *e, int n, int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; return kevent(q, 0, 0, e, n, ms < 0 ? 0 : &t); }
+static int ev_bits(OsEvent *e) { return (e->filter == EVFILT_READ ? EV_IN : e->filter == EVFILT_WRITE ? EV_OUTB : 0) | (e->flags & (EV_EOF | EV_ERROR) ? EV_HUP : 0); }
 static void *ev_ptr(OsEvent *e) { return e->udata; }
 static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 #else
@@ -41,6 +46,7 @@ static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 static int os_datasync(int fd) { return fdatasync(fd); }
 static int os_prealloc(int fd, u64 off, u64 len) { return fallocate(fd, 0, off, len); }
 static void os_nosigpipe(int fd) { (void)fd; }
+static int os_nonblock(int fd) { if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); return fd; }
 static int os_accept(int ls) { return accept4(ls, 0, 0, SOCK_NONBLOCK); }
 static int os_listen_socket(void) { return socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0); }
 static void os_hugepages(void *p, size_t n) { madvise(p, n, MADV_HUGEPAGE); }
@@ -51,6 +57,8 @@ static void ev_add(int q, int fd, int ev, void *p) { struct epoll_event e = { .e
 static void ev_mod(int q, int fd, int ev, void *p) { struct epoll_event e = { .events = ev, .data.ptr = p }; epoll_ctl(q, EPOLL_CTL_MOD, fd, &e); }
 static void ev_del(int q, int fd) { epoll_ctl(q, EPOLL_CTL_DEL, fd, 0); }
 static int ev_wait(int q, OsEvent *e, int n) { return epoll_wait(q, e, n, -1); }
+static int ev_wait_ms(int q, OsEvent *e, int n, int ms) { return epoll_wait(q, e, n, ms); }
+static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLLERR) ? EV_IN : 0) | (e->events & EPOLLOUT ? EV_OUTB : 0) | (e->events & (EPOLLHUP | EPOLLERR) ? EV_HUP : 0); }
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
 #endif
