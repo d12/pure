@@ -137,6 +137,8 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
   (sign name msg) ES256 (P-256, RFC 6979 deterministic, r || s, 64 bytes) under the runtime-held EC key name (--key NAME=PEM);
   (public-key name) that key's public point (65 bytes, 04 X Y)
+value-key crypto (pure functions; "" on a malformed key): (hmac-sha256 key msg) 32 bytes; (p256-ecdh priv pub) 32-byte x or "";
+  (p256-public priv) 65 bytes or ""; (aes128gcm key16 nonce12 msg) ciphertext ++ tag or "" (lib/webpush.pure, lib/webhooks.pure)
   (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
 blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)

@@ -27,6 +27,26 @@
         (if (> (+ (* 3 (/ k 4)) (if (== r 0) 0 (- r 1))) (- (len s) 1)) 61
           (codec.b64-char (band (shr w (- 18 (* 6 r))) 63))))))))
 
+;   base64url without padding (JWTs, Web Push keys) and its inverse, which also takes padding and the + / alphabet
+(def codec.b64url-raw ((s bytes)) bytes (let e (codec.b64url s) (bytes.slice e 0 (- (len e) (% (- 3 (% (len s) 3)) 3)))))
+(def codec.b64-val (c) (if (and (>= c 65) (<= c 90)) (- c 65) (if (and (>= c 97) (<= c 122)) (- c 71) (if (and (>= c 48) (<= c 57)) (+ c 4)
+  (if (or (== c 45) (== c 43)) 62 (if (or (== c 95) (== c 47)) 63 -1))))))
+(def codec.b64-len ((s bytes)) (while i 0 (len s) n 0 (>= (codec.b64-val (bget s i 0)) 0) (+ n 1))) ; leading base64 digits (stops at = or anything else)
+(def codec.b64url-dec ((s bytes)) bytes ; "" unless s is base64 digits, then optional padding
+  (let n (codec.b64-len s) (if (or (== (% n 4) 1) (not (== 0 (for i n (len s) bad 0 (bor bad (!= (bget s i 0) 61)))))) ""
+    (bytes (/ (* n 6) 8) k (let b (* 8 k) (let i (/ b 6) (let o (% b 6)
+      (band (shr (bor (shl (codec.b64-val (bget s i 65)) 6) (codec.b64-val (bget s (+ i 1) 65))) (- 4 o)) 255))))))))
+(test codec-b64url-raw (and (and (bytes.eq (codec.b64url-raw "") "") (bytes.eq (codec.b64url-raw "f") "Zg")) (and (bytes.eq (codec.b64url-raw "fo") "Zm8") (bytes.eq (codec.b64url-raw "foo") "Zm9v"))))
+(test codec-b64url-dec (and (and (bytes.eq (codec.b64url-dec "Zm9vYmFy") "foobar") (bytes.eq (codec.b64url-dec "Zm9vYg==") "foob")) (and (bytes.eq (codec.b64url-dec "Zm9vYg") "foob") (bytes.eq (codec.b64url-dec "Z") ""))))
+(test codec-b64url-roundtrip (let s (bytes 256 i (- 255 i)) (and (bytes.eq (codec.b64url-dec (codec.b64url-raw s)) s) (bytes.eq (codec.b64url-dec (codec.b64url s)) s))))
+
+;   a URL's origin ("scheme://host[:port]", for a public endpoint's origin field) and path (from the first "/" after it; "/" if none)
+(def codec.path-at ((u bytes)) (let h (bytes.find u "://") (if (< h 0) (len u) (let p (bytes.find (bytes.slice u (+ h 3) (len u)) "/") (if (< p 0) (len u) (+ (+ h 3) p))))))
+(def codec.origin ((u bytes)) bytes (bytes.slice u 0 (codec.path-at u)))
+(def codec.path ((u bytes)) bytes (let p (bytes.slice u (codec.path-at u) (len u)) (if (== (len p) 0) "/" p)))
+(test codec-origin-path (and (and (bytes.eq (codec.origin "https://fcm.googleapis.com/fcm/send/abc?x=1") "https://fcm.googleapis.com") (bytes.eq (codec.path "https://fcm.googleapis.com/fcm/send/abc?x=1") "/fcm/send/abc?x=1"))
+  (and (bytes.eq (codec.origin "https://h:8443") "https://h:8443") (bytes.eq (codec.path "https://h:8443") "/"))))
+
 ; JSON: the index just past the n-th (from 0) occurrence of "key" that is followed by optional spaces and ':'.
 (def codec.json-ws (c) (or (or (== c 32) (== c 10)) (or (== c 13) (== c 9))))
 (def codec.json-colon ((s bytes) p) ; index after the ':' that follows p (spaces allowed), or -1
