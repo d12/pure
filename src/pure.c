@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,12 +39,14 @@
 
 /* Unity build: each section is its own file so parallel work rarely collides; order matters. */
 #include "base.c"
+#include "blake3.c"
 #include "ast.c"
 #include "codegen.c"
 #include "runtime.c"
 #include "store.c"
 #include "tests.c"
 #include "smt.c"
+#include "elf.c"
 /* ------------------------------------------------------------ drivers */
 static int compile_all(int trc, double *secs) {
     double t0 = now(); int bytes = 0;

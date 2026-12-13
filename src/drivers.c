@@ -1,5 +1,5 @@
 /* Command-line drivers (minimal; the session/bench drivers are the next step, see docs/design.md). */
-static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN"); }
+static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
     sym_init(); runtime_init();
@@ -32,6 +32,11 @@ int main(int argc, char **argv) {
         for (int arch = 0; arch < 2; arch++) { char path[64]; snprintf(path, sizeof path, "/tmp/pure_%s.bin", arch ? "a64" : "x64");
             int len = codegen(d, arch, 0); FILE *f = fopen(path, "wb"); fwrite(cb, 1, len, f); fclose(f);
             printf("== %s, %d bytes: %s\n", arch ? "arm64" : "x86-64", len, path); }
+    } else if (!strcmp(argv[1], "build")) {
+        if (argc < 6 || strcmp(argv[4], "-o")) usage();
+        Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
+        int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code);
+        fprintf(stderr, "%s: static ARM64 Linux ELF, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], size, code, nfn, (now() - t1) * 1e3);
     } else usage();
     return 0;
 }
