@@ -6,21 +6,24 @@
  * slot table at SLOTS_P: one zero-fill segment there, filled by _start with
  * PC-relative addresses, so no relocations are needed.  _start parses argv
  * as decimal i64s (missing arguments are 0), calls FN, writes the result and
- * a newline to stdout and exits 0. */
+ * a newline to stdout and exits 0.  A third zero-fill segment holds the arena (control page at ARENA,
+ * then 1 GB), so functions may allocate; exhaustion hits the same brk trap and the process dies of
+ * SIGTRAP. */
 #define ELF_BASE 0x400000UL
-#define ELF_HDR (64 + 2 * 56)
+#define ELF_HDR (64 + 3 * 56)
+#define ELF_ARENA (1UL << 30) /* zero-fill, so pages cost nothing until touched */
 static void elf_patch_b(Buf *img, int at, int to, int kind) { /* kind 1: imm19 (b.cond/cbz), 2: imm26 (b/bl) */
     u32 w; memcpy(&w, img->p + at, 4); int32_t off = (to - at) / 4;
     w |= kind == 1 ? ((u32)off & 0x7ffff) << 5 : (u32)off & 0x3ffffff; memcpy(img->p + at, &w, 4);
 }
 static void elf_flush(Buf *img) { bput(img, cb, cpos); cpos = 0; }
-static int elf_allocates(Node *e) { if (e->k == K_ARR || e->k == K_BYTES || e->k == K_NEW) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && elf_allocates(e->kid[i])) return 1; return 0; }
+static int elf_root;
 static int elf_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
     if (d && d->kind == D_REC) return n;
     if (!d || d->kind != D_FN) die("%s: not a function", sym_name[s]);
-    if (d->rty != T_INT || elf_allocates(d->body)) die("%s: ELF builds do not set up the arena yet (int-only, non-allocating functions)", sym_name[s]);
-    for (int i = 0; i < d->np; i++) if (d->pty[i] != T_INT) die("%s: ELF builds take int arguments only", sym_name[s]);
+    if (d->rty != T_INT && s == elf_root) die("%s: ELF builds print an int result only", sym_name[s]);
+    for (int i = 0; i < d->np && s == elf_root; i++) if (d->pty[i] != T_INT) die("%s: ELF builds take int arguments only", sym_name[s]);
     for (int i = 0; i < d->ncallees; i++) n = elf_closure(d->callees[i], order, n, seen);
     order[n++] = s; return n;
 }
@@ -63,12 +66,14 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
     elf_flush(&img);
     /* the program: FN's static call closure, callees first */
     u8 *seen = xcalloc(nsym, 1); int *order = xmalloc(nsym * sizeof(int)), *at = xcalloc(nsym, sizeof(int));
-    int nfn = elf_closure(root->sym, order, 0, seen), maxsym = 0, code = 0;
+    elf_root = root->sym; int nfn = elf_closure(root->sym, order, 0, seen), maxsym = 0, code = 0;
     for (int i = 0; i < nfn; i++) { int len = codegen(defs[order[i]], A64, 0); at[order[i]] = img.n; bput(&img, cb, len); code += len; if (order[i] > maxsym) maxsym = order[i]; }
     cpos = 0;
     /* _start: fill slots, parse argv, call, print, exit */
     int entry = img.n;
     ei(0xF9400000 | 31 << 5 | 19); ei(0x91000000 | 8 << 10 | 31 << 5 | 20); /* x19 = argc; x20 = argv */
+    a_movimm(1, ARENA); a_movimm(0, ARENA + 4096); ei(0xF9000000 | 1 << 5 | 0);          /* arena: bump pointer after the control page */
+    a_movimm(0, ARENA + 4096 + ELF_ARENA); ei(0xF9000000 | 1 << 10 | 1 << 5 | 0);       /* and its limit */
     for (int i = 0; i < nfn; i++) {
         int s = order[i], here = img.n + cpos, off = at[s] - here; if (off < -(1 << 20)) die("program too large for adr");
         ei(0x10000000 | ((u32)off & 3) << 29 | (((u32)off >> 2) & 0x7ffff) << 5 | 0); /* adr x0, fn */
@@ -89,15 +94,16 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
     int callpr = img.n + cpos; ei(0x94000000);
     a_movimm(0, 0); a_movimm(8, 93); ei(0xD4000001);                     /* exit(0) */
     elf_flush(&img); elf_patch_b(&img, callfn, at[root->sym], 2); elf_patch_b(&img, callpr, print, 2);
-    /* headers: one R+X segment for the whole file, one zero-fill RW segment for the slots */
+    /* headers: one R+X segment for the whole file, zero-fill RW segments for the slots and the arena */
     u8 *h = (u8 *)img.p; u64 v;
     memcpy(h, "\x7f" "ELF\2\1\1", 7);
 #define W16(o, x) do { u16 t_ = (x); memcpy(h + (o), &t_, 2); } while (0)
 #define W32(o, x) do { u32 t_ = (x); memcpy(h + (o), &t_, 4); } while (0)
 #define W64(o, x) do { u64 t_ = (x); memcpy(h + (o), &t_, 8); } while (0)
-    W16(16, 2); W16(18, 183); W32(20, 1); W64(24, ELF_BASE + entry); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 2);
+    W16(16, 2); W16(18, 183); W32(20, 1); W64(24, ELF_BASE + entry); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 3);
     v = 64;  W32(v, 1); W32(v + 4, 5); W64(v + 16, ELF_BASE); W64(v + 24, ELF_BASE); W64(v + 32, img.n); W64(v + 40, img.n); W64(v + 48, 0x10000);
     v = 120; W32(v, 1); W32(v + 4, 6); W64(v + 16, SLOTS_P); W64(v + 24, SLOTS_P); W64(v + 40, 8ULL * (maxsym + 1)); W64(v + 48, 0x10000);
+    v = 176; W32(v, 1); W32(v + 4, 6); W64(v + 16, ARENA); W64(v + 24, ARENA); W64(v + 40, 4096 + ELF_ARENA); W64(v + 48, 0x10000); /* arena control page + arena */
 #undef W16
 #undef W32
 #undef W64
