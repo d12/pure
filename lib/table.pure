@@ -23,6 +23,11 @@
 (def table.ones (n) bytes (bytes n i 255))
 ; number of keys k with p <= k < p ++ ff^(m+1): every such key starts with p, and every p ++ x with |x| <= m is one
 (def table.span ((d db) (p bytes) m) (- (db-rank d (table.cat p (table.ones (+ m 1)))) (db-rank d p)))
+; validations ((check NAME RULE) in a table, docs/tables.md): (present f) and (chars f "set")
+(def table.blank (c) (or (== c 32) (and (>= c 9) (<= c 13))))                 ; ASCII whitespace, as Rails' blank?
+(def table.present ((s bytes)) (for i 0 (len s) ok 0 (or ok (not (table.blank (bget s i 0))))))
+(def table.in-set ((set bytes) c) (band (shr (bget set (shr c 3) 0) (band c 7)) 1)) ; set: a 32-byte bitmap
+(def table.all-in ((s bytes) (set bytes)) (for i 0 (len s) ok 1 (and ok (table.in-set set (bget s i 0)))))
 
 (test table-key-int-order
   (and (and (< (table.compare (table.key-int -5) (table.key-int 3)) 0) (< (table.compare (table.key-int -9223372036854775808) (table.key-int -1)) 0))

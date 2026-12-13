@@ -1,0 +1,22 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/websocket.pure framework/live.pure
+; The live-update benchmark (bench/live/run.sh): GET /sub/K upgrades to a WebSocket subscribed to topic K;
+; POST /pub/K commits a counter for K and notifies K; push sends each subscriber the counter's new value,
+; read from the database after the subscription's cursor.  No sessions, so it measures the host's fan-out.
+(def ctr-key (k) bytes (bytes.concat "c/" (live.be64 k)))
+(def ctr ((d db) k) (let v (db-get d (ctr-key k) "") (if (== (len v) 8) (live.at64 v 0) 0)))
+(def seg-int ((p bytes) (pre bytes)) (if (bytes.starts-with p pre) (let s (bytes.slice p (len pre) (len p)) (if (bytes.is-int s) (bytes.parse-int s) -1)) -1))
+(def main ((d db) (x live.in)) live.out
+  (if (live.ws x)
+    (case live.msg (live.read x) (reply (o c) (new live.out d o c (. live.in state x) (live.topics (. live.in state x)) "")) (text (m) (live.ws-out d "" (. live.in state x))))
+    (let r (http.parse (live.http x)) (let p (. http.request path r)
+      (if (and (ws.upgrade r) (>= (seg-int p "/sub/") 0))
+        (let k (seg-int p "/sub/") (live.ws-out d (ws.handshake r) (live.subscribe (live.open 0 "") 1 k (ctr d k))))
+      (if (>= (seg-int p "/pub/") 0)
+        (let k (seg-int p "/pub/") (let n (+ (ctr d k) 1)
+          (live.with-notify (live.http-out (db-put d (ctr-key k) (live.be64 n)) (http.render (http.text 200 (bytes.format-int n)) 0) 0) (live.be64 (live.topic 1 k)))))
+        (live.http-out d (http.render (http.text 404 "") 0) 0)))))))
+(def push ((d db) (x live.in)) live.out
+  (let st (. live.in state x) (let k (live.key st 0) (let n (ctr d k)
+    (if (<= n (live.cursor st 0)) (live.ws-out d "" st) (live.ws-out d (ws.text (bytes.format-int n)) (live.set-cursor st 0 n)))))))
+(test live-bench-pub (let o (main (db-empty) (live.input "POST /pub/7 HTTP/1.1\r\n\r\n" "" 0))
+  (and (bytes.eq (. live.out notify o) (live.be64 (live.topic 1 7))) (== (ctr (. live.out db o) 7) 1))))

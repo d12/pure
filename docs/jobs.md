@@ -3,8 +3,8 @@
 Rails apps lean on ActiveJob (or Sidekiq), cron, ActionMailer's `deliver_later` and per-environment config with credentials. This document covers Pure's versions of them. The split follows `docs/architecture.md`: the core gets two small, protocol-neutral host hooks (`--tick` and `--config`), the queue is a standard library in Pure (`lib/jobs.pure`), and mailers are a framework convenience (`framework/mailer.pure`). `examples/app/feed.pure` uses all of them: every signup enqueues a welcome mail in its own transaction, and a recurring job sweeps expired sessions.
 
 ```
-pure serve lib/bytes.pure lib/json.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure \
-  examples/app/feed.pure main --frame http.framer --trap http.trap --db DIR --key session=KEYFILE \
+pure serve lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure \
+  examples/app/feed.pure main --frame live.framer --trap live.trap --push push --db DIR --key session=KEYFILE \
   --tick work --config examples/app/config/base.conf --config examples/app/config/production.conf \
   --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
 ```
@@ -25,7 +25,7 @@ The host runs `FN` on `(tick x)` as a database transaction, exactly like a reque
 - `next` is `done`: the run is over. The host runs `FN` again after `wait` ms (clamped to 1 ms to 1 h), or sooner, at most every `--tick-ms` (default 100), if anything else committed meanwhile. So a job enqueued by a request starts within about 100 ms; measured below at 14 ms.
 - `next` is a contract variant: the host first makes the commit it just did **durable** (fdatasync), then makes the call through the outgoing transport (TLS, signing, pooling, timeouts, molds: `docs/effects.md`) without blocking, and when the outcome arrives runs `FN` on `(C st outcome x)` in a new transaction, with a fresh clock and entropy in `x`. Meanwhile it starts another tick at once, to pick up the next piece of work, up to `--jobs N` (default 16) runs parked on calls.
 
-Only the first worker ticks; the others serve requests. A step over `--max-steps` or a trap is logged and the host tries again in 1 s. The health port shows `ticks N tick-traps N ticking N`.
+Every worker ticks (`--tick-workers N` limits it to the first N), and serves requests too. Each polls on its own timer, and the workers' timers are spread evenly over `--tick-ms`, so with W workers a commit is noticed within about `--tick-ms`/W. Workers that run FN at the same moment race like concurrent requests: both may pick the same job, one claim commits first, and the other run is rebased or rerun on top of it, where it sees the lease and picks the next job (or nothing). A step over `--max-steps` or a trap is logged and the host tries again in 1 s. The health port shows `ticks N tick-traps N ticking N`.
 
 The hook knows nothing about queues, jobs, mail or HTTP. It is "a timer that runs a pure transaction, and an outbox for its calls", which a queue consumer, a cache warmer or a report generator can use as well. This is the "database and calls together" item that `docs/effects.md` designed: a step that takes and returns a `db` and may return a call, with the commit durable before the call leaves.
 
@@ -50,7 +50,7 @@ A job is a key, so enqueueing is a `db-put` in the transaction that wants the jo
 
 | Function | What it does |
 |---|---|
-| `(jobs.enqueue d now kind args)`, `(jobs.enqueue-at d at kind args)` | queue a job; `kind` is an int the app assigns, `args` its bytes |
+| `(jobs.enqueue d now kind args)`, `(jobs.enqueue-at d at kind args)` | queue a job; `kind` and `args` come from the app's job sum: `(S.kind v)`, `(S.args v)` (below) |
 | `(jobs.ensure d name at kind args)` | schedule a recurring job once under `name`; later calls change nothing, so a tick can call it every time |
 | `(jobs.next-slot now period offset)` | cron-style times: daily at 03:00 UTC is `(jobs.next-slot now 86400000 10800000)` |
 | `(jobs.pick d now lease)` | `(idle (wait))`, or `(run (j jobs.job) (db db))`: the first due job, claimed until `now + lease` |
@@ -61,6 +61,20 @@ A job is a key, so enqueueing is a `db-put` in the transaction that wants the jo
 | `(jobs.queued d)`, `(jobs.dead d)`, `(jobs.dead-job d id)` | inspection |
 
 Keys sort by due time (`~q/ be64 due be64 id`), so the next job is one `db-next`. Claiming moves the job to `now + lease` and marks it leased. If the run never records an outcome (a crash, a trap, a lost call), the job comes back when the lease ends with `interrupted` set, and the program decides what that means. Every outcome function does nothing when the run no longer holds its lease (the job was claimed again after the lease ran out), so a late outcome can neither duplicate nor resurrect a job.
+
+**Job kinds are a sum with a derived codec.** An app declares its jobs as a sum and derives their encoding (`(codec S)`, `docs/tables.md`):
+
+```
+(sum job (welcome (uid int)) (sweep (after int)))
+(codec job)
+(def enqueue ((d db) now (v job)) db (jobs.enqueue d now (job.kind v) (job.args v)))
+(def perform ((d db) (jb jobs.job) now (c config)) work-out
+  (case job.decoded (job.dec (. jobs.job kind jb) (. jobs.job args jb))
+    (ok (v) (case job v (welcome (uid) ...) (sweep (from) ...)))
+    (unknown () (if (mailer.owns jb) (mail-step jb (mailer.start d jb)) (finished (jobs.fail d jb))))))
+```
+
+The kind is a 48-bit hash of the sum, variant and field names and types, so no number is picked by hand, two sums cannot collide (checked at load), reordering variants changes nothing stored, and a variant whose fields changed gets a new kind: a job queued by the old program decodes as `unknown` and goes to the dead set instead of running with misread arguments. `case` makes the app handle every kind. The queue itself stores `kind` as an int and `args` as bytes, so it stays independent of any app's sum.
 
 A job's work is either pure (in the same transaction as the claim: the session sweep deletes expired sessions and reschedules itself) or a contract call (the step returns the call, the outcome comes back as an event). Either way it is ordinary code, so a test walks a job through its whole life by calling the tick function with constructed events, including outcomes that are hard to produce live, such as a timeout after the request was sent, or a lease that ran out mid-call.
 
@@ -77,7 +91,8 @@ Proofs (sandbox Xeon, own solver):
 
 ```
 (rec mail (to bytes) (subject bytes) (text bytes))
-(mailer.deliver-later d now m)          ; enqueue a ready message (job kind mailer.kind)
+(mailer.deliver-later d now m)          ; enqueue a ready message: a (sum mailer.job (deliver (to bytes) (subject bytes) (text bytes))) with (codec mailer.job)
+(mailer.owns j)                          ; the job is a mailer.job (else the app's own sum decodes it)
 (mailer.start d j) / (mailer.send d j m) ; a claimed job -> (send (call gmail.req) (db db)) or (skip (db db))
 (mailer.after d j outcome now)           ; record what Gmail answered
 ```
@@ -111,8 +126,8 @@ Sandbox Xeon, `examples/app/feed.pure` as in the command at the top, with `--end
 
 ## Limits and next steps
 
-- **One ticking worker.** Ticks run on the first worker only, so job throughput is bounded by one core plus `--jobs` concurrent calls. Claims are transactions, so ticking on every worker is safe; it was left off to avoid workers racing for the queue head.
-- **Kinds are ints and args are bytes.** Dispatch is a hand-written `if` over kinds in the app's tick, and args are hand-encoded. Typed tables (`docs/dogfood.md`, gap 3) should give jobs a sum type with a derived codec, so `case` checks every kind is handled.
+- **Workers race for the queue head.** Every worker ticks (December 2026; before, only the first did, so job throughput was bounded by one core). Simultaneous picks of the same job cost a rerun of the losing transaction. Live check with 4 workers and the stand-in above: 40 concurrent signups gave exactly 40 sends, and all four workers ran ticks (38, 27, 15 and 12 runs on the health port; 13 reruns and 3 rebases across requests and ticks). If the reruns ever cost more than they give, `--tick-workers 1` is the old behaviour; a picker that starts at a per-worker offset in the queue would avoid most collisions.
+- **Done: typed kinds.** Kinds were hand-numbered ints (`mailer.kind` was 1000000, the feed's 1 and 2) and args hand-encoded; now both come from `(codec S)` over the app's job sum, and the mailer's message is a `mailer.job` value.
 - **Unique jobs** beyond `jobs.ensure`, job priorities and named queues are not built. Priorities fit the key layout (`~q/ prio due id`).
 - **The id counter `~q#` is one key**, so concurrent enqueues conflict and one of them is rebased or rerun. Ids from the request's entropy would avoid that at the cost of ordering among equal due times.
 - **Mail is Gmail and plain text.** An SMTP or SES contract would be another `lib/` contract with the same outcome split.

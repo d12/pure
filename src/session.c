@@ -19,12 +19,44 @@
  * probability p (the share of attempts that proved equality, Laplace-smoothed), so it is tried only when
  * p*R > c, and under a deadline of R (encoding included): past it the solver gives up and the tests
  * rerun.  An edit therefore never costs more than about 2R, a cutoff always costs less than R, and when
- * reruns take microseconds no proof is started.  --prove-always drops the model (no deadline, every edit). */
-static double pc_ring[32]; static int pc_n, pc_tries, pc_wins;
-static double proof_cost(void) { /* median of the last 32 attempts; 0 before the first, so the first is always tried */
-    int n = pc_n < 32 ? pc_n : 32; if (!n) return 0; double s[32]; memcpy(s, pc_ring, n * sizeof(double));
+ * reruns take microseconds no proof is started.  --prove-always drops the model (no deadline, every edit).
+ *
+ * Background proofs (the default; --serial-proofs is the order above): the proof runs on a second thread while
+ * this one reruns the selected tests, and the first to finish decides.  A proof of equality stops the reruns
+ * where they are: the tests already rerun keep their exact new traces, the rest extend theirs as above, so
+ * the invariant holds either way.  Reruns that finish first cancel the proof (the own solver checks a flag
+ * between conflicts).  An edit then costs about min(R, proof) instead of R + proof when the proof fails, so
+ * the model only asks whether the proof is expected to finish before the reruns: c < R, with c predicted
+ * from the size of the definitions' closure (the median cost per closure member of recent attempts, times
+ * this edit's closure size), since a proof's encoding and solving grow with what it has to define. */
+static double pc_ring[32], pc_size[32]; static int pc_n, pc_tries, pc_wins;
+static double median(double *v, int n) { double s[32]; memcpy(s, v, n * sizeof(double));
     for (int i = 1; i < n; i++) for (int j = i; j && s[j - 1] > s[j]; j--) { double t = s[j]; s[j] = s[j - 1]; s[j - 1] = t; }
-    return s[n / 2];
+    return s[n / 2]; }
+static double proof_cost(void) { int n = pc_n < 32 ? pc_n : 32; return n ? median(pc_ring, n) : 0; } /* median of the last 32 attempts; 0 before the first, so the first is always tried */
+static double proof_cost_for(int size) { /* the same, scaled to this edit's closure size */
+    int n = pc_n < 32 ? pc_n : 32; if (!n) return 0; double r[32]; for (int i = 0; i < n; i++) r[i] = pc_ring[i] / (pc_size[i] > 0 ? pc_size[i] : 1);
+    return median(r, n) * (size > 0 ? size : 1); }
+/* the proof thread: one job at a time, handed over under pj_m; pj_done is read without the lock while tests run */
+#include <pthread.h>
+static pthread_mutex_t pj_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t pj_c = PTHREAD_COND_INITIALIZER;
+static Def *pj_a, *pj_b; static double pj_deadline, pj_secs; static int pj_r, pj_go; static volatile int pj_done; static char pj_cex[4096]; static int pj_started;
+static void *pj_main(void *u) { (void)u;
+    for (;;) { pthread_mutex_lock(&pj_m); while (!pj_go) pthread_cond_wait(&pj_c, &pj_m); pj_go = 0; pthread_mutex_unlock(&pj_m);
+        double t0 = now(); pj_cex[0] = 0; int r = prove_equiv(pj_a, pj_b, pj_cex, sizeof pj_cex, pj_deadline); pj_secs = now() - t0;
+        pthread_mutex_lock(&pj_m); pj_r = r; __atomic_store_n(&pj_done, 1, __ATOMIC_RELEASE); pthread_cond_broadcast(&pj_c); pthread_mutex_unlock(&pj_m); }
+    return 0;
+}
+static void pj_start(Def *a, Def *b, double deadline) {
+    if (!pj_started) { pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, (size_t)1 << 30); /* the solver recurses as deep as the main thread may (z3_start) */
+        sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* traps in test code stay with the main thread */
+        pthread_t t; if (pthread_create(&t, &at, pj_main, 0)) die("session: cannot start the proof thread"); pthread_sigmask(SIG_SETMASK, &old, 0); pj_started = 1; }
+    pthread_mutex_lock(&pj_m); pj_a = a; pj_b = b; pj_deadline = deadline; pj_done = 0; pj_go = 1; pthread_cond_broadcast(&pj_c); pthread_mutex_unlock(&pj_m);
+}
+static int pj_wait(int cancel) { /* the proof's verdict; cancel: ask the own solver to stop now */
+    if (cancel) sv_cancel = 1;
+    pthread_mutex_lock(&pj_m); while (!pj_done) pthread_cond_wait(&pj_c, &pj_m); pthread_mutex_unlock(&pj_m);
+    sv_cancel = 0; return pj_r;
 }
 static int has_z3(void) {
     const char *p = getenv("PATH"); if (!p) return 0; char buf[4096];
@@ -73,15 +105,15 @@ static int check_all(void) {
     return bad;
 }
 static int dcmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
-enum { T_PARSE, T_HASH, T_GEN, T_PATCH, T_SEL, T_RUN, T_PROOF, T_FULL, NT };
-static const char *tnames[NT] = { "parse", "hash", "codegen", "patch", "select", "run", "proof", "full" };
-static int session(char **files, int nfiles, const char *edits, int check, int proofs) { /* proofs: 0 off, 1 cost model, 2 always */
+enum { T_PARSE, T_HASH, T_GEN, T_PATCH, T_SEL, T_RUN, T_PROOF, T_FULL, T_EDIT, NT };
+static const char *tnames[NT] = { "parse", "hash", "codegen", "patch", "select", "run", "proof", "full", "edit" };
+static int session(char **files, int nfiles, const char *edits, int check, int proofs, int serial) { /* proofs: 0 off, 1 cost model, 2 always; serial: prove, then rerun */
     size_t n;
     double t0 = now(); load_files(files, nfiles); double tload = now() - t0;
     double tc; int bytes = compile_all(0, &tc); double tc1; bytes += compile_all(1, &tc1); register_tests();
-    t0 = now(); int fail = 0; for (int i = 0; i < ntests; i++) { run_test(i); fail += !tests[i].ok; } double trun = now() - t0;
-    printf("load %d defs %.3f ms; compile %.3f ms (%d bytes; cache %llu hits, %llu misses; %llu from pack, opened in %.3f ms); %d tests %.3f ms, %d failing\n",
-           nall, tload * 1e3, (tc + tc1) * 1e3, bytes, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, pack_secs * 1e3, ntests, trun * 1e3, fail);
+    t0 = now(); int fail = 0; for (int i = 0; i < ntests; i++) { run_or_restore(i); fail += !tests[i].ok; } tcx_flush(); double trun = now() - t0;
+    printf("load %d defs %.3f ms; compile %.3f ms (%d bytes; cache %llu hits, %llu misses; %llu from pack, opened in %.3f ms); %d tests %.3f ms (%llu results reused), %d failing\n",
+           nall, tload * 1e3, (tc + tc1) * 1e3, bytes, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, pack_secs * 1e3, ntests, trun * 1e3, (unsigned long long)tcx_hits, fail);
     pack_flush();
     const char *ps = getenv("PURE_SOLVER"); /* only the z3 backend needs the binary up front */
     if (proofs && ps && !strcmp(ps, "z3") && !has_z3()) { proofs = 0; printf("z3 not on PATH: no early cutoff\n"); }
@@ -92,8 +124,45 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
     double *ts[NT]; int nts[NT] = { 0 }; for (int k = 0; k < NT; k++) ts[k] = xmalloc(sizeof(double) * (n / 4 + 1));
     for (;;) {
         skipws(); if (rp >= rend) break; ne++;
-        double t[NT] = { 0 }, a = now();
+        double t[NT] = { 0 }, a = now(), e0 = a; /* edit: the whole edit as the agent waits for it, without the soundness check */
         SX *x = readx(); double b = now(); t[T_PARSE] = b - a;
+        const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
+        if (!strcmp(xh, "migration") || !strcmp(xh, "codec") || !strcmp(xh, "cached")) { nrej++; printf("#%d (%s ...): rejected (not editable in a session yet: reload the program); store unchanged\n", ne, xh); continue; }
+        if (!strcmp(xh, "table")) { /* one edit of every definition the table expands to (docs/tables.md), all or none */
+            Buf g = { 0 }; tb_editing = 1; tb_pending = -1; expand_form(x, &g); tb_editing = 0; int tsym = tbls[tb_pending].sym; /* g.p stays: defs point into it */
+            const char *srp = rp, *srend = rend; rp = g.p; rend = g.p + g.n; int nd = 0, cap = 64, nested = 0; Def **ds = xmalloc(cap * sizeof(Def *));
+            for (;;) { skipws(); if (rp >= rend) break; SX *y = readx(); if (y->k == 2 && y->n >= 1 && y->kid[0]->k == 1 && (!strcmp(sym_name[y->kid[0]->sym], "codec") || !strcmp(sym_name[y->kid[0]->sym], "table"))) { nested = 1; break; }
+                if (nd == cap) ds = realloc(ds, (cap *= 2) * sizeof(Def *)); ds[nd++] = parse_def(y); }
+            rp = srp; rend = srend;
+            int ok = !nested && put_group(ds, nd); if (nested) err = "the expansion holds a form that expands again";
+            a = now(); t[T_HASH] = a - b;
+            if (!ok) { nrej++; tb_pending = -1; printf("#%d table %s: rejected (%s); store unchanged\n", ne, sym_name[tsym], err); free(ds); continue; }
+            tb_commit();
+            int nrb = ndirty, nnew = 0, nchg = 0;
+            for (int i = 0; i < nd; i++) { Def *d = ds[i]; int fn = d->kind == D_FN, tst = d->kind == D_TEST, rec = d->kind == D_REC; nnew += !d->prev; nchg += d->prev && !heq(d->prev->sh, d->sh);
+                if (fn) code_for(d, 0); if (fn || tst) code_for(d, 1);
+                if (rec) for (int k = 0; k < nrdeps[d->sym]; k++) { Def *u = defs[rdeps[d->sym][k]]; if (u->kind == D_FN || u->kind == D_TEST) { code_for(u, 1); slots[1][u->sym] = (u64)u->code[1]; } }
+                if (fn || rec) reinline(d->sym);
+                if (fn) slots[0][d->sym] = (u64)d->code[0]; if (fn || tst) slots[1][d->sym] = (u64)d->code[1]; }
+            nrb = ndirty - nrb; b = now(); t[T_GEN] = b - a;
+            /* selection: the tests whose trace holds any definition of the edit; each test is stale only through them */
+            int *sel = xmalloc((ntests + nd + 1) * sizeof(int)), ns = 0; u8 *pick = xcalloc(ntests + nd + 1, 1);
+            for (int i = 0; i < nd; i++) { int nt = ds[i]->kind == D_TEST && !test_of_sym[ds[i]->sym] ? add_test(ds[i]->sym) : -1; int m = select_tests(ds[i]->sym, nt);
+                for (int q = 0; q < m; q++) if (!pick[sel_buf[q]]) { pick[sel_buf[q]] = 1; sel[ns++] = sel_buf[q]; } }
+            a = now(); t[T_SEL] = a - b;
+            int nf = 0; for (int i = 0; i < ns; i++) { Test *tt = &tests[sel[i]]; int was = tt->ok || !tt->trace; run_test(sel[i]); if (!tt->ok && was) nf++; }
+            b = now(); t[T_RUN] = b - a; sel_total += ns; full_total += ntests;
+            int np = 0, npr = 0; if (proofs) for (int i = 0; i < nd; i++) if (ds[i]->kind == D_PROVE && (!ds[i]->prev || !heq(ds[i]->prev->sh, ds[i]->sh) || nchg)) { char cex[4096]; np++; npr += prove(ds[i], cex, sizeof cex) == 1; }
+            if (np) { a = now(); t[T_PROOF] = a - b; }
+            t[T_EDIT] = now() - e0;
+            int ebad = 0; if (check) { double c = now(); ebad = check_all(); t[T_FULL] = now() - c; bad += ebad; }
+            printf("#%d table %s: %d definitions (%d new, %d changed): expand+check %.1f codegen %.1f select %.1f (%d of %d) run %.1f us", ne, sym_name[tsym], nd, nnew, nchg, t[T_HASH] * 1e6, t[T_GEN] * 1e6, t[T_SEL] * 1e6, ns, ntests, t[T_RUN] * 1e6);
+            if (np) printf("; %d of %d claims proved (%.2f ms)", npr, np, t[T_PROOF] * 1e3);
+            if (nrb) printf("; %d inlining callers to rebuild", nrb); if (nf) printf("; %d newly failing", nf);
+            if (check) printf("; full rerun %.1f us %s", t[T_FULL] * 1e6, ebad ? "UNSOUND" : "agrees");
+            printf("\n"); for (int k = 0; k < NT; k++) if (k != T_PROOF || t[k] > 0) ts[k][nts[k]++] = t[k];
+            free(sel); free(pick); free(ds); pack_flush(); continue;
+        }
         Def *d = parse_def(x); Def *old = defs[d->sym];
         int ok = !(old && old->kind != d->kind); if (!ok) err = "an edit cannot change a definition's kind";
         if (ok) ok = put_def(d, 1);
@@ -120,22 +189,31 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
             if (old->froot != d->froot) { db_release(old->froot); old->froot = 0; } }
         b = now(); t[T_SEL] = b - a;
         double R = 0; for (int i = 0; i < nsel; i++) R += tests[sel_buf[i]].secs;
-        double pc = proof_cost(), pw = (pc_wins + 1.0) / (pc_tries + 2.0);
-        if (nsel && fn && old && proofs == 1 && pw * R <= pc) { nskip++; how = " proof skipped"; snprintf(extra, sizeof extra, "(reruns %.1f us x p %.2f <= proof %.1f us)", R * 1e6, pw, pc * 1e6); }
+        int csz = nsel && fn && old && proofs ? closure(d->sym) : 0;
+        double pc = serial ? proof_cost() : proof_cost_for(csz), pw = (pc_wins + 1.0) / (pc_tries + 2.0);
+        int bg = 0, nf = 0, nrun = 0;
+        if (nsel && fn && old && proofs == 1 && (serial ? pw * R <= pc : R <= pc)) { nskip++; how = " proof skipped"; snprintf(extra, sizeof extra, serial ? "(reruns %.1f us x p %.2f <= proof %.1f us)" : "(reruns %.1f us <= predicted proof %.1f us)", R * 1e6, serial ? pw : pc * 1e6, pc * 1e6); }
         else if (nsel && fn && old && proofs) {
-            ntry++; char cex[4096] = ""; int r = prove_equiv(old, d, cex, sizeof cex, proofs == 1 ? R : 0);
-            a = now(); t[T_PROOF] = a - b; b = a; tproof += t[T_PROOF];
-            pc_ring[pc_n++ % 32] = t[T_PROOF]; pc_tries++; pc_wins += r == 1;
-            if (r == 1) { for (int i = 0; i < nsel; i++) extend_trace(sel_buf[i], d->sym); ncut++; saved += R; how = " proved equal, reran none"; nsel = 0; }
-            else { wasted += t[T_PROOF]; how = r == 0 ? " differs" : r == -1 ? " outside fragment" : proofs == 1 && t[T_PROOF] >= R ? " over deadline" : " unknown"; nlate += proofs == 1 && r == -2; }
+            ntry++; char cex[4096] = ""; int r;
+            if (serial) { r = prove_equiv(old, d, cex, sizeof cex, proofs == 1 ? R : 0); a = now(); t[T_PROOF] = a - b; b = a; }
+            else { /* reruns here, the proof on its thread; the first to finish decides */
+                bg = 1; pj_start(old, d, proofs == 1 ? R : 0);
+                for (; nrun < nsel && !(__atomic_load_n(&pj_done, __ATOMIC_ACQUIRE) && pj_r == 1); nrun++) { Test *tt = &tests[sel_buf[nrun]]; int was = tt->ok || !tt->trace; run_test(sel_buf[nrun]); if (!tt->ok && was) nf++; }
+                r = pj_wait(nrun == nsel && proofs == 1); a = now(); t[T_RUN] = a - b; t[T_PROOF] = pj_secs; b = a; memcpy(cex, pj_cex, sizeof cex); }
+            tproof += t[T_PROOF];
+            pc_ring[pc_n % 32] = t[T_PROOF]; pc_size[pc_n % 32] = csz; pc_n++; pc_tries++; pc_wins += r == 1;
+            if (r == 1) { for (int i = nrun; i < nsel; i++) extend_trace(sel_buf[i], d->sym); ncut += nrun < nsel; saved += bg ? 0 : R; how = bg ? nrun < nsel ? " proved equal first" : " reruns finished first" : " proved equal, reran none";
+                if (bg) { double s = 0; for (int i = nrun; i < nsel; i++) s += tests[sel_buf[i]].secs; saved += s; snprintf(extra, sizeof extra, "(reran %d of %d)", nrun, nsel); } nsel = bg ? nrun : 0; }
+            else { wasted += t[T_PROOF]; how = r == 0 ? " differs" : r == -1 ? " outside fragment" : proofs == 1 && (bg ? nrun == nsel : t[T_PROOF] >= R) ? (bg ? " reruns finished first" : " over deadline") : " unknown"; nlate += proofs == 1 && r == -2; }
             if (r == 0) snprintf(extra, sizeof extra, "%s", cex);
             if (proofs == 1) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " (deadline %.1f us)", R * 1e6);
         }
-        int nf = 0; for (int i = 0; i < nsel; i++) { Test *tt = &tests[sel_buf[i]]; int was = tt->ok || !tt->trace; run_test(sel_buf[i]); if (!tt->ok && was) nf++; }
-        a = now(); t[T_RUN] = a - b;
+        if (!bg) { for (int i = 0; i < nsel; i++) { Test *tt = &tests[sel_buf[i]]; int was = tt->ok || !tt->trace; run_test(sel_buf[i]); if (!tt->ok && was) nf++; }
+            a = now(); t[T_RUN] = a - b; }
         sel_total += nsel; full_total += ntests;
         if (d->kind == D_PROVE && proofs) { char cex[4096] = ""; int r = prove(d, cex, sizeof cex); a = now(); t[T_PROOF] = a - b; b = a;
             how = r == 1 ? " claim proved" : r == 0 ? " claim REFUTED" : r == -1 ? " claim outside fragment" : " claim unknown"; snprintf(extra, sizeof extra, "%s", cex); }
+        t[T_EDIT] = now() - e0;
         int ebad = 0; if (check) { double c = now(); ebad = check_all(); t[T_FULL] = now() - c; bad += ebad; }
         printf("#%d %s%s: parse %.1f hash %.1f codegen %.1f%s patch %.2f select %.1f (%d of %d) run %.1f us",
                ne, old ? "" : "new ", sym_name[d->sym], t[T_PARSE] * 1e6, t[T_HASH] * 1e6, t[T_GEN] * 1e6, cache_misses == miss0 && (fn || tst) ? " (cached)" : "",

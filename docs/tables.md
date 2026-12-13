@@ -1,20 +1,22 @@
 # Typed tables and migrations
 
-Status: built. `(table ...)` and `(migration ...)` forms (`src/table.c`), their encodings in Pure (`lib/table.pure`), `pure migrate` and the layout check in `pure serve --db` (`src/migrate.c`), the example `examples/tables.pure`, and the feed app (`examples/app/feed.pure`) stored entirely in tables.
+Status: built. `(table ...)` with validations (`check` clauses), `(migration ...)` and `(codec ...)` forms (`src/table.c`), their encodings in Pure (`lib/table.pure`), `pure migrate` and the layout check in `pure serve --db` (`src/migrate.c`), the example `examples/tables.pure`, and the feed app (`examples/app/feed.pure`) stored entirely in tables.
 
 The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables, an app hand-wrote every key prefix, codec, index and mirror, and nothing stopped one `db-put` of an index being forgotten: the feed app had ten prefixes and two mirrors kept in step by hand. A table declares the structure once, and loading expands it into ordinary definitions that maintain it. This is a language/library layer, not part of the web framework (`docs/architecture.md`): nothing in it knows about HTTP.
 
 ## The form
 
 ```
-(table T "P" (field int|bytes)... (key f...) (unique IX f...)... (index IX f...)...)
+(table T "P" (field int|bytes)... (key f...) (unique IX f...)... (index IX f...)... (check NAME RULE)...)
 (migration M (from A) (to B) (via F))
+(codec S)
 ```
 
 - `T` names the table and its record: `(rec T (field T)...)` is generated, so rows are ordinary records.
 - `"P"` is the key prefix (1 to 32 printable bytes). Two tables with the same prefix are two layouts of the same data: an old one and the one a migration leads to.
 - `(key f...)`: one to five `int` fields. A single key is an id; several make a composite key (a join table such as `(follows (from int) (to int) (key from to))`).
 - `(unique IX f...)` and `(index IX f...)`: up to 16 indexes of up to 4 fields each. A non-unique index is how has-many works: the posts of an author are the range of one `author` value.
+- `(check NAME RULE)`: up to 32 validations, enforced by every save (below).
 
 Fields are `int` or `bytes`; nested records, sums and arrays are not stored (encode them as bytes, or use another table).
 
@@ -26,9 +28,10 @@ For `(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index
 
 | Definition | Meaning |
 |---|---|
-| `post` (record), `post.saved` (sum: `(ok (d db))`, `(taken (index int))`) | the row; the result of a save |
+| `post` (record), `post.saved` (sum: `(ok (d db))`, `(taken (index int))`, and `(invalid (rule post.rule))` if the table has checks) | the row; the result of a save |
+| with checks: `post.rule` (sum, a variant per check), `(post.ok d r)`, `(post.ok.NAME d r)`, `(post.rule-name w)`, `(post.rule-index w)` | the validations (below) |
 | `(post.get d id)`, `(post.has d id)` | the row (the zero row if absent; its key fields are the given ones), presence |
-| `(post.save d r)` | insert or replace by key, maintaining every index; `taken x` (index x, from 1) if a unique value is held by another row, and then nothing is written. `case` forces the caller to handle it |
+| `(post.save d r)` | insert or replace by key, maintaining every index; `invalid w` if r fails a check (the first, in declaration order), `taken x` (index x, from 1) if a unique value is held by another row, and then nothing is written. `case` forces the caller to handle each |
 | `(post.del d id)` | delete the row and its index entries; no-op if absent |
 | `(post.count d)`, `(post.nth d i)` | rows; the i-th in key order (`db-rank`/`db-nth`, O(log n)) |
 | `(post.before d id limit)`, `(post.after d id limit)` | `(arr post)`: up to `limit` rows with key below `id`, newest first, or above it, oldest first (single int key) |
@@ -69,12 +72,49 @@ A row value holds the non-key fields: a header of 8 bytes per field (an `int`, o
 | `T.del-removes` | after `del`, the row is absent | < 1 ms |
 | `T.save-stays-inside`, `T.del-stays-inside` | no key outside the prefix changes (so tables are independent) | 2-3 s |
 | `T.codec-F` | decoding the encoding gives field F back, every byte | 0.05-0.6 s |
+| `T.save-checks` | a save that answers `ok` was given a row passing every check (`bounded-` when a check loops: `present`, `chars`, `fn`) | 30-120 ms |
 
 Two kinds are claimed `bounded-` (proved for every row whose fields are at most 8 bytes long; `make prove` accepts either verdict): the codec of a `bytes` field after the first (its offset is decoded from the header; Z3 needs 5-10 s, at its timeout, and sometimes proves it), and the lookup of a unique index that is not the last one saved (reading it back through the later puts needs two `bytes` keys told apart). Function summaries (gap 1 in `docs/dogfood.md`) would make both whole. On `examples/tables.pure` the 35 generated claims (five tables) take 52 s, almost all of it in the two bounded codec claims.
 
-**`T.valid d`** checks the invariant on a concrete database, in O(n log n): every key in `[P\0, P\1)` is a row key of the right length whose value decodes exactly; every row has each index entry (and unique entries name it); each index holds exactly as many keys as there are rows, so there are no stray entries; and no row id is above the id sequence. The migrator runs it before committing; tests can assert it after any sequence of requests (`app-tables-valid`).
+**`T.valid d`** checks the invariant on a concrete database, in O(n log n): every key in `[P\0, P\1)` is a row key of the right length whose value decodes exactly and whose row passes every check; every row has each index entry (and unique entries name it); each index holds exactly as many keys as there are rows, so there are no stray entries; and no row id is above the id sequence. The migrator runs it before committing; tests can assert it after any sequence of requests (`app-tables-valid`).
 
 **Reads stay exact.** Every generated function reads through the `db` primitives, so `pure test --reads` and read-set selection (`docs/db.md`) see precisely the keys a lookup or page touched: a `post.get` reads one key, a page reads one rank interval.
+
+## Validations
+
+ActiveRecord's validations are declared on the model, run on `save`, and fill `errors`, which a controller may or may not look at; `save` returns false and the code carries on. Here a check is a clause of the table, and its failure is a variant of the save's result, so the caller cannot ignore it:
+
+```
+(table user "u" (id int) (name bytes) (salt bytes) (pw bytes) (created int) (key id) (unique by-name name)
+  (check name-length (len name 1 32)) (check name-chars (chars name "a-z0-9_")))
+(table email "e" (id int) (address bytes) (key id)
+  (check address-length (len address 3 254)) (check address-at (fn email-has-at)))
+(def email-has-at ((e email)) (> (bytes.index-of-byte (. email address e) 64) 0))
+```
+
+| Rule | Holds when | Rails |
+|---|---|---|
+| `(len f lo hi)` | the `bytes` field's length is in [lo, hi] | `length:`, `presence:` on strings (lo = 1) |
+| `(range f lo hi)` | the `int` field is in [lo, hi] | `numericality:` with bounds (fields are typed, so "is a number" is the type) |
+| `(present f)` | the `bytes` field has a byte that is not ASCII whitespace | `presence:` (`blank?`) |
+| `(chars f "a-z0-9_")` | every byte is in the set (`x-y` is a range; compiled to a 32-byte bitmap) | `format: { with: /\A[a-z0-9_]*\z/ }` |
+| `(fn F)`, `(fn-db F)` | `(F r)` (or `(F d r)`, reading the database) is non-zero | `validate :method`; a `fn-db` check can test another table (that a referenced row exists) |
+| `(unique IX f...)` | (an index, not a check) no other row holds the value | `uniqueness:`, without Rails' race: the check and the write are one transaction |
+
+`save` runs the checks in declaration order before the unique indexes and answers `(invalid (rule T.rule))` for the first that fails, writing nothing. `T.rule` is a sum with one variant per check, so a handler maps each to its message with a `case`, and adding a check makes every such `case` fail to compile until it handles the new rule:
+
+```
+(def user-error ((w user.rule)) bytes (case user.rule w (name-length () "name: 1-32 bytes") (name-chars () "name: a-z 0-9 _")))
+(case user.saved (user.save d u) (invalid (w) (err d 400 (user-error w))) (taken (x) (err d 409 "name taken")) (ok (d2) ...))
+```
+
+`(T.ok d r)` runs all checks without saving (Rails' `valid?`), `(T.ok.NAME d r)` one of them, and `(T.rule-name w)` gives a check's name as bytes for generic error bodies. A table without checks generates none of these, and its `T.saved` has no `invalid` variant.
+
+**Writes are values, so a failed second save is a rollback.** The feed's signup saves the user, then the email; if the email fails its check, the handler answers with the database it was given, and the user row is gone with the rest. There is no transaction to forget to open.
+
+**Guarantees.** `T.save-checks` (generated) proves that a save answering `ok` was given a row passing every check, for every database. With `T.codec-F` (the stored row decodes to the row saved) and `T.save-stays-inside` (nothing else writes the table's keys), every row written through `save` passes. Rows can still arrive another way: a migration (which saves through B's `save`, so a row its function maps to an invalid one refuses the whole migration, naming the row and the check), a raw `db-put`, a backup import, or a `fn-db` check whose other table changed later (a deleted user under a post that checked its author). `T.valid` checks every stored row against every check, so `pure migrate --check` (and the feed's `app-tables-valid`) finds all of them. Checks do not change the layout: adding one needs no migration, and `pure migrate --check` reports the rows that the new rule rejects.
+
+Loops in a check (`present`, `chars`, any loop in a `fn`) are abstracted per occurrence by the prover, so `T.save-checks` for such a table is claimed `bounded-` (every field up to 8 bytes); `len` and `range` alone give the full claim.
 
 ## Migrations
 
@@ -104,10 +144,27 @@ pure migrate FILES --db DIR --check    # report what would run and T.valid every
 
 Measured on the sandbox: the three-row example migrates and validates in under 0.1 ms; `pure migrate` adds the program's compile time (about 2 ms for the feed app).
 
+## Codecs for sums: `(codec S)`
+
+Tables store records. Some stored values are sums: a queued job is one of the app's job kinds (`lib/jobs.pure`), a column may hold one of several shapes. `(codec S)`, after `(sum S ...)` whose variant fields are `int` or `bytes`, generates:
+
+| Definition | Meaning |
+|---|---|
+| `(S.kind v)` | the variant's id: 48 bits of BLAKE3 over the sum's name, the variant's name and its fields' names and types (bit 47 set, so never a small hand-picked number) |
+| `(S.args v)`, `(S.V.args fields...)` | the fields: a header of 8 bytes per field (an `int`, or a `bytes` field's end offset), then the `bytes` contents |
+| `(S.dec kind args)` | `S.decoded` = `(ok (v S))` or `(unknown)`: unknown unless `kind` is a variant's and `args` decodes exactly (end offsets nondecreasing from the header's end, the last one the length) |
+| `(S.enc v)`, `(S.of b)` | kind and args in one bytes value, and back |
+| claims `S.roundtrip-V-F` | for all field values, `S.V.args` decodes back to V with field F unchanged |
+
+An id is not the variant's position, so reordering variants or adding one changes nothing stored. Changing a variant's fields gives it a new id, so a value written by the old program decodes as `unknown`, never as the new shape (a job of the old shape goes to the dead set rather than running with misread arguments). Ids are checked for collisions across every codec in the program at load. `case` on the decoded value makes every variant's handler mandatory: the feed's `perform` does not compile until a new job kind is handled.
+
+Claims (sandbox, Z3 fallback): a variant with at most one `bytes` field is proved whole (0.1-550 ms). With two, the `bytes` fields' claims are `bounded-` (about 11 s each), like a table's later `bytes` fields. With three or more, or more than 5 fields, no field claims are generated: Z3 answers unknown even for lengths up to 8, so those variants rest on tests (`mailer-roundtrip`) until function summaries.
+
 ## Limits and next steps
 
 - **One transaction.** A migration runs in the per-call arena and commits once. Each put copies about five 1.2 KB tree nodes, so the 16 GB arena bounds a migration to roughly a million rows written (rows plus index entries). Next: batched migrations that commit every N rows, keyed by the last migrated key, with the old table readable until the switch.
 - **Keys are ints.** A natural bytes key (a token, a slug) is a `unique` index next to an int id, as the feed's `token` (session) table does with `by-hash`. This costs one extra lookup.
-- **No foreign keys or cascades.** Deleting a user does not delete their posts; the feed tolerates dangling references (it filters on read). A `(references T f)` clause could generate the checks and a claim.
-- **Tables cannot be edited in `pure session`** yet: an edit file holding a `(table ...)` form stops the session with "unknown top-level form". Expanding it there needs multi-definition atomic edits (`docs/design.md`, next steps 1).
+- **No foreign keys or cascades.** Deleting a user does not delete their posts; the feed tolerates dangling references (it filters on read). A `(fn-db F)` check can require the referenced row at save; a `(references T f)` clause could generate that check, the cascade on delete, and a claim.
+- **Validations report one rule.** `save` answers the first failing check; a form that wants every error at once calls each `T.ok.NAME`. Messages live in the app (a `case` over `T.rule`), not in the table, so there is no i18n of them yet.
+- **Editing tables in `pure session`.** A `(table ...)` form in an edit file is one edit of every definition it expands to: all are installed together, after checking them with every existing user, or none is (`examples/tables.edits`: adding an index reruns the 8 tests that ran a changed definition; dropping a field that tests read is rejected with the store unchanged). Since the store has no deletions, a definition the old declaration generated and the new one does not (a dropped index's lookups) stays, and an edit that leaves it ill-typed is rejected. `migration`, `codec` and `cached` forms are not editable in a session yet (each registers state outside the store); they are rejected and the store is unchanged.
 - **Proof strength.** The app-level session claims of the feed are `bounded-` since sessions became a table (each step is proved whole by the generated `token.*` claims, but Z3 times out on the composition), and "storing one session never changes what another token resolves to", proved over raw keys before, is now a test. Function summaries would restore them.
