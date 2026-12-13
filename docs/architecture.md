@@ -29,9 +29,10 @@ This document draws the line, names the interface between the two layers, and li
 - response helpers (`http.text`, `http.json`, `http.with-header`, `http.redirect`), forms and percent-decoding (`http.form`, `http.pct-decode`);
 - HTML templates (`framework/html.pure`) and cookies, signed cookie sessions and CSRF protection (`framework/session.pure`);
 - WebSockets (`framework/websocket.pure`: handshake, SHA-1 for the accept key, frames) and live channels over them (`framework/live.pure`; `docs/live.md`);
+- internationalisation (`framework/i18n.pure`; `docs/i18n.md`): catalogs, plural rules, the locale from `Accept-Language`, localized dates and numbers;
 - and, as they are built, routing and the rest of the Rails-parity roadmap in `docs/dogfood.md`.
 
-JSON is a data format, not a web one, so its encoder and validating reader are in the standard library (`lib/json.pure`), where contracts can use them too.
+JSON is a data format, not a web one, so its encoder and validating reader are in the standard library (`lib/json.pure`), where contracts can use them too. Time is the same: the calendar, formatting, parsing and time zones are `lib/time.pure` and `lib/tz.pure` (`docs/time.md`), and only the localized names, formats and words are framework.
 
 ## The interface: the host contract
 
