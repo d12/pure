@@ -4,7 +4,7 @@ Rails apps lean on ActiveJob (or Sidekiq), cron, ActionMailer's `deliver_later` 
 
 ```
 pure serve lib/bytes.pure lib/json.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure \
-  examples/app/feed.pure main --frame http.framer --trap http.trap --db DIR --key session=KEYFILE \
+  examples/app/feed.pure main --frame live.framer --trap live.trap --push push --db DIR --key session=KEYFILE \
   --tick work --config examples/app/config/base.conf --config examples/app/config/production.conf \
   --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
 ```
