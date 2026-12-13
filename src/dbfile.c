@@ -99,11 +99,11 @@ static i64 (*fix_t[DB_NFIX])(void) = { FIXN };
 static double fix_secs; /* time spent loading fixtures */
 static i64 fix_text(const char *path, const char *text, size_t n) {
     const char *srp = rp, *srend = rend; rp = text; rend = text + n; i64 root = 0, base = 0; int k = 0; arena_reset();
-    for (;;) { skipws(); if (rp >= rend) break; SX *x = readx();
+    for (;;) { skipws(); if (rp >= rend) break; SxMark m = sx_mark(); SX *x = readx_go(); /* not readx: the (fixture ...) form being converted lives in the same arena */
         if (x->k != 2 || x->n != 2 || x->kid[0]->k != 3 || x->kid[1]->k != 3) die("%s: a fixture is a sequence of (\"key\" \"value\") pairs", path);
         i64 kb = (i64)db_alloc(8 + x->kid[0]->v), vb = (i64)db_alloc(8 + x->kid[1]->v); *(i64 *)kb = x->kid[0]->v; *(i64 *)vb = x->kid[1]->v; memcpy((u8 *)kb + 8, x->kid[0]->str, x->kid[0]->v); memcpy((u8 *)vb + 8, x->kid[1]->str, x->kid[1]->v);
         i64 c = db_count(root); root = db_put(root, kb, vb); if (db_count(root) == c) die("%s: key %.*s is given twice", path, (int)x->kid[0]->v, x->kid[0]->str);
-        for (int i = 0; i < 2; i++) free(x->kid[i]->str), free(x->kid[i]); free(x->kid); free(x);
+        for (int i = 0; i < 2; i++) free(x->kid[i]->str); sx_release(m);
         if (++k % 1000 == 0) { i64 kept = db_keep(root); db_release(base); arena_reset(); root = base = kept; } } /* commit every 1000 pairs: a small arena */
     i64 kept = db_keep(root); db_release(base); arena_reset(); rp = srp; rend = srend; return kept;
 }

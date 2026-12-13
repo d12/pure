@@ -176,6 +176,9 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
         if (sv_tm[b].op == O_ITE && sv_tm[b].a[0] == a) b = sv_tm[b].a[1];
         if (sv_tm[c].op == O_ITE && sv_tm[c].a[0] == a) c = sv_tm[c].a[2];
         if (b == c) return b;
+        if ((sv_tm[a].op == O_SLT || sv_tm[a].op == O_ULT) && sv_tm[a].a[0] > sv_tm[a].a[1]) { /* min/max: one form for both operand orders */
+            int p = sv_tm[a].a[0], q = sv_tm[a].a[1]; /* ite(p<q, p, q) = ite(q<p, q, p) and ite(p<q, q, p) = ite(q<p, p, q), equal also when p = q */
+            if ((b == p && c == q) || (b == q && c == p)) return sv_tmk(O_ITE, w, sv_tmk(sv_tm[a].op, 0, q, p, -1, 0), c, b, 0); }
         if (!w) return sv_tor(sv_tand(a, b), sv_tand(sv_tnot(a), c));
         break;
     case O_EQ:
@@ -469,28 +472,32 @@ static double *sv_act, sv_var_inc; static int *sv_heap, sv_nheap, *sv_hpos;
 static int sv_sat_cap;
 static void sv_h_up(int i) { int v = sv_heap[i]; while (i) { int p = (i - 1) / 2; if (sv_act[sv_heap[p]] >= sv_act[v]) break; sv_heap[i] = sv_heap[p]; sv_hpos[sv_heap[i]] = i; i = p; } sv_heap[i] = v; sv_hpos[v] = i; }
 static void sv_h_down(int i) { int v = sv_heap[i]; for (;;) { int c = 2 * i + 1; if (c >= sv_nheap) break; if (c + 1 < sv_nheap && sv_act[sv_heap[c + 1]] > sv_act[sv_heap[c]]) c++; if (sv_act[sv_heap[c]] <= sv_act[v]) break; sv_heap[i] = sv_heap[c]; sv_hpos[sv_heap[i]] = i; i = c; } sv_heap[i] = v; sv_hpos[v] = i; }
-static void sv_h_ins(int v) { if (sv_hpos[v] >= 0) return; sv_heap[sv_nheap] = v; sv_hpos[v] = sv_nheap++; sv_h_up(sv_nheap - 1); }
+static u32 *sv_cmark, sv_cgen; /* incremental: only the current query's cone is decided */
+static void sv_h_ins(int v) { if (sv_hpos[v] >= 0 || sv_cmark[v] != sv_cgen) return; sv_heap[sv_nheap] = v; sv_hpos[v] = sv_nheap++; sv_h_up(sv_nheap - 1); }
 static int sv_h_pop(void) { int v = sv_heap[0]; sv_hpos[v] = -1; if (--sv_nheap) { sv_heap[0] = sv_heap[sv_nheap]; sv_hpos[sv_heap[0]] = 0; sv_h_down(0); } return v; }
 static void sv_bump(int v) {
     if ((sv_act[v] += sv_var_inc) > 1e100) { for (int i = 0; i < sv_nv; i++) sv_act[i] *= 1e-100; sv_var_inc *= 1e-100; }
     if (sv_hpos[v] >= 0) sv_h_up(sv_hpos[v]);
 }
-static void sv_sat_init(int n) {
-    sv_nv = n;
+/* Incremental SAT: variable v is AIG node v, and the clause database lives for the whole session.  A
+ * node's Tseitin clauses only define it, so they, and every clause learnt from them, hold in every later
+ * query; a query asserts its root as an assumption (level 1) and decides only its own cone. */
+static void sv_sat_grow(int n) {
+    if (n <= sv_nv) return;
     if (n > sv_sat_cap) {
-        sv_sat_cap = 2 * n; int L = 2 * sv_sat_cap;
-        sv_lv = realloc(sv_lv, L); sv_phase = realloc(sv_phase, sv_sat_cap); sv_level = realloc(sv_level, sv_sat_cap * sizeof(int)); sv_reason = realloc(sv_reason, sv_sat_cap * sizeof(int));
-        sv_trail = realloc(sv_trail, sv_sat_cap * sizeof(int)); sv_trail_lim = realloc(sv_trail_lim, (sv_sat_cap + 1) * sizeof(int)); sv_seen = realloc(sv_seen, sv_sat_cap * sizeof(int));
-        sv_act = realloc(sv_act, sv_sat_cap * sizeof(double)); sv_heap = realloc(sv_heap, sv_sat_cap * sizeof(int)); sv_hpos = realloc(sv_hpos, sv_sat_cap * sizeof(int));
-        sv_wl = realloc(sv_wl, L * sizeof(SvSW *)); sv_wn = realloc(sv_wn, L * sizeof(int));
-        sv_wcap = realloc(sv_wcap, L * sizeof(int)); for (int i = 0; i < L; i++) { sv_wl[i] = NULL; sv_wcap[i] = 0; } /* lists of an earlier, smaller run leak: rare */
+        int nc = 2 * n + 1024, L = 2 * nc, oL = 2 * sv_sat_cap;
+        sv_lv = realloc(sv_lv, L); sv_phase = realloc(sv_phase, nc); sv_level = realloc(sv_level, nc * sizeof(int)); sv_reason = realloc(sv_reason, nc * sizeof(int));
+        sv_trail = realloc(sv_trail, nc * sizeof(int)); sv_trail_lim = realloc(sv_trail_lim, (nc + 1) * sizeof(int)); sv_seen = realloc(sv_seen, nc * sizeof(int));
+        sv_act = realloc(sv_act, nc * sizeof(double)); sv_heap = realloc(sv_heap, nc * sizeof(int)); sv_hpos = realloc(sv_hpos, nc * sizeof(int));
+        sv_cmark = realloc(sv_cmark, nc * sizeof(u32)); memset(sv_cmark + sv_sat_cap, 0, (nc - sv_sat_cap) * sizeof(u32));
+        sv_wl = realloc(sv_wl, L * sizeof(SvSW *)); sv_wn = realloc(sv_wn, L * sizeof(int)); sv_wcap = realloc(sv_wcap, L * sizeof(int));
+        for (int i = oL; i < L; i++) { sv_wl[i] = NULL; sv_wcap[i] = 0; }
+        sv_sat_cap = nc;
     }
-    memset(sv_lv, 0, 2 * n); memset(sv_phase, 1, n); memset(sv_seen, 0, n * sizeof(int));
-    for (int i = 0; i < 2 * n; i++) sv_wn[i] = 0;
-    sv_ca_n = 0; sv_nlearnts = 0; sv_ntrail = sv_qhead = sv_dl = 0; sv_var_inc = 1; sv_nheap = 0;
-    for (int v = 0; v < n; v++) { sv_act[v] = 0; sv_hpos[v] = -1; sv_reason[v] = -1; sv_level[v] = 0; }
-    for (int v = 0; v < n; v++) sv_h_ins(v);
+    for (int v = sv_nv; v < n; v++) { sv_lv[2 * v] = sv_lv[2 * v + 1] = 0; sv_phase[v] = 1; sv_seen[v] = 0; sv_act[v] = 0; sv_hpos[v] = -1; sv_reason[v] = -1; sv_level[v] = 0; sv_wn[2 * v] = sv_wn[2 * v + 1] = 0; }
+    sv_nv = n;
 }
+static void sv_sat_reset(void) { for (int i = 0; i < 2 * sv_nv; i++) sv_wn[i] = 0; sv_nv = 0; sv_ca_n = 0; sv_nlearnts = 0; sv_ntrail = sv_qhead = sv_dl = 0; sv_var_inc = 1; sv_nheap = 0; }
 static void sv_watch(int l, int c, int blk) {
     if (sv_wn[l] == sv_wcap[l]) { sv_wcap[l] = sv_wcap[l] ? 2 * sv_wcap[l] : 4; sv_wl[l] = realloc(sv_wl[l], sv_wcap[l] * sizeof(SvSW)); }
     sv_wl[l][sv_wn[l]++] = (SvSW){ c, blk };
@@ -568,7 +575,7 @@ static void sv_reduce_db(void) { /* delete the worse half of learnt clauses by L
 static long sv_luby(int x) { int size, seq; for (size = 1, seq = 0; size < x + 1; seq++, size = 2 * size + 1); while (size - 1 != x) { size = (size - 1) >> 1; seq--; x = x % size; } return 1L << seq; }
 static long sat_conflicts, sat_decisions, sat_props;
 /* 10: unsat, 20: sat, 0: unknown (time budget exhausted, matching the 10 s Z3 timeout smt.c sets) */
-static int sat_solve(double budget) {
+static int sat_solve(double budget, int assume) { /* assume: a literal decided first at level 1, or -1 */
     double t0 = now(); int restarts = 0; long next_restart = 100, cl = 0, max_learnts = sv_ca_n / 6 + 4000;
     for (;;) {
         int c = sv_propagate();
@@ -577,11 +584,12 @@ static int sat_solve(double budget) {
             int btl, lbd, n = sv_analyze(c, &btl, &lbd); sv_backtrack(btl);
             if (n == 1) sv_enq(sv_lrn[0], -1); else sv_enq(sv_lrn[0], sv_clause_new(sv_lrn, n, 1, lbd));
             sv_var_inc /= 0.95;
-            if ((sat_conflicts & 1023) == 0 && now() - t0 > budget) return 0;
+            if ((cl & 63) == 0 && now() - t0 > budget) return 0;
             continue;
         }
         if (cl >= next_restart) { sv_backtrack(0); cl = 0; next_restart = 100 * sv_luby(++restarts); }
         if (sv_nlearnts - sv_ntrail > max_learnts) { sv_reduce_db(); max_learnts += max_learnts / 10; }
+        if (assume >= 0 && !sv_dl) { if (sv_lv[assume] == 2) return 10; sv_trail_lim[sv_dl++] = sv_ntrail; if (!sv_lv[assume]) sv_enq(assume, -1); continue; }
         int v = -1; while (sv_nheap) { int u = sv_h_pop(); if (!sv_lv[2 * u]) { v = u; break; } }
         if (v < 0) return 20;
         sat_decisions++; sv_trail_lim[sv_dl++] = sv_ntrail; sv_enq(2 * v + sv_phase[v], -1);
@@ -591,44 +599,77 @@ static int sat_solve(double budget) {
 /* ------------------------------------------------------------ check-sat: assertions -> AIG -> CNF -> CDCL -> checked model */
 static u64 *sv_model; static int sv_nmodel;
 static int sv_stats; static double sv_t_blast, sv_t_sat, sv_budget = 10.0; /* seconds; auto mode gives up after 1 s and asks Z3 */
-static int *sv_ag_var;
-static int sv_litval(int l) { int n = l >> 1; if (!n) return l & 1; int v = sv_ag_var[n]; return (v >= 0 && sv_lv[2 * v] == 1) ^ (l & 1); }
+static int sv_incr;              /* PURE_SOLVER_INCR=1: keep the AIG and clauses across queries (measured no faster yet: docs/design.md) */
+static double sv_timeout;        /* the caller's deadline per query, (set-option :timeout ms); 0: none */
+static long sv_sim_sat, sv_nq; static int sv_late; /* the last unknown came from the caller's deadline */   /* queries answered by simulation; queries that reached the SAT core */
+static u8 *sv_enc; static int sv_enc_cap, *sv_cst, *sv_cone, sv_cstcap;
+static int sv_litval(int l) { int n = l >> 1; if (!n) return l & 1; return (sv_lv[2 * n] == 1) ^ (l & 1); }
 static int sv_holds(void) { /* every assertion evaluates to true under sv_model */
     ev_model = sv_model; ev_nmodel = sv_nmodel;
     for (int i = 0; i < sv_nsasrt; i++) if (!sv_teval(sv_sasrt[i])) return 0;
     return 1;
 }
+/* Random simulation: most refutable queries (an edit that changes behaviour) have counterexamples almost
+ * everywhere, and evaluating the term DAG on a few inputs costs microseconds where bit-blasting costs
+ * milliseconds.  A hit is a model under the same concrete semantics sv_holds checks, so it is exact. */
+static int sv_simulate(int root) {
+    static u64 s = 0x2545F4914F6CDD1DULL;
+    for (int r = 0; r < 16; r++) {
+        for (int v = 0; v < sv_nsvars; v++) { int w = sv_tm[sv_svars[v]].w, b = w ? w : 1; u64 x;
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            x = r == 0 ? 0 : r == 1 ? ~0ULL : r == 2 ? 1 : r == 3 ? 1ULL << (b - 1) : r == 4 ? (1ULL << (b - 1)) - 1 : r < 10 ? (s & 255) - 128 : s;
+            sv_model[v] = x & sv_mask(w); }
+        ev_model = sv_model; ev_nmodel = sv_nmodel;
+        if (sv_teval(root) & 1) return 1;
+    }
+    return 0;
+}
+/* a definitional clause added at level 0, between queries: literals false at level 0 are dropped, and a clause already true there is never needed */
+static void sv_def_clause(int *L, int n) {
+    int k = 0; for (int i = 0; i < n; i++) { if (sv_lv[L[i]] == 1) return; if (sv_lv[L[i]] != 2) L[k++] = L[i]; }
+    if (!k) sv_die("own solver: definitional clauses unsatisfiable");
+    if (k == 1) sv_enq(L[0], -1); else sv_clause_new(L, k, 0, 0);
+}
 static const char *sv_check_sat(void) {
-    double t0 = now();
+    double t0 = now(), budget = sv_timeout > 0 && sv_timeout < sv_budget ? sv_timeout : sv_budget; sv_late = 0;
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) return "unknown"; root = sv_tand(root, sv_sasrt[i]); }
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
     if (TC(root)) return sv_tm[root].v ? "sat" : "unsat";
-    sv_ag_reset(); sv_bb_gen++; sv_bb_n = 0; if (sv_bb_capvar) memset(sv_bb_varbits, 0, sv_bb_capvar * sizeof(int));
-    int ro = sv_bb_go(root), rl = sv_bb_pool[ro];
+    if (sv_simulate(root)) { sv_sim_sat++; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat by simulation in %.3f ms\n", sv_ntm, (now() - t0) * 1e3); return "sat"; }
+    sv_nq++;
+    /* the AIG, the bit-blasting memo and the clause database persist across queries (terms are hash-consed
+     * for the whole session, so a term blasted once is never blasted again); bounded, then rebuilt */
+    if (!sv_incr || !sv_ag_n || sv_ag_n > (1 << 22) || sv_ca_n > (1 << 26)) {
+        sv_ag_reset(); sv_bb_gen++; sv_bb_n = 0; if (sv_bb_capvar) memset(sv_bb_varbits, 0, sv_bb_capvar * sizeof(int));
+        sv_sat_reset(); if (sv_enc) memset(sv_enc, 0, sv_enc_cap); }
+    int ag0 = sv_ag_n, ro = sv_bb_go(root), rl = sv_bb_pool[ro];
     if (rl == 0) return "unsat";
-    /* Tseitin over the cone of the root: one SAT variable per reachable AND node and input */
-    sv_ag_var = realloc(sv_ag_var, sv_ag_n * sizeof(int)); for (int i = 0; i < sv_ag_n; i++) sv_ag_var[i] = -1;
-    int *st = xmalloc(sv_ag_n * sizeof(int)), ns = 0, n = 0; if (rl > 1) { st[ns++] = rl >> 1; sv_ag_var[rl >> 1] = n++; }
-    while (ns) { int x = st[--ns]; if (sv_ag_l[x] < 0) continue;
-        for (int k = 0; k < 2; k++) { int c = (k ? sv_ag_r[x] : sv_ag_l[x]) >> 1; if (sv_ag_var[c] < 0) { sv_ag_var[c] = n++; st[ns++] = c; } } }
-    free(st);
-    sv_sat_init(n ? n : 1); long ncl = 0;
-#define SL(l) (2 * sv_ag_var[(l) >> 1] + ((l) & 1))
-    for (int x = 1; x < sv_ag_n; x++) if (sv_ag_var[x] >= 0 && sv_ag_l[x] >= 0) {
-        int o = 2 * sv_ag_var[x], a = SL(sv_ag_l[x]), b = SL(sv_ag_r[x]), c1[2] = { o ^ 1, a }, c2[2] = { o ^ 1, b }, c3[3] = { o, a ^ 1, b ^ 1 };
-        sv_clause_new(c1, 2, 0, 0); sv_clause_new(c2, 2, 0, 0); sv_clause_new(c3, 3, 0, 0); ncl += 3; }
-    int res = 20; if (rl > 1) sv_enq(SL(rl), -1);
-#undef SL
+    /* Tseitin over the cone of the root, adding clauses only for nodes no earlier query encoded */
+    sv_sat_grow(sv_ag_n); if (sv_ag_n > sv_enc_cap) { int nc = 2 * sv_ag_n; sv_enc = realloc(sv_enc, nc); memset(sv_enc + sv_enc_cap, 0, nc - sv_enc_cap); sv_enc_cap = nc; }
+    if (sv_cstcap < sv_ag_n) { sv_cstcap = 2 * sv_ag_n; sv_cst = realloc(sv_cst, sv_cstcap * sizeof(int)); sv_cone = realloc(sv_cone, sv_cstcap * sizeof(int)); }
+    if (++sv_cgen == 0) { memset(sv_cmark, 0, sv_sat_cap * sizeof(u32)); sv_cgen = 1; }
+    for (int i = 0; i < sv_nheap; i++) sv_hpos[sv_heap[i]] = -1; sv_nheap = 0;
+    int ns = 0, ncone = 0; long ncl = 0; if (rl > 1) { sv_cst[ns++] = rl >> 1; sv_cmark[rl >> 1] = sv_cgen; }
+    while (ns) { int x = sv_cst[--ns]; sv_cone[ncone++] = x; if (sv_ag_l[x] < 0) continue;
+        if (!sv_enc[x]) { sv_enc[x] = 1; int o = 2 * x, a = sv_ag_l[x], b = sv_ag_r[x], c1[2] = { o ^ 1, a }, c2[2] = { o ^ 1, b }, c3[3] = { o, a ^ 1, b ^ 1 };
+            sv_def_clause(c1, 2); sv_def_clause(c2, 2); sv_def_clause(c3, 3); ncl += 3; }
+        for (int k = 0; k < 2; k++) { int c = (k ? sv_ag_r[x] : sv_ag_l[x]) >> 1; if (sv_cmark[c] != sv_cgen) { sv_cmark[c] = sv_cgen; sv_cst[ns++] = c; } } }
     double t1 = now(); sv_t_blast += t1 - t0;
-    long c0 = sat_conflicts; if (rl > 1) res = sat_solve(sv_budget); sv_t_sat += now() - t1;
-    if (sv_stats) fprintf(stderr, "own solver: %d terms, %d aig nodes, %d vars, %ld clauses, %ld conflicts, blast %.2f ms, sat %.2f ms -> %s\n",
-                          sv_ntm, sv_ag_n, n, ncl, sat_conflicts - c0, (t1 - t0) * 1e3, (now() - t1) * 1e3, res == 10 ? "unsat" : res == 20 ? "sat" : "unknown");
-    if (res == 10) return "unsat";
-    if (res == 0) return "unknown";
-    for (int v = 0; v < sv_nsvars; v++) if (v < sv_bb_capvar && sv_bb_varbits[v]) {
+    int res = 0;
+    if (t1 - t0 <= budget) {
+        for (int i = 0; i < ncone; i++) if (!sv_lv[2 * sv_cone[i]]) sv_h_ins(sv_cone[i]); /* the decision candidates: this cone only */
+        long c0 = sat_conflicts; res = rl > 1 ? sat_solve(budget - (t1 - t0), rl) : 20;
+        if (sv_stats) fprintf(stderr, "own solver: %d terms, %d aig nodes (%d new), cone %d, %ld new clauses, %d learnt kept, %ld conflicts, blast %.2f ms, sat %.2f ms -> %s\n",
+                              sv_ntm, sv_ag_n, sv_ag_n - ag0, ncone, ncl, sv_nlearnts, sat_conflicts - c0, (t1 - t0) * 1e3, (now() - t1) * 1e3, res == 10 ? "unsat" : res == 20 ? "sat" : "unknown");
+    }
+    sv_t_sat += now() - t1;
+    if (res == 20) for (int v = 0; v < sv_nsvars; v++) if (v < sv_bb_capvar && sv_bb_varbits[v]) {
         int off = sv_bb_varbits[v] - 1, w = sv_tm[sv_svars[v]].w ? sv_tm[sv_svars[v]].w : 1; u64 x = 0;
         for (int i = 0; i < w; i++) x |= (u64)sv_litval(sv_bb_pool[off + i]) << i;
         sv_model[v] = x; }
+    sv_backtrack(0);
+    if (res == 10) return "unsat";
+    if (res == 0) { sv_late = budget < sv_budget; return "unknown"; }
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     return "sat";
 }
@@ -685,7 +726,8 @@ static void sv_cmd(SV *x, Buf *o) {
         }
         bput(o, ")\n", 2); return;
     }
-    /* set-option, set-logic, set-info, exit: nothing to do */
+    if (!strcmp(c, "set-option") && x->n == 3 && x->kid[1]->n < 0 && !strcmp(sv_name[x->kid[1]->sym], ":timeout") && x->kid[2]->n < 0) { sv_timeout = atof(sv_name[x->kid[2]->sym]) / 1e3; return; }
+    /* set-logic, set-info, other options, exit: nothing to do */
 }
 
 /* ------------------------------------------------------------ the pipe smt.c talks to
@@ -717,7 +759,7 @@ static void sv_run(SV *x, const char *txt, size_t len) {
         Buf zb = { 0 }; fwrite(txt, 1, len, sv_zin); fputc('\n', sv_zin); fflush(sv_zin); sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
     size_t before = sv_out.n; sv_cmd(x, &sv_out);
     if (!strcmp(c, "check-sat")) sv_from_z3 = 0;
-    if (sv_mode == 3 && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && (sv_zlive || sv_zspawn())) {
+    if (sv_mode == 3 && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
         char z[256]; fputs("(check-sat)\n", sv_zin); fflush(sv_zin); sv_zline(z, sizeof z); sv_fallbacks++;
         sv_out.n = before; bprintf(&sv_out, "%s\n", z); sv_from_z3 = 1; return; }
     if (sv_mode != 2 || !query) return;
@@ -765,7 +807,7 @@ static int sv_read_a(void *c, char *p, int n) { return (int)sv_readf(c, p, n); }
 static void sv_report(void) {
     if (sv_mode == 2) fprintf(stderr, "solver cross-check: %d queries, %d disagreements\n", sv_queries, sv_disagree);
     if (sv_stats && sv_fallbacks) fprintf(stderr, "own solver: %d queries handed to z3\n", sv_fallbacks);
-    if (sv_stats) fprintf(stderr, "own solver: blast+cnf %.2f ms, sat %.2f ms in total\n", sv_t_blast * 1e3, sv_t_sat * 1e3);
+    if (sv_stats) fprintf(stderr, "own solver: %ld queries sat by simulation, %ld to the SAT core; blast+cnf %.2f ms, sat %.2f ms in total\n", sv_sim_sat, sv_nq, sv_t_blast * 1e3, sv_t_sat * 1e3);
 }
 /* returns 1 if the own solver serves smt.c's pipe; 0 to use Z3 directly */
 static int solver_open(FILE **in, FILE **out) {
@@ -776,6 +818,7 @@ static int solver_open(FILE **in, FILE **out) {
     if (getenv("PURE_SOLVER_LOG")) sv_trace = fopen(getenv("PURE_SOLVER_LOG"), "w");
     if (sv_mode == 2) sv_zspawn();
     if (sv_mode == 3) sv_budget = 1.0;
+    if (getenv("PURE_SOLVER_INCR") && !strcmp(getenv("PURE_SOLVER_INCR"), "1")) sv_incr = 1;
 #ifdef __APPLE__
     *in = funopen(NULL, NULL, sv_write_a, NULL, NULL); *out = funopen(NULL, sv_read_a, NULL, NULL, NULL);
 #else
