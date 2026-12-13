@@ -51,6 +51,7 @@ static int put_def(Def *d, int check) {
     else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
     defs[d->sym] = d; d->mk_state = 0;
     for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
+    inl_replaced(d, old); /* inliner sizes and expansion hashes read other definitions' bodies */
     return 1;
 }
 static const char *fix_dir;

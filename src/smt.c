@@ -389,6 +389,7 @@ static int compiled_for_cex;
 /* 1: the machine refutes the claim on the model; 0: it does not; -1: the model could not be rebuilt */
 static int run_cex(Def *p) {
     if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
+    prod_sync(); /* production code of definitions that inlined an edited one */
     arena_reset(); i64 a[6] = { 0 };
     for (int i = 0; i < p->np; i++) { char path[16]; snprintf(path, sizeof path, tkind[p->pty[i]] == 0 ? "a%d" : "p%d", i); if (!build_val(p->pty[i], path, &a[i])) return -1; }
     /* the model may make a loop run ~2^62 times: replay in a child under a deadline; no answer = unconfirmed */
