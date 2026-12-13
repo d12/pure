@@ -50,6 +50,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`); `#include`d by `pure.c`, not compiled separately. |
+| `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), and the 100k-definition scale driver (`gen_scale.py`, `scale.c`). Results are in `docs/design.md`. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
