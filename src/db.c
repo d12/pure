@@ -97,6 +97,14 @@ static int db_added; /* did the last ins add a key (or replace a value)? */
 static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = 0; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     i64 s[2 * (DB_B + 1)]; int n = x->n;
+    /* x->pad: a node packed for the file (src/dbstore.c, no zero word before its keys).  Its bytes are never
+     * copied into a node that can be committed, which needs the zero words: it is rebuilt by dn_new instead. */
+    if (x->pad) { if (x->leaf) { int i = lower(x, k); entries(x, s);
+            if (i < n && !kcmp(DK(x, i), k)) { s[2 * i + 1] = v; *split = NULL; db_added = 0; return dn_new(1, n, s, n); }
+            memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v; DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a; }
+        int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs); entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
+        if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
+        DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a; }
     if (x->leaf) {
         int i = lower(x, k);
         if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
@@ -229,7 +237,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_MAC, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -250,6 +258,52 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
+/* (mac name msg): HMAC-SHA256 of msg under the key the runtime holds for name.  The key never becomes a
+ * value: no primitive returns it, so no response, log or database can carry it (docs/architecture.md).
+ * pure serve loads keys with --key NAME=FILE and traps on a name it has no key for; every other command
+ * (test, run, prove's confirmations) uses a fixed public key derived from the name, so tests stay pure
+ * functions of the code and a production key is never needed, or usable, outside the server. */
+static struct { char name[64]; u8 key[64]; int n; } mac_keys[16]; static int mac_nkeys, mac_serving;
+static void mac_add_key(const char *spec) {
+    const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || mac_nkeys >= 16) die("--key NAME=FILE (at most 16 keys, names under 64 bytes)");
+    FILE *f = fopen(eq + 1, "rb"); if (!f) die("--key: cannot open %s", eq + 1);
+    u8 b[4096]; size_t n = fread(b, 1, sizeof b, f); fclose(f); if (n < 32) die("--key %.*s: the key file must hold at least 32 bytes (head -c 64 /dev/urandom > FILE)", (int)(eq - spec), spec);
+    memcpy(mac_keys[mac_nkeys].name, spec, eq - spec); if (n > 64) sha256(b, n, mac_keys[mac_nkeys].key), n = 32; else memcpy(mac_keys[mac_nkeys].key, b, n);
+    mac_keys[mac_nkeys++].n = (int)n; memset(b, 0, sizeof b);
+}
+static i64 mac_prim(i64 nm, i64 m) {
+    u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32;
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; u8 tk[32]; const u8 *k = 0; int kn = 0;
+    for (int i = 0; i < mac_nkeys; i++) if ((i64)strlen(mac_keys[i].name) == nn && !memcmp(mac_keys[i].name, ns, nn)) { k = mac_keys[i].key; kn = mac_keys[i].n; }
+    if (!k) { if (mac_serving) { fprintf(stderr, "pure serve: (mac \"%.*s\" ...) has no key: pass --key %.*s=FILE\n", (int)nn, ns, (int)nn, ns); __builtin_trap(); } Sha256 s; sha256_init(&s); sha256_up(&s, "pure test key ", 14); sha256_up(&s, ns, nn); sha256_fin(&s, tk); k = tk; kn = 32; }
+    hmac256(k, kn, (u8 *)m + 8, *(i64 *)m, (u8 *)p + 8); return p;
+}
+static i64 mact_prim(i64 nm, i64 m) { DB_MARK(DB_MAC); return mac_prim(nm, m); }
+/* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
+ * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
+ * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
+ * keys are the handler's own blocks or keys inside pinned nodes, alive until the request's arena is reset, so
+ * nothing is copied.  Puts and deletes are logged too: a blind write to a key another commit changed is a
+ * conflict, which keeps the replayed write set equal to what a rerun would write. */
+#define DB_WLOG (1 << 14)
+static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
+static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
+static i64 dbl_empty(void) { db_wl(0, 0); return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
+static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); return db_put(d, k, v); }
+static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); return db_del(d, k); }
+static i64 dbl_get(i64 d, i64 k, i64 x) { db_wl(k, k); return db_get(d, k, x); }
+static i64 dbl_has(i64 d, i64 k) { db_wl(k, k); return db_has(d, k); }
+static i64 dbl_seek(i64 d, i64 k, i64 x) { i64 r = db_seek(d, k, 0); db_wl(k, r); return r ? r : x; }
+static i64 dbl_count(i64 d) { db_wl(0, 0); return db_count(d); }
+static i64 dbl_next(i64 d, i64 k, i64 x) { i64 r = db_next(d, k, 0); db_wl(k, r); return r ? r : x; }
+static i64 dbl_prev(i64 d, i64 k, i64 x) { i64 r = db_prev(d, k, 0); db_wl(r, k); return r ? r : x; }
+static i64 dbl_rank(i64 d, i64 k) { db_wl(0, k); return db_rank(d, k); }
+static i64 dbl_nth(i64 d, i64 i, i64 x) { i64 r = db_nth(d, i, 0); db_wl(0, r); return r ? r : x; }
+static int db_wlog_meets(i64 k) {
+    if (db_wlog_full) return 1;
+    for (int i = 0; i < db_wlog_n; i++) { i64 lo = db_wlog[2 * i], hi = db_wlog[2 * i + 1]; if ((!lo || kcmp(lo, k) <= 0) && (!hi || kcmp(k, hi) <= 0)) return 1; }
+    return 0;
+}
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -264,6 +318,7 @@ static void db_init(void) {
         [DB_RANK] = { "db-rank", db_rank, dbt_rank, 2, { T_DB, T_BYTES }, T_INT },
         [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
         [DB_B3] = { "blake3", b3_prim, b3t_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_MAC] = { "mac", mac_prim, mact_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -271,6 +326,11 @@ static void db_init(void) {
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
+}
+static void db_serve_logged(void) { /* pure serve: production code logs what each handler reads and writes */
+    void *w[DB_NPRIM] = { [DB_EMPTY] = dbl_empty, [DB_PUT] = dbl_put, [DB_DEL] = dbl_del, [DB_GET] = dbl_get, [DB_HAS] = dbl_has, [DB_SEEK] = dbl_seek, [DB_COUNT] = dbl_count,
+                          [DB_NEXT] = dbl_next, [DB_PREV] = dbl_prev, [DB_RANK] = dbl_rank, [DB_NTH] = dbl_nth };
+    for (int p = 0; p < DB_NPRIM; p++) if (w[p]) slots[0][db_sym[p]] = (u64)w[p];
 }
 static void db_print(FILE *f, i64 d) { fprintf(f, "(db %lld keys)", (long long)db_count(d)); }
 static void db_print_key(FILE *f, i64 k) {

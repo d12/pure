@@ -18,7 +18,7 @@ The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables
 
 Fields are `int` or `bytes`; nested records, sums and arrays are not stored (encode them as bytes, or use another table).
 
-Loading the form is pure text expansion (`PURE_SHOW_TABLES=1` prints it): the generated definitions are type checked, compiled, traced, selected and proved exactly like hand-written ones, so tables add no new trusted machinery below the reader. Load `lib/table.pure` with any program that declares a table. Names are global, so a table cannot share a name with a function (the feed app's join table is `follows` because `follow` is a handler).
+Loading the form is pure text expansion (`PURE_SHOW_TABLES=1` prints it): the generated definitions are type checked, compiled, traced, selected and proved exactly like hand-written ones, so tables add no new trusted machinery below the reader. Load `lib/table.pure` with any program that declares a table. Names are global, so a table cannot share a name with a function (the feed app's join table is `follows` because `follow` is a handler, and its sessions table is `token` because `framework/session.pure` owns the `session.` names).
 
 ## What a table generates
 
@@ -107,7 +107,7 @@ Measured on the sandbox: the three-row example migrates and validates in under 0
 ## Limits and next steps
 
 - **One transaction.** A migration runs in the per-call arena and commits once. Each put copies about five 1.2 KB tree nodes, so the 16 GB arena bounds a migration to roughly a million rows written (rows plus index entries). Next: batched migrations that commit every N rows, keyed by the last migrated key, with the old table readable until the switch.
-- **Keys are ints.** A natural bytes key (a token, a slug) is a `unique` index next to an int id, as the feed's `session` table does with `by-hash`. This costs one extra lookup.
+- **Keys are ints.** A natural bytes key (a token, a slug) is a `unique` index next to an int id, as the feed's `token` (session) table does with `by-hash`. This costs one extra lookup.
 - **No foreign keys or cascades.** Deleting a user does not delete their posts; the feed tolerates dangling references (it filters on read). A `(references T f)` clause could generate the checks and a claim.
 - **Tables cannot be edited in `pure session`** yet: an edit file holding a `(table ...)` form stops the session with "unknown top-level form". Expanding it there needs multi-definition atomic edits (`docs/design.md`, next steps 1).
-- **Proof strength.** The app-level session claims of the feed are `bounded-` since sessions became a table (each step is proved whole by the generated `session.*` claims, but Z3 times out on the composition), and "storing one session never changes what another token resolves to", proved over raw keys before, is now a test. Function summaries would restore them.
+- **Proof strength.** The app-level session claims of the feed are `bounded-` since sessions became a table (each step is proved whole by the generated `token.*` claims, but Z3 times out on the composition), and "storing one session never changes what another token resolves to", proved over raw keys before, is now a test. Function summaries would restore them.
