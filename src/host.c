@@ -22,11 +22,13 @@
 #include <setjmp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e);
+struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e); static void out_blob(struct Conn *c, i64 r); static void fs_index(void);
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
-    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy, blob, state, version, stale; } InK;           /* field indices, -1 when the record lacks one */
-typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want; } OutK;
+typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob; } OutK;
+/* a slice of a --files mapping (src/blob.c, never unmapped) to send after the first `at` bytes of out: no copy */
+typedef struct Tail { size_t at; const u8 *p; size_t n; } Tail;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
 static size_t hst_max_in = (size_t)64 << 20; /* a connection that buffers more unconsumed bytes is closed */
 static const u8 *hst_bref; /* the spooled body of the message being run (src/blob.c), or none */
@@ -57,13 +59,13 @@ static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
-    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = -1; const char *un = mode == 2 ? "len" : "used";
+    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = k->oblob = -1; const char *un = mode == 2 ? "len" : "used";
     for (int i = 0; i < r->nf; i++) { if (mode != 1 && bind_field(r, i, un, T_INT, "int")) k->used = i; else if (bind_field(r, i, "out", T_BYTES, "bytes")) k->out = i;
         else if (bind_field(r, i, "close", T_INT, "int")) k->close = i; else if (mode != 1 && bind_field(r, i, "need", T_INT, "int")) k->need = i;
         else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i; else if (mode == 2 && bind_field(r, i, "want", T_BYTES, "bytes")) k->want = i;
         else if (mode != 2 && bind_field(r, i, "state", T_BYTES, "bytes")) k->state = i; else if (mode != 2 && bind_field(r, i, "topics", T_BYTES, "bytes")) k->topics = i;
-        else if (mode != 2 && bind_field(r, i, "notify", T_BYTES, "bytes")) k->notify = i;
-        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, close, need, state, topics, notify and a db" : mode == 1 ? "out, close, state, topics, notify and a db (with --frame or for --push)" : "len, out, close, need, spool and want (a --frame result)"); }
+        else if (mode != 2 && bind_field(r, i, "notify", T_BYTES, "bytes")) k->notify = i; else if (mode != 2 && bind_field(r, i, "out-blob", T_BYTES, "bytes")) k->oblob = i;
+        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, out-blob, close, need, state, topics, notify and a db" : mode == 1 ? "out, out-blob, close, state, topics, notify and a db (with --frame or for --push)" : "len, out, close, need, spool and want (a --frame result)"); }
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
@@ -139,7 +141,7 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
     return 0;
 }
 #include "client.c"
-typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* xin: the event variant also takes a fresh input (now, entropy) */
+typedef struct { int nxv, evv, ncv, origin; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* origin: the request field naming the host, for a public endpoint */ /* xin: the event variant also takes a fresh input (now, entropy) */
 static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16; static Def *fl_ev, *fl_nx;
 static char *fl_end[64], *fl_sign[64]; static int fl_nend, fl_nsign; static FILE *fl_vlog; static u64 fl_calls, fl_viol, fl_busy;
 static Endp fl_eps[64]; static int fl_neps;
@@ -159,7 +161,7 @@ static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code 
 static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
 /* the request record as an HTTP request: method, path, query and body by name, timeout-ms, every other non-empty bytes
  * field a header (CR and LF replaced, so no field can inject a header); signed as the endpoint's --sign says */
-static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
+static void fl_request(FlowK *k, Endp *e, i64 call, char *method, int *tmo, Buf *o) {
     Def *Q = k->req; Buf cl = { 0 }; size_t off[64][2]; int nh = 0; const char *hn[64]; size_t mo = 0, mn = 0, po = 0, pn = 0, qo = 0, qn = 0; const u8 *bdy = (const u8 *)""; i64 nb = 0; int bb = 0; *tmo = 5000;
     for (int i = 0; i < Q->nf; i++) { const char *f = sym_name[Q->fname[i]]; i64 v = ((i64 *)call)[1 + i];
         if (Q->fty[i] == T_INT) { if (!strcmp(f, "timeout-ms") && v > 0) *tmo = v > 600000 ? 600000 : v; continue; }
@@ -168,13 +170,18 @@ static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
         if (!strcmp(f, "body")) { if (!bb) { bdy = s; nb = n; } continue; }
         size_t at = cl.n; put_clean_buf(&cl, s, n);
         if (!strcmp(f, "method")) { mo = at; mn = n; } else if (!strcmp(f, "path")) { po = at; pn = n; } else if (!strcmp(f, "query")) { qo = at; qn = n; }
-        else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && strcmp(f, "authorization")) { hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
+        else if (i == k->origin) continue;
+        else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && (strcmp(f, "authorization") || !e->auth)) { /* the program's own credential only where the runtime signs nothing */ hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
     if (!mn || mn > 15) { strcpy(method, "GET"); } else { memcpy(method, cl.p + mo, mn); method[mn] = 0; }
     Hdr h[64]; for (int i = 0; i < nh; i++) h[i] = (Hdr){ hn[i], strlen(hn[i]), (u8 *)cl.p + off[i][0], off[i][1] };
-    build_req(k->e, method, (u8 *)cl.p + po, pn, (u8 *)cl.p + qo, qn, h, nh, bdy, nb, o); free(cl.p);
+    build_req(e, method, (u8 *)cl.p + po, pn, (u8 *)cl.p + qo, qn, h, nh, bdy, nb, o); free(cl.p);
+}
+static Endp *fl_target(FlowK *k, i64 call, int *why) {
+    i64 v = k->origin >= 0 ? ((i64 *)call)[1 + k->origin] : 0; return call_endp(k->e, v ? (const u8 *)v + 8 : (const u8 *)"", v ? *(i64 *)v : 0, why);
 }
 /* transport: 0 a response arrived, 1 could not connect or no request byte was sent (safe to retry), 2 timed out after
- * sending (the call may have taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect) */
+ * sending (the call may have taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect),
+ * 4 refused before anything was sent: a public endpoint's origin is malformed or its host is not allowed (permanent) */
 static i64 fl_raw(FlowK *k, int tr, Resp *r) {
     Def *W = k->raw; i64 raw = arena_block(W->nf, 0);
     for (int i = 0; i < W->nf; i++) { const char *f = sym_name[W->fname[i]]; i64 v = 0;
@@ -214,8 +221,10 @@ static void fl_advance(Flow *f) {
         i64 nx; if (!fl_call(hst_h->code[0], f->ev, &nx)) { fl_finish(f, 0, 500, "resource trap\n"); return; }
         i64 tag = ((i64 *)nx)[1]; if (tag == fl_reply_v) { fl_leave(f); fl_finish(f, ((i64 *)nx)[2], 0, 0); return; }
         FlowK *k = 0; for (int j = 0; j < fl_nk; j++) if (fl_k[j].nxv == tag) k = &fl_k[j];
-        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
-        Out *o = out_get(k->e);
+        f->k = k; f->nx = nx; int why; Endp *e = fl_target(k, ((i64 *)nx)[3], &why); fl_calls++;
+        if (!e) { if (!fl_outcome(f, why, 0)) return; continue; } /* refused by the address policy (4), or no room (1): nothing was sent */
+        char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, e, ((i64 *)nx)[3], m, &tmo, &rq);
+        Out *o = out_get(e);
         if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; } /* no socket or no route: nothing was sent */
         f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }
@@ -232,16 +241,18 @@ static int fl_wait_ms(void) {
     double t = now(), m = -1; for (int i = 0; i < FL_SLOTS; i++) { Flow *f = fl_live[i]; if (f && f->o && (m < 0 || f->o->deadline < m)) m = f->o->deadline; }
     return m < 0 ? -1 : m <= t ? 0 : (int)((m - t) * 1000) + 1;
 }
-static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contract NAME, or every contract named NAME.something; the last match wins */
-    size_t cl = strlen(cn); const char *dot = strchr(cn, '.'); size_t pl = dot ? (size_t)(dot - cn) : cl;
-    for (int j = fl_neps - 1; j >= 0; j--) { size_t n = strlen(fl_eps[j].name); if ((n == cl && !memcmp(fl_eps[j].name, cn, n)) || (n == pl && !memcmp(fl_eps[j].name, cn, n))) return &fl_eps[j]; }
-    return 0;
+static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contract NAME, or every contract named NAME.something (NAME may hold dots
+ * itself: oidc.apple binds oidc.apple.keys and oidc.apple.token); the longest NAME wins, and among equals the last given */
+    size_t cl = strlen(cn); Endp *best = 0; size_t bn = 0;
+    for (int j = 0; j < fl_neps; j++) { size_t n = strlen(fl_eps[j].name); if (n <= cl && !memcmp(fl_eps[j].name, cn, n) && (n == cl || cn[n] == '.') && n >= bn) { best = &fl_eps[j]; bn = n; } }
+    return best;
 }
 static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and --tick alike */
     static int done; if (done) return; done = 1;
     for (int j = 0; j < fl_nend; j++) { char *eq = strchr(fl_end[j], '='); if (!eq || eq - fl_end[j] >= 64) die("--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT");
-        Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]); parse_url(eq + 1, e, 0, 0);
-        if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
+        Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]);
+        if (!strcmp(eq + 1, "public")) { e->pub = 1; cl_ca_load(); continue; } /* the host comes from each request (client.c) */
+        parse_url(eq + 1, e, 0, 0); if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
     for (int j = 0; j < fl_nsign; j++) { char *eq = strchr(fl_sign[j], '='); int hit = 0; if (!eq) die("--sign NAME=SPEC");
         for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
         if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }
@@ -261,7 +272,9 @@ static void fl_contracts(const char *hname, Def *E, Def *N, int skip, FlowK *ks,
         if (k->evv < 0 || (ne != 2 && !k->xin) || E->vfty[k->evv][0] != N->vfty[v][0] || E->vfty[k->evv][1] != rec_of(k->out->sym))
             die("serve: %s: the event sum needs (%s (st T) (o %s)%s) with the same T as the result variant", hname, cn, sym_name[k->out->sym], xin ? ", optionally with (x I) after it" : "");
         const char *dot = strchr(cn, '.'); int pl = dot ? (int)(dot - cn) : (int)strlen(cn);
-        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST or %.*s=HOST:PORT", cn, pl, cn, pl, cn); }
+        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST, %.*s=HOST:PORT or %.*s=public", cn, pl, cn, pl, cn, pl, cn);
+        k->origin = -1; for (int i = 0; i < k->req->nf; i++) if (!strcmp(sym_name[k->req->fname[i]], "origin") && k->req->fty[i] == T_BYTES) k->origin = i;
+        if (k->e->pub && k->origin < 0) die("serve: contract %s goes to a public endpoint, so its request record %s needs (origin bytes): https://HOST[:PORT]", cn, sym_name[k->req->sym]); }
 }
 static void fl_setup(const char *hname) {
     Def *E = defs[telem[hst_h->pty[0]]], *N = defs[telem[hst_h->rty]]; fl_ev = E; fl_nx = N; fl_on = 1;
@@ -292,10 +305,20 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
 }
 static i64 guarded(i64 x) { return txn(hst_h->code[0], hst_o.db, x); }
 #include "live.c"
+/* the output's out-blob: a blob reference whose slice goes after `out` (protocol-neutral: the program framed it).  A slice of
+ * a --files file is queued by pointer into its mapping, which lives as long as the process; anything else is copied */
+static const u8 *fs_slice(i64 r, size_t *n);
+static void out_blob(Conn *c, i64 r) {
+    if (*(i64 *)r != 48) return; size_t n; const u8 *p = fs_slice(r, &n);
+    if (p && n > 16384) { if (c->ntl == c->captl) { c->captl = c->captl ? 2 * c->captl : 4; c->tl = realloc(c->tl, c->captl * sizeof *c->tl); if (!c->tl) die("oom"); }
+        c->tl[c->ntl++] = (Tail){ c->nout, p, n }; return; }
+    size_t s, e; if (!p) { p = blob_slice(r, &s, &e); if (!p) return; p += s; n = e - s; }
+    cbuf(&c->out, &c->nout, &c->capout, p, n);
+}
 /* send `out`, consume `used`; 1 if the host should call again on what is left */
 static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     i64 used = o->used >= 0 ? FLD(rs, o->used) : (i64)rem, w = FLD(rs, o->out), need = o->need >= 0 ? FLD(rs, o->need) : 0; /* framed: the message */
-    cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); lv_apply(c, rs, o);
+    cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (o->oblob >= 0) out_blob(c, FLD(rs, o->oblob)); lv_apply(c, rs, o);
     if (hst_f && c->mclose) { c->close = 1; c->mclose = 0; } /* the framer said this message ends the connection */
     if (o != &hst_fo) c->bready = 0; /* the message, and its spooled body, are done */
     if (used < 0) used = 0; if ((size_t)used > rem) used = rem;
@@ -410,8 +433,10 @@ static void tk_advance(Flow *f) {
         if (f->steps == 1) tk_again = 1; /* it found work: look for more at once */
         FlowK *k = 0; for (int j = 0; j < tk_nk; j++) if (tk_k[j].nxv == tag) k = &tk_k[j];
         if (hst_sync) { dbs_sync(hst_sync); hst_sync = 0; } /* the outbox: what this step committed is durable before its call leaves */
-        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
-        Out *o = out_get(k->e);
+        f->k = k; f->nx = nx; int why; Endp *e = fl_target(k, ((i64 *)nx)[3], &why); fl_calls++;
+        if (!e) { if (!fl_outcome(f, why, 0)) return; continue; }
+        char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, e, ((i64 *)nx)[3], m, &tmo, &rq);
+        Out *o = out_get(e);
         if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; }
         f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }
@@ -446,15 +471,19 @@ static void health(Conn *c) { /* kind 2: a connection to the health port; answer
     if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }
-static int flush_out(Conn *c) {
-    while (c->sent < c->nout) { ssize_t w = send(c->fd, c->out + c->sent, c->nout - c->sent, MSG_NOSIGNAL);
-        if (w < 0) { if (errno == EAGAIN) return 1; return -1; } c->sent += w; }
+static int flush_out(Conn *c) { /* out, with each queued tail sent from its mapping at its place */
+    for (;;) { size_t lim = c->ntl ? c->tl[0].at : c->nout;
+        while (c->sent < lim) { ssize_t w = send(c->fd, c->out + c->sent, lim - c->sent, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EAGAIN) return 1; return -1; } c->sent += w; }
+        if (!c->ntl) break; Tail *t = &c->tl[0];
+        while (t->n) { ssize_t w = send(c->fd, t->p, t->n, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) return 1; return -1; } t->p += w; t->n -= w; }
+        memmove(c->tl, c->tl + 1, --c->ntl * sizeof *c->tl); }
     c->nout = c->sent = 0; return 0;
 }
 static void spool_abort(struct Spool *s);
 static Conn **ready; static int *rdead, nready;
 static void rl_park_del(Conn *c);
-static void conn_free(int ep, Conn *c) { rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
+static void conn_free(int ep, Conn *c) { rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c->tl); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static int cready; static int srv_ep; /* grows: a push can make every connection ready at once */
@@ -561,7 +590,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if (hst_o.db >= 0 || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
-    blob_serving = 1; blob_dir_init(dbdir); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
+    blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
     if (getenv("PURE_PERFMAP")) { char pm[64]; snprintf(pm, sizeof pm, "/tmp/perf-%d.map", getpid()); FILE *f = fopen(pm, "w"); /* names for perf and other profilers; workers share the parent's code */
         for (int i = 0; f && i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->code[0]) fprintf(f, "%llx %x %s\n", (unsigned long long)(uintptr_t)d->code[0], d->codelen[0], sym_name[d->sym]); }

@@ -138,16 +138,18 @@ static void diff_add(i64 k) { if (db_dn == db_dcap) { db_dcap = db_dcap ? 2 * db
 static int db_diff(i64 a, i64 b) {
     for (int i = 0; i < db_dn; i++) free((void *)db_dk[i]); db_dn = 0;
     DbIt x, y; it_init(&x, a); it_init(&y, b);
-    while (x.h && y.h) { db_dvisits++;
+    u64 mark = arena_ctl[0]; /* copies out of compact leaves (src/dbstore.c's files) live until the next step */
+    while (x.h && y.h) { db_dvisits++; arena_ctl[0] = mark;
         int fx = it_fresh(&x), fy = it_fresh(&y), skip = 0;
         for (int p = fx; p < x.h && !skip; p++) for (int q = fy; q < y.h; q++) if (db_same(x.n[p], y.n[q])) { it_pop(&x, p); it_pop(&y, q); skip = 1; break; }
         if (skip) continue;
-        DN *lx = x.n[x.h - 1], *ly = y.n[y.h - 1]; int ix = x.i[x.h - 1], iy = y.i[y.h - 1], c = kcmp(DK(lx, ix), DK(ly, iy));
-        if (c < 0) { diff_add(DK(lx, ix)); it_next(&x); }
-        else if (c > 0) { diff_add(DK(ly, iy)); it_next(&y); }
-        else { if (!blob_eq(DV(lx, ix), DV(ly, iy))) diff_add(DK(lx, ix)); it_next(&x); it_next(&y); } }
-    for (; x.h; it_next(&x)) diff_add(DK(x.n[x.h - 1], x.i[x.h - 1]));
-    for (; y.h; it_next(&y)) diff_add(DK(y.n[y.h - 1], y.i[y.h - 1]));
+        DN *lx = x.n[x.h - 1], *ly = y.n[y.h - 1]; int ix = x.i[x.h - 1], iy = y.i[y.h - 1], c = kcmp(dk(lx, ix), dk(ly, iy));
+        if (c < 0) { diff_add(dk(lx, ix)); it_next(&x); }
+        else if (c > 0) { diff_add(dk(ly, iy)); it_next(&y); }
+        else { if (!blob_eq(dv(lx, ix), dv(ly, iy))) diff_add(dk(lx, ix)); it_next(&x); it_next(&y); } }
+    for (; x.h; it_next(&x)) { arena_ctl[0] = mark; diff_add(dk(x.n[x.h - 1], x.i[x.h - 1])); }
+    for (; y.h; it_next(&y)) { arena_ctl[0] = mark; diff_add(dk(y.n[y.h - 1], y.i[y.h - 1])); }
+    arena_ctl[0] = mark;
     return db_dn;
 }
 

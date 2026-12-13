@@ -135,8 +135,14 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
+  (sign name msg) ES256 (P-256, RFC 6979 deterministic, r || s, 64 bytes) under the runtime-held EC key name (--key NAME=PEM);
+  (public-key name) that key's public point (65 bytes, 04 X Y)
+  (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) or "E" 04 X Y (ES256); else 0 (lib/jwt.pure builds keys from JWKs)
+value-key crypto (pure functions; "" on a malformed key): (hmac-sha256 key msg) 32 bytes; (p256-ecdh priv pub) 32-byte x or "";
+  (p256-public priv) 65 bytes or ""; (aes128gcm key16 nonce12 msg) ciphertext ++ tag or "" (lib/webpush.pure, lib/webhooks.pure)
   (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
-blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len
+blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len;
+  (file-ref name path) the ref of a file of pure serve --files NAME=DIR, "" if none (always "" outside serve; docs/assets.md)
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)
 (bytes-same a b) 1 if two byte strings are equal (one compare; = in proofs), else 0
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
@@ -330,6 +336,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
 - `web.pure`: 16 of 16 tests on x86-64 (0.04 ms for all of them). `curl` against `pure serve` returns the same bodies for `/`, `/hello/Nat`, `/users/42`, `/users/abc` (400), `/add/40/2`, `/search?q=pure`, `POST /echo`, `/agent`, `/nope` (404) and `DELETE /` (405). Proofs (Z3): `not-found-is-404`, `index-status`, `echo-status` proved in 6–12 ms; `echo-is-body` 0.17 s; `user-status` (every `user` response is 200 or 400) 11 s; `wrong-text-always-ok` refuted. The whole-router claim "every status of `handle` is 200, 400, 404 or 405" (`router-status`) is proved by the own solver in 0.4–0.5 s for every request; Z3 answers `unknown` after 2 × 10 s. With the own solver, `user-status` takes 50 ms (Z3 11 s). Loops inside a `bytes`/`arr` element are outside the fragment, which is why `digits` uses a loop-free `pow10`.
 
 ## Benchmarks (`bench/`)
+
+Headline numbers against Ruby and Rails 8 (boot, kernels, req/s and p99, memory, the dev loop), all on one machine: `docs/vs-ruby.md`.
 
 Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.
 
