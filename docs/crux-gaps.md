@@ -19,7 +19,7 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 | 7 | Transactional email over Postmark, HTML and translated | 167 mail templates; Pure's mailer is plain text over Gmail | S–M |
 | 8 | ~~Search: accent- and case-insensitive fuzzy matching~~ **done** (`docs/search.md`) | `(search IX scope... fields...)` in tables: Postgres's unaccent rules + Unicode lowercase as a pinned table, trigram postings, Crux's five rank tiers, every-word search, pg_trgm similarity | M |
 | 9 | Encrypted fields | Team medical info and OAuth credentials are encrypted at rest (Lockbox); Pure stores bytes in the clear | S |
-| 10 | Aggregates: leaderboards, analytics, progress | Gym analytics, community leaderboards, competition scoring, user progress pyramids are SQL `GROUP BY`s over large tables; Pure has keyset ranges and ranks, not aggregation | M–L (mostly app design) |
+| 10 | ~~Aggregates: leaderboards, analytics, progress~~ **done** (rollups, `docs/tables.md`) | Gym analytics, community leaderboards, competition scoring, user progress pyramids are SQL `GROUP BY`s over large tables; Pure has keyset ranges and ranks, not aggregation | M–L (mostly app design) |
 | 11 | Postgres → Pure data import | 189 tables of live data must move once, at cutover | M |
 | 12 | Admin surfaces | ActiveAdmin (40 resources + custom dashboards), `bin/prod-admin` operations; staff-facing, not climber-facing | L |
 
@@ -75,7 +75,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 |---|---|---|---|
 | 189 Postgres tables, associations, validations, unique indexes | typed tables, indexes, `(check ...)` | **partial** | No foreign keys or cascades; ints as keys (slugs via unique index). Fine for parity, more app code. |
 | Schema migrations | `(migration ...)`, `pure migrate` | **partial** | One transaction bounded to about 1M rows written; Crux's sends, attempts and notifications tables will need batched migrations (`docs/tables.md`). |
-| Aggregates: `GROUP BY`, `COUNT DISTINCT`, window functions, `groupdate` by day/week in a time zone (gym analytics, MRR, leaderboards, competition standings, user progress, busy-hours heatmaps) | `db-rank`/`db-nth` counts on ranges; loops over ranges in jobs | **by another route**, costly (gap 10) | Maintain counters and rollup rows on write (in the same transaction) or in jobs; heavy reports become jobs that write a summary. A `(rollup ...)` table clause (count/sum per key prefix kept in step by `save`/`del`, with a claim) would remove most of the hand work. |
+| Aggregates: `GROUP BY`, `COUNT DISTINCT`, window functions, `groupdate` by day/week in a time zone (gym analytics, MRR, leaderboards, competition standings, user progress, busy-hours heatmaps) | `(rollup NAME (by f...) (sum g...) (order x))` in tables: counts and sums per group kept in step by `save`/`del`, ordered leaderboards with `top` and `place`, day ranges and totals (`examples/rollup.pure`) | **yes** (gap 10) | Rolling windows sum daily groups in the app; `COUNT DISTINCT` needs a table of the distinct pairs; heavy one-off reports stay jobs. |
 | Fuzzy search: `unaccent`, `lower`, trigram `similarity`, `ILIKE` (gyms by name and city, climbs by name or setter, users, team messages, admin search) | `lib/search.pure` (fold from Postgres's `unaccent.rules`, pinned in `lib/folddata.pure`), `(search ...)` in tables: `hits`/`find`/`count` ranked like the gym picker, `words`, `similar` | **yes** (`docs/search.md`) | Queries of 1-2 bytes match word starts only; punctuation is ignored everywhere, not only in the gym picker. `examples/search.pure` reproduces each of Crux's searches. |
 | Large JSON columns (hold masks, render specs) | bytes values, blobs | **yes** | Big values belong in blobs. |
 | Encrypted columns (Lockbox: medical info, Patreon/ads OAuth tokens, user fields) | none | **missing** (gap 9) | AES-GCM is in `src/crypto.c`; expose `seal`/`open` with a runtime-held key like `mac` (`docs/web.md` lists encrypted cookies as the same primitive). |
@@ -163,7 +163,7 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 7. **Postmark and HTML mail (lib + framework). S–M.** A Postmark contract next to Gmail's, multipart (HTML + text) messages rendered with `framework/html.pure`, translated templates.
 8. **Done:** search (lib + tables). M. `lib/search.pure`, `lib/folddata.pure` from `tools/foldgen.py`, the `(search ...)` table clause (`docs/search.md`).
 9. **Encrypted fields (core primitive). S.** `seal`/`open` (AES-128-GCM, nonce from `entropy`, key held by the runtime), a `sealed` field option in tables.
-10. **Rollups for aggregates (tables). M–L.** A table clause for counts and sums per key prefix kept in step by `save`/`del` (with a claim that the rollup equals the count), plus the batch-job pattern for reports. Without it each leaderboard and analytics view is hand-maintained.
+10. **Done:** rollups for aggregates (tables). `(rollup ...)` with counts, sums and ordered leaderboards, checked against the rows by `T.valid` (`docs/tables.md`, Rollups).
 11. **Postgres import (tool). M.** Exporter + `pure backup import` + verification; needed at cutover, not before.
 12. **Admin generator (framework). L.** From table declarations; the site admin is staff-facing, so it can trail the climber-facing work.
 

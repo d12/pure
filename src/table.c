@@ -15,7 +15,7 @@
 #define TB_MAXI 16
 #define TB_MAXC 32
 enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB };
-typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
+typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
     int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32]; } Table;
 typedef struct { int sym, from, to, via, vnp; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
@@ -60,6 +60,7 @@ static void tb_check(Table *t, SX *c) {
     else die("table %s: check %s: unknown rule %s (len, range, present, chars, fn, fn-db)", tn(t), sym_name[ns], k);
     t->nc++;
 }
+static void tb_rollup(Table *t, SX *c);
 static void tb_parse(SX *f, Table *t) {
     memset(t, 0, sizeof *t);
     if (f->n < 4 || f->kid[1]->k != 1 || f->kid[2]->k != 3) die("(table name \"prefix\" (field int|bytes)... (key f...) (unique ix f...)... (index ix f...)...)");
@@ -74,8 +75,9 @@ static void tb_parse(SX *f, Table *t) {
             for (int j = 1; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0 || t->fty[fi] != T_INT) die("table %s: key fields are int fields declared before the key clause", tn(t));
                 if (tb_ispk(t, fi) >= 0) die("table %s: key field repeated", tn(t)); t->pk[t->npk++] = fi; } }
         else if (!strcmp(h, "check")) tb_check(t, c);
+        else if (!strcmp(h, "rollup")) tb_rollup(t, c);
         else if (!strcmp(h, "unique") || !strcmp(h, "index") || !strcmp(h, "search")) { if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI); int x = t->ni++;
-            t->iuniq[x] = h[0] == 'u'; t->isrch[x] = h[0] == 's'; if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (%s ix f...)", tn(t), h); t->isym[x] = c->kid[1]->sym;
+            t->iuniq[x] = h[0] == 'u'; t->isrch[x] = t->ispec[x] = h[0] == 's'; if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (%s ix f...)", tn(t), h); t->isym[x] = c->kid[1]->sym;
             if (strlen(sym_name[t->isym[x]]) > 48) die("table %s: index name too long", tn(t));
             for (int j = 0; j < x; j++) if (t->isym[j] == t->isym[x]) die("table %s: index %s repeated", tn(t), sym_name[t->isym[x]]);
             t->inf[x] = c->n - 2; if (t->inf[x] > 4) die("table %s: at most 4 fields per index", tn(t));
@@ -99,7 +101,8 @@ static void tb_parse(SX *f, Table *t) {
     Buf l = { 0 }; bprintf(&l, "pure-table-2 %s", t->pre); bput(&l, "", 1);
     for (int i = 0; i < t->nf; i++) bprintf(&l, "f %s %d;", sym_name[t->fsym[i]], t->fty[i]);
     for (int i = 0; i < t->npk; i++) bprintf(&l, "k %d;", t->pk[i]);
-    for (int x = 0; x < t->ni; x++) { bprintf(&l, "%c %s", t->isrch[x] ? 's' : t->iuniq[x] ? 'u' : 'i', sym_name[t->isym[x]]); for (int j = 0; j < t->inf[x]; j++) bprintf(&l, " %d", t->ifl[x][j]); bput(&l, ";", 1); }
+    for (int x = 0; x < t->ni; x++) { bprintf(&l, "%c %s", t->irol[x] ? 'r' : t->isrch[x] ? 's' : t->iuniq[x] ? 'u' : 'i', sym_name[t->isym[x]]); for (int j = 0; j < t->inf[x]; j++) bprintf(&l, " %d", t->ifl[x][j]);
+        if (t->irol[x]) { bprintf(&l, " s"); for (int j = 0; j < t->rns[x]; j++) bprintf(&l, " %d", t->rsum[x][j]); bprintf(&l, " o %d", t->rord[x]); } bput(&l, ";", 1); }
     t->layout = hbytes(l.p, l.n); free(l.p);
 }
 /* parameter lists and argument lists naming the key fields / an index's fields */
@@ -159,6 +162,66 @@ static void tb_search(Buf *o, Table *t, int x) {
     bprintf(o, "(def %s.%s.find ((d db)", T, I); tb_params(o, t, fl, ns); bprintf(o, " (q bytes) limit) (arr %s) (let h (%s.%s.hits d", T, T, I); tb_names(o, t, fl, ns, "");
     bprintf(o, " q) (arr (min (max 0 limit) (len h)) i (%s.get d (. search.hit id (get h i (new search.hit 0 0)))))))\n", T);
     bprintf(o, "(def %s.%s.similar ((d db)", T, I); tb_params(o, t, fl, ns); bprintf(o, " (q bytes) least limit) (arr search.hit) (search.similar d (%s.%s.gpre", T, I); tb_names(o, t, fl, ns, ""); bprintf(o, ") (%s.%s.dpre) q least limit))\n", T, I);
+}
+/* (rollup NAME (by f...) (sum g...) (order count|g)): a row count and int sums per group of rows sharing the by fields,
+ * kept in step by save and del (docs/tables.md, Rollups).  With order, the groups sharing all but the last by field are
+ * also kept sorted by that aggregate, largest first, ties by the last by field: a leaderboard. */
+static void tb_rollup(Table *t, SX *c) {
+    if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI);
+    if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (rollup name (by f...) (sum g...) (order count|g))", tn(t));
+    int x = t->ni++; t->isym[x] = c->kid[1]->sym; t->irol[x] = t->ispec[x] = 1; t->rord[x] = -1; const char *R = sym_name[t->isym[x]];
+    if (strlen(R) > 48) die("table %s: rollup name too long", tn(t));
+    for (int j = 0; j < x; j++) if (t->isym[j] == t->isym[x]) die("table %s: index %s repeated", tn(t), R);
+    SX *ord = NULL;
+    for (int i = 2; i < c->n; i++) { SX *k = c->kid[i]; if (k->k != 2 || k->n < 2 || k->kid[0]->k != 1) die("table %s: rollup %s: (by f...), (sum g...) or (order count|g)", tn(t), R);
+        const char *h = sym_name[k->kid[0]->sym];
+        if (!strcmp(h, "order")) { if (k->n != 2 || k->kid[1]->k != 1) die("table %s: rollup %s: (order count) or (order g)", tn(t), R); ord = k->kid[1]; continue; }
+        int by = !strcmp(h, "by"); if (!by && strcmp(h, "sum")) die("table %s: rollup %s: unknown clause %s", tn(t), R, h);
+        for (int j = 1; j < k->n; j++) { int fi = k->kid[j]->k == 1 ? tb_field(t, k->kid[j]->sym) : -1;
+            if (fi < 0 || t->fty[fi] != T_INT) die("table %s: rollup %s: %s names int fields", tn(t), R, h);
+            const char *fn = sym_name[t->fsym[fi]]; if (!by && (!strcmp(fn, "key") || !strcmp(fn, "count"))) die("table %s: rollup %s: a summed field cannot be named key or count", tn(t), R);
+            if (by) { if (t->inf[x] == 4) die("table %s: rollup %s: at most 4 by fields", tn(t), R); t->ifl[x][t->inf[x]++] = fi; }
+            else { if (t->rns[x] == 8) die("table %s: rollup %s: at most 8 sums", tn(t), R); t->rsum[x][t->rns[x]++] = fi; } } }
+    if (!t->inf[x]) die("table %s: rollup %s: needs (by f...)", tn(t), R);
+    if (ord) { const char *o = sym_name[ord->sym]; if (!strcmp(o, "count")) t->rord[x] = 0;
+        else { for (int j = 0; j < t->rns[x]; j++) if (!strcmp(o, sym_name[t->fsym[t->rsum[x][j]]])) t->rord[x] = j + 1;
+            if (t->rord[x] < 0) die("table %s: rollup %s: order by count or by one of its sums", tn(t), R); } }
+}
+/* Keys, inside the index range P \1 x:  P \1 x \0 by... -> be64 count, be64 sum...  (a group with no rows has no key)
+ * and with order:  P \1 x \1 by-but-last desc(value) last -> ""  (desc(v) = key-int(~v): larger values sort first). */
+static void tb_rollup_gen(Buf *o, Table *t, int x) {
+    const char *T = tn(t), *R = sym_name[t->isym[x]]; int n = t->inf[x], np = n - 1, ns = t->rns[x]; const int *fl = t->ifl[x]; const char *L = sym_name[t->fsym[fl[n - 1]]];
+    char k0[2] = { (char)(x + 1), 0 }, k1[2] = { (char)(x + 1), 1 }, k2[1] = { (char)(x + 2) };
+    bprintf(o, "(rec %s.%s (key int) (count int)", T, R); for (int j = 0; j < ns; j++) bprintf(o, " (%s int)", sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, ")\n");
+    bprintf(o, "(def %s.%s.gpre (", T, R); tb_params(o, t, fl, np); bprintf(o, ") bytes (table.cat "); tb_pre(o, t, 1, k0, 2); bput(o, " ", 1); tb_encs(o, t, fl, np, NULL); bprintf(o, "))\n");
+    bprintf(o, "(def %s.%s.opre (", T, R); tb_params(o, t, fl, np); bprintf(o, ") bytes (table.cat "); tb_pre(o, t, 1, k1, 2); bput(o, " ", 1); tb_encs(o, t, fl, np, NULL); bprintf(o, "))\n");
+    bprintf(o, "(def %s.%s.key (", T, R); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat (%s.%s.gpre", T, R); tb_names(o, t, fl, np, ""); bprintf(o, ") (table.key-int %s)))\n", L);
+    /* a row's contribution: 1, then each summed field */
+    bprintf(o, "(def %s.%s.vals ((r %s) sign) (arr int) (arr %d i (* sign ", T, R, T, ns + 1);
+    for (int j = 0; j < ns; j++) bprintf(o, "(if (== i %d) (. %s %s r) ", j + 1, T, sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, "1"); for (int j = 0; j < ns; j++) bput(o, ")", 1); bprintf(o, ")))\n");
+    bprintf(o, "(def %s.%s.apply ((d db) (r %s) sign) db (table.roll d (%s.%s.key", T, R, T, T, R); tb_fields_of(o, t, fl, n, "r");
+    bprintf(o, ") (%s.%s.opre", T, R); tb_fields_of(o, t, fl, np, "r"); bprintf(o, ") (table.key-int (. %s %s r)) (%s.%s.vals r sign) %d))\n", T, L, T, R, t->rord[x]);
+    bprintf(o, "(def %s.%s.reindex ((d db) had (o %s) (r %s)) db (%s.%s.apply (if had (%s.%s.apply d o -1) d) r 1))\n", T, R, T, T, T, R, T, R);
+    bprintf(o, "(def %s.%s.drop ((d db) (o %s)) db (%s.%s.apply d o -1))\n", T, R, T, T, R);
+    /* T.valid: the groups are exactly what the rows give, rebuilt from scratch and compared key by key */
+    bprintf(o, "(def %s.%s.counts ((d db) n) (let lo (db-rank d (%s.rows)) (let e (for i 0 n acc (db-empty) (%s.%s.apply acc (%s.at d (db-nth d (+ lo i) \"\")) 1))\n  (table.same-range d e ", T, R, T, T, R, T);
+    tb_pre(o, t, 1, k0, 1); bput(o, " ", 1); tb_pre(o, t, 1, k2, 1); bprintf(o, "))))\n");
+    bprintf(o, "(def %s.%s.dec ((k bytes) (v bytes) at) %s.%s (new %s.%s (table.at-key-int k at) (table.at64 v 0)", T, R, T, R, T, R); for (int j = 0; j < ns; j++) bprintf(o, " (table.at64 v %d)", 8 * (j + 1)); bprintf(o, "))\n");
+    bprintf(o, "(def %s.%s.get ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") %s.%s (let k (%s.%s.key", T, R, T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (%s.%s.dec k (db-get d k \"\") (- (len k) 8))))\n", T, R);
+    /* the groups whose last by field is in [lo, hi), in order (days of a window), and their totals */
+    bprintf(o, "(def %s.%s.range ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) (arr %s.%s) (let p (%s.%s.gpre", T, R, T, R); tb_names(o, t, fl, np, "");
+    bprintf(o, ") (let a (db-rank d (table.cat p (table.key-int lo))) (let b (db-rank d (table.cat p (table.key-int (max lo hi))))\n  (arr (- b a) i (let k (db-nth d (+ a i) \"\") (%s.%s.dec k (db-get d k \"\") (len p))))))))\n", T, R);
+    bprintf(o, "(def %s.%s.total ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) %s.%s (let g (%s.%s.range d", T, R, T, R); tb_names(o, t, fl, np, ""); bprintf(o, " lo hi) (new %s.%s (len g)", T, R);
+    bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s count (get g i (new %s.%s 0 0", T, R, T, R); for (int j = 0; j < ns; j++) bprintf(o, " 0"); bprintf(o, ")))))");
+    for (int j = 0; j < ns; j++) { const char *G = sym_name[t->fsym[t->rsum[x][j]]]; bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s %s (get g i (new %s.%s 0 0", T, R, G, T, R); for (int q = 0; q < ns; q++) bprintf(o, " 0"); bprintf(o, ")))))"); }
+    bprintf(o, ")))\n");
+    bprintf(o, "(def %s.%s.groups ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, ") (table.span d (%s.%s.gpre", T, R); tb_names(o, t, fl, np, ""); bprintf(o, ") 8))\n");
+    if (t->rord[x] >= 0) { const char *V = t->rord[x] ? sym_name[t->fsym[t->rsum[x][t->rord[x] - 1]]] : "count";
+        /* the leaderboard: the top limit groups, and one group's place (1 = first; 0 if it has no rows) */
+        bprintf(o, "(def %s.%s.top ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " limit) (arr %s.%s) (let p (%s.%s.opre", T, R, T, R); tb_names(o, t, fl, np, "");
+        bprintf(o, ") (let a (db-rank d p) (arr (min (max 0 limit) (table.span d p 16)) i (%s.%s.get d", T, R); tb_names(o, t, fl, np, ""); bprintf(o, " (table.at-key-int (db-nth d (+ a i) \"\") (+ (len p) 8)))))))\n");
+        bprintf(o, "(def %s.%s.place ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") (let g (%s.%s.get d", T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (let p (%s.%s.opre", T, R); tb_names(o, t, fl, np, "");
+        bprintf(o, ") (if (== (. %s.%s count g) 0) 0 (+ 1 (- (db-rank d (table.cat (table.cat p (table.desc (. %s.%s %s g))) (table.key-int %s))) (db-rank d p)))))))\n", T, R, T, R, V, L); }
 }
 static void table_expand(SX *f, Buf *o) {
     if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); if (tb_editing) tb_pending = ntbls; else ntbls++;
@@ -230,6 +293,7 @@ static void table_expand(SX *f, Buf *o) {
     /* indexes */
     for (int x = 0; x < t->ni; x++) { const char *I = sym_name[t->isym[x]]; int n = t->inf[x]; const int *fl = t->ifl[x];
         if (t->isrch[x]) { tb_search(o, t, x); continue; }
+        if (t->irol[x]) { tb_rollup_gen(o, t, x); continue; }
         /* a unique entry's key ends with its values, so a bytes value last needs no length (shorter keys, easier proofs) */
         bprintf(o, "(def %s.%s.prefix (", T, I); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat "); tb_ixp(o, t, x); bput(o, " ", 1); tb_encs_raw(o, t, fl, n, NULL, t->iuniq[x]); bprintf(o, "))\n");
         if (t->iuniq[x]) {
@@ -253,39 +317,39 @@ static void table_expand(SX *f, Buf *o) {
                 bprintf(o, ") (let lo (db-rank d (table.cat (table.cat p (table.key-int after)) \"\\x00\")) (let hi (+ (db-rank d p) (table.span d p 8))\n  (arr (min (max 0 limit) (- hi lo)) i (let k (db-nth d (+ lo i) \"\") (%s.at d (table.cat (%s.rows) (table.slice k (- (len k) 8) (len k))))))))))\n", T, T); }
         } }
     /* writes: unlink drops a row's index entries; save checks unique indexes, then replaces row and entries */
-    bprintf(o, "(def %s.unlink ((d db) (r %s)) db ", T, T); for (int x = 0; x < t->ni; x++) if (!t->isrch[x]) bprintf(o, "(db-del "); bprintf(o, "d"); for (int x = 0; x < t->ni; x++) if (!t->isrch[x]) bprintf(o, " (%s.%s.of r))", T, sym_name[t->isym[x]]); bprintf(o, ")\n");
-    bprintf(o, "(def %s.link ((d db) (r %s)) db ", T, T); for (int x = 0; x < t->ni; x++) if (!t->isrch[x]) bprintf(o, "(db-put "); bprintf(o, "d");
-    for (int x = 0; x < t->ni; x++) if (!t->isrch[x]) bprintf(o, t->iuniq[x] ? " (%s.%s.of r) (%s.pk-of r))" : " (%s.%s.of r) \"\")", T, sym_name[t->isym[x]], T); bprintf(o, ")\n");
-    int nsr = 0; for (int x = 0; x < t->ni; x++) nsr += t->isrch[x];
-    if (!nsr) { bprintf(o, "(def %s.write ((d db) (r %s)) db (let k (%s.key-of r) (let d1 (if (db-has d k) (%s.unlink d (%s.at d k)) d) (%s.link (db-put ", T, T, T, T, T, T);
+    bprintf(o, "(def %s.unlink ((d db) (r %s)) db ", T, T); for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, "(db-del "); bprintf(o, "d"); for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, " (%s.%s.of r))", T, sym_name[t->isym[x]]); bprintf(o, ")\n");
+    bprintf(o, "(def %s.link ((d db) (r %s)) db ", T, T); for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, "(db-put "); bprintf(o, "d");
+    for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, t->iuniq[x] ? " (%s.%s.of r) (%s.pk-of r))" : " (%s.%s.of r) \"\")", T, sym_name[t->isym[x]], T); bprintf(o, ")\n");
+    int nsr = 0, nsp = 0; for (int x = 0; x < t->ni; x++) nsr += t->isrch[x], nsp += t->ispec[x];
+    if (!nsp) { bprintf(o, "(def %s.write ((d db) (r %s)) db (let k (%s.key-of r) (let d1 (if (db-has d k) (%s.unlink d (%s.at d k)) d) (%s.link (db-put ", T, T, T, T, T, T);
     if (onepk) bprintf(o, "(let s (table.at64 (db-get d1 (%s.seq-key) \"\") 0) (if (> (. %s %s r) s) (db-put d1 (%s.seq-key) (table.be64 (. %s %s r))) d1))", T, T, pkn, T, T, pkn); else bprintf(o, "d1");
     bprintf(o, " k (%s.enc r)) r))))\n", T); }
     else { /* search indexes rewrite their entries in loops; they go first, so the row, its unique entries and the id
             * sequence are plain puts after them (what save-has and save-finds read back) */
         bprintf(o, "(def %s.write ((d db) (r %s)) db (let k (%s.key-of r) (let had (db-has d k) (let o (%s.at d k) (let d1 (if had (%s.unlink d o) d) (let d2 ", T, T, T, T, T);
-        for (int x = 0; x < t->ni; x++) if (t->isrch[x]) bprintf(o, "(%s.%s.reindex ", T, sym_name[t->isym[x]]); bprintf(o, "d1");
-        for (int x = 0; x < t->ni; x++) if (t->isrch[x]) bprintf(o, " had o r)");
+        for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, "(%s.%s.reindex ", T, sym_name[t->isym[x]]); bprintf(o, "d1");
+        for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, " had o r)");
         bprintf(o, " (db-put (%s.link (let s (table.at64 (db-get d2 (%s.seq-key) \"\") 0) (if (> (. %s %s r) s) (db-put d2 (%s.seq-key) (table.be64 (. %s %s r))) d2)) r) k (%s.enc r))))))))\n", T, T, T, pkn, T, T, pkn, T); }
     bprintf(o, "(def %s.save ((d db) (r %s)) %s.saved ", T, T, T); int nu = 0;
     for (int x = 0; x < t->nc; x++) { bprintf(o, "(if (not (%s.ok.%s d r)) (make %s.saved invalid (make %s.rule %s)) ", T, sym_name[t->csym[x]], T, T, sym_name[t->csym[x]]); nu++; }
     for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { bprintf(o, "(if (%s.%s.clash d r) (make %s.saved taken %d) ", T, sym_name[t->isym[x]], T, x + 1); nu++; }
     bprintf(o, "(make %s.saved ok (%s.write d r))", T, T); for (int i = 0; i < nu; i++) bput(o, ")", 1); bprintf(o, ")\n");
     bprintf(o, "(def %s.del ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) (let o (%s.at d k) (db-del ", T);
-    for (int x = 0; x < t->ni; x++) if (t->isrch[x]) bprintf(o, "(%s.%s.drop ", T, sym_name[t->isym[x]]); bprintf(o, "(%s.unlink d o)", T);
-    for (int x = 0; x < t->ni; x++) if (t->isrch[x]) bprintf(o, " o)"); bprintf(o, " k)) d)))\n");
+    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, "(%s.%s.drop ", T, sym_name[t->isym[x]]); bprintf(o, "(%s.unlink d o)", T);
+    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, " o)"); bprintf(o, " k)) d)))\n");
     /* layout stamp and the consistency check the migrator runs before it commits */
     bprintf(o, "(def %s.stamp ((d db)) db (db-put d (%s.layout-key) (%s.layout)))\n", T, T, T);
     bprintf(o, "(def %s.stamped ((d db)) (let v (db-get d (%s.layout-key) \"\") (let l (%s.layout) (and (== (len v) 16) (and (== (table.at64 v 0) (table.at64 l 0)) (== (table.at64 v 8) (table.at64 l 8)))))))\n", T, T, T);
     bprintf(o, "(def %s.empty ((d db)) (== (db-rank d ", T); tb_pre(o, t, 0, "", 0); bprintf(o, ") (db-rank d "); tb_pre(o, t, 3, "", 0); bprintf(o, ")))\n");
-    bprintf(o, "(def %s.row-ok ((d db) (k bytes)) (let r (%s.at d k) ", T, T); for (int x = 0; x < t->ni; x++) bprintf(o, "(and ");
+    bprintf(o, "(def %s.row-ok ((d db) (k bytes)) (let r (%s.at d k) ", T, T); for (int x = 0; x < t->ni; x++) if (!t->irol[x]) bprintf(o, "(and ");
     if (t->nc) bprintf(o, "(and (%s.ok d r) ", T);
     bprintf(o, "(and (== (len k) %d) (%s.value-ok (db-get d k \"\")))", rl + kb, T); if (t->nc) bput(o, ")", 1);
-    for (int x = 0; x < t->ni; x++) if (t->isrch[x]) bprintf(o, " (%s.%s.row-ok d r))", T, sym_name[t->isym[x]]); else bprintf(o, t->iuniq[x] ? " (and (not (%s.%s.clash d r)) (db-has d (%s.%s.of r))))" : " (db-has d (%s.%s.of r)))", T, sym_name[t->isym[x]], T, sym_name[t->isym[x]]);
+    for (int x = 0; x < t->ni; x++) if (t->irol[x]) continue; else if (t->isrch[x]) bprintf(o, " (%s.%s.row-ok d r))", T, sym_name[t->isym[x]]); else bprintf(o, t->iuniq[x] ? " (and (not (%s.%s.clash d r)) (db-has d (%s.%s.of r))))" : " (db-has d (%s.%s.of r)))", T, sym_name[t->isym[x]], T, sym_name[t->isym[x]]);
     bprintf(o, "))\n");
     /* every key in [P\0, P\1) is a well-formed row with all its index entries, and each index holds exactly as many keys
      * as there are rows: so the index entries are exactly the rows' (non-unique entries name their pk, unique ones are checked) */
     bprintf(o, "(def %s.valid ((d db)) (let lo (db-rank d (%s.rows)) (let n (- (db-rank d ", T, T); tb_pre(o, t, 1, "", 0); bprintf(o, ") lo)\n  ");
-    for (int x = 0; x < t->ni; x++) { if (t->isrch[x]) { bprintf(o, "(and (%s.%s.counts d n) ", T, sym_name[t->isym[x]]); continue; } bprintf(o, "(and (== n (- (db-rank d "); { char k[1] = { (char)(x + 2) }; tb_pre(o, t, 1, k, 1); } bprintf(o, ") (db-rank d "); tb_ixp(o, t, x); bprintf(o, "))) "); }
+    for (int x = 0; x < t->ni; x++) { if (t->ispec[x]) { bprintf(o, "(and (%s.%s.counts d n) ", T, sym_name[t->isym[x]]); continue; } bprintf(o, "(and (== n (- (db-rank d "); { char k[1] = { (char)(x + 2) }; tb_pre(o, t, 1, k, 1); } bprintf(o, ") (db-rank d "); tb_ixp(o, t, x); bprintf(o, "))) "); }
     if (onepk) bprintf(o, "(and (or (== n 0) (<= (table.at-key-int (db-nth d (+ lo (- n 1)) \"\") %d) (table.at64 (db-get d (%s.seq-key) \"\") 0))) ", rl, T); /* ids are never reused */
     bprintf(o, "(for i 0 n ok 1 (and ok (%s.row-ok d (db-nth d (+ lo i) \"\"))))", T); if (onepk) bput(o, ")", 1); for (int x = 0; x < t->ni; x++) bput(o, ")", 1); bprintf(o, ")))\n");
     /* T.valid's invariant at one point, as hypotheses a claim can take (T.valid quantifies over every row, which no
@@ -320,11 +384,11 @@ static void table_expand(SX *f, Buf *o) {
         for (int i = 1; i < npk; i++) bprintf(o, "(and "); for (int i = 0; i < npk; i++) { const char *kf = sym_name[t->fsym[t->pk[i]]]; bprintf(o, "(== (. %s %s f) (. %s %s r))", T, kf, T, kf); if (i) bput(o, ")", 1); }
         bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : ""); }
     bprintf(o, "(prove %s.del-removes ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") (not (%s.has (%s.del d", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")"); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")))\n");
-    /* with a search index, save and del rewrite its entries in loops the prover sees only as opaque calls (lib/search.pure's
-     * summaries), so "nothing outside the prefix changes" cannot be claimed; the entries' keys are built from the prefix,
+    /* with a search index or a rollup, save and del rewrite their entries through calls the prover sees only as opaque
+     * (summaries with post 1 in lib/search.pure and lib/table.pure), so "nothing outside the prefix changes" cannot be claimed; the entries' keys are built from the prefix,
      * and T.valid counts every key under it */
-    if (!nsr) bprintf(o, "(prove %s.save-stays-inside ((d db) (r %s) (k bytes) i) (or %s (case %s.saved (%s.save d r) (ok (d2) %s) (taken (x) 1)%s)))\n", T, T, hyp, T, T, same, t->nc ? " (invalid (w) 1)" : "");
-    if (npk < 4 && !nsr) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
+    if (!nsp) bprintf(o, "(prove %s.save-stays-inside ((d db) (r %s) (k bytes) i) (or %s (case %s.saved (%s.save d r) (ok (d2) %s) (taken (x) 1)%s)))\n", T, T, hyp, T, T, same, t->nc ? " (invalid (w) 1)" : "");
+    if (npk < 4 && !nsp) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
     /* a bytes field after the first sits at an offset decoded from the header: Z3 proves those in 5-10 s, near its
      * timeout, so they are claimed bounded- (every row whose fields are at most 8 bytes; full with function summaries) */
     for (int i = 0, nb = 0; i < t->nf; i++) { if (tb_ispk(t, i) >= 0) continue; const char *fn = sym_name[t->fsym[i]];

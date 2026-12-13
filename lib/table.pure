@@ -44,3 +44,21 @@
 (prove table-cat-slice-left ((a bytes) (b bytes) i) (== (bget (table.slice (table.cat a b) 0 (len a)) i 0) (bget a i 0)))
 (prove table-cat-slice-right ((a bytes) (b bytes) i)
   (== (bget (table.slice (table.cat a b) (len a) (+ (len a) (len b))) i 0) (bget b i 0)))
+
+; rollups ((rollup NAME (by f...) (sum g...) (order x)) in a table, docs/tables.md): a group's value is be64 count, be64 sums...
+(def table.desc (v) bytes (table.key-int (bxor v -1)))                       ; larger values sort first
+(def table.vals ((v bytes) n) (arr int) (arr n i (table.at64 v (* 8 i))))
+(def table.enc-vals ((a (arr int))) bytes (bytes (* 8 (len a)) i (band (shr (get a (shr i 3) 0) (* 8 (- 7 (band i 7)))) 255)))
+; add the contribution add (count first; negated to take a row out) to the group at gk; with an order (oi: the value's position in add, or
+; -1), move the group's entry opre desc(value) last.  A group whose count reaches 0 is removed with its order entry.
+(def table.roll ((d db) (gk bytes) (opre bytes) (last bytes) (add (arr int)) oi) db
+  (let had (db-has d gk) (let old (table.vals (db-get d gk "") (len add)) (let new (arr (len add) i (+ (get old i 0) (get add i 0)))
+    (let d1 (if (and had (>= oi 0)) (db-del d (table.cat (table.cat opre (table.desc (get old oi 0))) last)) d)
+      (if (<= (get new 0 0) 0) (db-del d1 gk)
+        (let d2 (db-put d1 gk (table.enc-vals new)) (if (>= oi 0) (db-put d2 (table.cat (table.cat opre (table.desc (get new oi 0))) last) "") d2))))))))
+(def table.same-range ((a db) (b db) (lo bytes) (hi bytes)) ; a and b hold the same keys and values in [lo, hi)
+  (let x (db-rank a lo) (let y (db-rank b lo) (let n (- (db-rank a hi) x)
+    (and (== n (- (db-rank b hi) y)) (for i 0 n ok 1 (and ok (let k (db-nth a (+ x i) "") (and (bytes-same k (db-nth b (+ y i) "")) (bytes-same (db-get a k "") (db-get b k "")))))))))))
+(test table-desc-order (and (< (table.compare (table.desc 5) (table.desc 3)) 0) (< (table.compare (table.desc 9223372036854775807) (table.desc -9223372036854775808)) 0)))
+; proofs see a rollup's upkeep as an opaque database (post 1): save writes it before the row and unique entries its claims read
+(summary table-roll-opaque table.roll ((d db) (gk bytes) (opre bytes) (last bytes) (add (arr int)) oi) r 1)
