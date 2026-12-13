@@ -258,6 +258,31 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
+/* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
+ * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
+ * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
+ * keys are the handler's own blocks or keys inside pinned nodes, alive until the request's arena is reset, so
+ * nothing is copied.  Puts and deletes are logged too: a blind write to a key another commit changed is a
+ * conflict, which keeps the replayed write set equal to what a rerun would write. */
+#define DB_WLOG (1 << 14)
+static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
+static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
+static i64 dbl_empty(void) { db_wl(0, 0); return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
+static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); return db_put(d, k, v); }
+static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); return db_del(d, k); }
+static i64 dbl_get(i64 d, i64 k, i64 x) { db_wl(k, k); return db_get(d, k, x); }
+static i64 dbl_has(i64 d, i64 k) { db_wl(k, k); return db_has(d, k); }
+static i64 dbl_seek(i64 d, i64 k, i64 x) { i64 r = db_seek(d, k, 0); db_wl(k, r); return r ? r : x; }
+static i64 dbl_count(i64 d) { db_wl(0, 0); return db_count(d); }
+static i64 dbl_next(i64 d, i64 k, i64 x) { i64 r = db_next(d, k, 0); db_wl(k, r); return r ? r : x; }
+static i64 dbl_prev(i64 d, i64 k, i64 x) { i64 r = db_prev(d, k, 0); db_wl(r, k); return r ? r : x; }
+static i64 dbl_rank(i64 d, i64 k) { db_wl(0, k); return db_rank(d, k); }
+static i64 dbl_nth(i64 d, i64 i, i64 x) { i64 r = db_nth(d, i, 0); db_wl(0, r); return r ? r : x; }
+static int db_wlog_meets(i64 k) {
+    if (db_wlog_full) return 1;
+    for (int i = 0; i < db_wlog_n; i++) { i64 lo = db_wlog[2 * i], hi = db_wlog[2 * i + 1]; if ((!lo || kcmp(lo, k) <= 0) && (!hi || kcmp(k, hi) <= 0)) return 1; }
+    return 0;
+}
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -279,6 +304,11 @@ static void db_init(void) {
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
+}
+static void db_serve_logged(void) { /* pure serve: production code logs what each handler reads and writes */
+    void *w[DB_NPRIM] = { [DB_EMPTY] = dbl_empty, [DB_PUT] = dbl_put, [DB_DEL] = dbl_del, [DB_GET] = dbl_get, [DB_HAS] = dbl_has, [DB_SEEK] = dbl_seek, [DB_COUNT] = dbl_count,
+                          [DB_NEXT] = dbl_next, [DB_PREV] = dbl_prev, [DB_RANK] = dbl_rank, [DB_NTH] = dbl_nth };
+    for (int p = 0; p < DB_NPRIM; p++) if (w[p]) slots[0][db_sym[p]] = (u64)w[p];
 }
 static void db_print(FILE *f, i64 d) { fprintf(f, "(db %lld keys)", (long long)db_count(d)); }
 static void db_print_key(FILE *f, i64 k) {
