@@ -17,11 +17,13 @@ static void bprintf(Buf *b, const char *f, ...) {
     char *big = xmalloc(n + 1); va_start(a, f); vsnprintf(big, n + 1, f, a); va_end(a); bput(b, big, n); free(big);
 }
 
-/* ------------------------------------------------------------ hashing (128-bit, non-cryptographic) */
+/* ------------------------------------------------------------ hashing
+ * H is a 128-bit content address (BLAKE3, src/blake3.c).  hfast is a non-cryptographic
+ * mix for in-process hash tables only: nothing keyed by it is persisted or trusted. */
 typedef struct { u64 a, b; } H;
 static u64 fmix(u64 k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33; return k; }
 static u64 rotl(u64 x, int r) { return (x << r) | (x >> (64 - r)); }
-static H hbytes(const void *pv, size_t n) {
+static H hfast(const void *pv, size_t n) {
     const u8 *p = pv; u64 a = 0x243F6A8885A308D3ULL ^ n, b = 0x13198A2E03707344ULL; size_t i = 0;
     for (; i + 8 <= n; i += 8) { u64 w; memcpy(&w, p + i, 8); a = fmix(a ^ w) + rotl(b, 23); b = fmix(b ^ (w * 0x9E3779B97F4A7C15ULL)) + rotl(a, 41); }
     u64 w = 0; memcpy(&w, p + i, n - i); w ^= (u64)(n - i) << 56;
@@ -36,7 +38,7 @@ static char *sym_name[MAXSYM]; static int nsym;
 static int *sym_ht; static int sym_htcap;
 static int intern(const char *s, int n) {
     if (!sym_ht) { sym_htcap = 1 << 21; sym_ht = xcalloc(sym_htcap, sizeof(int)); }
-    u64 h = hbytes(s, n).a;
+    u64 h = hfast(s, n).a;
     for (u64 i = h & (sym_htcap - 1);; i = (i + 1) & (sym_htcap - 1)) {
         int id = sym_ht[i];
         if (!id) {

@@ -6,9 +6,19 @@ static const int HOST = A64;
 static const int HOST = X64;
 #endif
 static int ARCH;
+#if defined(__APPLE__)
+/* macOS reserves the low 4 GB (__PAGEZERO), so the tables live higher; ARM64 only */
+#if !defined(__aarch64__)
+#error "macOS is supported on arm64 only"
+#endif
+#define SLOTS_P 0x1000000000UL
+#define SLOTS_T 0x1004000000UL
+#define TRACE   0x1008000000UL
+#else
 #define SLOTS_P 0x10000000UL
 #define SLOTS_T 0x14000000UL
 #define TRACE   0x20000000UL
+#endif
 static u8 cb[1 << 22]; static int cpos;
 static void e8(u8 b) { cb[cpos++] = b; }
 static void e32(u32 w) { memcpy(cb + cpos, &w, 4); cpos += 4; }
@@ -244,7 +254,7 @@ static Op gen(Node *e, int wantA) {
             e8(0xFF); e8(0x14); e8(0x25); e32((u32)slot);
         } else {
             for (int i = 0; i < e->n; i++) load(i, args[i]);
-            ei(0xD2800000 | (u32)(slot & 0xffff) << 5 | 16); ei(0xF2A00000 | (u32)(slot >> 16) << 5 | 16);
+            a_movimm(16, slot);
             ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); a_mov(AA, 0);
         }
         tt = m; return finish(wantA);
@@ -270,7 +280,7 @@ static void emit_body(Def *d) {
         ei(0xF9000000 | (u32)((F - 16) / 8) << 10 | 31 << 5 | 29); ei(0xF9000000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
         ei(0x91000000 | (u32)(F - 16) << 10 | 31 << 5 | 29);
         for (int i = 0; i < k; i++) ei(0xF9000000 | (u32)(nmem + i) << 10 | 31 << 5 | A_SAVED[i]);
-        if (traced) { u64 t = TRACE + d->sym; ei(0xD2800000 | (u32)(t & 0xffff) << 5 | 16); ei(0xF2A00000 | (u32)(t >> 16) << 5 | 16);
+        if (traced) { a_movimm(16, TRACE + d->sym);
             ei(0x52800031); ei(0x39000000 | 16 << 5 | 17); }
         for (int i = 0; i < d->np; i++) store(i, i);
     }

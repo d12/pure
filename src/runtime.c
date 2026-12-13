@@ -16,12 +16,29 @@ static CEnt *cache_find(H k, int insert) {
         if (heq(cache[i].key, k)) return &cache[i];
     }
 }
+#if defined(__APPLE__)
+/* Apple silicon forbids plain RWX pages: MAP_JIT pages are writable or executable
+ * per thread, toggled around each write, and the icache is flushed explicitly. */
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0 /* a hint on macOS; runtime_init checks the address it got */
+#endif
+static void *install(const u8 *code, int len) {
+    if (!code_region) { code_region = mmap(NULL, code_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0); if (code_region == MAP_FAILED) die("mmap code (MAP_JIT)"); }
+    code_used = (code_used + 15) & ~15UL; if (code_used + len > code_cap) die("code region full");
+    u8 *p = code_region + code_used;
+    pthread_jit_write_protect_np(0); memcpy(p, code, len); pthread_jit_write_protect_np(1);
+    code_used += len; sys_icache_invalidate(p, len); return p;
+}
+#else
 static void *install(const u8 *code, int len) {
     if (!code_region) { code_region = mmap(NULL, code_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (code_region == MAP_FAILED) die("mmap code"); }
     code_used = (code_used + 15) & ~15UL; if (code_used + len > code_cap) die("code region full");
     u8 *p = code_region + code_used; memcpy(p, code, len); code_used += len;
     __builtin___clear_cache((char *)p, (char *)p + len); return p;
 }
+#endif
 static u64 *slots[2];
 static int compile_def(Def *d, int trc) {
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
@@ -32,9 +49,9 @@ static int compile_def(Def *d, int trc) {
 static void runtime_init(void) {
     for (int t = 0; t < 2; t++) {
         void *p = mmap((void *)(t ? SLOTS_T : SLOTS_P), 8UL * MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p == MAP_FAILED) die("mmap slots"); slots[t] = p;
+        if (p != (void *)(t ? SLOTS_T : SLOTS_P)) die("mmap slots"); slots[t] = p;
     }
-    if (mmap((void *)TRACE, MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) die("mmap trace");
+    if (mmap((void *)TRACE, MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)TRACE) die("mmap trace");
 }
 static void sym_init(void) {
     for (int p = 0; p < NPRIM; p++) prim_sym[p] = intern(prim_names[p], strlen(prim_names[p]));
