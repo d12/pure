@@ -77,6 +77,8 @@
 ; A POST form.  token: the CSRF token (csrf.token in framework/session.pure), sent as authenticity_token.
 (def html.form ((action bytes) (token bytes) (body html)) html
   (html.el "form" (html.attrs+ (html.attr "method" "post") (html.attr "action" action)) (html.cat (html.hidden "authenticity_token" token) body)))
+(def html.upload-form ((action bytes) (token bytes) (body html)) html ; the same, for file inputs: multipart/form-data (framework/multipart.pure)
+  (html.el "form" (html.attrs3 (html.attr "method" "post") (html.attr "action" action) (html.attr "enctype" "multipart/form-data")) (html.cat (html.hidden "authenticity_token" token) body)))
 (def html.page (status (h html)) http.response
   (http.with-header (http.with-header (http.respond status (. html _b h)) "content-type" "text/html; charset=utf-8") "x-content-type-options" "nosniff"))
 

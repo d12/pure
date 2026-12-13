@@ -92,7 +92,7 @@ An entry may take the database: `(def main ((d db) (x I)) O ...)`, where `O` has
 
 A flow step `(def main ((ev E)) N ...)` calls other services: `E`'s `start` carries the input record, and `N`'s `reply` carries the output record. See `docs/effects.md`.
 
-Built in `framework/` since: forms and linear percent-decoding (`http.form`), HTML templates (`framework/html.pure`), cookies, signed cookie sessions and CSRF (`framework/session.pure`), all described in `docs/web.md`. Not yet: chunked request bodies. Inbound TLS would go in the host.
+Built in `framework/` since: forms and linear percent-decoding (`http.form`), HTML templates (`framework/html.pure`), cookies, signed cookie sessions and CSRF (`framework/session.pure`), all described in `docs/web.md`; file uploads and storage (`docs/storage.md`): bodies over 1 MiB are spooled to a blob file by the host (the framer's `spool` field), never buffered whole (200 MB in 2.1 s at 4.9 MB RSS), multipart forms parsed through blob references, files in S3 by background job. Not yet: chunked request bodies. Inbound TLS would go in the host.
 
 ## The language (native prototype)
 
@@ -126,7 +126,9 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (make S variant v...)                 build a variant
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
-keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key)
+keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
+  (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
+blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
@@ -177,7 +179,8 @@ Written in Pure, each file standalone, every function total (indices clamp, miss
 | `lib/codec.pure` | `pct-encode b64url json-str json-count json-has xml-text` | proved: base64url length for every input. |
 | `lib/table.pure` | `cat slice be64 at64 key-int at-key-int key-bytes field ones span`: the order-preserving key encodings and row codec behind `(table ...)` (`docs/tables.md`) | proved: key-int and be64 invert, cat then slice gives each side back. |
 | `lib/json.pure` | writing: sealed `json` values (`str int bool null obj f f+ arr e e+ list`), well-formed by construction; reading: `valid` (strict RFC 8259, one pass over an int state, depth 40), `field at length kind str-at int-at bool-at get-str get-int unescape`, by index into the document | proved: every byte's escape is valid inside a JSON string and has no raw `< > &` or control byte, quotes only escaped, closing a level pops it. Tests: every ASCII byte and 16k three-byte strings round-trip quote, validate, read. |
-| `lib/s3.pure`, `lib/gmail.pure` | contracts for S3 (put, create-if-absent, get, delete) and the Gmail API (send, list), molds and request builders (`docs/effects.md`) | proved: transport failures and 5xx keep their meaning in every mold, for every body. |
+| `lib/s3.pure`, `lib/gmail.pure` | contracts for S3 (put, create-if-absent, get, delete, put-blob, head) and the Gmail API (send, list), molds and request builders (`docs/effects.md`) | proved: transport failures and 5xx keep their meaning in every mold, for every body. |
+| `lib/blob.pure` | blob references (`docs/storage.md`): `is-ref size offset hash slice from all starts-with` | proved: a slice is never longer than its reference. |
 
 - **Merge sort without mutation.** `ints.merge-sort` is bottom-up; each pass builds the merged array with one `(arr n k ...)`, computing output `k` alone by a merge-path binary search (p + 1 halving steps at width 2^p), so it is O(n log² n), stable and needs no in-place update. It sorts 10^6 ints in 0.88 s (insertion sort: 10^4 in 0.26 s, since every insert copies). Its claims are outside the proof fragment (a loop with a symbolic bound inside an `arr` element body), so `ints-sorts-agree` checks it equals insertion sort on 70 sizes and `ints-merge-sort-big` checks a sorted 20,000-element result with the same sum.
 - **Where Z3 gives up:** `sum (a ++ b) = sum a + sum b` times out even for 3 + 3 elements, as do sortedness and permutation of the whole insertion sort (nested symbolic loops with a block accumulator). Proving the fold's step and inducting by hand, as above, is the pattern that works today; loop induction over block accumulators would make those direct proofs.

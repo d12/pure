@@ -1,0 +1,33 @@
+; load: lib/bytes.pure
+; Blobs (src/blob.c): byte strings too large for the arena or the database, kept outside both and named by
+; content.  A reference is 48 bytes: the SHA-256 of the whole blob, then be64 offset and be64 length of a slice
+; of it.  Three primitives read through a reference, each a pure function of its arguments because the bytes
+; behind a hash never change: (blob-read ref off n), (blob-find ref pat from), and (blob-of b), which makes one.
+; A spooled request body arrives as a reference (framework/http.pure: http.request's blob).  A reference is a
+; capability: use only those the host gave you or blob-of made, never one a client sent.
+
+(def blob.u64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def blob.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def blob.is-ref ((r bytes)) (== (len r) 48))
+(def blob.size ((r bytes)) (if (blob.is-ref r) (max 0 (blob.u64 r 40)) 0))
+(def blob.offset ((r bytes)) (blob.u64 r 32))
+(def blob.hash ((r bytes)) bytes (bytes.slice r 0 32))
+; the sub-slice [off, off+n) of r's slice, clipped to it; "" for something that is not a reference
+(def blob.slice ((r bytes) off n) bytes
+  (if (not (blob.is-ref r)) ""
+    (let sz (blob.size r) (let a (min (max off 0) sz) (let m (min (max n 0) (- sz a))
+      (bytes.cat3 (blob.hash r) (blob.be64 (+ (blob.offset r) a)) (blob.be64 m)))))))
+(def blob.from ((r bytes) off) bytes (blob.slice r off (blob.size r)))
+(def blob.all ((r bytes)) bytes (blob-read r 0 (blob.size r))) ; into memory: only for blobs known to be small
+(def blob.starts-with ((r bytes) (p bytes)) (bytes.eq (blob-read r 0 (len p)) p))
+
+; ---- tests
+(def blob.t () bytes (blob-of "--b\r\nhello\r\n--b--"))
+(test blob-of-read (and (bytes.eq (blob.all (blob.t)) "--b\r\nhello\r\n--b--") (== (blob.size (blob.t)) 17)))
+(test blob-read-clipped (and (bytes.eq (blob-read (blob.t) 5 5) "hello") (and (bytes.eq (blob-read (blob.t) 15 99) "--") (bytes.eq (blob-read (blob.t) 99 2) ""))))
+(test blob-slice-reads (let s (blob.slice (blob.t) 5 5) (and (bytes.eq (blob.all s) "hello") (and (bytes.eq (blob-read s 1 2) "el") (== (blob.size (blob.slice s 3 99)) 2)))))
+(test blob-find-in-slice (and (== (blob-find (blob.t) "\r\n--b" 0) 10) (and (== (blob-find (blob.slice (blob.t) 5 5) "--" 0) -1) (== (blob-find (blob.t) "--b" 1) 12))))
+(test blob-same-bytes-same-ref (bytes.eq (blob-of "x") (blob-of "x")))
+(test blob-not-a-ref (and (bytes.eq (blob-read "nonsense" 0 9) "") (and (== (blob-find "" "a" 0) -1) (bytes.eq (blob.slice "x" 0 1) ""))))
+; ---- proofs
+(prove blob-slice-within ((r bytes) off n) (or (not (blob.is-ref r)) (<= (blob.size (blob.slice r off n)) (blob.size r))))
