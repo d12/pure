@@ -388,7 +388,11 @@ static int run_cex(Def *p) {
     if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
     arena_reset(); i64 a[6] = { 0 };
     for (int i = 0; i < p->np; i++) { char path[16]; snprintf(path, sizeof path, tkind[p->pty[i]] == 0 ? "a%d" : "p%d", i); if (!build_val(p->pty[i], path, &a[i])) return -1; }
-    code_for(p, 0); return call_fn(p, a, 0) == 0;
+    /* the model may make a loop run ~2^62 times: replay in a child under a deadline; no answer = unconfirmed */
+    code_for(p, 0); fflush(stdout); pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { alarm(2); _exit(call_fn(p, a, 0) == 0 ? 10 : 11); }
+    int st; if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st) == 10 ? 1 : WEXITSTATUS(st) == 11 ? 0 : -1;
 }
 /* proves (prove name (x...) e): e != 0 for all inputs.  -> 1 proved, 0 refuted, -1 outside, -2 unknown */
 static int prove_once(Def *p, char *cex, int cexcap);
