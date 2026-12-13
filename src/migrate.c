@@ -17,6 +17,7 @@ static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
             if (!mg_call1(mg_fn(a, ".stamped"), cur) || mg_call1(mg_fn(b, ".stamped"), cur)) continue;
             if (!apply) { fprintf(stderr, "migrate: %s (%s -> %s) is pending: run pure migrate FILES --db DIR\n", sym_name[m->sym], a, b); return -1; }
             double t0 = now(); i64 r = mg_call1(defs[m->sym], cur); i64 *w = (i64 *)r;
+            if (w[1] == 2) { Table *B = table_named(m->to); int c = (int)w[2] - 1; fprintf(stderr, "migrate: %s refused: row %lld (from 0, in key order) of %s maps to a row of %s that fails check %s; nothing was committed\n", sym_name[m->sym], (long long)w[3], a, b, B && c >= 0 && c < B->nc ? sym_name[B->csym[c]] : "?"); return -1; }
             if (w[1] != 0) { fprintf(stderr, "migrate: %s refused: row %lld (from 0, in key order) of %s clashes on unique index %d of %s; nothing was committed\n", sym_name[m->sym], (long long)w[3], a, (int)w[2], b); return -1; }
             cur = w[2]; ran[i] = 1; progress = any = 1;
             if (!quiet) fprintf(stderr, "migrate: %s (%s -> %s): %lld rows in %.1f ms\n", sym_name[m->sym], a, b, (long long)mg_call1(mg_fn(b, ".count"), cur), (now() - t0) * 1e3); } }
@@ -27,7 +28,7 @@ static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
     for (int i = 0; i < ntbls; i++) { Table *t = &tbls[i]; int wrote = 0; if (t->retired) continue; /* --check (verify_all): every live table, e.g. after pure backup import */
         for (int j = 0; j < nmigrs; j++) wrote |= ran[j] && migrs[j].to == t->sym;
         if (!wrote && !verify_all) continue; const char *b = sym_name[t->sym]; double t0 = now();
-        if (!mg_call1(mg_fn(b, ".valid"), cur)) { fprintf(stderr, "migrate: table %s fails %s.valid (a row that does not decode, an index entry missing or stray, or a row above the id sequence); nothing was committed\n", b, b); return -1; }
+        if (!mg_call1(mg_fn(b, ".valid"), cur)) { fprintf(stderr, "migrate: table %s fails %s.valid (a row that fails a check or does not decode, an index entry missing or stray, or a row above the id sequence); nothing was committed\n", b, b); return -1; }
         if (!quiet) fprintf(stderr, "migrate: %s.valid (%lld rows) in %.1f ms\n", b, (long long)mg_call1(mg_fn(b, ".count"), cur), (now() - t0) * 1e3); }
     *out = cur; return any;
 }

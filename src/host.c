@@ -403,6 +403,7 @@ static void health(Conn *c) { /* kind 2: a connection to the health port; answer
     int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
     if (tk_h && !dbs_w) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
     if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
+    if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }
 static int flush_out(Conn *c) {
@@ -509,6 +510,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     blob_serving = 1; blob_dir_init(dbdir); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
+    memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_o.db >= 0) db_serve_logged();
     signal(SIGPIPE, SIG_IGN);
