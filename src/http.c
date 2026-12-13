@@ -170,12 +170,12 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
     if (fl_on) { srv_in_handler = 1; rs = fl_run(rq); srv_in_handler = 0; if (!rs) { respond_raw(c, 500, "flow exceeded its step limit\n"); return; } }
     else if (srv_dbf < 0) { srv_in_handler = 1; rs = ((i64(*)(i64))srv_h->code[0])(rq); srv_in_handler = 0; }
     else { /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
-        typedef i64 (*hfn)(i64, i64); u64 s; i64 d0 = dbs_snap(&s);
-        srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(d0, rq); srv_in_handler = 0; i64 nd = ((i64 *)rs)[1 + srv_dbf];
-        if (nd != d0) { dbs_lock(); srv_locked = 1;
-            if (dbs->seq != s) { dbs->reruns++; d0 = dbs->root; s = dbs->seq; srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(d0, rq); srv_in_handler = 0; nd = ((i64 *)rs)[1 + srv_dbf]; }
-            u64 c = dbs_commit(d0, nd); if (c) s = c; srv_locked = 0; dbs_unlock(); }
-        dbs_unpin(); if (s > srv_need) srv_need = s; }
+        typedef i64 (*hfn)(i64, i64); DbSnap v = dbs_snap();
+        srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(v.root, rq); srv_in_handler = 0; i64 nd = ((i64 *)rs)[1 + srv_dbf];
+        if (nd != v.root) { dbs_lock(); srv_locked = 1;
+            if (dbs_cur().tok != v.tok) { dbs->reruns++; v = dbs_cur(); srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(v.root, rq); srv_in_handler = 0; nd = ((i64 *)rs)[1 + srv_dbf]; }
+            u64 c = dbs_commit(v.root, nd); if (c) v.seq = c; srv_locked = 0; dbs_unlock(); }
+        dbs_unpin(); if (v.seq > srv_need) srv_need = v.seq; }
     i64 status = 200; const u8 *rb = (const u8 *)""; i64 rbn = 0; char h[4096]; int n = 0;
     for (int i = 0; i < srv_res->nf; i++) {
         const char *f = sym_name[srv_res->fname[i]]; i64 v = ((i64 *)rs)[1 + i];
@@ -198,7 +198,7 @@ static u64 srv_requests;
 static const char *srv_health; static size_t srv_healthn;
 static void health(Conn *c) {
     char b[256]; int n = snprintf(b, sizeof b, "ok pid %d requests %llu", getpid(), (unsigned long long)srv_requests);
-    if (srv_dbf >= 0) { u64 s; i64 r = dbs_snap(&s); n += snprintf(b + n, sizeof b - n, " commit %llu durable %llu keys %lld", (unsigned long long)s, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r)); dbs_unpin(); }
+    if (srv_dbf >= 0) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, sizeof b - n, " commit %llu durable %llu keys %lld", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r)); dbs_unpin(); }
     snprintf(b + n, sizeof b - n, "\n"); respond_raw(c, 200, b);
 }
 /* parse every complete request in the input buffer (pipelining); returns -1 when the connection must close */

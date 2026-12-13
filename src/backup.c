@@ -124,9 +124,9 @@ static int bk_dbs_pick(const char *dir, u64 at, u64 at_time, u64 *seq, H *src, c
     if (m == MAP_FAILED || *(u64 *)m != DBS_MAGIC) { if (m != MAP_FAILED) munmap(m, size); snprintf(err, 256, "%s: not a database (magic)", path); return 0; }
     u64 cand[2] = { 0, 0 }, cs[2] = { 0, 0 }; H prev = { 0, 0 }; int first = 1; /* cand[0]: offset of the newest commit's record, cand[1]: the one before */
     for (u64 off = DBS_HDR; off + sizeof(DbRec) <= size;) { DbRec *r = (DbRec *)(m + off);
-        if (r->magic != DBS_RECM || (r->kind != REC_TXN && r->kind != REC_CKPT) || r->len > size - off - sizeof *r || (r->len & 7) || (!first && !heq(r->prev, prev))) break;
+        if (r->magic != DBS_RECM || r->kind < REC_TXN || r->kind > REC_NODES || r->len > size - off - sizeof *r || (r->len & 7) || (!first && !heq(r->prev, prev))) break;
         if ((at && r->seq > at) || (at_time && r->time > at_time)) break;
-        if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; cand[0] = off; cs[0] = r->seq; } else if (r->kind == REC_TXN) cand[0] = off;
+        if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; cand[0] = off; cs[0] = r->seq; } else if (r->kind != REC_NODES) cand[0] = off; /* a large checkpoint's NODES records precede its CKPT */
         prev = r->hash; first = 0; off += sizeof *r + r->len; }
     int ok = 0;
     for (int i = 0; i < 2 && !ok; i++) { if (!cs[i]) { if (!cand[i] && !at) { *seq = 0; *src = (H){ 0, 0 }; ok = 1; } break; }
