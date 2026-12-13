@@ -154,7 +154,7 @@ Two encoding limits surfaced. A call to a zero-argument function (`(max-attempts
 - **Idempotency** is the contract's job, not the runtime's. A contract for a non-idempotent call separates `not-sent` (transport 1) from `maybe-sent` (transport 2 or 3), as in the Gmail example above. A flow that must retry a `maybe-sent` call carries an idempotency key in its state and sends it as a header field of the request record.
 - **Multi-step flows** are state machines whose state is a value, which has a consequence worth building on. *Designed:* a suspended flow is a pair (state, pending call), so it can be written to the database and resumed after a crash or a deploy. That is durable execution, in the style of Temporal, with no replay machinery, because there is nothing to replay: the state is explicit.
 - **Fan-out** *(designed)*: a `next` variant whose call field is an `(arr REQ)`, answered by an event holding an `(arr OUT)` in the same order, so independent calls run concurrently and the step still sees plain values.
-- **Database and calls together** *(designed)*: a flow step that also takes and returns a `db`. The runtime commits the database together with the pending call (an outbox), so a crash between commit and call re-sends the call on recovery instead of losing it. This is why `maybe-sent` exists.
+- **Database and calls together**: built for timed work. A `--tick` step takes and returns a `db` and may return a call; the host makes its commit durable before the call leaves (an outbox), and feeds the outcome back as an event. A job queue (`lib/jobs.pure`) and mailers (`framework/mailer.pure`) are built on it, so a crash between commit and call shows up as an interrupted job instead of a lost or doubled call (`docs/jobs.md`). Request flows still cannot take a `db`.
 
 ## Runtime
 
@@ -215,6 +215,6 @@ Proofs, for every state and every outcome either service can produce (sandbox Xe
 - **Endpoints are IPv4.** They are resolved at startup and again at most once a minute when a new connection is opened (a blocking lookup). The path is the request record's, so a base path prefix is the program's job.
 - **AWS keys** come from the environment or the EC2 instance role (IMDSv2, refreshed before expiry; blocking, a few times a day).
 - **No backoff delay between retries** yet (`delay-ms` is designed): a flow retrying a throttle retries at once.
-- **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable flows or flow-with-database yet** (designed above).
+- **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable request flows or request flows with a database yet (a `--tick` step has both: `docs/jobs.md`)** (designed above).
 - **Refuting claims over sum or record parameters with bytes fields** needs the own solver's array support, because Z3 answers `unknown` there.
 - **Only HTTP.** Other protocols (SMTP, a queue) would be the same shape: a request record, a raw record bound by field name, and a mold, with a different transport in the runtime.
