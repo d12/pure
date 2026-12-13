@@ -72,10 +72,13 @@
 (prove ints-reverse-len ((a (arr int))) (== (len (ints.reverse a)) (len a)))
 (prove ints-reverse-twice ((a (arr int)) i) (== (get (ints.reverse (ints.reverse a)) i 0) (get a i 0)))
 (prove bounded-ints-index-of-finds ((a (arr int)) x) (let r (ints.index-of a x) (or (== r -1) (== (get a r 0) x))))
-; min/max: proved for arrays up to 4 long (Z3 needs ~20 s for the bounded-8 version); sum over a
-; concat times out even at 3 + 3, so ints-sum-min-max and the sort tests cover those by execution.
+; min/max: the own solver proves these for arrays up to 8 long in ~30 ms (element values are only
+; compared, so it shrinks them to a few bits); Z3 gives up on the 8-long version.  Sum over a concat
+; times out even at 3 + 3, so ints-sum-min-max and the sort tests cover those by execution.
 (prove ints-min-le-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (<= (ints.min a 0) (get a i 0)))))
 (prove ints-max-ge-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (>= (ints.max a 0) (get a i 0)))))
+(prove ints-min-le-8 ((a (arr int)) i) (or (> (len a) 8) (or (or (< i 0) (>= i (len a))) (<= (ints.min a 0) (get a i 0)))))
+(prove ints-max-ge-8 ((a (arr int)) i) (or (> (len a) 8) (or (or (< i 0) (>= i (len a))) (>= (ints.max a 0) (get a i 0)))))
 ; Insertion sort is a fold of insert-sorted from the empty (sorted) array, so these two inductive steps
 ; give "sorted" and "permutation" (count of every value preserved) for every length by induction on
 ; the fold (a is at most 7 long, 5 for count, so the result stays inside the unrolled 8 and Z3 is quick).

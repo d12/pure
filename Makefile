@@ -23,7 +23,7 @@ $(PURE): $(SRCS)
 test: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
 
-# Run proofs (own solver; z3 on PATH is needed only for array/datatype claims). Claims named bounded-* may be proved only up to the
+# Run proofs (own solver; z3 on PATH is only a fallback for queries it leaves unknown). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
 # refuted; every other claim must be proved.
 prove: $(PURE)
