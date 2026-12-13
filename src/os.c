@@ -1,0 +1,56 @@
+/* ------------------------------------------------------------ operating-system differences
+ * Linux (x86-64 sandbox, Graviton) and macOS (Apple silicon) differ in a handful of calls; every
+ * other file names only the calls below, so a port touches this file and nothing else.
+ *   os_datasync(fd): data reaches stable storage.  On macOS fsync/fdatasync only push to the drive's
+ *     cache; F_FULLFSYNC is what makes an acknowledged commit survive power loss (falls back to fsync
+ *     on file systems that refuse it).
+ *   os_prealloc(fd, off, len): extend the file with zeros (fallocate); macOS has no zero-extending
+ *     equivalent that skips the size update on sync, so it reports failure and callers append.
+ *   os_accept(fd): a non-blocking accepted socket. */
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* SIGPIPE is ignored by pure serve, and outgoing sockets set SO_NOSIGPIPE */
+#endif
+static int os_datasync(int fd) { return fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0; }
+static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
+static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+static int os_nonblock(int fd) { if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); return fd; }
+static int os_accept(int ls) { int fd = accept(ls, 0, 0); if (fd >= 0) { os_nonblock(fd); os_nosigpipe(fd); } return fd; }
+static int os_listen_socket(void) { return os_nonblock(socket(AF_INET, SOCK_STREAM, 0)); }
+static void os_hugepages(void *p, size_t n) { (void)p; (void)n; }
+/* readiness: kqueue.  Interest is either read or write, as with the epoll calls it stands in for. */
+enum { OS_IN = 1, OS_OUT = 2 };
+typedef struct kevent OsEvent;
+static int ev_open(void) { return kqueue(); }
+static void ev_ctl(int q, int fd, int filt, int flags, void *p) { struct kevent e; EV_SET(&e, fd, filt, flags, 0, 0, p); kevent(q, &e, 1, 0, 0, 0); }
+static void ev_add(int q, int fd, int ev, void *p) { ev_ctl(q, fd, ev == OS_IN ? EVFILT_READ : EVFILT_WRITE, EV_ADD, p); }
+static void ev_mod(int q, int fd, int ev, void *p) { ev_ctl(q, fd, ev == OS_IN ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0); ev_add(q, fd, ev, p); }
+static void ev_del(int q, int fd) { (void)q; (void)fd; } /* close() removes a descriptor's kevents */
+static int ev_wait(int q, OsEvent *e, int n) { return kevent(q, 0, 0, e, n, 0); }
+static void *ev_ptr(OsEvent *e) { return e->udata; }
+static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
+#else
+#include <sys/epoll.h>
+static int os_datasync(int fd) { return fdatasync(fd); }
+static int os_prealloc(int fd, u64 off, u64 len) { return fallocate(fd, 0, off, len); }
+static void os_nosigpipe(int fd) { (void)fd; }
+static int os_accept(int ls) { return accept4(ls, 0, 0, SOCK_NONBLOCK); }
+static int os_listen_socket(void) { return socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0); }
+static void os_hugepages(void *p, size_t n) { madvise(p, n, MADV_HUGEPAGE); }
+enum { OS_IN = EPOLLIN, OS_OUT = EPOLLOUT };
+typedef struct epoll_event OsEvent;
+static int ev_open(void) { return epoll_create1(0); }
+static void ev_add(int q, int fd, int ev, void *p) { struct epoll_event e = { .events = ev, .data.ptr = p }; epoll_ctl(q, EPOLL_CTL_ADD, fd, &e); }
+static void ev_mod(int q, int fd, int ev, void *p) { struct epoll_event e = { .events = ev, .data.ptr = p }; epoll_ctl(q, EPOLL_CTL_MOD, fd, &e); }
+static void ev_del(int q, int fd) { epoll_ctl(q, EPOLL_CTL_DEL, fd, 0); }
+static int ev_wait(int q, OsEvent *e, int n) { return epoll_wait(q, e, n, -1); }
+static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
+static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
+#endif

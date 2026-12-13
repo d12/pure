@@ -1,6 +1,8 @@
-/* ------------------------------------------------------------ static ARM64 Linux ELF writer
- * `pure build FILE FN -o OUT` writes a standalone executable: no libc, no
- * dynamic loader, no sections.  It holds the static call closure of FN,
+/* ------------------------------------------------------------ native executables: static ARM64 Linux ELF, ARM64 macOS Mach-O
+ * `pure build FILE FN -o OUT [--target linux|macos]` writes a standalone executable (default: the
+ * host's format).  The ELF has no libc, no dynamic loader, no sections; the Mach-O is the macOS
+ * counterpart (src/macho.c): the kernel accepts no static executable there, so it names dyld and
+ * libSystem but imports nothing and binds nothing, and talks to the kernel by svc #0x80 directly.  It holds the static call closure of FN,
  * compiled exactly as the JIT compiles it (production mode), so the code a
  * test ran is byte-for-byte the code that ships.  Calls still go through the
  * slot table at SLOTS_P: one zero-fill segment there, filled by _start with
@@ -28,8 +30,11 @@ static int elf_closure(int s, int *order, int n, u8 *seen) {
     for (int i = 0; i < d->ncallees; i++) n = elf_closure(d->callees[i], order, n, seen);
     order[n++] = s; return n;
 }
-static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
-    Buf img = { 0 }; char hdr[ELF_HDR] = { 0 }; bput(&img, hdr, ELF_HDR);
+enum { T_LINUX, T_MACOS };
+#define MACHO_HDR (32 + 624)
+static int macho_finish(Buf *img, int entry, const char *path);
+static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out, int target) {
+    Buf img = { 0 }; int hsize = target == T_MACOS ? MACHO_HDR : ELF_HDR; char hdr[MACHO_HDR] = { 0 }; bput(&img, hdr, hsize);
     ARCH = A64; cpos = 0;
     /* parse: x0 = NUL-terminated decimal string -> x0 (wrapping, like the language) */
     int parse = img.n;
@@ -62,7 +67,8 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
     ei(0xF100001F | 4 << 5); ei(0x54000000 | 3 << 5 | 10); /* cmp x4, 0; b.ge +3 */
     a_movimm(8, '-'); ei(0x38000C00 | 0x1ff << 12 | 2 << 5 | 8);
     a_movimm(0, 1); a_mov(1, 2); ei(0x91000000 | 32 << 10 | 31 << 5 | 3); ei(0xCB000000 | 1 << 16 | 3 << 5 | 2);
-    a_movimm(8, 64); ei(0xD4000001);                     /* write(1, x1, x2) */
+    if (target == T_MACOS) { a_movimm(16, 4); ei(0xD4001001); } /* write(1, x1, x2): BSD numbering, svc #0x80 */
+    else { a_movimm(8, 64); ei(0xD4000001); }
     ei(0x910003FF | 32 << 10); ei(0xD65F03C0);
     elf_flush(&img);
     /* the program: FN's static call closure, callees first */
@@ -72,7 +78,15 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
     cpos = 0;
     /* _start: fill slots, parse argv, call, print, exit */
     int entry = img.n;
-    ei(0xF9400000 | 31 << 5 | 19); ei(0x91000000 | 8 << 10 | 31 << 5 | 20); /* x19 = argc; x20 = argv */
+    if (target == T_MACOS) { /* main(argc, argv) called by dyld: keep the callee-saved registers, map the slots and arena */
+        ei(0xA9800000 | (u32)(-12 & 0x7f) << 15 | 30 << 10 | 31 << 5 | 29); ei(0x910003FD); /* stp x29, x30, [sp, #-96]!; mov x29, sp */
+        for (int r = 19; r < 29; r += 2) ei(0xA9000000 | (u32)((r - 17) & 0x7f) << 15 | (r + 1) << 10 | 31 << 5 | r); /* stp x19..x28 */
+        a_mov(19, 0); a_mov(20, 1);
+        u64 maps[2][2] = { { SLOTS_P, 8ULL * nsym }, { ARENA, 4096 + ELF_ARENA } };
+        for (int m = 0; m < 2; m++) { /* mmap(addr, len, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANON, -1, 0); trap unless it is at addr */
+            a_movimm(0, maps[m][0]); a_movimm(1, (maps[m][1] + 0x3fff) & ~0x3fffULL); a_movimm(2, 3); a_movimm(3, 0x1012); ei(0x92800004); a_movimm(5, 0);
+            a_movimm(16, 197); ei(0xD4001001); a_movimm(1, maps[m][0]); ei(0xEB01001F); ei(0x54000040); ei(0xD4200020); } /* cmp x0, x1; b.eq +2; brk */
+    } else { ei(0xF9400000 | 31 << 5 | 19); ei(0x91000000 | 8 << 10 | 31 << 5 | 20); } /* x19 = argc; x20 = argv */
     a_movimm(1, ARENA); a_movimm(0, ARENA + 4096); ei(0xF9000000 | 1 << 5 | 0);          /* arena: bump pointer after the control page */
     a_movimm(0, ARENA + 4096 + ELF_ARENA); ei(0xF9000000 | 1 << 10 | 1 << 5 | 0);       /* and its limit */
     for (int i = 0; i < nfn; i++) {
@@ -93,8 +107,12 @@ static int build_elf(Def *root, const char *path, int *nfn_out, int *code_out) {
     for (int i = 0; i < root->np; i++) a_mov(i, 21 + i);
     int callfn = img.n + cpos; ei(0x94000000);
     int callpr = img.n + cpos; ei(0x94000000);
-    a_movimm(0, 0); a_movimm(8, 93); ei(0xD4000001);                     /* exit(0) */
+    if (target == T_MACOS) { a_movimm(0, 0); /* return 0 to dyld, which exits */
+        for (int r = 19; r < 29; r += 2) ei(0xA9400000 | (u32)((r - 17) & 0x7f) << 15 | (r + 1) << 10 | 31 << 5 | r);
+        ei(0xA8C00000 | 12 << 15 | 30 << 10 | 31 << 5 | 29); ei(0xD65F03C0); } /* ldp x29, x30, [sp], #96; ret */
+    else { a_movimm(0, 0); a_movimm(8, 93); ei(0xD4000001); }                     /* exit(0) */
     elf_flush(&img); elf_patch_b(&img, callfn, at[root->sym], 2); elf_patch_b(&img, callpr, print, 2);
+    if (target == T_MACOS) { int n = macho_finish(&img, entry, path); *nfn_out = nfn; *code_out = code; free(img.p); free(seen); free(order); free(at); return n; }
     /* headers: one R+X segment for the whole file, zero-fill RW segments for the slots and the arena */
     u8 *h = (u8 *)img.p; u64 v;
     memcpy(h, "\x7f" "ELF\2\1\1", 7);

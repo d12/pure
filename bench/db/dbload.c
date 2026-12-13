@@ -2,6 +2,7 @@
  * MySQL, with the same data, the same operations and byte-identical answers (`check`).  See README.md.
  *
  *   dbload load  BACKEND USERS                     create the data set (USERS users, 10 posts and 20 follows each)
+ *   dbload kv    pure USERS                        the same data set as Pure entries on stdout, for `pure backup import - -o DIR`
  *   dbload check BACKEND USERS [N]                 N deterministic operations, one connection; prints every answer's digest
  *   dbload run   BACKEND USERS MIX CONNS SECS      closed loop: CONNS connections, one operation in flight each
  *
@@ -245,6 +246,29 @@ static void run(const char *m, int conns, double secs) {
     if (err) { printf("errors: %ld (last: %s)\n", err, t[0].lasterr[0] ? t[0].lasterr : "see other connections"); for (int i = 0; i < conns; i++) if (t[i].lasterr[0]) { printf("  %s\n", t[i].lasterr); break; } }
     printf("RESULT backend=%s mix=%s conns=%d secs=%.1f ops=%ld ops_per_s=%.0f p50_us=%.0f p99_us=%.0f errors=%ld\n", kind == 0 ? "pure" : kind == 1 ? "postgres" : "mysql", m, conns, el, all, all / el, L[nl / 2] * 1e6, L[(long)(nl * .99)] * 1e6, err);
 }
+/* the data set as Pure keys and values (app.pure's bulk route, entry for entry) for `pure backup import`, the
+ * counterpart of COPY: [len][key][len][value] to stdout, 8-byte lengths, blocks padded to 8, in load order */
+static unsigned char kvb[1 << 20]; static size_t kvn;
+static void kvblk(const void *p, long n) { if (kvn + n + 16 > sizeof kvb) { fwrite(kvb, 1, kvn, stdout); kvn = 0; }
+    int64_t l = n; memcpy(kvb + kvn, &l, 8); memcpy(kvb + kvn + 8, p, n); kvn += 8 + n; while (kvn & 7) kvb[kvn++] = 0; }
+static void kvput(const void *k, long kl, const void *v, long vl) { kvblk(k, kl); kvblk(v, vl); }
+static void be(unsigned char *o, u64 x) { for (int i = 0; i < 8; i++) o[i] = x >> (8 * (7 - i)); }
+static void k1(unsigned char *o, int c, u64 a) { o[0] = c; be(o + 1, a); }
+static void k2(unsigned char *o, int c, u64 a, u64 b) { o[0] = c; be(o + 1, a); be(o + 9, b); }
+static void kv(void) {
+    unsigned char k[64], v[256]; char name[32], em[64], t[20];
+    for (long i = 1; i <= U; i++) {
+        int nl = sprintf(name, "user%ld", i), el = sprintf(em, "u%ld@example.com", i);
+        be(v, 10); be(v + 8, 20); be(v + 16, 20); be(v + 24, 0); v[32] = nl; memcpy(v + 33, name, nl); memcpy(v + 33 + nl, em, el);
+        k1(k, 'u', i); kvput(k, 9, v, 33 + nl + el);
+        k[0] = 'e'; memcpy(k + 1, em, el); be(v, i); kvput(k, 1 + el, v, 8);
+        token(i, t); k[0] = 's'; memcpy(k + 1, t, 16); kvput(k, 17, v, 8);
+        for (long j = 0; j < 10; j++) { long pid = j * U + i; char b[101]; body_of(pid, b); be(v, i); memcpy(v + 8, b, 100);
+            k1(k, 'p', pid); kvput(k, 9, v, 108); k2(k, 'a', i, INT64_MAX - pid); kvput(k, 17, "", 0); }
+        for (long j = 0; j < 20; j++) { long b = fol(i, j); k2(k, 'f', i, b); kvput(k, 17, "", 0); k2(k, 'g', b, i); kvput(k, 17, "", 0); }
+    }
+    be(v, 10 * U + 1); kvput("q", 1, v, 8); fwrite(kvb, 1, kvn, stdout); fflush(stdout);
+}
 int main(int argc, char **argv) {
     if (argc < 4) die("usage: dbload load|check|run BACKEND USERS [N | MIX CONNS SECS]", "");
     const char *b = argv[2];
@@ -252,6 +276,7 @@ int main(int argc, char **argv) {
     else if (!strncmp(b, "pg:", 3)) { kind = 1; addr = b + 3; } else if (!strncmp(b, "my:", 3)) { kind = 2; addr = b + 3; } else die("unknown backend", b);
     U = atol(argv[3]); if (U < 22) die("need at least 22 users", "");
     if (!strcmp(argv[1], "load")) load();
+    else if (!strcmp(argv[1], "kv")) kv();
     else if (!strcmp(argv[1], "check")) check(argc > 4 ? atol(argv[4]) : 2000);
     else if (!strcmp(argv[1], "run") && argc >= 7) run(argv[4], atoi(argv[5]), atof(argv[6]));
     else die("bad command", argv[1]);

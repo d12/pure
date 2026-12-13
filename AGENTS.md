@@ -38,6 +38,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 |---|---|
 | `src/pure.c` | Entry point of the native compiler/runtime in C. A unity build: it `#include`s the section files below in order, so there is one translation unit. |
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
+| `src/os.c` | The only place Linux and macOS differ (apart from the `MAP_JIT` path in `runtime.c`/`pack.c`): epoll/kqueue, `fdatasync`/`F_FULLFSYNC`, `fallocate`, `accept4`. |
 | `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
 | `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
 | `src/types.c` | Local type check (int, bytes, (arr T), records, sums); codegen only uses the field indices and tags it resolves. |
@@ -52,11 +53,12 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
-| `src/backup.c` | `pure backup`: logical full and incremental backups of a database directory (`--db`) or node log (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
+| `src/backup.c` | `pure backup`: logical full and incremental backups, and `import` (an initial load from entries in any order) of a database directory (`--db`) or node log (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
 | `deploy/` | Single-node deployment: systemd units for the server and the backup timer, `install.sh`. |
 | `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, compaction, forward-replay recovery, scrub, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
-| `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
-| `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
+| `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations); lays out the Mach-O image too. |
+| `src/macho.c` | ARM64 macOS Mach-O for `pure build --target macos` (the default on a Mac): load commands, in-tree SHA-256, ad-hoc code signature. |
+| `src/http.c` | `pure serve`: epoll (kqueue on macOS) HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
 | `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. `bench/db/`: the database against Postgres and MySQL on one web-app workload (results in `docs/db.md`). |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
@@ -64,6 +66,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/dogfood.md` | What building the app found missing, ranked, and the Rails-parity roadmap. |
 | `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
+| `docs/macos.md` | Building and running on Apple silicon: what was ported, how it was checked without a Mac, the steps to confirm on the M2. |
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `docs/fuzz.md` | Sanitizers and the in-tree fuzzer (`tests/fuzz.c`): targets, the hash-fixup boundary, findings. |
@@ -82,6 +85,7 @@ make test       # run tests in every examples/*.pure
 make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
+make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
 make db-check      # src/db.c on 1M keys against a reference, with timings
 make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
@@ -93,7 +97,7 @@ make fuzz          # coverage-guided fuzzing under ASan: HTTP, node log, dbstore
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
 
-Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH (for array/datatype proofs and `PURE_SOLVER=check`, which cross-checks every query against Z3). For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. On macOS (arm64 only) the JIT uses `MAP_JIT`; that path is written but not yet built or run on a Mac (see `docs/design.md`).
+Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH (for array/datatype proofs and `PURE_SOLVER=check`, which cross-checks every query against Z3). For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. On macOS (arm64 only) plain `make` builds natively with clang; `sh tests/macos-smoke.sh` is the one-shot confirmation (`docs/macos.md`). From the sandbox, `make macos` checks that the port still compiles and links (zig: download a release tarball from ziglang.org, e.g. 0.14.1, and put `zig` on PATH).
 
 ## Invariants that must hold
 
