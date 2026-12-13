@@ -57,11 +57,16 @@ Every step starts with an empty arena. Before it is reset, the runtime copies wh
 
 Arguments: `sys.flag args "-v"`, `sys.option args "--out" default` (`--out=FILE` or `--out FILE`), `sys.option-int`, `sys.positional args vals` (the arguments that are not options, flags or the values of the options named in `vals`; everything after `--`; a lone `-`). The environment: `sys.env-get env "HOME" default`. Text: `sys.split s c`, `sys.lines` (drops a final newline and `\r`), `sys.words`, `sys.unlines`. Arrays: `sys.where keep` (the indices of nonzero entries), `sys.pick`, `sys.flatten`. Paths: `sys.path dir name`. Splitting and filtering are O(n log n) by prefix sums and binary search, as `bytes.join` is, since there is no array-building fold.
 
+## Maps, sets and sorting
+
+A map is a `db` value: a persistent B+tree from bytes to bytes (`docs/db.md`), built by folding `db-put`, read with `db-get`, walked in key order with `db-nth`/`db-next`, counted with `db-count`. A set is a map whose values are `""`. Sorting anything is by key with `lib/sort.pure`: `sort.order-bytes keys` (or `-ints`, `-ints-desc`) gives the stable permutation, and the caller permutes whatever the keys belong to. `examples/wordfreq.pure` counts words in a map and sorts by count.
+
 ## Examples
 
 ```
 pure run lib/bytes.pure lib/sys.pure examples/wc.pure wc.main [-l] FILES...        # wc: lines, words, bytes
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
+pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE   # the most frequent words
 ```
 
 `wc` matches coreutils' line and byte counts on every file in `src/` and `docs/` and its word counts except where a "word" has no printable ASCII byte (a lone `≠`: coreutils does not count those), reports `wc: FILE: cannot read` with status 1 for a missing file, and counts stdin when no file is named. `tree` lists `/usr/share` (29,728 paths, one listing step per level) in 0.19 s including load and compile, against 0.03 s for `find` (sandbox Xeon; `time (pure run ... tree.main /usr/share | wc -l)`).
