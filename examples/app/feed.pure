@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure
+; load: lib/bytes.pure lib/json.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure
 ; A small social feed served by `pure serve --db DIR --key session=FILE`: signup/login with bearer sessions,
 ; posts, follows and a paginated feed, as a JSON API, plus HTML pages with a signed session cookie and CSRF
 ; tokens (framework/html.pure, framework/session.pure). Written to dogfood Pure; docs/dogfood.md lists what hurt.
@@ -8,6 +8,9 @@
 ;   GET  /users/NAME -> public profile        GET /users/NAME/posts?before=ID&limit=N -> public posts, newest first
 ;   POST /posts (auth, body = text) -> 201    GET /posts/ID       DELETE /posts/ID (auth, author only)
 ;   POST /follow/NAME, DELETE /follow/NAME (auth)                       GET /feed?before=ID&limit=N (auth)
+;   Background jobs (lib/jobs.pure, run by `work` under --tick): a welcome mail per signup, enqueued in the signup's
+;   own transaction and sent through Gmail (framework/mailer.pure: at most once), and an hourly sweep of expired sessions.
+;   Settings come from --config (examples/app/config/*.conf) into the `config` record that `work` takes.
 ;   Bodies are forms or JSON objects (content-type: application/json), e.g. {"name":"ada","password":"..."}.
 ;   HTML: GET / (sign-in forms, or your feed with a post form)   POST /join, /signin (set the cookie)
 ;         POST /new, /signout (cookie session + CSRF token; every non-GET with a cookie needs the token)
@@ -135,7 +138,7 @@
     (if (>= (user-id d name) 0) (err d 409 "name taken")
       (let id (next-id d "#u") (let e (. req entropy r) (let salt (bytes.slice e 0 16)
         (let u (new user id name salt (pw-hash salt pw) (. req now r))
-          (session-reply (db-put (db-put (db-put (db-put d "#u" (be64 id)) (user-key id) (enc-user u)) (name-key name) (be64 id)) (email-key id) email)
+          (session-reply (welcome-later (db-put (db-put (db-put (db-put d "#u" (be64 id)) (user-key id) (enc-user u)) (name-key name) (be64 id)) (email-key id) email) id (. req now r))
             201 id (new-token r) (. req now r))))))))))))))
 (def login ((d db) (r req)) res
   (let id (user-id d (param r "name"))
@@ -276,6 +279,48 @@
                         (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r)))
       (new http.dbout (. res db o) (http.render (. res http o) 0)))))
 
+;
+; ---- background jobs (docs/jobs.md).  The host runs `work` on a timer and after commits, one transaction per step:
+;   pure serve ... examples/app/feed.pure main ... --db DIR --tick work --config examples/app/config/production.conf \
+;     --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
+(rec config (env bytes) (base-url bytes) (welcome-mail int) (sweep-every-ms int)) ; one field per setting, all required
+(rec tick.in (now int) (entropy bytes))
+(sum work-ev (tick (x tick.in)) (gmail.send (st jobs.job) (o gmail.send-out) (x tick.in)))
+(sum work-next (done) (gmail.send (st jobs.job) (call gmail.req)))
+(rec work-out (db db) (wait int) (next work-next))
+(def welcome-kind () 1)
+(def sweep-kind () 2)
+(def welcome-later ((d db) uid now) db (jobs.enqueue d now (welcome-kind) (be64 uid))) ; in the signup's transaction
+; the message is built when the job runs, from the user as stored then and the deployment's base URL
+(def welcome-mail ((d db) uid (c config)) mail
+  (new mail (db-get d (email-key uid) "") (j "Welcome to Feed, " (user-name d uid))
+    (bytes.cat3 "Hello " (user-name d uid) (bytes.cat3 ",\n\nYour account is ready. Sign in at " (. config base-url c) "/\n"))))
+; delete sessions that have expired, at most 1000 per run; a run that stops early resumes from its last key in 1 s
+(def sweep-batch () 1000)
+(def sweep ((d db) (from bytes) now) fan
+  (while t 0 (sweep-batch) f (new fan (db-next d from "") d) (bytes.starts-with (. fan key f) "s/")
+    (let k (. fan key f) (let v (db-get d k "")
+      (new fan (db-next d k "") (if (and (== (len v) 16) (>= now (at64 v 8))) (db-del (. fan db f) k) (. fan db f)))))))
+(def run-sweep ((d db) (jb jobs.job) now (c config)) db
+  (let f (sweep d (if (bytes.starts-with (. jobs.job args jb) "s/") (. jobs.job args jb) "s/") now)
+    (if (bytes.starts-with (. fan key f) "s/") (jobs.again-with (. fan db f) jb (+ now 1000) (. fan key f))
+      (jobs.again-with (. fan db f) jb (+ now (max 1000 (. config sweep-every-ms c))) ""))))
+(def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
+(def mail-step ((jb jobs.job) (g mailer.go)) work-out
+  (case mailer.go g (send (q d) (new work-out d 0 (make work-next gmail.send jb q))) (skip (d) (finished d))))
+(def perform ((d db) (jb jobs.job) now (c config)) work-out
+  (let k (. jobs.job kind jb)
+    (if (== k (welcome-kind))
+      (if (. config welcome-mail c) (mail-step jb (mailer.send d jb (welcome-mail d (at64 (. jobs.job args jb) 0) c))) (finished (jobs.done d jb)))
+    (if (== k (sweep-kind)) (finished (run-sweep d jb now c))
+    (if (== k (mailer.kind)) (mail-step jb (mailer.start d jb))
+      (finished (jobs.fail d jb))))))) ; a kind this version does not know: kept in the dead set
+(def work ((d db) (ev work-ev) (c config)) work-out
+  (case work-ev ev
+    (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (sweep-kind) "")
+      (case jobs.picked (jobs.pick d0 now (mailer.lease)) (idle (w) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
+    (gmail.send (jb o x) (finished (mailer.after d jb o (. tick.in now x))))))
+
 ; ---- tests: each is a sequence of requests through handle, threading the database by hand
 (def ent (s) bytes (bytes 32 i (+ (* s 7) i)))                     ; the entropy a request with seed s carries
 (def tok (s) bytes (bytes.hex (bytes.slice (ent s) 16 32)))               ; so the token a signup or login with seed s issues
@@ -387,6 +432,34 @@
   (and (== (st r) 401) (has r "wrong name or password"))))
 (test app-web-escapes-names-and-urls (let d (post-as (web-world) 1 "a & b \"<i>\"" 7000) (let r (visit (after (visit d "POST" "/follow/ada" "" (with-token (dee) (page-token (visit d "GET" "/" "" (dee))) 7001))) "GET" "/" "" (with-token (dee) "" 7002))
   (and (has r "a &amp; b &quot;&lt;i&gt;&quot;") (has r "<a href=\"/users/ada\">ada</a>")))))
+
+; background jobs: each tick is a call of `work`, outcomes are values, so a test walks a job through its life
+(def cfg () config (new config "test" "https://feed.test" 1 3600000))
+(def cfg-quiet () config (new config "test" "https://feed.test" 0 3600000))
+(def tick-at ((d db) now (c config)) work-out (work d (make work-ev tick (new tick.in now (ent 0))) c))
+(def wdb ((o work-out)) db (. work-out db o))
+(def calls ((o work-out)) (case work-next (. work-out next o) (done () 0) (gmail.send (jb q) 1)))
+(def outcome ((o work-out) (out gmail.send-out) now) work-out ; the runtime made the call; this is what Gmail answered
+  (case work-next (. work-out next o) (done () o) (gmail.send (jb q) (work (wdb o) (make work-ev gmail.send jb out (new tick.in now (ent 0))) (cfg)))))
+(def drain ((d db) now (c config)) db (for i 0 6 dd d (wdb (tick-at dd now c))))
+(def sessions ((d db)) (- (db-rank d "s0") (db-rank d "s/")))
+(test app-signup-enqueues-welcome (and (== (jobs.queued (signup-as (db-empty) "ada" 1)) 1)
+  (== (jobs.queued (after (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5))) 0))) ; a failed signup enqueues nothing
+(test app-welcome-mail (case work-next (. work-out next (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg))) (done () 0)
+  (gmail.send (jb q) (and (== (. jobs.job kind jb) (welcome-kind))
+    (bytes.contains (. gmail.req body q) (codec.b64url (gmail.message "ada@example.com" "Welcome to Feed, ada" "Hello ada,\n\nYour account is ready. Sign in at https://feed.test/\n")))))))
+(test app-welcome-sent-once (let o (outcome (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg)) (make gmail.send-out sent "m1") 2100)
+  (let d (wdb o) (and (and (not (calls o)) (== (jobs.queued d) 1)) ; only the session sweep is left
+    (and (not (calls (tick-at d 2200 (cfg)))) (not (calls (tick-at (wdb (tick-at d 2200 (cfg))) 99999999 (cfg)))))))))
+(test app-welcome-maybe-sent-never-resent (let d (wdb (outcome (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg)) (make gmail.send-out maybe-sent 2 0) 2100))
+  (and (== (jobs.dead d) 1) (not (calls (tick-at (wdb (tick-at d 2200 (cfg))) 99999999 (cfg)))))))
+(test app-welcome-rate-limited-retried (let d (wdb (outcome (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg)) (make gmail.send-out rate-limited) 2100))
+  (and (not (calls (tick-at d 2200 (cfg)))) (calls (tick-at (wdb (tick-at d 2200 (cfg))) 9000 (cfg)))))) ; the 2200 tick runs the sweep
+(test app-welcome-lease-lost-not-resent ; the process died mid-call: the job comes back interrupted and is not sent again
+  (let d (wdb (tick-at (wdb (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg))) 2000 (cfg))) ; the welcome call, then the sweep
+    (and (not (calls (tick-at d (+ 2001 (mailer.lease)) (cfg)))) (== (jobs.dead (wdb (tick-at d (+ 2001 (mailer.lease)) (cfg)))) 1))))
+(test app-welcome-mail-off (let d (drain (signup-as (db-empty) "ada" 1) 2000 (cfg-quiet)) (and (== (jobs.queued d) 1) (== (jobs.dead d) 0))))
+(test app-sweep-expired-sessions (and (== (sessions (drain (world) 5000 (cfg-quiet))) 3) (== (sessions (drain (world) (+ 1000 (ttl)) (cfg-quiet))) 0)))
 
 ; ---- proofs
 ; sessions: a stored session names its user until it expires; deleting it (logout) ends it; other tokens are unaffected
