@@ -152,6 +152,50 @@ Every POST increments one counter key, so with 4 workers almost every write conf
 - **Large transactions** cost about 2.7 µs per written key on the sandbox (12,600 puts of 150-byte values per commit: 1.1 µs in puts, 1.4 µs in the commit, mostly BLAKE3 over the record and the diff). Before this change it was 4.1 µs: hashing now runs four BLAKE3 chunks per vector (SSE2/NEON, 650 to 1,280 MB/s), a put that neither splits nor changes a node's first or last key copies the node's bytes instead of rebuilding it, and the commit record comes straight from the diff walk. Each put in a transaction still copies a root-to-leaf path; in-place update of nodes the transaction owns is the next step.
 - A worker that crashes while holding the commit lock (a bug in C, not a handler trap) leaves the shared state inconsistent; the server should then restart all workers, which recover from the file.
 
+## Against Postgres and MySQL
+
+`bench/db/` (see its README) runs one social-app workload three ways: users, sessions, posts, follows and feeds, with point reads, a unique secondary key, newest-first prefix scans, a fan-in feed (k-way merge in Pure, a join with `order by ... limit 20` in SQL) and multi-key write transactions. Every engine gets the same data from the same generator and gives byte-identical answers (`dbload check`: one digest over 3,000 operations of every kind). The SQL engines get every advantage that is fair: one round trip per operation (single statements and stored procedures), Unix sockets where Pure pays for HTTP over TCP, 4 GB buffer pools, `vacuum analyze`, and a 20 s warm-up. Durability is equal: Postgres `fsync` and `synchronous_commit` on, InnoDB `flush_log_at_trx_commit=1` (binlog off), Pure `--db` (fdatasync per acknowledged commit, group commit).
+
+Setup: sandbox Xeon (4 vCPUs, KVM, 15 GB RAM, virtual disk where `fdatasync` takes about 50 µs, where EBS gp3 takes 0.5 to 1 ms), Postgres 16.16, MySQL 8.0.46, Pure at PR 32 with `--workers 3`. Servers on CPUs 0-2, load generator on CPU 3. 1,000,000 users, 10M posts, 20M follows: 63.6M keys in Pure, 4.45 GB in Postgres. `U=1000000 SECS=20 bench/db/run.sh`, then `MEM=2G bench/db/bigdata.sh`. One run each; the sandbox varies by up to 1.7x between runs.
+
+**Mixes** (ops/s, p50 and p99 latency in µs; `read` is 90% reads, `write` 50% writes):
+
+| mix, connections | Pure | Postgres | MySQL | Postgres, no fsync | MySQL, no fsync |
+|---|---:|---:|---:|---:|---:|
+| read, 16 | **35,600** (379 / 1,634) | 20,900 (509 / 3,841) | 7,700 (706 / 16,471) | 21,500 | 9,300 |
+| write, 16 | 15,000 (786 / 3,142) | **15,700** (747 / 4,445) | 5,700 (1,956 / 13,787) | 19,400 | 8,600 |
+| read, 1 | **6,200** (55 / 1,510) | 5,900 (65 / 725) | 2,400 (170 / 1,869) | 6,400 | 2,900 |
+| write, 1 | **6,700** (137 / 567) | 5,100 (134 / 749) | 1,700 (362 / 3,145) | 7,100 | 3,300 |
+
+The same Pure mixes before PR 32 (compaction pausing writes for up to 18 s, no log preallocation): read 16 at 41,000/s (p99 1.1 ms), write 16 at 15,900/s. A rerun after PR 32 that overlapped a 34 s background compaction: read 16 at 19,700/s with p99 5.2 ms, write 16 at 11,500/s.
+
+**One operation on one connection** (p50 µs; this is mostly round-trip time below 60 µs):
+
+| | auth | user | email | posts | feed | post | follow | login |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pure | 39 | 38 | 36 | 65 | **137** | 132 | 178 | 116 |
+| Postgres | 56 | 48 | 47 | 66 | 634 | 139 | 255 | 134 |
+
+The feed is where the shapes differ most: Postgres fetches every post of every followee (about 200 rows) and sorts them, while the merge reads 20 index keys and 20 bodies.
+
+**Load, size and recovery:**
+
+| | Pure | Postgres | MySQL |
+|---|---:|---:|---:|
+| initial load | 274 s (HTTP, 200 users per transaction; 398 s before PR 32) | 66 s (`COPY`, then indexes) | 121 s (`LOAD DATA`, then indexes) |
+| on disk | 6.2 GB after compaction; 23 GB at the end of the load, before compaction caught up | 4.45 GB, plus up to 8 GB of WAL | 3.5 GB data and indexes, plus 2 GB redo |
+| `kill -9` during the write mix, to the first answer | **3.0 s** (153,566 commits replayed) | 12.0 s (9 s of redo) | 14.8 s |
+
+**Bigger than RAM** (each server in a 2 GB memory cgroup that also charges page cache, buffer pools 512 MB): every engine becomes bound by the sandbox's random reads. read 16: Pure 1,130/s, Postgres 37/s, MySQL 270/s; write 16: Pure 530/s, Postgres 260/s, MySQL 1,250/s. One run, with p99s of 50 ms to 3 s; treat these as orders of magnitude.
+
+What this says. With durable commits on both sides, Pure serves the read-heavy mix at 1.7x Postgres and 4.6x MySQL and with lower tails, wins every single-connection operation, and recovers from a crash 4x faster. It does not yet win the write-heavy mix at 16 connections (0.96x Postgres), and it loses clearly on bulk load (4x slower), on space (1.4x Postgres, 1.8x InnoDB, and 3.7x the compacted size transiently during a load), and on throughput while a background compaction runs. Those are the open items:
+
+- **Compaction competes with serving.** A forked copy of a 10 GB file takes 34 to 63 s of one CPU and the page cache; on 3 server CPUs that halved read throughput and quadrupled p99. It needs a lower priority, a rate limit, or a cheaper incremental form.
+- **Space.** 63.6M keys for what SQL stores as 31M rows plus indexes: every index entry is a full key with its own slot. Prefix compression within a node and merging small values into the leaf would close most of the gap to InnoDB.
+- **Bulk load.** 4.3 µs per key end to end, against 2.7 µs in the engine; the rest is the handler building keys byte by byte and the HTTP path. A sorted bottom-up import (as `pure backup restore` does) is the natural fast path for an initial load.
+- **Write-heavy concurrency.** Writes are serial under one lock with 3 workers; Postgres overlaps its writers' work and only serializes the WAL flush.
+- Every Pure number is through `pure serve`'s HTTP path, which Postgres and MySQL do not pay; an application on Postgres pays for its own HTTP server on top of the numbers above.
+
 ## Tests from a fixed state
 
 There are two ways to give a test its start state, and the second is what read sets are for.
