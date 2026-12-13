@@ -85,7 +85,10 @@ pure backup verify FILE...                                     # each file on it
 pure backup restore FILE... [-o NEWDBDIR | --fixture NEWLOGFILE]   # a chain, oldest first
 pure backup restore -d DIR [--to SEQ] [-o NEWDBDIR | --fixture NEWLOGFILE]   # the chain ending at the newest backup <= SEQ
 pure backup list DIR
+pure backup import (FILE | -)... -o NEWDBDIR                   # an initial load: entries in any order
 ```
+
+`import` is the counterpart of `COPY`: it takes entries in any order from files or standard input, laid out as a TXN record's payload without tombstones (`[len][key][len][value]`, 8-byte little-endian lengths, each block zero-padded to 8 bytes), sorts them (a radix sort on the first 8 key bytes, then the ties by key), refuses a key given twice and any malformed entry, and writes a new database directory at commit 1 with compaction's bottom-up builder, nodes 30/32 full, straight into the file without passing through the heap. `bench/db`'s 63M keys load in 27 s (`docs/db.md`, Against Postgres and MySQL).
 
 With `-d`, files are named `SEQ.full.pbk` and `SEQ.inc.pbk` (`SEQ` is the commit, 20 digits). Each export is an incremental on the newest file in the directory unless `K - 1` incrementals already follow the last full (`--full-every K`), the directory is empty, or the base's commit is gone from the log (then it is a full, with a warning). An export when the newest backup already holds the current commit does nothing. `--keep-fulls K` deletes, after writing a full, every file older than the `K`-th newest full, so `K` complete chains remain. A restore with `-d` follows each incremental's base link in its header back to a full, so a stray file cannot join a chain. `restore` without an output verifies the chain completely (merge and state check) and writes nothing. `-o DIR` writes a new database directory: one checkpoint carrying the backup's commit number, so the server continues the sequence (`pure serve --db DIR`). `--fixture FILE` writes a node log instead, which a test names with `(fixture name "FILE")`: a production backup becomes a test's start state, with read-set selection (`docs/db.md`). Neither overwrites an existing database.
 
@@ -161,16 +164,24 @@ Because the log is append-only and recovers to its last complete commit, a crash
 
 `pure serve ... --health PATH` answers a `GET` of exactly `PATH` itself, before the program sees it, with 200 and `ok pid P requests N commit C durable D keys K` from whichever worker took the connection: its event loop runs and it could pin the current version. The path is opt-in, so a program's routes stay its own unless the operator reserves one; the unit reserves `/healthz` for the load balancer's target-group check. Backup freshness is checked separately, from the newest file in `backups/` (`pure backup list`), so a backup problem raises an alert without taking the only node out of service.
 
-## Shipping backups to object storage (designed, not built)
+## Shipping backups to object storage
 
-Backups leave the machine through S3, with the in-tree client that the external-contracts work will provide (no AWS CLI on the node).
+Backups leave the machine through S3 with the runtime's own HTTPS client and SigV4 signer (`src/client.c`, `src/tls.c`, `src/sign.c`; no AWS CLI on the node):
 
-- Files are immutable once renamed, so shipping is upload-only: after each export, upload every file in `backups/` that the bucket lacks, oldest first, so a base always arrives before the incrementals on top of it. Object key: `PREFIX/SEQ.kind.pbk`, the same name.
-- Each upload carries the file's SHA-256 as the S3 checksum, so S3 rejects a damaged transfer; the BLAKE3 checks inside the file are verified again on every restore.
-- The bucket has versioning and Object Lock in compliance mode for the retention period, so neither a bug nor a stolen credential on the node can delete or overwrite backups. The node's instance role may only `PutObject` under its prefix; restore uses a different role.
-- Lifecycle: fulls and incrementals move to a colder class after 30 days and expire after the retention period, chain by chain (an incremental is useless without its full).
-- Restore on a fresh node: download the chain (`list` the prefix, follow base links from the newest file), `pure backup restore`, start the service.
-- A periodic drill restores the newest chain on a scratch machine without `-o` (full verification) and records the restored state and key count next to the live server's.
+```
+pure backup ship DIR https://BUCKET.s3.REGION.amazonaws.com/PREFIX [--ca FILE]
+pure backup fetch https://BUCKET.s3.REGION.amazonaws.com/PREFIX DIR [--ca FILE]    # then: pure backup restore -d DIR -o NEWDB
+```
+
+- Files are immutable once renamed, so shipping is upload-only: `ship` lists the prefix (ListObjectsV2, every page) and uploads every file in `DIR` that the bucket lacks, oldest first, so a base always arrives before the incrementals on top of it, and it stops at the first failure for the same reason. Object key: `PREFIX/SEQ.kind.pbk`, the same name. Running it again uploads nothing.
+- Each upload carries the file's SHA-256 as `x-amz-checksum-sha256`, so S3 refuses a damaged transfer; the BLAKE3 checks inside the file are verified again on every restore.
+- Every call here is idempotent (a PUT of the same immutable bytes, a GET, a list), so failures and 5xx/429 answers are retried up to five times with backoff.
+- Keys: the EC2 instance role through IMDSv2 (temporary keys, refreshed before they expire), or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. The region comes from the host name or `AWS_REGION`.
+- `deploy/pure-backup-ship.service` runs `ship` after every successful backup (`OnSuccess=` on `pure-backup.service`, which itself keeps `PrivateNetwork=yes`) when `/etc/pure/backup.env` sets `PURE_BACKUP_URL`.
+- `fetch` downloads every object under the prefix that `DIR` lacks (written to `NAME.part`, then renamed), so a fresh node gets the chain and restores it with `restore -d DIR`.
+- Checked by `tests/services.sh` against the HTTPS S3 stand-in (`tests/fakes.py`, which verifies each SigV4 signature with botocore and each checksum): ship, ship again (nothing uploaded), fetch, a paged listing, keys from a stand-in instance-metadata service, and a restore from the fetched copy. Not yet run against AWS itself.
+
+Still to set up on the AWS side, as designed: a bucket with versioning and Object Lock in compliance mode for the retention period, so neither a bug nor a stolen credential on the node can delete or overwrite backups; an instance role that may only `PutObject` and `ListBucket` under its prefix (restore uses a different role); lifecycle rules that move fulls and incrementals to a colder class after 30 days and expire them chain by chain; and a periodic drill that fetches and restores the newest chain on a scratch machine. Files over 5 GB need multipart upload, which is not built (1M keys is 35.6 MB).
 
 ## Limits and next steps
 

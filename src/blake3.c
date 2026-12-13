@@ -53,10 +53,10 @@ static void b3_chunks4(const u8 *p, u64 chunk, u32 cv[4][8]) {
         b3v m[16], t[16]; /* load four words of each chunk as a vector, then transpose 4x4 (the targets are little-endian) */
         for (int j = 0; j < 4; j++) for (int q = 0; q < 4; q++) memcpy(&t[4 * q + j], p + 1024 * j + 64 * k + 16 * q, 16);
         for (int q = 0; q < 4; q++) { b3v a = t[4 * q], b = t[4 * q + 1], c = t[4 * q + 2], d = t[4 * q + 3];
-            b3v ab0 = __builtin_shuffle(a, b, (b3v){ 0, 4, 1, 5 }), ab1 = __builtin_shuffle(a, b, (b3v){ 2, 6, 3, 7 });
-            b3v cd0 = __builtin_shuffle(c, d, (b3v){ 0, 4, 1, 5 }), cd1 = __builtin_shuffle(c, d, (b3v){ 2, 6, 3, 7 });
-            m[4 * q] = __builtin_shuffle(ab0, cd0, (b3v){ 0, 1, 4, 5 }); m[4 * q + 1] = __builtin_shuffle(ab0, cd0, (b3v){ 2, 3, 6, 7 });
-            m[4 * q + 2] = __builtin_shuffle(ab1, cd1, (b3v){ 0, 1, 4, 5 }); m[4 * q + 3] = __builtin_shuffle(ab1, cd1, (b3v){ 2, 3, 6, 7 }); }
+            b3v ab0 = __builtin_shufflevector(a, b, 0, 4, 1, 5), ab1 = __builtin_shufflevector(a, b, 2, 6, 3, 7);
+            b3v cd0 = __builtin_shufflevector(c, d, 0, 4, 1, 5), cd1 = __builtin_shufflevector(c, d, 2, 6, 3, 7);
+            m[4 * q] = __builtin_shufflevector(ab0, cd0, 0, 1, 4, 5); m[4 * q + 1] = __builtin_shufflevector(ab0, cd0, 2, 3, 6, 7);
+            m[4 * q + 2] = __builtin_shufflevector(ab1, cd1, 0, 1, 4, 5); m[4 * q + 3] = __builtin_shufflevector(ab1, cd1, 2, 3, 6, 7); }
         u32 f = (k == 0 ? B3_CHUNK_START : 0) | (k == 15 ? B3_CHUNK_END : 0);
         b3v s[16] = { h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[0] - h[0] + B3_IV[0], h[0] - h[0] + B3_IV[1], h[0] - h[0] + B3_IV[2], h[0] - h[0] + B3_IV[3], lo, hi, (b3v){ 64, 64, 64, 64 }, (b3v){ f, f, f, f } };
         for (int r = 0; r < 7; r++) { const u8 *q = B3_SCHED[r];

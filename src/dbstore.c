@@ -41,7 +41,12 @@
  * commit computed on an older generation reruns.  The old range is unmapped (freeing the old file's
  * blocks) once no version from before the switch is pinned or held. */
 #include <pthread.h>
+#include <sched.h>
 #include <sys/file.h>
+#include <sys/resource.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #define DBS_MAGIC 0x3230424445525550ULL /* "PUREDB02" */
 #define DBS_RECM 0x3143455245525550ULL  /* "PUREREC1" */
 #define DBS_SUPM 0x3150555345525550ULL  /* "PURESUP1" */
@@ -68,10 +73,26 @@ typedef struct {
 typedef struct { i64 root; u64 seq, tok; } DbSnap; /* tok changes with every commit and every compaction: a result computed at tok commits only while it is current */
 static DbShared *dbs; static DbFile dbsf; static int dbs_w, dbs_file, dbs_shared; static Buf dbs_tx, dbs_em;
 static u8 *dbs_slot[2]; static u64 dbs_slotn, dbs_mygen, dbs_mydrop; static char dbs_dir[4096];
-static u64 dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
+static double dbs_compact_ratio = 2; static u64 dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
+/* a compaction child paces its writes: dirty pages are written back in 8 MB steps and it waits for the step
+ * before, so it never builds the backlog that the serving fdatasyncs would wait behind (a device flush
+ * writes back everything), and it keeps under PURE_DB_COMPACT_MBPS (default 64; 0 = no limit) unless the file
+ * has grown past (ratio + 1) times its live size meanwhile, when finishing matters more */
+static int dbs_pace_on; static u64 dbs_pace_w, dbs_pace_p, dbs_pace_mbps; static double dbs_pace_t0;
+static void dbs_pace(int fd, u64 end) {
+    if (end < dbs_pace_w + (8UL << 20)) return;
+#ifdef __linux__
+    sync_file_range(fd, dbs_pace_w, end - dbs_pace_w, SYNC_FILE_RANGE_WRITE);
+    if (dbs_pace_w > dbs_pace_p) sync_file_range(fd, dbs_pace_p, dbs_pace_w - dbs_pace_p, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+#endif
+    dbs_pace_p = dbs_pace_w; dbs_pace_w = end;
+    double t = now(), chunk = (end - dbs_pace_p) / (dbs_pace_mbps * 1048576.0);
+    if (!dbs_pace_mbps || __atomic_load_n(&dbs->end, __ATOMIC_RELAXED) > (dbs_compact_ratio + 1) * dbs->live + dbs_compact_min) { dbs_pace_t0 = t; return; }
+    dbs_pace_t0 = (dbs_pace_t0 > t ? dbs_pace_t0 : t) + chunk; if (dbs_pace_t0 > t) usleep((useconds_t)((dbs_pace_t0 - t) * 1e6));
+}
 static u64 dbs_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (u64)t.tv_sec * 1000000000ULL + t.tv_nsec; }
 static void dbs_pwrite_fd(int fd, const void *p, size_t n, u64 off) { const u8 *q = p; while (n) { ssize_t w = pwrite(fd, q, n, off); if (w <= 0) die("database write failed"); q += w; n -= w; off += w; } }
-static void dbs_fsync(void) { double t0 = now(); if (fdatasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; }
+static void dbs_fsync(void) { double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; }
 static void dbs_path(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", dbs_dir, name); }
 static void dbs_syncdir(void) { int d = open(dbs_dir, O_RDONLY); if (d >= 0) { fsync(d); close(d); } }
 /* finish the record that starts at the beginning of b (header space reserved) and append it to l */
@@ -79,12 +100,12 @@ static u64 dbs_append_to(DbLog *l, Buf *b, int kind, u64 seq, u64 aux, u64 time)
     while (b->n & 7) bput(b, "", 1);
     DbRec *r = (DbRec *)b->p; r->magic = DBS_RECM; r->kind = kind; r->pad = 0; r->len = b->n - sizeof *r; r->seq = seq; r->time = time; r->aux = aux; r->prev = l->prev;
     r->hash = hbytes((u8 *)r + 16, b->n - 16); u64 at = l->end; dbs_pwrite_fd(l->fd, b->p, b->n, at);
-    l->end += b->n; l->prev = r->hash; return at;
+    l->end += b->n; l->prev = r->hash; if (dbs_pace_on) dbs_pace(l->fd, l->end); return at;
 }
 /* the log is extended ahead of its end in 64 MB steps, so an append writes inside the file and its fdatasync
  * need not commit a size change (75 -> 42 us per sync on the sandbox's ext4); recovery stops at the zeros */
 static void dbs_prealloc(u64 need) { if (need <= dbs->alloc) return; u64 a = (need + (64UL << 20)) & ~((1UL << 20) - 1);
-    if (!fallocate(dbsf.fd, 0, dbs->alloc, a - dbs->alloc)) dbs->alloc = a; else dbs->alloc = ~0ULL; /* no fallocate here: plain appends */ }
+    if (!os_prealloc(dbsf.fd, dbs->alloc, a - dbs->alloc)) dbs->alloc = a; else dbs->alloc = ~0ULL; /* no fallocate here: plain appends */ }
 static u64 dbs_append(Buf *b, int kind, u64 seq, u64 aux) { dbs_prealloc(dbs->end + b->n + 8); DbLog l = { dbsf.fd, dbs->end, dbs->prev }; u64 at = dbs_append_to(&l, b, kind, seq, aux, dbs_now()); dbs->prev = l.prev; __atomic_store_n(&dbs->end, l.end, __ATOMIC_RELEASE); return at; } /* a compaction reads up to end without the lock */
 static void dbs_super(int fd, u64 seq, u64 ckpt, u64 n, u64 live) { DbSuper s = { { 0, 0 }, DBS_SUPM, seq, ckpt, n, { live, 0 } }; /* live: the size of the last compacted file */ s.hash = hbytes((u8 *)&s + 16, sizeof s - 16); dbs_pwrite_fd(fd, &s, sizeof s, 1024 + 64 * (n % 2)); }
 /* the record at off of the mapping at map if it is complete, intact and follows prev */
@@ -114,11 +135,16 @@ static u64 em_blob(Em *m, i64 b) {
     size_t n = 8 + *(i64 *)b; em_room(m, n); u64 off = m->l->end + m->b->n; bput(m->b, (void *)b, n); while (m->b->n & 7) bput(m->b, "", 1);
     if (counted) *hd = (*hd & 0xffff) | off << 16; return off;
 }
+/* an empty value is written as no block at all: it points at the zero word in front of its own key, which reads
+ * as a block of length 0 (a file node is immutable and uncounted, so nothing ever writes that word).  At 1M users
+ * of bench/db, 40M of the 63.6M values are empty. */
+static void em_empty(DN *y, u64 off, u64 *c) { if (y->leaf) for (int i = 0; i < y->n; i++) if (!c[i]) c[i] = off + y->e[3 * i + 1] - 8; }
 static u64 em_node(Em *m, DN *x) {
     if (em_in(m, x)) return (u8 *)x - m->map;
     u64 *hd = (u64 *)x - 1; int ours = m->reuse && db_ours(x); if (ours && *hd >> 16) return *hd >> 16;
-    u64 c[DB_B]; for (int i = 0; i < x->n; i++) c[i] = x->leaf ? em_blob(m, DV(x, i)) : em_node(m, (DN *)DV(x, i));
+    u64 c[DB_B]; for (int i = 0; i < x->n; i++) c[i] = x->leaf ? (*(i64 *)DV(x, i) ? em_blob(m, DV(x, i)) : 0) : em_node(m, (DN *)DV(x, i));
     em_room(m, x->size); u64 off = m->l->end + m->b->n; size_t at = m->b->n; bput(m->b, x, x->size); DN *y = (DN *)(m->b->p + at); y->rc = 0;
+    em_empty(y, off, c);
     for (int i = 0; i < x->n; i++) *DVP(y, i) = c[i] - (off + ((u8 *)DVP(y, i) - (u8 *)y));
     if (ours) *hd = (*hd & 0xffff) | off << 16; return off;
 }
@@ -177,6 +203,7 @@ static u64 cb_node(int leaf, int n, i64 *k, u64 *off, i64 *cnt, i64 *total) {
     i64 e[2 * DB_B], c = 0; for (int i = 0; i < n; i++) { e[2 * i] = k[i]; e[2 * i + 1] = 0; c += leaf ? 1 : cnt[i]; }
     u64 mark = arena_ctl[0]; DN *x = dn_new(leaf, n, e, c); em_room(cbm, x->size);
     u64 o = cbm->l->end + cbm->b->n; size_t at = cbm->b->n; bput(cbm->b, x, x->size); DN *y = (DN *)(cbm->b->p + at); y->rc = 0;
+    if (leaf) em_empty(y, o, off);
     for (int i = 0; i < n; i++) *DVP(y, i) = off[i] - (o + ((u8 *)DVP(y, i) - (u8 *)y));
     arena_ctl[0] = mark; *total = c; return o;
 }
@@ -196,6 +223,19 @@ static u64 cb_finish(void) {
         l->emitted++; }
     cbn = 0; return 0;
 }
+/* ---- a new database directory holding one checkpoint of n sorted entries (kv: key and value blocks) at
+ * commit seq: compaction's bottom-up builder writing straight into the file, so nothing passes through the
+ * heap (pure backup import) */
+static void dbs_build(const char *dir, u64 seq, const i64 *kv, u64 n) {
+    char p[4200]; mkdir(dir, 0755); snprintf(p, sizeof p, "%s/data", dir);
+    int fd = open(p, O_RDWR | O_CREAT | O_EXCL, 0644); if (fd < 0) die("cannot create %s: import writes a new database", p);
+    u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(fd, h, DBS_HDR, 0);
+    DbLog l = { fd, DBS_HDR, { 0, 0 } }; Buf b = { 0 }; Em m = { &l, &b, seq, 0, 0, 0 }; cbm = &m; em_start(&m);
+    for (u64 i = 0; i < n; i++) cb_push(0, kv[2 * i], *(i64 *)kv[2 * i + 1] ? em_blob(&m, kv[2 * i + 1]) : 0, 1);
+    u64 ro = cb_finish(), at = dbs_append_to(&l, &b, REC_CKPT, seq, ro, dbs_now());
+    if (os_datasync(fd)) die("import fdatasync failed"); dbs_super(fd, seq, at, 1, l.end); if (os_datasync(fd)) die("import fdatasync failed");
+    close(fd); free(b.p); int d = open(dir, O_RDONLY); if (d >= 0) { fsync(d); close(d); }
+}
 /* ---- compaction: rebuild the (fully checkpointed) current tree into data.new with full nodes, then catch
  * up: copy the TXN records appended since, replay them, checkpoint, and repeat while the tail is long, so
  * the switch under the lock only has a short tail left.  In a forked child the replay uses a private heap
@@ -206,9 +246,9 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
     u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(fd, h, DBS_HDR, 0);
     DbLog l = { fd, DBS_HDR, { 0, 0 } }; Buf b = { 0 }; Em m = { &l, &b, seq, 0, 0, 0 }; cbm = &m; em_start(&m);
     DbIt it; it_init(&it, root);
-    for (; it.h; it_next(&it)) { DN *x = it.n[it.h - 1]; int i = it.i[it.h - 1]; cb_push(0, DK(x, i), em_blob(&m, DV(x, i)), 1); }
+    for (; it.h; it_next(&it)) { DN *x = it.n[it.h - 1]; int i = it.i[it.h - 1]; cb_push(0, DK(x, i), *(i64 *)DV(x, i) ? em_blob(&m, DV(x, i)) : 0, 1); }
     u64 ro = cb_finish(); u64 at = dbs_append_to(&l, &b, REC_CKPT, seq, ro, dbs_now());
-    if (fdatasync(fd)) die("compaction fdatasync failed"); dbs_super(fd, seq, at, 1, l.end); if (fdatasync(fd)) die("compaction fdatasync failed");
+    if (os_datasync(fd)) die("compaction fdatasync failed"); dbs_super(fd, seq, at, 1, l.end); if (os_datasync(fd)) die("compaction fdatasync failed");
     u64 live = l.end, from = dbs->c_from, nops = 0; Buf w = { 0 };
     if (forked) { heap_base = NULL; heap_size = 1UL << 36; memset(&heap_local, 0, sizeof heap_local); hs = &heap_local; heap_map(0); }
     u64 nmn = dbs_slotn; u8 *nm = MAP_FAILED; for (; nmn >= 2 * l.end + (1UL << 30) && (nm = mmap(NULL, nmn, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED; nmn >>= 1) {}
@@ -223,7 +263,7 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
             Em c = { &l, &b, seq, 1, nm, nmn }; u64 r2; em_tree(&c, t, &r2); db_release(t); t = r2 ? (i64)(nm + r2) : 0; ro = r2; since = 0; }
     }
     if (since) { Em c = { &l, &b, seq, 1, nm, nmn }; u64 r2; em_tree(&c, t, &r2); db_release(t); ro = r2; }
-    if (fdatasync(fd)) die("compaction fdatasync failed"); munmap(nm, nmn); close(fd); free(b.p); free(w.p);
+    if (os_datasync(fd)) die("compaction fdatasync failed"); munmap(nm, nmn); close(fd); free(b.p); free(w.p);
     dbs->c_from = from; dbs->c_seq = seq; dbs->c_root = ro; dbs->c_end = l.end; dbs->c_prev = l.prev; dbs->c_live = live; dbs->c_secs = now() - t0;
     __atomic_store_n(&dbs->cstate, 2, __ATOMIC_RELEASE);
 }
@@ -233,6 +273,14 @@ static void dbs_compact_start(void) {
     pid_t p = fork(); if (p < 0) { dbs->cstate = 0; return; }
     if (!p) { if (fork()) _exit(0); /* the grandchild is adopted by init: nobody has to reap it */
         for (int fd = 3; fd < 4096; fd++) if (fd != dbsf.fd) close(fd);
+        /* the copy is background work: it runs only on CPU time and disk time the workers leave idle */
+        if (!getenv("PURE_DB_COMPACT_FG")) {
+#ifdef __linux__
+        struct sched_param sp = { 0 }; sched_setscheduler(0, SCHED_IDLE, &sp); syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+#elif defined(__APPLE__)
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
+#endif
+        setpriority(PRIO_PROCESS, 0, 19); dbs_pace_on = 1; } dbs_pace_t0 = now(); const char *e = getenv("PURE_DB_COMPACT_MBPS"); dbs_pace_mbps = e ? atof(e) : 64;
         dbs_compact_write(root, dbs->c_seq, 1); _exit(0); }
     waitpid(p, 0, 0);
 }
@@ -248,7 +296,7 @@ static void dbs_switch(void) {
         off += n; }
     free(w.p);
     if (seq != dbs->seq) die("compaction: replayed to commit %llu, not %llu", (unsigned long long)seq, (unsigned long long)dbs->seq);
-    if (fdatasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
+    if (os_datasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
     if (flock(fd, LOCK_EX | LOCK_NB)) die("cannot lock the compacted database");
     close(dbsf.fd); dbsf.fd = fd; dbsf.map = b; dbs_mygen = g;
     dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->live = dbs->c_live; dbs->compactions++;
@@ -297,17 +345,18 @@ static u64 dbs_commit(i64 start, i64 nd) {
     dbs_publish(db_keep(nd), seq); dbs->commits++;
     __atomic_store_n(&dbs->written, seq, __ATOMIC_RELEASE);
     if (dbs_file && (dbs->since > dbs_ckpt_bytes || hs->used > dbs_ckpt_heap)) { dbs_checkpoint();
-        if (!dbs->cstate && dbs->drop_gen == dbs->gen && dbs->end > 2 * dbs->live + dbs_compact_min) dbs_compact_start(); }
+        if (!dbs->cstate && dbs->drop_gen == dbs->gen && dbs->end > dbs_compact_ratio * dbs->live + dbs_compact_min) dbs_compact_start(); }
     return seq;
 }
 /* wait until every commit up to need is on disk: whoever takes the sync lock first syncs for everyone
- * whose record was already appended (group commit) */
+ * whose record was already appended (group commit).  need itself may be above `written`: a version is
+ * published (and can be read) just before written moves, but its record was appended before either. */
 static void dbs_sync(u64 need) {
     if (!dbs_file || __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) >= need) return;
     pthread_mutex_lock(&dbs->synclock);
     if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE);
         dbs_maps(__atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE)); /* a record up to t in a newer file implies that file's generation is visible; older records were synced by the switch */
-        double t0 = now(); if (fdatasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t, __ATOMIC_RELEASE); }
+        double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&dbs->synclock);
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked
@@ -335,7 +384,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     pthread_mutex_init(&dbs->lock, &a); pthread_mutex_init(&dbs->synclock, &a); pthread_mutexattr_destroy(&a);
     for (int w = 0; w < DBS_MAXW; w++) dbs->pins[w] = ~0ULL;
     const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
-    if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20));
+    if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_COMPACT_RATIO"))) dbs_compact_ratio = atof(e);
     dbs_shared = shared; if (!dir) return 0;
     snprintf(dbs_dir, sizeof dbs_dir, "%s", dir); if (writable) { char p[4200]; dbs_path(p, sizeof p, "data.new"); unlink(p); } /* an unfinished compaction */
     dbs_file = 1; memset(&dbsf, 0, sizeof dbsf);
@@ -345,7 +394,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     if (writable) for (int i = 0; flock(dbsf.fd, LOCK_EX | LOCK_NB); i++) { /* after kill -9 the dying workers hold it while they unmap: wait up to 10 s */
         if (i == 200) die("database %s is in use by another process", path); usleep(50000); }
     struct stat st; fstat(dbsf.fd, &st); u64 size = st.st_size;
-    if (!size && writable) { u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(dbsf.fd, h, DBS_HDR, 0); if (fdatasync(dbsf.fd)) die("cannot write %s", path);
+    if (!size && writable) { u8 h[DBS_HDR] = { 0 }; ((u64 *)h)[0] = DBS_MAGIC; ((u64 *)h)[1] = 1; dbs_pwrite_fd(dbsf.fd, h, DBS_HDR, 0); if (os_datasync(dbsf.fd)) die("cannot write %s", path);
         int dfd = open(dir, O_RDONLY); if (dfd >= 0) { fsync(dfd); close(dfd); } size = DBS_HDR; }
     if (size < DBS_HDR) die("%s: not a database", path);
     /* two ranges reserved before any fork: generation g of the file lives at range g % 2 in every worker */
@@ -370,7 +419,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
         prev = r->hash; }
     if (off < size && !at_seq) { u64 z = off; while (z < size && z < off + 4096 && !dbsf.map[z]) z++; if (z == off + 4096) z = size; /* zeros: the preallocated tail, not a torn commit (garbage further on is harmless: it cannot continue the chain) */
         if (!quiet && z < size) fprintf(stderr, "%s: dropped %llu bytes of an incomplete commit after commit %llu\n", path, (unsigned long long)(size - off), (unsigned long long)seq);
-        if (writable && z < size) { if (ftruncate(dbsf.fd, off) || fdatasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
+        if (writable && z < size) { if (ftruncate(dbsf.fd, off) || os_datasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
     dbs->alloc = size; /* the zeros past end stay: appends overwrite them */
     dbs->verbose = !quiet;
     if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops);
