@@ -39,7 +39,7 @@ JSON is a data format, not a web one, so its encoder and validating reader are i
 The core calls a Pure entry point and binds its argument and result **by field name**. The records belong to the program (here, to the framework), not to the runtime, so the core has no request or response type.
 
 ```
-pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--frame FN] [--trap FN] [--push FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--endpoint ...] [--sign ...]
+pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--frame FN] [--trap FN] [--push FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint ...] [--sign ...]
            [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--cache-mb N]
 ```
 
@@ -60,6 +60,8 @@ Each may take one more parameter, last: the config record (below).
 **With `--frame FN` (message mode),** the host first calls `(def FN ((x I)) F ...)` on the buffered bytes. `F` has `(len int)` and `(out bytes)`, and may have `(close int)` and `(need int)`. When `len > 0`, the first `len` bytes are one message: the host calls the entry with `in` set to exactly that message, sends the entry's `out`, consumes the message, and closes the connection afterwards if `F` or the entry said `close`. When `len <= 0`, the host sends `F`'s `out` (an error reply, say) and closes or waits for `need` bytes. In this mode `O` has `(out bytes)` and may have `(close int)`. Message mode exists so that flows, whose reply comes several steps after the request, never have to carry the connection's framing state.
 
 **Spooled bodies (`spool`).** The framer's result may have `(spool int)`. When `len > 0` and `spool > 0`, the first `len` bytes are the message's head and the next `spool` bytes its body: the host sends `F`'s `out` (an interim reply), writes the body to a file in the blob directory as it arrives (SHA-256 as it goes, durable under its hash), and calls the entry with `in` = the head and `blob` = the body's 48-byte reference. The body is never buffered whole (`--max-spool`, default 4 GiB). The primitives `(blob-read ref off n)`, `(blob-find ref pat from)` and `(blob-of b)` read and make references; a contract request's `(body-blob bytes)` field sends a referenced slice as the body; `(presign name target now)` makes a presigned URL for an `aws4`-signed endpoint with a key no value holds. All of it is protocol-neutral; `docs/storage.md` describes it and the framework's use of it.
+
+**Files and blob bodies (`--files NAME=DIR`, `file-ref`, `out-blob`).** `--files NAME=DIR` maps every regular file under DIR read-only for the life of the process and hashes it, before the workers fork; `(file-ref NAME path)` answers the file's blob reference (the same 48 bytes as a blob's: content hash, offset, length), or "" for a path that was not indexed, so no path, `../` included, reaches anything else. Every output record (entry, trap, push) may have `(out-blob bytes)`: a blob or file reference whose slice the host sends right after `out`. A file's slice over 16 KB goes from its mapping by pointer, queued behind the bytes before it, never copied into the arena or the connection buffer; smaller slices and other blobs are copied (one send instead of two). Neither knows HTTP: `framework/assets.pure` builds static file serving on them (content types, precompressed variants, ETags, ranges, caching; `docs/assets.md`).
 
 **Long-lived connections (`state`, `topics`, `notify`, `--push FN`).** An output record may have `(state bytes)`, kept for the connection and passed back as the input's `state` to every later call on it (framer, entry, push; "" at first); `(topics bytes)`, 8-byte topic ids that replace the connection's subscriptions; and `(notify bytes)`, topic ids to publish once the call's commit is done (a `--tick` result may have `notify` too). `--push FN` is `(def FN ((d db) (x I)) P ...)` over the entry's input record: the host runs it on each connection holding a published topic, with `in` = the topics that fired, on a snapshot that contains the publishing commit, and applies `P` (`out`, `close`, `state`, `topics`, `notify`, db) as for a framed entry. Publication crosses workers through a ring in shared memory. Wakes coalesce, so a push reads what is new from the database after a cursor in its state. Nothing here knows WebSockets or channels: `framework/websocket.pure` and `framework/live.pure` build them, and a line protocol or SSE could use the same fields (`docs/live.md`).
 
@@ -84,8 +86,8 @@ The framework provides the records and functions this contract asks for:
 ```
 (rec http.in (in bytes) (now int) (entropy bytes) (blob bytes) (version bytes) (stale bytes))
 (rec http.framing (len int) (need int) (close int) (out bytes) (spool int) (want bytes))   ; http.framer's result
-(rec http.out (out bytes) (close int))
-(rec http.dbout (db db) (out bytes))
+(rec http.out (out bytes) (close int) (out-blob bytes))
+(rec http.dbout (db db) (out bytes) (out-blob bytes))
 ```
 
 So an application is a handler plus one line:
@@ -148,5 +150,7 @@ Then background work and settings: the `--tick` and `--config` hooks above, the 
 Then file uploads and storage: the `spool` framing field and blob references in the host, multipart forms and Active Storage in `framework/` (`docs/storage.md`).
 
 Then live updates: connection `state`, `topics`, `notify` and `--push` in the host (`src/live.c`), WebSockets and channels in `framework/` (`docs/live.md`).
+
+Then a front end and sign-in: `--files`, `file-ref` and `out-blob` in the host, `(sig-verify ...)` in the core, static files in `framework/assets.pure` (`docs/assets.md`), JWTs in `lib/jwt.pure` and Google/Apple sign-in in `framework/oidc.pure` (`docs/signin.md`).
 
 Next, all in `framework/`: routing helpers and chunked request bodies. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.

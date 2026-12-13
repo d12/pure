@@ -21,8 +21,10 @@
 ; blob file as it arrived, and blob is its reference (lib/blob.pure); "" otherwise.  (http.body-ref r) is the
 ; body as a blob either way.  Headers are read with (http.header req "content-type"), case-insensitively.
 (rec http.request (method bytes) (path bytes) (query bytes) (headers bytes) (body bytes) (now int) (entropy bytes) (blob bytes))
-; A response: status, extra header lines (built with http.with-header) and the body.
-(rec http.response (status int) (headers bytes) (body bytes))
+; A response: status, extra header lines (built with http.with-header) and the body.  blob: a blob reference
+; (lib/blob.pure, or a file from pure serve --files: framework/assets.pure) whose slice is the body instead, sent by
+; the host straight after the head (the out-blob field), never copied through the program; "" for none.
+(rec http.response (status int) (headers bytes) (body bytes) (blob bytes))
 (rec http.tx (db db) (res http.response)) ; a handler's database transaction: the new db and the response
 ; What the host binds by field name (docs/architecture.md, "The host").  The framer: the first `len` bytes are
 ; one whole request; when len <= 0, send `out`, and wait for `need` bytes unless `close`.  When spool > 0, the
@@ -30,8 +32,8 @@
 ; arrives (sending `out` first: 100 Continue) and passes as the input's `blob`.  The entry: send `out`, then
 ; close if `close`; a db entry also returns the database to commit.
 (rec http.framing (len int) (need int) (close int) (out bytes) (spool int) (want bytes)) ; want: the app version the request needs
-(rec http.out (out bytes) (close int))
-(rec http.dbout (db db) (out bytes))
+(rec http.out (out bytes) (close int) (out-blob bytes)) ; out-blob: sent after out (a blob or --files reference)
+(rec http.dbout (db db) (out bytes) (out-blob bytes))
 
 (def http.max-head () 65536)    ; request line and headers
 (def http.max-body () 16777216) ; content-length of a body held in memory
@@ -141,17 +143,17 @@
 ; ---- responses
 (def http.status-code (s) (if (or (< s 100) (> s 999)) 500 s))
 (def http.reason (s) bytes
-  (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
+  (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 206) "Partial Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
   (if (== s 303) "See Other" (if (== s 304) "Not Modified" (if (== s 400) "Bad Request" (if (== s 401) "Unauthorized" (if (== s 403) "Forbidden"
-  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 422) "Unprocessable Content"
-  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))
+  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 416) "Range Not Satisfiable" (if (== s 422) "Unprocessable Content"
+  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))))
 (def http.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c)))) ; no header injection
 (def http.cat3 ((a bytes) (b bytes) (c bytes)) bytes (bytes.concat (bytes.concat a b) c))
 (def http.line ((name bytes) (value bytes)) bytes (http.cat3 (http.clean name) ": " (bytes.concat (http.clean value) "\r\n")))
-(def http.respond ((status int) (body bytes)) http.response (new http.response status "" body))
+(def http.respond ((status int) (body bytes)) http.response (new http.response status "" body ""))
 (def http.with-header ((r http.response) (name bytes) (value bytes)) http.response ; empty values are left out
   (if (== (len value) 0) r
-    (new http.response (. http.response status r) (bytes.concat (. http.response headers r) (http.line name value)) (. http.response body r))))
+    (new http.response (. http.response status r) (bytes.concat (. http.response headers r) (http.line name value)) (. http.response body r) (. http.response blob r))))
 (def http.text ((status int) (body bytes)) http.response (http.with-header (http.respond status body) "content-type" "text/plain"))
 (def http.json ((status int) (body bytes)) http.response (http.with-header (http.respond status body) "content-type" "application/json"))
 (def http.status ((r http.response)) (. http.response status r))
@@ -166,13 +168,18 @@
 (def http.fresh ((inm bytes) (r http.response)) http.response
   (if (!= (. http.response status r) 200) r
     (let e (http.etag (. http.response body r))
-      (if (bytes.contains inm e) (http.with-header (new http.response 304 (. http.response headers r) "") "etag" e) (http.with-header r "etag" e)))))
+      (if (bytes.contains inm e) (http.with-header (new http.response 304 (. http.response headers r) "" "") "etag" e) (http.with-header r "etag" e)))))
+; the length of a blob reference's slice (lib/blob.pure: be64 at byte 40), 0 for anything that is not a reference
+(def http.blob-len ((ref bytes)) (if (== (len ref) 48) (max 0 (for i 0 8 n 0 (bor (shl n 8) (bget ref (+ 40 i) 0)))) 0))
+; With a blob the body is the blob's slice, which the host sends after these bytes (http.send).  A response with no body
+; that names its own content-length (an answer to HEAD) keeps it.
 (def http.render ((r http.response) close) bytes
-  (let s (http.status-code (. http.response status r)) (let b (. http.response body r)
+  (let s (http.status-code (. http.response status r)) (let b (. http.response body r) (let bl (if (== (len (. http.response blob r)) 48) (http.blob-len (. http.response blob r)) (len b))
     (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\n"))
-      (bytes.concat (if (== s 304) "" (http.cat3 "content-length: " (bytes.format-int (len b)) "\r\n")) ; a 304 has no body, nor a length claiming one
+      (bytes.concat (if (or (== s 304) (and (== bl 0) (http.has-header (. http.response headers r) "content-length"))) "" (http.cat3 "content-length: " (bytes.format-int bl) "\r\n")) ; a 304 has no body, nor a length claiming one
         (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
-      (bytes.concat "\r\n" b)))))
+      (bytes.concat "\r\n" (if (== (len (. http.response blob r)) 48) "" b)))))))
+(def http.out-blob ((r http.response)) bytes (if (and (== (len (. http.response blob r)) 48) (!= (http.status-code (. http.response status r)) 304)) (. http.response blob r) ""))
 
 ;
 ; ---- forms and query strings (application/x-www-form-urlencoded)
@@ -196,14 +203,14 @@
 (def http.redirect ((location bytes)) http.response (http.with-header (http.respond 303 "") "location" location)) ; 303 See Other: after a POST
 
 ; ---- answering the host
-(def http.send ((r http.response)) http.out (new http.out (http.render r 0) 0))
-(def http.send-tx ((t http.tx)) http.dbout (new http.dbout (. http.tx db t) (http.render (. http.tx res t) 0)))
+(def http.send ((r http.response)) http.out (new http.out (http.render r 0) 0 (http.out-blob r)))
+(def http.send-tx ((t http.tx)) http.dbout (new http.dbout (. http.tx db t) (http.render (. http.tx res t) 0) (http.out-blob (. http.tx res t))))
 (def http.trap ((x http.in)) http.out ; --trap http.trap: a trap is a 500; a request whose wanted version cannot run is a 409 saying why
-  (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n")) (http.text 500 "resource trap\n")) 1) 1)))
+  (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n")) (http.text 500 "resource trap\n")) 1) 1 "")))
 ; the response with "pure-version: V" after its status line, V the app version that answered (docs/reload.md)
 (def http.versioned ((v bytes) (out bytes)) bytes
   (let e (bytes.find out "\r\n") (if (or (== (len v) 0) (< e 0)) out (http.cat3 (bytes.slice out 0 (+ e 2)) (http.cat3 "pure-version: " v "\r\n") (bytes.slice out (+ e 2) (len out))))))
-(def http.stamp ((x http.in) (o http.out)) http.out (new http.out (http.versioned (. http.in version x) (. http.out out o)) (. http.out close o)))
+(def http.stamp ((x http.in) (o http.out)) http.out (new http.out (http.versioned (. http.in version x) (. http.out out o)) (. http.out close o) (. http.out out-blob o)))
 
 ; ---- tests
 (test http-want (and (bytes.eq (. http.framing want (http.framer (http.input "GET / HTTP/1.1\r\npure-want-version: latest\r\n\r\n"))) "latest")
