@@ -1,0 +1,9 @@
+; Edits for `pure session examples/sums.pure examples/sums.edits`.
+; 1. reorder shape's variants: every tag changes, users are recompiled, the tests that ran them rerun
+(sum shape (dot) (rect (w int) (h int)) (circle (r int)))
+; 2. drop a variant some case still handles: rejected, store unchanged
+(sum shape (rect (w int) (h int)) (circle (r int)))
+; 3. opt-int gains a variant: every exhaustive case on it is now incomplete, so the edit is rejected
+(sum opt-int (none) (some (v int)) (many (n int)))
+; 4. a behaviour change in a case arm
+(def area ((s shape)) (case shape s (rect (w h) (* w h)) (circle (r) (* 4 (* r r))) (dot () 0)))

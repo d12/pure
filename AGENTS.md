@@ -40,7 +40,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
 | `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
 | `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
-| `src/types.c` | Local type check (int, bytes, (arr T), records); codegen only uses the field indices it resolves. |
+| `src/types.c` | Local type check (int, bytes, (arr T), records, sums); codegen only uses the field indices and tags it resolves. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
