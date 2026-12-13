@@ -91,6 +91,8 @@ Ranked by how much they cost an agent writing an app like this one, cost being w
 
 ## Rails parity: what a typical Rails app relies on
 
+For the gaps specific to hosting Crux, Nat's production Rails app, see `docs/crux-gaps.md`.
+
 Status: **done** (usable now), **partial** (possible but missing pieces an app needs), **missing**. Rank orders the missing and partial items by how soon a typical app needs them and how much else depends on them. Start threads in rank order.
 
 | Rank | Rails feature | Pure today | Status | What is needed |

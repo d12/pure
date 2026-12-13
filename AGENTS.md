@@ -83,6 +83,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `examples/app/` | `feed.pure`: a social-feed JSON API plus HTML pages (sessions, posts, follows, paginated feed; signed cookie, CSRF, templates, JSON bodies) built to dogfood Pure; run by `make check`. |
 | `docs/dogfood.md` | What building the app found missing, ranked, and the Rails-parity roadmap. |
+| `docs/crux-gaps.md` | What Pure lacks to host Crux (`d12/crux-app`, read-only) with the same user-facing experience: feature inventory and ranked gaps. |
 | `docs/caching.md` | `(cached NAME F)` (content-keyed function caching, nothing to invalidate) and ETags (`http.fresh`): design, guarantees, measurements. |
 | `docs/tables.md` | Typed tables and migrations: the form, generated definitions, key layout, claims, `pure migrate`, limits. |
 | `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`, `codec`, `json`, `jobs`, `blob`, `table` (encodings behind typed tables); `s3` and `gmail` contracts), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
