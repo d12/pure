@@ -18,8 +18,11 @@ int main(int argc, char **argv) {
         if (argc < 4) usage();
         double tc; int bytes = compile_all(0, &tc); pack_flush();
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
-        arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]);
-        double t1 = now(); i64 r = call_fn(d, a, 0); double tr = now() - t1;
+        /* PURE_RUN_REPEAT=R: R calls, each from an empty arena as a served request gets (warm pages); run is their total */
+        const char *rp = getenv("PURE_RUN_REPEAT"); int rep = rp ? atoi(rp) : 1; if (rep < 1) rep = 1;
+        double t1 = now(); i64 r = 0;
+        for (int k = 0; k < rep; k++) { arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]); r = call_fn(d, a, 0); }
+        double tr = now() - t1;
         print_val(stdout, r, d->rty); putchar('\n');
         fprintf(stderr, "load %.3f ms, compile %d defs %.3f ms (%d bytes), run %.3f ms\n", tload * 1e3, nall, tc * 1e3, bytes, tr * 1e3);
     } else if (!strcmp(argv[1], "test")) {

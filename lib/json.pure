@@ -35,11 +35,14 @@
     (if (== o 0) 92
     (if (== w 2) (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 (if (== c 13) 114 c)))))
     (if (== o 1) 117 (bytes.hex-digit (band (shr (if (>= c 128) 65533 c) (* 4 (- 5 o))) 15))))))))
-(def json.quote ((s bytes)) bytes ; "s" with escapes
-  (let ok (bytes.utf8-ok s) (let n (len s) (let ws (arr n i (json.w (bget s i 0) ok)) (let pre (bytes.scan-sum ws)
-    (if (== (get pre (- n 1) 0) n) (bytes.cat3 "\"" s "\"")
-      (let st (bytes.lg (+ n 1))
-        (bytes.cat3 "\"" (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.eb (bget s i 0) ok (- k (get pre (- i 1) 0))))) "\""))))))))
+(def json.quote ((s bytes)) bytes ; "s" with escapes; one scan finds the common case, nothing to escape
+  (let ok (bytes.utf8-ok s) (let n (len s)
+    (if (== 0 (while i 0 n e 0 (== e 0) (!= (json.w (bget s i 0) ok) 1))) (bytes.cat3 "\"" s "\"")
+      ; as html.esc: the runs between bytes to escape and their escapes, joined
+      (let ps (bytes.positions (arr n i (!= (json.w (bget s i 0) ok) 1))) (let m (len ps)
+        (bytes.cat3 "\"" (bytes.join (arr (+ (* 2 m) 1) q (let j (shr q 1)
+          (if (band q 1) (let x (bget s (get ps j 0) 0) (bytes (json.w x ok) o (json.eb x ok o)))
+            (bytes.slice s (if (== j 0) 0 (+ 1 (get ps (- j 1) 0))) (if (== j m) n (get ps j 0))))))) "\"")))))))
 (def json.str ((s bytes)) json (new json (json.quote s)))
 (def json.f ((name bytes) (v json)) json.fields (new json.fields (bytes.cat3 (json.quote name) ":" (. json _b v))))
 (def json.nofields () json.fields (new json.fields ""))

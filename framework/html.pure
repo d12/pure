@@ -26,11 +26,13 @@
 (def html.ent (c) bytes (if (== c 38) "&amp;" (if (== c 60) "&lt;" (if (== c 62) "&gt;" (if (== c 34) "&quot;" "&#39;")))))
 (def html.w (c) (if (html.special c) (len (html.ent c)) 1))
 (def html.eb (c o) (if (html.special c) (bget (html.ent c) o 0) c)) ; byte o of the escape of c
-(def html.esc ((s bytes)) bytes
-  (let n (len s) (let pre (bytes.scan-sum (arr n i (html.w (bget s i 0))))
-    (if (== (get pre (- n 1) 0) n) s
-      (let st (bytes.lg (+ n 1))
-        (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (html.eb (bget s i 0) (- k (get pre (- i 1) 0))))))))))
+(def html.esc ((s bytes)) bytes ; one scan finds the common case, nothing to escape
+  (let n (len s) (if (== 0 (while i 0 n e 0 (== e 0) (html.special (bget s i 0)))) s
+    ; the runs between specials and their entities, joined: block copies, not a search per output byte
+    (let ps (bytes.positions (arr n i (html.special (bget s i 0)))) (let m (len ps)
+      (bytes.join (arr (+ (* 2 m) 1) q (let j (shr q 1)
+        (if (band q 1) (html.ent (bget s (get ps j 0) 0))
+          (bytes.slice s (if (== j 0) 0 (+ 1 (get ps (- j 1) 0))) (if (== j m) n (get ps j 0))))))))))))
 (def html.text ((s bytes)) html (new html (html.esc s)))
 (def html.int (n) html (new html (bytes.format-int n)))
 ; ---- names: lower-case letters, digits and '-' only; anything else becomes '-'
