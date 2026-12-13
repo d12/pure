@@ -20,13 +20,15 @@ $(PURE): $(SRCS)
 test: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $$f; done
 
-# Run proofs (needs z3 on PATH). Claims named wrong-* are expected to be
+# Run proofs (needs z3 on PATH). Claims named bounded-* may be proved only up to the
+# unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
 # refuted; every other claim must be proved.
 prove: $(PURE)
 	@command -v z3 >/dev/null || { echo "z3 not on PATH (pip install z3-solver)"; exit 1; }
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
 	  out=$$($(PURE) prove $$f || true); echo "$$out"; \
-	  if echo "$$out" | grep -v '^wrong-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
+	  if echo "$$out" | grep -v '^wrong-' | grep -v '^bounded-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
+	  if echo "$$out" | grep '^bounded-' | grep -qv ' bounded \| proved '; then echo "a bounded-* claim was neither proved nor bounded in $$f"; exit 1; fi; \
 	  if echo "$$out" | grep '^wrong-' | grep -qv ' REFUTED '; then echo "a wrong-* claim was not refuted in $$f"; exit 1; fi; \
 	done
 

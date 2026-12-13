@@ -9,7 +9,11 @@ static void z3_start(void) {
 }
 #define ZERO "#x0000000000000000"
 #define ONE "#x0000000000000001"
-static int smt_tmp, smt_loop, smt_unroll = 64;
+static int smt_tmp, smt_loop, smt_unroll = 64, smt_unroll_sym = 8;
+/* locals in scope at the current point of the encoding, for loop abstraction */
+static Def *smt_cur; static int smt_lambda; /* the definition being encoded; lambda nesting depth */
+static int *smt_ors, smt_nor, smt_orcap; /* oracle sorts of the definition being encoded */
+static int new_oracle(int sort) { if (smt_nor == smt_orcap) { smt_orcap = smt_orcap ? 2 * smt_orcap : 16; smt_ors = realloc(smt_ors, smt_orcap * sizeof(int)); } smt_ors[smt_nor] = sort; return smt_nor++; }
 static int smt_define(Def *d);
 /* Sorts: int is a 64-bit vector; a block type T is a datatype (mkT len data)
  * whose data array is canonical (default element outside [0, len)), so SMT
@@ -35,6 +39,29 @@ static void smt_sort(Buf *b, int t) {
     bprintf(b, "T%d", t);
 }
 static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b); }
+static int smt(Buf *b, Node *e);
+/* A loop without small constant bounds: the first smt_unroll_sym iterations exactly, then, if the
+ * loop is still running, a free "oracle" value for the result of the remaining iterations.  Every
+ * occurrence of such a loop in the fully expanded query gets its own oracle (a definition takes its
+ * oracles as extra parameters and hands each call site a fresh slice of them), so the real
+ * remainders are one assignment among those the solver considers: "unsat" (proved) holds for every
+ * input at any length.  "sat" may rest on an oracle value no execution produces; prove() settles it
+ * by running the machine code.  Inside a lambda (an arr/bytes element) one value would stand for
+ * every element, which is not sound, so loops there stay outside the fragment. */
+static int smt_loop_abs(Buf *b, Node *e) {
+    if (smt_lambda) return 0;
+    int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc];
+    bprintf(b, "(let ((lo%d ", lp); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (hi%d ", lp); if (!smt(b, e->kid[1])) return 0;
+    bprintf(b, ")) (let ((l%d ", acc); if (!smt(b, e->kid[2])) return 0; bprintf(b, ") (act%d true)) ", lp); opened += 2;
+    for (int k = 0; k < smt_unroll_sym; k++) {
+        bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((go%d (and act%d (bvslt l%d hi%d)", iv, lp, (unsigned long long)k, lp, lp, iv, lp);
+        if (e->kid[3]) { bput(b, " (not (= ", 9); if (!smt(b, e->kid[3])) return 0; bprintf(b, " %s))", ZERO); }
+        bprintf(b, "))) (let ((l%d (ite go%d ", acc, lp); if (!smt(b, e->kid[4])) return 0; bprintf(b, " l%d)) (act%d go%d)) ", acc, lp, lp); opened += 3;
+    }
+    int o = new_oracle(at);
+    bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (ite (and act%d (bvslt l%d hi%d)) o%d l%d))", iv, lp, (unsigned long long)smt_unroll_sym, lp, iv, lp, o, acc);
+    for (int i = 0; i < opened; i++) bput(b, ")", 1); return 1;
+}
 static int smt(Buf *b, Node *e) {
     switch (e->k) {
     case K_INT: bprintf(b, "#x%016llx", (unsigned long long)e->v); return 1;
@@ -53,11 +80,14 @@ static int smt(Buf *b, Node *e) {
     case K_ARR: case K_BYTES: { int t = smt_tmp++, at = e->ty; Buf s0 = { 0 }; smt_sort(&s0, at); free(s0.p);
         bprintf(b, "(let ((n%d ", t); if (!smt(b, e->kid[0])) return 0;
         bprintf(b, ")) (let ((n%d (ite (bvslt n%d %s) %s n%d))) (mkT%d n%d (lambda ((l%d (_ BitVec 64))) (ite (bvult l%d n%d) ", t, t, ZERO, ZERO, t, at, t, e->a, e->a, t);
-        if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); if (!smt(b, e->kid[1])) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
+        smt_lambda++;
+        if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); int okl = smt(b, e->kid[1]); smt_lambda--; if (!okl) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
         bput(b, " ", 1); if (e->k == K_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[at]); bput(b, ")))))", 5); return 1; }
     case K_LOC: bprintf(b, "l%d", e->a); return 1;
-    case K_CALL: { Def *c = defs[e->a]; if (smt_define(c) < 0) return 0; bput(b, "(", 1); fname(b, c);
-        for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
+    case K_CALL: { Def *c = defs[e->a]; if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0; bput(b, "(", 1); fname(b, c);
+        for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
+        for (int i = 0; i < c->nor; i++) bprintf(b, " o%d", new_oracle(c->orsort[i])); /* this call site's own oracles */
+        bput(b, ")", 1); return 1; }
     case K_IF: bput(b, "(ite (= ", 7); if (!smt(b, e->kid[0])) return 0; bprintf(b, " %s) ", ZERO);
         if (!smt(b, e->kid[2])) return 0; bput(b, " ", 1); if (!smt(b, e->kid[1])) return 0; bput(b, ")", 1); return 1;
     case K_AND: case K_OR: bprintf(b, "(ite (%s (= ", e->k == K_AND ? "or" : "and"); if (!smt(b, e->kid[0])) return 0;
@@ -67,8 +97,8 @@ static int smt(Buf *b, Node *e) {
         return 1;
     case K_LET: bprintf(b, "(let ((l%d ", e->a); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3); if (!smt(b, e->kid[1])) return 0; bput(b, ")", 1); return 1;
     case K_FOR: {
-        if (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT) return 0;
-        i64 lo = e->kid[0]->v, hi = e->kid[1]->v; if (hi - lo > smt_unroll) return 0;
+        if (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT || e->kid[1]->v - e->kid[0]->v > smt_unroll) return smt_loop_abs(b, e);
+        i64 lo = e->kid[0]->v, hi = e->kid[1]->v;
         int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 1;
         bprintf(b, "(let ((l%d ", acc); if (!smt(b, e->kid[2])) return 0; bprintf(b, ") (act%d true)) ", lp);
         for (i64 i = lo; i < hi; i++) {
@@ -116,12 +146,23 @@ static int smt_known(H k) {
 }
 static int smt_define(Def *d) {
     if (d->smt_state) return d->smt_state; merkle(d);
-    if (smt_known(d->mk)) return d->smt_state = 1;
+    /* encode the body first: it decides the oracle parameters (callees are defined mid-traversal, so save state) */
+    Def *sc = smt_cur; int sl = smt_lambda, *sors = smt_ors, snor = smt_nor, scap = smt_orcap;
+    smt_cur = d; smt_lambda = 0; smt_ors = NULL; smt_nor = smt_orcap = 0;
+    Buf body = { 0 }; int ok = smt(&body, d->body);
+    d->nor = smt_nor; d->orsort = smt_ors;
+    smt_cur = sc; smt_lambda = sl; smt_ors = sors; smt_nor = snor; smt_orcap = scap;
+    if (!ok) { free(body.p); return d->smt_state = -1; }
+    if (smt_known(d->mk)) { free(body.p); return d->smt_state = 1; } /* a reverted edit: the solver already has it */
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
     for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
-    bput(&b, ") ", 2); smt_sort(&b, d->rty); bput(&b, " ", 1);
-    if (!smt(&b, d->body)) { free(b.p); return d->smt_state = -1; }
-    bput(&b, ")\n", 2); fputs(b.p, z3in); free(b.p); return d->smt_state = 1;
+    for (int i = 0; i < d->nor; i++) { bprintf(&b, "(o%d ", i); smt_sort(&b, d->orsort[i]); bput(&b, ")", 1); }
+    bput(&b, ") ", 2); smt_sort(&b, d->rty); bprintf(&b, " %.*s)\n", (int)body.n, body.p); free(body.p);
+    fputs(b.p, z3in); free(b.p); return d->smt_state = 1;
+}
+/* a top-level application with fresh oracles: tag makes their names unique within one query */
+static void smt_apply(Buf *b, Def *d, const char *tag) {
+    for (int i = 0; i < d->nor; i++) { Buf s0 = { 0 }; smt_sort(&s0, d->orsort[i]); bprintf(b, "(declare-const %s%d %.*s)\n", tag, i, (int)s0.n, s0.p); free(s0.p); }
 }
 static char z3_reply[1 << 16];
 static const char *z3_check(const char *query) {
@@ -141,7 +182,7 @@ static void z3_model(char *out, int cap) { /* reads one balanced s-expression */
  * on the machine, so no execution can observe one) and a free data array; a
  * record from its fields.  Arrays of blocks would need every element to be
  * canonical, which needs a quantifier: outside the fragment for now. */
-static Buf cex_vars;
+static Buf cex_vars; static u64 smt_maxlen = 1ULL << 32; /* bounded mode lowers it */
 static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
     if (tkind[t] == 0) { bprintf(decl, "(declare-const %s (_ BitVec 64))\n", path); bprintf(val, "%s", path); bprintf(&cex_vars, " %s", path); return 1; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(val, "(mkT%d", t);
@@ -149,7 +190,7 @@ static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
         bput(val, ")", 1); return 1; }
     if (t != T_BYTES && tkind[telem[t]] != 0) return 0;
     const char *es = t == T_BYTES ? "(_ BitVec 8)" : "(_ BitVec 64)";
-    bprintf(decl, "(declare-const %s_n (_ BitVec 64))\n(declare-const %s_d (Array (_ BitVec 64) %s))\n(assert (and (bvsge %s_n %s) (bvsle %s_n #x0000000100000000)))\n", path, path, es, path, ZERO, path);
+    bprintf(decl, "(declare-const %s_n (_ BitVec 64))\n(declare-const %s_d (Array (_ BitVec 64) %s))\n(assert (and (bvsge %s_n %s) (bvsle %s_n #x%016llx)))\n", path, path, es, path, ZERO, path, (unsigned long long)smt_maxlen);
     bprintf(val, "(mkT%d %s_n (lambda ((j (_ BitVec 64))) (ite (bvult j %s_n) (select %s_d j) %s)))", t, path, path, path, t == T_BYTES ? "#x00" : ZERO);
     bprintf(&cex_vars, " %s_n %s_d", path, path); return 1;
 }
@@ -165,15 +206,102 @@ static void get_cex(Def *p, char *cex, int cexcap) {
     (void)p; Buf q = { 0 }; bprintf(&q, "(get-value (%.*s))\n", (int)cex_vars.n, cex_vars.p);
     fputs(q.p, z3in); fflush(z3in); free(q.p); z3_model(cex, cexcap);
 }
+/* ---- counterexamples are checked on the machine: the model is read back, the parameters are built
+ * in the arena exactly as smt_canon describes them, and the claim's own compiled code is run.  A
+ * model the machine refutes is a real counterexample; one it does not is either an artefact of loop
+ * abstraction or (if no loop was abstracted) a mismatch between the encoding and the code generator,
+ * which is reported as a bug instead of a verdict. */
+typedef struct MX { const char *s; int n, nk; struct MX **k; } MX; /* atom (s, n) or list (k, nk) */
+static const char *mx_p;
+static MX *mx_read(void) {
+    while (*mx_p == ' ' || *mx_p == '\n') mx_p++; MX *m = xcalloc(1, sizeof *m);
+    if (*mx_p == '(') { mx_p++; for (;;) { while (*mx_p == ' ' || *mx_p == '\n') mx_p++; if (!*mx_p) return m; if (*mx_p == ')') { mx_p++; return m; }
+            m->k = realloc(m->k, (m->nk + 1) * sizeof(MX *)); m->k[m->nk++] = mx_read(); } }
+    m->s = mx_p; while (*mx_p && !strchr(" \n()", *mx_p)) mx_p++; m->n = mx_p - m->s; return m;
+}
+static int mx_is(MX *m, const char *a) { return m->s && m->n == (int)strlen(a) && !memcmp(m->s, a, m->n); }
+static int mx_bv(MX *m, u64 *v) {
+    if (!m->s || m->n < 3 || m->s[0] != '#') return 0; u64 x = 0;
+    if (m->s[1] == 'x') { for (int i = 2; i < m->n; i++) { int c = m->s[i]; x = x << 4 | (c <= '9' ? c - '0' : (c | 32) - 'a' + 10); } }
+    else if (m->s[1] == 'b') { for (int i = 2; i < m->n; i++) x = x << 1 | (m->s[i] == '1'); } else return 0;
+    *v = x; return 1;
+}
+/* value of array term m at index j; var/val bind a lambda parameter */
+static MX *mx_env[256][2]; static int mx_nenv; /* let bindings of the model term */
+static int mx_eval(MX *m, u64 j, MX *var, u64 *out) {
+    if (m->s) { if (var && m->n == var->n && !memcmp(m->s, var->s, m->n)) { *out = j; return 1; }
+        for (int i = mx_nenv - 1; i >= 0; i--) if (m->n == mx_env[i][0]->n && !memcmp(m->s, mx_env[i][0]->s, m->n)) return mx_eval(mx_env[i][1], j, var, out);
+        return mx_bv(m, out); }
+    if (m->nk == 3 && mx_is(m->k[0], "let")) { int save = mx_nenv;
+        for (int i = 0; i < m->k[1]->nk; i++) { MX *bd = m->k[1]->k[i]; if (bd->nk != 2 || mx_nenv == 256) { mx_nenv = save; return 0; } mx_env[mx_nenv][0] = bd->k[0]; mx_env[mx_nenv++][1] = bd->k[1]; }
+        int ok = mx_eval(m->k[2], j, var, out); mx_nenv = save; return ok; }
+    if (m->nk == 2 && !m->k[0]->s && m->k[0]->nk >= 2 && mx_is(m->k[0]->k[0], "as") && mx_is(m->k[0]->k[1], "const")) return mx_eval(m->k[1], j, var, out);
+    if (m->nk == 4 && mx_is(m->k[0], "store")) { u64 i, v; if (!mx_eval(m->k[2], j, var, &i)) return 0; if (i == j && var == NULL) return mx_eval(m->k[3], j, var, out);
+        if (var == NULL) return mx_eval(m->k[1], j, var, out); return 0; }
+    if (m->nk == 3 && mx_is(m->k[0], "lambda") && !var && m->k[1]->nk == 1 && m->k[1]->k[0]->nk >= 1) return mx_eval(m->k[2], j, m->k[1]->k[0]->k[0], out);
+    if (m->nk == 4 && mx_is(m->k[0], "ite")) { u64 c; if (!mx_eval(m->k[1], j, var, &c)) return 0; return mx_eval(c ? m->k[2] : m->k[3], j, var, out); }
+    if (m->nk == 3 && mx_is(m->k[0], "=")) { u64 a, b; if (!mx_eval(m->k[1], j, var, &a) || !mx_eval(m->k[2], j, var, &b)) return 0; *out = a == b; return 1; }
+    if (m->nk == 3 && (mx_is(m->k[0], "and") || mx_is(m->k[0], "or"))) { u64 a, b; if (!mx_eval(m->k[1], j, var, &a) || !mx_eval(m->k[2], j, var, &b)) return 0; *out = mx_is(m->k[0], "and") ? a && b : a || b; return 1; }
+    if (m->nk == 2 && mx_is(m->k[0], "not")) { u64 a; if (!mx_eval(m->k[1], j, var, &a)) return 0; *out = !a; return 1; }
+    if (mx_is(m, "true")) { *out = 1; return 1; } if (mx_is(m, "false")) { *out = 0; return 1; }
+    return 0;
+}
+static MX *model_of(const char *var) { /* (get-value (var)) -> its term */
+    char q[300], buf[1 << 16]; snprintf(q, sizeof q, "(get-value (%s))\n", var); fputs(q, z3in); fflush(z3in); z3_model(buf, sizeof buf);
+    char *keep = strdup(buf); mx_p = keep; MX *m = mx_read(); if (m->nk == 1 && m->k[0]->nk == 2) return m->k[0]->k[1]; return NULL;
+}
+static int build_val(int t, const char *path, i64 *out) {
+    if (tkind[t] == 0) { MX *m = model_of(path); u64 v; if (!m || !mx_bv(m, &v)) return 0; *out = (i64)v; return 1; }
+    if (tkind[t] == 3) { Def *r = defs[telem[t]]; i64 f[256];
+        for (int i = 0; i < r->nf; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, i); if (!build_val(r->fty[i], sub, &f[i])) return 0; }
+        u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * r->nf; *(i64 *)p = r->nf; memcpy((i64 *)p + 1, f, 8 * r->nf); *out = p; return 1; }
+    char sub[256]; snprintf(sub, sizeof sub, "%s_n", path); MX *mn = model_of(sub); u64 n; if (!mn || !mx_bv(mn, &n) || n > (1 << 24)) return 0;
+    snprintf(sub, sizeof sub, "%s_d", path); MX *md = model_of(sub); if (!md) return 0;
+    int byte = t == T_BYTES; u64 *c = arena_ctl; i64 p = c[0]; c[0] += byte ? (n + 15) & ~7 : 8 + 8 * n; *(i64 *)p = n;
+    for (u64 j = 0; j < n; j++) { u64 v; if (!mx_eval(md, j, NULL, &v)) return 0; if (byte) ((u8 *)p)[8 + j] = v; else ((i64 *)p)[1 + j] = v; }
+    *out = p; return 1;
+}
+static int loops_abstracted(Def *d, Node *e) {
+    if (e->k == K_FOR && (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT || e->kid[1]->v - e->kid[0]->v > smt_unroll)) return 1;
+    if (e->k == K_CALL && loops_abstracted(defs[e->a], defs[e->a]->body)) return 1;
+    for (int i = 0; i < e->n; i++) if (e->kid[i] && loops_abstracted(d, e->kid[i])) return 1;
+    return 0;
+}
+static i64 call_fn(Def *d, i64 *a, int trc);
+static int compiled_for_cex;
+/* 1: the machine refutes the claim on the model; 0: it does not; -1: the model could not be rebuilt */
+static int run_cex(Def *p) {
+    if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
+    arena_reset(); i64 a[6] = { 0 };
+    for (int i = 0; i < p->np; i++) { char path[16]; snprintf(path, sizeof path, tkind[p->pty[i]] == 0 ? "a%d" : "p%d", i); if (!build_val(p->pty[i], path, &a[i])) return -1; }
+    code_for(p, 0); return call_fn(p, a, 0) == 0;
+}
 /* proves (prove name (x...) e): e != 0 for all inputs.  -> 1 proved, 0 refuted, -1 outside, -2 unknown */
+static int prove_once(Def *p, char *cex, int cexcap);
+static int has_blocks(Def *p) { for (int i = 0; i < p->np; i++) if (tkind[p->pty[i]] != 0) return 1; return 0; }
+/* 1 proved for every input, 2 proved for every input whose blocks are at most smt_unroll_sym long
+ * (no loop over a length is abstracted there, so short counterexamples are exact), 0 refuted (and
+ * confirmed by running the code), -1 outside the fragment, -2 unknown, -3 encoding mismatch */
 static int prove(Def *p, char *cex, int cexcap) {
+    int r = prove_once(p, cex, cexcap);
+    if (r != -2 || !has_blocks(p)) return r;
+    smt_maxlen = smt_unroll_sym; char c2[4096] = ""; int b = prove_once(p, c2, sizeof c2); smt_maxlen = 1ULL << 32;
+    if (b == 1) return 2;
+    if (b == 0 || b == -3) { if (cex) snprintf(cex, cexcap, "%s", c2); return b; }
+    return r;
+}
+static int prove_once(Def *p, char *cex, int cexcap) {
     if (smt_define(p) < 0) return -1;
     for (int i = 0; i < p->np; i++) { Buf t = { 0 }; smt_sort(&t, p->pty[i]); free(t.p); }
     Buf b = { 0 }; bput(&b, "(push)\n", 7);
     if (!smt_params(&b, p)) { free(b.p); return -1; }
-    bput(&b, "(assert (= (", 12); fname(&b, p); for (int i = 0; i < p->np; i++) bprintf(&b, " a%d", i); bprintf(&b, ") %s))\n(check-sat)\n", ZERO);
+    smt_apply(&b, p, "op");
+    bput(&b, "(assert (= (", 12); fname(&b, p); for (int i = 0; i < p->np; i++) bprintf(&b, " a%d", i); for (int i = 0; i < p->nor; i++) bprintf(&b, " op%d", i); bprintf(&b, ") %s))\n(check-sat)\n", ZERO);
     const char *r = z3_check(b.p); free(b.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (res == 0 && cex) get_cex(p, cex, cexcap);
+    if (res == 0) { int m = run_cex(p), abs = loops_abstracted(p, p->body);
+        if (m == 0) res = abs ? -2 : -3;       /* spurious: from the abstraction, or an encoding bug */
+        else if (m < 0 && abs) res = -2; }     /* cannot confirm a model that may rely on the abstraction */
     fputs("(pop)\n", z3in); fflush(z3in); return res;
 }
 /* are two versions of a function equal on every input? same codes as prove */
@@ -183,8 +311,9 @@ static int prove_equiv(Def *a, Def *b, char *cex, int cexcap) {
     for (int i = 0; i < a->np; i++) { Buf t = { 0 }; smt_sort(&t, a->pty[i]); free(t.p); }
     Buf q = { 0 }; bput(&q, "(push)\n", 7);
     if (!smt_params(&q, a)) { free(q.p); return -1; }
-    bput(&q, "(assert (not (= (", 17); fname(&q, a); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i);
-    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); bput(&q, "))))\n(check-sat)\n", 17);
+    smt_apply(&q, a, "oa"); smt_apply(&q, b, "ob");
+    bput(&q, "(assert (not (= (", 17); fname(&q, a); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); for (int i = 0; i < a->nor; i++) bprintf(&q, " oa%d", i);
+    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); for (int i = 0; i < b->nor; i++) bprintf(&q, " ob%d", i); bput(&q, "))))\n(check-sat)\n", 17);
     const char *r = z3_check(q.p); free(q.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (res == 0 && cex) get_cex(a, cex, cexcap);
     fputs("(pop)\n", z3in); fflush(z3in); return res;
