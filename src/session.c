@@ -1,0 +1,121 @@
+/* ------------------------------------------------------------ session: the edit loop
+ * `pure session FILE EDITS`: load FILE, compile, run every test, then apply each top-level form in
+ * EDITS as one edit (a new or replacement def/test/prove).  Per edit: parse, hash (convert, shallow
+ * hash, store checks), codegen, slot patch, select, run, and optionally an equivalence proof and a
+ * full rerun that checks selection was sound.
+ *
+ * Invariant between edits: every test's trace is fresh (each entry's recorded shallow hash equals
+ * the current definition's).  So after one edit to f, the stale tests are exactly the tests whose
+ * trace contains f, and they are stale only because of f.
+ *
+ * Early cutoff: if f is proved equal to its previous version on every input (with all callees at
+ * their current definitions), every stale test would compute the same result, so none is rerun.
+ * Their traces then take f's new hash plus the new body's static closure: the new body may call
+ * definitions the old one did not, and a later edit to those must still select the test. */
+static int has_z3(void) {
+    const char *p = getenv("PATH"); if (!p) return 0; char buf[4096];
+    while (*p) { const char *e = strchr(p, ':'); int n = e ? e - p : (int)strlen(p);
+        snprintf(buf, sizeof buf, "%.*s/z3", n, p); if (n && !access(buf, X_OK)) return 1; p += n + (e != NULL); }
+    return 0;
+}
+static int *sel_buf; static u32 *sel_mark, sel_epoch;
+static int select_tests(int sym, int newtest) {
+    if (!sel_buf) { sel_buf = xmalloc(MAXSYM * sizeof(int)); sel_mark = xcalloc(MAXSYM, 4); }
+    if (ntests > MAXSYM) die("too many tests");
+    sel_epoch++; int n = 0;
+    if (rtest) for (int q = 0; q < nrtest[sym]; q++) { int ti = rtest[sym][q];
+        if (sel_mark[ti] == sel_epoch) continue; sel_mark[ti] = sel_epoch; if (stale(&tests[ti])) sel_buf[n++] = ti; }
+    if (newtest >= 0 && sel_mark[newtest] != sel_epoch) { sel_mark[newtest] = sel_epoch; sel_buf[n++] = newtest; }
+    return n;
+}
+/* the early-cutoff trace update for test ti after an equivalence-proved edit to sym */
+static void extend_trace(int ti, int sym) {
+    Test *t = &tests[ti]; int n = closure(sym); qsort(tc_out, n, sizeof(int), icmp);
+    int *tr = xmalloc((t->ntrace + n) * sizeof(int) + 1); H *sh = xmalloc((t->ntrace + n) * sizeof(H) + 1); int m = 0, i = 0, j = 0;
+    while (i < t->ntrace || j < n) {
+        int s;
+        if (j >= n || (i < t->ntrace && t->trace[i] < tc_out[j])) { s = t->trace[i++]; tr[m] = s; sh[m++] = s == sym ? defs[s]->sh : t->trace_sh[i - 1]; continue; }
+        s = tc_out[j++]; if (i < t->ntrace && t->trace[i] == s) i++;
+        else { int dup = 0; for (int q = 0; q < nrtest[s]; q++) if (rtest[s][q] == ti) { dup = 1; break; } if (!dup) rtest_add(s, ti); }
+        tr[m] = s; sh[m++] = defs[s]->sh;
+    }
+    free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = m;
+}
+/* ground truth: rerun everything without touching recorded state.  Every result must match the
+ * recorded one, and every definition executed must be in the recorded trace with its current hash
+ * (otherwise a later edit could be missed). */
+static int check_all(void) {
+    int bad = 0;
+    for (int ti = 0; ti < ntests; ti++) { Test *t = &tests[ti]; int n; i64 r = exec_traced(t, &n);
+        if (r != t->result) { bad++; printf("  UNSOUND: %s gives %lld, recorded %lld\n", sym_name[t->sym], (long long)r, (long long)t->result); continue; }
+        for (int k = 0; k < n; k++) { int s = tc_hit[k], j = trace_has(t, s);
+            if (j < 0 || !heq(t->trace_sh[j], defs[s]->sh)) { bad++; printf("  UNSOUND: %s executed %s, missing from its trace\n", sym_name[t->sym], sym_name[s]); break; } } }
+    return bad;
+}
+static int dcmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
+enum { T_PARSE, T_HASH, T_GEN, T_PATCH, T_SEL, T_RUN, T_PROOF, T_FULL, NT };
+static const char *tnames[NT] = { "parse", "hash", "codegen", "patch", "select", "run", "proof", "full" };
+static int session(const char *file, const char *edits, int check, int proofs) {
+    size_t n; char *src = read_file(file, &n);
+    double t0 = now(); load_text(src, n); double tload = now() - t0;
+    double tc; int bytes = compile_all(0, &tc); double tc1; bytes += compile_all(1, &tc1); register_tests();
+    t0 = now(); int fail = 0; for (int i = 0; i < ntests; i++) { run_test(i); fail += !tests[i].ok; } double trun = now() - t0;
+    printf("load %d defs %.3f ms; compile %.3f ms (%d bytes; cache %llu hits, %llu misses; %llu from pack, opened in %.3f ms); %d tests %.3f ms, %d failing\n",
+           nall, tload * 1e3, (tc + tc1) * 1e3, bytes, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, pack_secs * 1e3, ntests, trun * 1e3, fail);
+    pack_flush();
+    if (proofs && !has_z3()) { proofs = 0; printf("z3 not on PATH: no early cutoff\n"); }
+    if (proofs) z3_start();
+    char *es = read_file(edits, &n); rp = es; rend = es + n;
+    int ne = 0, nrej = 0, sel_total = 0, full_total = 0, ncut = 0, ntry = 0, bad = 0;
+    double *ts[NT]; int nts[NT] = { 0 }; for (int k = 0; k < NT; k++) ts[k] = xmalloc(sizeof(double) * (n / 4 + 1));
+    for (;;) {
+        skipws(); if (rp >= rend) break; ne++;
+        double t[NT] = { 0 }, a = now();
+        SX *x = readx(); double b = now(); t[T_PARSE] = b - a;
+        Def *d = parse_def(x); Def *old = defs[d->sym];
+        int ok = !(old && old->kind != d->kind); if (!ok) err = "an edit cannot change a definition's kind";
+        if (ok) ok = put_def(d, 1);
+        a = now(); t[T_HASH] = a - b;
+        if (!ok) { nrej++; printf("#%d %s: rejected (%s); store unchanged\n", ne, sym_name[d->sym], err); continue; }
+        int fn = d->kind == D_FN, tst = d->kind == D_TEST;
+        u64 miss0 = cache_misses;
+        if (fn) code_for(d, 0); if (fn || tst) code_for(d, 1);
+        b = now(); t[T_GEN] = b - a;
+        if (fn) slots[0][d->sym] = (u64)d->code[0]; if (fn || tst) slots[1][d->sym] = (u64)d->code[1];
+        a = now(); t[T_PATCH] = a - b;
+        int nt = -1; if (tst && !test_of_sym[d->sym]) nt = add_test(d->sym);
+        int nsel = fn || tst ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
+        b = now(); t[T_SEL] = b - a;
+        const char *how = ""; char extra[4200] = "";
+        if (nsel && fn && old && proofs) {
+            ntry++; char cex[4096] = ""; int r = prove_equiv(old, d, cex, sizeof cex);
+            a = now(); t[T_PROOF] = a - b; b = a;
+            if (r == 1) { for (int i = 0; i < nsel; i++) extend_trace(sel_buf[i], d->sym); ncut++; how = " proved equal, reran none"; nsel = 0; }
+            else how = r == 0 ? " differs" : r == -1 ? " outside fragment" : " unknown";
+            if (r == 0) snprintf(extra, sizeof extra, "%s", cex);
+        }
+        int nf = 0; for (int i = 0; i < nsel; i++) { Test *tt = &tests[sel_buf[i]]; int was = tt->ok || !tt->trace; run_test(sel_buf[i]); if (!tt->ok && was) nf++; }
+        a = now(); t[T_RUN] = a - b;
+        sel_total += nsel; full_total += ntests;
+        if (d->kind == D_PROVE && proofs) { char cex[4096] = ""; int r = prove(d, cex, sizeof cex); a = now(); t[T_PROOF] = a - b; b = a;
+            how = r == 1 ? " claim proved" : r == 0 ? " claim REFUTED" : r == -1 ? " claim outside fragment" : " claim unknown"; snprintf(extra, sizeof extra, "%s", cex); }
+        int ebad = 0; if (check) { double c = now(); ebad = check_all(); t[T_FULL] = now() - c; bad += ebad; }
+        printf("#%d %s%s: parse %.1f hash %.1f codegen %.1f%s patch %.2f select %.1f (%d of %d) run %.1f us",
+               ne, old ? "" : "new ", sym_name[d->sym], t[T_PARSE] * 1e6, t[T_HASH] * 1e6, t[T_GEN] * 1e6, cache_misses == miss0 && (fn || tst) ? " (cached)" : "",
+               t[T_PATCH] * 1e6, t[T_SEL] * 1e6, nsel0, ntests, t[T_RUN] * 1e6);
+        if (*how) printf(";%s %s (%.2f ms)", how, extra, t[T_PROOF] * 1e3);
+        if (nf) printf("; %d newly failing", nf);
+        if (check) printf("; full rerun %.1f us %s", t[T_FULL] * 1e6, ebad ? "UNSOUND" : "agrees");
+        printf("\n");
+        for (int k = 0; k < NT; k++) if (k != T_PROOF || t[k] > 0) ts[k][nts[k]++] = t[k];
+        pack_flush();
+    }
+    printf("%d edits (%d rejected): reran %d tests where a full rerun would run %d; %d of %d equivalence proofs cut off reruns",
+           ne, nrej, sel_total, full_total, ncut, ntry);
+    if (check) printf("; selection %s", bad ? "UNSOUND" : "sound on every edit");
+    printf("\nmedian/mean us:");
+    for (int k = 0; k < NT; k++) { if (!nts[k]) continue; qsort(ts[k], nts[k], sizeof(double), dcmp); double s = 0; for (int i = 0; i < nts[k]; i++) s += ts[k][i];
+        printf(" %s %.1f/%.1f", tnames[k], ts[k][nts[k] / 2] * 1e6, s / nts[k] * 1e6); }
+    printf("\n");
+    return bad != 0;
+}

@@ -11,18 +11,36 @@ static void rtest_add(int s, int t) {
 }
 static int trace_has(Test *t, int s) { int lo = 0, hi = t->ntrace - 1; while (lo <= hi) { int m = (lo + hi) / 2; if (t->trace[m] == s) return m; if (t->trace[m] < s) lo = m + 1; else hi = m - 1; } return -1; }
 typedef i64 (*fn0)(void);
+/* static call closure of a definition: every definition a run of it could execute.  Executed
+ * definitions are a subset, so the trace table only needs clearing and scanning there; cost is
+ * O(closure), independent of how many symbols the program has. */
+static u32 *tc_mark, tc_epoch; static int *tc_stack, *tc_out, *tc_hit;
+static int closure(int root) {
+    if (!tc_mark) { tc_mark = xcalloc(MAXSYM, 4); tc_stack = xmalloc(MAXSYM * sizeof(int)); tc_out = xmalloc(MAXSYM * sizeof(int)); tc_hit = xmalloc(MAXSYM * sizeof(int)); }
+    if (++tc_epoch == 0) { memset(tc_mark, 0, MAXSYM * 4); tc_epoch = 1; }
+    int sp = 0, n = 0; tc_stack[sp++] = root; tc_mark[root] = tc_epoch;
+    while (sp) { int s = tc_stack[--sp]; tc_out[n++] = s; Def *d = defs[s];
+        for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (tc_mark[c] != tc_epoch) { tc_mark[c] = tc_epoch; tc_stack[sp++] = c; } } }
+    return n;
+}
+static int icmp(const void *a, const void *b) { int x = *(int *)a, y = *(int *)b; return (x > y) - (x < y); }
+/* run test t traced; executed definitions go to tc_hit[0..*nhit), sorted */
+static i64 exec_traced(Test *t, int *nhit) {
+    volatile u8 *tr = (u8 *)TRACE; int n = closure(t->sym);
+    for (int i = 0; i < n; i++) tr[tc_out[i]] = 0;
+    arena_reset(); i64 r = ((fn0)defs[t->sym]->code[1])();
+    int h = 0; for (int i = 0; i < n; i++) if (tr[tc_out[i]]) tc_hit[h++] = tc_out[i];
+    trace_bytes_scanned += n; qsort(tc_hit, h, sizeof(int), icmp); *nhit = h; return r;
+}
 static i64 run_test(int ti) {
-    Test *t = &tests[ti]; Def *d = defs[t->sym];
-    volatile u8 *tr = (u8 *)TRACE; memset((void *)tr, 0, nsym); arena_reset();
-    i64 r = ((fn0)d->code[1])();
-    free(t->trace); free(t->trace_sh); int n = 0;
-    const u64 *w = (const u64 *)TRACE; int nw = (nsym + 7) / 8; trace_bytes_scanned += nw * 8;
-    for (int i = 0; i < nw; i++) if (w[i]) for (int j = 0; j < 8; j++) if (tr[i * 8 + j]) n++;
-    t->trace = xmalloc(n * sizeof(int) + 1); t->trace_sh = xmalloc(n * sizeof(H) + 1); t->ntrace = 0;
-    for (int i = 0; i < nw; i++) if (w[i]) for (int j = 0; j < 8; j++) if (tr[i * 8 + j]) {
-        int s = i * 8 + j; int k = t->ntrace++; t->trace[k] = s; t->trace_sh[k] = defs[s]->sh;
+    Test *t = &tests[ti]; int n; i64 r = exec_traced(t, &n);
+    int *tr = xmalloc(n * sizeof(int) + 1); H *sh = xmalloc(n * sizeof(H) + 1);
+    for (int k = 0; k < n; k++) { int s = tc_hit[k]; tr[k] = s; sh[k] = defs[s]->sh;
+        /* rtest already lists ti for anything in the previous trace */
+        if (trace_has(t, s) >= 0) continue;
         int dup = 0; for (int q = 0; q < nrtest[s]; q++) if (rtest[s][q] == ti) { dup = 1; break; }
         if (!dup) rtest_add(s, ti); }
+    free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = n;
     t->result = r; t->ok = r != 0; return r;
 }
 static int add_test(int sym) {

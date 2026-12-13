@@ -8,9 +8,14 @@ static void add_rdep(int callee, int caller) {
 static void del_rdep(int callee, int caller) {
     for (int i = 0; i < nrdeps[callee]; i++) if (rdeps[callee][i] == caller) { rdeps[callee][i] = rdeps[callee][--nrdeps[callee]]; return; }
 }
-static int reaches(int from, int target, u8 *seen) {
-    if (from == target) return 1; if (seen[from]) return 0; seen[from] = 1; Def *d = defs[from]; if (!d) return 0;
-    for (int i = 0; i < d->ncallees; i++) if (reaches(d->callees[i], target, seen)) return 1;
+/* does a call path lead from `from` to `target`?  epoch marks keep this O(reached), not O(symbols) */
+static u32 *rc_mark, rc_epoch; static int *rc_stack;
+static int reaches(int from, int target) {
+    if (!rc_mark) { rc_mark = xcalloc(MAXSYM, 4); rc_stack = xmalloc(MAXSYM * sizeof(int)); }
+    if (++rc_epoch == 0) { memset(rc_mark, 0, MAXSYM * 4); rc_epoch = 1; }
+    int sp = 0; rc_stack[sp++] = from; rc_mark[from] = rc_epoch;
+    while (sp) { int s = rc_stack[--sp]; if (s == target) return 1; Def *d = defs[s]; if (!d) continue;
+        for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (rc_mark[c] != rc_epoch) { rc_mark[c] = rc_epoch; rc_stack[sp++] = c; } } }
     return 0;
 }
 static const char *err;
@@ -30,12 +35,14 @@ static int put_def(Def *d, int check) {
     if (check) {
         defs[d->sym] = d;
         int ok = check_def(d);
-        if (ok && old && d->kind == D_FN) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_def(defs[rdeps[d->sym][i]]);
-        if (ok && d->kind == D_FN) { static u8 *seen; if (!seen) seen = xmalloc(MAXSYM);
-            for (int i = 0; ok && i < d->ncallees; i++) { memset(seen, 0, nsym); if (reaches(d->callees[i], d->sym, seen)) { ok = 0; err = "recursion is not allowed"; } } }
-        if (!ok) { defs[d->sym] = old; if (old) for (int i = 0; i < nrdeps[d->sym]; i++) typecheck(defs[rdeps[d->sym][i]]); return 0; } /* restore callers' node types */
+        /* callers only need rechecking (and type restoring on rejection) if d's signature changed */
+        int sig = old && (old->kind != d->kind || old->np != d->np || old->rty != d->rty); for (int i = 0; old && !sig && i < d->np; i++) sig = old->pty[i] != d->pty[i];
+        if (ok && sig) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_def(defs[rdeps[d->sym][i]]);
+        if (ok && d->kind == D_FN) for (int i = 0; ok && i < d->ncallees; i++) if (reaches(d->callees[i], d->sym)) { ok = 0; err = "recursion is not allowed"; }
+        if (!ok) { defs[d->sym] = old; if (sig) for (int i = 0; i < nrdeps[d->sym]; i++) typecheck(defs[rdeps[d->sym][i]]); return 0; } /* restore callers' node types */
     }
-    if (old) { for (int i = 0; i < old->ncallees; i++) del_rdep(old->callees[i], d->sym); invalidate_merkle(d->sym); d->prev = old; }
+    /* callers' Merkle hashes and solver definitions name old's hash; drop them (old itself is kept as d->prev) */
+    if (old) { for (int i = 0; i < old->ncallees; i++) del_rdep(old->callees[i], d->sym); for (int i = 0; i < nrdeps[d->sym]; i++) invalidate_merkle(rdeps[d->sym][i]); d->prev = old; }
     else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
     defs[d->sym] = d; d->mk_state = 0;
     for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], d->sym);
