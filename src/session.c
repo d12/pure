@@ -77,14 +77,17 @@ static int session(const char *file, const char *edits, int check, int proofs) {
         if (ok) ok = put_def(d, 1);
         a = now(); t[T_HASH] = a - b;
         if (!ok) { nrej++; printf("#%d %s: rejected (%s); store unchanged\n", ne, sym_name[d->sym], err); continue; }
-        int fn = d->kind == D_FN, tst = d->kind == D_TEST;
+        int fn = d->kind == D_FN, tst = d->kind == D_TEST, rec = d->kind == D_REC;
         u64 miss0 = cache_misses;
         if (fn) code_for(d, 0); if (fn || tst) code_for(d, 1);
+        if (rec) for (int i = 0; i < nrdeps[d->sym]; i++) { Def *u = defs[rdeps[d->sym][i]]; /* field offsets live in the users' code */
+            if (u->kind == D_FN) { code_for(u, 0); slots[0][u->sym] = (u64)u->code[0]; }
+            if (u->kind == D_FN || u->kind == D_TEST) { code_for(u, 1); slots[1][u->sym] = (u64)u->code[1]; } }
         b = now(); t[T_GEN] = b - a;
         if (fn) slots[0][d->sym] = (u64)d->code[0]; if (fn || tst) slots[1][d->sym] = (u64)d->code[1];
         a = now(); t[T_PATCH] = a - b;
         int nt = -1; if (tst && !test_of_sym[d->sym]) nt = add_test(d->sym);
-        int nsel = fn || tst ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
+        int nsel = fn || tst || rec ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
         b = now(); t[T_SEL] = b - a;
         const char *how = ""; char extra[4200] = "";
         if (nsel && fn && old && proofs) {

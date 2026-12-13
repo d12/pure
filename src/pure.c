@@ -53,7 +53,7 @@
 /* ------------------------------------------------------------ drivers */
 static int compile_all(int trc, double *secs) {
     double t0 = now(); int bytes = 0;
-    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE) bytes += compile_def(d, trc); }
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN || d->kind == D_TEST) bytes += compile_def(d, trc); }
     if (secs) *secs = now() - t0; return bytes;
 }
 static void register_tests(void) {
@@ -76,13 +76,15 @@ static i64 arena_block(i64 len, int byte) { u64 *c = arena_ctl; i64 p = c[0]; c[
 static i64 parse_arg(const char *s, int ty) {
     if (tkind[ty] == 0) return strtoll(s, 0, 10);
     if (ty == T_BYTES) { i64 n = strlen(s), p = arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
-    if (tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
+    if (tkind[ty] == 3 || tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
     i64 n = *s ? 1 : 0; for (const char *q = s; *q; q++) n += *q == ','; i64 p = arena_block(n, 0); char *e = (char *)s;
     for (i64 i = 0; i < n; i++) { ((i64 *)p)[1 + i] = strtoll(e, &e, 10); if (*e == ',') e++; } return p;
 }
 static void print_val(FILE *f, i64 v, int ty) {
     if (tkind[ty] == 0) { fprintf(f, "%lld", (long long)v); return; }
     i64 n = *(i64 *)v;
+    if (tkind[ty] == 3) { Def *r = defs[telem[ty]]; fprintf(f, "(%s", sym_name[r->sym]);
+        for (int i = 0; i < r->nf; i++) { fprintf(f, " %s=", sym_name[r->fname[i]]); print_val(f, ((i64 *)v)[1 + i], r->fty[i]); } fputc(')', f); return; }
     if (ty == T_BYTES) { fputc('"', f); for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f); return; }
     fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }

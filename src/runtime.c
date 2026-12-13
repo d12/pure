@@ -3,10 +3,13 @@ static u8 *code_region; static size_t code_used, code_cap = 1UL << 30;
 typedef struct { H key; void *p; int len; } CEnt;
 static CEnt *cache; static int cache_cap, cache_n;
 static u64 cache_hits, cache_misses;
+#ifndef PURE_BUILD_ID
+#define PURE_BUILD_ID 0
+#endif
 static H code_key(Def *d, int arch, int trc) {
     /* what the machine code depends on: the body with callees as slot ids, own slot id, target, mode */
-    Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2);
-    for (int i = 0; i < d->ncallees; i++) bput(&b, &d->callees[i], 4);
+    Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2); u64 bid = PURE_BUILD_ID; bput(&b, &bid, 8); /* the compiler itself */
+    for (int i = 0; i < d->ncallees; i++) { bput(&b, &d->callees[i], 4); Def *c = defs[d->callees[i]]; if (c && c->kind == D_REC) bput(&b, &c->sh, 16); } /* field offsets */
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static CEnt *cache_find(H k, int insert) {
@@ -80,7 +83,7 @@ static void sym_init(void) {
     for (int p = 0; p < NPRIM; p++) prim_sym[p] = intern(prim_names[p], strlen(prim_names[p]));
 #define I(v, s) v = intern(s, strlen(s))
     I(S_def, "def"); I(S_test, "test"); I(S_prove, "prove"); I(S_if, "if"); I(S_let, "let"); I(S_for, "for"); I(S_while, "while"); I(S_and, "and"); I(S_or, "or");
-    I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget");
+    I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget"); I(S_rec, "rec"); I(S_new, "new"); I(S_dot, ".");
 #undef I
 }
 

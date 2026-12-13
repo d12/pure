@@ -1,0 +1,35 @@
+; Records: (rec R (field T) ...) is a fixed-layout immutable block.
+; (new R v...) builds one; (. R field e) reads a field. Naming R keeps a field
+; offset a function of the reading definition and R alone, and code that uses R
+; marks R as executed, so editing R reruns exactly the tests that touched it.
+(rec item (sku bytes) (cents int) (qty int))
+(rec order (id int) (items (arr item)) (coupon int))
+(rec money (cents int) (ok int))
+(rec point (x int) (y int))
+
+(def line-total ((i item)) (* (. item cents i) (max (. item qty i) 0)))
+(def subtotal ((o order)) (let xs (. order items o) (for k 0 (len xs) s 0 (+ s (line-total (get xs k (new item "" 0 0)))))))
+(def discount ((sub int) (coupon int)) ; coupon is a percentage, clamped to [0, 100]
+  (/ (* sub (max (min coupon 100) 0)) 100))
+(def total ((o order)) money
+  (let s (subtotal o) (new money (- s (discount s (. order coupon o))) (>= s 0))))
+(def cart () order
+  (new order 7 (arr 3 i (new item (if (== i 0) "tea" (if (== i 1) "mug" "cake")) (+ 250 (* i 100)) (+ i 1))) 10))
+(def with-coupon ((o order) (c int)) order (new order (. order id o) (. order items o) c))
+(def sku-of ((o order) (k int)) bytes (. item sku (get (. order items o) k (new item "?" 0 0))))
+
+(test cart-subtotal (== (subtotal (cart)) 2300))
+(test cart-total (== (. money cents (total (cart))) 2070))
+(test coupon-clamped (== (. money cents (total (with-coupon (cart) 250))) 0))
+(test sku (== (bget (sku-of (cart) 2) 0 0) 99))
+(test sku-missing (== (bget (sku-of (cart) 9) 0 0) 63))
+
+(def manhattan ((a point) (b point)) (+ (abs (- (. point x a) (. point x b))) (abs (- (. point y a) (. point y b)))))
+(def abs (x) (if (< x 0) (neg x) x))
+(def swap ((p point)) point (new point (. point y p) (. point x p)))
+(prove swap-twice ((p point)) (== (manhattan (swap (swap p)) p) 0))
+(prove manhattan-symmetric ((a point) (b point)) (== (manhattan a b) (manhattan b a)))
+(prove line-total-no-qty ((i item)) (or (> (. item qty i) 0) (== (line-total i) 0)))
+(def rename ((i item) (s bytes)) item (new item s (. item cents i) (. item qty i)))
+(prove rename-keeps-total ((i item) (s bytes)) (== (line-total (rename i s)) (line-total i)))
+(prove wrong-discount-unbounded (s c) (<= (discount s c) s))
