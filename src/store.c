@@ -22,12 +22,15 @@ static const char *err;
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         if (!c) { err = "call to undefined function"; return 0; }
-        if (c->kind != D_FN) { err = "call to a test or proof"; return 0; }
+        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : "call to a test or proof"; return 0; }
         if (c->np != e->n) { err = "arity mismatch"; return 0; } }
+    if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
+        if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
+        if (e->k == K_NEW && r->nf != e->n) { err = "new: wrong number of fields"; return 0; } }
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
-static int check_def(Def *d) { if (!check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
+static int check_def(Def *d) { if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
 static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
@@ -35,10 +38,11 @@ static int put_def(Def *d, int check) {
     if (check) {
         defs[d->sym] = d;
         int ok = check_def(d);
-        /* callers only need rechecking (and type restoring on rejection) if d's signature changed */
-        int sig = old && (old->kind != d->kind || old->np != d->np || old->rty != d->rty); for (int i = 0; old && !sig && i < d->np; i++) sig = old->pty[i] != d->pty[i];
+        /* callers only need rechecking (and type restoring on rejection) if d's signature changed; a record's
+         * users always do, since the check also resolves their field offsets */
+        int sig = old && (old->kind != d->kind || old->np != d->np || old->rty != d->rty || d->kind == D_REC); for (int i = 0; old && !sig && i < d->np; i++) sig = old->pty[i] != d->pty[i];
         if (ok && sig) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_def(defs[rdeps[d->sym][i]]);
-        if (ok && d->kind == D_FN) for (int i = 0; ok && i < d->ncallees; i++) if (reaches(d->callees[i], d->sym)) { ok = 0; err = "recursion is not allowed"; }
+        if (ok && (d->kind == D_FN || d->kind == D_REC)) for (int i = 0; ok && i < d->ncallees; i++) if (reaches(d->callees[i], d->sym)) { ok = 0; err = d->kind == D_REC ? "records may not contain themselves" : "recursion is not allowed"; }
         if (!ok) { defs[d->sym] = old; if (sig) for (int i = 0; i < nrdeps[d->sym]; i++) typecheck(defs[rdeps[d->sym][i]]); return 0; } /* restore callers' node types */
     }
     /* callers' Merkle hashes and solver definitions name old's hash; drop them (old itself is kept as d->prev) */

@@ -4,6 +4,8 @@ CFLAGS   ?= -O2 -w
 A64CC    ?= aarch64-linux-gnu-gcc
 PURE      := build/pure
 SRCS     := $(wildcard src/*.c)
+# Cached machine code is keyed by this: a compiler whose sources differ never reuses another's code.
+BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard examples/*.pure)
 
 .PHONY: all test prove check arm64 blake3-check clean
@@ -12,7 +14,7 @@ all: $(PURE)
 
 $(PURE): $(SRCS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ src/pure.c
+	$(CC) $(CFLAGS) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c
 
 # Run every example's tests natively.
 test: $(PURE)
@@ -33,7 +35,7 @@ check: test prove
 # ARM64 build, for running under qemu-aarch64 on x86-64 hosts.
 arm64:
 	@mkdir -p build
-	$(A64CC) $(CFLAGS) -static -o build/pure-a64 src/pure.c
+	$(A64CC) $(CFLAGS) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -o build/pure-a64 src/pure.c
 
 # src/blake3.c against the official test vectors.
 blake3-check:

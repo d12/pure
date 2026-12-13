@@ -294,6 +294,18 @@ static Op gen(Node *e, int wantA) {
         }
         tt = m; return finish(wantA);
     }
+    case K_NEW: { /* [nfields][fields] */
+        Op v[256]; if (e->n > 256) die("too many fields");
+        for (int i = 0; i < e->n; i++) { v[i] = gen(e->kid[i], 0); if (v[i].k == O_A) die("internal: field in A"); }
+        int ltrap = newlab(), lend = newlab();
+        load(RA(), (Op){ O_IMM, 8 + 8LL * e->n }); ld_abs(RC(), ARENA); r_add(RA(), RC()); ld_abs(RB(), ARENA + 8); r_cmp(RA(), RB()); jcc(C_A, ltrap); st_abs(ARENA, RA());
+        load(RA(), (Op){ O_IMM, e->n }); st_word(RC(), 0, RA());
+        for (int i = 0; i < e->n; i++) { load(RA(), v[i]); st_word(RC(), 8 + 8 * i, RA()); }
+        jmp(lend); place(ltrap); trap(); place(lend);
+        if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, 2, XA); else a_mov(AA, AC);
+        tt = m; return finish(wantA);
+    }
+    case K_FIELD: load(RA(), gen(e->kid[0], 1)); ld_word(RA(), RA(), 8 + 8 * e->ix); tt = m; return finish(wantA);
     case K_STR: { /* immutable, so the block lives in the code itself: jump over it, take its address */
         int ldata = newlab(), lover = newlab(); jmp(lover);
         if (ARCH == A64) while (cpos & 3) e8(0); else while (cpos & 7) e8(0x90);
@@ -337,6 +349,19 @@ static Op gen(Node *e, int wantA) {
 }
 
 static int vs_cmp(const void *x, const void *y) { double a = weight[*(int *)x], b = weight[*(int *)y]; return a < b ? 1 : a > b ? -1 : *(int *)x - *(int *)y; }
+static void trace_mark(int sym) {
+    if (ARCH == X64) { e8(0xC6); e8(0x04); e8(0x25); e32((u32)(TRACE + sym)); e8(1); }
+    else { a_movimm(16, TRACE + sym); ei(0x52800031); ei(0x39000000 | 16 << 5 | 17); }
+}
+static int rec_used[256], nrec_used;
+static void collect_recs(Node *e) {
+    if (e->k == K_NEW || e->k == K_FIELD) { int seen = 0; for (int i = 0; i < nrec_used; i++) seen |= rec_used[i] == e->a; if (!seen && nrec_used < 256) rec_used[nrec_used++] = e->a; else if (!seen) die("too many records in one definition"); }
+    for (int i = 0; i < e->n; i++) if (e->kid[i]) collect_recs(e->kid[i]);
+}
+/* A function's code also depends on the layout of the records its body builds
+ * or reads (field offsets), so executing it marks those records as executed
+ * too: editing a record then selects exactly the tests that ran code using it. */
+static void trace_marks(Def *d) { trace_mark(d->sym); nrec_used = 0; collect_recs(d->body); for (int i = 0; i < nrec_used; i++) trace_mark(rec_used[i]); }
 static void emit_body(Def *d) {
     cpos = 0; nlab = 0; nfix = 0; tt = d->nloc; tmax = tt; loopdepth = 0;
     int nr = ARCH == X64 ? 5 : 10, k = nsaved;
@@ -345,7 +370,7 @@ static void emit_body(Def *d) {
         for (int i = 0; i < k; i++) { int r = X_SAVED[i]; if (r >= 8) e8(0x41); e8(0x50 + (r & 7)); }
         int S = 8 * nmem + (((k + nmem) & 1) ? 8 : 0);
         if (S) { x_rex(0, 4); e8(0x81); e8(0xEC); e32(S); }
-        if (traced) { e8(0xC6); e8(0x04); e8(0x25); e32((u32)(TRACE + d->sym)); e8(1); }
+        if (traced) trace_marks(d);
         for (int i = 0; i < d->np; i++) store(i, X_ARGS[i]);
     } else {
         int F = (8 * nmem + 8 * k + 16 + 15) & ~15; if (F > 4095) die("frame too large");
@@ -353,8 +378,7 @@ static void emit_body(Def *d) {
         ei(0xF9000000 | (u32)((F - 16) / 8) << 10 | 31 << 5 | 29); ei(0xF9000000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
         ei(0x91000000 | (u32)(F - 16) << 10 | 31 << 5 | 29);
         for (int i = 0; i < k; i++) ei(0xF9000000 | (u32)(nmem + i) << 10 | 31 << 5 | A_SAVED[i]);
-        if (traced) { a_movimm(16, TRACE + d->sym);
-            ei(0x52800031); ei(0x39000000 | 16 << 5 | 17); }
+        if (traced) trace_marks(d);
         for (int i = 0; i < d->np; i++) store(i, i);
     }
     (void)nr;
