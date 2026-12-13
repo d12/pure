@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure serve FILES ENTRY [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure migrate FILES --db DIR [--check] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure version FILES | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure migrate FILES --db DIR [--check] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -13,6 +13,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1, serial = 0;
         for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--serial-proofs")) serial = 1; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else if (!strcmp(argv[i], "--prove-always")) proofs = 2; else usage(); }
         return session(files, nf, argv[3], check, proofs, serial); }
+    if (!strcmp(argv[1], "version")) { /* the app version pure serve reports: a hash of the files' contents (src/reload.c) */
+        H *fh = xmalloc(nf * sizeof(H)); for (int i = 0; i < nf; i++) { size_t n; char *s = read_file(files[i], &n); fh[i] = hbytes(s, n); free(s); }
+        char hx[33]; hex_h(files_version(fh, nf), hx); printf("%s\n", hx); return 0; }
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "run")) {
         if (argc < 4) usage();
@@ -50,12 +53,14 @@ int main(int argc, char **argv) {
             int len = codegen(d, arch, 0); FILE *f = fopen(path, "wb"); fwrite(cb, 1, len, f); fclose(f);
             printf("== %s, %d bytes: %s\n", arch ? "arm64" : "x86-64", len, path); }
     } else if (!strcmp(argv[1], "serve")) {
+        { int k = 4; for (int i = 4; i < argc; i++) if (!strcmp(argv[i], "--reload")) rl_on = 1; else argv[k++] = argv[i]; argc = k; } /* the one flag without a value */
         if (argc < 4) usage(); int port = 8080, workers = 1, hport = 0; const char *dbdir = NULL, *trap = NULL, *frm = NULL, *tick = NULL;
         for (int i = 4; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--workers")) workers = atoi(argv[i + 1]);
             else if (!strcmp(argv[i], "--endpoint") && fl_nend < 64) fl_end[fl_nend++] = argv[i + 1]; else if (!strcmp(argv[i], "--sign") && fl_nsign < 64) fl_sign[fl_nsign++] = argv[i + 1]; else if (!strcmp(argv[i], "--ca")) snprintf(cl_ca, sizeof cl_ca, "%s", argv[i + 1]); else if (!strcmp(argv[i], "--max-steps")) fl_max = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--db")) dbdir = argv[i + 1]; else if (!strcmp(argv[i], "--health-port")) hport = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--trap")) trap = argv[i + 1]; else if (!strcmp(argv[i], "--frame")) frm = argv[i + 1]; else if (!strcmp(argv[i], "--push")) hst_push_name = argv[i + 1]; else if (!strcmp(argv[i], "--key")) mac_add_key(argv[i + 1]);
             else if (!strcmp(argv[i], "--tick")) tick = argv[i + 1]; else if (!strcmp(argv[i], "--tick-ms")) tk_poll = atoi(argv[i + 1]) < 1 ? 1 : atoi(argv[i + 1]); else if (!strcmp(argv[i], "--tick-workers")) tk_nw = atoi(argv[i + 1]) < 1 ? 1 : atoi(argv[i + 1]); else if (!strcmp(argv[i], "--jobs")) tk_max = atoi(argv[i + 1]) < 1 ? 1 : atoi(argv[i + 1]);
             else if (!strcmp(argv[i], "--cache-mb")) memo_budget = (u64)(atoi(argv[i + 1]) < 0 ? 0 : atoi(argv[i + 1])) << 20; /* 0: no caching */
             else if (!strcmp(argv[i], "--blobs")) snprintf(blob_dir, sizeof blob_dir, "%s", argv[i + 1]); else if (!strcmp(argv[i], "--blob-ttl")) blob_ttl = atol(argv[i + 1]);
+            else if (!strcmp(argv[i], "--reload-ms")) rl_poll = atoi(argv[i + 1]) < 1 ? 1 : atoi(argv[i + 1]); else if (!strcmp(argv[i], "--reload-wait-ms")) rl_wait = atoi(argv[i + 1]) < 0 ? 0 : atoi(argv[i + 1]);
             else if (!strcmp(argv[i], "--max-spool")) blob_max_spool = strtoull(argv[i + 1], 0, 10);
             else if (!strcmp(argv[i], "--config")) { if (cf_n == 16) die("at most 16 --config files"); cf_files[cf_n++] = argv[i + 1]; }
             else if (!strcmp(argv[i], "--violations")) { if (!(fl_vlog = fopen(argv[i + 1], "a"))) die("cannot open %s", argv[i + 1]); } else usage(); }

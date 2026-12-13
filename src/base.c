@@ -1,6 +1,10 @@
 typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
 
-static void die(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
+/* die_jmp: pure serve --reload parses a saved file under it, so a syntax error rejects the reload instead of ending the server */
+static jmp_buf *die_jmp; static char die_msg[512];
+static void die(const char *f, ...) { va_list a; va_start(a, f);
+    if (die_jmp) { vsnprintf(die_msg, sizeof die_msg, f, a); va_end(a); jmp_buf *j = die_jmp; die_jmp = 0; longjmp(*j, 1); }
+    vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("oom"); return p; }
 static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s); if (!p) die("oom"); return p; }
