@@ -493,7 +493,9 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if (hst_o.db >= 0 || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
-    double tc; compile_all(0, &tc); pack_flush(); if (hst_o.db >= 0) db_serve_logged();
+    double tc; compile_all(0, &tc); pack_flush();
+    if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
+    if (hst_o.db >= 0) db_serve_logged();
     signal(SIGPIPE, SIG_IGN);
 #if defined(__APPLE__)
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */

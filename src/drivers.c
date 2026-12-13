@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES ENTRY [--port N] [--frame FN] [--trap FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N]] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES ENTRY [--port N] [--frame FN] [--trap FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N]] | pure migrate FILES --db DIR [--check] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -37,6 +37,10 @@ int main(int argc, char **argv) {
             printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
         return bad != 0;
+    } else if (!strcmp(argv[1], "migrate")) { /* src/migrate.c, docs/tables.md */
+        const char *dbdir = NULL; int check = 0;
+        for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--db") && i + 1 < argc) dbdir = argv[++i]; else if (!strcmp(argv[i], "--check")) check = 1; else usage(); }
+        return migrate_main(dbdir, check);
     } else if (!strcmp(argv[1], "disasm")) {
         if (argc < 4) usage(); Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d) die("no def");
         for (int arch = 0; arch < 2; arch++) { char path[64]; snprintf(path, sizeof path, "/tmp/pure_%s.bin", arch ? "a64" : "x64");
