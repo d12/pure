@@ -20,7 +20,8 @@
  *     the definitions it executed.  Recording that set (one byte store per
  *     call) gives a sound, cheap selection rule.
  *   - codegen of a definition depends only on its own body (calls go through
- *     a slot table), so an edit recompiles exactly one definition.
+ *     a slot table), so an edit recompiles exactly one definition; production
+ *     code also copies in small callees, whose bodies its code key names.
  *   - definitions have a Merkle hash; proofs are cached under it.
  */
 #define _GNU_SOURCE
