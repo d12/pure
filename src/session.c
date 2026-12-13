@@ -55,9 +55,9 @@ static int check_all(void) {
 static int dcmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
 enum { T_PARSE, T_HASH, T_GEN, T_PATCH, T_SEL, T_RUN, T_PROOF, T_FULL, NT };
 static const char *tnames[NT] = { "parse", "hash", "codegen", "patch", "select", "run", "proof", "full" };
-static int session(const char *file, const char *edits, int check, int proofs) {
-    size_t n; char *src = read_file(file, &n);
-    double t0 = now(); load_text(src, n); double tload = now() - t0;
+static int session(char **files, int nfiles, const char *edits, int check, int proofs) {
+    size_t n;
+    double t0 = now(); load_files(files, nfiles); double tload = now() - t0;
     double tc; int bytes = compile_all(0, &tc); double tc1; bytes += compile_all(1, &tc1); register_tests();
     t0 = now(); int fail = 0; for (int i = 0; i < ntests; i++) { run_test(i); fail += !tests[i].ok; } double trun = now() - t0;
     printf("load %d defs %.3f ms; compile %.3f ms (%d bytes; cache %llu hits, %llu misses; %llu from pack, opened in %.3f ms); %d tests %.3f ms, %d failing\n",

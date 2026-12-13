@@ -106,7 +106,7 @@ static void binop(int p, Op b) {
             return;
         }
         if (b.k == O_IMM) { load(XB, b); b = (Op){ O_VS, -1 }; }
-        if (b.v == -1) { if (p == P_MUL) x_rr((u8[]){ 0x0F, 0xAF }, 2, XA, XB); else x_rr(&opc[p], 1, XB, XA); return; }
+        if (b.v == -1) { if (p == P_MUL) x_rr((u8[]){ 0x0F, 0xAF }, 2, XA, XB); else x_rr(&opc[p], 1, XA, XB); return; }
         if (p == P_MUL) x_rvs((u8[]){ 0x0F, 0xAF }, 2, XA, b.v); else x_rvs(&opc[p], 1, XA, b.v);
         return;
     }
