@@ -107,6 +107,48 @@ static int bk_root_at(DbFile *f, u64 seq, DbRoot *out) {
 }
 static i64 bk_root_ptr(DbFile *f, DbRoot *r) { return r->root ? (i64)(f->map + r->root) : 0; }
 
+/* ---- sources.  A database directory (src/dbstore.c, what `pure serve --db` writes) or a node log file
+ * (src/dbfile.c, fixtures).  A commit's identity (src) is the hash of its record: in a directory the TXN
+ * record of that commit (a checkpoint of the same commit is a different record, so it is used only when
+ * there is no TXN, as after a restore); in a node log, its root record. */
+typedef struct { i64 root; u64 seq; H src; } BkSrc;
+static int bk_isdir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
+/* the commit to export from a directory: the newest at or below at (0: any) and written at or before at_time
+ * (0: any).  Records are walked by header and chain link (each one's prev is the stored hash of the one
+ * before), which costs a header read per record; only the chosen record is hashed in full, and if it fails
+ * (a commit being appended right now, or a torn tail) the commit before it is taken. */
+static int bk_dbs_pick(const char *dir, u64 at, u64 at_time, u64 *seq, H *src, char *err) {
+    char path[4200]; snprintf(path, sizeof path, "%s/data", dir); int fd = open(path, O_RDONLY); struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size < DBS_HDR) { if (fd >= 0) close(fd); snprintf(err, 256, "%s: not a database", path); return 0; }
+    u64 size = st.st_size; u8 *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
+    if (m == MAP_FAILED || *(u64 *)m != DBS_MAGIC) { if (m != MAP_FAILED) munmap(m, size); snprintf(err, 256, "%s: not a database (magic)", path); return 0; }
+    u64 cand[2] = { 0, 0 }, cs[2] = { 0, 0 }; H prev = { 0, 0 }; int first = 1; /* cand[0]: offset of the newest commit's record, cand[1]: the one before */
+    for (u64 off = DBS_HDR; off + sizeof(DbRec) <= size;) { DbRec *r = (DbRec *)(m + off);
+        if (r->magic != DBS_RECM || (r->kind != REC_TXN && r->kind != REC_CKPT) || r->len > size - off - sizeof *r || (r->len & 7) || (!first && !heq(r->prev, prev))) break;
+        if ((at && r->seq > at) || (at_time && r->time > at_time)) break;
+        if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; cand[0] = off; cs[0] = r->seq; } else if (r->kind == REC_TXN) cand[0] = off;
+        prev = r->hash; first = 0; off += sizeof *r + r->len; }
+    int ok = 0;
+    for (int i = 0; i < 2 && !ok; i++) { if (!cs[i]) { if (!cand[i] && !at) { *seq = 0; *src = (H){ 0, 0 }; ok = 1; } break; }
+        DbRec *r = (DbRec *)(m + cand[i]); if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { *seq = r->seq; *src = r->hash; ok = 1; } }
+    munmap(m, size);
+    if (ok && at && *seq != at) ok = 0;
+    if (!ok) snprintf(err, 256, "%s: no complete commit %s%llu", path, at ? "" : "at or before the given time, latest ", (unsigned long long)(at ? at : cs[0]));
+    return ok;
+}
+static int bk_src_open(const char *path, u64 at, u64 at_time, BkSrc *s, char *err) {
+    if (bk_isdir(path)) {
+        if (!bk_dbs_pick(path, at, at_time, &s->seq, &s->src, err)) return 0;
+        s->root = 0; if (!s->seq) return 1;
+        s->root = dbstore_open(path, 0, 0, s->seq, 1); /* read-only: no lock, no truncation; safe beside a running server */
+        if (dbs->seq != s->seq) { snprintf(err, 256, "%s: commit %llu could not be rebuilt (stopped at %llu)", path, (unsigned long long)s->seq, (unsigned long long)dbs->seq); return 0; }
+        return 1; }
+    if (at_time) { snprintf(err, 256, "%s: --at-time needs a database directory", path); return 0; }
+    DbFile *f = xmalloc(sizeof *f); dbfile_open(f, path, 0, 1); DbRoot r; if (!at) at = f->seq;
+    if (!bk_root_at(f, at, &r)) { snprintf(err, 256, "%s: no complete commit %llu", path, (unsigned long long)at); return 0; }
+    s->root = bk_root_ptr(f, &r); s->seq = r.seq; s->src = r.self; return 1;
+}
+
 /* write one backup file atomically (temporary file, fsync, rename, fsync of the directory) */
 /* root at commit seq (its identity src) as a full backup, or as an incremental over broot, the root the
  * base backup bh/be was taken from.  Sources are roots, not files: any store that can hand out a pinned
@@ -273,40 +315,42 @@ static void bk_hex(char *o, H h) { sprintf(o, "%016llx%016llx", (unsigned long l
 /* ---- pure backup ... */
 static void bk_usage(void) {
     die("usage:\n"
-        "  pure backup export DBFILE (-o OUT | -d DIR) [--at SEQ] [--since BACKUP] [--full-every K] [--keep-fulls K]\n"
+        "  pure backup export DB (-o OUT | -d DIR) [--at SEQ | --at-time NS] [--since BACKUP] [--full-every K] [--keep-fulls K]\n"
+        "      DB: a database directory (pure serve --db) or a node log file (fixtures); NS: CLOCK_REALTIME nanoseconds\n"
         "  pure backup verify FILE...                 every file on its own (frames, chain hash, order; state of a full)\n"
-        "  pure backup restore (FILE... | -d DIR [--to SEQ]) [-o NEWDBFILE]   no -o: verify the chain end to end only\n"
+        "  pure backup restore (FILE... | -d DIR [--to SEQ]) [-o NEWDBDIR | --fixture NEWLOGFILE]   neither: verify the chain end to end only\n"
         "  pure backup list DIR");
 }
 static int backup_main(int argc, char **argv) {
     if (argc < 3) bk_usage(); const char *cmd = argv[2]; char err[512] = ""; arena_reset(); /* bulk load builds each node in the arena first */
-    const char *o = 0, *dir = 0, *since = 0; u64 at = ~0ULL, to = ~0ULL; int full_every = 0, keep = 0; char *pos[256]; int np = 0;
+    const char *o = 0, *dir = 0, *since = 0; u64 at = ~0ULL, to = ~0ULL, at_time = 0; const char *fix = 0; int full_every = 0, keep = 0; char *pos[256]; int np = 0;
     for (int i = 3; i < argc; i++) {
         const char *a = argv[i]; const char *nx = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "-o") && nx) o = argv[++i]; else if (!strcmp(a, "-d") && nx) dir = argv[++i]; else if (!strcmp(a, "--since") && nx) since = argv[++i];
         else if (!strcmp(a, "--at") && nx) at = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--to") && nx) to = strtoull(argv[++i], 0, 10);
+        else if (!strcmp(a, "--at-time") && nx) at_time = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--fixture") && nx) fix = argv[++i];
         else if (!strcmp(a, "--full-every") && nx) full_every = atoi(argv[++i]); else if (!strcmp(a, "--keep-fulls") && nx) keep = atoi(argv[++i]);
         else if (a[0] == '-') bk_usage(); else if (np < 256) pos[np++] = argv[i];
     }
     if (!strcmp(cmd, "export")) {
         if (np != 1 || (!o == !dir)) bk_usage();
-        DbFile f; i64 live = dbfile_open(&f, pos[0], 0, 1); (void)live; DbRoot r;
-        if (at == ~0ULL) at = f.seq; if (!bk_root_at(&f, at, &r)) die("%s: no complete commit %llu", pos[0], (unsigned long long)at);
-        BkR base; int inc = 0; DbRoot br;
+        BkSrc t, bs; if (!bk_src_open(pos[0], at == ~0ULL ? 0 : at, at_time, &t, err)) die("%s", err); at = t.seq;
+        BkR base; int inc = 0;
         const char *bpath = since; char bbuf[4200]; BkFile *fl = 0; int nfl = 0;
         if (dir) { mkdir(dir, 0755); nfl = bk_list(dir, &fl);
-            if (nfl && fl[nfl - 1].seq == at) { printf("%s: commit %llu is already backed up\n", dir, (unsigned long long)at); return 0; }
+            if (nfl && fl[nfl - 1].seq == at) { BkHdr h; snprintf(bbuf, sizeof bbuf, "%s/%s", dir, fl[nfl - 1].name);
+                if (bk_peek(bbuf, &h) && heq(h.src, t.src)) { printf("%s: commit %llu is already backed up\n", dir, (unsigned long long)at); return 0; } }
             int since_full = 0; for (int i = nfl - 1; i >= 0 && fl[i].kind == BK_INC; i--) since_full++;
             if (nfl && fl[nfl - 1].seq < at && (!full_every || since_full + 1 < full_every)) { snprintf(bbuf, sizeof bbuf, "%s/%s", dir, fl[nfl - 1].name); bpath = bbuf; } }
         if (bpath) {
             if (!bk_open(&base, bpath, err)) die("%s", err);
-            if (bk_root_at(&f, base.h.seq, &br) && heq(br.self, base.h.src) && br.count == base.e.count) inc = 1;
-            else if (since) die("%s: its commit %llu is not in %s (compacted, or another database): take a full backup", since, (unsigned long long)base.h.seq, pos[0]);
-            else fprintf(stderr, "%s: the base's commit is no longer in the log; taking a full backup\n", bpath);
+            if (base.h.seq <= at && bk_src_open(pos[0], base.h.seq, 0, &bs, err) && heq(bs.src, base.h.src) && (u64)db_count(bs.root) == base.e.count) inc = 1;
+            else if (since) die("%s: its commit %llu is not in %s (compacted, restored, or another database): take a full backup", since, (unsigned long long)base.h.seq, pos[0]);
+            else fprintf(stderr, "%s: the base's commit is not in this database any more; taking a full backup\n", bpath);
         }
         char path[4200]; if (dir) snprintf(path, sizeof path, "%s/%020llu.%s.pbk", dir, (unsigned long long)at, inc ? "inc" : "full"); else snprintf(path, sizeof path, "%s", o);
         BkEnd e; double t0 = now();
-        if (!bk_write(path, inc ? BK_INC : BK_FULL, bk_root_ptr(&f, &r), r.seq, r.self, inc ? &base.h : 0, inc ? &base.e : 0, inc ? bk_root_ptr(&f, &br) : 0, &e, err)) die("%s", err);
+        if (!bk_write(path, inc ? BK_INC : BK_FULL, t.root, t.seq, t.src, inc ? &base.h : 0, inc ? &base.e : 0, inc ? bs.root : 0, &e, err)) die("%s", err);
         double dt = now() - t0; struct stat st; stat(path, &st); char hx[40]; bk_hex(hx, e.state);
         printf("%s: %s backup of commit %llu: %llu records, %llu keys, %lld bytes, state %s, %.3f s\n", path, inc ? "incremental" : "full", (unsigned long long)at,
                (unsigned long long)e.nrec, (unsigned long long)e.count, (long long)st.st_size, hx, dt);
@@ -334,13 +378,17 @@ static int backup_main(int argc, char **argv) {
         char **paths = pos; int n = np; BkFile *fl = 0;
         if (dir) { if (np) bk_usage(); int nfl = bk_list(dir, &fl); n = bk_chain_to(dir, fl, nfl, to, &paths); if (!n) die("%s: no full backup at or below commit %llu", dir, (unsigned long long)to); }
         if (!n) bk_usage();
-        if (o) { struct stat st; if (!stat(o, &st)) die("%s exists: restore writes a new database file", o); }
-        BkState s; u64 seq = 0; double t0 = now(); i64 root = bk_restore(paths, n, !o, &s, &seq, err); if (root < 0) die("restore failed: %s", err);
+        char dp[4200]; if (o) snprintf(dp, sizeof dp, "%s/data", o); struct stat st;
+        if ((o && !stat(dp, &st)) || (fix && !stat(fix, &st))) die("%s exists: restore writes a new database", o && !stat(dp, &st) ? dp : fix);
+        BkState s; u64 seq = 0; double t0 = now(); i64 root = bk_restore(paths, n, !o && !fix, &s, &seq, err); if (root < 0) die("restore failed: %s", err);
         double tm = now() - t0, tw = 0;
-        if (o) { DbFile f; dbfile_open(&f, o, 1, 1); double t1 = now(); dbfile_commit(&f, root); tw = now() - t1; dbfile_close(&f); }
+        double t1 = now();
+        if (fix) { DbFile f; dbfile_open(&f, fix, 1, 1); dbfile_commit(&f, root); dbfile_close(&f); } /* a node log: usable as (fixture name "path") */
+        else if (o) { dbstore_open(o, 0, 1, 0, 1); dbs->root = root; dbs->seq = seq; dbs_checkpoint(); } /* one checkpoint at the backup's commit number: the next commit continues the sequence */
+        tw = now() - t1; const char *dst = fix ? fix : o;
         char hx[40]; bk_hex(hx, s.sum);
-        printf("%s %d file%s up to commit %llu: %llu keys, state %s verified; merge%s %.3f s%s", o ? "restored" : "verified", n, n > 1 ? "s" : "", (unsigned long long)seq, (unsigned long long)s.count, hx, o ? " and load" : "", tm, o ? "" : "\n");
-        if (o) printf(", write %.3f s -> %s\n", tw, o);
+        printf("%s %d file%s up to commit %llu: %llu keys, state %s verified; merge%s %.3f s%s", dst ? "restored" : "verified", n, n > 1 ? "s" : "", (unsigned long long)seq, (unsigned long long)s.count, hx, dst ? " and load" : "", tm, dst ? "" : "\n");
+        if (dst) printf(", write %.3f s -> %s\n", tw, dst);
         return 0;
     }
     if (!strcmp(cmd, "list")) {

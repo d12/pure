@@ -51,7 +51,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
-| `src/backup.c` | `pure backup`: logical full and incremental backups of a database file (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
+| `src/backup.c` | `pure backup`: logical full and incremental backups of a database directory (`--db`) or node log (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
 | `deploy/` | Single-node deployment: systemd units for the server and the backup timer, `install.sh`. |
 | `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, forward-replay recovery, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
