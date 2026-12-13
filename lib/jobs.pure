@@ -119,7 +119,7 @@
 (prove jobs-done-removes ((d db) (j jobs.job)) (not (jobs.owned (jobs.done d j) j)))
 (prove jobs-backoff-range (a id) (let b (jobs.backoff a id) (and (>= b 1000) (<= b 4500000))))
 ; an outcome recorded after the lease was lost changes nothing at any key
-(prove bounded-jobs-lost-lease-noop ((d db) (j jobs.job) now m (k bytes))
+(prove jobs-lost-lease-noop ((d db) (j jobs.job) now m (k bytes))
   (or (jobs.owned d j) (and (bytes.eq (db-get (jobs.retry d j now m) k "?") (db-get d k "?")) (bytes.eq (db-get (jobs.fail d j) k "?") (db-get d k "?")))))
 ; a job at its last attempt goes to the dead set, never back to the queue
 (prove jobs-last-attempt-dead ((d db) (j jobs.job) now m)

@@ -71,7 +71,7 @@
 (prove ints-concat-right ((a (arr int)) (b (arr int)) i) (or (< i 0) (== (get (ints.concat a b) (+ (len a) i) 0) (get b i 0))))
 (prove ints-reverse-len ((a (arr int))) (== (len (ints.reverse a)) (len a)))
 (prove ints-reverse-twice ((a (arr int)) i) (== (get (ints.reverse (ints.reverse a)) i 0) (get a i 0)))
-(prove bounded-ints-index-of-finds ((a (arr int)) x) (let r (ints.index-of a x) (or (== r -1) (== (get a r 0) x))))
+(prove ints-index-of-finds ((a (arr int)) x) (let r (ints.index-of a x) (or (== r -1) (== (get a r 0) x))))
 ; min/max: the own solver proves these for arrays up to 8 long in ~30 ms (element values are only
 ; compared, so it shrinks them to a few bits); Z3 gives up on the 8-long version.  Sum over a concat
 ; times out even at 3 + 3, so ints-sum-min-max and the sort tests cover those by execution.
