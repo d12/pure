@@ -66,3 +66,9 @@ static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLL
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
 #endif
+/* pure serve --reload: has a file changed since it was last read?  (modification time in ns, size, inode) */
+#if defined(__APPLE__)
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
+#else
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
+#endif
