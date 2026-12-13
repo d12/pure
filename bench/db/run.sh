@@ -27,14 +27,16 @@ recover() { # backend, how to kill, how to restart, how to probe
 bench/db/setup.sh >/dev/null; pg_down; my_down
 for e in $ENGINES; do case $e in
 pure)
-  say "pure: U=$U workers=$W"
+  say "pure: U=$U workers=$W load=${PURE_LOAD:-http}"
   pure_up() { (taskset -c 0-2 build/pure serve lib/bytes.pure bench/db/app.pure app --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &); until curl -sf localhost:8090/c >/dev/null; do sleep 0.01; done; }
   pkill -f '[b]uild/pure serve'; sleep 0.3; rm -rf $D/pure $D/pure-import; mkdir -p $D/pure
   # the COPY counterpart: the same data set as sorted-on-import entries, written bottom-up as a new database
   t0=$(date +%s.%N); build/dbload kv pure $U | taskset -c 0-2 build/pure backup import - -o $D/pure-import
-  echo "import_s=$(echo "$(date +%s.%N) - $t0" | bc) import_bytes=$(du -sb $D/pure-import | cut -f1)"; rm -rf $D/pure-import
-  pure_up
-  $L load pure $U; $L check pure $U 3000 | tail -1
+  echo "import_s=$(echo "$(date +%s.%N) - $t0" | bc) import_bytes=$(du -sb $D/pure-import | cut -f1)"
+  # PURE_LOAD=import serves the imported file; otherwise the data set is loaded through the handler over HTTP
+  if [ "${PURE_LOAD:-http}" = import ]; then rm -rf $D/pure; mv $D/pure-import $D/pure; pure_up
+  else rm -rf $D/pure-import; pure_up; t0=$(date +%s.%N); $L load pure $U; echo "http_load_s=$(echo "$(date +%s.%N) - $t0" | bc)"; fi
+  $L check pure $U 3000 | tail -1
   echo "file_bytes=$(du -sb $D/pure | cut -f1) rss_kb_per_worker=$(ps -o rss= -p $(pgrep -f '[b]uild/pure serve' | head -1))"
   runs pure fsync
   echo "file_bytes_after_runs=$(du -sb $D/pure | cut -f1)"
