@@ -91,15 +91,27 @@ static void emit(int leaf, int n, const i64 *e, DN **a, DN **b, i64 cnt) {
     int h = n / 2; *a = dn_new(leaf, h, e, -1); *b = dn_new(leaf, n - h, e + 2 * h, -1);
 }
 static int db_added; /* did the last ins add a key (or replace a value)? */
+/* a byte copy of x elsewhere: its self-relative children and values move by the distance it moved */
+static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = 0; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     i64 s[2 * (DB_B + 1)]; int n = x->n;
     if (x->leaf) {
         int i = lower(x, k);
-        if (i < n && !kcmp(DK(x, i), k)) { entries(x, s); s[2 * i + 1] = v; DN *y = dn_new(1, n, s, n); *split = NULL; db_added = 0; return y; }
+        if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
+        if (i > 0 && i < n && n < DB_B) { /* strictly inside, no split: the first and last keys, so the shared prefix and every slice, stay */
+            i64 l = *(i64 *)k; size_t ka = x->size - sizeof(DN) - 24 * n, sz = x->size + 24 + 16 + ((l + 7) & ~7); DN *y = db_alloc(sz);
+            memcpy(y, x, sizeof(DN)); y->rc = 0; y->n = n + 1; y->size = sz; y->cnt = n + 1;
+            memcpy((u8 *)y + sizeof(DN) + 24 * (n + 1), (u8 *)x + sizeof(DN) + 24 * n, ka);
+            for (int j = 0, o = 0; j <= n; j++) { if (j == i) { o = 1; continue; } int q = j - o;
+                y->e[3 * j] = x->e[3 * q]; y->e[3 * j + 1] = x->e[3 * q + 1] + 24; dv_set(y, j, DV(x, q)); }
+            size_t off = x->size + 24; *(i64 *)((u8 *)y + off) = 0; memcpy((u8 *)y + off + 8, (void *)k, 8 + l);
+            y->e[3 * i] = slice((u8 *)k + 8, l, y->cp); y->e[3 * i + 1] = off + 8; dv_set(y, i, v);
+            *split = NULL; db_added = 1; return y; }
         entries(x, s); memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v;
         DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a;
     }
     int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs);
+    if (!cs && (i > 0 || kcmp(k, DK(x, 0)) >= 0)) { DN *y = dn_copy(x, x->size); dv_set(y, i, (i64)c); y->cnt = x->cnt + db_added; *split = NULL; return y; } /* the child's minimum stayed: only its pointer changes */
     entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
     if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
     DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a;
