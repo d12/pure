@@ -14,7 +14,7 @@
 typedef struct Out Out;
 typedef struct Endp {
     char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved;
-    int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh */
+    int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own) */
     Out *idle[16]; int nidle; u64 opened, reused;
     int pub, dyn, refs; double dns_exp; struct Endp *tmpl; PKey *sa; char saemail[256], sascope[256], saaud[512]; /* pub: --endpoint NAME=public; dyn: one host reached through it; sa: gcp-sa key */
 } Endp;
@@ -198,7 +198,7 @@ static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, co
         all[na++] = (Hdr){ "x-amz-content-sha256", 20, (u8 *)ph, 64 }; all[na++] = (Hdr){ "x-amz-date", 10, (u8 *)amz, 16 };
         aws_creds(); if (aws_token[0]) all[na++] = (Hdr){ "x-amz-security-token", 20, (u8 *)aws_token, strlen(aws_token) };
         aws4_sign(aws_id, aws_secret, e->region, e->service, amz, method, pn ? path : (u8 *)"/", pn ? pn : 1, query, qn, all, na, ph, &auth); }
-    else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->auth == 4 && now() > e->tokexp - 60) sa_refresh(e); if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
+    else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->auth == 4 && now() > e->tokexp - 60) sa_refresh(e); if (e->auth == 5) bprintf(&auth, "%s: %s\r\n", e->tokvar, e->tok); else if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
     bput(o, method, strlen(method)); bput(o, " ", 1); if (pn) bput(o, path, pn); else bput(o, "/", 1); if (qn) { bput(o, "?", 1); bput(o, query, qn); } bput(o, " HTTP/1.1\r\n", 11);
     for (int i = 0; i < na; i++) { bput(o, all[i].n, all[i].nn); bput(o, ": ", 2); bput(o, all[i].v, all[i].vn); bput(o, "\r\n", 2); }
     if (auth.n) bput(o, auth.p, auth.n); bput(o, "\r\n", 2); bput(o, body, bn); free(auth.p);
@@ -278,8 +278,13 @@ static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | 
         memcpy(e->region, spec + 5, c - spec - 5); e->region[c - spec - 5] = 0; strcpy(e->service, c + 1); e->auth = 1;
         if (!aws_creds()) die("--sign %s=aws4: no credentials", e->name); }
     else if (!strncmp(spec, "bearer:", 7)) { const char *v = getenv(spec + 7); if (!v || strlen(v) >= sizeof e->tok) die("--sign %s=bearer:%s: the variable is not set", e->name, spec + 7); strcpy(e->tok, v); e->auth = 2; }
+    else if (!strncmp(spec, "header:", 7)) { const char *c = strchr(spec + 7, ':'), *v = c ? getenv(c + 1) : 0; /* a fixed token in a header of its own (Postmark's X-Postmark-Server-Token) */
+        if (!c || c == spec + 7 || c - spec - 7 >= (long)sizeof e->tokvar) die("--sign NAME=header:HEADER:ENVVAR");
+        for (const char *q = spec + 7; q < c; q++) if (!(isalnum((u8)*q) || *q == '-')) die("--sign %s=header: the header name may hold letters, digits and '-' only", e->name);
+        if (!v || strlen(v) >= sizeof e->tok || strpbrk(v, "\r\n")) die("--sign %s=header:...:%s: the variable is not set (or holds a line break)", e->name, c + 1);
+        memcpy(e->tokvar, spec + 7, c - spec - 7); e->tokvar[c - spec - 7] = 0; strcpy(e->tok, v); e->auth = 5; }
     else if (!strncmp(spec, "oauth2:", 7)) { e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(spec + 7, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 3; }
-    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
+    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | header:HEADER:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
 }
 
 /* ---- the non-blocking client */
