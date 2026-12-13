@@ -332,6 +332,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
 
 ## Benchmarks (`bench/`)
 
+Headline numbers against Ruby and Rails 8 (boot, kernels, req/s and p99, memory, the dev loop), all on one machine: `docs/vs-ruby.md`.
+
 Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.
 
 **Speed** (`bench/run.sh /opt/ruby-3.3.6-yjit/bin/ruby`; the Pure and C columns were re-measured after the code generator rewrite, best of 5, the same day on the same machine type; Ruby, Python and Node are from the first run). Every implementation in `bench/kernels.{pure,c,rb,py,js}` runs the same algorithm and must return the same result. Times are the kernel alone, in ms, timed inside the process, best of 3 (one run when it takes over 2 s); Ruby, Python and Node first call the kernel 40 times on n = 50, because YJIT only compiles a method after 30 calls and cannot replace a running loop. Pure's time excludes load and compile (0.3 ms for the whole file). "C -O2 noinline" marks every function `noinline`, as Pure did before it inlined.

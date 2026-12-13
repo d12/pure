@@ -8,7 +8,7 @@
 import socket, time, statistics, os, sys
 port, path, fn, old = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 def req(hdr=""):
-    s = socket.create_connection(("127.0.0.1", port)); s.sendall(f"GET {path} HTTP/1.1\r\nhost: x\r\n{hdr}connection: close\r\n\r\n".encode())
+    s = socket.create_connection(("127.0.0.1", port)); s.sendall(f"GET {path} HTTP/1.1\r\nhost: localhost\r\n{hdr}connection: close\r\n\r\n".encode())
     b = b""
     while True:
         d = s.recv(65536)
