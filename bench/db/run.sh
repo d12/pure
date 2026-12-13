@@ -37,9 +37,9 @@ pure)
   if [ "${PURE_LOAD:-http}" = import ]; then rm -rf $D/pure; mv $D/pure-import $D/pure; pure_up
   else rm -rf $D/pure-import; pure_up; t0=$(date +%s.%N); $L load pure $U; echo "http_load_s=$(echo "$(date +%s.%N) - $t0" | bc)"; fi
   $L check pure $U 3000 | tail -1
-  echo "file_bytes=$(du -sb $D/pure | cut -f1) rss_kb_per_worker=$(ps -o rss= -p $(pgrep -f '[b]uild/pure serve' | head -1))"
+  echo "file_bytes=$(du -sB1 $D/pure | cut -f1) rss_kb_per_worker=$(ps -o rss= -p $(pgrep -f '[b]uild/pure serve' | head -1))"
   runs pure fsync
-  echo "file_bytes_after_runs=$(du -sb $D/pure | cut -f1)"
+  echo "file_bytes_after_runs=$(du -sB1 $D/pure | cut -f1) (on disk; the file has holes) apparent=$(du -sb $D/pure | cut -f1)"
   recover pure "pkill -9 -f '[b]uild/pure serve'; while pgrep -x pure >/dev/null; do sleep 0.05; done" "pure_up" "curl -sf localhost:8090/u/1"
   pkill -f '[b]uild/pure serve' ;;
 pg)
