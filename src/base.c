@@ -52,14 +52,30 @@ static int intern(const char *s, int n) {
 /* ------------------------------------------------------------ reader */
 typedef struct SX { u8 k; int n; i64 v; int sym; struct SX **kid; const char *src; int srclen; u8 *str; } SX; /* k: 0 int, 1 sym, 2 list, 3 string (bytes in str, length in v) */
 static const char *rp, *rend;
+/* SX trees live only until their form is converted (nothing keeps them), so they are bump-allocated and
+ * the whole arena is dropped at the next top-level read: parsing does no malloc per node */
+static char *sx_ar; static size_t sx_arn, sx_arcap; static SX **sx_stk; static int sx_nstk, sx_capstk;
+static void *sx_alloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (sx_arn + n > sx_arcap) { /* a new chunk, headed [previous chunk][capacity]; earlier chunks stay valid until released */
+        size_t c = (n > (1 << 20) ? n : (1 << 20)) + 16; char *p = xmalloc(c); *(char **)p = sx_ar; *(size_t *)(p + 8) = c; sx_ar = p; sx_arn = 16; sx_arcap = c; }
+    void *r = sx_ar + sx_arn; sx_arn += n; return r;
+}
+/* a nested reader (a fixture file read while its (fixture ...) form is converted) releases back to a mark, not to empty */
+typedef struct { char *ar; size_t arn, arcap; } SxMark;
+static SxMark sx_mark(void) { return (SxMark){ sx_ar, sx_arn, sx_arcap }; }
+static void sx_release(SxMark m) { while (sx_ar != m.ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = m.arn; sx_arcap = m.arcap; }
+static void sx_reset(void) { while (sx_ar && *(char **)sx_ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = 16; sx_arcap = sx_ar ? *(size_t *)(sx_ar + 8) : 0; }
+static u8 sx_delim[256];
 static void skipws(void) { for (;;) { while (rp < rend && (*rp == ' ' || *rp == '\n' || *rp == '\t' || *rp == '\r')) rp++; if (rp < rend && *rp == ';') { while (rp < rend && *rp != '\n') rp++; continue; } return; } }
-static SX *readx(void) {
+static SX *readx_go(void) {
     skipws(); if (rp >= rend) die("unexpected end of input");
-    SX *x = xcalloc(1, sizeof *x); x->src = rp;
+    SX *x = sx_alloc(sizeof *x); memset(x, 0, sizeof *x); x->src = rp;
     if (*rp == '(') {
-        rp++; int cap = 4; x->k = 2; x->kid = xmalloc(cap * sizeof(SX *));
+        rp++; x->k = 2; int base = sx_nstk;
         for (;;) { skipws(); if (rp >= rend) die("unclosed ("); if (*rp == ')') { rp++; break; }
-            if (x->n == cap) { cap *= 2; x->kid = realloc(x->kid, cap * sizeof(SX *)); } x->kid[x->n++] = readx(); }
+            SX *k = readx_go(); if (sx_nstk == sx_capstk) { sx_capstk = sx_capstk ? 2 * sx_capstk : 1024; sx_stk = realloc(sx_stk, sx_capstk * sizeof(SX *)); } sx_stk[sx_nstk++] = k; }
+        x->n = sx_nstk - base; x->kid = sx_alloc(x->n * sizeof(SX *) + 1); memcpy(x->kid, sx_stk + base, x->n * sizeof(SX *)); sx_nstk = base;
     } else if (*rp == ')') die("unexpected )");
     else if (*rp == '"') { /* "..." with escapes \\ \" \n \t \r \0 \xHH; any byte is representable */
         rp++; Buf b = { 0 };
@@ -69,15 +85,18 @@ static SX *readx(void) {
                 else if (c == 'x') { if (rend - rp < 2 || !isxdigit((u8)rp[0]) || !isxdigit((u8)rp[1])) die("bad \\x escape"); char h[3] = { rp[0], rp[1], 0 }; c = (u8)strtol(h, 0, 16); rp += 2; }
                 else if (c != '\\' && c != '"') die("bad escape"); }
             bput(&b, &c, 1); }
-        x->k = 3; x->v = b.n; x->str = (u8 *)b.p; }
+        x->k = 3; x->v = b.n; x->str = (u8 *)b.p; } /* the bytes outlive the form: the K_STR node keeps them */
     else {
-        const char *s = rp; while (rp < rend && !strchr(" \n\t\r();", *rp)) rp++;
-        int n = rp - s; char *end;
-        char tmp[64]; if (n < 64) { memcpy(tmp, s, n); tmp[n] = 0; }
-        long long v = n < 64 ? strtoll(tmp, &end, 10) : 0;
-        if (n < 64 && n && *end == 0 && (isdigit((u8)tmp[0]) || (tmp[0] == '-' && n > 1))) { x->k = 0; x->v = v; }
+        if (!sx_delim[' ']) for (const char *d = " \n\t\r();"; *d; d++) sx_delim[(u8)*d] = 1;
+        const char *s = rp; while (rp < rend && !sx_delim[(u8)*rp]) rp++;
+        int n = rp - s, neg = n > 1 && s[0] == '-', i = neg; u64 v = 0;
+        /* a decimal literal; out of range saturates, as strtoll did */
+        int num = n > neg && n < 64; for (int j = neg; num && j < n; j++) num = s[j] >= '0' && s[j] <= '9';
+        if (num) { int ovf = 0; for (; i < n; i++) { u64 d = s[i] - '0'; if (v > (u64)INT64_MAX / 10 || v * 10 + d > (u64)INT64_MAX + neg) ovf = 1; v = v * 10 + d; }
+            x->k = 0; x->v = ovf ? (neg ? INT64_MIN : INT64_MAX) : neg ? (i64)(0 - v) : (i64)v; }
         else { x->k = 1; x->sym = intern(s, n); }
     }
     x->srclen = rp - x->src; return x;
 }
-
+/* one top-level form: the previous form's tree is dropped */
+static SX *readx(void) { sx_reset(); return readx_go(); }

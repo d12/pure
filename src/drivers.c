@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE] [--db DIR] [--health PATH] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     char **files = xmalloc(nf * sizeof(char *)); memcpy(files, argv + 2, nf * sizeof(char *));
     for (int i = 2 + nf; i < argc; i++) argv[i - nf + 1] = argv[i]; argc -= nf - 1;
     if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1;
-        for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); }
+        for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else if (!strcmp(argv[i], "--prove-always")) proofs = 2; else usage(); }
         return session(files, nf, argv[3], check, proofs); }
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "run")) {
