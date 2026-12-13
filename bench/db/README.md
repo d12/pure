@@ -35,6 +35,7 @@ Fairness choices, all in favour of the SQL engines:
 apt-get install postgresql-16 mysql-server libpq-dev libmysqlclient-dev   # Ubuntu 24.04
 bench/db/setup.sh                       # private instances under build/dbdata
 U=1000000 SECS=20 bench/db/run.sh       # pure pg my; ~1 h at 1M users
+PURE_LOAD=import bench/db/run.sh pure   # serve the file pure backup import built, instead of loading over HTTP
 MEM=2G bench/db/bigdata.sh              # the same mixes with each server in a 2 GB memory cgroup
 build/dbload run pg:build/dbdata/pg 1000000 feed 1 5    # one op, one connection
 ```

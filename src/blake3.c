@@ -46,6 +46,7 @@ typedef u32 b3v __attribute__((vector_size(16)));
 #define B3GV(a, b, c, d, x, y) \
     s[a] += s[b] + x; s[d] = B3R(s[d] ^ s[a], 16); s[c] += s[d]; s[b] = B3R(s[b] ^ s[c], 12); \
     s[a] += s[b] + y; s[d] = B3R(s[d] ^ s[a], 8);  s[c] += s[d]; s[b] = B3R(s[b] ^ s[c], 7);
+#ifndef PURE_NO_SIMD /* tests/verify builds without it: CBMC has no __builtin_shufflevector; the scalar loop below is the same function */
 static void b3_chunks4(const u8 *p, u64 chunk, u32 cv[4][8]) {
     b3v h[8]; for (int i = 0; i < 8; i++) h[i] = (b3v){ B3_IV[i], B3_IV[i], B3_IV[i], B3_IV[i] };
     b3v lo = { (u32)chunk, (u32)(chunk + 1), (u32)(chunk + 2), (u32)(chunk + 3) }, hi = { (u32)(chunk >> 32), (u32)((chunk + 1) >> 32), (u32)((chunk + 2) >> 32), (u32)((chunk + 3) >> 32) };
@@ -67,13 +68,16 @@ static void b3_chunks4(const u8 *p, u64 chunk, u32 cv[4][8]) {
     }
     for (int j = 0; j < 4; j++) for (int i = 0; i < 8; i++) cv[j][i] = h[i][j];
 }
+#endif
 static void blake3(const void *pv, size_t n, u8 *out, size_t outlen) {
     const u8 *p = pv; u32 stack[54][8]; int sn = 0; u64 chunk = 0; B3Out o;
     /* every chunk but the last is finalised and merged; the last one becomes the root's input */
+#ifndef PURE_NO_SIMD
     while (n > 4096) { u32 cv4[4][8]; b3_chunks4(p, chunk, cv4); p += 4096; n -= 4096;
         for (int j = 0; j < 4; j++) { u32 *cv = cv4[j]; chunk++;
             for (u64 c = chunk; !(c & 1); c >>= 1) { o = b3_parent(stack[--sn], cv); b3_cv(&o, cv); }
             memcpy(stack[sn++], cv, 32); } }
+#endif
     while (n > 1024) {
         u32 cv[8]; o = b3_chunk(p, 1024, chunk); b3_cv(&o, cv); p += 1024; n -= 1024; chunk++;
         for (u64 c = chunk; !(c & 1); c >>= 1) { o = b3_parent(stack[--sn], cv); b3_cv(&o, cv); }
