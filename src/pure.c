@@ -45,6 +45,7 @@
 #include "types.c"
 #include "codegen.c"
 #include "runtime.c"
+#include "pack.c"
 #include "store.c"
 #include "tests.c"
 #include "smt.c"
@@ -85,4 +86,5 @@ static void print_val(FILE *f, i64 v, int ty) {
     if (ty == T_BYTES) { fputc('"', f); for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f); return; }
     fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }
+#include "session.c"
 #include "drivers.c"

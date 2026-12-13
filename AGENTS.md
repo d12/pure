@@ -43,11 +43,13 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/types.c` | Local type check (int, bytes, (arr T)); never consulted by codegen. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
 | `src/runtime.c` | Code region, code cache, slot tables. |
+| `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
-| `src/tests.c` | Test tracing and the selection rule. |
+| `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
+| `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
-| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`); `#include`d by `pure.c`, not compiled separately. |
+| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`); `#include`d by `pure.c`, not compiled separately. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
