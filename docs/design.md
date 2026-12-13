@@ -24,6 +24,7 @@ build/pure test  examples/basics.pure                 # runs tests, records whic
 build/pure run   examples/basics.pure count-primes 200000
 build/pure prove examples/basics.pure                 # needs `z3` on PATH (pip install z3-solver)
 build/pure disasm examples/basics.pure send-points    # writes x86-64 and ARM64 code to /tmp/pure_*.bin
+build/pure session examples/basics.pure examples/basics.edits   # the edit loop: one top-level form per edit
 objdump -D -b binary -m i386:x86-64 /tmp/pure_x64.bin
 aarch64-linux-gnu-objdump -D -b binary -m aarch64 /tmp/pure_a64.bin
 
@@ -37,6 +38,22 @@ make blake3-check                                  # src/blake3.c against the of
 ```
 
 On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. The macOS path has been type-checked against stub Darwin declarations (`clang --target=aarch64-linux-gnu -D__APPLE__`) but not yet compiled with the real SDK or run on an M2.
+
+### The edit loop (`pure session`)
+
+`pure session FILE EDITS [--no-check] [--no-prove]` (`src/session.c`) loads FILE, compiles it, runs every test, then applies each top-level form in EDITS as one edit: a new or replacement `def`, `test` or `prove`. For each edit it prints the time of each phase in microseconds: parse (read the form), hash (convert, shallow hash, `put_def` checks), codegen (both modes, or a cache hit), patch (slot stores), select (`rtest` plus `stale()`), and run (the selected tests). Then:
+
+- for a function edit that selected tests, it asks Z3 whether the new version equals the old one on every input (`prove_equiv`). If so, no test reruns (*early cutoff*, below); otherwise it prints the counterexample and reruns the selected tests;
+- a new `prove` claim is proved on entry;
+- unless `--no-check`, it reruns every test from scratch without touching the recorded state and checks two things: each result equals the recorded one, and each definition executed is in the test's recorded trace with its current hash. The second is what keeps *future* selections sound; a check of results alone would miss a trace that forgot a callee.
+
+A rejected edit (recursion, arity or type mismatch, changing a definition's kind) is reported and leaves the store unchanged. `examples/basics.edits` walks through each case.
+
+### Code cache on disk
+
+Compiled code persists in `$PURE_CACHE` (default `.pure-cache` in the working directory; `PURE_CACHE=off` disables it), in three append-only files: `syms` (symbol names in id order), `code.pack` (code records) and `code.idx` (key, offset, length per record). `pack_open()` runs before anything else is interned, so a later process gives every name the same id, hence the same slot, so code keys match again. The generated code is position-independent (it names only the fixed slot and trace addresses), so on Linux `code.pack` is mapped `PROT_EXEC` and run in place: a warm start copies no code and touches only the pages it executes. On macOS the records are copied into the `MAP_JIT` region instead, since unsigned file pages cannot execute there.
+
+A stale or diverged symbol table can only cost hits, never correctness: the key is everything the bytes depend on (shallow hash with callee names, own slot id, callee slot ids, target, mode). A process only appends to `syms` if nobody else has since it read the file, under `flock`; the pack lock covers both code files, so index offsets always point at complete records.
 
 ### Native executables (`pure build`)
 
@@ -77,6 +94,8 @@ strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 - **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `src/tests.c` implement this, with a reverse index from each definition to its tests (`rtest`).
 - **One edit recompiles one function.** Every call goes through a slot table at a fixed address (`SLOTS_P`/`SLOTS_T`). Machine code therefore depends only on its own body, and the code cache key (`code_key`) is the shallow hash plus slot ids, target and mode. Relinking is one pointer store.
 - **Proofs are cached by content.** Each definition is defined in a long-running Z3 process exactly once, under its Merkle hash (`smt_define`). Equivalence of two versions of a function is one query (`prove_equiv`). Loops with constant bounds of at most 64 iterations are unrolled; anything else reports "outside fragment".
+- **Proof-driven early cutoff.** Between edits every test's trace is fresh, so after an edit to `f` the stale tests are exactly those whose trace contains `f`, and only because of `f`. If `f` is proved equal to its previous version on every input (callees at their current definitions), each of those tests would compute the same result, so none reruns. Their traces then take `f`'s new hash *plus the static closure of the new body*: the new body may call definitions the old one did not, and a later edit to one of those must still select the test. `extend_trace()` does this; the session's full-rerun check verifies it.
+- **Traces cost O(static closure), not O(symbols).** A test can only execute definitions in the static call closure of its body, so `exec_traced()` clears and scans the trace bytes of that closure alone (epoch-marked DFS), instead of the whole 1M-entry table.
 - **Edits are atomic.** `put_def` checks callees exist, arity matches for the definition and its callers, and no recursion. A failing edit leaves the store untouched, so it is always well-formed.
 
 ## Code generation
@@ -114,14 +133,22 @@ From the Python prototype (`research/python-prototype/`, report 2):
   - Run time under qemu, mean of 5 (emulated, so only indicative): gcc -O2 no-libc 42 ms, gcc -O2 glibc 50 ms, Pure 74 ms. Pure's inner loop is the gap; benchmarks on real Graviton are still needed.
 - BLAKE3 (`src/blake3.c`, portable scalar, -O2 on the Xeon): matches all 35 official test vectors (lengths 0 to 102,400, 131-byte extended output). It costs about 105 ns for 32 bytes, 330 ns for 100 bytes and 2.3 µs per KiB, against 15/55/500 ns for the old multiply-mix. A definition's hash input is usually under 200 bytes, so an edit pays well under 1 µs for its two hashes. NEON/AVX2 multi-chunk compression is not done; only inputs over 1 KiB would benefit.
 
+- Edit loop and cache (sandbox Xeon, 4 cores, noisy; generated program of 106,000 definitions (five layers of 20,000 functions, each calling two in the layer below) and 6,000 tests; 200 random edits, about a quarter behaviour-preserving):
+  - Per edit, with code not yet cached and no proofs: median parse 3.0 µs, hash 4.6, codegen 4.4, patch 0.1, select 0.1, run 0.1, about **13 µs end to end** (`pure session big.pure big.edits --no-check --no-prove`). 200 edits reran 62 tests where full reruns would have run 1,200,000.
+  - With the full-rerun check on every edit: selection sound on all 200 (one full rerun of 6,000 tests is about 40 ms). On `examples/basics.edits` too, including cutoffs followed by edits to newly called helpers.
+  - Equivalence proofs: 47 tried, 2 proved equal and cut off reruns. A proof costs a median 29 ms at this scale (Z3 must first be given each callee's definition) and 0.3–1.5 ms on `basics.pure`, while the reruns it saves cost microseconds here. Cutoff pays only when tests are expensive; see next steps.
+  - Code cache: cold compile of all 212,000 code objects (both modes) 600–670 ms; warm from disk 55–100 ms for compile plus 60–95 ms to open the pack (symbol table 30 ms, index 30–60 ms). Pack 23 MB plus a 6.8 MB index. Parsing the 106,000-definition source file is now the largest cost of a process start, at 500–1,000 ms.
+  - Running 6,000 tests (mean 6 definitions executed, static closure up to 31): 30–56 ms with closure-sized traces, against 120–158 ms when every test cleared and scanned the whole trace table.
+  - `basics.pure` warm start: compile 0.007–0.02 ms from the pack, against 0.14–0.25 ms cold.
+
 ## Next steps (the plan when this was handed off)
 
-1. **Benchmarks and an edit-loop driver** (`src/drivers.c`):
-   - *Session mode:* load a program, run all tests, then apply edits one at a time. For each edit, time parse → hash → codegen → slot patch → select → run, try an equivalence proof against the old version, and check soundness against a full rerun.
+1. **Benchmarks and an edit-loop driver**:
+   - *Session mode:* done (`pure session`, above). Still to do: multi-form edits applied atomically (so a signature change can update its callers in one step), deletions, re-proving the claims whose Merkle closure an edit touched, and a session that takes edits from stdin as a long-running agent server.
    - *Scale mode:* generate about 100k definitions and 6k tests; measure cold build, warm build from cache, single-edit latency (target well under 1 ms), and the cost of re-reading the whole source file.
    - *Speed:* the same kernels (nested arithmetic loops, primes, call-heavy chains, Collatz) in Pure, C at -O0 and -O2, Ruby 3.3 (also with `--yjit`), Python 3.13 and Node 22. Also code size against gcc's `.text`.
-2. **Proof-driven early cutoff.** When an edited function is proved equal to its old version, rerun nothing. Each affected test's trace must then add the static closure of the new body; otherwise later edits to newly called functions would be missed. The rule is described above and not yet implemented.
-3. **A persistent code cache on disk.** The pack file needs the symbol table persisted so slot ids stay stable across processes.
+2. **Proof-driven early cutoff**: done. Next: a cost model, so a proof is tried only when the selected tests' recorded run time exceeds the expected proof time (or proofs run in the background while tests run, and cancel the reruns they make redundant); and caching equivalence verdicts by the pair of Merkle hashes.
+3. **A persistent code cache on disk**: done (`src/pack.c`). Next: persist the parsed definition store too, so a warm start skips re-reading the source (now the dominant start-up cost), and compact the pack (it only grows).
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
 5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
@@ -135,7 +162,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
 - **Content hashes are BLAKE3 truncated to 128 bits** (`hbytes`, in-tree in `src/blake3.c`): definition hashes, code-cache keys and proof keys. The old multiply-mix survives as `hfast`, only for the in-process symbol hash table, where a collision costs a probe and nothing is persisted.
 - **No memory is reclaimed.** Code from replaced definitions leaks in the code region, and replaced AST nodes leak.
 - **Fixed limits:** at most 6 parameters per function; ARM64 frames are capped at 4,095 bytes; symbol and trace tables are fixed at 1M entries.
-- **Trace cost scales with symbols, not work.** `run_test` clears and scans the whole trace table per test, so a 100k-symbol program costs about 100 KB per test.
+- **Trace cost scales with a test's static closure,** not with the work it does: a test whose body could reach most of the program but executes little still pays for the whole closure. Fixing that needs the prologue to append to a list on first entry (codegen change).
+- **The code pack only grows,** and concurrent processes that both add symbols keep only the first's symbol table (correct, fewer hits for the second).
 - **Array-building folds are O(n²).** `(for ... acc (arr ...))` copies the accumulator on every step until in-place update of uniquely owned blocks lands.
 - **`pure build` rejects block types and allocation** until the ELF sets up an arena.
 - **Z3 is an external dependency,** and its first query is slow (~290 ms).

@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------ code store and cache */
 static u8 *code_region; static size_t code_used, code_cap = 1UL << 30;
 typedef struct { H key; void *p; int len; } CEnt;
-static CEnt *cache; static int cache_cap = 1 << 22, cache_n;
+static CEnt *cache; static int cache_cap, cache_n;
 static u64 cache_hits, cache_misses;
 static H code_key(Def *d, int arch, int trc) {
     /* what the machine code depends on: the body with callees as slot ids, own slot id, target, mode */
@@ -10,7 +10,13 @@ static H code_key(Def *d, int arch, int trc) {
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static CEnt *cache_find(H k, int insert) {
-    if (!cache) cache = xcalloc(cache_cap, sizeof(CEnt));
+    /* sized to the program, not preallocated: a sparse 128 MB table costs a page fault per insert */
+    if (!cache || (insert && 2 * (cache_n + 1) > cache_cap)) {
+        CEnt *o = cache; int oc = cache ? cache_cap : 0; cache_cap = cache ? cache_cap * 2 : cache_cap ? cache_cap : 1 << 12;
+        cache = xcalloc(cache_cap, sizeof(CEnt)); cache_n = 0;
+        for (int i = 0; i < oc; i++) if (o[i].p) *cache_find(o[i].key, 1) = o[i];
+        free(o);
+    }
     for (u64 i = k.a & (cache_cap - 1);; i = (i + 1) & (cache_cap - 1)) {
         if (!cache[i].p) { if (!insert) return NULL; cache[i].key = k; cache_n++; return &cache[i]; }
         if (heq(cache[i].key, k)) return &cache[i];
@@ -54,12 +60,14 @@ static void arena_init(void) {
 }
 static void arena_reset(void) { arena_ctl[0] = (u64)arena_base; }
 static u64 *slots[2];
-static int compile_def(Def *d, int trc) {
+static void pack_put(H k, const u8 *code, int len);
+/* machine code for d in mode trc, from the cache (memory or pack) or freshly generated */
+static void code_for(Def *d, int trc) {
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
     if (c) { cache_hits++; d->code[trc] = c->p; d->codelen[trc] = c->len; }
-    else { cache_misses++; int n = codegen(d, HOST, trc); c = cache_find(k, 1); c->p = install(cb, n); c->len = n; d->code[trc] = c->p; d->codelen[trc] = n; }
-    slots[trc][d->sym] = (u64)d->code[trc]; return d->codelen[trc];
+    else { cache_misses++; int n = codegen(d, HOST, trc); c = cache_find(k, 1); c->p = install(cb, n); c->len = n; d->code[trc] = c->p; d->codelen[trc] = n; pack_put(k, cb, n); }
 }
+static int compile_def(Def *d, int trc) { code_for(d, trc); slots[trc][d->sym] = (u64)d->code[trc]; return d->codelen[trc]; }
 static void runtime_init(void) {
     for (int t = 0; t < 2; t++) {
         void *p = mmap((void *)(t ? SLOTS_T : SLOTS_P), 8UL * MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);

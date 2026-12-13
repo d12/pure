@@ -1,24 +1,27 @@
-/* Command-line drivers (minimal; the session/bench drivers are the next step, see docs/design.md). */
-static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT"); }
+/* Command-line drivers. */
+static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
-    sym_init(); runtime_init();
+    pack_open(); sym_init(); runtime_init();
+    if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1;
+        for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); }
+        return session(argv[2], argv[3], check, proofs); }
     size_t n; char *src = read_file(argv[2], &n);
     double t0 = now(); load_text(src, n); double tload = now() - t0;
     if (!strcmp(argv[1], "run")) {
         if (argc < 4) usage();
-        double tc; int bytes = compile_all(0, &tc);
+        double tc; int bytes = compile_all(0, &tc); pack_flush();
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
         arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]);
         double t1 = now(); i64 r = call_fn(d, a, 0); double tr = now() - t1;
         print_val(stdout, r, d->rty); putchar('\n');
         fprintf(stderr, "load %.3f ms, compile %d defs %.3f ms (%d bytes), run %.3f ms\n", tload * 1e3, nall, tc * 1e3, bytes, tr * 1e3);
     } else if (!strcmp(argv[1], "test")) {
-        double tc; compile_all(1, &tc); register_tests();
+        double tc; compile_all(1, &tc); pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
         for (int i = 0; i < ntests; i++) { run_test(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
-        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0);
+        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
         z3_start(); int bad = 0;

@@ -96,8 +96,19 @@ static int smt(Buf *b, Node *e) {
     return 0;
 }
 /* a definition is defined in the solver once, under its Merkle hash */
+static H *smt_names; static int smt_names_cap = 1 << 16, smt_names_n;
+/* the solver keeps every define-fun for the whole session; a re-created Def with an old Merkle hash
+ * (an edit that reverts) must reuse the existing definition, not redeclare it */
+static int smt_known(H k) {
+    if (!smt_names || 2 * smt_names_n >= smt_names_cap) { H *o = smt_names; int oc = smt_names ? smt_names_cap : 0; if (o) smt_names_cap *= 2;
+        smt_names = xcalloc(smt_names_cap, sizeof(H)); smt_names_n = 0; for (int i = 0; i < oc; i++) if (o[i].a | o[i].b) smt_known(o[i]); free(o); }
+    for (u64 i = k.a & (smt_names_cap - 1);; i = (i + 1) & (smt_names_cap - 1)) {
+        if (heq(smt_names[i], k)) return 1;
+        if (!(smt_names[i].a | smt_names[i].b)) { smt_names[i] = k; smt_names_n++; return 0; } }
+}
 static int smt_define(Def *d) {
     if (d->smt_state) return d->smt_state; merkle(d);
+    if (smt_known(d->mk)) return d->smt_state = 1;
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
     for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
     bput(&b, ") ", 2); smt_sort(&b, d->rty); bput(&b, " ", 1);
@@ -153,7 +164,7 @@ static int prove_equiv(Def *a, Def *b, char *cex, int cexcap) {
     Buf q = { 0 }; bput(&q, "(push)\n", 7);
     if (!smt_params(&q, a)) { free(q.p); return -1; }
     bput(&q, "(assert (not (= (", 17); fname(&q, a); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i);
-    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); bput(&q, "))))\n(check-sat)\n", 16);
+    bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); bput(&q, "))))\n(check-sat)\n", 17);
     const char *r = z3_check(q.p); free(q.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (res == 0 && cex) get_cex(a, cex, cexcap);
     fputs("(pop)\n", z3in); fflush(z3in); return res;
