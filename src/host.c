@@ -60,10 +60,18 @@ static void out_bind(OutK *k, Def *r, int db, int mode) {
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
+/* 32 fresh bytes from the kernel's generator, drawn 4 KB at a time: one getrandom per 128 calls instead of one per call.
+ * Each byte is handed out once and wiped; every worker empties its copy of the pool right after the fork. */
+static u8 hst_pool[4096]; static size_t hst_pat = sizeof hst_pool;
+static void hst_entropy(u8 *r) {
+    if (hst_pat == sizeof hst_pool) { for (size_t i = 0; i < sizeof hst_pool; i += 256) if (getentropy(hst_pool + i, 256)) die("serve: getentropy"); hst_pat = 0; }
+    memcpy(r, hst_pool + hst_pat, 32); memset(hst_pool + hst_pat, 0, 32); hst_pat += 32;
+}
+static void hst_forked(void) { memset(hst_pool, 0, sizeof hst_pool); hst_pat = sizeof hst_pool; } /* no two workers share a byte */
 static i64 mk_input_k(InK *k, const char *b, size_t n) {
     i64 x = arena_block(k->r->nf, 0); if (k->in >= 0) FLD(x, k->in) = mkbytes(b, n);
     if (k->now >= 0) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); FLD(x, k->now) = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
-    if (k->entropy >= 0) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); FLD(x, k->entropy) = mkbytes((const char *)r, 32); }
+    if (k->entropy >= 0) { u8 r[32]; hst_entropy(r); FLD(x, k->entropy) = mkbytes((const char *)r, 32); }
     if (k->blob >= 0) FLD(x, k->blob) = hst_bref ? mkbytes((const char *)hst_bref, 48) : mkbytes("", 0);
     return x;
 }
@@ -135,7 +143,7 @@ static Flow *fl_live[FL_SLOTS]; static int fl_free[FL_SLOTS], fl_nfree; static s
 static void fl_enter(Flow *f) { arena_ctl[0] = f->bump; arena_ctl[1] = (u64)arena_base + (u64)(f->slot + 1) * fl_slice; }
 static void fl_leave(Flow *f) { f->bump = arena_ctl[0]; }
 static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code ends the flow with a 500 */
-    if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; return 0; }
+    if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; return 0; }
     hst_in_handler = 1; *r = ((i64(*)(i64, i64))code)(a, hst_cfg); hst_in_handler = 0; return 1; /* the config record: a last parameter, or ignored (C ABI) */
 }
 static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
@@ -256,7 +264,7 @@ static void fl_setup(const char *hname) {
 /* ---- calling the entry on a connection's buffered bytes */
 static int tx_db; /* the db field of the result being committed, while a transaction runs */
 static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
-    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
+    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
     typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
@@ -334,13 +342,16 @@ static void process(Conn *c) {
  * (x I), a fresh clock and entropy, since an outcome can arrive long after the tick that asked for the call.
  * Each step is a database transaction like a request's, so it reruns on a race and a trap commits nothing.
  * Before a call leaves, the commit that preceded it is durable (an outbox): a program that records "attempt in
- * flight" in that commit finds the record after a crash and knows the call may have been made.  Only the first
- * worker ticks; it runs FN when its `wait` is over, or, at most every --tick-ms (default 100), when another
- * commit happened since its last run, so a job enqueued by a request starts within that time.  Up to --jobs N
+ * flight" in that commit finds the record after a crash and knows the call may have been made.  Every worker
+ * ticks (--tick-workers N: the first N); each runs FN when its `wait` is over, or, at most every --tick-ms (default
+ * 100), when another commit happened since its last run.  The workers' polls are spread evenly over that period, so
+ * a job enqueued by a request starts within about --tick-ms / workers.  Workers that run FN at once race like
+ * concurrent requests: the claim that commits first wins, and the other run is rebased or rerun on top of it, where
+ * it finds the claim and takes the next piece of work.  Up to --jobs N
  * (default 16) ticks may be parked on calls at once; a tick that starts a call is followed at once by another,
  * which picks the next piece of work.  The host knows nothing of queues: lib/jobs.pure is one in Pure. */
 static Def *tk_h; static InK tk_in; static FlowK tk_k[64]; static int tk_nk, tk_tick_v, tk_done_v, tk_db, tk_wait, tk_next;
-static int tk_max = 16, tk_poll = 100, tk_again; static double tk_at, tk_last; static u64 tk_seen, tk_runs, tk_traps;
+static int tk_max = 16, tk_poll = 100, tk_again, tk_nw = 1 << 30; /* tk_nw: --tick-workers, how many workers tick */ static double tk_at, tk_last; static u64 tk_seen, tk_runs, tk_traps;
 static double now_ms(void) { return now() * 1e3; }
 static void tk_setup(const char *n) {
     tk_h = defs[intern(n, strlen(n))]; Def *h = tk_h;
@@ -392,7 +403,8 @@ static void tk_run(void) {
         tk_advance(f); if (!tk_again) return;
     }
 }
-static int tk_wait_ms(void) { if (!tk_h || dbs_w || tk_live >= tk_max || !fl_nfree) return -1; /* a run finishing is an event of its own */ double t = now_ms(), m = tk_at < tk_last + tk_poll ? tk_at : tk_last + tk_poll; return m <= t ? 0 : (int)(m - t) + 1; }
+static int tk_on(void) { return tk_h && dbs_w < tk_nw; }
+static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) return -1; /* a run finishing is an event of its own */ double t = now_ms(), m = tk_at < tk_last + tk_poll ? tk_at : tk_last + tk_poll; return m <= t ? 0 : (int)(m - t) + 1; }
 /* --health-port N: every connection to N gets one line, "ok pid P calls N" and, with a database, "commit C durable D
  * keys K", and is closed.  It is the host's operations port, separate from the program's, so the program's
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
@@ -401,7 +413,7 @@ static int hst_health = -1;
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
-    if (tk_h && !dbs_w) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
+    if (tk_on()) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
     if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
     if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
@@ -451,14 +463,15 @@ static void serve_loop(int ls) {
             int dead = 0;
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
-                if (r > 0) { c->nin += r; if (c->sp) spool_drain(c); if (c->nin > hst_max_in) { dead = 1; break; } continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
+                if (r > 0) { size_t room = c->capin - c->nin; c->nin += r; if (c->sp) spool_drain(c); if (c->nin > hst_max_in) { dead = 1; break; }
+                    if ((size_t)r < room) break; continue; } /* a short read drained the socket; level-triggered epoll reports any more (or EOF) next turn */ if (r == 0 || errno != EAGAIN) dead = 1; break; }
             if (c->nin > hst_max_in) c->close = 1; else run_conn(c);
             if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
             ready_add(c, dead);
         }
         if (fl_on || tk_h) fl_timeouts();
         blob_sweep();
-        if (tk_h && !dbs_w) tk_run();
+        if (tk_on()) tk_run();
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
         /* group commit: no answer leaves before the commits it reports, or the versions it read, are durable */
         u64 dur = hst_o.db >= 0 ? __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) : 0, want = 0; int np = 0;
@@ -510,6 +523,9 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     blob_serving = 1; blob_dir_init(dbdir); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
+    if (getenv("PURE_PERFMAP")) { char pm[64]; snprintf(pm, sizeof pm, "/tmp/perf-%d.map", getpid()); FILE *f = fopen(pm, "w"); /* names for perf and other profilers; workers share the parent's code */
+        for (int i = 0; f && i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->code[0]) fprintf(f, "%llx %x %s\n", (unsigned long long)(uintptr_t)d->code[0], d->codelen[0], sym_name[d->sym]); }
+        if (f) fclose(f); }
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_o.db >= 0) db_serve_logged();
@@ -518,11 +534,14 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
     if (hport) hst_health = srv_listen(hport);
     for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
+    hst_forked();
 #else
-    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; } /* each worker owns its arena copy and its own listening socket */
+    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
+    hst_forked(); /* each worker owns its arena copy and its own listening socket */
     int ls = srv_listen(port); /* SO_REUSEPORT: the kernel balances connections over the workers' sockets */
     if (hport) hst_health = srv_listen(hport);
 #endif
-    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tick && !dbs_w ? ", ticking " : "", tick && !dbs_w ? tick : "");
+    if (tk_on()) { int nw = workers < tk_nw ? workers : tk_nw; tk_last = now_ms() - tk_poll + (double)tk_poll * (dbs_w + 1) / nw; } /* spread the workers' polls over --tick-ms */
+    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "");
     serve_loop(ls); return 0;
 }
