@@ -67,6 +67,7 @@ static u64 *slots[2];
 static void pack_put(H k, const u8 *code, int len);
 /* machine code for d in mode trc, from the cache (memory or pack) or freshly generated */
 static void code_for(Def *d, int trc) {
+    if (d->fix) return; /* a fixture's code is its stub (src/dbfile.c) */
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
     d->ckey[trc] = k;
     if (c) { cache_hits++; d->code[trc] = c->p; d->codelen[trc] = c->len; }
@@ -101,7 +102,7 @@ static void sym_init(void) {
     for (int p = 0; p < NPRIM; p++) prim_sym[p] = intern(prim_names[p], strlen(prim_names[p]));
 #define I(v, s) v = intern(s, strlen(s))
     I(S_def, "def"); I(S_test, "test"); I(S_prove, "prove"); I(S_if, "if"); I(S_let, "let"); I(S_for, "for"); I(S_while, "while"); I(S_and, "and"); I(S_or, "or");
-    I(S_db, "db"); I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget"); I(S_rec, "rec"); I(S_new, "new"); I(S_dot, "."); I(S_sum, "sum"); I(S_make, "make"); I(S_case, "case");
+    I(S_db, "db"); I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget"); I(S_rec, "rec"); I(S_new, "new"); I(S_dot, "."); I(S_sum, "sum"); I(S_make, "make"); I(S_case, "case"); I(S_contract, "contract");
 #undef I
 }
 

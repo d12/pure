@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N]\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N] [--endpoint NAME=HOST:PORT]... [--max-steps N] [--violations FILE]\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
         double tc; compile_all(1, &tc); pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
-        for (int i = 0; i < ntests; i++) { run_test(i); if (reads && db_rlog_n) { printf("%s\n", sym_name[tests[i].sym]); db_print_reads(stdout); } if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
+        for (int i = 0; i < ntests; i++) { run_test(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack)\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded);
         return fail != 0;
@@ -43,7 +43,9 @@ int main(int argc, char **argv) {
             printf("== %s, %d bytes: %s\n", arch ? "arm64" : "x86-64", len, path); }
     } else if (!strcmp(argv[1], "serve")) {
         if (argc < 4) usage(); int port = 8080, workers = 1;
-        for (int i = 4; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--workers")) workers = atoi(argv[i + 1]); else usage(); }
+        for (int i = 4; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--workers")) workers = atoi(argv[i + 1]);
+            else if (!strcmp(argv[i], "--endpoint") && fl_nend < 64) fl_end[fl_nend++] = argv[i + 1]; else if (!strcmp(argv[i], "--max-steps")) fl_max = atoi(argv[i + 1]);
+            else if (!strcmp(argv[i], "--violations")) { if (!(fl_vlog = fopen(argv[i + 1], "a"))) die("cannot open %s", argv[i + 1]); } else usage(); }
         return serve(argv[3], port, workers < 1 ? 1 : workers);
     } else if (!strcmp(argv[1], "build")) {
         if (argc < 6 || strcmp(argv[4], "-o")) usage();

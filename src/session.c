@@ -40,6 +40,7 @@ static void extend_trace(int ti, int sym) {
         tr[m] = s; sh[m++] = defs[s]->sh;
     }
     free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = m;
+    db_reads_widen(ti); /* the recorded read set is the old body's */
 }
 /* ground truth: rerun everything without touching recorded state.  Every result must match the
  * recorded one, and every definition executed must be in the recorded trace with its current hash
@@ -49,11 +50,12 @@ static int check_all(void) {
     /* installed code must be what the current store compiles to: a stale inlined copy would rerun wrong yet agree with itself.
      * The keys are recomputed with the inliner's memos cleared, so a stale memo shows up too. */
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; d->esz_ok = d->ik_ok = 0; }
-    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; for (int t = 0; t < 2; t++) if (d->code[t] && !heq(code_key(d, HOST, t), d->ckey[t])) { bad++; printf("  UNSOUND: stale code for %s\n", sym_name[d->sym]); } }
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; for (int t = 0; t < 2; t++) if (d->code[t] && !d->fix && !heq(code_key(d, HOST, t), d->ckey[t])) { bad++; printf("  UNSOUND: stale code for %s\n", sym_name[d->sym]); } }
     for (int ti = 0; ti < ntests; ti++) { Test *t = &tests[ti]; int n; i64 r = exec_traced(t, &n);
         if (r != t->result) { bad++; printf("  UNSOUND: %s gives %lld, recorded %lld\n", sym_name[t->sym], (long long)r, (long long)t->result); continue; }
         for (int k = 0; k < n; k++) { int s = tc_hit[k], j = trace_has(t, s);
-            if (j < 0 || !heq(t->trace_sh[j], defs[s]->sh)) { bad++; printf("  UNSOUND: %s executed %s, missing from its trace\n", sym_name[t->sym], sym_name[s]); break; } } }
+            if (j < 0 || !heq(t->trace_sh[j], defs[s]->sh)) { bad++; printf("  UNSOUND: %s executed %s, missing from its trace\n", sym_name[t->sym], sym_name[s]); break; } }
+        if (!db_reads_match(ti)) { bad++; printf("  UNSOUND: %s read the database outside its recorded read set\n", sym_name[t->sym]); } }
     return bad;
 }
 static int dcmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
@@ -69,7 +71,7 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
     pack_flush();
     if (proofs && !has_z3()) { proofs = 0; printf("z3 not on PATH: no early cutoff\n"); }
     if (proofs) z3_start();
-    char *es = read_file(edits, &n); rp = es; rend = es + n;
+    char *es = read_file(edits, &n); set_fix_dir(edits); rp = es; rend = es + n;
     int ne = 0, nrej = 0, sel_total = 0, full_total = 0, ncut = 0, ntry = 0, bad = 0;
     double *ts[NT]; int nts[NT] = { 0 }; for (int k = 0; k < NT; k++) ts[k] = xmalloc(sizeof(double) * (n / 4 + 1));
     for (;;) {
@@ -81,20 +83,26 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
         if (ok) ok = put_def(d, 1);
         a = now(); t[T_HASH] = a - b;
         if (!ok) { nrej++; printf("#%d %s: rejected (%s); store unchanged\n", ne, sym_name[d->sym], err); continue; }
-        int fn = d->kind == D_FN, tst = d->kind == D_TEST, rec = d->kind == D_REC;
-        u64 miss0 = cache_misses; int nd = ndirty;
+        int fix = d->fix != 0, fn = d->kind == D_FN && !fix, tst = d->kind == D_TEST, rec = d->kind == D_REC;
+        u64 miss0 = cache_misses; int nrb = ndirty;
         if (fn) code_for(d, 0); if (fn || tst) code_for(d, 1);
         if (rec) for (int i = 0; i < nrdeps[d->sym]; i++) { Def *u = defs[rdeps[d->sym][i]]; /* field offsets live in the users' code */
             if (u->kind == D_FN || u->kind == D_TEST) { code_for(u, 1); slots[1][u->sym] = (u64)u->code[1]; } }
         if (fn || rec) reinline(d->sym); /* inlined bodies live in the inliners' production code, rebuilt before it next runs */
-        nd = ndirty - nd;
+        nrb = ndirty - nrb;
         b = now(); t[T_GEN] = b - a;
-        if (fn) slots[0][d->sym] = (u64)d->code[0]; if (fn || tst) slots[1][d->sym] = (u64)d->code[1];
+        if (fn || fix) slots[0][d->sym] = (u64)d->code[0]; if (fn || tst || fix) slots[1][d->sym] = (u64)d->code[1];
         a = now(); t[T_PATCH] = a - b;
         int nt = -1; if (tst && !test_of_sym[d->sym]) nt = add_test(d->sym);
-        int nsel = fn || tst || rec ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
-        b = now(); t[T_SEL] = b - a;
+        int nsel = fn || tst || rec || fix ? select_tests(d->sym, nt) : 0, nsel0 = nsel;
         const char *how = ""; char extra[4200] = "";
+        /* a fixture edit: the selected tests are stale only through the fixture (the invariant above), so one
+         * whose read set misses every changed key computes the same result and reruns nowhere */
+        if (fix && nsel && old && old->fix) { int nd = db_diff(old->froot, d->froot), k = 0;
+            for (int i = 0; i < nsel; i++) { int ti = sel_buf[i]; if (db_reads_meet(ti)) sel_buf[k++] = ti; else { Test *tt = &tests[ti]; int j = trace_has(tt, d->sym); if (j >= 0) tt->trace_sh[j] = d->sh; } }
+            snprintf(extra, sizeof extra, "%d keys changed, %d of %d read one", nd, k, nsel); how = " data diff:"; nsel = k; nsel0 = k;
+            if (old->froot != d->froot) { db_release(old->froot); old->froot = 0; } }
+        b = now(); t[T_SEL] = b - a;
         if (nsel && fn && old && proofs) {
             ntry++; char cex[4096] = ""; int r = prove_equiv(old, d, cex, sizeof cex);
             a = now(); t[T_PROOF] = a - b; b = a;
@@ -111,8 +119,8 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
         printf("#%d %s%s: parse %.1f hash %.1f codegen %.1f%s patch %.2f select %.1f (%d of %d) run %.1f us",
                ne, old ? "" : "new ", sym_name[d->sym], t[T_PARSE] * 1e6, t[T_HASH] * 1e6, t[T_GEN] * 1e6, cache_misses == miss0 && (fn || tst) ? " (cached)" : "",
                t[T_PATCH] * 1e6, t[T_SEL] * 1e6, nsel0, ntests, t[T_RUN] * 1e6);
-        if (*how) printf(";%s %s (%.2f ms)", how, extra, t[T_PROOF] * 1e3);
-        if (nd) printf("; %d inlining callers to rebuild", nd);
+        if (*how && fix) printf(";%s %s", how, extra); else if (*how) printf(";%s %s (%.2f ms)", how, extra, t[T_PROOF] * 1e3);
+        if (nrb) printf("; %d inlining callers to rebuild", nrb);
         if (nf) printf("; %d newly failing", nf);
         if (check) printf("; full rerun %.1f us %s", t[T_FULL] * 1e6, ebad ? "UNSOUND" : "agrees");
         printf("\n");

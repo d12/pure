@@ -22,7 +22,7 @@ static const char *err;
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         if (!c) { err = "call to undefined function"; return 0; }
-        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : "call to a test or proof"; return 0; }
+        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
         if (c->np != e->n) { err = "arity mismatch"; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
         if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
@@ -30,7 +30,7 @@ static int check_calls(Node *e) {
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
-static int check_def(Def *d) { if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
+static int check_def(Def *d) { if (d->fix) return 1; if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
 static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
@@ -54,8 +54,10 @@ static int put_def(Def *d, int check) {
     inl_replaced(d, old); /* inliner sizes and expansion hashes read other definitions' bodies */
     return 1;
 }
+static const char *fix_dir;
+static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
 static void load_forms(const char *text, size_t n, const char *path) {
-    rp = text; rend = text + n;
+    set_fix_dir(path); rp = text; rend = text + n;
     for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
         if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
