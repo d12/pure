@@ -106,8 +106,10 @@ The surface syntax is an interchange format for agents. The canonical program is
 (sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
-(table T "P" (f T)... (key f...) (unique ix f...)... (index ix f...)...)  a typed table: expands at load into a record, codec, get/save/del keeping indexes in step, lookups, pages, claims (docs/tables.md)
-(migration M (from A) (to B) (via F))  rewrites every row of table A as a row of B through F, refusing on a unique clash (docs/tables.md)
+(table T "P" (f T)... (key f...) (unique ix f...)... (index ix f...)... (check name rule)...)  a typed table (with validations): expands at load into a record, codec, get/save/del keeping indexes in step, lookups, pages, claims (docs/tables.md)
+(migration M (from A) (to B) (via F))  rewrites every row of table A as a row of B through F, refusing on a unique clash or a failed check (docs/tables.md)
+(codec S)                   a stable, versioned encoding of sum S (hashed variant ids, S.enc/S.dec/S.kind/S.args, roundtrip claims): job kinds (docs/tables.md)
+(cached NAME F)             NAME is F; pure serve caches it by the bytes of its int/bytes arguments, never invalidating (docs/caching.md)
 (contract C REQ OUT MOLD)   an outgoing call: request record, outcome sum (with a nonconforming variant), mold RAW -> OUT (docs/effects.md)
 T: int | bytes | db | (arr T) | R | S
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)

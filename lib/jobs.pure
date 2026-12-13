@@ -6,6 +6,11 @@
 ; transaction, or through a contract call), and records the outcome with jobs.done, jobs.retry, jobs.fail or
 ; jobs.again.  Every function here is a pure function of the database and the clock it is given.
 ;
+; A job's kind and args come from the app's job sum and its derived codec, never a number picked by hand:
+;   (sum job (welcome (uid int)) (sweep (after int)))  (codec job)       ; docs/tables.md, Codecs
+;   (jobs.enqueue d now (job.kind v) (job.args v))   ...   (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j)) ...)
+; so `case` makes the app handle every kind, and a job whose variant changed shape decodes as unknown (dead set).
+;
 ; Keys (all under "~q", out of the way of an application's own keys):
 ;   ~q#                    be64 the last job id
 ;   ~q/ be64 due be64 id   a queued job: be64 kind ++ be64 attempt ++ be64 leased ++ args

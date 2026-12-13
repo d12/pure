@@ -27,10 +27,15 @@
 (rec res (db db) (http http.response))
 
 ; ---- tables
-(table user "u" (id int) (name bytes) (salt bytes) (pw bytes) (created int) (key id) (unique by-name name))
-(table email "e" (id int) (address bytes) (key id))                           ; read only by `me` and the welcome mail
+; Validations are (check ...) clauses: every save enforces them and answers (invalid (rule T.rule)), which a
+; handler must `case` (user-error, email-error); T.valid checks every stored row against them too.
+(table user "u" (id int) (name bytes) (salt bytes) (pw bytes) (created int) (key id) (unique by-name name)
+  (check name-length (len name 1 32)) (check name-chars (chars name "a-z0-9_")))
+(table email "e" (id int) (address bytes) (key id)                            ; read only by `me` and the welcome mail
+  (check address-length (len address 3 254)) (check address-at (fn email-has-at)))
 (table token "s" (id int) (th bytes) (uid int) (exp int) (key id) (unique by-hash th)) ; a session; th = blake3(token)
-(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index by-author author))
+(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index by-author author)
+  (check body-length (len body 1 280)) (check body-present (present body)))
 (table follows "f" (from int) (to int) (key from to) (index by-to to))        ; from follows to
 (table inbox "t" (user int) (post int) (key user post))                       ; post is in user's timeline (fan-out on write)
 
@@ -38,10 +43,8 @@
 (def user-name ((d db) id) bytes (. user name (user.get d id)))
 (def user-id ((d db) (name bytes)) (if (user.has-by-name d name) (. user id (user.by-name d name)) -1))
 ; saves that cannot clash (no unique index): on taken, d stays
-(def post-put ((d db) (p post)) db (case post.saved (post.save d p) (ok (d2) d2) (taken (x) d)))
 (def follow-put ((d db) a b) db (case follows.saved (follows.save d (new follows a b)) (ok (d2) d2) (taken (x) d)))
 (def tl-put ((d db) u p) db (case inbox.saved (inbox.save d (new inbox u p)) (ok (d2) d2) (taken (x) d)))
-(def email-put ((d db) id (e bytes)) db (case email.saved (email.save d (new email id e)) (ok (d2) d2) (taken (x) d)))
 
 ; ---- sessions and passwords
 (def ttl () 2592000000) ; 30 days in ms
@@ -66,19 +69,24 @@
 (def param ((r req) (name bytes)) bytes (if (is-json r) (json.get-str (. req body r) name) (http.form (. req body r) name)))
 (def query-int ((q bytes) (name bytes) dflt) (let s (http.form-raw q name) (if (bytes.is-int s) (bytes.parse-int s) dflt)))
 
-; ---- validation
-(def name-char (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))) (== c 95)))
-(def name-ok ((s bytes)) (and (and (>= (len s) 1) (<= (len s) 32)) (for i 0 (len s) ok 1 (and ok (name-char (bget s i 0))))))
-(def email-ok ((s bytes)) (and (<= (len s) 254) (> (bytes.index-of-byte s 64) 0)))
+; ---- validation: stored fields are checked by their tables; the password is never stored, so its rule is here
+(def email-has-at ((e email)) (> (bytes.index-of-byte (. email address e) 64) 0)) ; an @ after at least one byte
 (def password-ok ((s bytes)) (and (>= (len s) 8) (<= (len s) 128)))
-(def body-ok ((s bytes)) (and (>= (len s) 1) (<= (len s) 280)))
+; each table's rules, by name: a new (check ...) is a new variant, and these stop compiling until it has a message
+(def user-error ((w user.rule)) bytes (case user.rule w (name-length () "name: 1-32 of a-z 0-9 _") (name-chars () "name: 1-32 of a-z 0-9 _")))
+(def email-error ((w email.rule)) bytes (case email.rule w (address-length () "bad email") (address-at () "bad email")))
+(def post-error ((w post.rule)) bytes (case post.rule w (body-length () "post: 1-280 bytes") (body-present () "post: not only spaces")))
 
 ; ---- JSON (lib/json.pure: values are well-formed by construction, strings always escaped)
 (def jf ((k bytes) (v json)) json.fields (json.f k v))
 (def jf+ ((a json.fields) (b json.fields)) json.fields (json.f+ a b))
-(def post-json ((d db) (p post)) json
-  (json.obj (jf+ (jf+ (jf "id" (json.int (. post id p))) (jf "author" (json.str (user-name d (. post author p)))))
-                 (jf+ (jf "at" (json.int (. post at p))) (jf "body" (json.str (. post body p)))))))
+; Caching (docs/caching.md): a post's JSON is a function of its fields and its author's name only, so `pure serve`
+; caches it by those bytes ((cached ...)).  The handler still reads the row and the name, so its read set stays
+; exact; a changed post or a renamed author is simply another key, and nothing is ever invalidated.
+(def post-obj (id (author bytes) at (body bytes)) json
+  (json.obj (jf+ (jf+ (jf "id" (json.int id)) (jf "author" (json.str author))) (jf+ (jf "at" (json.int at)) (jf "body" (json.str body))))))
+(cached post-obj-cached post-obj)
+(def post-json ((d db) (p post)) json (post-obj-cached (. post id p) (user-name d (. post author p)) (. post at p) (. post body p)))
 
 (def reply ((d db) s (v json)) res (new res d (http.json s (json.bytes v))))
 ; msg: a literal needing no escapes.  Built without json.str, whose escaping loop would put every claim about a
@@ -118,13 +126,15 @@
   (reply (open-session d uid token now) s (json.obj (jf+ (jf "id" (json.int uid)) (jf "token" (json.str token))))))
 (def signup ((d db) (r req)) res
   (let name (param r "name") (let email (param r "email") (let pw (param r "password")
-    (if (not (name-ok name)) (err d 400 "name: 1-32 of a-z 0-9 _")
-    (if (not (email-ok email)) (err d 400 "bad email")
     (if (not (password-ok pw)) (err d 400 "password: 8-128 bytes")
     (let id (user.next-id d) (let salt (bytes.slice (. req entropy r) 0 16)
+      ; the request's writes are one value: answering with d (not d2) when the email is refused drops the user row too
       (case user.saved (user.save d (new user id name salt (pw-hash salt pw) (. req now r)))
-        (ok (d2) (session-reply (welcome-later (email-put d2 id email) id (. req now r)) 201 id (new-token r) (. req now r)))
-        (taken (x) (err d 409 "name taken"))))))))))))
+        (invalid (w) (err d 400 (user-error w)))
+        (taken (x) (err d 409 "name taken"))
+        (ok (d2) (case email.saved (email.save d2 (new email id email))
+          (invalid (w) (err d 400 (email-error w))) (taken (x) (err d 409 "email taken"))
+          (ok (d3) (session-reply (welcome-later d3 id (. req now r)) 201 id (new-token r) (. req now r)))))))))))))
 (def login ((d db) (r req)) res
   (let id (user-id d (param r "name"))
     (let u (user.get d id)
@@ -149,10 +159,10 @@
 (def logout ((d db) (r req) (a session.auth)) res (none (end-session d r a)))
 (def create-post ((d db) uid (r req)) res
   (let body (if (is-json r) (json.get-str (. req body r) "body") (. req body r))
-    (if (not (body-ok body)) (err d 400 "post: 1-280 bytes")
-      (let pid (post.next-id d) (let now (. req now r)
-        (let d2 (tl-put (post-put d (new post pid uid now body)) uid pid)
-          (reply (fan-out d2 uid pid) 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
+    (let pid (post.next-id d) (let now (. req now r)
+      (case post.saved (post.save d (new post pid uid now body))
+        (invalid (w) (err d 400 (post-error w))) (taken (x) (err d 409 ""))
+        (ok (d2) (reply (fan-out (tl-put d2 uid pid) uid pid) 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
 (def delete-post ((d db) uid pid) res
   (if (not (post.has d pid)) (err d 404 "no such post")
     (if (!= (. post author (post.get d pid)) uid) (err d 403 "not your post")
@@ -175,10 +185,11 @@
   (html.cat3 (notice msg)
     (html.form "/signin" "" (html.cat3 (html.input "text" "name" "Name") (html.input "password" "password" "Password") (html.button "Sign in")))
     (html.form "/join" "" (html.cat4 (html.input "text" "name" "Name") (html.input "email" "email" "Email") (html.input "password" "password" "Password") (html.button "Sign up")))))
-(def post-item ((d db) (p post)) html
-  (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int (. post id p))))
-    (html.cat3 (html.el "a" (html.attr "href" (bytes.concat "/users/" (user-name d (. post author p)))) (html.text (user-name d (. post author p))))
-      (html.text ": ") (html.text (. post body p)))))
+(def post-li (id (author bytes) (body bytes)) html ; a fragment of its fields only, cached like post-obj
+  (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int id)))
+    (html.cat3 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body))))
+(cached post-li-cached post-li)
+(def post-item ((d db) (p post)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p)))
 (def timeline ((d db) uid) html
   (let w (feed-walk d uid 9223372036854775807 20)
     (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text "Nothing here yet: follow someone."))
@@ -260,7 +271,8 @@
     (let o (handle d (new req (. http.request method r) (. http.request path r) (. http.request query r) (. http.request body r)
                         (http.header r "authorization") (. http.request now r) (. http.request entropy r)
                         (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r)))
-      (new http.dbout (. res db o) (http.render (. res http o) 0)))))
+      ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body
+      (new http.dbout (. res db o) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0)))))
 
 ;
 ; ---- background jobs (docs/jobs.md).  The host runs `work` on a timer and after commits, one transaction per step:
@@ -271,9 +283,12 @@
 (sum work-ev (tick (x tick.in)) (gmail.send (st jobs.job) (o gmail.send-out) (x tick.in)))
 (sum work-next (done) (gmail.send (st jobs.job) (call gmail.req)))
 (rec work-out (db db) (wait int) (next work-next))
-(def welcome-kind () 1)
-(def sweep-kind () 2)
-(def welcome-later ((d db) uid now) db (jobs.enqueue d now (welcome-kind) (table.be64 uid))) ; in the signup's transaction
+; the app's jobs: (codec job) derives each variant's stable kind and the args encoding, so no kind is numbered by
+; hand, and `perform` must `case` every variant (a new one does not compile until it is handled)
+(sum job (welcome (uid int)) (sweep (after int)))
+(codec job)
+(def enqueue ((d db) now (v job)) db (jobs.enqueue d now (job.kind v) (job.args v)))
+(def welcome-later ((d db) uid now) db (enqueue d now (make job welcome uid))) ; in the signup's transaction
 ; the message is built when the job runs, from the user as stored then and the deployment's base URL
 (def welcome-mail ((d db) uid (c config)) mail
   (new mail (. email address (email.get d uid)) (j "Welcome to Feed, " (user-name d uid))
@@ -286,23 +301,23 @@
     (for i 0 (len a) s (new sweep-st d from (len a))
       (let x (get a i (new token 0 "" 0 0))
         (new sweep-st (if (>= now (. token exp x)) (token.del (. sweep-st db s) (. token id x)) (. sweep-st db s)) (. token id x) (len a))))))
-(def run-sweep ((d db) (jb jobs.job) now (c config)) db
-  (let args (. jobs.job args jb) (let f (sweep d (if (== (len args) 8) (table.at64 args 0) 0) now)
-    (if (== (. sweep-st n f) (sweep-batch)) (jobs.again-with (. sweep-st db f) jb (+ now 1000) (table.be64 (. sweep-st last f)))
-      (jobs.again-with (. sweep-st db f) jb (+ now (max 1000 (. config sweep-every-ms c))) "")))))
+(def run-sweep ((d db) (jb jobs.job) from now (c config)) db
+  (let f (sweep d from now)
+    (if (== (. sweep-st n f) (sweep-batch)) (jobs.again-with (. sweep-st db f) jb (+ now 1000) (job.args (make job sweep (. sweep-st last f))))
+      (jobs.again-with (. sweep-st db f) jb (+ now (max 1000 (. config sweep-every-ms c))) (job.args (make job sweep 0))))))
 (def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
 (def mail-step ((jb jobs.job) (g mailer.go)) work-out
   (case mailer.go g (send (q d) (new work-out d 0 (make work-next gmail.send jb q))) (skip (d) (finished d))))
 (def perform ((d db) (jb jobs.job) now (c config)) work-out
-  (let k (. jobs.job kind jb)
-    (if (== k (welcome-kind))
-      (if (. config welcome-mail c) (mail-step jb (mailer.send d jb (welcome-mail d (table.at64 (. jobs.job args jb) 0) c))) (finished (jobs.done d jb)))
-    (if (== k (sweep-kind)) (finished (run-sweep d jb now c))
-    (if (== k (mailer.kind)) (mail-step jb (mailer.start d jb))
-      (finished (jobs.fail d jb))))))) ; a kind this version does not know: kept in the dead set
+  (case job.decoded (job.dec (. jobs.job kind jb) (. jobs.job args jb))
+    (ok (v) (case job v
+      (welcome (uid) (if (. config welcome-mail c) (mail-step jb (mailer.send d jb (welcome-mail d uid c))) (finished (jobs.done d jb))))
+      (sweep (from) (finished (run-sweep d jb from now c)))))
+    (unknown () (if (mailer.owns jb) (mail-step jb (mailer.start d jb))
+      (finished (jobs.fail d jb)))))) ; a kind this version does not know: kept in the dead set
 (def work ((d db) (ev work-ev) (c config)) work-out
   (case work-ev ev
-    (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (sweep-kind) "")
+    (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (job.kind (make job sweep 0)) (job.args (make job sweep 0)))
       (case jobs.picked (jobs.pick d0 now (mailer.lease)) (idle (w) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
     (gmail.send (jb o x) (finished (mailer.after d jb o (. tick.in now x))))))
 
@@ -339,6 +354,16 @@
   (and (== (st r) 201) (bytes.eq (bd r) (j (j "{\"id\":1,\"token\":\"" (tok 1)) "\"}")))))
 (test app-signup-taken (== (st (call (world) "POST" "/signup" "name=ada&email=a%40b.c&password=hunter222" 9 5)) 409))
 (test app-signup-bad-name (== (st (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5)) 400))
+(test app-signup-bad-email-keeps-nothing ; the user row was saved before the email failed its check: answering d drops it
+  (let r (call (db-empty) "POST" "/signup" "name=ada&email=nobody&password=hunter222" 9 5)
+    (and (and (== (st r) 400) (has r "bad email")) (and (== (db-count (after r)) 0) (== (jobs.queued (after r)) 0)))))
+(test app-post-blank (let r (call (world) "POST" "/posts" "  \n " 1 7000) (and (== (st r) 400) (has r "not only spaces"))))
+(test app-rule-names (and (bytes.eq (user.rule-name (make user.rule name-chars)) "name-chars") (== (post.rule-index (make post.rule body-present)) 2)))
+(test app-tables-reject-invalid-rows ; a row written around save (raw key) that breaks a check fails T.valid
+  (not (post.valid (db-put (world) (post.key 9) (post.enc (new post 9 1 0 ""))))))
+(test app-unknown-job-dead (let d (drain (jobs.enqueue (db-empty) 0 12345 "") 1000 (cfg-quiet)) (== (jobs.dead d) 1)))
+(test app-cached-is-the-function (and (bytes.eq (json.bytes (post-obj-cached 1 "ada" 2 "x")) (json.bytes (post-obj 1 "ada" 2 "x")))
+  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c")) (html.bytes (post-li 3 "a<b" "c")))))
 (test app-signup-short-password (== (st (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=x" 9 5)) 400))
 (test app-login (let r (call (world) "POST" "/login" "name=bob&password=hunter222" 7 9000)
   (and (== (st r) 200) (== (st (call (after r) "GET" "/me" "" 7 9001)) 200))))
@@ -431,7 +456,7 @@
 (test app-signup-enqueues-welcome (and (== (jobs.queued (signup-as (db-empty) "ada" 1)) 1)
   (== (jobs.queued (after (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5))) 0))) ; a failed signup enqueues nothing
 (test app-welcome-mail (case work-next (. work-out next (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg))) (done () 0)
-  (gmail.send (jb q) (and (== (. jobs.job kind jb) (welcome-kind))
+  (gmail.send (jb q) (and (== (. jobs.job kind jb) (job.kind (make job welcome 0)))
     (bytes.contains (. gmail.req body q) (codec.b64url (gmail.message "ada@example.com" "Welcome to Feed, ada" "Hello ada,\n\nYour account is ready. Sign in at https://feed.test/\n")))))))
 (test app-welcome-sent-once (let o (outcome (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg)) (make gmail.send-out sent "m1") 2100)
   (let d (wdb o) (and (and (not (calls o)) (== (jobs.queued d) 1)) ; only the session sweep is left
