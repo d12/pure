@@ -73,11 +73,64 @@ static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the 
     if (leaf) x->cnt = n; else if (cnt >= 0) x->cnt = cnt; else { x->cnt = 0; for (int i = 0; i < n; i++) x->cnt += ((DN *)DV(x, i))->cnt; }
     return x;
 }
-/* entries with absolute key pointers, as dn_new takes them */
-static void entries(DN *x, i64 *s) { for (int i = 0; i < x->n; i++) { s[2 * i] = DK(x, i); s[2 * i + 1] = DV(x, i); } }
+/* ---- compact leaves (pad = 2): the leaves of the production file (src/dbstore.c).  After the header, n offsets
+ * (u16, or u32 when pad2 = 1) of the entries from the node's start, then the keys' common prefix (cp bytes), then
+ * each entry as [suffix length][suffix][value length][value], lengths as LEB128 varints.  No slices, key words,
+ * padding or separate value blocks: at 1M users of bench/db a key and its value take about 27 bytes instead of
+ * 77.  A key or value read from one is copied out as a block (dk/dv into the arena, or a caller's scratch); a
+ * compact leaf is never changed in place: ins and del rebuild it as an ordinary node from those copies. */
+static inline u64 cl_uv(const u8 **p) { u64 v = 0; int s = 0; u8 b; do { b = *(*p)++; v |= (u64)(b & 127) << s; s += 7; } while (b & 128 && s < 64); return v; }
+static inline const u8 *cl_pre(DN *x) { return (const u8 *)x->e + ((size_t)x->n << (x->pad2 ? 2 : 1)); }
+static inline const u8 *cl_ent(DN *x, int i) { return (const u8 *)x + (x->pad2 ? ((u32 *)x->e)[i] : ((u16 *)x->e)[i]); }
+/* entry i: its key suffix and its value */
+static inline void cl_get(DN *x, int i, const u8 **sp, u64 *sl, const u8 **vp, u64 *vl) {
+    const u8 *p = cl_ent(x, i); *sl = cl_uv(&p); *sp = p; p += *sl; *vl = cl_uv(&p); *vp = p; }
+static inline void cl_suf(DN *x, int i, const u8 **sp, u64 *sl) { const u8 *p = cl_ent(x, i); *sl = cl_uv(&p); *sp = p; }
+/* a block [len][data] with its last word zero-padded, at q (room for 16 + len bytes) */
+static i64 cl_block(i64 *q, const u8 *a, u64 al, const u8 *b, u64 bl) { u64 n = al + bl; q[0] = n; q[1 + (n >> 3)] = 0; if (n & 7) q[(n + 7) >> 3] = 0; memcpy(q + 1, a, al); if (bl) memcpy((u8 *)(q + 1) + al, b, bl); return (i64)q; }
+static const i64 db_empty_block[2] = { 0, 0 };
+static i64 cl_key(DN *x, int i, i64 *q) { const u8 *sp; u64 sl; cl_suf(x, i, &sp, &sl); return cl_block(q, cl_pre(x), x->cp, sp, sl); }
+static u64 cl_klen(DN *x, int i) { const u8 *sp; u64 sl; cl_suf(x, i, &sp, &sl); return x->cp + sl; }
+static u64 cl_vlen(DN *x, int i) { const u8 *sp, *vp; u64 sl, vl; cl_get(x, i, &sp, &sl, &vp, &vl); return vl; }
+/* key and value of a leaf entry as blocks: in place for an ordinary node, else copied into the arena */
+static i64 dk(DN *x, int i) { if (x->pad != 2) return DK(x, i); return cl_key(x, i, db_alloc(16 + cl_klen(x, i))); }
+static i64 dv(DN *x, int i) { if (x->pad != 2) return DV(x, i); const u8 *sp, *vp; u64 sl, vl; cl_get(x, i, &sp, &sl, &vp, &vl);
+    return vl ? cl_block(db_alloc(16 + vl), vp, vl, 0, 0) : (i64)db_empty_block; }
+/* the same into a caller's scratch (valid until its next use), for walks over a whole file that keep nothing */
+static i64 dks(DN *x, int i, Buf *b) { if (x->pad != 2) return DK(x, i); u64 n = cl_klen(x, i); b->n = 0; bgrow(b, 16 + n); return cl_key(x, i, (i64 *)b->p); }
+static i64 dvs(DN *x, int i, Buf *b) { if (x->pad != 2) return DV(x, i); const u8 *sp, *vp; u64 sl, vl; cl_get(x, i, &sp, &sl, &vp, &vl);
+    if (!vl) return (i64)db_empty_block; b->n = 0; bgrow(b, 16 + vl); return cl_block((i64 *)b->p, vp, vl, 0, 0); }
+static size_t cl_uvlen(u64 v) { size_t n = 1; while (v >= 128) { v >>= 7; n++; } return n; }
+static void cl_putuv(Buf *b, u64 v) { while (v >= 128) { u8 c = (v & 127) | 128; bput(b, &c, 1); v >>= 7; } u8 c = v; bput(b, &c, 1); }
+/* a compact leaf of n entries (key and value blocks; a value of 0 is empty) appended to b; returns its offset in b */
+static size_t cl_build(Buf *b, int n, const i64 *k, const i64 *v) {
+    i64 f = k[0], g = k[n - 1], lf = *(i64 *)f, lg = *(i64 *)g, cp = 0;
+    while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
+    size_t body = cp; for (int i = 0; i < n; i++) { u64 sl = *(i64 *)k[i] - cp, vl = v[i] ? *(i64 *)v[i] : 0; body += cl_uvlen(sl) + sl + cl_uvlen(vl) + vl; }
+    int wide = sizeof(DN) + 2 * (size_t)n + body > 65535; size_t at = b->n, hd = sizeof(DN) + ((size_t)n << (wide ? 2 : 1));
+    DN h = { 0, 1, 2, (u16)n, (u32)(hd + body), (u16)cp, (u16)wide, n }; bput(b, &h, sizeof h); bgrow(b, hd - sizeof h); memset(b->p + b->n, 0, hd - sizeof h); b->n = at + hd;
+    bput(b, (u8 *)f + 8, cp);
+    for (int i = 0; i < n; i++) { size_t o = b->n - at; if (wide) ((u32 *)(b->p + at + sizeof(DN)))[i] = o; else ((u16 *)(b->p + at + sizeof(DN)))[i] = o;
+        u64 sl = *(i64 *)k[i] - cp, vl = v[i] ? *(i64 *)v[i] : 0; cl_putuv(b, sl); bput(b, (u8 *)k[i] + 8 + cp, sl); cl_putuv(b, vl); if (vl) bput(b, (u8 *)v[i] + 8, vl); }
+    return at;
+}
+/* how many keys of a compact leaf are < k (up = 0) or <= k (up = 1) */
+static int cl_rank(DN *x, i64 k, int up) {
+    i64 lk = *(i64 *)k, cp = x->cp, m = lk < cp ? lk : cp; const u8 *kd = (u8 *)k + 8;
+    int c = memcmp(kd, cl_pre(x), m); if (c < 0 || (!c && lk < cp)) return 0; if (c > 0) return x->n;
+    const u8 *ks = kd + cp; u64 kl = lk - cp; int lo = 0, hi = x->n;
+    while (lo < hi) { int mid = (lo + hi) / 2; const u8 *sp; u64 sl; cl_suf(x, mid, &sp, &sl);
+        int r = memcmp(sp, ks, sl < kl ? sl : kl); if (!r) r = (sl > kl) - (sl < kl);
+        if (r < 0 || (up && !r)) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static int cl_eq(DN *x, int i, i64 k) { const u8 *sp; u64 sl; cl_suf(x, i, &sp, &sl); i64 lk = *(i64 *)k; return (u64)lk == x->cp + sl && !memcmp((u8 *)k + 8, cl_pre(x), x->cp) && !memcmp((u8 *)k + 8 + x->cp, sp, sl); }
+/* entries with absolute key pointers, as dn_new takes them (a compact leaf's copied into the arena) */
+static void entries(DN *x, i64 *s) { for (int i = 0; i < x->n; i++) { s[2 * i] = dk(x, i); s[2 * i + 1] = dv(x, i); } }
 /* how many keys of x are < k (up = 0) or <= k (up = 1).  A key that leaves the shared prefix is below or
  * above every key; inside it, the slices decide unless they tie. */
 static int rank(DN *x, i64 k, int up) {
+    if (x->pad == 2) return cl_rank(x, k, up);
     i64 lk = *(i64 *)k, cp = x->cp, m = lk < cp ? lk : cp; const u8 *kd = (u8 *)k + 8;
     int c = memcmp(kd, (u8 *)DK(x, 0) + 8, m); if (c < 0 || (!c && lk < cp)) return 0; if (c > 0) return x->n;
     u64 q = slice(kd, lk, cp); int lo = 0, hi = x->n;
@@ -104,7 +157,7 @@ static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     /* x->pad: a node packed for the file (src/dbstore.c, no zero word before its keys).  Its bytes are never
      * copied into a node that can be committed, which needs the zero words: it is rebuilt by dn_new instead. */
     if (x->pad) { if (x->leaf) { int i = lower(x, k); entries(x, s);
-            if (i < n && !kcmp(DK(x, i), k)) { s[2 * i + 1] = v; *split = NULL; db_added = 0; return dn_new(1, n, s, n); }
+            if (i < n && !kcmp(s[2 * i], k)) { s[2 * i + 1] = v; *split = NULL; db_added = 0; return dn_new(1, n, s, n); }
             memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v; DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a; }
         int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs); entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
         if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
@@ -139,7 +192,7 @@ static i64 db_put(i64 d, i64 k, i64 v) {
 static DN *del(DN *x, i64 k) {
     i64 s[2 * (2 * DB_B)]; int n = x->n;
     if (x->leaf) {
-        int i = lower(x, k); if (i == n || kcmp(DK(x, i), k)) return x;
+        int i = lower(x, k); if (i == n || (x->pad == 2 ? !cl_eq(x, i, k) : kcmp(DK(x, i), k))) return x;
         entries(x, s); memmove(s + 2 * i, s + 2 * i + 2, 16 * (n - i - 1)); return dn_new(1, n - 1, s, n - 1);
     }
     int i = child_ix(x, k); DN *c0 = (DN *)DV(x, i), *c = del(c0, k); if (c == c0) return x;
@@ -162,8 +215,11 @@ static i64 db_del(i64 d, i64 k) {
 static i64 db_find(i64 d, i64 k) { /* the stored value block, or 0 */
     DN *x = (DN *)d; if (!x) return 0;
     while (!x->leaf) x = (DN *)DV(x, child_ix(x, k));
-    int i = lower(x, k); return i < x->n && !kcmp(DK(x, i), k) ? DV(x, i) : 0;
+    int i = lower(x, k); if (x->pad == 2) return i < x->n && cl_eq(x, i, k) ? dv(x, i) : 0;
+    return i < x->n && !kcmp(DK(x, i), k) ? DV(x, i) : 0;
 }
+/* db_find's walk without copying anything out: safe beside the owner's arena (recovery's prefetch threads) */
+static i64 db_touch(i64 d, i64 k) { DN *x = (DN *)d; if (!x) return 0; while (!x->leaf) x = (DN *)DV(x, child_ix(x, k)); return lower(x, k); }
 static i64 db_get(i64 d, i64 k, i64 dflt) { i64 v = db_find(d, k); return v ? v : dflt; }
 static i64 db_has(i64 d, i64 k) { return db_find(d, k) != 0; }
 /* the least key >= k, or dflt.  Separators are exact child minima, so when k is above every key of
@@ -171,18 +227,18 @@ static i64 db_has(i64 d, i64 k) { return db_find(d, k) != 0; }
 static i64 db_seek(i64 d, i64 k, i64 dflt) {
     DN *x = (DN *)d; if (!x) return dflt; i64 r = dflt;
     while (!x->leaf) { int i = child_ix(x, k); if (i + 1 < x->n) r = DK(x, i + 1); x = (DN *)DV(x, i); }
-    int i = lower(x, k); return i < x->n ? DK(x, i) : r;
+    int i = lower(x, k); return i < x->n ? dk(x, i) : r;
 }
 /* the least key > k (db-next) and the greatest key < k (db-prev), or dflt: one walk each.  A forward scan is
  * a loop of db-next with no successor key to build; a backward scan (newest first) is a loop of db-prev. */
 static i64 db_next(i64 d, i64 k, i64 dflt) {
     DN *x = (DN *)d; if (!x) return dflt; i64 r = dflt;
     while (!x->leaf) { int i = child_ix(x, k); if (i + 1 < x->n) r = DK(x, i + 1); x = (DN *)DV(x, i); }
-    int i = rank(x, k, 1); return i < x->n ? DK(x, i) : r;
+    int i = rank(x, k, 1); return i < x->n ? dk(x, i) : r;
 }
 static i64 db_prev(i64 d, i64 k, i64 dflt) { /* separators are child minima: the child before the first separator >= k holds the answer */
     DN *x = (DN *)d; if (!x) return dflt;
-    for (;;) { int i = rank(x, k, 0); if (!i) return dflt; if (x->leaf) return DK(x, i - 1); x = (DN *)DV(x, i - 1); }
+    for (;;) { int i = rank(x, k, 0); if (!i) return dflt; if (x->leaf) return dk(x, i - 1); x = (DN *)DV(x, i - 1); }
 }
 /* the number of keys < k, and the key of rank i (0-based) or dflt: subtree counts make both one walk, so a
  * range count is two ranks and offset pagination is one nth, at any size */
@@ -194,7 +250,7 @@ static i64 db_rank(i64 d, i64 k) {
 static i64 db_nth(i64 d, i64 i, i64 dflt) {
     DN *x = (DN *)d; if (!x || i < 0 || i >= x->cnt) return dflt;
     while (!x->leaf) { int j = 0; for (; j < x->n - 1; j++) { i64 c = ((DN *)DV(x, j))->cnt; if (i < c) break; i -= c; } x = (DN *)DV(x, j); }
-    return DK(x, i);
+    return dk(x, i);
 }
 static i64 db_count(i64 d) { return d ? ((DN *)d)->cnt : 0; }
 static i64 db_empty(void) { return 0; }
