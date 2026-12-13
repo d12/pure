@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
         struct stat sb; stat(data, &sb); u64 size = sb.st_size;
         copy_file(data, cut, DBS_HDR + rnd() % (size - DBS_HDR + 1), 0); copy_file(data, flip, size, 1);
         { char sp[4200]; u64 at = copy_file(data, scrub, size, 2); snprintf(sp, sizeof sp, "%s/data", scrub); size_t n; char *m = read_file(sp, &n);
-          u64 bad = dbs_scrub((u8 *)m, n); CHECK(at && bad <= at, "round %d: scrub missed a flipped bit at %llu (chain checks to %llu)", r, (unsigned long long)at, (unsigned long long)bad); free(m); scrubs++; }
+          /* at 0: the writer was killed before its first record (slow fsync, e.g. F_FULLFSYNC on macOS), nothing to flip */
+          if (at) { u64 bad = dbs_scrub((u8 *)m, n); CHECK(bad <= at, "round %d: scrub missed a flipped bit at %llu (chain checks to %llu)", r, (unsigned long long)at, (unsigned long long)bad); scrubs++; } free(m); }
         int v = verify(dir, acked, &have); CHECK(!v, "round %d: reopen gave %d (commit %llu, acknowledged %llu)", r, v, (unsigned long long)have, (unsigned long long)acked);
         u64 got; v = verify(cut, 0, &got); CHECK(!v && got <= have, "round %d: cut copy gave %d at commit %llu", r, v, (unsigned long long)got); cuts++;
         v = verify(flip, 0, &got); CHECK(!v && got <= have, "round %d: flipped copy gave %d at commit %llu", r, v, (unsigned long long)got); flips++;
