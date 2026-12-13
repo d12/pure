@@ -1,34 +1,33 @@
-# kx: a language built for exact test selection, proofs and instant rebuilds
+# kx native prototype: design, status and roadmap
 
-This is a handoff of work in progress. Read `PROMPTS.md` first for the goals in the user's own words; prompt 3 is the current brief.
+This was the handoff README written when development moved into this repository. It describes the native prototype in `src/`, what it measures today, and the plan from that point. Read `docs/PROMPTS.md` first for the goals in Nat's own words; prompt 3 is the current brief.
 
-## What's here
+Where things now live:
 
 | Path | What it is |
 |---|---|
-| `PROMPTS.md` | The user's prompts, verbatim |
-| `native/kxc.c` | The native prototype in C (~900 lines): reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge |
-| `native/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`), included by `kxc.c` |
-| `native/examples/basics.kx` | Example program with tests and proofs |
-| `python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
-| `reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
-| `reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
-| `research_notes/` | Sourced notes behind both reports |
+| `docs/PROMPTS.md` | The user's prompts, verbatim |
+| `src/kxc.c` | The native prototype in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge |
+| `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`), included by `kxc.c` |
+| `examples/basics.kx` | Example program with tests and proofs |
+| `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
+| `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
+| `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
+| `research/notes/` | Sourced notes behind both reports |
 
 ## Build and run
 
 ```bash
-cd kx/native
-gcc -O2 -w -o kxc kxc.c
-./kxc test  examples/basics.kx               # runs tests, records which definitions each executed
-./kxc run   examples/basics.kx count-primes 200000
-./kxc prove examples/basics.kx               # needs `z3` on PATH (pip install z3-solver)
-./kxc disasm examples/basics.kx send-points  # writes x86-64 and ARM64 code to /tmp/kx_*.bin
+make                                               # builds build/kxc
+build/kxc test  examples/basics.kx                 # runs tests, records which definitions each executed
+build/kxc run   examples/basics.kx count-primes 200000
+build/kxc prove examples/basics.kx                 # needs `z3` on PATH (pip install z3-solver)
+build/kxc disasm examples/basics.kx send-points    # writes x86-64 and ARM64 code to /tmp/kx_*.bin
 objdump -D -b binary -m i386:x86-64 /tmp/kx_x64.bin
 aarch64-linux-gnu-objdump -D -b binary -m aarch64 /tmp/kx_a64.bin
 
 # ARM64 under emulation (apt-get install qemu-user gcc-aarch64-linux-gnu)
-aarch64-linux-gnu-gcc -O2 -w -static -o kxc-a64 kxc.c && qemu-aarch64 ./kxc-a64 test examples/basics.kx
+make arm64 && qemu-aarch64 build/kxc-a64 test examples/basics.kx
 ```
 
 On Linux the JIT maps code read-write-execute. Native macOS on the M2 Pro needs `MAP_JIT` plus `pthread_jit_write_protect_np` around writes; that is not done yet.
@@ -52,14 +51,14 @@ prims: + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 
 ## How the guarantees are bought
 
-- **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `kxc.c` implement this, with a reverse index from each definition to its tests (`rtest`).
+- **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `src/kxc.c` implement this, with a reverse index from each definition to its tests (`rtest`).
 - **One edit recompiles one function.** Every call goes through a slot table at a fixed address (`SLOTS_P`/`SLOTS_T`). Machine code therefore depends only on its own body, and the code cache key (`code_key`) is the shallow hash plus slot ids, target and mode. Relinking is one pointer store.
 - **Proofs are cached by content.** Each definition is defined in a long-running Z3 process exactly once, under its Merkle hash (`smt_define`). Equivalence of two versions of a function is one query (`prove_equiv`). Loops with constant bounds of at most 64 iterations are unrolled; anything else reports "outside fragment".
 - **Edits are atomic.** `put_def` checks callees exist, arity matches for the definition and its callers, and no recursion. A failing edit leaves the store untouched, so it is always well-formed.
 
 ## Code generation
 
-`codegen()` runs two passes:
+`codegen()` in `src/kxc.c` runs two passes:
 
 1. A counting pass that weights every slot use by loop depth.
 2. A real pass that keeps the heaviest locals and temporaries in callee-saved registers (rbx and r12–r15 on x86-64; x19–x28 on ARM64), with the rest in stack slots.
@@ -78,7 +77,7 @@ From the native prototype, on this session's Xeon VM unless noted:
   - `penalty-bounded` proved in 292 ms; it is the first query and includes Z3 warm-up.
   - `wrong-claim` (`x+1 > x`) refuted in 5 ms with the counterexample `x = 0x7fffffffffffffff`.
 
-From the Python prototype (`python-prototype/`, report 2):
+From the Python prototype (`research/python-prototype/`, report 2):
 
 - Across 587 single edits, 300 multi-edit changes and a 400-edit chain, selection never missed an affected test.
 - Memoised re-evaluation did 1.4% of a full run's work for logic edits.
@@ -86,7 +85,7 @@ From the Python prototype (`python-prototype/`, report 2):
 
 ## Next steps (the plan when this was handed off)
 
-1. **Benchmarks and an edit-loop driver** (`drivers.c`):
+1. **Benchmarks and an edit-loop driver** (`src/drivers.c`):
    - *Session mode:* load a program, run all tests, then apply edits one at a time. For each edit, time parse → hash → codegen → slot patch → select → run, try an equivalence proof against the old version, and check soundness against a full rerun.
    - *Scale mode:* generate about 100k definitions and 6k tests; measure cold build, warm build from cache, single-edit latency (target well under 1 ms), and the cost of re-reading the whole source file.
    - *Speed:* the same kernels (nested arithmetic loops, primes, call-heavy chains, Collatz) in kx, C at -O0 and -O2, Ruby 3.3 (also with `--yjit`), Python 3.13 and Node 22. Also code size against gcc's `.text`.

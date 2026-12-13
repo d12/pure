@@ -1,0 +1,82 @@
+# AGENTS.md
+
+Instructions for AI agents developing Pure. Agents write essentially all of the code here, so this file, `docs/PROMPTS.md` and `docs/design.md` are the onboarding.
+
+## Current phase: rapid development
+
+These rules come from Nat and override anything below that conflicts with them, until Nat says the phase is over.
+
+- **No CI.** Nothing runs automatically in GitHub Actions: do not add workflows or anything else that spends Actions minutes.
+- **Minimal testing.** Do not write or run tests during development, except to validate behaviour relevant to what you just wrote. Never run the full suite (`make check`, `make test` or `make prove` across all examples); run only the specific test or proof that covers your change.
+- **Open a PR for all work and merge it immediately.** Resolve merge conflicts if they arise. Never ask Nat for permission to merge.
+
+## What we are building
+
+A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the **kx** native prototype in `src/`, described in `docs/design.md`.
+
+Optimise, in this order of concern:
+
+1. **Correctness.** Program behaviour should be provable, fast enough to run many proofs in CI and during development.
+2. **Traceability.** For any change, compute the exact set of tests (proofs, unit, integration, later browser tests) whose result could have changed, and run only those. Selection must be sound: never miss an affected test.
+3. **Compile/build time.** A one-line change should rebuild only what it touches. Over 1 s for a small edit is a failure; the target is well under 1 ms per edit.
+4. **Execution speed.** Ruby is the hard upper bound; aim for close to C/Rust.
+5. **Build and memory size.** Small on disk and in memory.
+
+Two conventional concessions are deliberately dropped:
+
+- **Human ergonomics.** The surface syntax is an interchange format for agents. Do not add sugar, readability features or convenience syntax that costs any of the goals above. Documentation, not syntax, is what makes the language usable.
+- **Portability.** Target only these machines, and hyper-optimise for them:
+  - Production: AWS Graviton4 (Neoverse V2, Armv9.0-A), AArch64 Linux.
+  - Developer: Apple M2 Pro, arm64-apple-darwin.
+  - Agent sandbox: x86-64 Linux (Intel Xeon, KVM). x86-64 exists for development and testing here; ARM64 is the real target.
+
+Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency that the roadmap plans to replace. Nothing in prior literature is assumed true: question it and test it with experiments.
+
+## Repository map
+
+| Path | Contents |
+|---|---|
+| `src/kxc.c` | The native compiler/runtime in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge. Single translation unit. |
+| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`); `#include`d by `kxc.c`, not compiled separately. |
+| `examples/` | `.kx` programs with tests and proofs. Every file here is run by `make check`. |
+| `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
+| `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
+| `research/reports/` | Two research reports on precise test selection that led to this design. |
+| `research/notes/` | Sourced notes behind the reports. |
+| `research/python-prototype/` | The earlier Python prototype and experiments, plus `postgres/` hermeticity experiments. Frozen reference material; do not extend it. |
+| `build/` | Build output (git-ignored). |
+
+## Build, test, prove
+
+```bash
+make            # build/kxc
+make test       # run tests in every examples/*.kx
+make prove      # run proofs; needs z3 on PATH
+make check      # test + prove over every example (not during rapid development)
+make arm64      # static ARM64 build at build/kxc-a64 (needs gcc-aarch64-linux-gnu)
+```
+
+`make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
+
+Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/kxc-a64 test examples/basics.kx`. Native macOS needs `MAP_JIT` support, which is not done yet (see the roadmap).
+
+## Invariants that must hold
+
+The guarantees depend on these. A change that weakens one must say so explicitly, in the PR and in `docs/design.md`.
+
+- **Tests are pure functions of the code they execute.** No globals, I/O, load-time code or dynamic dispatch. Calls resolve statically by name. Anything that breaks this breaks exact test selection.
+- **Every program terminates.** No recursion; loops have explicit bounds.
+- **Total, hardware-defined semantics.** Arithmetic is ARM64's: wrapping 64-bit, `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, shift amounts mod 64. Every primitive is defined on every input, and the SMT encoding must match the generated machine code exactly.
+- **Codegen of a definition depends only on its own body.** Calls go through the slot table, so an edit recompiles one definition and relinking is one pointer store.
+- **Content addressing.** Definitions are identified by Merkle hash; code and proofs are cached under it.
+- **Edits are atomic.** A rejected edit leaves the definition store untouched and well-formed.
+- **Selection is sound.** Any optimisation to test selection (e.g. proof-driven early cutoff) must be checked against a full rerun before it is trusted.
+
+## Working rules
+
+- **Measure, don't assert.** Claims about speed, size or compile time come with numbers, the command that produced them, and the machine (sandbox Xeon, qemu ARM64, M2, Graviton). Benchmarks compare against C (-O0/-O2), Ruby (with and without YJIT), Python and Node where relevant.
+- **Test both back ends.** A codegen change should be checked on the tests it affects, on x86-64 and, when the toolchain is available, on ARM64 under qemu.
+- **Keep docs current.** When a roadmap item lands or a measurement changes, update `docs/design.md` in the same change. When Nat gives a new brief, append it verbatim to `docs/PROMPTS.md`.
+- **Add an example for each new feature,** with tests and, where the feature is in the provable fragment, proofs. Put deliberately false claims under a `wrong-` name.
+- **Code style:** the C is dense and comment-light by design; match the existing style. Comments explain why something guarantees a property, not what the line does.
+- **Git:** small, focused commits. Do not commit build output, `__pycache__`, or binaries.
