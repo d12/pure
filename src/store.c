@@ -59,7 +59,11 @@ static const char *fix_dir;
 static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
 static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
+    for (;;) { skipws(); if (rp >= rend) break; SX *x = readx();
+        { Buf g = { 0 }; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
+            if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
+            const char *srp = rp, *srend = rend; load_forms(g.p, g.n, path); rp = srp; rend = srend; continue; } } /* g.p stays: defs point into it */
+        Def *d = parse_def(x);
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
         if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
 }
