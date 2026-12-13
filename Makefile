@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check clean
+.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check dbstore-check clean
 
 all: $(PURE)
 
@@ -63,3 +63,8 @@ dbfile-check:
 backup-check:
 	@mkdir -p build
 	$(CC) -O2 -w -o build/backup-check tests/backup-check.c && build/backup-check
+
+# src/dbstore.c: kill -9 crash recovery against a reference, torn and corrupted copies, concurrent workers.
+dbstore-check:
+	@mkdir -p build
+	$(CC) -O2 -w -o build/dbstore-check tests/dbstore-check.c && build/dbstore-check
