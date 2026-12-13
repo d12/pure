@@ -115,6 +115,27 @@
       (http.cat3 (bytes.format-int (len b)) "\r\n" (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
       (bytes.concat "\r\n" b)))))
 
+;
+; ---- forms and query strings (application/x-www-form-urlencoded)
+; http.form-raw: the still-encoded value of the first name=value pair in a&b&c; http.form decodes it.
+(def http.amp-from ((s bytes) at) (let e (while i (max at 0) (len s) r -1 (< r 0) (if (== (bget s i 0) 38) i -1)) (if (< e 0) (len s) e)))
+(def http.form-raw ((q bytes) (name bytes)) bytes
+  (let at (while i 0 (len q) r -1 (< r 0)
+            (if (and (or (== i 0) (== (bget q (- i 1) 0) 38)) (and (bytes.match-at q name i) (== (bget q (+ i (len name)) 0) 61))) (+ (+ i (len name)) 1) -1))
+    (if (< at 0) "" (bytes.slice q at (http.amp-from q at)))))
+; Percent-decoding in linear time: %XY (two hex digits) is one byte, + is a space, anything else stays (a stray % too).
+(def http.pct-at ((s bytes) i) (and (== (bget s i 0) 37) (and (>= (bytes.hex-val (bget s (+ i 1) 0)) 0) (>= (bytes.hex-val (bget s (+ i 2) 0)) 0))))
+(def http.pct-w ((s bytes) i) (if (or (http.pct-at s (- i 1)) (http.pct-at s (- i 2))) 0 1))
+(def http.pct-byte ((s bytes) i) (if (http.pct-at s i) (bor (shl (bytes.hex-val (bget s (+ i 1) 0)) 4) (bytes.hex-val (bget s (+ i 2) 0))) (let c (bget s i 0) (if (== c 43) 32 c))))
+(def http.pct-decode ((s bytes)) bytes
+  (let n (len s) (let pre (bytes.scan-sum (arr n i (http.pct-w s i))) (let st (bytes.lg (+ n 1))
+    (bytes (get pre (- n 1) 0) k (http.pct-byte s (bytes.locate pre st k)))))))
+(def http.form ((body bytes) (name bytes)) bytes (http.pct-decode (http.form-raw body name)))
+(def http.query ((r http.request) (name bytes)) bytes (http.form (. http.request query r) name))
+(def http.is-form ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/x-www-form-urlencoded"))
+(def http.is-json ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/json"))
+(def http.redirect ((location bytes)) http.response (http.with-header (http.respond 303 "") "location" location)) ; 303 See Other: after a POST
+
 ; ---- answering the host
 (def http.send ((r http.response)) http.out (new http.out (http.render r 0) 0))
 (def http.send-tx ((t http.tx)) http.dbout (new http.dbout (. http.tx db t) (http.render (. http.tx res t) 0)))
@@ -163,8 +184,11 @@ ab")) (and (== (. http.framing len f) 0) (== (. http.framing need f) 43))))
 content-length: 0
 
 "))
+(test http-pct-decode (and (and (bytes.eq (http.pct-decode "a%40b+c%2Fd") "a@b c/d") (bytes.eq (http.pct-decode "100%%41%zz%4") "100%A%zz%4")) (bytes.eq (http.pct-decode "") "")))
+(test http-form (let b "name=ada&x=1&email=a%40b.c&name=bob" (and (and (bytes.eq (http.form b "name") "ada") (bytes.eq (http.form b "email") "a@b.c")) (and (bytes.eq (http.form b "e") "") (bytes.eq (http.form-raw b "x") "1")))))
 (test http-status-clamped (bytes.starts-with (http.render (http.respond 42 "") 0) "HTTP/1.1 500 "))
 ; ---- proofs
 (prove http-status-in-range (s) (let c (http.status-code s) (and (>= c 100) (<= c 999))))
 (prove bounded-http-clean-no-crlf ((s bytes)) (and (< (bytes.index-of-byte (http.clean s) 13) 0) (< (bytes.index-of-byte (http.clean s) 10) 0)))
+(prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))

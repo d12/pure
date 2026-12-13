@@ -1,0 +1,138 @@
+; load: lib/bytes.pure framework/http.pure
+; Cookies, signed sessions and CSRF protection for the web framework (docs/architecture.md).
+;
+; Keys.  Signing uses the core primitive (mac name msg): HMAC-SHA256 under a key the runtime holds.  The key is
+; never a value, so no response, log line or database row can carry it.  pure serve loads it with
+; --key session=FILE (head -c 64 /dev/urandom > FILE) and traps if it is missing; tests use a fixed public key.
+;
+; Sessions live in a signed cookie: hex(payload) "." hex(tag), payload = sid (16 bytes) ++ be64 expiry (ms) ++ the
+; application's data, tag = (mac "session" ("cookie " ++ name ++ "=" ++ payload)).  A `session` value is sealed:
+; it is made only by session.new (fresh, from the request's entropy) or by session.decode after the tag matched
+; in constant time and the expiry is in the future.  A handler that receives a `session` can trust its data.
+; Data in the cookie is signed, not encrypted: put an id or token there, never a secret.
+;
+; CSRF.  Every request is classified by session.decide before any handler runs:
+;   (anon)       no valid session cookie
+;   (user s)     a valid session, and the request is safe (GET, HEAD, OPTIONS) or carries the session's token
+;   (forbidden)  answer 403: an unsafe request with a session but no valid token, or any unsafe request that the
+;                browser marks Sec-Fetch-Site: cross-site
+; The token is (mac "session" ("csrf " ++ sid)), masked with a fresh pad on every render (BREACH), sent as the
+; form field authenticity_token or the header x-csrf-token.  Cookies are HttpOnly, Secure, SameSite=Lax.
+
+(rec session (_sid bytes) (_exp int) (_data bytes))
+(sum session.found (none) (live (s session)))
+(sum session.auth (anon) (user (s session)) (forbidden))
+
+(def session.key () bytes "session") ; the name of the runtime-held key: pure serve --key session=FILE
+(def session.data ((s session)) bytes (. session _data s))
+(def session.expires ((s session)) (. session _exp s))
+(def session.id ((s session)) bytes (. session _sid s))
+(def session.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def session.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+
+; ---- cookies (RFC 6265)
+; A cookie name is a token; a value is cookie-octets.  Other bytes are replaced, so neither can end the
+; attribute list (;), split a header (CR LF) or open a quoted string.
+(def cookie.octet (c) (and (and (>= c 33) (<= c 126)) (and (and (!= c 34) (!= c 44)) (and (!= c 59) (!= c 92)))))
+(def cookie.token-char (c) (and (cookie.octet c) (and (and (!= c 61) (!= c 40)) (and (!= c 41) (and (!= c 47) (and (!= c 58) (and (!= c 64) (and (!= c 63) (and (!= c 91) (and (!= c 93) (and (!= c 123) (!= c 125))))))))))))
+(def cookie.clean-value ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (cookie.octet c) c 95))))
+(def cookie.clean-name ((s bytes)) bytes (if (== (len s) 0) "_" (bytes (len s) i (let c (bget s i 0) (if (cookie.token-char c) c 95)))))
+(def cookie.line ((name bytes) (value bytes) max-age) bytes ; a set-cookie header value
+  (bytes.join (arr 5 i (if (== i 0) (cookie.clean-name name) (if (== i 1) "=" (if (== i 2) (cookie.clean-value value)
+    (if (== i 3) "; Path=/; Max-Age=" (bytes.concat (bytes.format-int (max 0 max-age)) "; HttpOnly; Secure; SameSite=Lax"))))))))
+(def cookie.set ((r http.response) (name bytes) (value bytes) max-age) http.response (http.with-header r "set-cookie" (cookie.line name value max-age)))
+(def cookie.clear ((r http.response) (name bytes)) http.response (http.with-header r "set-cookie" (cookie.line name "" 0)))
+(def cookie.in ((h bytes) (name bytes)) bytes ; the value of cookie name in a Cookie header "a=1; b=2", "" if absent
+  (let at (while i 0 (len h) r -1 (< r 0)
+            (if (and (or (== i 0) (or (== (bget h (- i 1) 0) 59) (== (bget h (- i 1) 0) 32))) (and (bytes.match-at h name i) (== (bget h (+ i (len name)) 0) 61)))
+              (+ (+ i (len name)) 1) -1))
+    (if (< at 0) "" (let e (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 59) i -1)) (bytes.trim (bytes.slice h at (if (< e 0) (len h) e)))))))
+(def cookie.get ((r http.request) (name bytes)) bytes (cookie.in (http.header r "cookie") name))
+
+; ---- signing
+(def session.eq32 ((a bytes) (b bytes)) ; constant-time equality of two 32-byte tags
+  (and (and (== (len a) 32) (== (len b) 32)) (== 0 (for i 0 32 d 0 (bor d (bxor (bget a i 0) (bget b i 0)))))))
+(def session.tag ((name bytes) (payload bytes)) bytes (mac (session.key) (bytes.cat3 "cookie " name (bytes.concat "=" payload))))
+(def session.payload ((s session)) bytes (bytes.cat3 (. session _sid s) (session.be64 (. session _exp s)) (. session _data s)))
+(def session.encode ((name bytes) (s session)) bytes
+  (let p (session.payload s) (bytes.cat3 (bytes.hex p) "." (bytes.hex (session.tag name p)))))
+(def session.decode ((name bytes) (value bytes) now) session.found
+  (let dot (bytes.index-of-byte value 46) (let p (bytes.unhex (bytes.slice value 0 (max dot 0))) (let t (bytes.unhex (bytes.slice value (+ dot 1) (len value)))
+    (if (or (< dot 0) (< (len p) 24)) (make session.found none)
+      (if (not (session.eq32 t (session.tag name p))) (make session.found none)
+        (let exp (session.at64 p 16)
+          (if (<= exp now) (make session.found none) (make session.found live (new session (bytes.slice p 0 16) exp (bytes.slice p 24 (len p))))))))))))
+(def session.new ((entropy bytes) (data bytes) exp) session ; a fresh session id from the request's entropy
+  (new session (bytes.slice (blake3 (bytes.concat "session.sid " entropy)) 0 16) exp data))
+(def session.with-data ((s session) (data bytes)) session (new session (. session _sid s) (. session _exp s) data))
+(def session.save ((r http.response) (name bytes) (s session) now) http.response
+  (cookie.set r name (session.encode name s) (/ (- (. session _exp s) now) 1000)))
+(def session.load ((r http.request) (name bytes)) session.found (session.decode name (cookie.get r name) (. http.request now r)))
+
+; ---- CSRF
+(def csrf.raw ((s session)) bytes (mac (session.key) (bytes.concat "csrf " (session.id s))))
+(def csrf.mask ((pad bytes) (t bytes)) bytes (bytes 64 i (if (< i 32) (bget pad i 0) (bxor (bget pad (- i 32) 0) (bget t (- i 32) 0)))))
+(def csrf.unmask ((m bytes)) bytes (bytes 32 i (bxor (bget m i 0) (bget m (+ i 32) 0))))
+(def csrf.token ((s session) (entropy bytes)) bytes ; for forms and x-csrf-token: 128 hex digits, different on every render
+  (bytes.hex (csrf.mask (bytes.slice (blake3 (bytes.concat "csrf.pad " entropy)) 0 32) (csrf.raw s))))
+(def csrf.ok ((s session) (given bytes)) (let m (bytes.unhex given) (and (== (len m) 64) (session.eq32 (csrf.unmask m) (csrf.raw s)))))
+(def csrf.given ((r http.request)) bytes ; the token a request carries: the x-csrf-token header, else the form field
+  (let h (http.header r "x-csrf-token") (if (> (len h) 0) h (if (http.is-form r) (http.form-raw (. http.request body r) "authenticity_token") ""))))
+(def csrf.safe-method ((m bytes)) (or (or (bytes.eq m "GET") (bytes.eq m "HEAD")) (bytes.eq m "OPTIONS")))
+; The whole policy, over facts about the request.  ok: the request's token matches the session (or there is none).
+(def session.verdict ((f session.found) safe cross ok) session.auth
+  (if (and (not safe) cross) (make session.auth forbidden)
+    (case session.found f (none () (make session.auth anon))
+      (live (s) (if (or safe ok) (make session.auth user s) (make session.auth forbidden))))))
+(def session.decide ((method bytes) (cookies bytes) (site bytes) (given bytes) now (name bytes)) session.auth
+  (let f (session.decode name (cookie.in cookies name) now) (let safe (csrf.safe-method method)
+    (session.verdict f safe (bytes.eq site "cross-site")
+      (case session.found f (none () 0) (live (s) (if safe 1 (csrf.ok s given))))))))
+(def session.check ((r http.request) (name bytes)) session.auth ; run before any handler: (anon) (user s) or (forbidden) -> 403
+  (session.decide (. http.request method r) (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r) (. http.request now r) name))
+
+; ---- tests
+(def session-t () session (session.new "seed" "uid=7" 5000))
+(def session-cookie () bytes (session.encode "s" (session-t)))
+(def session-live ((f session.found)) bytes (case session.found f (none () "-") (live (s) (session.data s))))
+(def session-auth ((a session.auth)) bytes (case session.auth a (anon () "anon") (user (s) (session.data s)) (forbidden () "403")))
+(def session-req ((m bytes) (h bytes) (body bytes)) http.request (new http.request m "/x" "" h body 1000 ""))
+(test session-roundtrip (bytes.eq (session-live (session.decode "s" (session-cookie) 4999)) "uid=7"))
+(test session-expired (bytes.eq (session-live (session.decode "s" (session-cookie) 5000)) "-"))
+(test session-other-name (bytes.eq (session-live (session.decode "t" (session-cookie) 1000)) "-")) ; a value moved to another cookie fails
+(test session-tampered ; flip any one hex digit of payload or tag: rejected
+  (let c (session-cookie) (== 0 (for i 0 (len c) bad 0 (bor bad (let x (bytes (len c) j (if (== j i) (if (== (bget c j 0) 48) 49 48) (bget c j 0)))
+    (and (!= (bget c i 0) 46) (bytes.eq (session-live (session.decode "s" x 1000)) "uid=7"))))))))
+(test session-forged-data (let c (session-cookie) (let dot (bytes.index-of-byte c 46)
+  (bytes.eq (session-live (session.decode "s" (bytes.cat3 (bytes.hex (bytes.cat3 (session.id (session-t)) (session.be64 5000) "uid=1")) "" (bytes.slice c dot (len c))) 1000)) "-"))))
+(test session-garbage (and (and (bytes.eq (session-live (session.decode "s" "" 0)) "-") (bytes.eq (session-live (session.decode "s" "zz.zz" 0)) "-")) (bytes.eq (session-live (session.decode "s" "." 0)) "-")))
+(test cookie-parse (let h "a=1; s=xyz; theme=dark" (and (and (bytes.eq (cookie.in h "s") "xyz") (bytes.eq (cookie.in h "a") "1")) (and (bytes.eq (cookie.in h "theme") "dark") (bytes.eq (cookie.in h "me") "")))))
+(test cookie-line (bytes.eq (cookie.line "s" "a;b c" 60) "s=a_b_c; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Lax"))
+(test session-save (let r (session.save (http.respond 200 "") "s" (session-t) 1000)
+  (bytes.eq (. http.response headers r) (bytes.cat3 "set-cookie: s=" (session-cookie) "; Path=/; Max-Age=4; HttpOnly; Secure; SameSite=Lax\r\n"))))
+(test csrf-token-ok (let s (session-t) (and (and (csrf.ok s (csrf.token s "e1")) (csrf.ok s (csrf.token s "e2"))) (not (bytes.eq (csrf.token s "e1") (csrf.token s "e2"))))))
+(test csrf-token-bad (let s (session-t) (let o (session.new "other" "uid=7" 5000) (and (and (not (csrf.ok s (csrf.token o "e1"))) (not (csrf.ok s ""))) (not (csrf.ok s (bytes 128 i 48)))))))
+(def session-ck () bytes (bytes.concat "s=" (session-cookie)))
+(def session-tok () bytes (csrf.token (session-t) "pad"))
+(test session-check-get (bytes.eq (session-auth (session.decide "GET" (session-ck) "" "" 1000 "s")) "uid=7"))
+(test session-check-post-token (bytes.eq (session-auth (session.decide "POST" (session-ck) "same-origin" (session-tok) 1000 "s")) "uid=7"))
+(test session-check-post-no-token (and (bytes.eq (session-auth (session.decide "POST" (session-ck) "" "" 1000 "s")) "403") (bytes.eq (session-auth (session.decide "DELETE" (session-ck) "" "00" 1000 "s")) "403")))
+(test session-check-cross-site (and (bytes.eq (session-auth (session.decide "POST" (session-ck) "cross-site" (session-tok) 1000 "s")) "403") (bytes.eq (session-auth (session.decide "POST" "" "cross-site" "" 1000 "s")) "403")))
+(test session-check-anon (and (bytes.eq (session-auth (session.decide "POST" "" "" "" 1000 "s")) "anon") (bytes.eq (session-auth (session.decide "GET" "s=forged.00" "" "" 1000 "s")) "anon")))
+(def session-form-req () http.request (session-req "POST" (bytes.cat3 "cookie: " (session-ck) "\r\ncontent-type: application/x-www-form-urlencoded\r\n") (bytes.concat "x=1&authenticity_token=" (session-tok))))
+(def session-header-req () http.request (session-req "POST" (bytes.cat3 "cookie: " (session-ck) (bytes.cat3 "\r\nx-csrf-token: " (session-tok) "\r\n")) ""))
+(test session-check-request (and (bytes.eq (session-auth (session.check (session-form-req) "s")) "uid=7") (bytes.eq (session-auth (session.check (session-header-req) "s")) "uid=7")))
+
+; ---- proofs
+; CSRF policy: a state-changing request reaches a handler as a user only with the session's token, and never
+; when the browser says it is cross-site; without a valid session it is anonymous (it carries no ambient authority).
+(prove csrf-unsafe-needs-token ((f session.found) safe cross ok)
+  (case session.auth (session.verdict f safe cross ok) (anon () (case session.found f (none () 1) (live (s) 0)))
+    (user (s) (or safe (and ok (not cross)))) (forbidden () (not safe))))
+(prove csrf-mask-roundtrip ((pad bytes) (t bytes) i) (or (or (< i 0) (>= i 32)) (== (bget (csrf.unmask (csrf.mask pad t)) i 0) (bget t i 0))))
+(prove session-eq32-sound ((a bytes) (b bytes) i) (or (not (session.eq32 a b)) (== (bget a i 0) (bget b i 0))))
+(prove session-be64-roundtrip (n) (== (session.at64 (session.be64 n) 0) n))
+; cookie names and values cannot end the attribute list, split the header or open a quoted string
+(prove cookie-value-safe ((s bytes) i) (or (or (< i 0) (>= i (len s))) (cookie.octet (bget (cookie.clean-value s) i 0))))
+(prove cookie-name-safe ((s bytes) i) (or (or (< i 0) (>= i (len (cookie.clean-name s)))) (cookie.token-char (bget (cookie.clean-name s) i 0))))
+(prove wrong-csrf-cross-site-with-token ((f session.found) ok) (case session.auth (session.verdict f 0 1 ok) (anon () 0) (user (s) 1) (forbidden () 0)))

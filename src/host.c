@@ -39,12 +39,13 @@ static i64 mkbytes(const char *s, size_t n) { i64 p = arena_block(n, 1); memcpy(
 #define FLD(v, i) (((i64 *)(v))[1 + (i)])
 /* binding by name: every field of the record must be one the host fills (or reads), with the right type */
 static int bind_field(Def *r, int i, const char *n, int ty, const char *f) { if (strcmp(sym_name[r->fname[i]], n)) return 0; if (r->fty[i] != ty) die("serve: field %s of %s must be %s", n, sym_name[r->sym], f); return 1; }
-static void in_bind(InK *k, Def *r) {
+static void in_bind_opt(InK *k, Def *r, int need_in) {
     k->r = r; k->in = k->now = k->entropy = -1;
     for (int i = 0; i < r->nf; i++) { if (bind_field(r, i, "in", T_BYTES, "bytes")) k->in = i; else if (bind_field(r, i, "now", T_INT, "int")) k->now = i;
         else if (bind_field(r, i, "entropy", T_BYTES, "bytes")) k->entropy = i; else die("serve: input record %s has field %s; the host fills only in, now and entropy", sym_name[r->sym], sym_name[r->fname[i]]); }
-    if (k->in < 0) die("serve: input record %s needs (in bytes)", sym_name[r->sym]);
+    if (k->in < 0 && need_in) die("serve: input record %s needs (in bytes)", sym_name[r->sym]);
 }
+static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
@@ -56,11 +57,43 @@ static void out_bind(OutK *k, Def *r, int db, int mode) {
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
-static i64 mk_input(const char *b, size_t n) {
-    i64 x = arena_block(hst_in.r->nf, 0); FLD(x, hst_in.in) = mkbytes(b, n);
-    if (hst_in.now >= 0) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); FLD(x, hst_in.now) = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
-    if (hst_in.entropy >= 0) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); FLD(x, hst_in.entropy) = mkbytes((const char *)r, 32); }
+static i64 mk_input_k(InK *k, const char *b, size_t n) {
+    i64 x = arena_block(k->r->nf, 0); if (k->in >= 0) FLD(x, k->in) = mkbytes(b, n);
+    if (k->now >= 0) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); FLD(x, k->now) = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+    if (k->entropy >= 0) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); FLD(x, k->entropy) = mkbytes((const char *)r, 32); }
     return x;
+}
+static i64 mk_input(const char *b, size_t n) { return mk_input_k(&hst_in, b, n); }
+/* ---- --config FILE: deployment settings as a value.  An entry may take one more parameter, a record whose
+ * fields (bytes or int) the host fills by name from `name = value` lines; later files override earlier ones
+ * (base settings, then the environment's).  The record is built once, before workers fork, outside the arena
+ * and the heap, so it is immutable and shared like a literal: a call pays nothing for it.  It is an argument,
+ * so the entry stays a pure function and a test passes a literal record.  Startup refuses a field no file
+ * sets and a setting no field names (a typo is an error, not a silent default).  Settings are values that can
+ * reach a response or the database, so secrets stay out of them: keys are --key (mac) and --sign. */
+static const char *cf_files[16]; static int cf_n; static i64 hst_cfg; static Def *hst_cfr;
+typedef struct { char *k, *v, *file; int used; } CfKV; static CfKV cf_kv[512]; static int cf_nkv;
+static char *cf_trim(char *s) { while (*s == ' ' || *s == '\t') s++; char *e = s + strlen(s); while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0; return s; }
+static void cf_load(void) {
+    for (int f = 0; f < cf_n; f++) { FILE *fp = fopen(cf_files[f], "r"); if (!fp) die("config: cannot read %s", cf_files[f]); char line[8192]; int ln = 0;
+        while (fgets(line, sizeof line, fp)) { ln++; char *s = cf_trim(line); if (!*s || *s == '#' || *s == ';') continue; char *eq = strchr(s, '=');
+            if (!eq) die("config: %s:%d: expected name = value", cf_files[f], ln); *eq = 0; char *k = cf_trim(s), *v = cf_trim(eq + 1); int j = 0;
+            while (j < cf_nkv && strcmp(cf_kv[j].k, k)) j++; if (j == cf_nkv) { if (cf_nkv == 512) die("config: more than 512 settings"); cf_kv[cf_nkv++].k = strdup(k); }
+            cf_kv[j].v = strdup(v); cf_kv[j].file = (char *)cf_files[f]; }
+        fclose(fp); }
+}
+static int is_cfg(int ty) { return tkind[ty] == 3 && defs[telem[ty]] && !defs[telem[ty]]->nv && cf_n; } /* a record parameter after the input, with --config */
+static void cf_bind(int ty, const char *who) {
+    Def *r = defs[telem[ty]];
+    if (hst_cfr) { if (hst_cfr != r) die("serve: %s takes config %s, but another entry takes %s: use one config record", who, sym_name[r->sym], sym_name[hst_cfr->sym]); return; }
+    hst_cfr = r; cf_load(); i64 *b = xcalloc(1 + r->nf, 8); b[0] = r->nf;
+    for (int i = 0; i < r->nf; i++) { const char *n = sym_name[r->fname[i]]; int j = 0; while (j < cf_nkv && strcmp(cf_kv[j].k, n)) j++;
+        if (j == cf_nkv) die("config: no file sets %s, a field of %s", n, sym_name[r->sym]); cf_kv[j].used = 1; const char *v = cf_kv[j].v;
+        if (r->fty[i] == T_BYTES) { size_t m = strlen(v); i64 *p = xcalloc(1, 16 + m); p[0] = m; memcpy(p + 1, v, m); b[1 + i] = (i64)p; }
+        else if (r->fty[i] == T_INT) { char *e; errno = 0; long long x = strtoll(v, &e, 10); if (!*v || *e || errno) die("config: %s = %s (%s): %s is an int field of %s", n, v, cf_kv[j].file, n, sym_name[r->sym]); b[1 + i] = x; }
+        else die("config: field %s of %s must be bytes or int", n, sym_name[r->sym]); }
+    for (int j = 0; j < cf_nkv; j++) if (!cf_kv[j].used) die("config: %s sets %s, but %s has no such field", cf_kv[j].file, cf_kv[j].k, sym_name[r->sym]);
+    hst_cfg = (i64)b;
 }
 
 /* ---- flows: entries that reach other services only through contracts (docs/effects.md)
@@ -84,7 +117,7 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
     return 0;
 }
 #include "client.c"
-typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; Endp *e; } FlowK;
+typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* xin: the event variant also takes a fresh input (now, entropy) */
 static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16; static Def *fl_ev, *fl_nx;
 static char *fl_end[64], *fl_sign[64]; static int fl_nend, fl_nsign; static FILE *fl_vlog; static u64 fl_calls, fl_viol, fl_busy;
 static Endp fl_eps[64]; static int fl_neps;
@@ -92,13 +125,14 @@ static Endp fl_eps[64]; static int fl_neps;
  * request and outcome values in place while other requests run in other slices: parking costs nothing and
  * nothing is copied.  A finished flow's slice is reused whole, as the arena is reset between requests. */
 #define FL_SLOTS 256
-typedef struct Flow { Conn *c; int slot, steps, insync; u64 bump; i64 ev, nx; FlowK *k; Out *o; } Flow;
+typedef struct Flow { Conn *c; int slot, steps, insync, tick; u64 bump; i64 ev, nx; FlowK *k; Out *o; } Flow; /* tick: a --tick run, no connection */
+static int tk_live; /* --tick runs in flight */
 static Flow *fl_live[FL_SLOTS]; static int fl_free[FL_SLOTS], fl_nfree; static size_t fl_slice;
 static void fl_enter(Flow *f) { arena_ctl[0] = f->bump; arena_ctl[1] = (u64)arena_base + (u64)(f->slot + 1) * fl_slice; }
 static void fl_leave(Flow *f) { f->bump = arena_ctl[0]; }
 static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code ends the flow with a 500 */
     if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; return 0; }
-    hst_in_handler = 1; *r = ((i64(*)(i64))code)(a); hst_in_handler = 0; return 1;
+    hst_in_handler = 1; *r = ((i64(*)(i64, i64))code)(a, hst_cfg); hst_in_handler = 0; return 1; /* the config record: a last parameter, or ignored (C ABI) */
 }
 static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
 /* the request record as an HTTP request: method, path, query and body by name, timeout-ms, every other non-empty bytes
@@ -136,6 +170,7 @@ static void conn_resume(Conn *c);
 static void fl_finish(Flow *f, i64 rs, int code, const char *msg) {
     Conn *c = f->c; if (c) { c->flow = 0; if (rs) apply_out(c, rs, &hst_o, c->mlen); else trapped(c, f); } /* code, msg: the reason, for a future log */
     u64 used = f->bump - ((u64)arena_base + (u64)f->slot * fl_slice); if (used > (8u << 20)) madvise(arena_base + (u64)f->slot * fl_slice, used, MADV_DONTNEED); /* give a big flow's pages back */
+    if (f->tick) tk_live--;
     fl_live[f->slot] = 0; fl_free[fl_nfree++] = f->slot; int sync = f->insync; free(f);
     if (c && !sync) conn_resume(c);
 }
@@ -146,7 +181,7 @@ static int fl_outcome(Flow *f, int tr, Resp *r) {
     if (((i64 *)out)[1] == k->ncv) { Def *W = k->raw; fl_viol++;
         fprintf(fl_vlog, "; contract %s: the mold answered nonconforming (pure serve, unix time %lld)\n(new %s", sym_name[k->c->sym], (long long)time(0), sym_name[W->sym]);
         for (int i = 0; i < W->nf; i++) { fputc(' ', fl_vlog); src_val(fl_vlog, ((i64 *)raw)[1 + i], W->fty[i]); } fputs(")\n", fl_vlog); fflush(fl_vlog); }
-    i64 ev = sum_block(k->evv, 2); ((i64 *)ev)[2] = ((i64 *)f->nx)[2]; ((i64 *)ev)[3] = out; f->ev = ev; return 1;
+    i64 ev = sum_block(k->evv, 2 + !!k->xin); ((i64 *)ev)[2] = ((i64 *)f->nx)[2]; ((i64 *)ev)[3] = out; if (k->xin) ((i64 *)ev)[4] = mk_input_k(k->xin, "", 0); f->ev = ev; return 1;
 }
 /* run steps until the flow replies or parks on a call */
 static void fl_advance(Flow *f) {
@@ -162,9 +197,10 @@ static void fl_advance(Flow *f) {
         f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }
 }
+static void tk_advance(Flow *f);
 static void flow_call_done(void *fv, Out *moved, int tr, Resp *r) {
     Flow *f = fv; if (tr == -1) { f->o = moved; return; } f->o = 0;
-    fl_enter(f); int go = fl_outcome(f, tr, r); if (!go) return; fl_leave(f); fl_advance(f);
+    fl_enter(f); int go = fl_outcome(f, tr, r); if (!go) return; fl_leave(f); if (f->tick) tk_advance(f); else fl_advance(f);
 }
 static void fl_timeouts(void) {
     double t = now(); for (int i = 0; i < FL_SLOTS; i++) { Flow *f = fl_live[i]; if (f && f->o && t > f->o->deadline) out_finish(f->o, f->o->sent ? 2 : 1, 0); }
@@ -178,48 +214,60 @@ static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contrac
     for (int j = fl_neps - 1; j >= 0; j--) { size_t n = strlen(fl_eps[j].name); if ((n == cl && !memcmp(fl_eps[j].name, cn, n)) || (n == pl && !memcmp(fl_eps[j].name, cn, n))) return &fl_eps[j]; }
     return 0;
 }
-static void fl_setup(const char *hname) {
-    Def *E = defs[telem[hst_h->pty[0]]], *N = defs[telem[hst_h->rty]]; fl_ev = E; fl_nx = N; fl_on = 1;
-    fl_start_v = variant_named(E, "start"); fl_reply_v = variant_named(N, "reply");
-    if (fl_start_v < 0 || E->vnf[fl_start_v] != 1 || tkind[E->vfty[fl_start_v][0]] != 3) die("serve: flow %s: its event sum needs (start (x I)) with an input record I", hname);
-    if (fl_reply_v < 0 || N->vnf[fl_reply_v] != 1 || tkind[N->vfty[fl_reply_v][0]] != 3) die("serve: flow %s: its result sum needs (reply (o O)) with an output record O", hname);
-    in_bind(&hst_in, defs[telem[E->vfty[fl_start_v][0]]]); out_bind(&hst_o, defs[telem[N->vfty[fl_reply_v][0]]], 0, hst_f != 0);
+static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and --tick alike */
+    static int done; if (done) return; done = 1;
     for (int j = 0; j < fl_nend; j++) { char *eq = strchr(fl_end[j], '='); if (!eq || eq - fl_end[j] >= 64) die("--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT");
         Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]); parse_url(eq + 1, e, 0, 0);
         if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
     for (int j = 0; j < fl_nsign; j++) { char *eq = strchr(fl_sign[j], '='); int hit = 0; if (!eq) die("--sign NAME=SPEC");
         for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
         if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }
-    for (int v = 0; v < N->nv; v++) { if (v == fl_reply_v) continue; const char *cn = sym_name[N->vname[v]]; Def *c = defs[N->vname[v]];
-        if (!c || c->kind != D_CONTRACT) die("serve: flow %s: result variant %s names no contract", hname, cn);
-        FlowK *k = &fl_k[fl_nk++]; k->c = c; k->nxv = v; k->req = defs[c->callees[0]]; k->out = defs[c->callees[1]]; k->raw = defs[telem[defs[c->callees[2]]->pty[0]]];
-        k->ncv = variant_named(k->out, "nonconforming"); k->evv = variant_named(E, cn);
-        if (N->vnf[v] != 2 || N->vfty[v][1] != rec_of(k->req->sym)) die("serve: flow %s: result variant %s must be (%s (st T) (call %s))", hname, cn, cn, sym_name[k->req->sym]);
-        if (k->evv < 0 || E->vnf[k->evv] != 2 || E->vfty[k->evv][0] != N->vfty[v][0] || E->vfty[k->evv][1] != rec_of(k->out->sym))
-            die("serve: flow %s: the event sum needs (%s (st T) (o %s)) with the same T as the result variant", hname, cn, sym_name[k->out->sym]);
-        const char *dot = strchr(cn, '.'); int pl = dot ? (int)(dot - cn) : (int)strlen(cn);
-        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST or %.*s=HOST:PORT", cn, pl, cn, pl, cn); }
     if (!fl_vlog) fl_vlog = stderr;
     fl_slice = (arena_size / FL_SLOTS) & ~(size_t)4095; for (int i = FL_SLOTS - 1; i >= 0; i--) fl_free[fl_nfree++] = i;
 }
+/* every variant of N but `skip` names a contract C and is (C (st T) (call Q)); E then has (C (st T) (o OUT)), or,
+ * when xin is given, (C (st T) (o OUT) (x I)) with I its input record, filled afresh when the outcome arrives */
+static void fl_contracts(const char *hname, Def *E, Def *N, int skip, FlowK *ks, int *nk, InK *xin) {
+    fl_endpoints();
+    for (int v = 0; v < N->nv; v++) { if (v == skip) continue; const char *cn = sym_name[N->vname[v]]; Def *c = defs[N->vname[v]];
+        if (!c || c->kind != D_CONTRACT) die("serve: %s: result variant %s names no contract", hname, cn);
+        FlowK *k = &ks[(*nk)++]; k->c = c; k->nxv = v; k->req = defs[c->callees[0]]; k->out = defs[c->callees[1]]; k->raw = defs[telem[defs[c->callees[2]]->pty[0]]];
+        k->ncv = variant_named(k->out, "nonconforming"); k->evv = variant_named(E, cn);
+        if (N->vnf[v] != 2 || N->vfty[v][1] != rec_of(k->req->sym)) die("serve: %s: result variant %s must be (%s (st T) (call %s))", hname, cn, cn, sym_name[k->req->sym]);
+        int ne = k->evv < 0 ? 0 : E->vnf[k->evv]; k->xin = xin && ne == 3 && E->vfty[k->evv][2] == rec_of(xin->r->sym) ? xin : 0;
+        if (k->evv < 0 || (ne != 2 && !k->xin) || E->vfty[k->evv][0] != N->vfty[v][0] || E->vfty[k->evv][1] != rec_of(k->out->sym))
+            die("serve: %s: the event sum needs (%s (st T) (o %s)%s) with the same T as the result variant", hname, cn, sym_name[k->out->sym], xin ? ", optionally with (x I) after it" : "");
+        const char *dot = strchr(cn, '.'); int pl = dot ? (int)(dot - cn) : (int)strlen(cn);
+        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST or %.*s=HOST:PORT", cn, pl, cn, pl, cn); }
+}
+static void fl_setup(const char *hname) {
+    Def *E = defs[telem[hst_h->pty[0]]], *N = defs[telem[hst_h->rty]]; fl_ev = E; fl_nx = N; fl_on = 1;
+    fl_start_v = variant_named(E, "start"); fl_reply_v = variant_named(N, "reply");
+    if (fl_start_v < 0 || E->vnf[fl_start_v] != 1 || tkind[E->vfty[fl_start_v][0]] != 3) die("serve: flow %s: its event sum needs (start (x I)) with an input record I", hname);
+    if (fl_reply_v < 0 || N->vnf[fl_reply_v] != 1 || tkind[N->vfty[fl_reply_v][0]] != 3) die("serve: flow %s: its result sum needs (reply (o O)) with an output record O", hname);
+    in_bind(&hst_in, defs[telem[E->vfty[fl_start_v][0]]]); out_bind(&hst_o, defs[telem[N->vfty[fl_reply_v][0]]], 0, hst_f != 0);
+    char who[300]; snprintf(who, sizeof who, "flow %s", hname); fl_contracts(who, E, N, fl_reply_v, fl_k, &fl_nk, &hst_in);
+}
 /* ---- calling the entry on a connection's buffered bytes */
-static i64 guarded(i64 x) { /* 0 after a trap */
-    i64 rs; if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; if (hst_o.db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
-    if (hst_o.db < 0) { hst_in_handler = 1; rs = ((i64(*)(i64))hst_h->code[0])(x); hst_in_handler = 0; return rs; }
+static int tx_db; /* the db field of the result being committed, while a transaction runs */
+static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
+    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
+    if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
-    typedef i64 (*hfn)(i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
-    hst_in_handler = 1; rs = ((hfn)hst_h->code[0])(v.root, x); hst_in_handler = 0; i64 nd = FLD(rs, hst_o.db);
+    typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+    hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
     if (nd != v.root) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); /* outside the lock: the lock covers only checking, appending and publishing */
         dbs_lock(); hst_locked = 1;
         DbSnap cur = dbs_cur(); i64 rb;
-        /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation, so
-         * the diff skips shared subtrees), else rerun it serially on the current version */
+        /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation),
+         * else rerun it serially on the current version */
         if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(&ws, v.seq, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
-        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_in_handler = 1; rs = ((hfn)hst_h->code[0])(v.root, x); hst_in_handler = 0; nd = FLD(rs, hst_o.db); dbs_ws(&ws, v.root, nd); }
+        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf); dbs_ws(&ws, v.root, nd); }
         u64 c = dbs_commit_ws(v.root, nd, &ws); if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
     return rs;
 }
+static i64 guarded(i64 x) { return txn(hst_h->code[0], hst_o.db, x); }
 /* send `out`, consume `used`; 1 if the host should call again on what is left */
 static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     i64 used = o->used >= 0 ? FLD(rs, o->used) : (i64)rem, w = FLD(rs, o->out), need = o->need >= 0 ? FLD(rs, o->need) : 0; /* framed: the message */
@@ -266,6 +314,73 @@ static void process(Conn *c) {
         if (!apply_out(c, rs, &hst_o, c->mlen)) return;
     }
 }
+/* ---- --tick FN: work the host starts by itself, on a timer, over the database (background jobs, schedules)
+ * FN is (def FN ((d db) (ev E)) T ...), optionally with the config record last.  E has (tick (x I)), I an input
+ * record without `in` (now, entropy), and a variant per contract it calls; T is a record of (db db), the database
+ * to commit, (wait int), how many ms until FN wants to run again if nothing changes, and (next N), N a sum of
+ * (done) and contract variants (C (st S) (call Q)) as for flows.  E's contract variants may carry a third field
+ * (x I), a fresh clock and entropy, since an outcome can arrive long after the tick that asked for the call.
+ * Each step is a database transaction like a request's, so it reruns on a race and a trap commits nothing.
+ * Before a call leaves, the commit that preceded it is durable (an outbox): a program that records "attempt in
+ * flight" in that commit finds the record after a crash and knows the call may have been made.  Only the first
+ * worker ticks; it runs FN when its `wait` is over, or, at most every --tick-ms (default 100), when another
+ * commit happened since its last run, so a job enqueued by a request starts within that time.  Up to --jobs N
+ * (default 16) ticks may be parked on calls at once; a tick that starts a call is followed at once by another,
+ * which picks the next piece of work.  The host knows nothing of queues: lib/jobs.pure is one in Pure. */
+static Def *tk_h; static InK tk_in; static FlowK tk_k[64]; static int tk_nk, tk_tick_v, tk_done_v, tk_db, tk_wait, tk_next;
+static int tk_max = 16, tk_poll = 100, tk_again; static double tk_at, tk_last; static u64 tk_seen, tk_runs, tk_traps;
+static double now_ms(void) { return now() * 1e3; }
+static void tk_setup(const char *n) {
+    tk_h = defs[intern(n, strlen(n))]; Def *h = tk_h;
+    if (!h || h->kind != D_FN || h->np < 2 || h->np > 3 || h->pty[0] != T_DB || tkind[h->pty[1]] != 3 || !defs[telem[h->pty[1]]]->nv || tkind[h->rty] != 3 || defs[telem[h->rty]]->nv)
+        die("serve: --tick %s must be (def %s ((d db) (ev E)) T ...) with E a sum and T a record (docs/jobs.md)", n, n);
+    if (h->np == 3) { if (!is_cfg(h->pty[2])) die("serve: --tick %s: its third parameter must be a config record, with --config FILE", n); cf_bind(h->pty[2], n); }
+    Def *E = defs[telem[h->pty[1]]], *R = defs[telem[h->rty]]; tk_db = tk_wait = tk_next = -1;
+    for (int i = 0; i < R->nf; i++) { const char *f = sym_name[R->fname[i]];
+        if (R->fty[i] == T_DB) tk_db = i; else if (!strcmp(f, "wait") && R->fty[i] == T_INT) tk_wait = i;
+        else if (!strcmp(f, "next") && tkind[R->fty[i]] == 3 && defs[telem[R->fty[i]]]->nv) tk_next = i;
+        else die("serve: --tick %s: result record %s has field %s; the host reads only a db, (wait int) and (next N) with N a sum", n, sym_name[R->sym], f); }
+    if (tk_db < 0 || tk_wait < 0 || tk_next < 0) die("serve: --tick %s: result record %s needs (db db), (wait int) and (next N)", n, sym_name[R->sym]);
+    Def *N = defs[telem[R->fty[tk_next]]]; tk_tick_v = variant_named(E, "tick"); tk_done_v = variant_named(N, "done");
+    if (tk_tick_v < 0 || E->vnf[tk_tick_v] != 1 || tkind[E->vfty[tk_tick_v][0]] != 3) die("serve: --tick %s: its event sum needs (tick (x I)) with an input record I", n);
+    if (tk_done_v < 0 || N->vnf[tk_done_v]) die("serve: --tick %s: its next sum needs a variant (done)", n);
+    in_bind_opt(&tk_in, defs[telem[E->vfty[tk_tick_v][0]]], 0);
+    char who[300]; snprintf(who, sizeof who, "--tick %s", n); fl_endpoints(); fl_contracts(who, E, N, tk_done_v, tk_k, &tk_nk, &tk_in);
+}
+static void tk_finish(Flow *f, const char *why) {
+    if (why) { tk_traps++; fprintf(stderr, "pure serve: --tick %s: %s; this step committed nothing, next run in 1 s\n", sym_name[tk_h->sym], why); tk_at = now_ms() + 1000; }
+    else if (f->steps > 1) tk_at = 0; /* a run that made calls finished: more work may be due */
+    fl_finish(f, 0, 0, 0);
+}
+/* run steps until the tick is done or parks on a call */
+static void tk_advance(Flow *f) {
+    fl_enter(f);
+    for (;;) {
+        if (f->steps++ >= fl_max) { tk_finish(f, "a run exceeded --max-steps"); return; }
+        i64 rs = txn(tk_h->code[0], tk_db, f->ev); if (!rs) { tk_finish(f, "trap (arena exhausted or a resource limit)"); return; }
+        i64 nx = FLD(rs, tk_next), tag = ((i64 *)nx)[1];
+        if (tag == tk_done_v) { if (f->steps == 1) { i64 w = FLD(rs, tk_wait); tk_at = now_ms() + (w < 1 ? 1 : w > 3600000 ? 3600000 : w); } tk_finish(f, 0); return; }
+        if (f->steps == 1) tk_again = 1; /* it found work: look for more at once */
+        FlowK *k = 0; for (int j = 0; j < tk_nk; j++) if (tk_k[j].nxv == tag) k = &tk_k[j];
+        if (hst_sync) { dbs_sync(hst_sync); hst_sync = 0; } /* the outbox: what this step committed is durable before its call leaves */
+        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
+        Out *o = out_get(k->e);
+        if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; }
+        f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
+    }
+}
+/* start ticks that are due: called once per event-loop turn by the first worker */
+static void tk_run(void) {
+    for (int n = 0; n < tk_max && tk_live < tk_max && fl_nfree; n++) {
+        double t = now_ms();
+        if (t < tk_at) { if (t < tk_last + tk_poll) return; u64 s = __atomic_load_n(&dbs->seq, __ATOMIC_ACQUIRE); tk_last = t; if (s == tk_seen) return; }
+        tk_seen = __atomic_load_n(&dbs->seq, __ATOMIC_ACQUIRE); tk_last = t; tk_runs++; tk_again = 0;
+        Flow *f = xcalloc(1, sizeof *f); f->tick = 1; f->slot = fl_free[--fl_nfree]; fl_live[f->slot] = f; f->bump = (u64)arena_base + (u64)f->slot * fl_slice; fl_enter(f);
+        i64 ev = sum_block(tk_tick_v, 1); ((i64 *)ev)[2] = mk_input_k(&tk_in, "", 0); f->ev = ev; fl_leave(f); tk_live++;
+        tk_advance(f); if (!tk_again) return;
+    }
+}
+static int tk_wait_ms(void) { if (!tk_h || dbs_w || tk_live >= tk_max || !fl_nfree) return -1; /* a run finishing is an event of its own */ double t = now_ms(), m = tk_at < tk_last + tk_poll ? tk_at : tk_last + tk_poll; return m <= t ? 0 : (int)(m - t) + 1; }
 /* --health-port N: every connection to N gets one line, "ok pid P calls N" and, with a database, "commit C durable D
  * keys K", and is closed.  It is the host's operations port, separate from the program's, so the program's
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
@@ -274,7 +389,8 @@ static int hst_health = -1;
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
-    if (hst_o.db >= 0) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
+    if (tk_h && !dbs_w) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
+    if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }
 static int flush_out(Conn *c) {
@@ -307,7 +423,7 @@ static void serve_loop(int ls) {
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (;;) {
-        int k = ev_wait_ms(ep, evs, 256, fl_on ? fl_wait_ms() : -1); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
+        int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1, k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
             if (c == &hst_sc) { char b[256]; while (read(sy_pipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: the waiting answers are checked below */
@@ -326,7 +442,8 @@ static void serve_loop(int ls) {
             if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
             ready_add(c, dead);
         }
-        if (fl_on) fl_timeouts();
+        if (fl_on || tk_h) fl_timeouts();
+        if (tk_h && !dbs_w) tk_run();
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
         /* group commit: no answer leaves before the commits it reports, or the versions it read, are durable */
         u64 dur = hst_o.db >= 0 ? __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) : 0, want = 0; int np = 0;
@@ -358,10 +475,11 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
         out_bind(&hst_fo, defs[telem[hst_f->rty]], 0, 2); }
     hst_h = defs[intern(hname, strlen(hname))];
     if (!hst_h || hst_h->kind != D_FN) die("serve: no function %s", hname);
-    int dbh = hst_h->np == 2 && hst_h->pty[0] == T_DB;
-    if (hst_h->np == 1 && tkind[hst_h->pty[0]] == 3 && defs[telem[hst_h->pty[0]]]->nv && tkind[hst_h->rty] == 3 && defs[telem[hst_h->rty]]->nv) fl_setup(hname);
-    else { if (hst_h->np != 1 + dbh || tkind[hst_h->pty[dbh]] != 3 || tkind[hst_h->rty] != 3 || defs[telem[hst_h->pty[dbh]]]->nv)
-            die("serve: %s must be (def %s ((x I)) O ...), (def %s ((d db) (x I)) O ...) over records I and O, or a flow step (def %s ((ev E)) N ...) over sums (docs/architecture.md)", hname, hname, hname, hname);
+    int dbh = hst_h->np >= 2 && hst_h->pty[0] == T_DB, np = hst_h->np;
+    if (np == 2 + dbh && is_cfg(hst_h->pty[np - 1])) { cf_bind(hst_h->pty[np - 1], hname); np--; } /* the config record, last */
+    if (np == 1 && tkind[hst_h->pty[0]] == 3 && defs[telem[hst_h->pty[0]]]->nv && tkind[hst_h->rty] == 3 && defs[telem[hst_h->rty]]->nv) fl_setup(hname);
+    else { if (np != 1 + dbh || tkind[hst_h->pty[dbh]] != 3 || tkind[hst_h->rty] != 3 || defs[telem[hst_h->pty[dbh]]]->nv)
+            die("serve: %s must be (def %s ((x I)) O ...), (def %s ((d db) (x I)) O ...) over records I and O, or a flow step (def %s ((ev E)) N ...) over sums, each optionally with a config record last (docs/architecture.md)", hname, hname, hname, hname);
         in_bind(&hst_in, defs[telem[hst_h->pty[dbh]]]); out_bind(&hst_o, defs[telem[hst_h->rty]], dbh, hst_f != 0); }
     if (tname) { hst_t = defs[intern(tname, strlen(tname))];
         if (!hst_t || hst_t->kind != D_FN || hst_t->np != 1 || telem[hst_t->pty[0]] != hst_in.r->sym || tkind[hst_t->rty] != 3) die("serve: --trap %s must be (def %s ((x %s)) O ...)", tname, tname, sym_name[hst_in.r->sym]);
@@ -369,9 +487,11 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
     if (hst_f && telem[hst_f->pty[0]] != hst_in.r->sym) die("serve: --frame %s must take the entry's input record %s", fname, sym_name[hst_in.r->sym]);
     struct sigaction sa = { 0 }; sa.sa_handler = hst_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
 }
-static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport) {
+static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname);
-    if (hst_o.db >= 0) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
+    if (tick) { if (!dbdir) die("serve: --tick needs --db DIR: its work is kept in the database"); tk_setup(tick); }
+    if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
+    if (hst_o.db >= 0 || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     double tc; compile_all(0, &tc); pack_flush(); if (hst_o.db >= 0) db_serve_logged();
     signal(SIGPIPE, SIG_IGN);
@@ -384,6 +504,6 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     int ls = srv_listen(port); /* SO_REUSEPORT: the kernel balances connections over the workers' sockets */
     if (hport) hst_health = srv_listen(hport);
 #endif
-    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "");
+    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tick && !dbs_w ? ", ticking " : "", tick && !dbs_w ? tick : "");
     serve_loop(ls); return 0;
 }
