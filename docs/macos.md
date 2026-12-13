@@ -10,7 +10,7 @@ macOS on arm64 is the developer target (M2 Pro). Everything below was written an
 | Code pack (`$PURE_CACHE`) | executed in place from the file mapping | copied into the `MAP_JIT` region (unsigned file pages cannot execute) | `src/pack.c` |
 | Slot, trace and arena tables | `0x1000_0000` | `0x10_0000_0000` (the low 4 GB is `__PAGEZERO`) | `src/codegen.c` |
 | Readiness in `pure serve` | epoll | kqueue (level-triggered, read or write interest, like the epoll use) | `src/os.c`, `src/host.c` |
-| `serve --workers N` | each worker binds its own `SO_REUSEPORT` socket, and the kernel balances connections across them | one listening socket bound before `fork` and shared (BSD `SO_REUSEPORT` sends every connection to one socket) | `src/http.c` |
+| `serve --workers N` | each worker binds its own `SO_REUSEPORT` socket, and the kernel balances connections across them | one listening socket bound before `fork` and shared (BSD `SO_REUSEPORT` sends every connection to one socket) | `src/host.c` |
 | Durable commit | `fdatasync` | `fcntl(F_FULLFSYNC)` (macOS `fsync` stops at the drive's cache); falls back to `fsync` | `src/os.c` |
 | Log preallocation | `fallocate` 64 MB ahead | none: plain appends (the existing fallback) | `src/os.c` |
 | `accept4`, `SOCK_NONBLOCK`, `MSG_NOSIGNAL` | native | `accept` + `O_NONBLOCK`; `SO_NOSIGPIPE` | `src/os.c` |

@@ -77,7 +77,7 @@ static double dbs_compact_ratio = 2; static u64 dbs_ckpt_bytes = 64UL << 20, dbs
 /* a compaction child paces its writes: dirty pages are written back in 8 MB steps and it waits for the step
  * before, so it never builds the backlog that the serving fdatasyncs would wait behind (a device flush
  * writes back everything), and it keeps under PURE_DB_COMPACT_MBPS (default 64; 0 = no limit) unless the file
- * has grown past (ratio + 1) times its live size meanwhile, when finishing matters more */
+ * has grown past (ratio + 0.5) times its live size, when finishing matters more */
 static int dbs_pace_on; static u64 dbs_pace_w, dbs_pace_p, dbs_pace_mbps; static double dbs_pace_t0;
 static void dbs_pace(int fd, u64 end) {
     if (end < dbs_pace_w + (8UL << 20)) return;
@@ -87,7 +87,7 @@ static void dbs_pace(int fd, u64 end) {
 #endif
     dbs_pace_p = dbs_pace_w; dbs_pace_w = end;
     double t = now(), chunk = (end - dbs_pace_p) / (dbs_pace_mbps * 1048576.0);
-    if (!dbs_pace_mbps || __atomic_load_n(&dbs->end, __ATOMIC_RELAXED) > (dbs_compact_ratio + 1) * dbs->live + dbs_compact_min) { dbs_pace_t0 = t; return; }
+    if (!dbs_pace_mbps || __atomic_load_n(&dbs->end, __ATOMIC_RELAXED) > (dbs_compact_ratio + 0.5) * dbs->live + dbs_compact_min) { dbs_pace_t0 = t; return; }
     dbs_pace_t0 = (dbs_pace_t0 > t ? dbs_pace_t0 : t) + chunk; if (dbs_pace_t0 > t) usleep((useconds_t)((dbs_pace_t0 - t) * 1e6));
 }
 static u64 dbs_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (u64)t.tv_sec * 1000000000ULL + t.tv_nsec; }
@@ -273,14 +273,17 @@ static void dbs_compact_start(void) {
     pid_t p = fork(); if (p < 0) { dbs->cstate = 0; return; }
     if (!p) { if (fork()) _exit(0); /* the grandchild is adopted by init: nobody has to reap it */
         for (int fd = 3; fd < 4096; fd++) if (fd != dbsf.fd) close(fd);
-        /* the copy is background work: it runs only on CPU time and disk time the workers leave idle */
+        /* the copy is background work, held back by pacing (below), not by priority: an idle CPU or I/O class
+         * starves it whenever the workers are busy, and a file that never compacts serves slower (bench/db at
+         * 1M users: 18.6 to 22 GB for minutes, 15 to 28% slower than compact).  The lowest best-effort I/O
+         * level only orders its requests behind the workers'. */
         if (!getenv("PURE_DB_COMPACT_FG")) {
 #ifdef __linux__
-        struct sched_param sp = { 0 }; sched_setscheduler(0, SCHED_IDLE, &sp); syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+        syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 2 << 13 | 7 /* IOPRIO_CLASS_BE, level 7 */);
 #elif defined(__APPLE__)
         setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
 #endif
-        setpriority(PRIO_PROCESS, 0, 19); dbs_pace_on = 1; } dbs_pace_t0 = now(); const char *e = getenv("PURE_DB_COMPACT_MBPS"); dbs_pace_mbps = e ? atof(e) : 64;
+        dbs_pace_on = 1; } dbs_pace_t0 = now(); const char *e = getenv("PURE_DB_COMPACT_MBPS"); dbs_pace_mbps = e ? atof(e) : 64;
         dbs_compact_write(root, dbs->c_seq, 1); _exit(0); }
     waitpid(p, 0, 0);
 }

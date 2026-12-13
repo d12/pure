@@ -78,7 +78,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `docs/fuzz.md` | Sanitizers and the in-tree fuzzer (`tests/fuzz.c`): targets, the hash-fixup boundary, findings. |
-| `docs/verify.md` | Whether the C implementation can be proved free of memory bugs (CBMC with SAT or Z3): what was proved, the limits, a plan. Harnesses in `research/verify/`. |
+| `docs/verify.md` | Whether the C implementation can be proved free of memory bugs (CBMC with SAT or Z3): what was proved, the limits, a costed plan. Harnesses on the shipped code in `tests/verify/` (`make verify`, needs `apt-get install cbmc`); first-round copies in `research/verify/`. |
 | `docs/rust.md` | Why the implementation stays in C rather than Rust: measured port of the SAT core, memory-bug history, what would change the decision. |
 | `research/reports/` | Two research reports on precise test selection that led to this design. |
 | `research/notes/` | Sourced notes behind the reports. |
@@ -101,6 +101,7 @@ make db-check      # src/db.c on 1M keys against a reference, with timings
 make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
 make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
+make verify        # CBMC memory-safety proofs of the shipped C (tests/verify/, docs/verify.md)
 make asan          # build/pure-asan: ASan + UBSan, for the tests you touch in parsers, recovery, allocator, arenas
 make fuzz          # coverage-guided fuzzing under ASan: the host with the framework's HTTP framer, node log, dbstore, backup restore (docs/fuzz.md)
 ```
