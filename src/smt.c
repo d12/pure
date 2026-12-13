@@ -187,7 +187,9 @@ static int smt(Buf *b, Node *e) {
         if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); int okl = smt(b, e->kid[1]); smt_lambda--; if (!okl) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
         bput(b, " ", 1); if (e->k == K_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[at]); bput(b, ")))))", 5); return 1; }
     case K_LOC: bprintf(b, "l%d", e->a); return 1;
-    case K_CALL: { Def *c = defs[e->a]; if (c->native) return db_smt_call(b, e); if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0; bput(b, "(", 1); fname(b, c);
+    case K_CALL: { Def *c = defs[e->a]; if (c->native) return db_smt_call(b, e); if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0;
+        if (!e->n && !c->nor) { fname(b, c); return 1; } /* a constant: SMT-LIB has no (f) application */
+        bput(b, "(", 1); fname(b, c);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
         for (int i = 0; i < c->nor; i++) bprintf(b, " o%d", new_oracle(c->orsort[i])); /* this call site's own oracles */
         bput(b, ")", 1); return 1; }

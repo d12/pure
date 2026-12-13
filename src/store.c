@@ -22,7 +22,7 @@ static const char *err;
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         if (!c) { err = "call to undefined function"; return 0; }
-        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : "call to a test or proof"; return 0; }
+        if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
         if (c->np != e->n) { err = "arity mismatch"; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
         if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
