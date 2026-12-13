@@ -18,20 +18,22 @@ static int reaches(int from, int target) {
         for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (rc_mark[c] != rc_epoch) { rc_mark[c] = rc_epoch; rc_stack[sp++] = c; } } }
     return 0;
 }
-static const char *err;
+static char **ld_paths; static int ld_n; static H *ld_fh; static struct stat *ld_st;
+static const char *err; static int err_line; static int err_sym = -1; /* put_group: the definition whose check failed */
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         static char eb[256];
+        if (e->line) err_line = e->line;
         if (!c) { snprintf(eb, sizeof eb, "call to undefined function %s", sym_name[e->a]); err = eb; return 0; }
         if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
         if (c->np != e->n) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], c->np, e->n); err = eb; return 0; } }
-    if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a];
-        if (!r || r->kind != D_REC) { err = "unknown record"; return 0; }
+    if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a]; if (e->line) err_line = e->line;
+        if (!r || r->kind != D_REC) { static char rb[256]; snprintf(rb, sizeof rb, "unknown record or sum %s", sym_name[e->a]); err = rb; return 0; }
         if (e->k == K_NEW && !r->nv && r->nf != e->n) { err = "new: wrong number of fields"; return 0; } }
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
-static int check_def(Def *d) { if (d->fix) return 1; if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
+static int check_def(Def *d) { err_line = d->line; if (d->fix) return 1; if (d->body && !check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; if (tc_line) err_line = tc_line; return 0; } return 1; }
 static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; d->sum_state = 0; /* a summary is proved again for the new closure */ for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
@@ -72,8 +74,8 @@ static int put_group(Def **ds, int n) {
     if (!ok) { free(old); return 0; }
     for (int i = 0; i < n; i++) defs[ds[i]->sym] = ds[i];
     u8 *in = xcalloc(MAXSYM, 1); for (int i = 0; i < n; i++) in[ds[i]->sym] = 1;
-    for (int i = 0; ok && i < n; i++) ok = check_def(ds[i]);
-    for (int i = 0; ok && i < n; i++) for (int k = 0; ok && i < n && k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) ok = check_def(defs[u]); }
+    for (int i = 0; ok && i < n; i++) if (!(ok = check_def(ds[i]))) err_sym = ds[i]->sym;
+    for (int i = 0; ok && i < n; i++) for (int k = 0; ok && i < n && k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u] && !(ok = check_def(defs[u]))) err_sym = u; }
     for (int i = 0; ok && i < n; i++) { Def *d = ds[i]; if (d->kind == D_FN || d->kind == D_REC) for (int c = 0; ok && c < d->ncallees; c++) if (reaches(d->callees[c], d->sym)) { ok = 0; err = d->kind == D_REC ? "records may not contain themselves" : "recursion is not allowed"; } }
     for (int i = 0; i < n; i++) defs[ds[i]->sym] = old[i];
     if (!ok) { for (int i = 0; i < n; i++) for (int k = 0; k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) typecheck(defs[u]); } }
@@ -82,15 +84,31 @@ static int put_group(Def **ds, int n) {
 }
 static const char *fix_dir;
 static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
+/* What pure serve --reload (src/reload.c) needs to tell what a saved file changed: the file that defined each
+ * definition, and the text of each top-level form that expands (table, codec, migration, cached) with the
+ * definitions it expanded to, since those forms register state outside the store and load only once. */
+static int ld_fi = -1, ld_depth; static u8 *def_file; /* file index + 1; 0: not from a file */
+typedef struct { int fi; const char *s; size_t n; int *syms, nsyms, seen; } LdForm; static LdForm *ld_forms; static int ld_nforms, ld_capforms;
+static void ld_note(int fi, const char *s, size_t n, const int *syms, int ns) {
+    if (ld_nforms == ld_capforms) { ld_capforms = ld_capforms ? 2 * ld_capforms : 16; ld_forms = realloc(ld_forms, ld_capforms * sizeof *ld_forms); }
+    LdForm *f = &ld_forms[ld_nforms++]; f->fi = fi; f->s = s; f->n = n; f->nsyms = ns; f->seen = 0; f->syms = xmalloc((ns + 1) * sizeof(int)); memcpy(f->syms, syms, ns * sizeof(int));
+}
 static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; SX *x = readx();
-        { Buf g = { 0 }; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
+    const char *o_base = rl_base, *o_end = rl_end, *o_ptr = rl_ptr, *o_path = rl_path; int o_line = rl_line;
+    if (path && !ld_depth) { rl_base = rl_ptr = text; rl_end = text + n; rl_line = 1; rl_path = path; } /* a table's expansion keeps its form's line (rl_fixed) */
+    for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
+        { Buf g = { 0 }; int a = nall; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
             if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
-            const char *srp = rp, *srend = rend; load_forms(g.p, g.n, path); rp = srp; rend = srend; continue; } } /* g.p stays: defs point into it */
+            const char *srp = rp, *srend = rend; int ofix = rl_fixed; if (!rl_fixed) rl_fixed = x->line; ld_depth++; load_forms(g.p, g.n, path); ld_depth--; rl_fixed = ofix; rp = srp; rend = srend;
+            if (!ld_depth && ld_fi >= 0) ld_note(ld_fi, s0, sn, all_syms + a, nall - a);
+            continue; } } /* g.p stays: defs point into it */
         Def *d = parse_def(x);
-        if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
-        if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
+        if (path && defs[d->sym]) { diag_line = d->line; die("%s is already defined%s%s (names are global across the files loaded)", sym_name[d->sym],
+            def_file && def_file[d->sym] && ld_paths ? " in " : "", def_file && def_file[d->sym] && ld_paths ? ld_paths[def_file[d->sym] - 1] : ""); }
+        if (!put_def(d, 0)) { diag_line = err_line; die("%s: %s", sym_name[d->sym], err); }
+        if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1; }
+    if (path && !ld_depth) { rl_base = o_base; rl_end = o_end; rl_ptr = o_ptr; rl_line = o_line; rl_path = o_path; }
 }
 /* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
  * lazily by merkle(); load only has to reject cycles, which merkle() used to find.  Colour DFS over the
@@ -100,13 +118,16 @@ static void load_acyclic(void) {
     for (int i = 0; i < nall; i++) { int r = all_syms[i]; if (col[r]) continue; int sp = 0; st[0] = r; st[1] = 0; sp = 1; col[r] = 1;
         while (sp) { int s = st[2 * sp - 2], *k = &st[2 * sp - 1]; Def *d = defs[s];
             if (d && *k < d->ncallees) { int c = d->callees[(*k)++];
-                if (col[c] == 1) die("recursion through %s", sym_name[c]);
+                if (col[c] == 1) { if (def_file && def_file[c] && ld_paths && defs[c]) { rl_path = ld_paths[def_file[c] - 1]; diag_line = defs[c]->line; }
+                    die("recursion through %s (Pure has no recursion: every program terminates; use a bounded for/while loop)", sym_name[c]); }
                 if (!col[c]) { col[c] = 1; st[2 * sp] = c; st[2 * sp + 1] = 0; sp++; } }
             else { col[s] = 2; sp--; } } }
     free(col); free(st);
 }
 static void load_finish(void) {
-    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) {
+        if (def_file && def_file[d->sym] && ld_paths) { rl_path = ld_paths[def_file[d->sym] - 1]; diag_line = err_line; } die("%s: %s", sym_name[d->sym], err); } }
+    rl_path = NULL; diag_line = 0;
     load_acyclic();
 }
 /* reloads replace definitions in place (bench/scale.c re-reads the whole program into the live store) */
@@ -120,8 +141,15 @@ static char *read_file(const char *path, size_t *n) {
  * order the files are given; a file is only a way to ship definitions.  Hence no (use "path") form: it
  * would make a definition's meaning depend on the file system at load time.  The only rule is that a
  * name is defined once across all the files, checked here, so no file silently replaces another's code. */
+/* the app version: a hash over the content hashes of the files, in the order given (what `pure version FILES`
+ * prints and pure serve reports); the files' names, times and anything else on disk play no part */
+static H files_version(const H *fh, int n) { return hbytes(fh, (size_t)n * sizeof(H)); }
+static void hex_h(H h, char *o) { snprintf(o, 33, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
 static void load_files(char **paths, int nfiles) {
-    for (int i = 0; i < nfiles; i++) { size_t n; char *src = read_file(paths[i], &n); load_forms(src, n, paths[i]); }
+    ld_paths = paths; ld_n = nfiles; ld_fh = xcalloc(nfiles, sizeof(H)); ld_st = xcalloc(nfiles, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, 1);
+    if (nfiles > 254) die("at most 254 files");
+    for (int i = 0; i < nfiles; i++) { size_t n; stat(paths[i], &ld_st[i]); /* before the read: a save after it shows as a later change */
+        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; load_forms(src, n, paths[i]); ld_fi = -1; }
     load_finish();
 }
 

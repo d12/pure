@@ -1,5 +1,6 @@
 /* Checks src/crypto.c and src/tls.c.  `make tls-check` runs the published vectors (FIPS 180 SHA, RFC 4231
- * HMAC, RFC 5869 HKDF, the GCM spec's AES-128-GCM cases, RFC 7748 X25519).  With arguments it is a TLS 1.3
+ * HMAC, RFC 5869 HKDF, the GCM spec's AES-128-GCM cases, RFC 7748 X25519, RFC 6979 ES256, NIST CAVS P-256 ECDH, RFC 8291
+ * keys, RS256 against OpenSSL on tests/rsa-test.pem).  With arguments it is a TLS 1.3
  * client for interop runs (tests/tls-interop.sh): tls-check HOST PORT CAFILE [NAME] fetches / over TLS and
  * prints the reply; with $TLS_PROXY=host:port it tunnels through an HTTP CONNECT proxy first. */
 #define _GNU_SOURCE
@@ -56,6 +57,32 @@ static int vectors(void) {
       u8 nine[32] = { 9 }; fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", s); x25519(o, s, nine); check("x25519 alice", o, 32, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
       u8 kk[32], uu[32]; memcpy(kk, nine, 32); memcpy(uu, nine, 32); for (int i = 0; i < 1000; i++) { x25519(o, kk, uu); memcpy(uu, kk, 32); memcpy(kk, o, 32); }
       check("x25519 1000 iterations", kk, 32, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"); }
+    { /* P-256 with private keys: RFC 6979 A.2.5 (key, public key, ES256 of "sample" and "test"), NIST CAVS ECC CDH P-256 #0,
+       * RFC 8291 section 5 (both parties derive the same secret), and keys read from PEM and base64url */
+      u8 d[32], pub[65], peer[65], sig[64], z1[32], z2[32]; fromhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721", d);
+      if (!p256_pub(d, pub)) { bad++; puts("MISMATCH p256 pub"); } else check("p256 rfc6979 public key", pub, 65, "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
+      p256_sign(d, (const u8 *)"sample", 6, sig); check("es256 rfc6979 sample", sig, 64, "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+      p256_sign(d, (const u8 *)"test", 4, sig); check("es256 rfc6979 test", sig, 64, "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083");
+      u8 hs[32]; sha256("test", 4, hs); if (!ecdsa_verify(0, pub, 65, hs, 32, sig, 32, sig + 32, 32)) { bad++; puts("MISMATCH es256 does not verify"); } else ok++;
+      sig[5] ^= 1; if (ecdsa_verify(0, pub, 65, hs, 32, sig, 32, sig + 32, 32)) { bad++; puts("MISMATCH es256 forged verifies"); } else ok++;
+      fromhex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534", d);
+      fromhex("04700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac", peer);
+      p256_pub(d, pub); check("p256 cavs cdh public", pub, 65, "04ead218590119e8876b29146ff89ca61770c4edbbf97d38ce385ed281d8a6b23028af61281fd35e2fa7002523acc85a429cb06ee6648325389f59edfce1405141");
+      if (!p256_ecdh(d, peer, 65, z1)) { bad++; puts("MISMATCH ecdh refused"); } else check("p256 cavs cdh shared", z1, 32, "46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b");
+      peer[64] ^= 1; if (p256_ecdh(d, peer, 65, z1)) { bad++; puts("MISMATCH ecdh took a point off the curve"); } else ok++;
+      PKey ka, kb; const char *ra = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94", *sa = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"; u8 pa[65], pb[65];
+      if (!pkey_parse((const u8 *)ra, strlen(ra), &ka) || !pkey_parse((const u8 *)sa, strlen(sa), &kb) || ka.kind != 2) { bad++; puts("MISMATCH base64url keys"); }
+      else { p256_pub(ka.ec, pa); p256_pub(kb.ec, pb); u8 want[65]; pem_b64("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", 87, want, 65); char wh[200]; hex(want, 65, wh);
+        check("rfc8291 receiver public", pa, 65, wh); pem_b64("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8", 87, want, 65); hex(want, 65, wh);
+        check("rfc8291 sender public", pb, 65, wh); p256_ecdh(ka.ec, pb, 65, z1); p256_ecdh(kb.ec, pa, 65, z2); char h2[80]; hex(z2, 32, h2); check("rfc8291 shared secret agrees", z1, 32, h2); }
+      FILE *f = fopen("tests/ec-test.pem", "rb"); u8 fb[8192]; size_t fn = f ? fread(fb, 1, sizeof fb, f) : 0; if (f) fclose(f);
+      if (!pkey_parse(fb, fn, &ka) || ka.kind != 2) { bad++; puts("MISMATCH pkcs8 ec key"); } else check("pkcs8 ec key", ka.ec, 32, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+      f = fopen("tests/rsa-test.pem", "rb"); fn = f ? fread(fb, 1, sizeof fb, f) : 0; if (f) fclose(f); u8 rs[512]; size_t rn;
+      if (!pkey_parse(fb, fn, &ka) || ka.kind != 1 || !rsa_pkcs1_sign(ka.n, ka.nn, ka.d, ka.dn, (const u8 *)"pure rs256 vector", 17, rs, &rn)) { bad++; puts("MISMATCH rsa key or signing"); }
+      else { check("rs256 against openssl dgst -sign", rs, rn, "4c852c6e7016c94d0ff6f38a9efdc792d1c512659465c10a2aa60e0c86927a28496137fa331e820bc775557e51e30d4b2b44fd56e37da2d68ece4aae1e48d2ea8d85f5484a9c3084cadf048cff4af81ef9e4743c2d6d61a0a725b98b868118b963169dade160dbbb0974830f56e818c60a6ea445892a49b363e618b3cdfc1a3935d3cf86fc1e2c2e2547e988e1bed06c986b3d93cd98713046b56ce88a66af738a456a33540791937a714f7ef3d508f4d4967a477433869f9457a08932d53ff9354fe8941cd6132f7146dde863c39c843b6dff87d599a4f67ac43c318264a5928d93ae7165d9b082f03853dac6c8c192ea530dbe3c58b9065bfc22e669c4accc"); }
+      double t0 = now(); for (int i = 0; i < 100; i++) p256_sign(d, (const u8 *)"x", 1, sig); double t1 = now(); for (int i = 0; i < 100; i++) p256_ecdh(d, pub, 65, z1); double t2 = now();
+      if (ka.kind == 1) for (int i = 0; i < 10; i++) rsa_pkcs1_sign(ka.n, ka.nn, ka.d, ka.dn, (const u8 *)"x", 1, rs, &rn); double t3 = now();
+      printf("es256 sign %.0f us, p256 ecdh %.0f us, rs256 sign (2048) %.1f ms\n", (t1 - t0) * 1e4, (t2 - t1) * 1e4, (t3 - t2) * 1e2); }
     { /* the GET example of the S3 SigV4 documentation ("Signature Calculations for the Authorization Header") */
       const char *e = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
       Hdr h[4] = { { "host", 4, (u8 *)"examplebucket.s3.amazonaws.com", 30 }, { "range", 5, (u8 *)"bytes=0-9", 9 }, { "x-amz-content-sha256", 20, (u8 *)e, 64 }, { "x-amz-date", 10, (u8 *)"20130524T000000Z", 16 } };

@@ -112,6 +112,11 @@
     (new storage.blob (storage.next-id d) (. storage.upload owner u) now size st (if (. storage.upload public u) 1 0) (storage.width h) (storage.height h)
       (storage.new-key e) (. storage.upload filename u) (if (> (len t) 0) t (storage.clean-type (. storage.upload content-type u)))
       (if (== st (storage.direct)) "" r) "")))))
+; the record of a direct upload: storage.record with no bytes read, kept apart so that it stays in the provable
+; fragment (blob-read puts storage.record outside it, where a proof sees only a function of its arguments)
+(def storage.direct-record ((d db) now (e bytes) (u storage.upload) size) storage.blob
+  (new storage.blob (storage.next-id d) (. storage.upload owner u) now size (storage.direct) (if (. storage.upload public u) 1 0) (storage.width "") (storage.height "")
+    (storage.new-key e) (. storage.upload filename u) (let t (storage.sniff "") (if (> (len t) 0) t (storage.clean-type (. storage.upload content-type u)))) "" ""))
 (def storage.save ((d db) (b storage.blob)) db (db-put (storage.put d b) "~as#" (jobs.be64 (. storage.blob id b))))
 ; a file whose bytes the app holds as a blob reference: recorded now, uploaded by a job
 (def storage.create ((d db) now (e bytes) (u storage.upload)) storage.made
@@ -120,7 +125,7 @@
       (new storage.made (jobs.enqueue (storage.save d b) now (storage.kind-upload) (bytes.concat (jobs.be64 (. storage.blob id b)) (. storage.blob key b))) (. storage.blob id b)))))
 ; a direct upload of size bytes: recorded now (not readable until confirmed and checked); u's data is ignored
 (def storage.direct-create ((d db) now (e bytes) (u storage.upload) size) storage.made
-  (if (< size 0) (new storage.made d -1) (let b (storage.record d now e u size (storage.direct)) (new storage.made (storage.save d b) (. storage.blob id b)))))
+  (if (< size 0) (new storage.made d -1) (let b (storage.direct-record d now e u size) (new storage.made (storage.save d b) (. storage.blob id b)))))
 
 ; ---- reading: decide, then link
 (def storage.may-read ((d db) viewer id) (and (storage.exists d id) (or (!= (storage.public d id) 0) (and (>= viewer 0) (== (storage.owner d id) viewer)))))
@@ -288,3 +293,7 @@
 ; an upload outcome recorded after the job lost its lease changes nothing
 (prove storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
   (or (jobs.owned d j) (bytes.eq (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))
+; a direct upload is readable by its owner as soon as it is recorded: the owner and the key are read back from the
+; record just written (a summary, so callers such as the feed's direct-upload need not expand the record's encoding)
+(summary storage-direct-readable storage.direct-create ((d db) now (e bytes) (u storage.upload) size) m
+  (or (or (< size 0) (< (. storage.upload owner u) 0)) (storage.may-read (. storage.made db m) (. storage.upload owner u) (. storage.made id m))))

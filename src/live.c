@@ -79,7 +79,7 @@ static void lv_push_one(Conn *c) {
     i64 rs = txn(hst_p->code[0], hst_po.db, mk_input((const char *)buf, 8 * (size_t)m)); hst_cur = 0;
     if (hst_sync > c->dneed) c->dneed = hst_sync; hst_sync = 0;
     if (!rs) { c->close = 1; return; } /* a trap: the client reconnects and resumes from its own cursor */
-    i64 w = FLD(rs, hst_po.out); cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w);
+    i64 w = FLD(rs, hst_po.out); cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (hst_po.oblob >= 0) out_blob(c, FLD(rs, hst_po.oblob));
     if (hst_po.close >= 0 && FLD(rs, hst_po.close)) c->close = 1;
     lv_apply(c, rs, &hst_po);
 }

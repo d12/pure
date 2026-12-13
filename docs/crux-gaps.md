@@ -1,0 +1,177 @@
+# What Pure needs to host Crux
+
+Crux (`d12/crux-app`, https://www.cruxapp.ca) is Nat's production Rails app and the reference app Pure must be able to host. This document inventories what Crux does for its users and the infrastructure behind it, says for each piece whether Pure supports it today, supports it by a different route, or is missing, and ranks the missing pieces. The bar is the **user-facing experience**: Rails internals, Postgres-specific features and Crux's own implementation choices may change freely as long as climbers, gym staff, coaches and parents see the same product.
+
+`d12/crux-app` is read-only for this work: nothing here proposes changes to it.
+
+Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status words: **yes** (Pure has it), **by another route** (Pure can deliver the same experience a different way, with only app or `lib/` code), **partial**, **missing**.
+
+## Summary: the top gaps
+
+| Rank | Gap | Why it blocks parity | Effort |
+|---|---|---|---|
+| 1 | ~~Static assets and the SPA shell~~ **done** (`docs/assets.md`) | The product *is* a React SPA (210k lines of TS, 72 screens) plus a PWA service worker; Pure cannot serve a JS/CSS bundle or `serviceworker.js` today | S–M |
+| 2 | ~~Sign in with Google and Apple (OIDC)~~ **done** (`docs/signin.md`) | Crux has no passwords: every account signs in through Google or Apple, on the web and in the native shells | M |
+| 3 | ~~Outgoing calls to URLs chosen at run time~~ **done** | `--endpoint NAME=public`: the request's `origin`, an address policy after non-blocking resolution, pinned IPs, per-host pools; `lib/webhooks.pure` (`docs/effects.md`) | M |
+| 4 | ~~Push notifications (Web Push + FCM)~~ **done** | P-256 ECDH/ES256 and RS256 in `src/crypto.c`; `lib/webpush.pure` (RFC 8291/8292), `lib/fcm.pure` with `--sign NAME=gcp-sa:FILE` (`docs/effects.md`) | M |
+| 5 | Payments: Stripe | Gym plans, trials, payment links, billing portal, team dues through Stripe Connect, webhooks; all revenue | M |
+| 6 | Time zones and i18n | 10 languages, locale URLs, per-gym time zones for sessions and analytics; being built in a parallel thread, not on `main` yet | (in progress) |
+| 7 | Transactional email over Postmark, HTML and translated | 167 mail templates; Pure's mailer is plain text over Gmail | S–M |
+| 8 | ~~Search: accent- and case-insensitive fuzzy matching~~ **done** (`docs/search.md`) | `(search IX scope... fields...)` in tables: Postgres's unaccent rules + Unicode lowercase as a pinned table, trigram postings, Crux's five rank tiers, every-word search, pg_trgm similarity | M |
+| 9 | Encrypted fields | Team medical info and OAuth credentials are encrypted at rest (Lockbox); Pure stores bytes in the clear | S |
+| 10 | ~~Aggregates: leaderboards, analytics, progress~~ **done** (rollups, `docs/tables.md`) | Gym analytics, community leaderboards, competition scoring, user progress pyramids are SQL `GROUP BY`s over large tables; Pure has keyset ranges and ranks, not aggregation | M–L (mostly app design) |
+| 11 | Postgres → Pure data import | 189 tables of live data must move once, at cutover | M |
+| 12 | Admin surfaces | ActiveAdmin (40 resources + custom dashboards), `bin/prod-admin` operations; staff-facing, not climber-facing | L |
+
+Already on Pure's Rails-parity list (`docs/dogfood.md`) and needed by Crux at scale: a **route table form** (Crux has 849 routes), **derived JSON encoders** (about 200 Blueprint serializers, with generated TypeScript types), **logging and error reporting** (Sentry), **rate limiting and CORS** (Rack::Attack, the public API). Those are ranked there; this document does not repeat their design.
+
+Effort: **S** about one PR, **M** two or three, **L** many.
+
+## What Crux is
+
+- A Rails 8.1 monolith on one EC2 instance with RDS Postgres 17 and Redis, Sidekiq for jobs, Postmark for mail, Cloudflare in front (Images, Stream, R2, Workers).
+- 135k lines of Ruby, 210k lines of TypeScript/TSX, 189 tables (523 migrations), 849 routes, about 85 Sidekiq jobs on a cron schedule.
+- Surfaces, by who sees them:
+  - **Climbers** (the React SPA at `/app`, also wrapped as iOS and Android apps): gyms, walls, climbs (official, custom on photo walls, drafts), sends and attempts, sessions, comments and replies with photos and beta videos, fist bumps, climb lists, tags, foot rules, notifications, settings, offline mode, progress stats, community leaderboards, competitions (registration, scorecards, live leaderboards), Patreon supporter perks, data export, account deletion.
+  - **Teams** (youth climbing teams, inside the SPA): rosters, guardians and child profiles, invitations, registration with questions and fees, waivers with signatures, events and RSVPs with slots, attendance, assignments and training logs, announcements with acknowledgements, chat and conversations with images, resources and files, medical info, dues with online payment (Stripe Connect), reminders, calendar feeds (ICS), CSV/ZIP exports, roster import.
+  - **Gym staff**: gym settings and info page, walls and wall changes (setting/unsetting), hold scanning (photo → hold masks by the ML hold server), grades and grade schemes, admins and roles, posters and social media images, analytics, climb imports from other apps (Stōkt, Retroflash), webhooks and API keys, plan upgrades and payment.
+  - **Visitors**: a server-rendered marketing site (36 ERB pages: gyms, climbers, home walls, competitions, teams, articles, press, gym directory by country and city, contact form with a bot check), sitemaps, SEO meta for app URLs.
+  - **Developers**: a public REST API (`/api/v1`, bearer API keys, CORS) and signed outgoing webhooks.
+  - **Nat and site staff**: ActiveAdmin at `/site_admin`, custom dashboards (north star, MRR, social, beta videos), `bin/prod-admin` operations, gym claim and gym request queues, sales/outreach email, ads.
+- Real-time updates are **polling** (TanStack Query `refetchInterval`): there is no ActionCable or WebSocket in Crux.
+
+## Inventory, feature by feature
+
+### Serving the app
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| React SPA built by rspack/Shakapacker, fingerprinted JS/CSS, compressed, immutable cache headers | `--files`, `out-blob`, `framework/assets.pure` | **yes** (`docs/assets.md`) | The JS toolchain stays as it is; Pure only has to serve its output. A framework `static` handler over files listed at startup (content hash in the name, precompressed `.br`/`.gz`, `cache-control: immutable`), with the bytes read from blobs or a read-only mapping in the host. |
+| `app#*` controllers: server-rendered HTML shell per SPA URL with SEO title/description/OG tags, hreflang, JSON boot context (current user, gym, flags) | `framework/html.pure`, `lib/json.pure` | **yes** (after gap 1) | Per-URL meta needs DB reads, which handlers have. |
+| Service worker, web manifest, offline page, offline sync endpoints (`climb_sync_state`, gym sync lists) | `assets.alias` (service worker at the root, no-cache), manifest content type; sync endpoints: ordinary JSON handlers | **yes** | |
+| Marketing site, 36 ERB pages, gym directory pages | `framework/html.pure` | **yes** | Volume of templates argues for the template form in `docs/dogfood.md` rank 3. |
+| Sitemaps (XML, paged), `robots`, redirects, slug redirects that follow renames and merges | bytes building, `http.redirect`, tables | **yes** | |
+| 849 routes, locale-prefixed scopes, route constraints | hand-written `classify` | **partial** | Route table form: `docs/dogfood.md` rank 8. |
+| Health check `/up`, uptime monitor | `--health-port` | **yes** | |
+| Rate limits per IP, per user, per API key (Rack::Attack, 429) | none; the input record has no peer address | **missing** | Behind Cloudflare/ALB the client IP is a header, so no core change is strictly needed; counters in worker memory or the db. `docs/dogfood.md` rank 16. |
+| CORS for the public API, preflight `OPTIONS` | by hand | **by another route** | A framework helper. |
+| Request body limits | host limits, spooling | **yes** | |
+
+### Accounts and auth
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| Sign in with Google and Apple (OmniAuth 2): redirect with state, code exchange, ID token check; Apple's client secret is an ES256 JWT Crux signs | `lib/jwt.pure` over `(sig-verify ...)`, `framework/oidc.pure`, `(sign "apple" ...)` for the client secret | **yes** (`docs/signin.md`, `examples/signin.pure`) | Needs: JWT verify against a JWKS (RS256, ES256) as a primitive; ES256 signing with a runtime-held key (`--key`-style, like `mac`), so the key never becomes a value; Google/Apple token contracts. |
+| Native app sign-in (app sign-in tokens handed from the browser to the shell) | signed tokens via `mac` | **yes** | |
+| Cookie sessions (Devise), guest user, sign-out | `framework/session.pure` signed sessions, CSRF | **yes** | |
+| Public API bearer keys, per-key scopes | tables + lookup by hash | **yes** | |
+| Permissions checked per action (gym admin roles, team roles, guardianship) | app code; proofs can state "only X reaches Y" | **yes** | A place where Pure is stronger: authorization claims per route. |
+| Account deletion with a grace period, data purge jobs | jobs + tables | **yes** | No cascades: deletion code must walk every table by hand (`docs/tables.md`, foreign keys missing). |
+| Bot check on public forms (Cloudflare Turnstile) | a contract | **by another route** | One `lib/` contract. |
+
+### Data
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| 189 Postgres tables, associations, validations, unique indexes | typed tables, indexes, `(check ...)` | **partial** | No foreign keys or cascades; ints as keys (slugs via unique index). Fine for parity, more app code. |
+| Schema migrations | `(migration ...)`, `pure migrate` | **partial** | One transaction bounded to about 1M rows written; Crux's sends, attempts and notifications tables will need batched migrations (`docs/tables.md`). |
+| Aggregates: `GROUP BY`, `COUNT DISTINCT`, window functions, `groupdate` by day/week in a time zone (gym analytics, MRR, leaderboards, competition standings, user progress, busy-hours heatmaps) | `(rollup NAME (by f...) (sum g...) (order x))` in tables: counts and sums per group kept in step by `save`/`del`, ordered leaderboards with `top` and `place`, day ranges and totals (`examples/rollup.pure`) | **yes** (gap 10) | Rolling windows sum daily groups in the app; `COUNT DISTINCT` needs a table of the distinct pairs; heavy one-off reports stay jobs. |
+| Fuzzy search: `unaccent`, `lower`, trigram `similarity`, `ILIKE` (gyms by name and city, climbs by name or setter, users, team messages, admin search) | `lib/search.pure` (fold from Postgres's `unaccent.rules`, pinned in `lib/folddata.pure`), `(search ...)` in tables: `hits`/`find`/`count` ranked like the gym picker, `words`, `similar` | **yes** (`docs/search.md`) | Queries of 1-2 bytes match word starts only; punctuation is ignored everywhere, not only in the gym picker. `examples/search.pure` reproduces each of Crux's searches. |
+| Large JSON columns (hold masks, render specs) | bytes values, blobs | **yes** | Big values belong in blobs. |
+| Encrypted columns (Lockbox: medical info, Patreon/ads OAuth tokens, user fields) | none | **missing** (gap 9) | AES-GCM is in `src/crypto.c`; expose `seal`/`open` with a runtime-held key like `mac` (`docs/web.md` lists encrypted cookies as the same primitive). |
+| Idempotency keys for API writes | tables | **yes** | |
+| Redis (Sidekiq, cache, rate limits) | the db, `(cached ...)` | **by another route** | Nothing user-visible depends on Redis itself. |
+| Backups to R2, restore drills, backup alerts | `pure backup` + S3 contract (R2 is S3-compatible, region `auto`) | **yes** | |
+| Moving the live data | `pure backup import` loads entries in any order | **missing** (gap 11) | An exporter from Postgres (one `COPY` per table → entries in each table's codec), a row-count and checksum comparison, and a cutover plan. |
+
+### Files, images and video
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| Photos: Cloudflare Images direct uploads (the server asks the API for one-time upload URLs, a pool refilled by a job), delivery with variants from `imagedelivery.net` | contracts with bearer auth | **by another route** | A `lib/cloudflare.pure` contract; the browser keeps uploading straight to Cloudflare, and Cloudflare keeps making variants, so Pure needs no image codec. |
+| Beta videos: Cloudflare Stream, tus direct uploads, HLS playback, a signed processing webhook (HMAC-SHA256 over `time.body`) | contracts; `mac` with a `--key` holding the webhook secret; `bytes.ct-eq` | **by another route** | |
+| R2 objects: team resource files, data exports, posters | `framework/storage.pure` over the S3 contract, presigned links | **yes** | Point the S3 endpoint at R2. |
+| Server-side image work (libvips thumbnails of imported photos, dimensions) | `storage.pure` sniffs type and size; no decoder | **by another route** | Send imports through Cloudflare Images too. |
+| Climb images, posters and social images rendered by Cloudflare Workers (`climb-renderer`, `gym-media-renderer`) behind HMAC-signed URLs; PDFs via Cloudflare Browser Rendering | `mac`, contracts | **yes** | The Workers stay as they are. |
+| QR codes on posters (SVG) | none | **missing** (small) | A QR encoder in `lib/` (Reed–Solomon over GF(256), masks), about a day. |
+| ZIP archives (data exports, team exports), CSV export and import, ICS calendar feeds | bytes | **partial** | CSV and ICS are text: `lib/` helpers. ZIP needs CRC-32 and the archive layout; stored (uncompressed) entries are enough at first, deflate later. |
+| Upload size and type checks | spooling, multipart, sniffing | **yes** | |
+
+### Background work
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| About 85 Sidekiq jobs: notifications, imports, exports, billing sync, retention purges, MRR, analytics collection | `lib/jobs.pure` durable queue, retries, dead set, typed kinds | **yes** | Jobs that sweep big tables must work in batches with a cursor (one transaction is arena-bounded). |
+| Cron schedule (`config/aws_schedule.cron`: every 10 min, hourly, daily at fixed UTC times) | recurring jobs with cron-style slots | **yes** | |
+| Calls to the ML hold server (Python, GPU: hold prediction, hold scan tries, beta video, gym type classifier) | contracts | **by another route** | The hold server stays a separate service. |
+| Polling external systems (Patreon sync, Stōkt/Retroflash imports, Stripe dues sync, Postmark suppressions) | contracts in jobs | **yes** | Patreon's per-user tokens go out as the program's own `authorization` header. |
+
+### Messages to people
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| Transactional mail through Postmark: 167 HTML templates (layouts, translated), unsubscribe links, bounce and suppression webhooks, open tracking | `framework/mailer.pure`: plain text over the Gmail contract, at most once | **partial** (gap 7) | A Postmark contract (JSON API, bearer server token), HTML + text bodies from `framework/html.pure`, i18n of templates, the bounce webhook as an ordinary handler. |
+| Web Push (VAPID) to browsers and the Android PWA | `lib/webpush.pure` over a public endpoint, `(sign "vapid" ...)` | **yes** | RFC 8291 example reproduced byte for byte; `tests/push.sh`. |
+| FCM for the iOS/Android shells | `lib/fcm.pure`, `--sign NAME=gcp-sa:FILE` | **yes** | The runtime signs the service account's RS256 JWT and holds the token. |
+| In-app notifications list, unread counts | tables | **yes** | |
+| Signed outgoing webhooks to URLs users register (with an SSRF guard that pins the resolved IP), test deliveries, retries | `lib/webhooks.pure` over `--endpoint NAME=public` | **yes** | Same `t=,v1=` HMAC scheme and blocked ranges as Crux; a test delivery is an ordinary job. |
+| Discord announcements | contract | **by another route** | |
+| Live screens (competition leaderboard display, chat, dues status) refresh by polling | plain GET handlers; `(cached ...)`, ETags | **yes** | Pure's push (`docs/live.md`) could replace polling later; not needed for parity. |
+
+### Money
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| Stripe: Checkout sessions, payment links, subscriptions, prices and coupons, invoices, billing portal, trials | contracts (`--sign NAME=bearer:ENVVAR`) | **missing as a library** (gap 5) | A `lib/stripe.pure` contract set: form-encoded bodies with nested keys (`line_items[0][price]`), idempotency keys, typed outcomes per call, as `lib/s3.pure` does for S3. |
+| Stripe webhooks: signature `t=..,v1=HMAC-SHA256(secret, t.body)`, tolerance window, event dedup | `mac` with the secret as a `--key`, `now`, tables | **by another route** | Works with today's primitives once the secret is loaded as a key. |
+| Stripe Connect for team dues: connected accounts, onboarding links, payouts, Connect webhooks | contracts with a `Stripe-Account` header | **missing as a library** → gap 5 | |
+| Patreon: OAuth connect per user, campaign webhook signed with **HMAC-MD5** | `mac` is HMAC-SHA256 only | **missing** (small) | MD5 in `src/crypto.c` plus a `mac` variant; per-user tokens work (gap 3 done). |
+| Currency rates (Bank of Canada) for MRR | contract | **by another route** | |
+| iOS App Store rules (no selling in the iOS app) | client-side | **yes** | Frontend logic, unchanged. |
+
+### Language, places and time
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| 10 languages (en, fr, nl, es, pt, it, fi, cs, vi, de): locale URLs, `Accept-Language`, per-user and per-gym language, i18n-js for the SPA, pluralisation, translated emails | not on `main` | **in progress** (gap 6) | A parallel thread is building `lib/time.pure`, `lib/tz.pure` and `framework/i18n.pure`. SPA strings stay JSON files served as static assets (gap 1). |
+| Per-gym time zones: a session is the climber's day at the gym, analytics by local day/week, team events and reminders | `now` in ms | **in progress** → gap 6 | |
+| IP → country (db-ip/MaxMind MMDB) for language and pricing hints | none | **missing** (small) | An MMDB reader in `lib/` over a blob, or the country header Cloudflare already sends. |
+| User-agent parsing (`browser` gem) for install hints | bytes | **by another route** | A few prefix checks. |
+| Emoji validation, mentions, rich text (Lexical, rendered in the browser) | bytes, `bytes.utf8-ok` | **yes** | |
+
+### Staff and operations
+
+| Crux uses | Pure today | Status | Notes |
+|---|---|---|---|
+| ActiveAdmin: 40 resources (index/filter/show/edit), batch actions, custom dashboards with charts (north star, MRR, funnel, social, beta videos) | `framework/html.pure` | **missing** (gap 12) | An admin generator from table declarations (list with filters by index, show, edit with the table's checks) would cover most resources; dashboards are ordinary pages. |
+| Gym admin portal (`/admin/:gym`, its own React pack) | static assets + JSON handlers | **yes** after gap 1 | |
+| `bin/prod-admin` operations and `rails console` against production | `pure run` on fixtures | **partial** | `pure console --db DIR` (`docs/dogfood.md` rank 17), and operations as audited Pure entries run in one transaction. |
+| Error reporting (Sentry), request logs (lograge → CloudWatch) | none | **missing** | `docs/dogfood.md` rank 9. |
+| Back office integrations: Gmail outreach (sending and reading mailboxes), Google/Meta/Reddit/LinkedIn ads, Google Sheets, Instagram Graph, App Store Connect and Google Play (ES256/RS256 JWTs), PostGrid direct mail, Smarty, Hunter, Anthropic/OpenAI (translation tooling only) | `lib/gmail.pure`, contracts, OAuth refresh signer | **by another route** | Not user-facing. Each is a contract; the JWT-signed ones wait on the signing primitives from gaps 2 and 4. These can stay on a small Rails or script sidecar after the move. |
+| Deployment: one EC2 instance, Cloudflare in front, deploy on merge | `deploy/` systemd units, `pure serve --reload` | **yes** | TLS stays with Cloudflare/the load balancer. |
+
+## Missing pieces, ranked
+
+Ranked by how much of the user-facing product each one blocks, then by effort. "Core" means `src/`, "lib" `lib/`, "framework" `framework/`; core changes keep to the language/framework line in `docs/architecture.md`.
+
+1. **Static assets (framework, small host hook). S–M.** Serve a manifest of fingerprinted files with precompressed variants, `immutable` caching, `serviceworker.js` and `site.webmanifest` at fixed paths, and the HTML shell. The bytes should not pass through the arena per request: a host hook that maps a directory read-only at startup (or blobs, which already exist) and lets the framework answer with a reference. Unblocks the SPA, the gym admin pack, offline mode and the marketing site's CSS.
+2. **Sign-in with Google and Apple (core primitives + framework). M.** Core: `jwt-verify` against keys fetched from a JWKS endpoint (RS256, ES256; verification already exists in `src/crypto.c`), and ECDSA P-256 signing with a runtime-held key (Apple's client secret). Framework: the OIDC redirect/callback flow with state and nonce in the signed session.
+3. **Done:** outgoing calls to run-time URLs (core). M. A contract variant whose request names its host: resolution off the event loop, refusal of private and link-local addresses after resolution (Crux pins the resolved IP for the same reason), per-host connection pools with limits. Needed by Web Push, user webhooks and Patreon.
+4. **Done:** push notifications (core crypto + lib). M. P-256 ECDH, ECDSA signing (shared with 2), RSA PKCS#1 v1.5 signing for Google service accounts, then `lib/webpush.pure` (RFC 8291/8292) and an FCM contract.
+5. **Stripe (lib). M.** Form encoding with nested keys, the calls Crux uses (Checkout, PaymentLink, Subscription, Price, Coupon, Invoice, BillingPortal, Account/Connect), webhook verification with `mac`, outcomes as sums so handlers must `case` declines and errors.
+6. **Time zones and i18n.** In progress elsewhere; Crux needs locale routing, plurals and per-gym time zones from it.
+7. **Postmark and HTML mail (lib + framework). S–M.** A Postmark contract next to Gmail's, multipart (HTML + text) messages rendered with `framework/html.pure`, translated templates.
+8. **Done:** search (lib + tables). M. `lib/search.pure`, `lib/folddata.pure` from `tools/foldgen.py`, the `(search ...)` table clause (`docs/search.md`).
+9. **Encrypted fields (core primitive). S.** `seal`/`open` (AES-128-GCM, nonce from `entropy`, key held by the runtime), a `sealed` field option in tables.
+10. **Done:** rollups for aggregates (tables). `(rollup ...)` with counts, sums and ordered leaderboards, checked against the rows by `T.valid` (`docs/tables.md`, Rollups).
+11. **Postgres import (tool). M.** Exporter + `pure backup import` + verification; needed at cutover, not before.
+12. **Admin generator (framework). L.** From table declarations; the site admin is staff-facing, so it can trail the climber-facing work.
+
+Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS helpers, HMAC-MD5 for Patreon, an MMDB reader, a Turnstile contract, Cloudflare Images/Stream contracts, CORS helper.
+
+## What does not need to change
+
+- **The frontend.** React, TanStack Query, MUI, Lexical, i18next and the native shells keep working against the same JSON API; only the server behind them changes. Generated TypeScript types would come from Pure's record types instead of Blueprints.
+- **Separate services.** The ML hold server (Python), the Cloudflare Workers (climb renderer, gym media renderer, uptime monitor, static assets) and the docs site stay as they are; Pure calls them through contracts and signs their URLs with `mac`.
+- **Real time.** Crux polls; Pure answers polls as ordinary GETs, with ETags. Push over WebSockets is available if it is ever wanted.
+- **Redis, Sidekiq, Devise, ActiveRecord specifics, Postgres extensions.** Replaced by the db, `lib/jobs.pure`, `framework/session.pure` and typed tables, with no change users can see.

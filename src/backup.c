@@ -59,23 +59,25 @@ static void bk_rec(BkW *w, int op, i64 k, i64 v) {
     if (w->pk) { i64 pl = *(i64 *)w->pk, m = pl < kl ? pl : kl; const u8 *pd = (u8 *)w->pk + 8; while (sh < m && pd[sh] == kd[sh]) sh++; }
     u8 o = op; bput(&w->b, &o, 1); bk_varint(&w->b, sh); bk_varint(&w->b, kl - sh); bput(&w->b, kd + sh, kl - sh);
     if (op == BK_PUT) { bk_varint(&w->b, *(i64 *)v); bput(&w->b, (u8 *)v + 8, *(i64 *)v); }
-    w->pk = k; w->nrec++; w->end.nrec++;
+    static Buf pkb; pkb.n = 0; bput(&pkb, (void *)k, 8 + kl); w->pk = (i64)pkb.p; w->nrec++; w->end.nrec++; /* a copy: k may be scratch the next record reuses */
     if (w->b.n - sizeof(BkFrame) >= BK_FRAME) bk_flush(w);
 }
 /* a full backup: every entry of root */
 static void bk_full(BkW *w, i64 root, BkState *s) {
     DbIt t; it_init(&t, root);
-    for (; t.h; it_next(&t)) { DN *x = t.n[t.h - 1]; int i = t.i[t.h - 1]; i64 k = DK(x, i), v = DV(x, i); bk_rec(w, BK_PUT, k, v); bk_stb(s, k, v, 1); }
+    static Buf ks, vs; /* compact leaves give copies */
+    for (; t.h; it_next(&t)) { DN *x = t.n[t.h - 1]; int i = t.i[t.h - 1]; i64 k = dks(x, i, &ks), v = dvs(x, i, &vs); bk_rec(w, BK_PUT, k, v); bk_stb(s, k, v, 1); }
 }
 /* an incremental: the entries of b that differ from a, as puts and deletes; the walk is db_diff's, which
  * skips every subtree the two roots share (the same node in memory or the same offset of the same file) */
 static void bk_inc(BkW *w, i64 a, i64 b, BkState *s) {
     DbIt x, y; it_init(&x, a); it_init(&y, b);
-#define XK DK(x.n[x.h - 1], x.i[x.h - 1])
-#define XV DV(x.n[x.h - 1], x.i[x.h - 1])
-#define YK DK(y.n[y.h - 1], y.i[y.h - 1])
-#define YV DV(y.n[y.h - 1], y.i[y.h - 1])
-    while (x.h && y.h) {
+#define XK dk(x.n[x.h - 1], x.i[x.h - 1])
+#define XV dv(x.n[x.h - 1], x.i[x.h - 1])
+#define YK dk(y.n[y.h - 1], y.i[y.h - 1])
+#define YV dv(y.n[y.h - 1], y.i[y.h - 1])
+    u64 mark = arena_ctl[0]; /* copies out of compact leaves live until the next step */
+    while (x.h && y.h) { arena_ctl[0] = mark;
         int fx = it_fresh(&x), fy = it_fresh(&y), skip = 0;
         for (int p = fx; p < x.h && !skip; p++) for (int q = fy; q < y.h; q++) if (db_same(x.n[p], y.n[q])) { it_pop(&x, p); it_pop(&y, q); skip = 1; break; }
         if (skip) continue;
@@ -84,8 +86,9 @@ static void bk_inc(BkW *w, i64 a, i64 b, BkState *s) {
         else if (c > 0) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, YK, YV, 1); it_next(&y); }
         else { if (!blob_eq(XV, YV)) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, XK, XV, -1); bk_stb(s, YK, YV, 1); } it_next(&x); it_next(&y); }
     }
-    for (; x.h; it_next(&x)) { bk_rec(w, BK_DEL, XK, 0); bk_stb(s, XK, XV, -1); }
-    for (; y.h; it_next(&y)) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, YK, YV, 1); }
+    for (; x.h; it_next(&x)) { arena_ctl[0] = mark; bk_rec(w, BK_DEL, XK, 0); bk_stb(s, XK, XV, -1); }
+    for (; y.h; it_next(&y)) { arena_ctl[0] = mark; bk_rec(w, BK_PUT, YK, YV); bk_stb(s, YK, YV, 1); }
+    arena_ctl[0] = mark;
 #undef XK
 #undef XV
 #undef YK

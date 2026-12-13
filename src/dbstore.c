@@ -63,7 +63,7 @@ typedef struct {
     u64 pubv, epoch, seq, gen; i64 root; /* the published version, under the seqlock pubv */
     u64 written, durable;                /* highest sequence number appended, and covered by an fdatasync */
     u64 pins[DBS_MAXW];                  /* the epoch each worker reads, or ~0 */
-    u64 end, ckpt_off, since, nsuper; H prev;
+    u64 end, ckpt_off, since, nsince, nsuper; H prev; /* since: log bytes after the newest checkpoint; nsince: commits */
     u64 ph, pt; struct { u64 epoch; i64 root; } pend[DBS_NPEND]; /* superseded heap roots waiting for readers */
     u64 live, switch_epoch, drop_gen;    /* compaction: live bytes after the last one; the epoch of the last switch; the generation whose predecessor may be unmapped */
     u64 cstate, c_from, c_seq, c_root, c_end, c_live; H c_prev; u64 alloc; /* 1 running, 2 done: copied tree of commit c_seq (file offset c_from) in data.new */
@@ -98,7 +98,7 @@ static u8 *dbs_slot[2]; static u64 dbs_slotn, dbs_mygen, dbs_mydrop; static char
 static int dbs_sh_new = 23, dbs_rfd = -1; static u32 *dbs_segt; static u8 *dbs_sst; static u64 *dbs_sqe, dbs_nseg; /* sst: 0 in use, 1 dead (waits a checkpoint), 2 queued at epoch sqe, 3 punched */
 static int dbs_acct_bad;
 static double dbs_clean_ratio = 1.25;
-static double dbs_compact_ratio = 2; static u64 dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
+static double dbs_compact_ratio = 2; static u64 dbs_ckpt_commits = 50000, dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
 /* a compaction child paces its writes: dirty pages are written back in 8 MB steps and it waits for the step
  * before, so it never builds the backlog that the serving fdatasyncs would wait behind (a device flush
  * writes back everything), and it keeps under PURE_DB_COMPACT_MBPS (default 64; 0 = no limit) unless the file
@@ -221,6 +221,15 @@ static DN *em_pack(Buf *b, DN *x) {
     for (int i = 0; i < x->n; i++) { i64 k = DK(x, i), l = *(i64 *)k; bput(b, (void *)k, 8 + l); while ((b->n - at) & 7) bput(b, "", 1); y = (DN *)(b->p + at); y->e[3 * i + 1] = off; off += 8 + ((l + 7) & ~7); }
     return y;
 }
+/* a leaf as written now: compact (src/db.c, pad = 2), its values inside it */
+static u64 em_put_leaf(Em *m, int n, const i64 *k, const i64 *v) {
+    static Buf lb; lb.n = 0; cl_build(&lb, n, k, v); em_room(m, lb.n);
+    u64 off = m->l->end + m->b->n; bput(m->b, lb.p, lb.n); while (m->b->n & 7) bput(m->b, "", 1);
+    dbs_credit(m->seg, m->l->sh, off, (lb.n + 7) & ~7UL, 1); return off;
+}
+/* bytes a file node and what it owns take: a compact leaf holds its values; an older packed leaf (pad 1) owns
+ * the value blocks written before it */
+static u64 dbs_nsize(DN *x) { return x->pad == 2 ? (x->size + 7) & ~7UL : x->size; }
 static void em_empty(DN *y, u64 *c) { if (y->leaf) for (int i = 0; i < y->n; i++) if (!c[i]) c[i] = DBS_ZERO; }
 /* x with children or values at file offsets c, at the end of the record (room already made) */
 static u64 em_put_node(Em *m, DN *x, u64 *c) {
@@ -241,11 +250,10 @@ static u64 em_node(Em *m, DN *x, const i64 *t, int nt) {
     if (in && !nt && !vic) return xo;
     u64 c[DB_B]; int ch = !in || vic;
     if (x->leaf) {
-        for (int i = 0; i < x->n && !ch; i++) ch = em_vic(m, (void *)DV(x, i)) && *(i64 *)DV(x, i);
+        if (x->pad == 1) for (int i = 0; i < x->n && !ch; i++) ch = em_vic(m, (void *)DV(x, i)) && *(i64 *)DV(x, i);
         if (!ch) return xo;
-        size_t z = em_packed_size(x); for (int i = 0; i < x->n; i++) if (*(i64 *)DV(x, i)) z += em_blob_size(DV(x, i));
-        em_room(m, z); for (int i = 0; i < x->n; i++) c[i] = *(i64 *)DV(x, i) ? em_put_blob(m, DV(x, i)) : 0;
-        return em_put_node(m, x, c);
+        u64 mark = arena_ctl[0]; i64 k[DB_B], v[DB_B]; for (int i = 0; i < x->n; i++) { k[i] = dk(x, i); v[i] = dv(x, i); }
+        u64 o = em_put_leaf(m, x->n, k, v); arena_ctl[0] = mark; return o;
     }
     for (int i = 0, j = 0; i < x->n; i++) { int k = j; if (i + 1 == x->n) k = nt; else while (k < nt && kcmp(t[k], DK(x, i + 1)) < 0) k++;
         DN *cx = (DN *)DV(x, i); c[i] = em_node(m, cx, t + j, k - j); j = k; if (in && c[i] != (u64)((u8 *)cx - m->map)) ch = 1; }
@@ -256,7 +264,7 @@ static u64 em_node(Em *m, DN *x, const i64 *t, int nt) {
 /* debit what the tree at offset o (the previous checkpoint's) has that the new one does not reach */
 static void dbs_dead(Em *m, u64 o) {
     if (dbs_shas(o)) return;
-    DN *x = (DN *)(m->map + o); dbs_credit(m->seg, m->l->sh, o, x->size, 0);
+    DN *x = (DN *)(m->map + o); dbs_credit(m->seg, m->l->sh, o, dbs_nsize(x), 0); if (x->pad == 2) return;
     for (int i = 0; i < x->n; i++) { u64 v = (u8 *)DV(x, i) - m->map; if (!x->leaf) dbs_dead(m, v); else if (v != DBS_ZERO) dbs_credit(m->seg, m->l->sh, v, em_blob_size(DV(x, i)), 0); }
 }
 /* the CKPT record: the last nodes (so a small checkpoint is checked whole by its hash at recovery), then the table
@@ -328,28 +336,29 @@ static void dbs_replay(DbRec *r, i64 *root, u64 *nops);
 typedef struct { i64 k[DBS_FILL + DB_B]; u64 off[DBS_FILL + DB_B]; i64 cnt[DBS_FILL + DB_B]; int n; u64 emitted; } CbLv;
 static CbLv cbl[24]; static int cbn; static Em *cbm;
 /* off: children's file offsets, or for a leaf its values (blocks in memory or the old file, 0 = empty), which
- * are written right before it */
+ * go inside it.  cbown: the keys are the builder's own copies (key_copy, a leaf's key with its value after it),
+ * freed once their node is written */
+static int cbown;
 static u64 cb_node(int leaf, int n, i64 *k, u64 *off, i64 *cnt, i64 *total) {
-    i64 e[2 * DB_B], c = 0; for (int i = 0; i < n; i++) { e[2 * i] = k[i]; e[2 * i + 1] = 0; c += leaf ? 1 : cnt[i]; }
-    u64 mark = arena_ctl[0], vo[DB_B]; DN *x = dn_new(leaf, n, e, c); size_t z = em_packed_size(x);
-    if (leaf) { for (int i = 0; i < n; i++) if (off[i]) z += em_blob_size(off[i]); }
-    em_room(cbm, z); if (leaf) { for (int i = 0; i < n; i++) vo[i] = off[i] ? em_put_blob(cbm, off[i]) : 0; off = vo; }
+    if (leaf) { *total = n; return em_put_leaf(cbm, n, k, (i64 *)off); }
+    i64 e[2 * DB_B], c = 0; for (int i = 0; i < n; i++) { e[2 * i] = k[i]; e[2 * i + 1] = 0; c += cnt[i]; }
+    u64 mark = arena_ctl[0]; DN *x = dn_new(0, n, e, c); em_room(cbm, em_packed_size(x));
     u64 o = em_put_node(cbm, x, off); arena_ctl[0] = mark; *total = c; return o;
 }
+static void cb_free(i64 *k, int n) { if (cbown) for (int i = 0; i < n; i++) free((void *)k[i]); }
 static void cb_push(int L, i64 k, u64 off, i64 cnt) {
     if (L == cbn) { if (L == 24) die("compaction: tree too tall"); cbn++; cbl[L].n = 0; cbl[L].emitted = 0; }
-    CbLv *l = &cbl[L]; l->k[l->n] = k; l->off[l->n] = off; l->cnt[l->n++] = cnt;
-    if (l->n == DBS_FILL + DB_B) { i64 t; u64 o = cb_node(L == 0, DBS_FILL, l->k, l->off, l->cnt, &t); i64 k0 = l->k[0];
-        memmove(l->k, l->k + DBS_FILL, 8 * DB_B); memmove(l->off, l->off + DBS_FILL, 8 * DB_B); memmove(l->cnt, l->cnt + DBS_FILL, 8 * DB_B); l->n = DB_B; l->emitted++;
-        cb_push(L + 1, k0, o, t); }
+    CbLv *l = &cbl[L]; if (cbown && L) k = key_copy(k); l->k[l->n] = k; l->off[l->n] = off; l->cnt[l->n++] = cnt;
+    if (l->n == DBS_FILL + DB_B) { i64 t; u64 o = cb_node(L == 0, DBS_FILL, l->k, l->off, l->cnt, &t); cb_push(L + 1, l->k[0], o, t); cb_free(l->k, DBS_FILL);
+        memmove(l->k, l->k + DBS_FILL, 8 * DB_B); memmove(l->off, l->off + DBS_FILL, 8 * DB_B); memmove(l->cnt, l->cnt + DBS_FILL, 8 * DB_B); l->n = DB_B; l->emitted++; }
 }
 static u64 cb_finish(void) {
     for (int L = 0; L < cbn; L++) { CbLv *l = &cbl[L]; int n = l->n; i64 t, t2;
-        if (!l->emitted && L == cbn - 1 && n <= DB_B) { u64 r = n ? cb_node(L == 0, n, l->k, l->off, l->cnt, &t) : 0; cbn = 0; return r; }
+        if (!l->emitted && L == cbn - 1 && n <= DB_B) { u64 r = n ? cb_node(L == 0, n, l->k, l->off, l->cnt, &t) : 0; cb_free(l->k, n); cbn = 0; return r; }
         l->n = 0; if (n <= DB_B) { u64 o = cb_node(L == 0, n, l->k, l->off, l->cnt, &t); cb_push(L + 1, l->k[0], o, t); }
         else { int h = n / 2; u64 a = cb_node(L == 0, h, l->k, l->off, l->cnt, &t), b = cb_node(L == 0, n - h, l->k + h, l->off + h, l->cnt + h, &t2);
             cb_push(L + 1, l->k[0], a, t); cb_push(L + 1, l->k[h], b, t2); }
-        l->emitted++; }
+        cb_free(l->k, n); l->emitted++; }
     cbn = 0; return 0;
 }
 /* ---- a new database directory holding one checkpoint of n sorted entries (kv: key and value blocks) at
@@ -378,8 +387,10 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
     int sh = dbs->fsh ? (int)dbs->fsh : dbs_sh_new; dbs_header(fd, sh); u32 *seg = xcalloc(dbs_nsegs(sh), 4); dbs_acct_bad = 0; /* this file's table: private to the child */
     DbLog l = { fd, DBS_HDR, { 0, 0 }, seg, sh }; Buf b = { 0 }; Em m = { &l, &b, seq, 0, 0, 0, seg, DBS_HDR, 0, 0 }; cbm = &m; em_start(&m);
     DbIt it; it_init(&it, root);
-    for (; it.h; it_next(&it)) { DN *x = it.n[it.h - 1]; int i = it.i[it.h - 1]; cb_push(0, DK(x, i), *(i64 *)DV(x, i) ? DV(x, i) : 0, 1); }
-    u64 ro = cb_finish(); u64 at = em_ckpt(&m, ro);
+    static Buf ks, vs; cbown = 1; /* compact leaves give their keys and values as copies: the builder keeps its own */
+    for (; it.h; it_next(&it)) { DN *x = it.n[it.h - 1]; int i = it.i[it.h - 1]; i64 k = dks(x, i, &ks), v = dvs(x, i, &vs), kl = *(i64 *)k, vl = *(i64 *)v, kz = (8 + kl + 7) & ~7;
+        i64 *c = xmalloc(kz + 8 + vl + 8); memcpy(c, (void *)k, 8 + kl); memcpy((u8 *)c + kz, (void *)v, 8 + vl); cb_push(0, (i64)c, vl ? (u64)((u8 *)c + kz) : 0, 1); }
+    u64 ro = cb_finish(); cbown = 0; u64 at = em_ckpt(&m, ro);
     if (os_datasync(fd)) die("compaction fdatasync failed"); dbs_super(fd, seq, at, 1, dbs_tsum(seg, l.end, sh)); if (os_datasync(fd)) die("compaction fdatasync failed");
     u64 from = dbs->c_from, nops = 0; Buf w = { 0 };
     if (forked) { heap_base = NULL; heap_size = 1UL << 36; memset(&heap_local, 0, sizeof heap_local); hs = &heap_local; heap_map(0); }
@@ -435,13 +446,15 @@ static void dbs_usage(void) {
     if (dbs->acct) dbs->live = dbs_tsum(dbs_segt, dbs->end, dbs->fsh);
 }
 /* the first keys of the nodes in segment s: each leads a walk from the root to its node if it is still live */
+static Buf dbs_ksb, dbs_kown; /* first keys of compact leaves: copies, freed by the next dbs_victims */
 static void dbs_seg_keys(u64 s, Buf *tb) {
     int sh = dbs->fsh; u64 off = s << sh, e = off + (1ULL << sh); if (off < DBS_HDR) off = DBS_HDR; if (e > dbs->end) e = dbs->end;
     while (off + sizeof(DbRec) <= e) { DbRec *r = (DbRec *)(dbsf.map + off); if (r->magic != DBS_RECM || r->len > dbs->end - off - sizeof *r) return;
         u8 *p = (u8 *)(r + 1), *q = p + r->len - r->pad;
         if (r->kind == REC_CKPT) { u64 at = q - p >= 40 ? *(u64 *)(q - 8) : ~0ULL; q = at <= (u64)(q - p) - 40 && *(u64 *)(p + at) == DBS_SEGM ? p + at : p; } /* its nodes, before the table */
         if (r->kind != REC_TXN) for (; p + 8 <= q;) { u64 w = *(u64 *)p;
-            if (!(w & 0xffffffff) && (w >> 40 & 0xff) == 1) { DN *x = (DN *)p; if (x->size < sizeof(DN) || x->size > (u64)(q - p)) break; if (x->n) { i64 k = DK(x, 0); bput(tb, &k, 8); } p += x->size; } /* a node: rc 0, pad 1 */
+            if (!(w & 0xffffffff) && ((w >> 40 & 0xff) == 1 || (w >> 40 & 0xff) == 2)) { DN *x = (DN *)p; if (x->size < sizeof(DN) || x->size > (u64)(q - p)) break; /* a node: rc 0, pad 1 or 2 */
+                if (x->n) { i64 k = x->pad == 2 ? key_copy(dks(x, 0, &dbs_ksb)) : DK(x, 0); if (x->pad == 2) bput(&dbs_kown, &k, 8); bput(tb, &k, 8); } p += dbs_nsize(x); }
             else { u64 z = (8 + w + 7) & ~7UL; if (z > (u64)(q - p)) break; p += z; } } /* a value blob, or a pad's zeros */
         off += sizeof *r + r->len; }
 }
@@ -452,6 +465,7 @@ static int dbs_lcmp(const void *a, const void *b) { u32 x = dbs_segt[*(const u64
  * keys returned sorted in tb; the checkpoint writes their live nodes again.  Returns how many were marked. */
 static u64 dbs_victims(Buf *tb) {
     int sh = dbs->fsh; u64 S = 1ULL << sh, lim = dbs->ck_begin >> sh, dead = 0; tb->n = 0; dbs_usage();
+    for (size_t i = 0; i < dbs_kown.n / 8; i++) free(((void **)dbs_kown.p)[i]); dbs_kown.n = 0;
     for (u64 s = 0; s <= dbs->end >> sh; s++) if (dbs_sst[s] == 1 || dbs_sst[s] == 2) dead += S; /* free already, waiting to be punched: cleaning cannot do better */
     if (dbs->used <= dbs_clean_ratio * dbs->live + 8 * S + dead) return 0;
     static Buf ix; ix.n = 0;
@@ -481,7 +495,7 @@ static void dbs_punch(u64 g) {
 }
 /* PURE_DB_ACCT_CHECK: the table against a full walk of the tree just written */
 static void dbs_walk_credit(u32 *t, int sh, u64 o) {
-    DN *x = (DN *)(dbsf.map + o); dbs_credit(t, sh, o, x->size, 1);
+    DN *x = (DN *)(dbsf.map + o); dbs_credit(t, sh, o, dbs_nsize(x), 1); if (x->pad == 2) return;
     for (int i = 0; i < x->n; i++) { u64 v = (u8 *)DV(x, i) - dbsf.map; if (!x->leaf) dbs_walk_credit(t, sh, v); else if (v != DBS_ZERO) dbs_credit(t, sh, v, em_blob_size(DV(x, i)), 1); }
 }
 static void dbs_acct_check(u64 ro, u64 end) {
@@ -505,7 +519,7 @@ static void dbs_switch(void) {
     if (os_datasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
     if (flock(fd, LOCK_EX | LOCK_NB)) die("cannot lock the compacted database");
     close(dbsf.fd); dbsf.fd = fd; dbsf.map = b; dbs_mygen = g;
-    dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->live = dbs->c_live; dbs->used = l.end; dbs->compactions++;
+    dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->nsince = 0; dbs->live = dbs->c_live; dbs->used = l.end; dbs->compactions++;
     dbs->switch_epoch = dbs->epoch + 1; dbs->cstate = 0;
     dbs_publish_gen(root, seq, g); /* the gen moved with it, so any result computed on the old file reruns */
     dbs_checkpoint();
@@ -527,7 +541,7 @@ static void dbs_checkpoint(void) {
     dbs_fsync(); dbs_super(dbsf.fd, dbs->seq, at, dbs->nsuper + 1, dbs->live); dbs_fsync(); dbs->nsuper++;
     if (dbs->acct) { dbs_retire(begin); dbs->ck_root = ro; dbs->ck_begin = begin; dbs->ck_bytes = l.end - begin; }
     dbs_usage();
-    dbs->ckpt_off = at; dbs->since = 0; dbs->ckpts++; __atomic_store_n(&dbs->written, dbs->seq, __ATOMIC_RELEASE); __atomic_store_n(&dbs->durable, dbs->seq, __ATOMIC_RELEASE);
+    dbs->ckpt_off = at; dbs->since = dbs->nsince = 0; dbs->ckpts++; __atomic_store_n(&dbs->written, dbs->seq, __ATOMIC_RELEASE); __atomic_store_n(&dbs->durable, dbs->seq, __ATOMIC_RELEASE);
     dbs_publish(ro ? (i64)(dbsf.map + ro) : 0, dbs->seq);
 }
 /* the write set of a commit, straight into the record: db_diff's walk (shared subtrees skipped), emitting
@@ -542,12 +556,12 @@ static int dbs_walk(i64 a, i64 bb, int (*f)(void *, i64, i64), void *ctx) {
         int fx = it_fresh(&x), fy = it_fresh(&y), skip = 0;
         for (int p = fx; p < x.h && !skip; p++) for (int q = fy; q < y.h; q++) if (x.n[p] == y.n[q]) { it_pop(&x, p); it_pop(&y, q); skip = 1; break; }
         if (skip) continue;
-        DN *lx = x.n[x.h - 1], *ly = y.n[y.h - 1]; int ix = x.i[x.h - 1], iy = y.i[y.h - 1], c = kcmp(DK(lx, ix), DK(ly, iy));
-        if (c < 0) { DBS_V(DK(lx, ix), 0); it_next(&x); }
-        else if (c > 0) { DBS_V(DK(ly, iy), DV(ly, iy)); it_next(&y); }
-        else { if (!blob_eq(DV(lx, ix), DV(ly, iy))) DBS_V(DK(ly, iy), DV(ly, iy)); it_next(&x); it_next(&y); } }
-    for (; x.h; it_next(&x)) DBS_V(DK(x.n[x.h - 1], x.i[x.h - 1]), 0);
-    for (; y.h; it_next(&y)) DBS_V(DK(y.n[y.h - 1], y.i[y.h - 1]), DV(y.n[y.h - 1], y.i[y.h - 1]));
+        DN *lx = x.n[x.h - 1], *ly = y.n[y.h - 1]; int ix = x.i[x.h - 1], iy = y.i[y.h - 1]; i64 kx = dk(lx, ix), ky = dk(ly, iy); int c = kcmp(kx, ky);
+        if (c < 0) { DBS_V(kx, 0); it_next(&x); }
+        else if (c > 0) { DBS_V(ky, dv(ly, iy)); it_next(&y); }
+        else { i64 vy = dv(ly, iy); if (!blob_eq(dv(lx, ix), vy)) DBS_V(ky, vy); it_next(&x); it_next(&y); } }
+    for (; x.h; it_next(&x)) DBS_V(dk(x.n[x.h - 1], x.i[x.h - 1]), 0);
+    for (; y.h; it_next(&y)) DBS_V(dk(y.n[y.h - 1], y.i[y.h - 1]), dv(y.n[y.h - 1], y.i[y.h - 1]));
 #undef DBS_V
     return n;
 }
@@ -590,16 +604,19 @@ static u64 dbs_commit_ws(i64 start, i64 nd, DbWs *w) { /* start: current; nd: st
     if (nd == start || !w->n) return 0; u64 seq = dbs->seq + 1;
     if (dbs_file) {
         Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
-        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n;
+        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n; dbs->nsince++;
     }
     dbs_publish(db_keep(nd), seq); dbs->commits++;
     __atomic_store_n(&dbs->written, seq, __ATOMIC_RELEASE);
-    if (dbs_file && (dbs->since > dbs_ckpt_bytes || hs->used > dbs_ckpt_heap)) { dbs_checkpoint();
+    if (dbs_file && (dbs->since > dbs_ckpt_bytes || dbs->nsince > dbs_ckpt_commits || hs->used > dbs_ckpt_heap)) { /* commits bound recovery's replay: about 20 us each with a warm cache, 75 us cold, at 1M users */ dbs_checkpoint();
         if (dbs->cstate == 1 && dbs->c_pid > 0 && kill(dbs->c_pid, 0) && errno == ESRCH) { char p[4200]; dbs_path(p, sizeof p, "data.new"); unlink(p);
             if (dbs->verbose) fprintf(stderr, "pure db: the compaction child %lld died; starting over\n", (long long)dbs->c_pid); dbs->c_pid = 0; dbs->cstate = 0; }
         if (!dbs->cstate && dbs->drop_gen == dbs->gen && (dbs->used > dbs_compact_ratio * dbs->live + dbs_compact_min || dbs->end > (dbs->fsh && dbs_nsegs(dbs->fsh) << dbs->fsh < dbs_slotn ? dbs_nsegs(dbs->fsh) << dbs->fsh : dbs_slotn) / 2)) dbs_compact_start(); }
     return seq;
 }
+/* a clean stop (SIGTERM, SIGINT): checkpoint what the log holds after the newest checkpoint, so the next start
+ * replays nothing.  Under the commit lock, from the event loop (never from the handler: the lock may be held). */
+static void dbs_shutdown(void) { if (!dbs || !dbs_file) return; dbs_lock(); if (dbs->nsince) dbs_checkpoint(); dbs_unlock(); }
 static DbWs dbs_ws1;
 static u64 dbs_commit(i64 start, i64 nd) { dbs_ws(&dbs_ws1, start, nd); return dbs_commit_ws(start, nd, &dbs_ws1); }
 /* wait until every commit up to need is on disk: whoever takes the sync lock first syncs for everyone
@@ -622,18 +639,26 @@ static void dbs_sync_bg(u64 need) {
     pthread_mutex_lock(&dbs->synclock);
     if (__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) < need) { u64 t = __atomic_load_n(&dbs->written, __ATOMIC_ACQUIRE), g = __atomic_load_n(&dbs->gen, __ATOMIC_ACQUIRE);
         if (dbs_sfd < 0 || g != dbs_sgen) { char p[4200]; dbs_path(p, sizeof p, "data"); int fd = open(p, O_RDWR); if (fd < 0) die("cannot reopen %s", p); if (dbs_sfd >= 0) close(dbs_sfd); dbs_sfd = fd; dbs_sgen = g; }
-        double t0 = now(); if (fdatasync(dbs_sfd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
+        double t0 = now(); if (os_datasync(dbs_sfd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; __atomic_store_n(&dbs->durable, t > need ? t : need, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&dbs->synclock);
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked
  * workers.  at_seq (0 = all) stops replay at that commit, read-only, for backups and point-in-time reads. */
-static void dbs_replay(DbRec *r, i64 *root, u64 *nops) { /* uses the arena above its current top only: a request may be live below it */
-    const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad; i64 x = *root; u64 mark = arena_ctl[0];
+/* replay applies a TXN record's writes to *x, a tree in the arena above mark (or *root itself), and folds it into
+ * the counted heap as *root every 4096 writes; dbs_fold folds the rest.  Recovery replays a run of records
+ * before folding, up to dbs_fold_at bytes of arena: folding after each commit copied every touched path into the heap once
+ * per commit (half of replay), and while one tree is being built nodes above mark change in place (db_mut_lo).
+ * Uses the arena above its current top only: a request may be live below it. */
+static void dbs_fold(i64 *x, i64 *root, u64 mark) { if (*x == *root) return; i64 kept = db_keep(*x); db_release(*root); arena_ctl[0] = mark; *root = *x = kept; }
+static u64 dbs_fold_at; /* recovery: arena bytes the replayed tree may use before it is folded (fewer, larger folds) */
+static void dbs_replay_ops(DbRec *r, i64 *x, i64 *root, u64 *nops, u64 mark) {
+    const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad; db_mut_lo = mark;
     while (p < e) { i64 k = (i64)p, kl = *(i64 *)p; p += (8 + kl + 7) & ~7UL; i64 vl = *(i64 *)p;
-        if (vl < 0) { x = db_del(x, k); p += 8; } else { x = db_put(x, k, (i64)p); p += (8 + vl + 7) & ~7UL; }
-        if (++*nops % 4096 == 0) { i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = x = kept; } }
-    i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = kept;
+        if (vl < 0) { *x = db_del(*x, k); p += 8; } else { *x = db_put(*x, k, (i64)p); p += (8 + vl + 7) & ~7UL; }
+        if (++*nops % 4096 == 0 && arena_ctl[0] - mark >= dbs_fold_at) dbs_fold(x, root, mark); }
+    db_mut_lo = 0;
 }
+static void dbs_replay(DbRec *r, i64 *root, u64 *nops) { u64 mark = arena_ctl[0]; i64 x = *root; dbs_replay_ops(r, &x, root, nops, mark); dbs_fold(&x, root, mark); }
 /* a TXN payload is [len][key] then [len][value] or a -1 tombstone, each padded to 8: checked before replay, because
  * a record whose hash checks may still be one this code wrote wrongly, and replay would read past it (make fuzz) */
 static int dbs_txn_ok(DbRec *r) {
@@ -642,6 +667,22 @@ static int dbs_txn_ok(DbRec *r) {
         if (e - p < 8) return 0; i64 vl = *(i64 *)p; if (vl < -1 || (vl >= 0 && (u64)vl > (u64)(e - p) - 8)) return 0; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; }
     return p == e;
 }
+/* recovery prefetch: replay is one thread descending the checkpoint's tree once per logged write, and on a cold page
+ * cache every descent waits on random reads of the file (about 100 us a commit at 1M users).  Threads walk the
+ * same records ahead of it, header checks only (the replay thread still checks every hash and drops what fails), and
+ * descend the checkpoint tree for each key, so the reads the replay will wait on are in flight together.  They only
+ * read the mapping: the result of recovery cannot depend on them. */
+enum { DBS_PFT = 16 };
+typedef struct { u8 *map; u64 off, size; i64 root; int i; volatile int *stop; } DbPf;
+static void *dbs_pf_main(void *a) { DbPf *f = a; u64 off = f->off; volatile i64 sink = 0;
+    for (u64 j = 0; !*f->stop && off + sizeof(DbRec) <= f->size; j++) { DbRec *r = (DbRec *)(f->map + off);
+        if (r->magic != DBS_RECM || r->kind < REC_TXN || r->kind > REC_NODES || r->len > f->size - off - sizeof *r || (r->len & 7)) break;
+        if (r->kind == REC_CKPT) break; /* replay restarts from that checkpoint's tree */
+        if (r->kind == REC_TXN && (int)(j % DBS_PFT) == f->i && dbs_txn_ok(r)) {
+            const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad;
+            while (p < e && !*f->stop) { i64 k = (i64)p, kl = *(i64 *)p; p += (8 + kl + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; sink += db_touch(f->root, k); } }
+        off += sizeof *r + r->len; }
+    (void)sink; return NULL; }
 static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, int quiet) {
     if (shared) { dbs = mmap(NULL, sizeof *dbs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dbs == MAP_FAILED) die("mmap db control");
         if (heap_base) die("database heap mapped before the store"); hs = &dbs->heap; heap_map(1); }
@@ -650,7 +691,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     pthread_mutex_init(&dbs->synclock, &a);
     pthread_mutex_init(&dbs->lock, &a); pthread_mutexattr_destroy(&a);
     for (int w = 0; w < DBS_MAXW; w++) dbs->pins[w] = ~0ULL;
-    const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
+    const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_CKPT_COMMITS"))) dbs_ckpt_commits = strtoull(e, 0, 10); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
     if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_COMPACT_RATIO"))) dbs_compact_ratio = atof(e);
     if ((e = getenv("PURE_DB_SEG_KB"))) { int k = 10; while (k < 29 && (1ULL << k) < (u64)(atof(e) * 1024)) k++; dbs_sh_new = k < 14 ? 14 : k; } /* new files only */
     if ((e = getenv("PURE_DB_CLEAN_RATIO"))) dbs_clean_ratio = atof(e);
@@ -687,21 +728,31 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     dbs->ck_begin = DBS_HDR; dbs->acct = writable && dbs->fsh && (ck ? dbs_load_table(dbsf.map, off, 0) : 1); /* no checkpoint yet: nothing live in the file */
     u64 nops = 0, nrec = 0;
     if (ck) { root = ck->aux ? (i64)(dbsf.map + ck->aux) : 0; seq = ck->seq; prev = ck->hash; dbs->ckpt_off = off; off += sizeof *ck + ck->len; }
-    arena_reset();
+    arena_reset(); double t0 = now(); u64 mark = arena_ctl[0]; i64 x = root; dbs_fold_at = 256UL << 20;
+    volatile int pf_stop = 0; DbPf pf[DBS_PFT]; pthread_t pft[DBS_PFT]; int npf = 0;
+    if (root && size - off > (1 << 20) && !getenv("PURE_DB_NO_PREFETCH")) { sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+        for (int i = 0; i < DBS_PFT; i++) { pf[i] = (DbPf){ dbsf.map, off, size, root, i, &pf_stop }; if (pthread_create(&pft[npf], 0, dbs_pf_main, &pf[i])) break; npf++; }
+        pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (DbRec *r; (r = dbs_rec(off, size, &prev)); off += sizeof *r + r->len) {
         if (at_seq && r->seq > at_seq) break;
-        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay(r, &root, &nops); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
-        else if (r->kind == REC_CKPT) { db_release(root); root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
+        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay_ops(r, &x, &root, &nops, mark); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; dbs->nsince++; }
+        else if (r->kind == REC_CKPT) { arena_ctl[0] = mark; db_release(root); x = root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = dbs->nsince = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
         if (dbs->acct) dbs_spans(dbs_segt, dbs->fsh, off, sizeof *r + r->len);
         prev = r->hash; }
+    u64 top = arena_ctl[0]; dbs_fold(&x, &root, mark); dbs_fold_at = 0; pf_stop = 1; for (int i = 0; i < npf; i++) pthread_join(pft[i], 0);
+    { u64 a = (mark + 4095) & ~4095UL; if (top > a) madvise((void *)a, top - a, MADV_DONTNEED); } /* forked workers need not inherit it */
     if (off < size && !at_seq) { u64 z = off; while (z < size && z < off + 4096 && !dbsf.map[z]) z++; if (z == off + 4096) z = size; /* zeros: the preallocated tail, not a torn commit (garbage further on is harmless: it cannot continue the chain) */
         if (!quiet && z < size) fprintf(stderr, "%s: dropped %llu bytes of an incomplete commit after commit %llu\n", path, (unsigned long long)(size - off), (unsigned long long)seq);
         if (writable && z < size) { if (ftruncate(dbsf.fd, off) || os_datasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
     dbs->alloc = size; /* the zeros past end stay: appends overwrite them */
     dbs->verbose = !quiet;
-    if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops);
+    if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint in %.2f s\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops, now() - t0);
     dbs->end = off; dbs->prev = prev; dbs->root = root; dbs->seq = dbs->written = dbs->durable = seq; dbsf.end = off;
     if (dbs->acct) for (u64 s = 0; s < dbs->ck_begin >> dbs->fsh; s++) if (!(dbs_segt[s] & DBS_LIVE)) dbs_sst[s] = 1; /* dead: punched after the next checkpoint (again, if they were) */
     dbs_usage();
+    /* a long replay is checkpointed now, before any worker serves: otherwise the first commit would write it under
+     * the commit lock while every other writer waits (1M users: about 50,000 commits' worth, a 9 ms p99 for seconds) */
+    if (writable && !at_seq && dbs->nsince >= 1000) { double t1 = now(); dbs_checkpoint(); root = dbs->root;
+        if (!quiet) fprintf(stderr, "%s: checkpointed the replayed commits in %.2f s\n", path, now() - t1); }
     return root;
 }

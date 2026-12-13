@@ -49,14 +49,14 @@ On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /u
 | Claim | Result |
 |---|---|
 | `app-session-roundtrip`: a stored session names its user until it expires, then nobody | proved for every length, 1.8 s (own solver; was bounded over the `token` table) |
-| `bounded-app-logout-ends-session` (for `now >= 0`) | bounded, 11 s |
-| `app-sessions-independent`: storing one session never changes what another token resolves to | proved over raw keys; dropped with the move to tables (it needs `token.valid`'s invariants as hypotheses), checked by the `app-logout` test |
+| `app-logout-ends-session`: after logout the token has no session (assuming the `token` index is consistent at that hash, `token.by-hash.sound`) | proved for every length, 7.5 s |
+| `app-sessions-independent`: storing one session never adds or removes another token's session (assuming `token.fresh`) | proved, 4.4 s; that the other session's row reads back unchanged is still open (too large for the own solver), checked by the `app-logout` test |
 | generated per table (`docs/tables.md`): `T.save-has`, `T.save-finds-IX`, `T.del-removes`, `T.save-stays-inside`, `T.del-stays-inside`, `T.codec-F` | proved for every database and length; `user`'s later string fields' codec claims are bounded |
 | `app-gate-private`: a private route with no session is answered 401 | proved, 1 ms |
 | `app-only-gets-are-public`: no non-GET request except signup, login, join and signin reaches a public handler (the whole router), a `summary` of `classify` | proved, 0.65 s (was about 10.5 s) |
 | `app-private-routes-need-a-session`: a summary of `respond`: every private route without a live session answers 401, whatever the session check decided | proved, 28 ms |
 | `app-private-needs-credentials`: through `handle`, a private route with no bearer token and no cookie answers 400, 401 or 403 | proved, 1.3 s |
-| `app-no-5xx`: no request makes `handle` answer 5xx, except `direct-upload`'s 500 when storage refuses the upload it just made (not yet decidable) | proved, 2.8 s |
+| `app-no-5xx`: no request makes `handle` answer 5xx (`direct-upload`'s 500 is ruled out by `storage-direct-readable` in `framework/storage.pure`) | proved, 0.7 s |
 | `app-profile-ignores-email`: the public profile's status, length and every byte are the same whatever email is written | proved, 18 ms |
 | `app-*-status`: one status summary per handler (all but `delete-post`, whose writes `bounded-app-delete-others-noop` reads), then `run-pub`, `run-priv`; `app-param-opaque` makes request parameters opaque | proved, 2 ms to 1.9 s each |
 | `app-files-private`: a private file is decided readable for its owner only | proved, 3 ms |
@@ -91,6 +91,8 @@ Ranked by how much they cost an agent writing an app like this one, cost being w
 
 ## Rails parity: what a typical Rails app relies on
 
+For the gaps specific to hosting Crux, Nat's production Rails app, see `docs/crux-gaps.md`.
+
 Status: **done** (usable now), **partial** (possible but missing pieces an app needs), **missing**. Rank orders the missing and partial items by how soon a typical app needs them and how much else depends on them. Start threads in rank order.
 
 | Rank | Rails feature | Pure today | Status | What is needed |
@@ -106,7 +108,7 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 | 9 | Logging, request IDs, error reporting | server prints nothing per request; handlers cannot log | missing | Structured access log by the runtime (route, status, µs, db commit seq); handlers return log lines as a response field, so they stay pure; trap reports with the request |
 | 10 | Mailers (ActionMailer) | `framework/mailer.pure`: mail through a job and the Gmail contract, enqueued in the same transaction, at most once (proved), retried only when certainly not sent; the feed app sends a welcome mail per signup | done (first cut) | HTML and multipart mail via `framework/html.pure`; an SMTP or SES contract; previews |
 | 11 | File uploads and storage (ActiveStorage) | bodies over 1 MiB spooled to disk by the host (never in memory), blob references outside the B+tree, `framework/multipart.pure`, `framework/storage.pure`: files in S3 by background job, direct uploads through presigned PUTs, owner-only access (proved), signed expiring links, type sniffing and image size, attachments; the feed app has avatars and private files (`docs/storage.md`) | done (first cut) | Variants (thumbnails); S3 multipart upload for objects over a few hundred MB (the PUT reads the blob into memory); other services; purging unattached files |
-| 12 | Time zones, dates, i18n | `now` in ms only | missing | Calendar and time-zone library in Pure (tz data as a fixture), date formatting, translation tables as data |
+| 12 | Time zones, dates, i18n | `lib/time.pure` (calendar, durations, calendar steps, strftime, ISO 8601 and HTTP-date parsing), `lib/tz.pure` over tzdata 2026e pinned in the repo as data (`lib/tzdata.pure`, generated by `tools/tzgen.py`; 496 zones, POSIX rules after the last transition, gaps and overlaps resolved as Rails does) (`docs/time.md`); `framework/i18n.pure`: catalogs as a sum of keys with one function per locale (a missing key does not compile), `%N` templates interpolated through `html`, CLDR plural rules, `Accept-Language`/param/cookie locale, localized dates, numbers and time in words for 7 locales (`docs/i18n.md`); the feed's pages are English and French, posts show on the viewer's clock, JSON has ISO 8601 `created_at` | done (first cut) | Rails' friendly zone names, fractional plurals, currency formats, a locale on pushed fragments |
 | 13 | Caching (fragment, low-level, HTTP) | `(cached NAME F)`: `pure serve` caches F by the bytes of its (int and bytes, never db) arguments, so a hit is exactly the call and nothing is ever invalidated (`docs/caching.md`); `http.fresh`: ETag from a hash of the body, 304 when it matches; the feed caches post JSON and HTML fragments (2.8x on a post listing) | done (first cut) | Whole GET handlers cached by read set and commit (needs recent write sets in shared memory), a cache shared across workers, cache-control helpers |
 | 14 | WebSockets / ActionCable, SSE | connection `state`, `topics`, `notify` and `--push` in the host; `framework/websocket.pure` (RFC 6455 in Pure) and `framework/live.pure` (channels, subscriptions with cursors, session re-checked on every push); the feed pushes each new post to followers' sockets as it commits, and the page prepends it (`docs/live.md`) | done (first cut) | Server heartbeats (a per-connection timer hook), an SSE helper, fragmented and binary messages, pub/sub across several servers |
 | 15 | Asset pipeline, JS, CSS (Propshaft, importmap) | none | missing | Static file serving with content-hashed names; precompiled assets embedded at build time |

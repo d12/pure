@@ -269,8 +269,8 @@ static void mont_mul(const Mont *m, u32 *r, const u32 *a, const u32 *b) { /* r =
         u32 q = t[0] * m->n0; c = ((u64)t[0] + (u64)q * m->n[0]) >> 32;
         for (int j = 1; j < k; j++) { c += (u64)t[j] + (u64)q * m->n[j]; t[j - 1] = (u32)c; c >>= 32; }
         c += t[k]; t[k - 1] = (u32)c; t[k] = t[k + 1] + (u32)(c >> 32); }
-    if (t[k] || bn_cmp(t, m->n, k) >= 0) bn_sub(t, t, m->n, k);
-    memcpy(r, t, k * 4);
+    u32 s[BN + 2], bw = bn_sub(s, t, m->n, k), mk = 0 - ((t[k] != 0) | (bw ^ 1)); /* masked, so a private exponent (RSA signing) leaks nothing here */
+    for (int i = 0; i < k; i++) r[i] = (t[i] & ~mk) | (s[i] & mk);
 }
 static int mont_init(Mont *m, const u8 *n, size_t nn) { /* n odd, big-endian; 0 if unusable */
     while (nn && !*n) { n++; nn--; } if (!nn || nn > 4 * (BN - 2) || !(n[nn - 1] & 1)) return 0;
@@ -314,6 +314,14 @@ static int rsa_pss_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int hl
     u8 h2[64]; hash_n(hl, mp, 8 + hl + sl, h2); return !memcmp(h2, H, hl);
 }
 
+/* ---- DER (X.509 in src/tls.c, private keys below) */
+typedef struct { const u8 *p; size_t n; } Der;
+static int der_next(Der *in, int *tag, Der *v) { /* one TLV from the front of in; 0 if malformed */
+    if (in->n < 2) return 0; *tag = in->p[0]; size_t l = in->p[1], h = 2;
+    if (l & 0x80) { int k = l & 0x7f; if (k < 1 || k > 3 || in->n < 2 + (size_t)k) return 0; l = 0; for (int i = 0; i < k; i++) l = l << 8 | in->p[2 + i]; h += k; }
+    if (in->n - h < l) return 0; v->p = in->p + h; v->n = l; in->p += h + l; in->n -= h + l; return 1;
+}
+static int der_want(Der *in, int tag, Der *v) { int t; return der_next(in, &t, v) && t == tag; }
 /* ---- ECDSA verification on P-256 and P-384: Jacobian coordinates (a = -3) over the Montgomery field */
 typedef struct { int bytes; const char *p, *n, *gx, *gy; } Curve;
 static const Curve curves[2] = {
@@ -324,6 +332,19 @@ static const Curve curves[2] = {
       "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
       "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f" } };
 static void unhex(u8 *o, const char *h, size_t n) { for (size_t i = 0; i < n; i++) { int a = h[2 * i], b = h[2 * i + 1]; o[i] = (a <= '9' ? a - '0' : a - 'a' + 10) << 4 | (b <= '9' ? b - '0' : b - 'a' + 10); } }
+static int oid_is(Der o, const char *hex) { size_t n = strlen(hex) / 2; u8 b[32]; unhex(b, hex, n); return o.n == n && !memcmp(o.p, b, n); }
+#define OID_RSA      "2a864886f70d010101"
+#define OID_RSA256   "2a864886f70d01010b"
+#define OID_RSA384   "2a864886f70d01010c"
+#define OID_RSA512   "2a864886f70d01010d"
+#define OID_RSAPSS   "2a864886f70d01010a"
+#define OID_EC       "2a8648ce3d0201"
+#define OID_ECDSA256 "2a8648ce3d040302"
+#define OID_ECDSA384 "2a8648ce3d040303"
+#define OID_P256     "2a8648ce3d030107"
+#define OID_P384     "2b81040022"
+#define OID_SAN      "551d11"
+#define OID_BASIC    "551d13"
 typedef struct { u32 x[BN], y[BN], z[BN]; int inf; } Pt;
 static const Mont *ec_m; static int ec_k;
 static void fadd(u32 *r, const u32 *a, const u32 *b) { if (bn_add(r, a, b, ec_k) || bn_cmp(r, ec_m->n, ec_k) >= 0) bn_sub(r, r, ec_m->n, ec_k); }
@@ -368,4 +389,158 @@ static int ecdsa_verify(int cv, const u8 *pub, size_t pn, const u8 *hash, size_t
     fmul(zi, A.z, A.z); mont_pow(&mp, zi, zi, p2, B); fmul(x, A.x, zi); mont_mul(&mp, x, x, o); /* affine x, plain */
     if (bn_cmp(x, mn.n, k) >= 0) bn_sub(x, x, mn.n, k);
     return !bn_cmp(x, r, k);
+}
+
+/* ---- P-256 with secrets: key pairs, ECDH (RFC 8291 Web Push, any ECDH-ES) and deterministic ECDSA (RFC 6979; ES256
+ * for VAPID and Sign in with Apple).  Separate from the verifier above because these touch private scalars, so every
+ * step is constant time: 4 x 64-bit Montgomery limbs whose reductions select with masks, the complete projective
+ * formulas of Renes, Costello and Batina (2016, algorithm 4, a = -3) so no input takes a different path (the identity
+ * and doubling included), and a fixed 4-bit window whose table entry is read by scanning all 16 under a mask.
+ * Field inverses are Fermat powers by public exponents.  Checked against RFC 6979 A.2.5, NIST CAVS ECC CDH and
+ * RFC 8291's example (make tls-check). */
+typedef struct { u64 m[4], n0, rr[4], one[4]; } M4;
+static M4 p256p, p256n; static u64 p256b[4], p256gx[4], p256gy[4]; static int p256_ready;
+static u64 m4_sub_raw(u64 *r, const u64 *a, const u64 *b) { u128 c = 0; u64 bw = 0; for (int i = 0; i < 4; i++) { c = (u128)a[i] - b[i] - bw; r[i] = (u64)c; bw = (u64)(c >> 64) & 1; } return bw; }
+static void m4_sel(u64 *r, const u64 *a, u64 mask) { for (int i = 0; i < 4; i++) r[i] = (r[i] & ~mask) | (a[i] & mask); }
+static void m4_add(const M4 *M, u64 *r, const u64 *a, const u64 *b) {
+    u64 s[4], t[4]; u128 c = 0; for (int i = 0; i < 4; i++) { c += (u128)a[i] + b[i]; s[i] = (u64)c; c >>= 64; }
+    u64 bw = m4_sub_raw(t, s, M->m); m4_sel(s, t, 0 - ((u64)c | (bw ^ 1))); memcpy(r, s, 32);
+}
+static void m4_sub(const M4 *M, u64 *r, const u64 *a, const u64 *b) {
+    u64 d[4], t[4]; u64 bw = m4_sub_raw(d, a, b), mk = 0 - bw; for (int i = 0; i < 4; i++) t[i] = M->m[i] & mk;
+    u128 c = 0; for (int i = 0; i < 4; i++) { c += (u128)d[i] + t[i]; r[i] = (u64)c; c >>= 64; }
+}
+static void m4_mul(const M4 *M, u64 *r, const u64 *a, const u64 *b) { /* a b R^-1 mod m, CIOS; inputs below m */
+    u64 t[6] = { 0 };
+    for (int i = 0; i < 4; i++) { u128 c = 0;
+        for (int j = 0; j < 4; j++) { c += (u128)t[j] + (u128)a[j] * b[i]; t[j] = (u64)c; c >>= 64; }
+        c += t[4]; t[4] = (u64)c; t[5] = (u64)(c >> 64);
+        u64 q = t[0] * M->n0; c = ((u128)t[0] + (u128)q * M->m[0]) >> 64;
+        for (int j = 1; j < 4; j++) { c += (u128)t[j] + (u128)q * M->m[j]; t[j - 1] = (u64)c; c >>= 64; }
+        c += t[4]; t[3] = (u64)c; t[4] = t[5] + (u64)(c >> 64); }
+    u64 s[4]; u64 bw = m4_sub_raw(s, t, M->m); m4_sel(t, s, 0 - (t[4] | (bw ^ 1))); memcpy(r, t, 32);
+}
+static void m4_pow(const M4 *M, u64 *r, const u64 *a, const u64 *e) { /* a^e (Montgomery form); e is public */
+    u64 x[4]; memcpy(x, M->one, 32); for (int i = 255; i >= 0; i--) { m4_mul(M, x, x, x); if (e[i / 64] >> (i % 64) & 1) m4_mul(M, x, x, a); } memcpy(r, x, 32);
+}
+static void m4_inv(const M4 *M, u64 *r, const u64 *a) { u64 e[4], two[4] = { 2 }; m4_sub_raw(e, M->m, two); m4_pow(M, r, a, e); }
+static void m4_from_be(u64 *r, const u8 *p) { for (int i = 0; i < 4; i++) r[i] = be64(p + 24 - 8 * i); }
+static void m4_to_be(u8 *p, const u64 *a) { for (int i = 0; i < 4; i++) wbe64(p + 24 - 8 * i, a[i]); }
+static int m4_lt(const u64 *a, const u64 *m) { u64 t[4]; return (int)m4_sub_raw(t, a, m); }
+static void m4_to(const M4 *M, u64 *r, const u64 *a) { m4_mul(M, r, a, M->rr); }
+static void m4_out(const M4 *M, u64 *r, const u64 *a) { u64 o[4] = { 1 }; m4_mul(M, r, a, o); }
+static void m4_init(M4 *M, const char *hex) {
+    u8 b[32]; unhex(b, hex, 32); m4_from_be(M->m, b); u64 x = 1; for (int i = 0; i < 6; i++) x *= 2 - M->m[0] * x; M->n0 = 0 - x;
+    u64 r[4] = { 1 }; for (int i = 0; i < 512; i++) { u64 t[4]; u64 top = r[3] >> 63; for (int j = 3; j > 0; j--) r[j] = r[j] << 1 | r[j - 1] >> 63; r[0] <<= 1; /* R^2 by doubling */
+        u64 bw = m4_sub_raw(t, r, M->m); if (top | (bw ^ 1)) memcpy(r, t, 32); }
+    memcpy(M->rr, r, 32); u64 o[4] = { 1 }; m4_to(M, M->one, o);
+}
+static void p256_init(void) {
+    if (p256_ready) return; m4_init(&p256p, curves[0].p); m4_init(&p256n, curves[0].n); u8 b[32]; u64 t[4];
+    unhex(b, "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 32); m4_from_be(t, b); m4_to(&p256p, p256b, t);
+    unhex(b, curves[0].gx, 32); m4_from_be(t, b); m4_to(&p256p, p256gx, t); unhex(b, curves[0].gy, 32); m4_from_be(t, b); m4_to(&p256p, p256gy, t); p256_ready = 1;
+}
+typedef struct { u64 x[4], y[4], z[4]; } P3; /* projective (X:Y:Z), Montgomery form; the identity is (0:1:0) */
+static void p3_add(P3 *r, const P3 *p, const P3 *q) { /* complete: any p, q, equal or the identity */
+    const M4 *M = &p256p; u64 t0[4], t1[4], t2[4], t3[4], t4[4], x3[4], y3[4], z3[4];
+#define MUL(r, a, b) m4_mul(M, r, a, b)
+#define ADD(r, a, b) m4_add(M, r, a, b)
+#define SUB(r, a, b) m4_sub(M, r, a, b)
+    MUL(t0, p->x, q->x); MUL(t1, p->y, q->y); MUL(t2, p->z, q->z); ADD(t3, p->x, p->y); ADD(t4, q->x, q->y); MUL(t3, t3, t4);
+    ADD(t4, t0, t1); SUB(t3, t3, t4); ADD(t4, p->y, p->z); ADD(x3, q->y, q->z); MUL(t4, t4, x3); ADD(x3, t1, t2); SUB(t4, t4, x3);
+    ADD(x3, p->x, p->z); ADD(y3, q->x, q->z); MUL(x3, x3, y3); ADD(y3, t0, t2); SUB(y3, x3, y3); MUL(z3, p256b, t2); SUB(x3, y3, z3);
+    ADD(z3, x3, x3); ADD(x3, x3, z3); SUB(z3, t1, x3); ADD(x3, t1, x3); MUL(y3, p256b, y3); ADD(t1, t2, t2); ADD(t2, t1, t2);
+    SUB(y3, y3, t2); SUB(y3, y3, t0); ADD(t1, y3, y3); ADD(y3, t1, y3); ADD(t1, t0, t0); ADD(t0, t1, t0); SUB(t0, t0, t2);
+    MUL(t1, t4, y3); MUL(t2, t0, y3); MUL(y3, x3, z3); ADD(y3, y3, t2); MUL(x3, t3, x3); SUB(x3, x3, t1); MUL(z3, t4, z3); MUL(t1, t3, t0); ADD(z3, z3, t1);
+#undef MUL
+#undef ADD
+#undef SUB
+    memcpy(r->x, x3, 32); memcpy(r->y, y3, 32); memcpy(r->z, z3, 32);
+}
+static void p3_mul(P3 *r, const P3 *p, const u64 *k) { /* k p, k a plain scalar below 2^256, in constant time */
+    P3 T[16]; memset(&T[0], 0, sizeof T[0]); memcpy(T[0].y, p256p.one, 32); T[1] = *p; for (int i = 2; i < 16; i++) p3_add(&T[i], &T[i - 1], p);
+    P3 a = T[0];
+    for (int w = 63; w >= 0; w--) { for (int d = 0; d < 4; d++) p3_add(&a, &a, &a);
+        u64 nib = k[w / 16] >> (4 * (w % 16)) & 15; P3 s; memset(&s, 0, sizeof s);
+        for (int i = 0; i < 16; i++) { u64 mk = 0 - (u64)(((nib ^ (u64)i) - 1) >> 63); m4_sel(s.x, T[i].x, mk); m4_sel(s.y, T[i].y, mk); m4_sel(s.z, T[i].z, mk); }
+        p3_add(&a, &a, &s); }
+    *r = a; memset(T, 0, sizeof T);
+}
+static int p3_affine(const P3 *p, u8 *x, u8 *y) { /* 0 for the identity */
+    u64 zi[4], t[4], z = 0; for (int i = 0; i < 4; i++) z |= p->z[i]; if (!z) return 0;
+    m4_inv(&p256p, zi, p->z); m4_mul(&p256p, t, p->x, zi); m4_out(&p256p, t, t); m4_to_be(x, t);
+    if (y) { m4_mul(&p256p, t, p->y, zi); m4_out(&p256p, t, t); m4_to_be(y, t); } return 1;
+}
+static int p3_load(P3 *r, const u8 *pub, size_t n) { /* uncompressed 04 X Y, checked to be on the curve (cofactor 1: that is enough) */
+    if (n != 65 || pub[0] != 4) return 0; u64 x[4], y[4]; m4_from_be(x, pub + 1); m4_from_be(y, pub + 33); if (!m4_lt(x, p256p.m) || !m4_lt(y, p256p.m)) return 0;
+    m4_to(&p256p, r->x, x); m4_to(&p256p, r->y, y); memcpy(r->z, p256p.one, 32);
+    u64 l[4], rt[4], t[4]; m4_mul(&p256p, l, r->y, r->y); m4_mul(&p256p, rt, r->x, r->x); m4_mul(&p256p, rt, rt, r->x); /* y^2 = x^3 - 3x + b */
+    m4_add(&p256p, t, r->x, r->x); m4_add(&p256p, t, t, r->x); m4_sub(&p256p, rt, rt, t); m4_add(&p256p, rt, rt, p256b); return !memcmp(l, rt, 32);
+}
+static int p256_scalar_ok(const u8 *d) { p256_init(); u64 k[4], z = 0; m4_from_be(k, d); for (int i = 0; i < 4; i++) z |= k[i]; return z && m4_lt(k, p256n.m); } /* 1 <= d < n */
+static int p256_pub(const u8 *d, u8 *pub) { /* 65 bytes 04 X Y for private scalar d (32 bytes, big-endian) */
+    p256_init(); if (!p256_scalar_ok(d)) return 0; P3 G, Q; memcpy(G.x, p256gx, 32); memcpy(G.y, p256gy, 32); memcpy(G.z, p256p.one, 32);
+    u64 k[4]; m4_from_be(k, d); p3_mul(&Q, &G, k); pub[0] = 4; int ok = p3_affine(&Q, pub + 1, pub + 33); memset(k, 0, 32); return ok;
+}
+static int p256_ecdh(const u8 *d, const u8 *peer, size_t pn, u8 *shared) { /* the x coordinate of d * peer; 0 if peer is not a point of the curve */
+    p256_init(); P3 Q, S; if (!p256_scalar_ok(d) || !p3_load(&Q, peer, pn)) return 0; u64 k[4]; m4_from_be(k, d); p3_mul(&S, &Q, k); memset(k, 0, 32);
+    return p3_affine(&S, shared, 0);
+}
+/* ES256: r || s (64 bytes, the JOSE form) over SHA-256(msg), with k from RFC 6979 so equal inputs sign equally and no
+ * entropy is needed: the signature is a function of the key and the message, which keeps (sign ...) a pure function. */
+static int p256_sign(const u8 *d, const u8 *msg, size_t mn, u8 *sig) {
+    p256_init(); if (!p256_scalar_ok(d)) return 0; u8 h[32], V[32], K[32], buf[32 + 1 + 64], T[32]; sha256(msg, mn, h);
+    u64 e[4], t[4]; m4_from_be(e, h); if (!m4_sub_raw(t, e, p256n.m)) memcpy(e, t, 32); u8 h2[32]; m4_to_be(h2, e); /* bits2octets: h mod n */
+    memset(V, 1, 32); memset(K, 0, 32);
+    for (int round = 0; round < 2; round++) { memcpy(buf, V, 32); buf[32] = round; memcpy(buf + 33, d, 32); memcpy(buf + 65, h2, 32); hmac256(K, 32, buf, 97, K); hmac256(K, 32, V, 32, V); }
+    for (;;) { hmac256(K, 32, V, 32, V); memcpy(T, V, 32);
+        if (p256_scalar_ok(T)) { u64 k[4], x[4], dm[4], em[4], rm[4], ki[4], s[4]; u8 rx[32]; P3 G, R;
+            memcpy(G.x, p256gx, 32); memcpy(G.y, p256gy, 32); memcpy(G.z, p256p.one, 32); m4_from_be(k, T); p3_mul(&R, &G, k); p3_affine(&R, rx, 0);
+            m4_from_be(x, rx); if (!m4_sub_raw(t, x, p256n.m)) memcpy(x, t, 32); /* r = x mod n */
+            u64 z = x[0] | x[1] | x[2] | x[3];
+            if (z) { m4_to(&p256n, rm, x); m4_from_be(dm, d); m4_to(&p256n, dm, dm); m4_to(&p256n, em, e); m4_to(&p256n, ki, k); m4_inv(&p256n, ki, ki);
+                m4_mul(&p256n, s, rm, dm); m4_add(&p256n, s, s, em); m4_mul(&p256n, s, s, ki); m4_out(&p256n, s, s); memset(k, 0, 32); memset(dm, 0, 32); memset(ki, 0, 32);
+                if (s[0] | s[1] | s[2] | s[3]) { m4_to_be(sig, x); m4_to_be(sig + 32, s); return 1; } } }
+        memcpy(buf, V, 32); buf[32] = 0; hmac256(K, 32, buf, 33, K); hmac256(K, 32, V, 32, V); }
+}
+/* RSASSA-PKCS1-v1_5 with SHA-256 (RS256: Google service-account tokens, for FCM).  em^d mod n with a ladder that
+ * multiplies on every bit and selects under a mask, over the masked Montgomery reduction above. */
+static int rsa_pkcs1_sign(const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *msg, size_t mn, u8 *sig, size_t *sn) {
+    while (nn && !*n) { n++; nn--; } Mont m; if (nn < 128 || !mont_init(&m, n, nn)) return 0;
+    u8 em[4 * BN], h[32]; size_t dil; const u8 *di = digest_info(32, &dil); sha256(msg, mn, h);
+    size_t ps = nn - 3 - dil - 32; em[0] = 0; em[1] = 1; memset(em + 2, 0xff, ps); em[2 + ps] = 0; memcpy(em + 3 + ps, di, dil); memcpy(em + 3 + ps + dil, h, 32);
+    u32 x[BN], a[BN], t[BN], o[BN] = { 1 }; bn_from(t, m.k, em, nn); mont_mul(&m, a, t, m.rr); memcpy(x, m.one, m.k * 4);
+    for (size_t i = 0; i < dn; i++) for (int b = 7; b >= 0; b--) { mont_mul(&m, x, x, x); mont_mul(&m, t, x, a); u32 mk = 0 - (u32)(d[i] >> b & 1); for (int j = 0; j < m.k; j++) x[j] = (x[j] & ~mk) | (t[j] & mk); }
+    mont_mul(&m, x, x, o); bn_to(sig, nn, x, m.k); *sn = nn; memset(x, 0, sizeof x); memset(t, 0, sizeof t); return 1;
+}
+/* ---- private keys from PEM: PKCS#8 "PRIVATE KEY" (RSA or EC P-256), SEC1 "EC PRIVATE KEY", PKCS#1 "RSA PRIVATE KEY";
+ * or a P-256 scalar as 32 raw bytes or 43 characters of base64url (how web-push tools print VAPID keys). */
+typedef struct { int kind; u8 ec[32]; u8 n[512], d[512]; size_t nn, dn; } PKey; /* kind 1 RSA, 2 EC P-256 */
+static size_t pem_b64(const char *s, size_t n, u8 *o, size_t on) { /* base64 or base64url, whitespace skipped */
+    size_t k = 0; u32 acc = 0; int bits = 0;
+    for (size_t i = 0; i < n; i++) { int c = s[i], v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+        if (v < 0) continue; acc = acc << 6 | v; bits += 6; if (bits >= 8) { bits -= 8; if (k == on) return 0; o[k++] = acc >> bits; } }
+    return k;
+}
+static int der_int(Der *in, Der *v) { if (!der_want(in, 2, v)) return 0; while (v->n > 1 && !v->p[0]) { v->p++; v->n--; } return 1; }
+static int pkey_rsa(Der s, PKey *k) { Der seq, v, e; if (!der_want(&s, 0x30, &seq) || !der_int(&seq, &v) || !der_int(&seq, &v) || v.n > 512) return 0; memcpy(k->n, v.p, v.n); k->nn = v.n;
+    if (!der_int(&seq, &e) || !der_int(&seq, &v) || v.n > 512) return 0; memcpy(k->d, v.p, v.n); k->dn = v.n; k->kind = 1; return k->nn >= 128; }
+static int pkey_ec(Der s, PKey *k) { Der seq, v; if (!der_want(&s, 0x30, &seq) || !der_int(&seq, &v) || !der_want(&seq, 4, &v) || v.n > 32) return 0;
+    memset(k->ec, 0, 32); memcpy(k->ec + 32 - v.n, v.p, v.n); k->kind = 2; return p256_scalar_ok(k->ec); }
+static int pkey_parse(const u8 *b, size_t n, PKey *k) { /* 1 if b holds a key */
+    memset(k, 0, sizeof *k); const char *s = (const char *)b, *beg = memmem(s, n, "-----BEGIN ", 11);
+    if (!beg) { size_t m = n; while (m && (s[m - 1] == '\n' || s[m - 1] == '\r' || s[m - 1] == ' ')) m--;
+        if (m == 32) { memcpy(k->ec, b, 32); k->kind = 2; return p256_scalar_ok(k->ec); }
+        if (m == 43 || m == 44) { u8 o[33]; if (pem_b64(s, m, o, 33) == 32) { memcpy(k->ec, o, 32); k->kind = 2; return p256_scalar_ok(k->ec); } }
+        return 0; }
+    const char *lab = beg + 11, *le = memmem(lab, n - (lab - s), "-----", 5); if (!le) return 0;
+    const char *end = memmem(le + 5, n - (le + 5 - s), "-----END", 8); if (!end) return 0;
+    u8 der[4096]; size_t dl = pem_b64(le + 5, end - le - 5, der, sizeof der); if (!dl) return 0; Der d = { der, dl }, seq, v, alg, oid, oct;
+    size_t ln = le - lab; int ok = 0;
+    if (ln == 14 && !memcmp(lab, "EC PRIVATE KEY", 14)) ok = pkey_ec(d, k);
+    else if (ln == 15 && !memcmp(lab, "RSA PRIVATE KEY", 15)) ok = pkey_rsa(d, k);
+    else if (ln == 11 && !memcmp(lab, "PRIVATE KEY", 11) && der_want(&d, 0x30, &seq) && der_int(&seq, &v) && der_want(&seq, 0x30, &alg) && der_want(&alg, 6, &oid) && der_want(&seq, 4, &oct)) {
+        if (oid_is(oid, OID_RSA)) ok = pkey_rsa(oct, k);
+        else if (oid_is(oid, OID_EC)) { Der cv; ok = der_want(&alg, 6, &cv) && oid_is(cv, OID_P256) && pkey_ec(oct, k); } }
+    memset(der, 0, sizeof der); return ok;
 }

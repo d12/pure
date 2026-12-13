@@ -16,12 +16,17 @@
 enum { EV_IN = 1, EV_OUTB = 2, EV_HUP = 8 };
 #if defined(__APPLE__)
 #include <sys/event.h>
+#include <mach/mach.h>
+kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t *, mach_vm_size_t, int); /* <mach/mach_vm.h>, absent from some SDK copies */
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
 #endif
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0 /* SIGPIPE is ignored by pure serve, and outgoing sockets set SO_NOSIGPIPE */
 #endif
+/* zero-filled RW pages at exactly a, failing (not moving, not replacing) if any page there is taken:
+ * mmap without MAP_FIXED treats the address as a hint, with it replaces what is there */
+static int os_map_fixed(u64 a, u64 n) { mach_vm_address_t x = a; return mach_vm_allocate(mach_task_self(), &x, n, VM_FLAGS_FIXED) == KERN_SUCCESS && x == a; }
 static int os_datasync(int fd) { return fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0; }
 static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
 static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
@@ -46,6 +51,11 @@ static void *ev_ptr(OsEvent *e) { return e->udata; }
 static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 #else
 #include <sys/epoll.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static int os_map_fixed(u64 a, u64 n) { void *p = mmap((void *)a, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == (void *)a) return 1; if (p != MAP_FAILED) munmap(p, n); return 0; } /* kernels before 4.17 take the flag as a hint */
 static int os_datasync(int fd) { return fdatasync(fd); }
 static int os_prealloc(int fd, u64 off, u64 len) { return fallocate(fd, 0, off, len); }
 static int os_punch(int fd, u64 off, u64 len) { return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len); }
@@ -65,4 +75,10 @@ static int ev_wait_ms(int q, OsEvent *e, int n, int ms) { return epoll_wait(q, e
 static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLLERR) ? EV_IN : 0) | (e->events & EPOLLOUT ? EV_OUTB : 0) | (e->events & (EPOLLHUP | EPOLLERR) ? EV_HUP : 0); }
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
+#endif
+/* pure serve --reload: has a file changed since it was last read?  (modification time in ns, size, inode) */
+#if defined(__APPLE__)
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
+#else
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
 #endif
