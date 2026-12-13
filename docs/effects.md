@@ -1,6 +1,6 @@
 # Outgoing calls through contracts
 
-Status: the core is implemented. The `contract` form is checked by the compiler. `pure serve` runs flow handlers and makes their HTTP calls, molding each response into the contract's outcome sum and logging nonconforming responses as Pure fixtures. Tests, selection and proofs need no new machinery. `examples/effects.pure` is a document service that keeps its files in a fake S3-like store (`examples/objstore.pure`), and `examples/effects.edits` walks through edits to it. Sections marked *designed* are not built yet.
+Status: the core is implemented, including non-blocking calls, keep-alive pools, an in-tree TLS 1.3 client and AWS SigV4 / OAuth 2 signing. The `contract` form is checked by the compiler. `pure serve` runs flow handlers and makes their HTTP calls, molding each response into the contract's outcome sum and logging nonconforming responses as Pure fixtures. Tests, selection and proofs need no new machinery. `examples/effects.pure` is a document service that keeps its files in a fake S3-like store (`examples/objstore.pure`), and `examples/effects.edits` walks through edits to it. Sections marked *designed* are not built yet.
 
 ## The problem
 
@@ -158,20 +158,36 @@ Two encoding limits surfaced. A call to a zero-argument function (`(max-attempts
 
 `src/http.c`, flow section. For each step, the runtime calls the step's production code. If the result is a contract variant, the runtime builds the HTTP/1.1 request from the request record (CR and LF in values are replaced, so a field cannot inject a header), connects with the timeout, sends, reads to EOF (`connection: close`), checks `content-length`, fills the raw record in the arena, calls the mold's code, logs a `nonconforming` result, and builds the next event. Everything is in the request's arena, so a flow allocates nothing that outlives the request, as before. A trap anywhere in a flow answers 500 and commits nothing.
 
-The call is blocking: while a flow waits on S3, its worker serves no one else. Measured on the sandbox Xeon (4 vCPUs, one worker each, `build/http_load PORT PATH 16 5`, everything on the same machine):
+### Non-blocking calls, connection pools and TLS
+
+Calls do not block (`src/client.c`). A flow that returns a call **parks**: the call's connection joins the worker's epoll loop and the worker serves other requests until the response arrives. The flow's state, request and outcome are values in its own slice of the arena (256 slices per worker), so parking copies nothing. A connection whose flow is parked holds its later pipelined requests until the flow answers, so responses stay in order; with all 256 slices in use a worker answers 503. Connections are kept alive and pooled per endpoint (idle ones are dropped after 4 s or when the server closes them). A pooled connection the server had already closed is replayed once on a fresh one for idempotent methods (GET, HEAD, PUT, DELETE), only when no response byte arrived; a POST on such a connection reports transport 3, because it may have been processed. Responses are framed by content-length, chunked encoding or EOF; 1xx interim responses are skipped. Timeouts are per call (`timeout-ms`): transport 1 if no request byte had been sent (still connecting or in the TLS handshake), else 2.
+
+`--endpoint NAME=https://HOST[:PORT]` makes the endpoint TLS (`NAME=HOST:PORT` and `http://` stay plain). The TLS 1.3 client is in-tree (`src/tls.c` over `src/crypto.c`), with no dependency, in keeping with the rest of the toolchain: SHA-256/384/512, HMAC, HKDF, AES-128-GCM in the hardware AES unit (AES-NI, or the Armv8 crypto extension that Graviton and M2 have) with GHASH by PCLMUL on x86 and constant-time integer multiplies elsewhere, X25519 key exchange, and certificate verification (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256 and P-384) to a PEM trust store (`--ca FILE`, else `$SSL_CERT_FILE`, else the system bundle), with the host name checked against subjectAltName and every certificate's validity against the clock. It speaks only TLS 1.3 with `TLS_AES_128_GCM_SHA256`, the suite every TLS 1.3 server must offer; S3 serves TLS 1.3 on every endpoint and Google APIs do too. Choosing this over vendoring BearSSL or linking OpenSSL: about 600 dense lines that one can audit end to end, nothing a server can negotiate down, and the engine does no I/O (bytes in, bytes out), so the same code drives the epoll client and the blocking one. `make tls-check` checks it against published vectors (FIPS 180, RFC 4231, RFC 5869, the GCM specification, RFC 7748, the S3 SigV4 example) and `tests/tls-interop.sh` against OpenSSL 3.5 servers with RSA-2048, RSA-4096, ECDSA P-256 and P-384 chains, and that it refuses a wrong host name, an untrusted root and an expired certificate. It also completes handshakes through the sandbox's egress proxy (a different TLS stack).
+
+Not supported: TLS 1.2-only servers, a server that insists on a key exchange group other than X25519 (a HelloRetryRequest fails the handshake as transport 1, since nothing was sent), client certificates, session resumption, revocation checks and name constraints.
+
+### Signing
+
+`--sign NAME=aws4:REGION:SERVICE` signs every call to endpoint NAME with AWS Signature Version 4 (`src/sign.c`), from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`. `--sign NAME=bearer:ENVVAR` sends a fixed bearer token, and `--sign NAME=oauth2:TOKEN_URL` refreshes an OAuth 2 access token (Google's is `https://oauth2.googleapis.com/token`) from `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` and `OAUTH_REFRESH_TOKEN`, a minute before it expires. The refresh is a blocking call, at most about once an hour per worker.
+
+This reverses the earlier plan to sign in Pure. A signature needs the secret key and the current time, and neither may become a value: a key that is a value can reach a response, a logged fixture or a test, and a clock that is a value breaks the rule that a test is a function of the code it ran. Credentials are deployment configuration, like addresses, so the same program and the same tests run against a fake and against AWS. The program writes the path and query percent-encoded, as on the wire; the signer signs the headers it sends.
+
+### Measurements
+
+Sandbox Xeon, one worker per server, `build/http_load PORT /docs/a.txt 16 4`, everything on the same machine:
 
 | path | req/s | p50 | p99 |
 |---|---:|---:|---:|
-| `GET /docs/a.txt` through the flow (one outgoing call, new TCP connection per call) | 10,900 | 1.31 ms | 3.45 ms |
-| the same object straight from `objstore.pure` | 66,200 | 0.22 ms | 0.48 ms |
-| `GET /nope` on the flow server (a flow that makes no call) | 68,600 | 0.21 ms | 0.46 ms |
+| `GET /docs/a.txt` through the flow (one call, pooled keep-alive connection) | 44,800 | 0.34 ms | 0.64 ms |
+| the same, before this change (blocking call, new connection each time) | 10,900 | 1.31 ms | 3.45 ms |
+| the same object straight from `objstore.pure` | 74,300 | 0.20 ms | 0.46 ms |
 
-So running a handler as a flow costs nothing measurable when it makes no call. The outgoing call costs a connection setup and a blocked worker. *Designed:* park the flow in the epoll loop while its call is in flight. The state is a value, so parking it is free. Add pooled keep-alive connections per endpoint, and TLS. Real S3 and Gmail need TLS and request signing. Signing is pure (HMAC over the request), so it belongs in a Pure library behind the contract, with only the key supplied as configuration.
+Eight concurrent calls to an object the stand-in answers after 2 s, through one worker with a 2,000 ms `timeout-ms`, all time out together at 2.00 s (504), and a request for another document made meanwhile is answered in 46 ms (a new TLS connection, since the pooled one is busy). `tls-check` measures AES-128-GCM at 590 MB/s and X25519 at 95 µs on the Xeon (46 MB/s and 430 µs under qemu ARM64, which emulates the crypto instructions). A handshake with RSA-2048 verification takes about 2 ms.
 
 ## Limits and next steps
 
-- **No TLS and no connection reuse**, and the call blocks its worker (above).
-- **Endpoints are IPv4 `HOST:PORT`.** The path is the request record's, so a base path prefix is the program's job.
+- **Endpoints are IPv4.** They are resolved at startup and again at most once a minute when a new connection is opened (a blocking lookup). The path is the request record's, so a base path prefix is the program's job.
+- **No instance-role credentials yet** (EC2 IMDS); AWS keys come from the environment.
 - **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable flows or flow-with-database yet** (designed above).
 - **Refuting claims over sum or record parameters with bytes fields** needs the own solver's array support, because Z3 answers `unknown` there.
 - **Only HTTP.** Other protocols (SMTP, a queue) would be the same shape: a request record, a raw record bound by field name, and a mold, with a different transport in the runtime.

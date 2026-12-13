@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
+.PHONY: all test prove check arm64 blake3-check tls-check db-check dbfile-check backup-check dbstore-check asan fuzz clean
 
 all: $(PURE)
 
@@ -48,6 +48,12 @@ blake3-check:
 
 clean:
 	rm -f build/pure build/pure-a64 build/blake3-check build/pure-asan build/fuzz
+
+# src/crypto.c, src/tls.c, src/sign.c against published vectors (SHA-2, HMAC, HKDF, AES-GCM, X25519, SigV4);
+# tests/tls-interop.sh runs the TLS 1.3 client against OpenSSL servers with RSA and ECDSA chains.
+tls-check:
+	@mkdir -p build
+	$(CC) -O2 -w -o build/tls-check tests/tls-check.c && build/tls-check && tests/tls-interop.sh
 
 # src/db.c on 1M keys: put/get/delete/range against a reference, with timings.
 db-check:

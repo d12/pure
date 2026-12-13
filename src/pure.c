@@ -98,5 +98,8 @@ static void print_val(FILE *f, i64 v, int ty) {
     fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }
 #include "session.c"
+#include "crypto.c"
+#include "tls.c"
+#include "sign.c"
 #include "http.c"
 #include "drivers.c"

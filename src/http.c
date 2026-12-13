@@ -16,7 +16,7 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <arpa/inet.h>
-typedef struct { int fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close; } Conn;
+typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close; struct Flow *flow; } Conn; /* kind 0; an outgoing connection (src/client.c) is 1 */
 static Def *srv_h, *srv_req, *srv_res;
 /* a handler (def h ((d db) (req R)) S ...) whose S has a db field is a transaction: the server passes
  * the committed database, and after the call commits S's db (docs/db.md).  A trap aborts it. */
@@ -49,10 +49,6 @@ static void respond_raw(Conn *c, int status, const char *body) {
  * again with (C st outcome). Code only ever sees outcomes, so tests pass outcomes as values and
  * proofs quantify over every variant; the runtime is the one place where bytes from outside become
  * a contract's outcome. A mold that answers `nonconforming` is logged as a ready-made Pure fixture. */
-#include <netdb.h>
-typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; struct sockaddr_in addr; } FlowK;
-static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16; static Def *fl_ev, *fl_nx;
-static char *fl_end[64]; static int fl_nend; static FILE *fl_vlog; static u64 fl_calls, fl_viol;
 static i64 sum_block(int tag, int nf) { i64 p = arena_block(1 + nf, 0); ((i64 *)p)[1] = tag; return p; }
 static int variant_named(Def *s, const char *n) { for (int v = 0; v < s->nv; v++) if (!strcmp(sym_name[s->vname[v]], n)) return v; return -1; }
 static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, size_t *vn) {
@@ -62,65 +58,98 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
         l = nl + 1; }
     return 0;
 }
-static void put_clean(char **p, size_t *n, size_t *cap, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; cbuf(p, n, cap, &ch, 1); } }
-/* transport: 0 a response arrived, 1 could not connect (nothing sent), 2 timed out after sending (the call may have
- * taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect) */
-static i64 fl_perform(FlowK *k, i64 call) {
-    Def *Q = k->req; const u8 *mth = (const u8 *)"GET", *pth = (const u8 *)"/", *qry = 0, *bdy = (const u8 *)""; i64 nm = 3, np = 1, nq = 0, nb = 0, tmo = 5000;
-    char *o = 0; size_t no = 0, co = 0;
+#include "client.c"
+typedef struct { int nxv, evv, ncv; Def *c, *req, *raw, *out; Endp *e; } FlowK;
+static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16; static Def *fl_ev, *fl_nx;
+static char *fl_end[64], *fl_sign[64]; static int fl_nend, fl_nsign; static FILE *fl_vlog; static u64 fl_calls, fl_viol, fl_busy;
+static Endp fl_eps[64]; static int fl_neps;
+/* A flow in flight owns one slice of the arena (FL_SLOTS slices), so a flow parked on a call keeps its state,
+ * request and outcome values in place while other requests run in other slices: parking costs nothing and
+ * nothing is copied.  A finished flow's slice is reused whole, as the arena is reset between requests. */
+#define FL_SLOTS 256
+typedef struct Flow { Conn *c; int slot, steps, insync; u64 bump; i64 ev, nx; FlowK *k; Out *o; } Flow;
+static Flow *fl_live[FL_SLOTS]; static int fl_free[FL_SLOTS], fl_nfree; static size_t fl_slice;
+static void fl_enter(Flow *f) { arena_ctl[0] = f->bump; arena_ctl[1] = (u64)arena_base + (u64)(f->slot + 1) * fl_slice; }
+static void fl_leave(Flow *f) { f->bump = arena_ctl[0]; }
+static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code ends the flow with a 500 */
+    if (sigsetjmp(srv_jmp, 1)) { srv_in_handler = 0; return 0; }
+    srv_in_handler = 1; *r = ((i64(*)(i64))code)(a); srv_in_handler = 0; return 1;
+}
+static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
+/* the request record as an HTTP request: method, path, query and body by name, timeout-ms, every other non-empty bytes
+ * field a header (CR and LF replaced, so no field can inject a header); signed as the endpoint's --sign says */
+static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
+    Def *Q = k->req; Buf cl = { 0 }; size_t off[64][2]; int nh = 0; const char *hn[64]; size_t mo = 0, mn = 0, po = 0, pn = 0, qo = 0, qn = 0; const u8 *bdy = (const u8 *)""; i64 nb = 0; *tmo = 5000;
     for (int i = 0; i < Q->nf; i++) { const char *f = sym_name[Q->fname[i]]; i64 v = ((i64 *)call)[1 + i];
-        if (Q->fty[i] == T_INT) { if (!strcmp(f, "timeout-ms") && v > 0) tmo = v; continue; }
+        if (Q->fty[i] == T_INT) { if (!strcmp(f, "timeout-ms") && v > 0) *tmo = v > 600000 ? 600000 : v; continue; }
         if (Q->fty[i] != T_BYTES) continue; const u8 *s = (const u8 *)v + 8; i64 n = *(i64 *)v;
-        if (!strcmp(f, "method")) { if (n) { mth = s; nm = n; } } else if (!strcmp(f, "path")) { if (n) { pth = s; np = n; } }
-        else if (!strcmp(f, "query")) { qry = s; nq = n; } else if (!strcmp(f, "body")) { bdy = s; nb = n; } }
-    put_clean(&o, &no, &co, mth, nm); cbuf(&o, &no, &co, " ", 1); put_clean(&o, &no, &co, pth, np);
-    if (nq) { cbuf(&o, &no, &co, "?", 1); put_clean(&o, &no, &co, qry, nq); }
-    char h[256]; int hn = snprintf(h, sizeof h, " HTTP/1.1\r\nhost: %s:%d\r\ncontent-length: %lld\r\nconnection: close\r\n", inet_ntoa(k->addr.sin_addr), ntohs(k->addr.sin_port), (long long)nb);
-    cbuf(&o, &no, &co, h, hn);
-    for (int i = 0; i < Q->nf; i++) { const char *f = sym_name[Q->fname[i]]; i64 v = ((i64 *)call)[1 + i];
-        if (Q->fty[i] != T_BYTES || !*(i64 *)v || !strcmp(f, "method") || !strcmp(f, "path") || !strcmp(f, "query") || !strcmp(f, "body")) continue;
-        cbuf(&o, &no, &co, f, strlen(f)); cbuf(&o, &no, &co, ": ", 2); put_clean(&o, &no, &co, (const u8 *)v + 8, *(i64 *)v); cbuf(&o, &no, &co, "\r\n", 2); }
-    cbuf(&o, &no, &co, "\r\n", 2); cbuf(&o, &no, &co, bdy, nb);
-    int tr = 0; char *in = 0; size_t nin = 0, cin = 0;
-    int fd = socket(AF_INET, SOCK_STREAM, 0); struct timeval tv = { tmo / 1000, (tmo % 1000) * 1000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if (connect(fd, (struct sockaddr *)&k->addr, sizeof k->addr)) tr = 1; /* nothing was sent, so even a non-idempotent call may be retried */
-    for (size_t sent = 0; !tr && sent < no;) { ssize_t w = send(fd, o + sent, no - sent, MSG_NOSIGNAL); if (w <= 0) tr = errno == EAGAIN ? 2 : 3; else sent += w; }
-    while (!tr) { char b[65536]; ssize_t r = recv(fd, b, sizeof b, 0); if (r == 0) break; if (r < 0) { tr = errno == EAGAIN ? 2 : 3; break; } cbuf(&in, &nin, &cin, b, r); if (nin > (1 << 24)) { tr = 3; break; } }
-    close(fd); free(o); fl_calls++;
-    i64 status = 0; const char *hdr = "", *rb = ""; size_t hl = 0, rbn = 0;
-    if (!tr) { char *end = nin ? memmem(in, nin, "\r\n\r\n", 4) : 0;
-        if (!end || nin < 12 || memcmp(in, "HTTP/1.", 7) || in[8] != ' ') tr = 3;
-        else { status = strtoll(in + 9, 0, 10); char *l1 = memchr(in, '\n', end - in + 2); hdr = l1 + 1; hl = end + 2 > hdr ? (size_t)(end + 2 - hdr) : 0;
-            rb = end + 4; rbn = in + nin - rb; const char *cl; size_t cln;
-            if (hdr_get(hdr, hl, "content-length", &cl, &cln)) { i64 want = strtoll(cl, 0, 10); if (want < 0 || (size_t)want > rbn) tr = 3; else rbn = want; }
-            if (status < 100 || status > 999) tr = 3; }
-        if (tr) { status = 0; hl = 0; rbn = 0; } }
+        if (!strcmp(f, "body")) { bdy = s; nb = n; continue; }
+        size_t at = cl.n; put_clean_buf(&cl, s, n);
+        if (!strcmp(f, "method")) { mo = at; mn = n; } else if (!strcmp(f, "path")) { po = at; pn = n; } else if (!strcmp(f, "query")) { qo = at; qn = n; }
+        else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && strcmp(f, "authorization")) { hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
+    if (!mn || mn > 15) { strcpy(method, "GET"); } else { memcpy(method, cl.p + mo, mn); method[mn] = 0; }
+    Hdr h[64]; for (int i = 0; i < nh; i++) h[i] = (Hdr){ hn[i], strlen(hn[i]), (u8 *)cl.p + off[i][0], off[i][1] };
+    build_req(k->e, method, (u8 *)cl.p + po, pn, (u8 *)cl.p + qo, qn, h, nh, bdy, nb, o); free(cl.p);
+}
+/* transport: 0 a response arrived, 1 could not connect or no request byte was sent (safe to retry), 2 timed out after
+ * sending (the call may have taken effect), 3 broken (reset, truncated or not HTTP; may also have taken effect) */
+static i64 fl_raw(FlowK *k, int tr, Resp *r) {
     Def *W = k->raw; i64 raw = arena_block(W->nf, 0);
     for (int i = 0; i < W->nf; i++) { const char *f = sym_name[W->fname[i]]; i64 v = 0;
-        if (W->fty[i] == T_INT) v = !strcmp(f, "transport") ? tr : !strcmp(f, "status") ? status : 0;
-        else if (W->fty[i] == T_BYTES) { const char *s = ""; size_t n = 0; if (!strcmp(f, "body")) { s = rb; n = rbn; } else hdr_get(hdr, hl, f, &s, &n); v = mkbytes(s, n); }
+        if (W->fty[i] == T_INT) v = !strcmp(f, "transport") ? tr : !strcmp(f, "status") && !tr ? r->status : 0;
+        else if (W->fty[i] == T_BYTES) { const char *s = ""; size_t n = 0; if (!tr) { if (!strcmp(f, "body")) { s = r->body.p ? r->body.p : ""; n = r->body.n; } else hdr_get(r->hdr, r->hl, f, &s, &n); } v = mkbytes(s, n); }
         ((i64 *)raw)[1 + i] = v; }
-    free(in); return raw;
+    return raw;
 }
 static void src_val(FILE *f, i64 v, int ty) { /* a value as Pure source, so a logged response is a fixture an agent can paste into a test */
     if (ty != T_BYTES) { fprintf(f, "%lld", (long long)v); return; }
     fputc('"', f); for (i64 i = 0, n = *(i64 *)v; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f);
 }
-/* run a flow to its reply; 0 if it needs more than fl_max steps (a resource limit, like the arena) */
-static i64 fl_run(i64 rq) {
-    i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = rq;
-    for (int n = 0; n < fl_max; n++) {
-        i64 nx = ((i64(*)(i64))srv_h->code[0])(ev), tag = ((i64 *)nx)[1];
-        if (tag == fl_reply_v) return ((i64 *)nx)[2];
+static void write_response(Conn *c, i64 rs);
+static void conn_resume(Conn *c);
+static void fl_finish(Flow *f, i64 rs, int code, const char *msg) {
+    Conn *c = f->c; if (c) { if (rs) write_response(c, rs); else respond_raw(c, code, msg); c->flow = 0; }
+    u64 used = f->bump - ((u64)arena_base + (u64)f->slot * fl_slice); if (used > (8u << 20)) madvise(arena_base + (u64)f->slot * fl_slice, used, MADV_DONTNEED); /* give a big flow's pages back */
+    fl_live[f->slot] = 0; fl_free[fl_nfree++] = f->slot; int sync = f->insync; free(f);
+    if (c && !sync) conn_resume(c);
+}
+/* the mold's outcome for a finished call becomes the next event; 0 if the flow ended (a trap) */
+static int fl_outcome(Flow *f, int tr, Resp *r) {
+    FlowK *k = f->k; i64 raw = fl_raw(k, tr, r), out;
+    if (!fl_call(defs[k->c->callees[2]]->code[0], raw, &out)) { fl_finish(f, 0, 500, "resource trap\n"); return 0; }
+    if (((i64 *)out)[1] == k->ncv) { Def *W = k->raw; fl_viol++;
+        fprintf(fl_vlog, "; contract %s: the mold answered nonconforming (pure serve, unix time %lld)\n(new %s", sym_name[k->c->sym], (long long)time(0), sym_name[W->sym]);
+        for (int i = 0; i < W->nf; i++) { fputc(' ', fl_vlog); src_val(fl_vlog, ((i64 *)raw)[1 + i], W->fty[i]); } fputs(")\n", fl_vlog); fflush(fl_vlog); }
+    i64 ev = sum_block(k->evv, 2); ((i64 *)ev)[2] = ((i64 *)f->nx)[2]; ((i64 *)ev)[3] = out; f->ev = ev; return 1;
+}
+/* run steps until the flow replies or parks on a call */
+static void fl_advance(Flow *f) {
+    fl_enter(f);
+    for (;;) {
+        if (f->steps++ >= fl_max) { fl_finish(f, 0, 500, "flow exceeded its step limit\n"); return; }
+        i64 nx; if (!fl_call(srv_h->code[0], f->ev, &nx)) { fl_finish(f, 0, 500, "resource trap\n"); return; }
+        i64 tag = ((i64 *)nx)[1]; if (tag == fl_reply_v) { fl_leave(f); fl_finish(f, ((i64 *)nx)[2], 0, 0); return; }
         FlowK *k = 0; for (int j = 0; j < fl_nk; j++) if (fl_k[j].nxv == tag) k = &fl_k[j];
-        i64 raw = fl_perform(k, ((i64 *)nx)[3]);
-        i64 out = ((i64(*)(i64))defs[k->c->callees[2]]->code[0])(raw);
-        if (((i64 *)out)[1] == k->ncv) { Def *W = k->raw; fl_viol++;
-            fprintf(fl_vlog, "; contract %s: the mold answered nonconforming (pure serve, unix time %lld)\n(new %s", sym_name[k->c->sym], (long long)time(0), sym_name[W->sym]);
-            for (int i = 0; i < W->nf; i++) { fputc(' ', fl_vlog); src_val(fl_vlog, ((i64 *)raw)[1 + i], W->fty[i]); } fputs(")\n", fl_vlog); fflush(fl_vlog); }
-        ev = sum_block(k->evv, 2); ((i64 *)ev)[2] = ((i64 *)nx)[2]; ((i64 *)ev)[3] = out;
+        f->k = k; f->nx = nx; char m[16]; int tmo; Buf rq = { 0 }; fl_request(k, ((i64 *)nx)[3], m, &tmo, &rq); fl_calls++;
+        Out *o = out_get(k->e);
+        if (!o) { free(rq.p); if (!fl_outcome(f, 1, 0)) return; continue; } /* no socket or no route: nothing was sent */
+        f->o = o; fl_leave(f); out_start(o, f, &rq, m, tmo); return;
     }
+}
+static void flow_call_done(void *fv, Out *moved, int tr, Resp *r) {
+    Flow *f = fv; if (tr == -1) { f->o = moved; return; } f->o = 0;
+    fl_enter(f); int go = fl_outcome(f, tr, r); if (!go) return; fl_leave(f); fl_advance(f);
+}
+static void fl_timeouts(void) {
+    double t = now(); for (int i = 0; i < FL_SLOTS; i++) { Flow *f = fl_live[i]; if (f && f->o && t > f->o->deadline) out_finish(f->o, f->o->sent ? 2 : 1, 0); }
+}
+static int fl_wait_ms(void) {
+    double t = now(), m = -1; for (int i = 0; i < FL_SLOTS; i++) { Flow *f = fl_live[i]; if (f && f->o && (m < 0 || f->o->deadline < m)) m = f->o->deadline; }
+    return m < 0 ? -1 : m <= t ? 0 : (int)((m - t) * 1000) + 1;
+}
+static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contract NAME, or every contract named NAME.something; the last match wins */
+    size_t cl = strlen(cn); const char *dot = strchr(cn, '.'); size_t pl = dot ? (size_t)(dot - cn) : cl;
+    for (int j = fl_neps - 1; j >= 0; j--) { size_t n = strlen(fl_eps[j].name); if ((n == cl && !memcmp(fl_eps[j].name, cn, n)) || (n == pl && !memcmp(fl_eps[j].name, cn, n))) return &fl_eps[j]; }
     return 0;
 }
 static void fl_setup(const char *hname) {
@@ -129,6 +158,12 @@ static void fl_setup(const char *hname) {
     if (fl_start_v < 0 || E->vnf[fl_start_v] != 1 || tkind[E->vfty[fl_start_v][0]] != 3) die("serve: flow %s: its event sum needs (start (req R)) with a record R", hname);
     if (fl_reply_v < 0 || N->vnf[fl_reply_v] != 1 || tkind[N->vfty[fl_reply_v][0]] != 3) die("serve: flow %s: its result sum needs (reply (res S)) with a record S", hname);
     srv_req = defs[telem[E->vfty[fl_start_v][0]]]; srv_res = defs[telem[N->vfty[fl_reply_v][0]]];
+    for (int j = 0; j < fl_nend; j++) { char *eq = strchr(fl_end[j], '='); if (!eq || eq - fl_end[j] >= 64) die("--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT");
+        Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]); parse_url(eq + 1, e, 0, 0);
+        if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
+    for (int j = 0; j < fl_nsign; j++) { char *eq = strchr(fl_sign[j], '='); int hit = 0; if (!eq) die("--sign NAME=SPEC");
+        for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
+        if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }
     for (int v = 0; v < N->nv; v++) { if (v == fl_reply_v) continue; const char *cn = sym_name[N->vname[v]]; Def *c = defs[N->vname[v]];
         if (!c || c->kind != D_CONTRACT) die("serve: flow %s: result variant %s names no contract", hname, cn);
         FlowK *k = &fl_k[fl_nk++]; k->c = c; k->nxv = v; k->req = defs[c->callees[0]]; k->out = defs[c->callees[1]]; k->raw = defs[telem[defs[c->callees[2]]->pty[0]]];
@@ -136,19 +171,17 @@ static void fl_setup(const char *hname) {
         if (N->vnf[v] != 2 || N->vfty[v][1] != rec_of(k->req->sym)) die("serve: flow %s: result variant %s must be (%s (st T) (call %s))", hname, cn, cn, sym_name[k->req->sym]);
         if (k->evv < 0 || E->vnf[k->evv] != 2 || E->vfty[k->evv][0] != N->vfty[v][0] || E->vfty[k->evv][1] != rec_of(k->out->sym))
             die("serve: flow %s: the event sum needs (%s (st T) (o %s)) with the same T as the result variant", hname, cn, sym_name[k->out->sym]);
-        int found = 0; size_t cl = strlen(cn); const char *dot = strchr(cn, '.'); size_t pl = dot ? (size_t)(dot - cn) : cl;
-        for (int j = fl_nend - 1; j >= 0 && !found; j--) { char *eq = strchr(fl_end[j], '='); if (!eq) die("--endpoint NAME=HOST:PORT"); size_t n = eq - fl_end[j];
-            if ((n == cl && !memcmp(fl_end[j], cn, n)) || (n == pl && !memcmp(fl_end[j], cn, n))) {
-                char host[256]; const char *colon = strrchr(eq + 1, ':'); if (!colon || colon - eq - 1 >= 256) die("--endpoint NAME=HOST:PORT");
-                memcpy(host, eq + 1, colon - eq - 1); host[colon - eq - 1] = 0; struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai;
-                if (getaddrinfo(host, colon + 1, &hints, &ai)) die("serve: cannot resolve %s", eq + 1); memcpy(&k->addr, ai->ai_addr, sizeof k->addr); freeaddrinfo(ai); found = 1; } }
-        if (!found) die("serve: contract %s has no endpoint: pass --endpoint %.*s=HOST:PORT", cn, (int)pl, cn); }
+        const char *dot = strchr(cn, '.'); int pl = dot ? (int)(dot - cn) : (int)strlen(cn);
+        if (!(k->e = fl_endpoint(cn))) die("serve: contract %s has no endpoint: pass --endpoint %.*s=https://HOST or %.*s=HOST:PORT", cn, pl, cn, pl, cn); }
     if (!fl_vlog) fl_vlog = stderr;
+    fl_slice = (arena_size / FL_SLOTS) & ~(size_t)4095; for (int i = FL_SLOTS - 1; i >= 0; i--) fl_free[fl_nfree++] = i;
 }
 /* one complete request in c->in[0..len): build the record, call the handler, append the response */
 static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_t tn, const char *hdr, size_t hl, const char *body, size_t bn) {
-    const char *q = memchr(tgt, '?', tn); size_t pn = q ? (size_t)(q - tgt) : tn;
-    arena_reset();
+    const char *q = memchr(tgt, '?', tn); size_t pn = q ? (size_t)(q - tgt) : tn; Flow *fl = 0;
+    if (fl_on) { if (!fl_nfree) { fl_busy++; respond_raw(c, 503, "too many flows in flight\n"); return; }
+        fl = xcalloc(1, sizeof *fl); fl->slot = fl_free[--fl_nfree]; fl_live[fl->slot] = fl; fl->c = c; fl->bump = (u64)arena_base + (u64)fl->slot * fl_slice; fl_enter(fl); }
+    else arena_reset();
     i64 rq = arena_block(srv_req->nf, 0);
     for (int i = 0; i < srv_req->nf; i++) {
         const char *f = sym_name[srv_req->fname[i]]; i64 v = 0;
@@ -167,7 +200,9 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
     }
     i64 rs; int sig;
     if ((sig = sigsetjmp(srv_jmp, 1))) { srv_in_handler = 0; if (srv_dbf >= 0) { if (srv_locked) dbs_unlock(); srv_locked = 0; dbs_unpin(); } respond_raw(c, 500, "resource trap\n"); return; }
-    if (fl_on) { srv_in_handler = 1; rs = fl_run(rq); srv_in_handler = 0; if (!rs) { respond_raw(c, 500, "flow exceeded its step limit\n"); return; } }
+    if (fl) { /* runs until it replies or parks on a call; a parked flow answers later, through conn_resume */
+        i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = rq; fl->ev = ev; fl_leave(fl); c->flow = fl; fl->insync = 1; fl_advance(fl); if (c->flow) c->flow->insync = 0; return; }
+    if (srv_dbf < 0) { srv_in_handler = 1; rs = ((i64(*)(i64))srv_h->code[0])(rq); srv_in_handler = 0; }
     else if (srv_dbf < 0) { srv_in_handler = 1; rs = ((i64(*)(i64))srv_h->code[0])(rq); srv_in_handler = 0; }
     else { /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
         typedef i64 (*hfn)(i64, i64); DbSnap v = dbs_snap();
@@ -176,6 +211,9 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
             if (dbs_cur().tok != v.tok) { dbs->reruns++; v = dbs_cur(); srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(v.root, rq); srv_in_handler = 0; nd = ((i64 *)rs)[1 + srv_dbf]; }
             u64 c = dbs_commit(v.root, nd); if (c) v.seq = c; srv_locked = 0; dbs_unlock(); }
         dbs_unpin(); if (v.seq > srv_need) srv_need = v.seq; }
+    write_response(c, rs);
+}
+static void write_response(Conn *c, i64 rs) {
     i64 status = 200; const u8 *rb = (const u8 *)""; i64 rbn = 0; char h[4096]; int n = 0;
     for (int i = 0; i < srv_res->nf; i++) {
         const char *f = sym_name[srv_res->fname[i]]; i64 v = ((i64 *)rs)[1 + i];
@@ -204,7 +242,7 @@ static void health(Conn *c) {
 /* parse every complete request in the input buffer (pipelining); returns -1 when the connection must close */
 static int process(Conn *c) {
     size_t off = 0;
-    while (!c->close) {
+    while (!c->close && !c->flow) { /* a parked flow holds the connection's later requests until it answers, keeping responses in order */
         char *p = c->in + off; size_t n = c->nin - off;
         char *end = memmem(p, n, "\r\n\r\n", 4);
         if (!end) { if (n > 65536) { c->close = 1; respond_raw(c, 413, "headers too large\n"); } break; }
@@ -240,31 +278,36 @@ static int flush_out(Conn *c) {
         if (w < 0) { if (errno == EAGAIN) return 1; return -1; } c->sent += w; }
     c->nout = c->sent = 0; return 0;
 }
-static void conn_free(int ep, Conn *c) { epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, 0); close(c->fd); free(c->in); free(c->out); free(c); }
+static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; /* the flow finishes its calls; its answer is dropped */ epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, 0); close(c->fd); free(c->in); free(c->out); free(c); }
+/* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
+static Conn *ready[1024]; static int rdead[1024], nready; static int srv_ep;
+static void ready_add(Conn *c, int dead) { for (int i = 0; i < nready; i++) if (ready[i] == c) { rdead[i] |= dead; return; } if (nready < 1024) { ready[nready] = c; rdead[nready++] = dead; } }
+static void conn_resume(Conn *c) { process(c); ready_add(c, 0); } /* a parked flow answered: later pipelined requests run now */
 static void serve_loop(int ls) {
-    int ep = epoll_create1(0); struct epoll_event ev = { .events = EPOLLIN, .data.ptr = 0 }; epoll_ctl(ep, EPOLL_CTL_ADD, ls, &ev);
-    struct epoll_event evs[256]; Conn *ready[256]; int rdead[256], nready = 0;
+    int ep = epoll_create1(0); srv_ep = cl_ep = ep; struct epoll_event ev = { .events = EPOLLIN, .data.ptr = 0 }; epoll_ctl(ep, EPOLL_CTL_ADD, ls, &ev);
+    struct epoll_event evs[256];
     for (;;) {
-        int k = epoll_wait(ep, evs, 256, -1); if (k < 0) { if (errno == EINTR) continue; die("epoll_wait"); }
+        int k = epoll_wait(ep, evs, 256, fl_on ? fl_wait_ms() : -1); if (k < 0) { if (errno == EINTR) continue; die("epoll_wait"); }
         for (int i = 0; i < k; i++) {
             Conn *c = evs[i].data.ptr;
             if (!c) { for (;;) { int fd = accept4(ls, 0, 0, SOCK_NONBLOCK); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                     c = xcalloc(1, sizeof *c); c->fd = fd; struct epoll_event e = { .events = EPOLLIN, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e); } continue; }
-            if (evs[i].events & EPOLLOUT) { int r = flush_out(c); if (r < 0 || (r == 0 && c->close)) { conn_free(ep, c); continue; }
+            if (c->kind == 1) { out_event((Out *)c, evs[i].events); continue; }
+            if (evs[i].events & EPOLLOUT) { int r = flush_out(c); if (r < 0 || (r == 0 && c->close && !c->flow)) { conn_free(ep, c); continue; }
                 if (r == 0) { struct epoll_event e = { .events = EPOLLIN, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &e); } continue; }
             int dead = 0;
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
                 if (r > 0) { c->nin += r; continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
-            process(c); ready[nready] = c; rdead[nready++] = dead;
+            process(c); ready_add(c, dead);
         }
+        if (fl_on) fl_timeouts();
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
         if (srv_need) { dbs_sync(srv_need); srv_need = 0; }
         for (int i = 0; i < nready; i++) { Conn *c = ready[i]; int dead = rdead[i];
             int r = flush_out(c);
-            if (r < 0 || (r == 0 && (c->close || dead))) { conn_free(ep, c); continue; }
+            if (r < 0 || (r == 0 && ((c->close && !c->flow) || dead))) { conn_free(ep, c); continue; }
             if (r == 1) { struct epoll_event e = { .events = EPOLLOUT, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &e); }
-            else if (dead) conn_free(ep, c);
         }
         nready = 0;
     }

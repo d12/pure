@@ -57,6 +57,10 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, compaction, forward-replay recovery, scrub, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
 | `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
+| `src/crypto.c` | In-tree crypto for TLS and signing: SHA-2, HMAC, HKDF, AES-128-GCM (hardware AES), X25519, RSA/ECDSA verification. |
+| `src/tls.c` | TLS 1.3 client (sans-I/O engine): handshake, records, X.509 chain and host checks against a PEM trust store. `make tls-check`. |
+| `src/sign.c` | AWS SigV4 request signing (runtime-side: keys and clock never become values). |
+| `src/client.c` | Outgoing HTTP(S) for contracts: endpoints, non-blocking pooled connections in the serve loop, response framing, OAuth 2 refresh, a blocking client for runtime calls. |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
 | `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. `bench/db/`: the database against Postgres and MySQL on one web-app workload (results in `docs/db.md`). |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
@@ -81,6 +85,7 @@ make prove      # run proofs; own solver, z3 on PATH only as a fallback for unkn
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
+make tls-check     # crypto/TLS/SigV4 vectors, then TLS 1.3 interop against OpenSSL (tests/tls-interop.sh)
 make db-check      # src/db.c on 1M keys against a reference, with timings
 make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
