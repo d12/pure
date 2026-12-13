@@ -627,13 +627,21 @@ static void dbs_sync_bg(u64 need) {
 }
 /* ---- open: dir NULL is a database in memory only.  shared: map the heap and control block for forked
  * workers.  at_seq (0 = all) stops replay at that commit, read-only, for backups and point-in-time reads. */
-static void dbs_replay(DbRec *r, i64 *root, u64 *nops) { /* uses the arena above its current top only: a request may be live below it */
-    const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad; i64 x = *root; u64 mark = arena_ctl[0];
+/* replay applies a TXN record's writes to *x, a tree in the arena above mark (or *root itself), and folds it into
+ * the counted heap as *root every 4096 writes; dbs_fold folds the rest.  Recovery replays a run of records
+ * before folding, up to dbs_fold_at bytes of arena: folding after each commit copied every touched path into the heap once
+ * per commit (half of replay), and while one tree is being built nodes above mark change in place (db_mut_lo).
+ * Uses the arena above its current top only: a request may be live below it. */
+static void dbs_fold(i64 *x, i64 *root, u64 mark) { if (*x == *root) return; i64 kept = db_keep(*x); db_release(*root); arena_ctl[0] = mark; *root = *x = kept; }
+static u64 dbs_fold_at; /* recovery: arena bytes the replayed tree may use before it is folded (fewer, larger folds) */
+static void dbs_replay_ops(DbRec *r, i64 *x, i64 *root, u64 *nops, u64 mark) {
+    const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad; db_mut_lo = mark;
     while (p < e) { i64 k = (i64)p, kl = *(i64 *)p; p += (8 + kl + 7) & ~7UL; i64 vl = *(i64 *)p;
-        if (vl < 0) { x = db_del(x, k); p += 8; } else { x = db_put(x, k, (i64)p); p += (8 + vl + 7) & ~7UL; }
-        if (++*nops % 4096 == 0) { i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = x = kept; } }
-    i64 kept = db_keep(x); db_release(*root); arena_ctl[0] = mark; *root = kept;
+        if (vl < 0) { *x = db_del(*x, k); p += 8; } else { *x = db_put(*x, k, (i64)p); p += (8 + vl + 7) & ~7UL; }
+        if (++*nops % 4096 == 0 && arena_ctl[0] - mark >= dbs_fold_at) dbs_fold(x, root, mark); }
+    db_mut_lo = 0;
 }
+static void dbs_replay(DbRec *r, i64 *root, u64 *nops) { u64 mark = arena_ctl[0]; i64 x = *root; dbs_replay_ops(r, &x, root, nops, mark); dbs_fold(&x, root, mark); }
 /* a TXN payload is [len][key] then [len][value] or a -1 tombstone, each padded to 8: checked before replay, because
  * a record whose hash checks may still be one this code wrote wrongly, and replay would read past it (make fuzz) */
 static int dbs_txn_ok(DbRec *r) {
@@ -642,6 +650,22 @@ static int dbs_txn_ok(DbRec *r) {
         if (e - p < 8) return 0; i64 vl = *(i64 *)p; if (vl < -1 || (vl >= 0 && (u64)vl > (u64)(e - p) - 8)) return 0; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; }
     return p == e;
 }
+/* recovery prefetch: replay is one thread descending the checkpoint's tree once per logged write, and on a cold page
+ * cache every descent waits on random reads of the file (about 100 us a commit at 1M users).  Threads walk the
+ * same records ahead of it, header checks only (the replay thread still checks every hash and drops what fails), and
+ * descend the checkpoint tree for each key, so the reads the replay will wait on are in flight together.  They only
+ * read the mapping: the result of recovery cannot depend on them. */
+enum { DBS_PFT = 16 };
+typedef struct { u8 *map; u64 off, size; i64 root; int i; volatile int *stop; } DbPf;
+static void *dbs_pf_main(void *a) { DbPf *f = a; u64 off = f->off; volatile i64 sink = 0;
+    for (u64 j = 0; !*f->stop && off + sizeof(DbRec) <= f->size; j++) { DbRec *r = (DbRec *)(f->map + off);
+        if (r->magic != DBS_RECM || r->kind < REC_TXN || r->kind > REC_NODES || r->len > f->size - off - sizeof *r || (r->len & 7)) break;
+        if (r->kind == REC_CKPT) break; /* replay restarts from that checkpoint's tree */
+        if (r->kind == REC_TXN && (int)(j % DBS_PFT) == f->i && dbs_txn_ok(r)) {
+            const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad;
+            while (p < e && !*f->stop) { i64 k = (i64)p, kl = *(i64 *)p; p += (8 + kl + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; sink += db_find(f->root, k); } }
+        off += sizeof *r + r->len; }
+    (void)sink; return NULL; }
 static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, int quiet) {
     if (shared) { dbs = mmap(NULL, sizeof *dbs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dbs == MAP_FAILED) die("mmap db control");
         if (heap_base) die("database heap mapped before the store"); hs = &dbs->heap; heap_map(1); }
@@ -687,19 +711,25 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     dbs->ck_begin = DBS_HDR; dbs->acct = writable && dbs->fsh && (ck ? dbs_load_table(dbsf.map, off, 0) : 1); /* no checkpoint yet: nothing live in the file */
     u64 nops = 0, nrec = 0;
     if (ck) { root = ck->aux ? (i64)(dbsf.map + ck->aux) : 0; seq = ck->seq; prev = ck->hash; dbs->ckpt_off = off; off += sizeof *ck + ck->len; }
-    arena_reset();
+    arena_reset(); double t0 = now(); u64 mark = arena_ctl[0]; i64 x = root; dbs_fold_at = 256UL << 20;
+    volatile int pf_stop = 0; DbPf pf[DBS_PFT]; pthread_t pft[DBS_PFT]; int npf = 0;
+    if (root && size - off > (1 << 20) && !getenv("PURE_DB_NO_PREFETCH")) { sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+        for (int i = 0; i < DBS_PFT; i++) { pf[i] = (DbPf){ dbsf.map, off, size, root, i, &pf_stop }; if (pthread_create(&pft[npf], 0, dbs_pf_main, &pf[i])) break; npf++; }
+        pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (DbRec *r; (r = dbs_rec(off, size, &prev)); off += sizeof *r + r->len) {
         if (at_seq && r->seq > at_seq) break;
-        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay(r, &root, &nops); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
-        else if (r->kind == REC_CKPT) { db_release(root); root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
+        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay_ops(r, &x, &root, &nops, mark); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
+        else if (r->kind == REC_CKPT) { arena_ctl[0] = mark; db_release(root); x = root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
         if (dbs->acct) dbs_spans(dbs_segt, dbs->fsh, off, sizeof *r + r->len);
         prev = r->hash; }
+    u64 top = arena_ctl[0]; dbs_fold(&x, &root, mark); dbs_fold_at = 0; pf_stop = 1; for (int i = 0; i < npf; i++) pthread_join(pft[i], 0);
+    { u64 a = (mark + 4095) & ~4095UL; if (top > a) madvise((void *)a, top - a, MADV_DONTNEED); } /* forked workers need not inherit it */
     if (off < size && !at_seq) { u64 z = off; while (z < size && z < off + 4096 && !dbsf.map[z]) z++; if (z == off + 4096) z = size; /* zeros: the preallocated tail, not a torn commit (garbage further on is harmless: it cannot continue the chain) */
         if (!quiet && z < size) fprintf(stderr, "%s: dropped %llu bytes of an incomplete commit after commit %llu\n", path, (unsigned long long)(size - off), (unsigned long long)seq);
         if (writable && z < size) { if (ftruncate(dbsf.fd, off) || os_datasync(dbsf.fd)) die("cannot truncate %s", path); size = off; } }
     dbs->alloc = size; /* the zeros past end stay: appends overwrite them */
     dbs->verbose = !quiet;
-    if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops);
+    if (!quiet && writable) fprintf(stderr, "%s: commit %llu, %lld keys; replayed %llu commits (%llu writes) after the checkpoint in %.2f s\n", path, (unsigned long long)seq, (long long)db_count(root), (unsigned long long)nrec, (unsigned long long)nops, now() - t0);
     dbs->end = off; dbs->prev = prev; dbs->root = root; dbs->seq = dbs->written = dbs->durable = seq; dbsf.end = off;
     if (dbs->acct) for (u64 s = 0; s < dbs->ck_begin >> dbs->fsh; s++) if (!(dbs_segt[s] & DBS_LIVE)) dbs_sst[s] = 1; /* dead: punched after the next checkpoint (again, if they were) */
     dbs_usage();
