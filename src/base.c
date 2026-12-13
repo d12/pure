@@ -15,6 +15,7 @@ static void bput(Buf *b, const void *s, size_t n) {
     if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); }
     if (n) memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
 }
+static void bgrow(Buf *b, size_t n) { if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); } } /* room for n more bytes */
 static void bprintf(Buf *b, const char *f, ...) {
     char tmp[256]; va_list a; va_start(a, f); int n = vsnprintf(tmp, sizeof tmp, f, a); va_end(a);
     if (n < (int)sizeof tmp) { bput(b, tmp, n); return; }

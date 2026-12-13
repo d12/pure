@@ -18,9 +18,9 @@ static int fails;
 static i64 dinv(DN *x, int root, int depth, int *leafdepth, i64 *prev) {
     CHECK(x->n >= (root ? 1 : DB_B / 2) && x->n <= DB_B, "node size %d", x->n);
     if (x->leaf) { if (*leafdepth < 0) *leafdepth = depth; CHECK(*leafdepth == depth, "leaf depth");
-        for (int i = 0; i < x->n; i++) { CHECK(!*prev || kcmp(*prev, DK(x, i)) < 0, "order"); *prev = DK(x, i); }
+        for (int i = 0; i < x->n; i++) { i64 k = key_copy(dk(x, i)); CHECK(!*prev || kcmp(*prev, k) < 0, "order"); *prev = k; }
         CHECK(x->cnt == x->n, "leaf count"); return x->n; }
-    i64 c = 0; for (int i = 0; i < x->n; i++) { DN *ch = (DN *)DV(x, i); CHECK(!kcmp(DK(x, i), DK(ch, 0)), "separator"); c += dinv(ch, 0, depth + 1, leafdepth, prev); }
+    i64 c = 0; for (int i = 0; i < x->n; i++) { DN *ch = (DN *)DV(x, i); CHECK(!kcmp(DK(x, i), dk(ch, 0)), "separator"); c += dinv(ch, 0, depth + 1, leafdepth, prev); }
     CHECK(c == x->cnt, "count"); return c;
 }
 static int height(i64 d) { int h = 0; for (DN *x = (DN *)d; x; x = x->leaf ? NULL : (DN *)DV(x, 0)) h++; return h; }
