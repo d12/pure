@@ -23,7 +23,7 @@ static int elf_root;
 static int elf_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
     if (d && d->kind == D_REC) return n;
-    if (d && (d->native || d->fix)) die("%s: ELF builds have no database yet", sym_name[s]);
+    if (d && (d->native || d->fix)) die("%s: ELF builds have no primitives in C yet (database, blake3, flat)", sym_name[s]);
     if (!d || d->kind != D_FN) die("%s: not a function", sym_name[s]);
     if (d->rty != T_INT && s == elf_root) die("%s: ELF builds print an int result only", sym_name[s]);
     for (int i = 0; i < d->np && s == elf_root; i++) if (d->pty[i] != T_INT) die("%s: ELF builds take int arguments only", sym_name[s]);

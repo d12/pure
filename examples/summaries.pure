@@ -1,0 +1,47 @@
+; load: lib/bytes.pure
+; Proofs that scale to whole programs (docs/design.md, "Function summaries"):
+;  - (summary NAME f params r post): a claim about one call of f, proved once against f's body; every other proof then
+;    sees f only through its summaries (an uninterpreted function constrained by each proved post), so a claim about a
+;    caller never re-reads f.
+;  - A loop's remainder, an opaque primitive (blake3) and the database's ordered queries are functions of their inputs,
+;    so two runs of the same code on the same data agree: relational claims (non-interference) are ordinary claims.
+;  - (flat n i piece) builds bytes in one pass: the pieces for i in [0, n), concatenated.
+
+; ---- flat: escaping in one pass (each byte decides its own output)
+(def html-esc ((c int)) bytes
+  (if (== c 60) "&lt;" (if (== c 62) "&gt;" (if (== c 38) "&amp;" (if (== c 34) "&quot;" (bytes 1 k c))))))
+(def html ((s bytes)) bytes (flat (len s) i (html-esc (bget s i 0))))
+(def join-ints ((a (arr int))) bytes (flat (len a) i (if (== i 0) (bytes.format-int (get a i 0)) (bytes.concat "," (bytes.format-int (get a i 0))))))
+(test flat-html (bytes.eq (html "a<b & \"c\">") "a&lt;b &amp; &quot;c&quot;&gt;"))
+(test flat-empty (== (len (html "")) 0))
+(test flat-join (bytes.eq (join-ints (arr 4 i (* i 10))) "0,10,20,30"))
+(test flat-long (== (len (html (bytes 100000 i 60))) 400000)) ; linear: 100k pieces, one copy
+; per-element facts about a fold of pieces need induction: proved for inputs up to 8 bytes
+(prove bounded-flat-html-no-angle ((s bytes) k) (!= (bget (html s) k 0) 60))
+(prove bounded-flat-html-grows ((s bytes)) (>= (len (html s)) (len s)))
+(prove wrong-flat-html-same-length ((s bytes)) (== (len (html s)) (len s)))
+
+; ---- summaries: a status contract proved once per handler, then used by the router
+(rec reply (status int) (body bytes))
+(def ok-reply ((o reply)) (and (>= (. reply status o) 200) (< (. reply status o) 500)))
+(def greet ((name bytes)) reply ; a loop (html) and a validity check: its body never reaches the router's proofs
+  (if (or (== (len name) 0) (> (len name) 64)) (new reply 400 "bad name") (new reply 200 (bytes.concat "hello " (html name)))))
+(def count-vowels ((s bytes)) reply (new reply 200 (bytes.format-int (for i 0 (len s) n 0 (+ n (let c (bget s i 0) (or (or (== c 97) (== c 101)) (or (== c 105) (or (== c 111) (== c 117))))))))))
+(summary greet-ok greet ((name bytes)) o (ok-reply o))
+(summary greet-names-400 greet ((name bytes)) o (or (> (len name) 0) (== (. reply status o) 400)))
+(summary count-vowels-ok count-vowels ((s bytes)) o (ok-reply o))
+(def route ((path bytes) (arg bytes)) reply
+  (if (bytes.eq path "/greet") (greet arg) (if (bytes.eq path "/vowels") (count-vowels arg) (new reply 404 ""))))
+(prove route-never-5xx ((path bytes) (arg bytes)) (ok-reply (route path arg)))
+(prove route-empty-name ((arg bytes)) (or (> (len arg) 0) (== (. reply status (route "/greet" arg)) 400)))
+
+; ---- relational: equal inputs give equal results, through loops and opaque primitives
+(def token-key ((t bytes)) bytes (bytes.concat "s/" (blake3 t))) ; blake3 is an uninterpreted function to the prover
+(prove token-key-prefix ((t bytes)) (and (== (bget (token-key t) 0 0) 115) (== (bget (token-key t) 1 0) 47)))
+; non-interference: a page built from the store (escaped in a loop) is the same whatever is stored under another prefix
+(def user-key (id) bytes (bytes.concat "u/" (bytes.format-int id)))
+(def page ((d db) id) bytes (html (db-get d (user-key id) "?")))
+(def secret-key (n) bytes (bytes.concat "x/" (bytes 8 i (band (shr n (* 8 i)) 255))))
+(prove page-ignores-secrets ((d db) id n (s1 bytes) (s2 bytes) k)
+  (let a (page (db-put d (secret-key n) s1) id) (let b (page (db-put d (secret-key n) s2) id)
+    (and (== (len a) (len b)) (== (bget a k 0) (bget b k 0))))))
