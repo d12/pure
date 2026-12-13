@@ -10,6 +10,7 @@ static H code_key(Def *d, int arch, int trc) {
     /* what the machine code depends on: the body with callees as slot ids, own slot id, target, mode */
     Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2); u64 bid = PURE_BUILD_ID; bput(&b, &bid, 8); /* the compiler itself */
     for (int i = 0; i < d->ncallees; i++) { bput(&b, &d->callees[i], 4); Def *c = defs[d->callees[i]]; if (c && c->kind == D_REC) bput(&b, &c->sh, 16); } /* field offsets */
+    if (d->body && !trc) inl_key(&b, d); /* the bodies copied in by inlining */
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static CEnt *cache_find(H k, int insert) {
@@ -66,9 +67,27 @@ static u64 *slots[2];
 static void pack_put(H k, const u8 *code, int len);
 /* machine code for d in mode trc, from the cache (memory or pack) or freshly generated */
 static void code_for(Def *d, int trc) {
+    if (d->fix) return; /* a fixture's code is its stub (src/dbfile.c) */
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
+    d->ckey[trc] = k;
     if (c) { cache_hits++; d->code[trc] = c->p; d->codelen[trc] = c->len; }
     else { cache_misses++; int n = codegen(d, HOST, trc); c = cache_find(k, 1); c->p = install(cb, n); c->len = n; d->code[trc] = c->p; d->codelen[trc] = n; pack_put(k, cb, n); }
+}
+/* After sym's body (or a record's layout) changed: mark every definition whose production code
+ * copied it in, transitively, and recompile them before production code next runs (prod_sync).
+ * A caller whose key is unchanged did not inline sym, so neither did its callers through it, and
+ * the walk stops there.  Traced code never inlines, so the edit loop pays only these key checks. */
+static int *dirty, ndirty, capdirty, reinlined;
+static void reinline(int sym) {
+    for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]];
+        if (!u || !u->code[0] || heq(code_key(u, HOST, 0), u->ckey[0])) continue;
+        if (ndirty == capdirty) { capdirty = capdirty ? 2 * capdirty : 64; dirty = realloc(dirty, capdirty * sizeof(int)); } dirty[ndirty++] = u->sym;
+        reinline(u->sym); }
+}
+static void prod_sync(void) {
+    for (int i = 0; i < ndirty; i++) { Def *u = defs[dirty[i]];
+        if (u && u->code[0] && !heq(code_key(u, HOST, 0), u->ckey[0])) { code_for(u, 0); slots[0][u->sym] = (u64)u->code[0]; reinlined++; } }
+    ndirty = 0;
 }
 static int compile_def(Def *d, int trc) { code_for(d, trc); slots[trc][d->sym] = (u64)d->code[trc]; return d->codelen[trc]; }
 static void runtime_init(void) {
@@ -83,7 +102,7 @@ static void sym_init(void) {
     for (int p = 0; p < NPRIM; p++) prim_sym[p] = intern(prim_names[p], strlen(prim_names[p]));
 #define I(v, s) v = intern(s, strlen(s))
     I(S_def, "def"); I(S_test, "test"); I(S_prove, "prove"); I(S_if, "if"); I(S_let, "let"); I(S_for, "for"); I(S_while, "while"); I(S_and, "and"); I(S_or, "or");
-    I(S_db, "db"); I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget"); I(S_rec, "rec"); I(S_new, "new"); I(S_dot, "."); I(S_sum, "sum"); I(S_make, "make"); I(S_case, "case");
+    I(S_db, "db"); I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget"); I(S_rec, "rec"); I(S_new, "new"); I(S_dot, "."); I(S_sum, "sum"); I(S_make, "make"); I(S_case, "case"); I(S_contract, "contract");
 #undef I
 }
 
