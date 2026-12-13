@@ -1,0 +1,118 @@
+; Pure standard library: bytes (byte strings).  Load it beside a program:
+;   pure test lib/bytes.pure my.pure
+; Every function is total: out-of-range indices are clamped, missing results are -1 or "".
+; Bytes are unsigned (0..255); comparisons are by unsigned byte value, then by length.
+
+(def bytes.eq ((a bytes) (b bytes))
+  (and (== (len a) (len b)) (== 0 (while i 0 (len a) d 0 (== d 0) (!= (bget a i 0) (bget b i 0))))))
+(def bytes.compare ((a bytes) (b bytes)) ; -1, 0 or 1, lexicographic
+  (let r (while i 0 (min (len a) (len b)) d 0 (== d 0) (- (bget a i 0) (bget b i 0)))
+    (if (!= r 0) (if (< r 0) -1 1) (if (< (len a) (len b)) -1 (if (> (len a) (len b)) 1 0)))))
+(def bytes.match-at ((s bytes) (p bytes) i) ; does p occur in s at index i?  (i <= len s - len p cannot overflow)
+  (and (and (>= i 0) (<= i (- (len s) (len p))))
+       (== 0 (while j 0 (len p) d 0 (== d 0) (!= (bget s (+ i j) 0) (bget p j 0))))))
+(def bytes.starts-with ((s bytes) (p bytes)) (bytes.match-at s p 0))
+(def bytes.ends-with ((s bytes) (p bytes)) (bytes.match-at s p (- (len s) (len p))))
+(def bytes.find ((s bytes) (p bytes)) ; first index of p in s, or -1; "" is found at 0
+  (while i 0 (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (bytes.match-at s p i) i -1)))
+(def bytes.contains ((s bytes) (p bytes)) (>= (bytes.find s p) 0))
+(def bytes.index-of-byte ((s bytes) c) (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i -1)))
+(def bytes.count-byte ((s bytes) c) (for i 0 (len s) n 0 (+ n (== (bget s i 0) c))))
+(def bytes.slice ((s bytes) from to) bytes ; bytes [from, to), both clamped to [0, len s]
+  (let lo (max 0 (min from (len s))) (let hi (max lo (min to (len s))) (bytes (- hi lo) i (bget s (+ lo i) 0)))))
+(def bytes.concat ((a bytes) (b bytes)) bytes
+  (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+
+; Splitting on a separator byte c: fields are numbered from 0; "" has one (empty) field.
+(def bytes.split-count ((s bytes) c) (+ 1 (bytes.count-byte s c)))
+(def bytes.nth-byte-pos ((s bytes) c k) ; index of the k-th (from 1) occurrence of c, or len s if there are fewer
+  (let r (while i 0 (len s) n 0 (>= n 0) (if (== (bget s i 0) c) (if (== n (- k 1)) (- -1 i) (+ n 1)) n))
+    (if (< r 0) (- -1 r) (len s))))
+(def bytes.split-nth ((s bytes) c n) bytes ; field n, or "" if there is none
+  (if (< n 0) ""
+    (bytes.slice s (if (== n 0) 0 (+ 1 (bytes.nth-byte-pos s c n))) (bytes.nth-byte-pos s c (+ n 1)))))
+
+(def bytes.is-space (c) (or (== c 32) (and (>= c 9) (<= c 13)))) ; space \t \n \v \f \r
+(def bytes.trim ((s bytes)) bytes
+  (let lo (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i))
+    (let hi (while i 0 (len s) r 0 (== r 0) (if (bytes.is-space (bget s (- (- (len s) 1) i) 0)) 0 (- (len s) i)))
+      (bytes.slice s lo hi))))
+(def bytes.to-upper ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 97) (<= c 122)) (- c 32) c))))
+(def bytes.to-lower ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 65) (<= c 90)) (+ c 32) c))))
+
+; Decimal integers.  parse-int accepts [+-]?[0-9]+ and wraps like the hardware on overflow
+; (so "-9223372036854775808" parses exactly); anything else gives 0, so check with is-int.
+(def bytes.sign-len ((s bytes)) (let c (bget s 0 0) (or (== c 43) (== c 45))))
+(def bytes.is-int ((s bytes))
+  (let st (bytes.sign-len s)
+    (and (> (len s) st) (== 0 (while i st (len s) bad 0 (== bad 0) (let c (bget s i 0) (or (< c 48) (> c 57))))))))
+(def bytes.parse-int ((s bytes))
+  (if (bytes.is-int s)
+    (let ng (== (bget s 0 0) 45) (for i (bytes.sign-len s) (len s) v 0 (let d (- (bget s i 0) 48) (if ng (- (* v 10) d) (+ (* v 10) d)))))
+    0))
+(def bytes.pow10 (p) (for j 0 19 r 1 (if (< j p) (* r 10) r))) ; 10^p for p in [0, 18]
+(def bytes.int-digits (n) (+ 1 (for p 1 19 k 0 (+ k (or (>= n (bytes.pow10 p)) (<= n (neg (bytes.pow10 p))))))))
+(def bytes.format-int (n) bytes ; works on negative digits, so MIN needs no negation
+  (let ng (< n 0) (let k (+ (bytes.int-digits n) ng)
+    (bytes k i (if (and ng (== i 0)) 45
+      (let d (% (/ n (bytes.pow10 (- (- k 1) i))) 10) (+ 48 (if (< d 0) (neg d) d))))))))
+
+(test bytes-eq (and (and (bytes.eq "abc" "abc") (not (bytes.eq "abc" "abd"))) (and (not (bytes.eq "ab" "abc")) (bytes.eq "" ""))))
+(test bytes-compare (and (and (== (bytes.compare "abc" "abd") -1) (== (bytes.compare "b" "abc") 1))
+                   (and (and (== (bytes.compare "ab" "abc") -1) (== (bytes.compare "abc" "ab") 1))
+                        (and (== (bytes.compare "" "") 0) (== (bytes.compare "\xff" "\x01") 1)))))
+(test bytes-find (and (and (== (bytes.find "hello world" "o w") 4) (== (bytes.find "hello" "") 0))
+                (and (and (== (bytes.find "hello" "xyz") -1) (== (bytes.find "ab" "abc") -1))
+                     (and (== (bytes.find "aaab" "aab") 1) (== (bytes.find "abcabc" "c") 2)))))
+(test bytes-contains (and (bytes.contains "pure language" "lang") (not (bytes.contains "pure" "pures"))))
+(test bytes-starts-ends (and (and (bytes.starts-with "prefix-rest" "prefix") (not (bytes.starts-with "pre" "prefix")))
+                       (and (bytes.ends-with "file.pure" ".pure") (not (bytes.ends-with "file.pur" ".pure")))))
+(test bytes-index-count (and (and (== (bytes.index-of-byte "a,b,c" 44) 1) (== (bytes.index-of-byte "abc" 44) -1))
+                       (== (bytes.count-byte "mississippi" 115) 4)))
+(test bytes-slice (and (and (bytes.eq (bytes.slice "hello world" 6 11) "world") (bytes.eq (bytes.slice "hello" -5 2) "he"))
+                 (and (bytes.eq (bytes.slice "hello" 3 99) "lo") (bytes.eq (bytes.slice "hello" 4 2) ""))))
+(test bytes-concat (and (bytes.eq (bytes.concat "foo" "bar") "foobar") (bytes.eq (bytes.concat "" "x") "x")))
+(test bytes-split (and (and (== (bytes.split-count "a,bb,,c" 44) 4) (== (bytes.split-count "" 44) 1))
+                 (and (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 0) "a") (bytes.eq (bytes.split-nth "a,bb,,c" 44 1) "bb"))
+                      (and (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 2) "") (bytes.eq (bytes.split-nth "a,bb,,c" 44 3) "c"))
+                           (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 4) "") (bytes.eq (bytes.split-nth "a,b" 44 -1) ""))))))
+(test bytes-trim (and (and (bytes.eq (bytes.trim "  hi there\n") "hi there") (bytes.eq (bytes.trim " \t\r\n ") ""))
+                (and (bytes.eq (bytes.trim "x") "x") (bytes.eq (bytes.trim "") ""))))
+(test bytes-case (and (bytes.eq (bytes.to-upper "Hello, World 9") "HELLO, WORLD 9") (bytes.eq (bytes.to-lower "Hello, World 9") "hello, world 9")))
+(test bytes-parse-int (and (and (and (== (bytes.parse-int "0") 0) (== (bytes.parse-int "12345") 12345))
+                          (and (== (bytes.parse-int "-42") -42) (== (bytes.parse-int "+7") 7)))
+                     (and (and (== (bytes.parse-int "9223372036854775807") 9223372036854775807) (== (bytes.parse-int "-9223372036854775808") (- -9223372036854775807 1)))
+                          (and (== (bytes.parse-int "12a") 0) (and (== (bytes.parse-int "-") 0) (== (bytes.parse-int "") 0))))))
+(test bytes-int-roundtrip-sweep (and (== 0 (for n -10000 10001 bad 0 (bor bad (!= (bytes.parse-int (bytes.format-int n)) n))))
+  (and (== (bytes.parse-int (bytes.format-int 9223372036854775807)) 9223372036854775807)
+       (== (bytes.parse-int (bytes.format-int (- -9223372036854775807 1))) (- -9223372036854775807 1)))))
+(test bytes-is-int (and (and (bytes.is-int "-0") (bytes.is-int "007")) (and (not (bytes.is-int " 1")) (not (bytes.is-int "+")))))
+(test bytes-format-int (and (and (and (bytes.eq (bytes.format-int 0) "0") (bytes.eq (bytes.format-int 7) "7"))
+                           (and (bytes.eq (bytes.format-int -305) "-305") (bytes.eq (bytes.format-int 1000000) "1000000")))
+                      (and (bytes.eq (bytes.format-int 9223372036854775807) "9223372036854775807")
+                           (bytes.eq (bytes.format-int (- -9223372036854775807 1)) "-9223372036854775808"))))
+
+; Proofs.  Plain names are proved for blocks of every length; bounded-* ones need induction over a
+; loop and are proved for every block of length <= 8 (see docs/design.md, loop abstraction).
+(prove bytes-slice-len ((s bytes) a b) (== (len (bytes.slice s a b)) (max 0 (- (max 0 (min b (len s))) (max 0 (min a (len s)))))))
+(prove bytes-slice-get ((s bytes) a b i) (or (or (< i 0) (>= i (len (bytes.slice s a b))))
+  (== (bget (bytes.slice s a b) i 0) (bget s (+ (max 0 (min a (len s))) i) 0))))
+(prove bytes-concat-len ((a bytes) (b bytes)) (== (len (bytes.concat a b)) (+ (len a) (len b))))
+(prove bytes-concat-left ((a bytes) (b bytes) i) (or (>= i (len a)) (== (bget (bytes.concat a b) i 0) (bget a i 0))))
+(prove bytes-concat-right ((a bytes) (b bytes) i) (or (< i 0) (== (bget (bytes.concat a b) (+ (len a) i) 0) (bget b i 0))))
+(prove bytes-upper-len ((s bytes)) (== (len (bytes.to-upper s)) (len s)))
+(prove bytes-upper-lower ((s bytes) i) (== (bget (bytes.to-upper (bytes.to-lower s)) i 0) (bget (bytes.to-upper s) i 0)))
+(prove bounded-bytes-eq-refl ((s bytes)) (bytes.eq s s))
+(prove bounded-bytes-compare-eq ((a bytes) (b bytes)) (== (== (bytes.compare a b) 0) (bytes.eq a b)))
+(prove bounded-bytes-compare-antisym ((a bytes) (b bytes)) (== (bytes.compare a b) (neg (bytes.compare b a))))
+(prove bounded-bytes-starts-concat ((p bytes) (t bytes)) (bytes.starts-with (bytes.concat p t) p))
+(prove bounded-bytes-find-matches ((s bytes) (p bytes)) (let r (bytes.find s p) (or (== r -1) (bytes.match-at s p r))))
+(prove bytes-trim-shorter ((s bytes)) (<= (len (bytes.trim s)) (len s)))
+(prove bytes-split-count-pos ((s bytes) c) (>= (bytes.split-count s c) 1))
+(prove bytes-format-small-len (n) (or (or (< n 0) (> n 9999)) (<= (len (bytes.format-int n)) 4)))
+; parse/format round trip: proved for 0..99 (about 6 s in Z3: wider ranges time out), and checked on
+; every n in [-10000, 10000] plus the extremes by the test int-roundtrip-sweep.
+(prove bytes-int-roundtrip-0-99 (n) (or (or (< n 0) (> n 99)) (== (bytes.parse-int (bytes.format-int n)) n)))
+(prove wrong-bytes-trim-idempotent-len ((s bytes)) (< (len (bytes.trim s)) (len s)))

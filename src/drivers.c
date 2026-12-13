@@ -1,13 +1,18 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove] | pure serve FILE HANDLER [--port N] [--workers N]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT | pure session FILES EDITS [--no-check] [--no-prove] | pure serve FILES HANDLER [--port N] [--workers N]\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
     pack_open(); sym_init(); runtime_init();
+    /* argv[2..] that end in .pure are the files; the remaining arguments shift down so argv[2] is the first of them */
+    int nf = 0; while (2 + nf < argc && is_pure(argv[2 + nf])) nf++;
+    if (!nf) usage();
+    char **files = xmalloc(nf * sizeof(char *)); memcpy(files, argv + 2, nf * sizeof(char *));
+    for (int i = 2 + nf; i < argc; i++) argv[i - nf + 1] = argv[i]; argc -= nf - 1;
     if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1;
         for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); }
-        return session(argv[2], argv[3], check, proofs); }
-    size_t n; char *src = read_file(argv[2], &n);
-    double t0 = now(); load_text(src, n); double tload = now() - t0;
+        return session(files, nf, argv[3], check, proofs); }
+    double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "run")) {
         if (argc < 4) usage();
         double tc; int bytes = compile_all(0, &tc); pack_flush();
@@ -27,7 +32,7 @@ int main(int argc, char **argv) {
         z3_start(); int bad = 0;
         for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE) continue;
             char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
-            printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", r == 0 ? cex : "", (now() - t1) * 1e3);
+            printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
         return bad != 0;
     } else if (!strcmp(argv[1], "disasm")) {
