@@ -6,7 +6,10 @@ PURE      := build/pure
 SRCS     := $(wildcard src/*.c)
 # Cached machine code is keyed by this: a compiler whose sources differ never reuses another's code.
 BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
-EXAMPLES := $(wildcard examples/*.pure)
+# lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
+# "; load: FILES" is loaded together with those files (one store, names global).
+EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
+LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 .PHONY: all test prove check arm64 blake3-check db-check clean
 
@@ -18,7 +21,7 @@ $(PURE): $(SRCS)
 
 # Run every example's tests natively.
 test: $(PURE)
-	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $$f; done
+	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
 
 # Run proofs (needs z3 on PATH). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
@@ -26,7 +29,7 @@ test: $(PURE)
 prove: $(PURE)
 	@command -v z3 >/dev/null || { echo "z3 not on PATH (pip install z3-solver)"; exit 1; }
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
-	  out=$$($(PURE) prove $$f || true); echo "$$out"; \
+	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \
 	  if echo "$$out" | grep -v '^wrong-' | grep -v '^bounded-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
 	  if echo "$$out" | grep '^bounded-' | grep -qv ' bounded \| proved '; then echo "a bounded-* claim was neither proved nor bounded in $$f"; exit 1; fi; \
 	  if echo "$$out" | grep '^wrong-' | grep -qv ' REFUTED '; then echo "a wrong-* claim was not refuted in $$f"; exit 1; fi; \

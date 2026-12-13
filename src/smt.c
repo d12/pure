@@ -190,7 +190,7 @@ static int smt(Buf *b, Node *e) {
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
         for (int i = 0; i < c->nor; i++) bprintf(b, " o%d", new_oracle(c->orsort[i])); /* this call site's own oracles */
         bput(b, ")", 1); return 1; }
-    case K_IF: bput(b, "(ite (= ", 7); if (!smt(b, e->kid[0])) return 0; bprintf(b, " %s) ", ZERO);
+    case K_IF: bput(b, "(ite (= ", 8); if (!smt(b, e->kid[0])) return 0; bprintf(b, " %s) ", ZERO);
         if (!smt(b, e->kid[2])) return 0; bput(b, " ", 1); if (!smt(b, e->kid[1])) return 0; bput(b, ")", 1); return 1;
     case K_AND: case K_OR: bprintf(b, "(ite (%s (= ", e->k == K_AND ? "or" : "and"); if (!smt(b, e->kid[0])) return 0;
         bprintf(b, " %s) (= ", ZERO); if (!smt(b, e->kid[1])) return 0;

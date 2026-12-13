@@ -1,0 +1,31 @@
+; Pure standard library: non-cryptographic hashing of bytes, for hash tables and sharding.
+; Not for anything an attacker can choose inputs to (use BLAKE3, in the toolchain, for content).
+; Integer literals are decimal, so the 64-bit constants appear as signed values.
+
+; FNV-1a, 64-bit: offset basis 0xcbf29ce484222325, prime 0x100000001b3.
+(def hash.fnv1a ((s bytes)) (for i 0 (len s) h -3750763034362895579 (* (bxor h (bget s i 0)) 1099511628211)))
+; shr is arithmetic, so a logical right shift masks off the copied sign bits.
+(def hash.ushr (x k) (band (shr x k) (- (shl 1 (- 64 k)) 1))) ; for k in [1, 63]
+; MurmurHash3's 64-bit finaliser: a bijection on 64-bit words that spreads every input bit over the output.
+(def hash.mix (x)
+  (let a (* (bxor x (hash.ushr x 33)) -49064778989728563)
+    (let b (* (bxor a (hash.ushr a 33)) -4265267296055464877) (bxor b (hash.ushr b 33)))))
+; FNV-1a then the finaliser: the hash to use for tables (low bits are well mixed).
+(def hash.bytes ((s bytes)) (hash.mix (hash.fnv1a s)))
+(def hash.bucket ((s bytes) n) (if (<= n 0) 0 (% (band (hash.bytes s) 9223372036854775807) n))) ; in [0, n)
+
+; Reference values computed with Python from the published definitions.
+(test hash-fnv1a (and (and (== (hash.fnv1a "") -3750763034362895579) (== (hash.fnv1a "a") -5808556873153909620))
+                      (and (== (hash.fnv1a "foobar") -8821353812377114648) (== (hash.fnv1a "hello world") 8618312879776256743))))
+(test hash-bytes (and (and (== (hash.bytes "") -1166397803181037274) (== (hash.bytes "a") -9033471704281723301))
+                      (and (== (hash.bytes "foobar") 3180132088784447275) (== (hash.bytes "hello world") 8965976371695117781))))
+(test hash-ushr (and (== (hash.ushr -1 60) 15) (== (hash.ushr 256 4) 16)))
+(test hash-bucket (and (and (== (hash.bucket "x" 0) 0) (== (hash.bucket "x" 1) 0))
+                       (== 0 (for i 0 1000 bad 0 (bor bad (let b (hash.bucket (bytes 2 j (+ i (* j 7))) 16) (or (< b 0) (>= b 16))))))))
+; 256 one-byte strings land in all 16 buckets.
+(test hash-spread (== 16 (for k 0 16 n 0 (+ n (!= 0 (for c 0 256 m 0 (bor m (== (hash.bucket (bytes 1 j c) 16) k))))))))
+
+(prove hash-ushr-small (x) (and (>= (hash.ushr x 1) 0) (== (hash.ushr x 63) (band (shr x 63) 1))))
+(prove hash-bucket-range ((s bytes) n) (or (<= n 0) (and (>= (hash.bucket s n) 0) (< (hash.bucket s n) n))))
+(prove hash-one-byte-injective (a b) (or (== (band a 255) (band b 255)) (!= (hash.bytes (bytes 1 i a)) (hash.bytes (bytes 1 i b)))))
+(prove wrong-hash-mix-zero (x) (!= (hash.mix x) 0))
