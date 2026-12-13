@@ -135,6 +135,8 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
+  (sign name msg) ES256 (P-256, RFC 6979 deterministic, r || s, 64 bytes) under the runtime-held EC key name (--key NAME=PEM);
+  (public-key name) that key's public point (65 bytes, 04 X Y)
   (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
 blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)
