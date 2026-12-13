@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
         z3_start(); int bad = 0;
         for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE) continue;
             char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
-            printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : "unknown", r == 0 ? cex : "", (now() - t1) * 1e3);
+            printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", r == 0 ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
         return bad != 0;
     } else if (!strcmp(argv[1], "disasm")) {

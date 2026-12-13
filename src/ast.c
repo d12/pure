@@ -40,6 +40,7 @@ typedef struct Def {
     H mk; u8 mk_state;    /* Merkle hash: callees by Merkle hash; 0 stale 1 busy 2 ok */
     int *callees; int ncallees;
     void *code[2]; int codelen[2]; /* [0] production, [1] traced */
+    int nor, *orsort;     /* solver-side: loop-remainder oracles this definition's encoding takes (see smt_loop_abs) */
     int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
     struct Def *prev;     /* version this one replaced */
     char *src;
