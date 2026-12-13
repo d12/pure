@@ -49,6 +49,7 @@
 #include "store.c"
 #include "tests.c"
 #include "smt.c"
+#include "db.c"
 #include "elf.c"
 /* ------------------------------------------------------------ drivers */
 static int compile_all(int trc, double *secs) {
@@ -76,12 +77,13 @@ static i64 arena_block(i64 len, int byte) { u64 *c = arena_ctl; i64 p = c[0]; c[
 static i64 parse_arg(const char *s, int ty) {
     if (tkind[ty] == 0) return strtoll(s, 0, 10);
     if (ty == T_BYTES) { i64 n = strlen(s), p = arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
-    if (tkind[ty] == 3 || tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
+    if (tkind[ty] >= 3 || tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
     i64 n = *s ? 1 : 0; for (const char *q = s; *q; q++) n += *q == ','; i64 p = arena_block(n, 0); char *e = (char *)s;
     for (i64 i = 0; i < n; i++) { ((i64 *)p)[1 + i] = strtoll(e, &e, 10); if (*e == ',') e++; } return p;
 }
 static void print_val(FILE *f, i64 v, int ty) {
     if (tkind[ty] == 0) { fprintf(f, "%lld", (long long)v); return; }
+    if (tkind[ty] == 4) { db_print(f, v); return; }
     i64 n = *(i64 *)v; i64 v0 = v;
     if (tkind[ty] == 3 && defs[telem[ty]]->nv) { Def *r = defs[telem[ty]]; i64 v = ((i64 *)v0)[1]; fprintf(f, "(%s.%s", sym_name[r->sym], sym_name[r->vname[v]]);
         for (int i = 0; i < r->vnf[v]; i++) { fprintf(f, " %s=", sym_name[r->vfname[v][i]]); print_val(f, ((i64 *)v0)[2 + i], r->vfty[v][i]); } fputc(')', f); return; }

@@ -48,6 +48,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
+| `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
 | `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
@@ -70,6 +71,7 @@ make prove      # run proofs; needs z3 on PATH
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
+make db-check      # src/db.c on 1M keys against a reference, with timings
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.

@@ -17,6 +17,9 @@
 #include <setjmp.h>
 typedef struct { int fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close; } Conn;
 static Def *srv_h, *srv_req, *srv_res;
+/* a handler (def h ((d db) (req R)) S ...) whose S has a db field is a transaction: the server passes
+ * the committed database, and after the call commits S's db (docs/db.md).  A trap aborts it. */
+static int srv_dbf = -1; static i64 srv_db;
 static sigjmp_buf srv_jmp; static volatile sig_atomic_t srv_in_handler;
 static void srv_trap(int sig) { if (srv_in_handler) siglongjmp(srv_jmp, sig); _exit(3); }
 static void cbuf(char **p, size_t *n, size_t *cap, const void *s, size_t k) {
@@ -57,7 +60,8 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
     }
     i64 rs; int sig;
     if ((sig = sigsetjmp(srv_jmp, 1))) { srv_in_handler = 0; respond_raw(c, 500, "resource trap\n"); return; }
-    srv_in_handler = 1; rs = ((i64(*)(i64))srv_h->code[0])(rq); srv_in_handler = 0;
+    srv_in_handler = 1; rs = srv_dbf < 0 ? ((i64(*)(i64))srv_h->code[0])(rq) : ((i64(*)(i64, i64))srv_h->code[0])(srv_db, rq); srv_in_handler = 0;
+    if (srv_dbf >= 0) { i64 nd = ((i64 *)rs)[1 + srv_dbf]; if (nd != srv_db) { i64 k = db_keep(nd); db_release(srv_db); srv_db = k; } }
     i64 status = 200; const u8 *rb = (const u8 *)""; i64 rbn = 0; char h[4096]; int n = 0;
     for (int i = 0; i < srv_res->nf; i++) {
         const char *f = sym_name[srv_res->fname[i]]; i64 v = ((i64 *)rs)[1 + i];
@@ -134,8 +138,12 @@ static void serve_loop(int ls) {
 }
 static int serve(const char *hname, int port, int workers) {
     srv_h = defs[intern(hname, strlen(hname))];
-    if (!srv_h || srv_h->kind != D_FN || srv_h->np != 1 || tkind[srv_h->pty[0]] != 3 || tkind[srv_h->rty] != 3) die("serve: %s must be (def %s ((req R)) S ...) with records R and S", hname, hname);
-    srv_req = defs[telem[srv_h->pty[0]]]; srv_res = defs[telem[srv_h->rty]];
+    int dbh = srv_h && srv_h->np == 2 && srv_h->pty[0] == T_DB;
+    if (!srv_h || srv_h->kind != D_FN || srv_h->np != 1 + dbh || tkind[srv_h->pty[dbh]] != 3 || tkind[srv_h->rty] != 3) die("serve: %s must be (def %s ((req R)) S ...) or (def %s ((d db) (req R)) S ...) with records R and S", hname, hname, hname);
+    srv_req = defs[telem[srv_h->pty[dbh]]]; srv_res = defs[telem[srv_h->rty]];
+    if (dbh) { for (int i = 0; i < srv_res->nf; i++) if (srv_res->fty[i] == T_DB) srv_dbf = i;
+        if (srv_dbf < 0) die("serve: %s takes a db, so its result needs a db field", hname);
+        if (workers > 1) die("serve: a database handler runs in one worker (one committed database per process)"); }
     double tc; compile_all(0, &tc); pack_flush();
     struct sigaction sa = { 0 }; sa.sa_handler = srv_trap; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
     signal(SIGPIPE, SIG_IGN);

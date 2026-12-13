@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check clean
+.PHONY: all test prove check arm64 blake3-check db-check clean
 
 all: $(PURE)
 
@@ -49,3 +49,8 @@ blake3-check:
 
 clean:
 	rm -f build/pure build/pure-a64 build/blake3-check
+
+# src/db.c on 1M keys: put/get/delete/range against a reference, with timings.
+db-check:
+	@mkdir -p build
+	$(CC) -O2 -w -o build/db-check tests/db-check.c && build/db-check

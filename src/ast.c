@@ -6,18 +6,19 @@ enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR,
  * elements are bytes.  Every operation that reads memory names its element
  * width in the syntax (get vs bget), so the machine code of a definition never
  * depends on another definition's types, only the type check does. */
-enum { T_INT, T_BYTES };
+enum { T_INT, T_BYTES, T_DB }; /* db: a persistent ordered map (src/db.c), kind 4 */
 #define MAXT 4096
-static int tkind[MAXT] = { 0, 1 }, telem[MAXT], ntypes = 2; /* kind: 0 int, 1 bytes, 2 arr, 3 record (telem = its symbol) */
+static int tkind[MAXT] = { 0, 1, 4 }, telem[MAXT], ntypes = 3; /* kind: 0 int, 1 bytes, 2 arr, 3 record (telem = its symbol), 4 db */
 static int arr_of(int el) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 2 && telem[t] == el) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 2; telem[ntypes] = el; return ntypes++; }
 static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 && telem[t] == sym) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 3; telem[ntypes] = sym; return ntypes++; }
 static void ser_ref(Buf *b, int sym, int merkle);
 static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
 static void add_dep(int sym);
-static int S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case;
+static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
+    if (x->k == 1 && x->sym == S_db) return T_DB;
     if (x->k == 2 && x->n == 2 && x->kid[0]->k == 1 && x->kid[0]->sym == S_arr) return arr_of(parse_type(x->kid[1]));
     if (x->k == 1) { add_dep(x->sym); return rec_of(x->sym); } /* a record, checked to exist by the type check */
     die("bad type: expected int, bytes, (arr T) or a record name"); return 0;
@@ -46,10 +47,14 @@ typedef struct Def {
     void *code[2]; int codelen[2]; /* [0] production, [1] traced */
     int nor, *orsort;     /* solver-side: loop-remainder oracles this definition's encoding takes (see smt_loop_abs) */
     int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
+    u8 native;            /* a primitive with C code and no body (src/db.c): 1 + its index */
     struct Def *prev;     /* version this one replaced */
     char *src;
 } Def;
 static Def *defs[MAXSYM];
+/* database hooks (src/db.c, included after smt.c) */
+static void db_rlog_reset(void); static void db_print(FILE *f, i64 d);
+static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_smt_call(Buf *b, Node *e); static int db_smt_canon(Buf *decl, Buf *val, const char *path);
 static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* static callers */
 
 static int env_sym[4096], env_idx[4096], env_n, cur_nloc;
