@@ -106,4 +106,5 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "sign.c"
 #include "migrate.c"
 #include "host.c"
+#include "blob.c"
 #include "drivers.c"

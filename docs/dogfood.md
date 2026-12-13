@@ -22,6 +22,9 @@ curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 | `POST /posts`, `GET /posts/ID`, `DELETE /posts/ID` | write: yes | 1-280 byte posts, JSON-escaped on output; only the author may delete |
 | `POST /follow/NAME`, `DELETE /follow/NAME` | yes | follow (backfills the 20 newest posts) and unfollow |
 | `GET /feed?before=&limit=` | yes | keyset-paginated timeline (fan-out on write, filtered on read) |
+| `POST /avatar`, `GET /users/NAME/avatar` | upload: yes | multipart image (sniffed, at most 5 MB), public; the GET redirects to a signed link (`docs/storage.md`) |
+| `POST /files`, `GET /files/ID`, `POST /uploads`, `POST /uploads/ID` | yes | private files: multipart upload, or a presigned S3 PUT then confirm; only the owner gets a link |
+| `GET /blobs/ID/UNTIL/SIG` | link | a signed link: 303 to a presigned S3 GET, or the bytes while the upload job is pending |
 | `GET /`, `POST /join`, `POST /signin` | no | HTML: sign-in forms, or your timeline with a post form; join and sign-in set a signed session cookie (`framework/session.pure`) |
 | `POST /new`, `POST /signout` | yes (cookie + CSRF token) | HTML forms: post, sign out (deletes the session and clears the cookie) |
 
@@ -47,6 +50,7 @@ On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /u
 | generated per table (`docs/tables.md`): `T.save-has`, `T.save-finds-IX`, `T.del-removes`, `T.save-stays-inside`, `T.del-stays-inside`, `T.codec-F` | proved for every database and length; `user`'s later string fields' codec claims are bounded |
 | `app-gate-private`: a private route with no session is answered 401 | proved, 1 ms |
 | `app-only-gets-are-public`: no non-GET request except signup and login reaches a public handler (the whole router), now a `summary` of `classify` | proved, 0.46 s |
+| `app-files-private`: a private file is decided readable for its owner only | proved, 3 ms |
 | `bounded-app-delete-others-noop`: deleting someone else's post changes no key | bounded |
 
 Function summaries, uninterpreted loops and calls, and `flat` landed in PR 54 (`docs/design.md`, Function summaries). On the app as it stood before the HTML pages, session framework and tables (commit d609819), 23 app claims proved with the own solver in 1.0 s, including "every private route answers 401 without a session through `handle`", "no request gets a 5xx" and "the public profile ignores the email" (`examples/summaries.pure` keeps small versions). Re-stating them on the current app is the next step.
@@ -74,7 +78,7 @@ Ranked by how much they cost an agent writing an app like this one, cost being w
 9. **Proof workflow.** Verdicts are not cached on disk, so every `pure prove` re-proves everything it loads (`PURE_PROVE_ONLY` is a stopgap). Cache verdicts by the claim's Merkle hash in `$PURE_CACHE`, like code, and `make prove` becomes incremental. The own solver also blows up on array-heavy claims that Z3 does in under a second (above).
 10. **Done: keys and config.** `pure serve --key NAME=FILE` and `(mac name msg)` sign with a key that never becomes a value (`docs/web.md`); `--config FILE` (repeatable, base then environment) fills a typed config record that entries take as their last parameter, refusing missing and unknown settings (`docs/jobs.md`). API credentials for outgoing calls are `--sign`. Was: **Secrets and config.** No way to pass a signing key or an API key to a handler.
 11. **Password hashing is not memory-hard.** 1,000 BLAKE3 rounds is a stopgap. Add argon2id as a primitive. (A constant-time compare is done: `bytes.ct-eq`, `session.eq32`.)
-12. **HTTP surface.** No multipart and no chunked request bodies. Done since: several headers of one name (`Set-Cookie`), cookie helpers, linear percent-decoding and forms in `framework/http.pure`.
+12. **HTTP surface.** No chunked request bodies. Done since: multipart forms and spooled bodies over 1 MiB (`docs/storage.md`), several headers of one name (`Set-Cookie`), cookie helpers, linear percent-decoding and forms in `framework/http.pure`.
 
 ## Rails parity: what a typical Rails app relies on
 
@@ -92,7 +96,7 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 | 8 | Routing (`routes.rb`, resources, path helpers) | by hand: `classify` to a sum type | partial | A route table form that generates the classifier, the route sum and path builders, with an exhaustiveness and auth claim generated per route |
 | 9 | Logging, request IDs, error reporting | server prints nothing per request; handlers cannot log | missing | Structured access log by the runtime (route, status, µs, db commit seq); handlers return log lines as a response field, so they stay pure; trap reports with the request |
 | 10 | Mailers (ActionMailer) | `framework/mailer.pure`: mail through a job and the Gmail contract, enqueued in the same transaction, at most once (proved), retried only when certainly not sent; the feed app sends a welcome mail per signup | done (first cut) | HTML and multipart mail via `framework/html.pure`; an SMTP or SES contract; previews |
-| 11 | File uploads and storage (ActiveStorage) | 16 MB bodies; fake S3 over contracts | partial | Multipart parsing; streaming bodies; S3 with SigV4 over TLS; blobs outside the B+tree |
+| 11 | File uploads and storage (ActiveStorage) | bodies over 1 MiB spooled to disk by the host (never in memory), blob references outside the B+tree, `framework/multipart.pure`, `framework/storage.pure`: files in S3 by background job, direct uploads through presigned PUTs, owner-only access (proved), signed expiring links, type sniffing and image size, attachments; the feed app has avatars and private files (`docs/storage.md`) | done (first cut) | Variants (thumbnails); S3 multipart upload for objects over a few hundred MB (the PUT reads the blob into memory); other services; purging unattached files |
 | 12 | Time zones, dates, i18n | `now` in ms only | missing | Calendar and time-zone library in Pure (tz data as a fixture), date formatting, translation tables as data |
 | 13 | Caching (fragment, low-level, HTTP) | none | missing | ETag/Last-Modified from the db commit sequence; memoised pure functions keyed by Merkle hash and read set (a natural fit for exact read sets) |
 | 14 | WebSockets / ActionCable, SSE | none | missing | Long-lived connections in the event loop; a channel is a pure step function over messages; pub/sub across workers from db commits |

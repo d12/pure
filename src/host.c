@@ -22,11 +22,13 @@
 #include <setjmp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; } Conn; /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
-typedef struct { Def *r; int in, now, entropy; } InK;           /* field indices, -1 when the record lacks one */
-typedef struct { Def *r; int used, out, close, need, db; } OutK;
+struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e);
+typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48]; } Conn; /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+typedef struct { Def *r; int in, now, entropy, blob; } InK;           /* field indices, -1 when the record lacks one */
+typedef struct { Def *r; int used, out, close, need, db, spool; } OutK;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
 static size_t hst_max_in = (size_t)64 << 20; /* a connection that buffers more unconsumed bytes is closed */
+static const u8 *hst_bref; /* the spooled body of the message being run (src/blob.c), or none */
 static u64 hst_calls, hst_sync; static int hst_locked; /* hst_sync: the commit a response waits for (group commit) */
 static sigjmp_buf hst_jmp; static volatile sig_atomic_t hst_in_handler;
 static void hst_trap_sig(int sig) { if (hst_in_handler) siglongjmp(hst_jmp, sig); _exit(3); }
@@ -40,20 +42,21 @@ static i64 mkbytes(const char *s, size_t n) { i64 p = arena_block(n, 1); memcpy(
 /* binding by name: every field of the record must be one the host fills (or reads), with the right type */
 static int bind_field(Def *r, int i, const char *n, int ty, const char *f) { if (strcmp(sym_name[r->fname[i]], n)) return 0; if (r->fty[i] != ty) die("serve: field %s of %s must be %s", n, sym_name[r->sym], f); return 1; }
 static void in_bind_opt(InK *k, Def *r, int need_in) {
-    k->r = r; k->in = k->now = k->entropy = -1;
+    k->r = r; k->in = k->now = k->entropy = k->blob = -1;
     for (int i = 0; i < r->nf; i++) { if (bind_field(r, i, "in", T_BYTES, "bytes")) k->in = i; else if (bind_field(r, i, "now", T_INT, "int")) k->now = i;
-        else if (bind_field(r, i, "entropy", T_BYTES, "bytes")) k->entropy = i; else die("serve: input record %s has field %s; the host fills only in, now and entropy", sym_name[r->sym], sym_name[r->fname[i]]); }
+        else if (bind_field(r, i, "entropy", T_BYTES, "bytes")) k->entropy = i; else if (bind_field(r, i, "blob", T_BYTES, "bytes")) k->blob = i;
+        else die("serve: input record %s has field %s; the host fills only in, now, entropy and blob", sym_name[r->sym], sym_name[r->fname[i]]); }
     if (k->in < 0 && need_in) die("serve: input record %s needs (in bytes)", sym_name[r->sym]);
 }
 static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
-    k->r = r; k->used = k->out = k->close = k->need = k->db = -1; const char *un = mode == 2 ? "len" : "used";
+    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = -1; const char *un = mode == 2 ? "len" : "used";
     for (int i = 0; i < r->nf; i++) { if (mode != 1 && bind_field(r, i, un, T_INT, "int")) k->used = i; else if (bind_field(r, i, "out", T_BYTES, "bytes")) k->out = i;
         else if (bind_field(r, i, "close", T_INT, "int")) k->close = i; else if (mode != 1 && bind_field(r, i, "need", T_INT, "int")) k->need = i;
-        else if (r->fty[i] == T_DB && mode != 2) k->db = i;
-        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, close, need and a db" : mode == 1 ? "out, close and a db (with --frame)" : "len, out, close and need (a --frame result)"); }
+        else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i;
+        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, close, need and a db" : mode == 1 ? "out, close and a db (with --frame)" : "len, out, close, need and spool (a --frame result)"); }
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
@@ -61,6 +64,7 @@ static i64 mk_input_k(InK *k, const char *b, size_t n) {
     i64 x = arena_block(k->r->nf, 0); if (k->in >= 0) FLD(x, k->in) = mkbytes(b, n);
     if (k->now >= 0) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); FLD(x, k->now) = (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
     if (k->entropy >= 0) { u8 r[32]; if (getentropy(r, 32)) die("serve: getentropy"); FLD(x, k->entropy) = mkbytes((const char *)r, 32); }
+    if (k->blob >= 0) FLD(x, k->blob) = hst_bref ? mkbytes((const char *)hst_bref, 48) : mkbytes("", 0);
     return x;
 }
 static i64 mk_input(const char *b, size_t n) { return mk_input_k(&hst_in, b, n); }
@@ -138,11 +142,12 @@ static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i
 /* the request record as an HTTP request: method, path, query and body by name, timeout-ms, every other non-empty bytes
  * field a header (CR and LF replaced, so no field can inject a header); signed as the endpoint's --sign says */
 static void fl_request(FlowK *k, i64 call, char *method, int *tmo, Buf *o) {
-    Def *Q = k->req; Buf cl = { 0 }; size_t off[64][2]; int nh = 0; const char *hn[64]; size_t mo = 0, mn = 0, po = 0, pn = 0, qo = 0, qn = 0; const u8 *bdy = (const u8 *)""; i64 nb = 0; *tmo = 5000;
+    Def *Q = k->req; Buf cl = { 0 }; size_t off[64][2]; int nh = 0; const char *hn[64]; size_t mo = 0, mn = 0, po = 0, pn = 0, qo = 0, qn = 0; const u8 *bdy = (const u8 *)""; i64 nb = 0; int bb = 0; *tmo = 5000;
     for (int i = 0; i < Q->nf; i++) { const char *f = sym_name[Q->fname[i]]; i64 v = ((i64 *)call)[1 + i];
         if (Q->fty[i] == T_INT) { if (!strcmp(f, "timeout-ms") && v > 0) *tmo = v > 600000 ? 600000 : v; continue; }
         if (Q->fty[i] != T_BYTES) continue; const u8 *s = (const u8 *)v + 8; i64 n = *(i64 *)v;
-        if (!strcmp(f, "body")) { bdy = s; nb = n; continue; }
+        if (!strcmp(f, "body-blob")) { size_t a, z; const u8 *p = n == 48 ? blob_slice(v, &a, &z) : 0; if (p) { bdy = p + a; nb = z - a; bb = 1; } continue; } /* a blob slice as the body (src/blob.c) */
+        if (!strcmp(f, "body")) { if (!bb) { bdy = s; nb = n; } continue; }
         size_t at = cl.n; put_clean_buf(&cl, s, n);
         if (!strcmp(f, "method")) { mo = at; mn = n; } else if (!strcmp(f, "path")) { po = at; pn = n; } else if (!strcmp(f, "query")) { qo = at; qn = n; }
         else if (n && nh < 64 && strcmp(f, "host") && strcmp(f, "content-length") && strcmp(f, "authorization")) { hn[nh] = f; off[nh][0] = at; off[nh][1] = n; nh++; } }
@@ -273,6 +278,7 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     i64 used = o->used >= 0 ? FLD(rs, o->used) : (i64)rem, w = FLD(rs, o->out), need = o->need >= 0 ? FLD(rs, o->need) : 0; /* framed: the message */
     cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w);
     if (hst_f && c->mclose) { c->close = 1; c->mclose = 0; } /* the framer said this message ends the connection */
+    if (o != &hst_fo) c->bready = 0; /* the message, and its spooled body, are done */
     if (used < 0) used = 0; if ((size_t)used > rem) used = rem;
     memmove(c->in, c->in + used, c->nin - used); c->nin -= used;
     if (o->close >= 0 && FLD(rs, o->close)) { c->close = 1; return 0; }
@@ -283,7 +289,7 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
 static void trapped(Conn *c, Flow *f) {
     if (!hst_t) { c->close = 1; return; }
     if (f) { arena_ctl[0] = (u64)arena_base + (u64)f->slot * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else arena_reset(); /* a flow's own slice: others are live */
-    i64 x = mk_input(c->in, c->mlen), rs;
+    hst_bref = c->bready ? c->bref : 0; i64 x = mk_input(c->in, c->mlen), rs; hst_bref = 0;
     if (!fl_call(hst_t->code[0], x, &rs)) { c->close = 1; return; }
     if (apply_out(c, rs, &hst_to, c->mlen)) c->need = 0;
 }
@@ -297,19 +303,25 @@ static int frame(Conn *c) {
     i64 rs; if (!fl_call(hst_f->code[0], mk_input(c->in, c->nin), &rs)) { c->close = 1; return 0; }
     i64 n = FLD(rs, hst_fo.used);
     if (n <= 0) { apply_out(c, rs, &hst_fo, c->nin); return 0; } /* consumes nothing: an error reply and close, or wait for `need` */
-    c->mlen = (size_t)n > c->nin ? c->nin : (size_t)n; c->mclose = hst_fo.close >= 0 && FLD(rs, hst_fo.close); return 1;
+    c->mlen = (size_t)n > c->nin ? c->nin : (size_t)n; c->mclose = hst_fo.close >= 0 && FLD(rs, hst_fo.close);
+    i64 sp = hst_fo.spool >= 0 ? FLD(rs, hst_fo.spool) : 0;
+    if (sp > 0) { /* the next sp bytes are this message's body: to a blob file as they arrive, never buffered whole */
+        if ((u64)sp > blob_max_spool || !(c->sp = spool_start(sp))) { c->close = 1; return 0; }
+        if (c->capin < 262144) { c->capin = 262144; c->in = realloc(c->in, c->capin); if (!c->in) die("oom"); }
+        spool_drain(c); return !c->sp && !c->close; }
+    return 1;
 }
 /* call the entry while bytes are buffered and it consumes some; a call that consumes nothing waits for `need` */
 static void process(Conn *c) {
-    while (!c->close && !c->flow && c->nin && c->nin >= c->need) { /* a parked flow holds the connection's later bytes until it answers, keeping replies in order */
-        if (!frame(c)) return;
-        hst_calls++;
+    while (!c->close && !c->flow && !c->sp && (c->bready || (c->nin && c->nin >= c->need))) { /* a parked flow holds the connection's later bytes until it answers, keeping replies in order */
+        if (!c->bready) { hst_bref = 0; if (!frame(c)) return; } /* a spooled body that just completed: its head is still framed */
+        hst_calls++; hst_bref = c->bready ? c->bref : 0;
         if (fl_on) { if (!fl_nfree) { fl_busy++; c->close = 1; return; } /* every slice holds a parked flow */
             Flow *fl = xcalloc(1, sizeof *fl); fl->slot = fl_free[--fl_nfree]; fl_live[fl->slot] = fl; fl->c = c; fl->bump = (u64)arena_base + (u64)fl->slot * fl_slice; fl_enter(fl);
-            i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = mk_input(c->in, c->mlen); fl->ev = ev; fl_leave(fl); c->flow = fl; fl->insync = 1;
+            i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = mk_input(c->in, c->mlen); hst_bref = 0; fl->ev = ev; fl_leave(fl); c->flow = fl; fl->insync = 1;
             fl_advance(fl); /* runs until it replies or parks on a call; a parked flow answers later, through conn_resume */
             if (c->flow) { c->flow->insync = 0; return; } continue; }
-        arena_reset(); i64 rs = guarded(mk_input(c->in, c->mlen));
+        arena_reset(); i64 rs = guarded(mk_input(c->in, c->mlen)); hst_bref = 0;
         if (!rs) { trapped(c, 0); continue; }
         if (!apply_out(c, rs, &hst_o, c->mlen)) return;
     }
@@ -398,7 +410,8 @@ static int flush_out(Conn *c) {
         if (w < 0) { if (errno == EAGAIN) return 1; return -1; } c->sent += w; }
     c->nout = c->sent = 0; return 0;
 }
-static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
+static void spool_abort(struct Spool *s);
+static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; spool_abort(c->sp); /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static Conn *ready[1024]; static int rdead[1024], nready; static int srv_ep;
@@ -437,12 +450,13 @@ static void serve_loop(int ls) {
             int dead = 0;
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
-                if (r > 0) { c->nin += r; if (c->nin > hst_max_in) { dead = 1; break; } continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
+                if (r > 0) { c->nin += r; if (c->sp) spool_drain(c); if (c->nin > hst_max_in) { dead = 1; break; } continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
             if (c->nin > hst_max_in) c->close = 1; else run_conn(c);
             if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
             ready_add(c, dead);
         }
         if (fl_on || tk_h) fl_timeouts();
+        blob_sweep();
         if (tk_h && !dbs_w) tk_run();
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
         /* group commit: no answer leaves before the commits it reports, or the versions it read, are durable */
@@ -493,6 +507,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if (hst_o.db >= 0 || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
+    blob_serving = 1; blob_dir_init(dbdir); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
     if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_o.db >= 0) db_serve_logged();

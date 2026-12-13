@@ -1,0 +1,83 @@
+; load: lib/bytes.pure lib/blob.pure framework/http.pure
+; multipart/form-data (RFC 7578), the body of an HTML form with a file input, read through a blob reference
+; (lib/blob.pure) so a part's bytes are never copied: a file part is a slice of the body's blob, ready to store
+; (framework/storage.pure) or read.  The body is the request's spooled blob, or its in-memory body made one:
+; (http.body-ref r).  Boundaries are found with blob-find (memmem in the runtime), so a 1 GB upload is scanned
+; at memory speed and the arena holds only part headers.  Load with lib/bytes.pure lib/blob.pure framework/http.pure.
+;
+;   (multipart.get body ctype "avatar")  the first part named avatar, or one with ok = 0
+;   (multipart.text body ctype "title" 1000)  a text field's value, at most 1000 bytes
+
+(rec multipart.part (ok int) (name bytes) (filename bytes) (content-type bytes) (data bytes)) ; data: a blob reference
+(def multipart.none () multipart.part (new multipart.part 0 "" "" "" ""))
+(def multipart.max-parts () 256)
+(def multipart.max-head () 16384) ; one part's header block
+
+; the boundary parameter of a multipart/form-data content type (quoted or not), "" if it is not one or is invalid
+(def multipart.boundary ((ctype bytes)) bytes
+  (let lc (bytes.to-lower ctype)
+    (if (not (bytes.starts-with lc "multipart/form-data")) ""
+      (let v (multipart.param ctype "boundary") (if (and (>= (len v) 1) (<= (len v) 70)) v "")))))
+
+; the value of parameter key in a header value `a; key=value; ...` or `key="value"`; "" if absent.  key matches
+; only at a parameter's start, so name= never matches inside filename=.
+(def multipart.param-at ((h bytes) (key bytes) i)
+  (and (or (== i 0) (let c (bget h (- i 1) 0) (or (== c 59) (or (== c 32) (== c 9)))))
+    (and (== (bget h (+ i (len key)) 0) 61)
+      (== 0 (while j 0 (len key) d 0 (== d 0) (!= (http.lower (bget h (+ i j) 0)) (bget key j 0)))))))
+(def multipart.param ((h bytes) (key bytes)) bytes
+  (let at (while i 0 (len h) r -1 (< r 0) (if (multipart.param-at h key i) (+ (+ i (len key)) 1) -1))
+    (if (< at 0) ""
+      (if (== (bget h at 0) 34)
+        (let e (while i (+ at 1) (len h) r -1 (< r 0) (if (== (bget h i 0) 34) i -1)) (bytes.slice h (+ at 1) (if (< e 0) (len h) e)))
+        (let e (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 59) i -1)) (bytes.trim (bytes.slice h at (if (< e 0) (len h) e))))))))
+
+; a part's header block, as http.header-in reads it ("name: value\r\n" lines)
+(def multipart.head ((head bytes)) multipart.part
+  (let h (bytes.concat head "\r\n") (let cd (http.header-in h "content-disposition")
+    (new multipart.part 1 (multipart.param cd "name") (multipart.param cd "filename") (http.header-in h "content-type") ""))))
+
+; the scan: pos is the index of the next delimiter "--boundary" in the body, -1 when done; hit the part found
+(rec multipart.scan (pos int) (hit multipart.part))
+(def multipart.step ((b bytes) (d bytes) (want bytes) (s multipart.scan)) multipart.scan
+  (let p (. multipart.scan pos s) (let after (+ p (len d))
+    (if (not (bytes.eq (blob-read b after 2) "\r\n")) (new multipart.scan -1 (multipart.none)) ; "--": the closing delimiter (or garbage)
+      (let hs (+ after 2) (let he (blob-find b "\r\n\r\n" hs)
+        (if (or (< he 0) (> (- he hs) (multipart.max-head))) (new multipart.scan -1 (multipart.none))
+          (let ds (+ he 4) (let nx (blob-find b (bytes.concat "\r\n" d) ds)
+            (if (< nx 0) (new multipart.scan -1 (multipart.none))
+              (let h (multipart.head (blob-read b hs (- he hs)))
+                (if (bytes.eq (. multipart.part name h) want)
+                  (new multipart.scan -1 (new multipart.part 1 want (. multipart.part filename h) (. multipart.part content-type h) (blob.slice b ds (- nx ds))))
+                  (new multipart.scan (+ nx 2) (multipart.none))))))))))))))
+(def multipart.find ((b bytes) (boundary bytes) (want bytes)) multipart.part
+  (if (== (len boundary) 0) (multipart.none)
+    (let d (bytes.concat "--" boundary) (let p0 (blob-find b d 0)
+      (if (< p0 0) (multipart.none)
+        (. multipart.scan hit (while i 0 (multipart.max-parts) s (new multipart.scan p0 (multipart.none)) (>= (. multipart.scan pos s) 0) (multipart.step b d want s))))))))
+(def multipart.get ((body bytes) (ctype bytes) (name bytes)) multipart.part (multipart.find body (multipart.boundary ctype) name))
+(def multipart.text ((body bytes) (ctype bytes) (name bytes) max) bytes
+  (let p (multipart.get body ctype name) (if (. multipart.part ok p) (blob-read (. multipart.part data p) 0 max) "")))
+(def multipart.size ((p multipart.part)) (blob.size (. multipart.part data p)))
+; of a request: its body as a blob, its content type
+(def multipart.of ((r http.request) (name bytes)) multipart.part (multipart.get (http.body-ref r) (http.header r "content-type") name))
+
+; ---- tests
+(def multipart.t-ct () bytes "multipart/form-data; boundary=----X42")
+(def multipart.t-body () bytes (bytes.concat (bytes.concat
+  "------X42\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMy photo\r\n------X42\r\n"
+  "Content-Disposition: form-data; name=\"avatar\"; filename=\"me.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n--not-the-end\r\n")
+  "------X42--\r\n"))
+(test multipart-boundary (and (bytes.eq (multipart.boundary (multipart.t-ct)) "----X42")
+  (and (bytes.eq (multipart.boundary "multipart/form-data; charset=utf-8; boundary=\"a b\"") "a b") (bytes.eq (multipart.boundary "text/plain; boundary=x") ""))))
+(test multipart-text (bytes.eq (multipart.text (blob-of (multipart.t-body)) (multipart.t-ct) "title" 100) "My photo"))
+(test multipart-file (let p (multipart.get (blob-of (multipart.t-body)) (multipart.t-ct) "avatar")
+  (and (and (. multipart.part ok p) (bytes.eq (. multipart.part filename p) "me.png"))
+    (and (bytes.eq (. multipart.part content-type p) "image/png") (bytes.eq (blob.all (. multipart.part data p)) "\x89PNG\r\n\x1a\n--not-the-end")))))
+(test multipart-missing (and (not (. multipart.part ok (multipart.get (blob-of (multipart.t-body)) (multipart.t-ct) "nope")))
+  (not (. multipart.part ok (multipart.get (blob-of "garbage") (multipart.t-ct) "title")))))
+(test multipart-name-not-in-filename (bytes.eq (multipart.param "form-data; filename=\"a\"; name=\"b\"" "name") "b"))
+(test multipart-truncated (not (. multipart.part ok (multipart.get (blob-of "------X42\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nno end") (multipart.t-ct) "title"))))
+(test multipart-of-request (let r (http.parse (http.input (bytes.cat3 "POST /avatar HTTP/1.1\r\ncontent-type: multipart/form-data; boundary=----X42\r\ncontent-length: "
+    (bytes.format-int (len (multipart.t-body))) (bytes.concat "\r\n\r\n" (multipart.t-body)))))
+  (== (multipart.size (multipart.of r "avatar")) 21)))
