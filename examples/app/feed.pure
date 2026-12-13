@@ -1,4 +1,4 @@
-; load: lib/bytes.pure
+; load: lib/bytes.pure framework/http.pure
 ; A small social feed served by `pure serve --db DIR`: signup/login with bearer sessions, posts,
 ; follows and a paginated feed, as a JSON API. Written to dogfood Pure; docs/dogfood.md lists what hurt.
 ;
@@ -224,6 +224,16 @@
     (let g (gate d rt uid)
       (if (!= g 0) (err d g (if (== g 401) "sign in first" (if (== g 404) "no such route" "method not allowed")))
         (case route rt (pub (x) (run-pub d x r)) (priv (x) (run-priv d x uid r)) (missing () (err d 404 "")) (bad-method () (err d 405 ""))))))))
+
+; ---- on the web framework (framework/http.pure, docs/architecture.md): the app keeps its own request and
+; response records, and main maps them to and from HTTP.
+;   pure serve lib/bytes.pure framework/http.pure examples/app/feed.pure main --frame http.framer --trap http.trap --db DIR
+(def main ((d db) (x http.in)) http.dbout
+  (let r (http.parse x)
+    (let o (handle d (new req (. http.request method r) (. http.request path r) (. http.request query r) (. http.request body r)
+                        (http.header r "authorization") (. http.request now r) (. http.request entropy r)))
+      (new http.dbout (. res db o)
+        (http.render (http.with-header (http.respond (. res status o) (. res body o)) "content-type" (. res content-type o)) 0)))))
 
 ; ---- tests: each is a sequence of requests through handle, threading the database by hand
 (def ent (s) bytes (bytes 32 i (+ (* s 7) i)))                     ; the entropy a request with seed s carries

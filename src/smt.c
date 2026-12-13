@@ -47,7 +47,9 @@ static void smt_sort(Buf *b, int t) {
         elem_sort(&d, t); bput(&d, "))))))\n", 7); bput(&d, "", 1); fputs(d.p, z3in); free(d.p); }
     bprintf(b, "T%d", t);
 }
-static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b); }
+/* the symbol too: records are hashed by structure, so (. R status r) over two records of the same shape has one
+ * Merkle hash but two SMT sorts (types are numbered per record), and one name for both would clash */
+static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx_%d", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b, d->sym); }
 static int smt(Buf *b, Node *e);
 /* A loop without small constant bounds: the first smt_unroll_sym iterations exactly, then, if the
  * loop is still running, a free "oracle" value for the result of the remaining iterations.  Every
@@ -258,7 +260,8 @@ static int smt_define(Def *d) {
     d->nor = smt_nor; d->orsort = smt_ors;
     smt_cur = sc; smt_lambda = sl; smt_ors = sors; smt_nor = snor; smt_orcap = scap;
     if (!ok) { free(body.p); return d->smt_state = -1; }
-    if (smt_known(d->mk)) { free(body.p); return d->smt_state = 1; } /* a reverted edit: the solver already has it */
+    H nk = d->mk; nk.b ^= (u64)(d->sym + 1) * 0x9E3779B97F4A7C15ULL; /* the name: hash and symbol, as fname */
+    if (smt_known(nk)) { free(body.p); return d->smt_state = 1; } /* a reverted edit: the solver already has it */
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
     for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
     for (int i = 0; i < d->nor; i++) { bprintf(&b, "(o%d ", i); smt_sort(&b, d->orsort[i]); bput(&b, ")", 1); }

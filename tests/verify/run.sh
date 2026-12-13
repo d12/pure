@@ -14,5 +14,5 @@ prove() { # name, goto-cc flags, goto-instrument flags, cbmc flags
     echo "$1: $r, $(grep -oE '[0-9]+ of [0-9]+ failed' $b.log), $(( $(date +%s) - t0 )) s"; [ "$r" = proved ]
 }
 prove db_keys "-DKL=12" "" "--unwind 17 --object-bits 10"
-# Open benchmarks, not yet provable at any useful bound (docs/verify.md): http_process.c (whole process()
+# Open benchmarks, not yet provable at any useful bound (docs/verify.md): http_process.c (removed: the C HTTP parser it targeted is now Pure, docs/architecture.md; was whole process()
 # on the current parser: SAT out of memory, Z3 rejects CBMC's SMT2) and db_leaf.c (tree operations).

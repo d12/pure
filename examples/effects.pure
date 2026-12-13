@@ -1,8 +1,8 @@
-; load: lib/bytes.pure
+; load: lib/bytes.pure framework/http.pure
 ; Outgoing calls through contracts (docs/effects.md). A document service that keeps its files in an
 ; S3-like object store (examples/objstore.pure). Run both:
-;   pure serve lib/bytes.pure examples/objstore.pure store --port 9001
-;   pure serve lib/bytes.pure examples/effects.pure step --port 8080 --endpoint store=127.0.0.1:9001
+;   pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001
+;   pure serve lib/bytes.pure framework/http.pure examples/effects.pure main --frame http.framer --trap http.trap --port 8080 --endpoint store=127.0.0.1:9001
 ;   curl -X PUT --data hi localhost:8080/docs/a.txt     -> 201 stored a.txt
 ;   curl localhost:8080/docs/a.txt                      -> 200 hi
 ;   curl -X POST localhost:8080/copy/a.txt/b.txt        -> 201 stored b.txt   (a get, then a put)
@@ -10,8 +10,6 @@
 ;   curl localhost:8080/docs/teapot                     -> 502, and the raw response is logged as a fixture
 ; Code never performs I/O. A step returns the call it wants as data, and the runtime hands back the
 ; contract's outcome as a value, so tests feed outcomes directly and proofs range over all of them.
-(rec request (method bytes) (path bytes) (query bytes) (body bytes))
-(rec response (status int) (body bytes))
 
 ; ---- the contracts: everything this program may observe from the object store
 ; The runtime binds by field name. Request: method, path, query, body, timeout-ms; any other bytes field is
@@ -46,8 +44,8 @@
 ; ---- the flow: a step maps an event to the next thing to do; its state is an ordinary value
 (sum put-st (upload (name bytes) (data bytes) (attempt int)) (copy-write (name bytes) (data bytes) (attempt int)))
 (sum get-st (fetch (name bytes)) (copy-read (dst bytes)))
-(sum event (start (req request)) (store.put (st put-st) (o store.put-out)) (store.get (st get-st) (o store.get-out)))
-(sum next (reply (res response)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
+(sum event (start (x http.in)) (store.put (st put-st) (o store.put-out)) (store.get (st get-st) (o store.get-out)))
+(sum next (reply (res http.response)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
 
 (def max-attempts () 3)
 (def object ((name bytes)) bytes (bytes.concat "/docs/" name))
@@ -58,7 +56,7 @@
 (def put-name ((st put-st)) bytes (case put-st st (upload (n d a) n) (copy-write (n d a) n)))
 (def put-retry ((st put-st)) put-st
   (case put-st st (upload (n d a) (make put-st upload n d (+ a 1))) (copy-write (n d a) (make put-st copy-write n d (+ a 1)))))
-(def answer (s (b bytes)) next (make next reply (new response s b)))
+(def answer (s (b bytes)) next (make next reply (http.respond s b)))
 (def do-put ((st put-st)) next (make next store.put st (put-call st)))
 (def no-storage (t) next (answer (if (== t 2) 504 502) "storage unreachable\n"))
 
@@ -84,25 +82,28 @@
     (copy-read (dst) (case store.get-out o
       (found (b) (do-put (make put-st copy-write dst b 1)))
       (missing () (fetched o)) (throttled () (fetched o)) (denied (s) (fetched o)) (unreachable (t) (fetched o)) (nonconforming (s b) (fetched o))))))
-(def route ((req request)) next
-  (let p (. request path req) (let m (. request method req)
+(def route ((req http.request)) next
+  (let p (. http.request path req) (let m (. http.request method req)
     (let s1 (bytes.split-nth p 47 1) (let s2 (bytes.split-nth p 47 2) (let s3 (bytes.split-nth p 47 3)
       (if (and (bytes.eq s1 "docs") (and (> (len s2) 0) (== (bytes.split-count p 47) 3)))
-        (if (bytes.eq m "PUT") (do-put (make put-st upload s2 (. request body req) 1))
+        (if (bytes.eq m "PUT") (do-put (make put-st upload s2 (. http.request body req) 1))
         (if (bytes.eq m "GET") (make next store.get (make get-st fetch s2) (get-call s2))
           (answer 405 "GET or PUT\n")))
       (if (and (bytes.eq s1 "copy") (and (> (len s2) 0) (and (> (len s3) 0) (bytes.eq m "POST"))))
         (make next store.get (make get-st copy-read s3) (get-call s2))
         (answer 404 "no route\n")))))))))
 (def step ((ev event)) next
-  (case event ev (start (req) (route req)) (store.put (st o) (after-put st o)) (store.get (st o) (after-get st o))))
+  (case event ev (start (x) (route (http.parse x))) (store.put (st o) (after-put st o)) (store.get (st o) (after-get st o))))
+; the host's view of a step: the same, with the reply rendered as HTTP by the framework (docs/architecture.md)
+(sum wire (reply (o http.out)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
+(def main ((ev event)) wire (case next (step ev) (reply (r) (make wire reply (http.send r))) (store.put (s c) (make wire store.put s c)) (store.get (s c) (make wire store.get s c))))
 
 ; ---- tests: a step is a pure function, so a test feeds it outcomes as values; no service, no mocks
-(def status-of ((n next)) (case next n (reply (r) (. response status r)) (store.put (s c) -1) (store.get (s c) -2)))
-(def body-is ((n next) (b bytes)) (case next n (reply (r) (bytes.eq (. response body r) b)) (store.put (s c) 0) (store.get (s c) 0)))
+(def status-of ((n next)) (case next n (reply (r) (. http.response status r)) (store.put (s c) -1) (store.get (s c) -2)))
+(def body-is ((n next) (b bytes)) (case next n (reply (r) (bytes.eq (. http.response body r) b)) (store.put (s c) 0) (store.get (s c) 0)))
 (def call-of ((n next)) store.req (case next n (reply (r) (new store.req "" "" "" "" 0)) (store.put (s c) c) (store.get (s c) c)))
 (def attempt-of ((n next)) (case next n (reply (r) 0) (store.put (s c) (put-attempt s)) (store.get (s c) 0)))
-(def begin ((m bytes) (p bytes) (b bytes)) next (step (make event start (new request m p "" b))))
+(def begin ((m bytes) (p bytes) (b bytes)) next (route (new http.request m p "" "" b 0 "")))
 (def on-put ((st put-st) (o store.put-out)) next (step (make event store.put st o)))
 (def on-get ((st get-st) (o store.get-out)) next (step (make event store.get st o)))
 (def up (a) put-st (make put-st upload "a.txt" "hi" a))

@@ -1,6 +1,6 @@
-; load: lib/bytes.pure
+; load: lib/bytes.pure framework/http.pure
 ; The bench/db workload as a Pure web app over the database value (docs/db.md, bench/db/README.md).
-; pure serve lib/bytes.pure bench/db/app.pure app --port 8090
+; pure serve lib/bytes.pure framework/http.pure bench/db/app.pure main --frame http.framer --trap http.trap --port 8090
 ; Keys (ids big-endian, so they sort numerically):
 ;   u+id -> user: [posts][followers][following][logins] (8 bytes each), [name len], name, email
 ;   e+email -> id        s+token -> user id      p+pid -> author, body      q -> next post id
@@ -113,6 +113,10 @@
     (if (== c 76) (bulk d (int-at p 2) (int-at p 3) (int-at p 4))
     (if (== c 99) (ok d (num (db-count d)))
     (nf d))))))))))))))
+
+(def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
+  (let r (http.parse x) (let o (app d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))
+    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0)))))
 
 (def seeded (nu) db (. hres db (bulk (db-empty) 1 nu nu)))
 (def body-at ((r hres)) bytes (. hres body r))

@@ -103,5 +103,5 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "session.c"
 #include "tls.c"
 #include "sign.c"
-#include "http.c"
+#include "host.c"
 #include "drivers.c"

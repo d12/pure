@@ -7,7 +7,7 @@
 A JSON API for a social feed. Run it with a durable database and two workers:
 
 ```bash
-build/pure serve lib/bytes.pure examples/app/feed.pure handle --port 8080 --db /tmp/feeddb --workers 2
+build/pure serve lib/bytes.pure framework/http.pure examples/app/feed.pure main --frame http.framer --trap http.trap --port 8080 --db /tmp/feeddb --workers 2
 curl -X POST localhost:8080/signup -d 'name=ada&email=ada%40example.com&password=hunter222'   # {"id":1,"token":"..."}
 curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 ```
@@ -46,7 +46,7 @@ The claims we wanted most are **outside the fragment** (see gap 1): "every priva
 
 ## Fixed while building it (in this change)
 
-- **Clock and randomness as request inputs.** `pure serve` fills a request field `(now int)` with wall-clock milliseconds and `(entropy bytes)` with 32 bytes from `getentropy`, never from a header. They are inputs, so the handler stays a pure function, tests pass literal values, and a write that reruns after a race sees the same ones. Before this, session tokens and timestamps were impossible.
+- **Clock and randomness as request inputs.** The host fills the input fields `(now int)` with wall-clock milliseconds and `(entropy bytes)` with 32 bytes from `getentropy`, never from a header. They are inputs, so the handler stays a pure function, tests pass literal values, and a write that reruns after a race sees the same ones. Before this, session tokens and timestamps were impossible.
 - **`(blake3 s)`**: a 32-byte BLAKE3 hash primitive (C code in the slot tables, like the `db` primitives). It is outside the SMT fragment.
 - **`PURE_PROVE_ONLY=PREFIX`** proves only the claims whose names start with PREFIX. Before this, proving one claim re-proved the whole store, library included (minutes).
 - **The own solver no longer runs the machine out of memory.** On `app-sessions-independent`, beta reduction in the theory closure grew past 3 GB and the kernel killed the process. A `check-sat` that adds more than 4M terms now answers unknown, so `auto` asks Z3, which proves the claim in 0.7 s.

@@ -9,7 +9,7 @@
  *
  * The engine does no I/O ("sans-I/O"): tls_feed takes bytes read from the socket, t->out holds bytes
  * to write, t->app collects decrypted application data.  The same engine therefore serves the
- * non-blocking epoll client in src/http.c and the blocking one used by `pure backup` (src/s3.c). */
+ * non-blocking epoll client in src/client.c and the blocking one used by `pure backup` (src/s3.c). */
 typedef struct { const u8 *p; size_t n; } Der;
 static int der_next(Der *in, int *tag, Der *v) { /* one TLV from the front of in; 0 if malformed */
     if (in->n < 2) return 0; *tag = in->p[0]; size_t l = in->p[1], h = 2;

@@ -1,5 +1,5 @@
 /* Coverage-guided fuzzing of the code that reads bytes Pure did not write, under ASan and UBSan.
- *   http     process() in src/http.c: pipelined requests into the examples/web.pure router
+ *   http     process() in src/host.c with framework/http.pure's framer: pipelined requests into framework/examples/web.pure
  *   dbfile   dbfile_open() recovery of a node log (src/dbfile.c), then a walk of the recovered tree
  *   dbstore  dbstore_open() recovery of DIR/data (src/dbstore.c): superblocks, CKPT, TXN replay, then a walk
  *   backup   bk_restore() of a full backup and of full + incremental (src/backup.c), loading the tree
@@ -48,11 +48,9 @@ static void fix_backup(u8 *b, size_t n) {
 /* ---- targets: run one input (in the child) */
 static Def *fz_h;
 static void setup_http(const char *file) {
-    char *files[1] = { (char *)file }; load_files(files, 1);
-    srv_h = fz_h = defs[intern("handle", 6)]; if (!srv_h || srv_h->np != 1) die("fuzz: %s has no (def handle ((req R)) S)", file);
-    srv_req = defs[telem[srv_h->pty[0]]]; srv_res = defs[telem[srv_h->rty]];
+    char *files[3] = { "lib/bytes.pure", "framework/http.pure", (char *)file }; load_files(files, 3);
+    host_setup("main", "http.trap", "http.framer"); fz_h = hst_h;
     double tc; compile_all(0, &tc);
-    struct sigaction sa = { 0 }; sa.sa_handler = srv_trap; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
 }
 static char *full_seed; /* backup: the unmutated full backup an incremental input is restored on top of */
 static void fz_run(u8 *b, size_t n) {
@@ -148,7 +146,7 @@ int main(int argc, char **argv) {
     for (fz_t = 0; fz_t < 4 && strcmp(argv[1], fz_names[fz_t]); fz_t++) {} if (fz_t == 4) die("fuzz: unknown target %s", argv[1]);
     pack_open(); sym_init(); runtime_init(); db_init();
     const char *out = argc > 3 && strcmp(argv[2], "--run") ? argv[3] : "build"; snprintf(fz_dir, sizeof fz_dir, "%s/fuzz-%s.work", out, fz_names[fz_t]); mkdir(out, 0755); mkdir(fz_dir, 0755);
-    if (fz_t == 0) setup_http(getenv("FUZZ_WEB") ? getenv("FUZZ_WEB") : "examples/web.pure");
+    if (fz_t == 0) setup_http(getenv("FUZZ_WEB") ? getenv("FUZZ_WEB") : "framework/examples/web.pure");
     if (!strcmp(argv[2], "--run")) { if (argc < 4) die("--run FILE"); if (fz_t == 3) fz_seeds(); size_t n; u8 *b = fz_slurp(argv[3], &n); snprintf(fz_dir, sizeof fz_dir, "%s", "/tmp"); fz_run(b, n); printf("no report\n"); return 0; }
     double secs = atof(argv[2]); fz_rng ^= (u64)getpid() << 20 ^ (u64)(now() * 1e6);
     fz_cov = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (fz_cov == MAP_FAILED) die("mmap");
