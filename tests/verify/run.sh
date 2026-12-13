@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd); out=${VERIFY_OUT:-$here/../../build/verify}
 CHECKS="--bounds-check --pointer-check --pointer-overflow-check --unwinding-assertions"
 prove() { # name, goto-cc flags, goto-instrument flags, cbmc flags
     b=$out/$1; t0=$(date +%s)
-    goto-cc $2 --function harness -o $b.goto "$here/$1.c" "$here/libc.c"
+    goto-cc -DPURE_NO_SIMD $2 --function harness -o $b.goto "$here/$1.c" "$here/libc.c"
     goto-instrument $3 $b.goto $b.r.goto >/dev/null
     goto-instrument --drop-unused-functions $b.r.goto $b.i.goto >/dev/null
     if cbmc $b.i.goto $CHECKS $4 $CBMC_SOLVER > $b.log 2>&1; then r=proved; else r="NOT PROVED (see $b.log)"; fi

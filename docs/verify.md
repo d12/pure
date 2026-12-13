@@ -43,7 +43,7 @@ The first round proved copies. A copy can drift from `src/`, and a proof of a co
 - Each harness `#include`s the whole unity build, unchanged (`main` renamed). `goto-cc` parses all of it in 1.8 s, GCC extensions included.
 - `goto-instrument --drop-unused-functions` keeps only what the harness reaches. `--replace-calls f:g` cuts at a boundary: `g` either checks what `f` receives (an assertion) or stands for `f` under a stated assumption.
 - `tests/verify/libc.c` holds reference models of the libc calls that CBMC does not model (`memmem`, `memchr`, and `strtoll` with glibc's skip-whitespace behaviour). These models are trusted, like libc itself.
-- `make verify` runs every harness that finishes (today only `db_keys.c`) and fails on any unproved check. Set `CBMC_SOLVER=--z3` to run the same proofs on Z3.
+- `make verify` runs every harness that finishes (today only `db_keys.c`) and fails on any unproved check. Harnesses build with `-DPURE_NO_SIMD`, which drops BLAKE3's 4-lane path (CBMC has no `__builtin_shufflevector`); the scalar path computes the same hash, checked by `make blake3-check` both ways. Set `CBMC_SOLVER=--z3` to run the same proofs on Z3.
 
 Every run is CBMC 5.95.1 with `--bounds-check --pointer-check --pointer-overflow-check --unwinding-assertions` on the sandbox Xeon (4 cores, 15 GB). Memory was capped at 12 GB per run.
 
