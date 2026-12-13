@@ -186,12 +186,15 @@ Soundness evidence: random int-only claims (helpers, `if`/`let`/`and`/`or`, all 
 
 ## Code generation
 
-`codegen()` in `src/codegen.c` runs two passes:
+`codegen()` in `src/codegen.c` emits each definition twice, and everything it decides comes from that definition's body alone:
 
-1. A counting pass that weights every slot use by loop depth.
-2. A real pass that keeps the heaviest locals and temporaries in callee-saved registers (rbx and r12–r15 on x86-64; x19–x28 on ARM64), with the rest in stack slots.
+1. **A counting pass** emits the body with every local and temporary ("slot") in memory and logs each slot read and write, label, jump and call, weighting uses by loop depth. Temporaries are never reused, so each has one definition.
+2. **Liveness and allocation.** The log is the control-flow graph. Backward liveness over its blocks gives an interference graph (at each write, the written slot interferes with every slot live after it; parameters, which arrive together, all interfere) and the set of slots live across a call. Slots are then coloured by weight: one live across no call may take a caller-saved register (rdi, rsi, r8–r11 on x86-64; x0–x8, x12–x15 on ARM64), otherwise a callee-saved one (rbx, rbp, r12–r15; x19–x28); a slot copied to or from another prefers that one's register, so the copy disappears (a `while` accumulator and the `let` that computes its next value share a register); parameters prefer the register they arrive in. The rest share stack slots by the same interference rule. A graph too large to analyse (over 2^23 words) falls back to every slot conflicting with every other.
+3. **The real pass** emits for that allocation. Every emitter reads all its operands before it writes its destination, which is what makes register sharing safe; the x86-64 two-address forms check the one case that matters (destination equal to the second operand).
 
-Comparisons fuse into branches, `for` loops are rotated, and results stay in the accumulator register when the consumer is next. All of it is emitted straight to machine code: no assembler, linker or libc in the generated code.
+What it emits: three-address arithmetic (`lea` for adds, `imul r, r/m, imm`, ARM64's native three-operand forms), immediate shifts, `test`/`tst` for `(== (band x c) 0)`, ARM64 logical immediates, multiplies by 2^k, 3, 5 and 9 as shifts and `lea`/shifted adds, constant folding with the exact ARM64 semantics (`fold()`), comparisons fused into branches, rotated `for` and `while` loops (one conditional branch per iteration back), `(if c 1 0)` as `setcc`/`cset`, and an `if` whose two arms are at most two total arithmetic operations each as both arms plus `cmov`/`csel` (no branch to mispredict). Call arguments and incoming parameters go to their registers by a parallel move (cycles broken with `xchg` or x17). Frames are minimal: a leaf that fits the caller-saved registers has no prologue at all (`c8` is `imul rax, rdi, 3; xor rax, 5; ret`); x86-64 pushes only the callee-saved registers it uses, keeps spills at `[rsp + 8k]` with no frame pointer, and aligns rsp only when it calls; ARM64 saves x30 only when it calls. x86-64 jumps start as rel8 and are widened only when they do not reach (the body is re-emitted), and a jump to the next instruction is dropped. All of it is emitted straight to machine code: no assembler, linker or libc in the generated code.
+
+Correctness was checked differentially: about 8,500 random programs (`if`, `let`, `for`, `while`, calls with up to six arguments, arrays, bytes, records, all primitives, edge constants) gave identical results under the new and the previous code generator on x86-64, and 1,900 under qemu-aarch64 (the final version: 3,000 and 550, half of them with expressions nested 5–8 deep). The fuzzer found one bug in the old generator (with a 64-bit immediate, `+ - band bor bxor` left the result in rcx; also fixed independently on main) and one in the new allocator before it landed (parameters dead on entry could share a register).
 
 ## Measured so far
 
@@ -240,40 +243,39 @@ From the Python prototype (`research/python-prototype/`, report 2):
 
 Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.
 
-**Speed** (`bench/run.sh /opt/ruby-3.3.6-yjit/bin/ruby`). Every implementation in `bench/kernels.{pure,c,rb,py,js}` runs the same algorithm and must return the same result. Times are the kernel alone, in ms, timed inside the process, best of 3 (one run when it takes over 2 s); Ruby, Python and Node first call the kernel 40 times on n = 50, because YJIT only compiles a method after 30 calls and cannot replace a running loop. Pure's time excludes load and compile (0.3 ms for the whole file). "C -O2 noinline" marks every function `noinline`, as Pure never inlines.
+**Speed** (`bench/run.sh /opt/ruby-3.3.6-yjit/bin/ruby`; the Pure and C columns were re-measured after the code generator rewrite, best of 5, the same day on the same machine type; Ruby, Python and Node are from the first run). Every implementation in `bench/kernels.{pure,c,rb,py,js}` runs the same algorithm and must return the same result. Times are the kernel alone, in ms, timed inside the process, best of 3 (one run when it takes over 2 s); Ruby, Python and Node first call the kernel 40 times on n = 50, because YJIT only compiles a method after 30 calls and cannot replace a running loop. Pure's time excludes load and compile (0.3 ms for the whole file). "C -O2 noinline" marks every function `noinline`, as Pure never inlines.
 
 | kernel | Pure | C -O0 | C -O2 | C -O2 noinline | Ruby | Ruby YJIT | Python | Node |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| nested 10000 | 55.9 | 196.6 | 32.1 | 32.8 | 3,471 | 691 | 5,300 | 78.0 |
-| primes 1000000 | 178.0 | 178.1 | 176.2 | 176.9 | 1,934 | 203 | 3,156 | 107.5 |
-| chain 10000000 | 77.5 | 71.2 | 2.6 | 67.0 | 1,718 | 261 | 2,220 | 19.1 |
-| collatz 1000000 | 332.6 | 342.7 | 177.6 | 175.7 | 5,395 | 848 | 7,035 | 1,228 |
-| strings 100000000 | 498.0 | 514.5 | 256.1 | 243.4 | 5,341 | 4,292 | 3,208 | 422.4 |
+| nested 10000 | 42.3 | 198.7 | 33.1 | 33.0 | 3,471 | 691 | 5,300 | 78.0 |
+| primes 1000000 | 182.9 | 181.7 | 177.6 | 179.0 | 1,934 | 203 | 3,156 | 107.5 |
+| chain 10000000 | 68.4 | 73.6 | 2.6 | 67.4 | 1,718 | 261 | 2,220 | 19.1 |
+| collatz 1000000 | 204.4 | 347.2 | 181.1 | 180.4 | 5,395 | 848 | 7,035 | 1,228 |
+| strings 100000000 | 437.3 | 508.7 | 265.5 | 268.4 | 5,341 | 4,292 | 3,208 | 422.4 |
+
+Before the rewrite Pure took 55.9, 178.0, 77.5, 332.6 and 498.0 ms on these kernels.
 
 - nested: sum over i, j < n of `(i*j) xor (i+j)`, 10^8 inner iterations. primes: trial division up to √n, below 10^6. chain: a loop calling c1 → c2 → … → c8 (8 calls per iteration, 8×10^7 calls). collatz: total steps to reach 1 for every k < 10^6 (1.3×10^8 steps). strings: build a 100 MB string, upper-case it, count one byte. In Ruby and Python, the string build is a loop but `upcase`/`upper` and `count` are the C built-ins that real code would use.
-- **Pure takes 1.0–1.9× the time of C -O2** (1.16× of C -O2 noinline on chain; gcc's inlined chain is 30× faster), and is within 10% of C -O0 or faster on every kernel. It is 1.1–12× faster than YJIT (1.1× only on primes, where 64-bit division dominates) and 11–62× faster than CRuby, so the "Ruby is the upper bound" goal holds. Node beats Pure on primes (V8 divides in 32 bits once it sees small integers; 64-bit `idiv` dominates every 64-bit implementation, so C -O2 gains nothing here), on chain (V8 inlines the chain, as gcc -O2 does) and on strings (V8 keeps the loops tight with no bounds checks).
+- **Pure takes 1.01–1.28× the time of C -O2 noinline on nested, primes, chain and collatz** (chain 1.01×, primes 1.02×, collatz 1.13×, nested 1.28×) and 1.63× on strings; gcc's inlined chain is 26× faster. Collatz's C uses a branch per step that mispredicts; Pure's `if`-to-`cmov` beats a branchy C version of the same algorithm (gcc -O2, 211 ms). Pure is 1.1–16× faster than YJIT (1.1× only on primes, where 64-bit division dominates) and 11–82× faster than CRuby, so the "Ruby is the upper bound" goal holds. Node beats Pure on primes (V8 divides in 32 bits once it sees small integers; 64-bit `idiv` dominates every 64-bit implementation, so C -O2 gains nothing here), on chain (V8 inlines the chain, as gcc -O2 does) and on strings (V8 keeps the loops tight with no bounds checks).
 - **Code size** (`bench/size.sh`): machine code for the 17 kernel functions against gcc's `.text` for the same functions (no `main`, no unwind tables, no CET padding; C's strings calls `malloc`/`free`, Pure's allocates inline from the arena).
 
 | compiler | x86-64 bytes | ARM64 bytes |
 |---|---:|---:|
-| Pure | 2,066 | 2,760 |
+| Pure | 904 | 1,364 |
 | gcc -O0 | 1,066 | 1,348 |
 | gcc -O2 | 893 | 936 |
 | gcc -Os | 488 | 744 |
 | gcc -O2 noinline | 781 | 952 |
 | gcc -Os noinline | 462 | 792 |
 
-Pure's code is about 2× gcc -O0 and 2.3–3× gcc -O2.
+Pure's x86-64 code is now smaller than gcc -O0 and 1.16× gcc -O2 noinline (it was 2.6×); ARM64 is 1.43× gcc -O2 noinline (it was 2.9×). Cold compile at 100k definitions is unchanged (1.8 µs per definition, 191 ms for production code, against 200 ms before) and the code is 5.0 MB instead of 8.0 MB.
 
-**Codegen weaknesses these kernels show** (reported here, not fixed; `build/pure disasm bench/kernels.pure FN`):
+**Codegen weaknesses that remain** (`build/pure disasm bench/kernels.pure FN`; the accumulator-only arithmetic, callee-saved-only allocation, fat prologues, `cl` shifts, unrotated `while` and parameter shuffles listed here before are fixed, above):
 
-1. Every operation goes through the accumulator: `mov rax, r13; imul rax, rbx; mov r12, rax` where gcc emits `imul r12, r13, rbx` or `lea`. This is most of the 2× size and much of the nested and collatz gap.
-2. Only callee-saved registers are allocated (5 on x86-64). In `nested`, the outer accumulator and both loop bounds live on the stack although rcx, rsi and r8–r11 are free in a leaf function. Leaf functions should use caller-saved registers and skip saving and restoring.
-3. Every function pushes all the callee-saved registers it uses, plus rbp, even trivial leaves (`c8`); prologue and epilogue are a large part of chain's cost per call.
-4. Constant shifts load the count into rcx (`mov ecx, 1; sar rax, cl`) instead of `sar rax, 1`; `band x 1 == 0` emits `and` then `cmp 0` instead of `test`.
-5. `while` loops are not rotated: two jumps per iteration (collatz), against one for `for`.
-6. Parameters are copied into their home register through rax on entry.
-7. Calls are `call [abs slot]`: the price of one-edit relinking, about 0.13 ns more per call than a direct call here (Pure 77.5 ms against C noinline 67.0 ms for 8×10^7 calls on chain). An inliner keyed on callee Merkle hashes, recompiling callers when a callee changes, could recover gcc's 2.6 ms for hot paths, at the cost of the one-definition recompile rule for those callers.
+1. Calls are `call [abs slot]`: the price of one-edit relinking. With lean frames chain now matches C noinline (68.4 against 67.4 ms for 8×10^7 calls). An inliner keyed on callee Merkle hashes, recompiling callers when a callee changes, could recover gcc's 2.6 ms for hot paths, at the cost of the one-definition recompile rule for those callers.
+2. No induction-variable strength reduction: nested recomputes `i*j` with `imul` each inner iteration where gcc adds `i` to a running product; this is most of nested's remaining 1.28×.
+3. Byte loops are not vectorised and every `bget` is bounds-checked (strings, 1.63×).
+4. ARM64 moves a call's result from x0 to x9 before using it, and loads a multiply's constant into a register where `madd`/shifted forms would do; the ARM64 code is 1.5× the x86-64 code in bytes.
 
 **Scale** (`bench/scale.c`, which includes `src/pure.c` with its own `main`; `bench/gen_scale.py` makes the program). The generated program has 100,000 functions in 10 layers, each calling two functions of the layer below, and 6,000 tests calling a random function of a random layer (mean trace 197 definitions): 6.4 MB of source. 200 single-definition edits follow, one at a time; three in four change a constant, one in four also retargets a callee.
 
@@ -333,7 +335,7 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
 
 1. **Benchmarks and an edit-loop driver**:
    - *Session mode:* done (`pure session`, above). Still to do: multi-form edits applied atomically (so a signature change can update its callers in one step), deletions, re-proving the claims whose Merkle closure an edit touched, and a session that takes edits from stdin as a long-running agent server.
-   - *Scale mode* and *speed*: done, in `bench/` (see Benchmarks above). Next: fix the codegen weaknesses listed there and rerun on Graviton and the M2.
+   - *Scale mode* and *speed*: done, in `bench/` (see Benchmarks above), and the codegen weaknesses they showed are fixed (Pure is within 1.3× of C -O2 noinline on nested, collatz and chain). Next: rerun on Graviton and the M2, then the remaining weaknesses listed there (induction variables, byte-loop vectorisation, inlining).
 2. **Proof-driven early cutoff**: done. Next: a cost model, so a proof is tried only when the selected tests' recorded run time exceeds the expected proof time (or proofs run in the background while tests run, and cancel the reruns they make redundant); and caching equivalence verdicts by the pair of Merkle hashes.
 3. **A persistent code cache on disk**: done (`src/pack.c`). Next: persist the parsed definition store too, so a warm start skips re-reading the source (now the dominant start-up cost), and compact the pack (it only grows).
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
