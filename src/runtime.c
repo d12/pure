@@ -66,6 +66,7 @@ static u64 *slots[2];
 static void pack_put(H k, const u8 *code, int len);
 /* machine code for d in mode trc, from the cache (memory or pack) or freshly generated */
 static void code_for(Def *d, int trc) {
+    if (d->fix) return; /* a fixture's code is its stub (src/dbfile.c) */
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
     if (c) { cache_hits++; d->code[trc] = c->p; d->codelen[trc] = c->len; }
     else { cache_misses++; int n = codegen(d, HOST, trc); c = cache_find(k, 1); c->p = install(cb, n); c->len = n; d->code[trc] = c->p; d->codelen[trc] = n; pack_put(k, cb, n); }

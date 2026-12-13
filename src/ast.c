@@ -48,12 +48,13 @@ typedef struct Def {
     int nor, *orsort;     /* solver-side: loop-remainder oracles this definition's encoding takes (see smt_loop_abs) */
     int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
     u8 native;            /* a primitive with C code and no body (src/db.c): 1 + its index */
+    int fix; i64 froot;   /* a fixture (src/dbfile.c): 1 + its stub slot, and its database */
     struct Def *prev;     /* version this one replaced */
     char *src;
 } Def;
 static Def *defs[MAXSYM];
 /* database hooks (src/db.c, included after smt.c) */
-static void db_rlog_reset(void); static void db_print(FILE *f, i64 d);
+static void db_rlog_reset(void); static void db_print(FILE *f, i64 d); static void db_reads_save(int ti); static void db_reads_widen(int ti); struct SX; static void db_fixture_parse(struct Def *d, struct SX *f);
 static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_smt_call(Buf *b, Node *e); static int db_smt_canon(Buf *decl, Buf *val, const char *path);
 static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* static callers */
 
@@ -161,6 +162,7 @@ static H def_hash(Def *d, int merkle) {
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static void merkle(Def *d) {
+    if (d->fix) { d->mk = d->sh; d->mk_state = 2; return; } /* a fixture is named by its content */
     if (d->mk_state == 2) return; if (d->mk_state == 1) die("recursion through %s", sym_name[d->sym]);
     d->mk_state = 1; for (int i = 0; i < d->ncallees; i++) merkle(defs[d->callees[i]]);
     d->mk = def_hash(d, 1); d->mk_state = 2;
@@ -193,6 +195,8 @@ static Def *parse_def(SX *f) {
                 d->vfname[v][i] = q->kid[0]->sym; d->vfty[v][i] = parse_type(q->kid[1]); } }
         body = NULL;
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
+    else if (!strcmp(sym_name[h], "fixture")) { if (f->kid[1]->k != 1) die("(fixture name \"path\")"); db_fixture_parse(d, f);
+        d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0; return d; }
     else die("unknown top-level form %s", sym_name[h]);
     d->body = body ? conv(body) : NULL; d->nloc = cur_nloc;
     d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); memcpy(d->callees, cl_buf, cl_n * sizeof(int));
