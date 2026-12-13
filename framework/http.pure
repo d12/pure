@@ -143,10 +143,10 @@
 ; ---- responses
 (def http.status-code (s) (if (or (< s 100) (> s 999)) 500 s))
 (def http.reason (s) bytes
-  (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
+  (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 206) "Partial Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
   (if (== s 303) "See Other" (if (== s 304) "Not Modified" (if (== s 400) "Bad Request" (if (== s 401) "Unauthorized" (if (== s 403) "Forbidden"
-  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 422) "Unprocessable Content"
-  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))
+  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 416) "Range Not Satisfiable" (if (== s 422) "Unprocessable Content"
+  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))))
 (def http.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c)))) ; no header injection
 (def http.cat3 ((a bytes) (b bytes) (c bytes)) bytes (bytes.concat (bytes.concat a b) c))
 (def http.line ((name bytes) (value bytes)) bytes (http.cat3 (http.clean name) ": " (bytes.concat (http.clean value) "\r\n")))
