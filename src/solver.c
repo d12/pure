@@ -751,7 +751,14 @@ static const char *sv_check_sat_once(void) {
 static const char *sv_check_sat_go(void) {
     static int maxr = -1; if (maxr < 0) { const char *v = getenv("PURE_SOLVER_EXT_ROUNDS"); maxr = v ? atoi(v) : 2; }
     const char *r = "unknown";
-    for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; }
+    sv_shift = sv_hidden = 0; for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; }
+    /* still resting on an array equality: once more with instances at the shifted indices concatenations read at
+     * (they help key comparisons and cost others, so they come last) */
+    if (!strcmp(r, "unknown") && sv_retry && !sv_late && sv_ext_inc) { sv_shift = 1; for (sv_xr = 1; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; } sv_shift = 0; }
+    /* reads that only array values mention (an id read from a function's result, inside a key): with them in the
+     * cone, their Ackermann constraints and summary instances: first the reads of functions with summaries, then all */
+    for (sv_deep = 1; sv_deep <= 2 && !strcmp(r, "unknown") && sv_retry && !sv_late && sv_hidden; sv_deep++) for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; }
+    sv_deep = 0;
     return r;
 }
 /* beta reduction and the theory closure can blow up: past 4M new terms (128 MB, plus the hash table) the query answers unknown, so auto asks Z3 instead of running out of memory */

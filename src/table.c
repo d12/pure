@@ -240,6 +240,19 @@ static void table_expand(SX *f, Buf *o) {
     for (int x = 0; x < t->ni; x++) { bprintf(o, "(and (== n (- (db-rank d "); { char k[1] = { (char)(x + 2) }; tb_pre(o, t, 1, k, 1); } bprintf(o, ") (db-rank d "); tb_ixp(o, t, x); bprintf(o, "))) "); }
     if (onepk) bprintf(o, "(and (or (== n 0) (<= (table.at-key-int (db-nth d (+ lo (- n 1)) \"\") %d) (table.at64 (db-get d (%s.seq-key) \"\") 0))) ", rl, T); /* ids are never reused */
     bprintf(o, "(for i 0 n ok 1 (and ok (%s.row-ok d (db-nth d (+ lo i) \"\"))))", T); if (onepk) bput(o, ")", 1); for (int x = 0; x < t->ni; x++) bput(o, ")", 1); bprintf(o, ")))\n");
+    /* T.valid's invariant at one point, as hypotheses a claim can take (T.valid quantifies over every row, which no
+     * solver query can assume; each of these is an instance of it).  T.IX.sound d v: if index IX holds v, its entry
+     * names a stored row whose fields are v.  T.fresh d: no row has the id the next insert takes. */
+    for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { const char *I = sym_name[t->isym[x]]; int n = t->inf[x]; const int *fl = t->ifl[x];
+        bprintf(o, "(def %s.%s.sound ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") (let p (%s.%s.prefix", T, I); tb_names(o, t, fl, n, "");
+        bprintf(o, ") (let e (db-get d p \"\") (or (not (db-has d p)) (and (== (len e) %d) (let k (table.cat (%s.rows) e) (and (db-has d k) (let r (%s.at d k) ", kb, T, T);
+        /* the row's own key and entry are stated as well as its fields: each follows from the others (an 8-byte round trip,
+         * a concatenation of equal values), but as equalities given outright they cost the solver no extensionality */
+        bprintf(o, "(and (and (bytes-same (%s.key", T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ") k) 1) ", T);
+        for (int i = 1; i < n; i++) bprintf(o, "(and ");
+        for (int i = 0; i < n; i++) { const char *fn = sym_name[t->fsym[fl[i]]]; bprintf(o, t->fty[fl[i]] == T_INT ? "(== (. %s %s r) %s)" : "(bytes-same (. %s %s r) %s)", T, fn, fn); if (i) bput(o, ")", 1); }
+        bprintf(o, ")))))))))\n"); }
+    if (onepk) bprintf(o, "(def %s.fresh ((d db)) (not (%s.has d (%s.next-id d))))\n", T, T, T);
     /* claims, for every database (no invariant assumed): a save that succeeds stores the row and its unique entries, a
      * delete removes the row, neither touches a key outside the table's prefix, and the codec gives back every field */
     char hyp[512]; { int n = 0, pl = strlen(t->pre); for (int i = 0; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, i + 1 < pl ? "(and (== (bget k %d 0) %d) " : "(== (bget k %d 0) %d)", i, (u8)t->pre[i]);
