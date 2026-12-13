@@ -8,7 +8,7 @@ Where things now live:
 |---|---|
 | `docs/PROMPTS.md` | The user's prompts, verbatim |
 | `src/*.c` | The native prototype in C: a unity build rooted at `src/pure.c` (see AGENTS.md for the per-file map) |
-| `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`), included by `pure.c` |
+| `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`, `build`), included by `pure.c` |
 | `examples/basics.pure` | Example program with tests and proofs |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
@@ -28,9 +28,18 @@ aarch64-linux-gnu-objdump -D -b binary -m aarch64 /tmp/pure_a64.bin
 
 # ARM64 under emulation (apt-get install qemu-user gcc-aarch64-linux-gnu)
 make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure
+
+# Standalone static ARM64 Linux executable (no libc): runs FN on argv ints, prints the result
+build/pure build examples/basics.pure count-primes -o build/count-primes
+qemu-aarch64 build/count-primes 200000           # 17984; runs natively on Graviton
+make blake3-check                                  # src/blake3.c against the official test vectors
 ```
 
-On Linux the JIT maps code read-write-execute. Native macOS on the M2 Pro needs `MAP_JIT` plus `pthread_jit_write_protect_np` around writes; that is not done yet.
+On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. The macOS path has been type-checked against stub Darwin declarations (`clang --target=aarch64-linux-gnu -D__APPLE__`) but not yet compiled with the real SDK or run on an M2.
+
+### Native executables (`pure build`)
+
+`src/elf.c` writes a static ARM64 Linux ELF with no libc, loader or section headers: a 64-byte ELF header, two program headers, then code. The code is FN's static call closure, compiled by the same `codegen()` as the JIT in production mode, so what tests ran is byte-for-byte what ships. Calls still go through the slot table: the second segment is a zero-fill RW mapping at `SLOTS_P`, and `_start` fills each used slot with an `adr`-computed address, so the file needs no relocations. `_start` parses argv as decimal i64s (missing ones are 0), calls FN, writes the result and a newline with `write`, and exits 0 via `exit`. The output is identical whether built on x86-64 or ARM64.
 
 ## The language (native prototype)
 
@@ -83,6 +92,12 @@ From the Python prototype (`research/python-prototype/`, report 2):
 - Memoised re-evaluation did 1.4% of a full run's work for logic edits.
 - Normalised hashing plus Z3 cut needless reruns after behaviour-preserving refactors from 3.77 tests to 0.11.
 
+- `pure build` (sandbox Xeon, gcc 13.2 aarch64 cross, qemu-aarch64 8.2):
+  - `count-primes` builds to an **848-byte** executable (408 bytes of code in 2 functions, the rest headers, `_start`, argv parsing and printing) in 0.08–0.5 ms, and prints 17,984 for 200,000 under qemu.
+  - The same algorithm in C: `aarch64-linux-gnu-gcc -O2 -static` (glibc, `printf`/`atol`) is 633,712 bytes (532,408 stripped); with `-nostdlib` and a hand-written `_start`, stripped, 1,056 bytes (468 of `.text`). gcc inlines both functions into 192 bytes of `main`, against Pure's 408.
+  - Run time under qemu, mean of 5 (emulated, so only indicative): gcc -O2 no-libc 42 ms, gcc -O2 glibc 50 ms, Pure 74 ms. Pure's inner loop is the gap; benchmarks on real Graviton are still needed.
+- BLAKE3 (`src/blake3.c`, portable scalar, -O2 on the Xeon): matches all 35 official test vectors (lengths 0 to 102,400, 131-byte extended output). It costs about 105 ns for 32 bytes, 330 ns for 100 bytes and 2.3 µs per KiB, against 15/55/500 ns for the old multiply-mix. A definition's hash input is usually under 200 bytes, so an edit pays well under 1 µs for its two hashes. NEON/AVX2 multi-chunk compression is not done; only inputs over 1 KiB would benefit.
+
 ## Next steps (the plan when this was handed off)
 
 1. **Benchmarks and an edit-loop driver** (`src/drivers.c`):
@@ -91,8 +106,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
    - *Speed:* the same kernels (nested arithmetic loops, primes, call-heavy chains, Collatz) in Pure, C at -O0 and -O2, Ruby 3.3 (also with `--yjit`), Python 3.13 and Node 22. Also code size against gcc's `.text`.
 2. **Proof-driven early cutoff.** When an edited function is proved equal to its old version, rerun nothing. Each affected test's trace must then add the static closure of the new body; otherwise later edits to newly called functions would be missed. The rule is described above and not yet implemented.
 3. **A persistent code cache on disk.** The pack file needs the symbol table persisted so slot ids stay stable across processes.
-4. **A minimal ELF writer** (static, no libc) for Linux ARM64/Graviton, to measure binary size. A Mach-O writer with an ad-hoc signature is needed later for macOS.
-5. **macOS JIT support** (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`).
+4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
+5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
    - records, arrays and strings, with per-request arena allocation (a request is a pure function, so it needs no GC);
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
@@ -101,7 +116,7 @@ From the Python prototype (`research/python-prototype/`, report 2):
 
 ## Known limits and caveats
 
-- **The hash is not cryptographic.** It is a 128-bit multiply-mix, so production should use BLAKE3 implemented in-tree.
+- **Content hashes are BLAKE3 truncated to 128 bits** (`hbytes`, in-tree in `src/blake3.c`): definition hashes, code-cache keys and proof keys. The old multiply-mix survives as `hfast`, only for the in-process symbol hash table, where a collision costs a probe and nothing is persisted.
 - **No memory is reclaimed.** Code from replaced definitions leaks in the code region, and replaced AST nodes leak.
 - **Fixed limits:** at most 6 parameters per function; ARM64 frames are capped at 4,095 bytes; symbol and trace tables are fixed at 1M entries.
 - **Trace cost scales with symbols, not work.** `run_test` clears and scans the whole trace table per test, so a 100k-symbol program costs about 100 KB per test.

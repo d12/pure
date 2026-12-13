@@ -6,7 +6,7 @@ PURE      := build/pure
 SRCS     := $(wildcard src/*.c)
 EXAMPLES := $(wildcard examples/*.pure)
 
-.PHONY: all test prove check arm64 clean
+.PHONY: all test prove check arm64 blake3-check clean
 
 all: $(PURE)
 
@@ -35,5 +35,10 @@ arm64:
 	@mkdir -p build
 	$(A64CC) $(CFLAGS) -static -o build/pure-a64 src/pure.c
 
+# src/blake3.c against the official test vectors.
+blake3-check:
+	@mkdir -p build
+	$(CC) -O2 -o build/blake3-check tests/blake3-check.c && build/blake3-check < tests/blake3-vectors.txt
+
 clean:
-	rm -f build/pure build/pure-a64
+	rm -f build/pure build/pure-a64 build/blake3-check
