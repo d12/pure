@@ -39,7 +39,7 @@ JSON is a data format, not a web one, so its encoder and validating reader are i
 The core calls a Pure entry point and binds its argument and result **by field name**. The records belong to the program (here, to the framework), not to the runtime, so the core has no request or response type.
 
 ```
-pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--frame FN] [--trap FN] [--push FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint ...] [--sign ...]
+pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--frame FN] [--trap FN] [--push FN] [--db DIR] [--workers N] [--health-port N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint ...] [--sign ...] [--allow-net CIDR]...
            [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--cache-mb N]
 ```
 
@@ -72,6 +72,8 @@ Each may take one more parameter, last: the config record (below).
 **Database.** If the entry takes a `db`, the host passes a pinned snapshot of the committed database and commits `O`'s `db` field when it differs, rerunning the call under the commit lock if another commit raced it. No reply leaves before the commit it reports is durable (group commit). This is unchanged from before the split (`docs/db.md`).
 
 **Keys (`--key NAME=FILE`).** The primitive `(mac name msg)` returns HMAC-SHA256 of `msg` under the key the runtime holds for `name`. The key is read from FILE at startup (at least 32 bytes, before workers fork) and is never a value: no primitive returns it, so it cannot reach a response, a log or the database. Under `pure serve` a name without a key traps (the `--trap` answer) and prints which `--key` is missing. Every other command (`test`, `run`, `prove`) uses a fixed public key derived from the name, so tests stay pure functions of the code and need no secret. This is the same rule as the outgoing transport's SigV4 and OAuth keys, and it is protocol-neutral: the framework uses it for signed cookies and CSRF tokens (`framework/session.pure`, `--key session=FILE`), and any program can use it for signed tokens or webhooks.
+
+**Signing keys.** A `--key` file in PEM (an EC P-256 private key) is a signing key instead: `(sign name msg)` is ES256 over `msg` and `(public-key name)` its public point, under the same rules (never a value; a key derived from the name outside `pure serve`). For keys that are values (a webhook's secret, a Web Push subscription's keys) the primitives `hmac-sha256`, `p256-ecdh`, `p256-public` and `aes128gcm` are pure functions of their arguments.
 
 **Config (`--config FILE`).** An entry's last parameter may be a record of `bytes` and `int` fields, which the host fills by field name from `name = value` files (later files override earlier ones: base, then environment). It is built once before the workers fork and passed to every call, so settings are values and the entry stays a pure function of its arguments. Startup refuses a field no file sets and a setting no field names. Secrets never go here: they are `--key` and `--sign`, which never become values (`docs/jobs.md`).
 
@@ -109,7 +111,7 @@ A flow app keeps its own `next` sum (the reply holding an `http.response`), so i
 
 ### The one deliberate exception: the outgoing transport
 
-Contract calls go out over HTTP/1.1 and HTTPS from the core (`src/client.c`), and the contract's request and raw records are bound to HTTP by field name (method, path, query, body, headers; status, body, headers). The divide bends here for one reason: **the runtime must hold what a program must never see as a value.** TLS sessions, SigV4 signing keys and OAuth tokens live in the core, and signing needs the request's method, path, query and headers in structured form (`--sign`). The same client also serves the runtime's own calls, such as shipping backups to S3 (`pure backup ship`). Contracts themselves are protocol-neutral: a contract is a request record, an outcome sum and a mold.
+Contract calls go out over HTTP/1.1 and HTTPS from the core (`src/client.c`), and the contract's request and raw records are bound to HTTP by field name (method, path, query, body, headers; status, body, headers). The divide bends here for one reason: **the runtime must hold what a program must never see as a value.** TLS sessions, SigV4 signing keys, OAuth and service-account tokens live in the core, and so does the address policy for endpoints whose host comes from data (`--endpoint NAME=public`: the request's `origin` field, checked against private and reserved ranges after resolution, `docs/effects.md`), and signing needs the request's method, path, query and headers in structured form (`--sign`). The same client also serves the runtime's own calls, such as shipping backups to S3 (`pure backup ship`). Contracts themselves are protocol-neutral: a contract is a request record, an outcome sum and a mold.
 
 The planned shape, once a second outgoing protocol appears (SMTP, a queue), is a transport interface in the core with HTTP(S) as one transport. The framework would supply the HTTP encoding in Pure, and the core would keep only the parts that need secrets (TLS, signing). Until then, the libraries of contracts for particular services (`lib/s3.pure`, `lib/gmail.pure`, `lib/codec.pure`) stay in `lib/`.
 
