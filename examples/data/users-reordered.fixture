@@ -1,0 +1,4 @@
+; the same map as users-renamed.fixture, written in another order: a new file hash, an empty diff
+("config/theme" "dark") ("zzz" "not a user")
+("user/\x00\x00\x00\x00\x00\x00\x00\x02" "grace hopper") ("user/\x00\x00\x00\x00\x00\x00\x00\x01" "ada")
+("seq" "\x00\x00\x00\x00\x00\x00\x00\x02")
