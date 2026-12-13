@@ -14,7 +14,8 @@
 (def bytes.starts-with ((s bytes) (p bytes)) (bytes.match-at s p 0))
 (def bytes.ends-with ((s bytes) (p bytes)) (bytes.match-at s p (- (len s) (len p))))
 (def bytes.find ((s bytes) (p bytes)) ; first index of p in s, or -1; "" is found at 0
-  (while i 0 (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (bytes.match-at s p i) i -1)))
+  (if (== (len p) 0) 0 (let c (bget p 0 0) ; the first byte filters positions before the call
+    (while i 0 (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (== (bget s i 0) c) (if (bytes.match-at s p i) i -1) -1)))))
 (def bytes.contains ((s bytes) (p bytes)) (>= (bytes.find s p) 0))
 (def bytes.index-of-byte ((s bytes) c) (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i -1)))
 (def bytes.count-byte ((s bytes) c) (for i 0 (len s) n 0 (+ n (== (bget s i 0) c))))
@@ -53,7 +54,8 @@
     (let ng (== (bget s 0 0) 45) (for i (bytes.sign-len s) (len s) v 0 (let d (- (bget s i 0) 48) (if ng (- (* v 10) d) (+ (* v 10) d)))))
     0))
 (def bytes.pow10 (p) (for j 0 19 r 1 (if (< j p) (* r 10) r))) ; 10^p for p in [0, 18]
-(def bytes.int-digits (n) (+ 1 (for p 1 19 k 0 (+ k (or (>= n (bytes.pow10 p)) (<= n (neg (bytes.pow10 p))))))))
+(def bytes.int-digits (n) ; |n| >= 10^p holds for a prefix of p = 1, 2, ..., so the count stops at the first p where it fails
+  (+ 1 (while p 1 19 k 0 (== k (- p 1)) (+ k (or (>= n (bytes.pow10 p)) (<= n (neg (bytes.pow10 p))))))))
 (def bytes.format-int (n) bytes ; works on negative digits, so MIN needs no negation
   (let ng (< n 0) (let k (+ (bytes.int-digits n) ng)
     (bytes k i (if (and ng (== i 0)) 45

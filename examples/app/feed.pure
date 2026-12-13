@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure
 ; A small social feed served by `pure serve --db DIR --key session=FILE`: signup/login with bearer sessions,
 ; posts, follows and a paginated feed, as a JSON API, plus HTML pages with a signed session cookie and CSRF
 ; tokens (framework/html.pure, framework/session.pure). Written to dogfood Pure; docs/dogfood.md lists what hurt.
@@ -11,7 +11,15 @@
 ;   Background jobs (lib/jobs.pure, run by `work` under --tick): a welcome mail per signup, enqueued in the signup's
 ;   own transaction and sent through Gmail (framework/mailer.pure: at most once), and an hourly sweep of expired sessions.
 ;   Settings come from --config (examples/app/config/*.conf) into the `config` record that `work` takes.
+;   Files (framework/storage.pure, docs/storage.md): POST /avatar (auth, multipart field avatar: a public image),
+;   GET /users/NAME/avatar -> 303 to a signed link; POST /files (auth, multipart field file: private to its owner),
+;   GET /files/ID (auth, owner only) -> 303 to a signed link; POST /uploads (auth, JSON filename, content-type, size)
+;   -> a presigned S3 PUT for a direct upload, then POST /uploads/ID; GET /blobs/ID/UNTIL/SIG serves a signed link.
+;   Bytes go to S3 by background job; large bodies arrive spooled to disk (http.request's blob), never in memory.
 ;   Bodies are forms or JSON objects (content-type: application/json), e.g. {"name":"ada","password":"..."}.
+;   Live updates (framework/live.pure, docs/live.md): GET /cable upgrades to a WebSocket authenticated by the session
+;   (cookie or bearer); channels "feed" (your timeline) and "posts" (a user's posts, {"name":N}); a new post is
+;   pushed to its author's followers as it commits.  GET /live.js is the page's client.
 ;   HTML: GET / (sign-in forms, or your feed with a post form)   POST /join, /signin (set the cookie)
 ;         POST /new, /signout (cookie session + CSRF token; every non-GET with a cookie needs the token)
 ;
@@ -21,16 +29,21 @@
 ; Storage is typed tables (docs/tables.md): each (table ...) declares a record, its key and indexes, and
 ; expands to the codec, get/save/del that keep every index in step, lookups and pages. No handler writes a
 ; raw key (lib/jobs.pure keeps its own queue keys), so no index or mirror can drift from its rows.
-; csrf: the token the request carries (csrf.given); site: its sec-fetch-site header
+; csrf: the token the request carries (csrf.given); site: its sec-fetch-site header; blob: a spooled body's reference, else ""
 (rec req (method bytes) (path bytes) (query bytes) (body bytes) (authorization bytes) (now int) (entropy bytes)
-  (content-type bytes) (cookie bytes) (site bytes) (csrf bytes))
+  (content-type bytes) (cookie bytes) (site bytes) (csrf bytes) (blob bytes))
 (rec res (db db) (http http.response))
 
 ; ---- tables
-(table user "u" (id int) (name bytes) (salt bytes) (pw bytes) (created int) (key id) (unique by-name name))
-(table email "e" (id int) (address bytes) (key id))                           ; read only by `me` and the welcome mail
+; Validations are (check ...) clauses: every save enforces them and answers (invalid (rule T.rule)), which a
+; handler must `case` (user-error, email-error); T.valid checks every stored row against them too.
+(table user "u" (id int) (name bytes) (salt bytes) (pw bytes) (created int) (key id) (unique by-name name)
+  (check name-length (len name 1 32)) (check name-chars (chars name "a-z0-9_")))
+(table email "e" (id int) (address bytes) (key id)                            ; read only by `me` and the welcome mail
+  (check address-length (len address 3 254)) (check address-at (fn email-has-at)))
 (table token "s" (id int) (th bytes) (uid int) (exp int) (key id) (unique by-hash th)) ; a session; th = blake3(token)
-(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index by-author author))
+(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index by-author author)
+  (check body-length (len body 1 280)) (check body-present (present body)))
 (table follows "f" (from int) (to int) (key from to) (index by-to to))        ; from follows to
 (table inbox "t" (user int) (post int) (key user post))                       ; post is in user's timeline (fan-out on write)
 
@@ -38,10 +51,8 @@
 (def user-name ((d db) id) bytes (. user name (user.get d id)))
 (def user-id ((d db) (name bytes)) (if (user.has-by-name d name) (. user id (user.by-name d name)) -1))
 ; saves that cannot clash (no unique index): on taken, d stays
-(def post-put ((d db) (p post)) db (case post.saved (post.save d p) (ok (d2) d2) (taken (x) d)))
 (def follow-put ((d db) a b) db (case follows.saved (follows.save d (new follows a b)) (ok (d2) d2) (taken (x) d)))
 (def tl-put ((d db) u p) db (case inbox.saved (inbox.save d (new inbox u p)) (ok (d2) d2) (taken (x) d)))
-(def email-put ((d db) id (e bytes)) db (case email.saved (email.save d (new email id e)) (ok (d2) d2) (taken (x) d)))
 
 ; ---- sessions and passwords
 (def ttl () 2592000000) ; 30 days in ms
@@ -66,19 +77,24 @@
 (def param ((r req) (name bytes)) bytes (if (is-json r) (json.get-str (. req body r) name) (http.form (. req body r) name)))
 (def query-int ((q bytes) (name bytes) dflt) (let s (http.form-raw q name) (if (bytes.is-int s) (bytes.parse-int s) dflt)))
 
-; ---- validation
-(def name-char (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))) (== c 95)))
-(def name-ok ((s bytes)) (and (and (>= (len s) 1) (<= (len s) 32)) (for i 0 (len s) ok 1 (and ok (name-char (bget s i 0))))))
-(def email-ok ((s bytes)) (and (<= (len s) 254) (> (bytes.index-of-byte s 64) 0)))
+; ---- validation: stored fields are checked by their tables; the password is never stored, so its rule is here
+(def email-has-at ((e email)) (> (bytes.index-of-byte (. email address e) 64) 0)) ; an @ after at least one byte
 (def password-ok ((s bytes)) (and (>= (len s) 8) (<= (len s) 128)))
-(def body-ok ((s bytes)) (and (>= (len s) 1) (<= (len s) 280)))
+; each table's rules, by name: a new (check ...) is a new variant, and these stop compiling until it has a message
+(def user-error ((w user.rule)) bytes (case user.rule w (name-length () "name: 1-32 of a-z 0-9 _") (name-chars () "name: 1-32 of a-z 0-9 _")))
+(def email-error ((w email.rule)) bytes (case email.rule w (address-length () "bad email") (address-at () "bad email")))
+(def post-error ((w post.rule)) bytes (case post.rule w (body-length () "post: 1-280 bytes") (body-present () "post: not only spaces")))
 
 ; ---- JSON (lib/json.pure: values are well-formed by construction, strings always escaped)
 (def jf ((k bytes) (v json)) json.fields (json.f k v))
 (def jf+ ((a json.fields) (b json.fields)) json.fields (json.f+ a b))
-(def post-json ((d db) (p post)) json
-  (json.obj (jf+ (jf+ (jf "id" (json.int (. post id p))) (jf "author" (json.str (user-name d (. post author p)))))
-                 (jf+ (jf "at" (json.int (. post at p))) (jf "body" (json.str (. post body p)))))))
+; Caching (docs/caching.md): a post's JSON is a function of its fields and its author's name only, so `pure serve`
+; caches it by those bytes ((cached ...)).  The handler still reads the row and the name, so its read set stays
+; exact; a changed post or a renamed author is simply another key, and nothing is ever invalidated.
+(def post-obj (id (author bytes) at (body bytes)) json
+  (json.obj (jf+ (jf+ (jf "id" (json.int id)) (jf "author" (json.str author))) (jf+ (jf "at" (json.int at)) (jf "body" (json.str body))))))
+(cached post-obj-cached post-obj)
+(def post-json ((d db) (p post)) json (post-obj-cached (. post id p) (user-name d (. post author p)) (. post at p) (. post body p)))
 
 (def reply ((d db) s (v json)) res (new res d (http.json s (json.bytes v))))
 ; msg: a literal needing no escapes.  Built without json.str, whose escaping loop would put every claim about a
@@ -118,13 +134,15 @@
   (reply (open-session d uid token now) s (json.obj (jf+ (jf "id" (json.int uid)) (jf "token" (json.str token))))))
 (def signup ((d db) (r req)) res
   (let name (param r "name") (let email (param r "email") (let pw (param r "password")
-    (if (not (name-ok name)) (err d 400 "name: 1-32 of a-z 0-9 _")
-    (if (not (email-ok email)) (err d 400 "bad email")
     (if (not (password-ok pw)) (err d 400 "password: 8-128 bytes")
     (let id (user.next-id d) (let salt (bytes.slice (. req entropy r) 0 16)
+      ; the request's writes are one value: answering with d (not d2) when the email is refused drops the user row too
       (case user.saved (user.save d (new user id name salt (pw-hash salt pw) (. req now r)))
-        (ok (d2) (session-reply (welcome-later (email-put d2 id email) id (. req now r)) 201 id (new-token r) (. req now r)))
-        (taken (x) (err d 409 "name taken"))))))))))))
+        (invalid (w) (err d 400 (user-error w)))
+        (taken (x) (err d 409 "name taken"))
+        (ok (d2) (case email.saved (email.save d2 (new email id email))
+          (invalid (w) (err d 400 (email-error w))) (taken (x) (err d 409 "email taken"))
+          (ok (d3) (session-reply (welcome-later d3 id (. req now r)) 201 id (new-token r) (. req now r)))))))))))))
 (def login ((d db) (r req)) res
   (let id (user-id d (param r "name"))
     (let u (user.get d id)
@@ -149,10 +167,10 @@
 (def logout ((d db) (r req) (a session.auth)) res (none (end-session d r a)))
 (def create-post ((d db) uid (r req)) res
   (let body (if (is-json r) (json.get-str (. req body r) "body") (. req body r))
-    (if (not (body-ok body)) (err d 400 "post: 1-280 bytes")
-      (let pid (post.next-id d) (let now (. req now r)
-        (let d2 (tl-put (post-put d (new post pid uid now body)) uid pid)
-          (reply (fan-out d2 uid pid) 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
+    (let pid (post.next-id d) (let now (. req now r)
+      (case post.saved (post.save d (new post pid uid now body))
+        (invalid (w) (err d 400 (post-error w))) (taken (x) (err d 409 ""))
+        (ok (d2) (reply (fan-out (tl-put d2 uid pid) uid pid) 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
 (def delete-post ((d db) uid pid) res
   (if (not (post.has d pid)) (err d 404 "no such post")
     (if (!= (. post author (post.get d pid)) uid) (err d 403 "not your post")
@@ -165,6 +183,44 @@
   (let t (user-id d name) (if (< t 0) (err d 404 "no such user") (none (follows.del d uid t)))))
 (def feed ((d db) uid (r req)) res (reply d 200 (list-posts d (feed-walk d uid (page-before r) (page-limit r)))))
 ;
+; ---- files (framework/storage.pure): avatars are public, files private to their owner; the bytes go to S3 by job
+(def owner-key (uid) bytes (bytes.concat "user/" (bytes.format-int uid))) ; the record storage.attach names: a user
+(def avatar-max () 5000000)
+(def file-max () 100000000)
+(def body-blob ((r req)) bytes (if (> (len (. req blob r)) 0) (. req blob r) (blob-of (. req body r)))) ; the body as a blob, spooled or not
+(def part ((r req) (name bytes)) multipart.part (multipart.get (body-blob r) (. req content-type r) name))
+(def soon ((r req)) (* (+ (/ (. req now r) 300000) 2) 300000)) ; links live 5-10 minutes; one URL per 5 minutes, so browsers can cache it
+(def made-reply ((r req) (m storage.made)) res ; a browser form goes home; an API client gets the id
+  (if (> (len (. req cookie r)) 0) (web (. storage.made db m) (http.redirect "/")) (reply (. storage.made db m) 201 (json.obj (jf "id" (json.int (. storage.made id m)))))))
+(def upload-of ((r req) uid public (p multipart.part)) storage.upload
+  (new storage.upload uid public (. multipart.part filename p) (. multipart.part content-type p) (. multipart.part data p)))
+(def set-avatar ((d db) uid (r req)) res
+  (let p (part r "avatar")
+    (if (not (. multipart.part ok p)) (err d 400 "avatar: a multipart form with a file named avatar")
+    (if (> (multipart.size p) (avatar-max)) (err d 413 "avatar: at most 5 MB")
+      (let m (storage.create d (. req now r) (. req entropy r) (upload-of r uid 1 p))
+        (if (not (storage.image (storage.get (. storage.made db m) (. storage.made id m)))) (err d 415 "avatar: a PNG, JPEG, GIF or WebP image")
+          (made-reply r (new storage.made (storage.attach (. storage.made db m) (owner-key uid) "avatar" (. storage.made id m) (. req now r)) (. storage.made id m)))))))))
+(def avatar-of ((d db) (name bytes) (r req)) res
+  (let id (user-id d name) (let b (if (< id 0) -1 (storage.attached d (owner-key id) "avatar"))
+    (if (< b 0) (err d 404 "no avatar") (web d (http.redirect (storage.link (storage.decide d -1 b) (soon r))))))))
+(def upload-file ((d db) uid (r req)) res
+  (let p (part r "file")
+    (if (not (. multipart.part ok p)) (err d 400 "file: a multipart form with a file named file")
+    (if (> (multipart.size p) (file-max)) (err d 413 "file: at most 100 MB")
+      (made-reply r (storage.create d (. req now r) (. req entropy r) (upload-of r uid 0 p)))))))
+(def get-file ((d db) uid id (r req)) res ; storage.decide: the owner only (storage-private-owner-only)
+  (let a (storage.decide d uid id) (if (storage.allowed a) (web d (http.redirect (storage.link a (soon r)))) (err d 404 "no such file"))))
+(def direct-upload ((d db) uid (r req)) res ; JSON {"filename","content-type","size"}: the client PUTs to url, then POSTs /uploads/ID
+  (let b (. req body r) (let size (json.get-int b "size" -1)
+    (if (or (< size 0) (> size (file-max))) (err d 400 "size: 0 to 100 MB")
+      (let m (storage.direct-create d (. req now r) (. req entropy r) (new storage.upload uid 0 (json.get-str b "filename") (json.get-str b "content-type") "") size)
+        (case storage.access (storage.decide (. storage.made db m) uid (. storage.made id m))
+          (allow (g) (reply (. storage.made db m) 201 (json.obj (jf+ (jf "id" (json.int (. storage.made id m))) (jf "url" (json.str (storage.upload-url g (. req now r))))))))
+          (deny (s) (err d 500 "upload"))))))))
+(def confirm-upload ((d db) uid id (r req)) res
+  (case storage.access (storage.decide d uid id) (allow (g) (new res (storage.confirm d g (. req now r)) (http.respond 202 ""))) (deny (s) (err d 404 "no such file"))))
+;
 ; ---- HTML pages (framework/html.pure: text is always escaped; framework/session.pure: signed cookie, CSRF)
 (def layout ((body html)) html
   (html.doc "Feed" (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width")))
@@ -175,20 +231,28 @@
   (html.cat3 (notice msg)
     (html.form "/signin" "" (html.cat3 (html.input "text" "name" "Name") (html.input "password" "password" "Password") (html.button "Sign in")))
     (html.form "/join" "" (html.cat4 (html.input "text" "name" "Name") (html.input "email" "email" "Email") (html.input "password" "password" "Password") (html.button "Sign up")))))
-(def post-item ((d db) (p post)) html
-  (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int (. post id p))))
-    (html.cat3 (html.el "a" (html.attr "href" (bytes.concat "/users/" (user-name d (. post author p)))) (html.text (user-name d (. post author p))))
-      (html.text ": ") (html.text (. post body p)))))
+(def post-li (id (author bytes) (body bytes)) html ; a fragment of its fields only, cached like post-obj
+  (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int id)))
+    (html.cat3 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body))))
+(cached post-li-cached post-li)
+(def post-item ((d db) (p post)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p)))
 (def timeline ((d db) uid) html
   (let w (feed-walk d uid 9223372036854775807 20)
     (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text "Nothing here yet: follow someone."))
       (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i))))))))
+(def avatar-img ((d db) uid) html
+  (if (< (storage.attached d (owner-key uid) "avatar") 0) (html.empty)
+    (html.void "img" (html.attrs3 (html.attr "src" (bytes.cat3 "/users/" (user-name d uid) "/avatar")) (html.attr "alt" "") (html.attr "width" "48")))))
+(def avatar-form ((tok bytes)) html
+  (html.upload-form "/avatar" tok (html.cat (html.tag "label" (html.cat (html.text "Avatar ") (html.void "input" (html.attrs3 (html.attr "type" "file") (html.attr "name" "avatar") (html.attr "accept" "image/*")))))
+    (html.button "Upload"))))
 (def signed-in ((d db) uid (tok bytes) (msg bytes)) html
-  (html.cat5 (html.el "p" (html.no-attrs) (html.cat (html.text "Signed in as ") (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))
+  (html.cat6 (html.el "p" (html.no-attrs) (html.cat3 (avatar-img d uid) (html.text " Signed in as ") (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))
+    (avatar-form tok)
     (notice msg)
     (html.form "/new" tok (html.cat (html.el "textarea" (html.attrs+ (html.attr "name" "body") (html.attr "maxlength" "280")) (html.empty)) (html.button "Post")))
     (timeline d uid)
-    (html.form "/signout" tok (html.button "Sign out"))))
+    (html.cat (html.form "/signout" tok (html.button "Sign out")) (html.el "script" (html.attr "src" "/live.js") (html.empty)))))
 (def csrf-token ((r req) (a session.auth)) bytes (case session.auth a (user (s) (csrf.token s (. req entropy r))) (anon () "") (forbidden () "")))
 (def home ((d db) (r req) (a session.auth) status (msg bytes)) res
   (let uid (auth d r a) (page d status (if (< uid 0) (sign-in msg) (signed-in d uid (csrf-token r a) msg)))))
@@ -197,13 +261,15 @@
   (if (>= (http.status (. res http o)) 300) (home (. res db o) r (make session.auth anon) (http.status (. res http o)) (json-error o))
     (web (. res db o) (session.save (http.redirect "/") (cookie-name) (session.new (. req entropy r) (new-token r) (+ (. req now r) (ttl))) (. req now r)))))
 (def web-post ((d db) uid (r req) (a session.auth)) res
-  (let o (create-post d uid (new req (. req method r) (. req path r) "" (http.form (. req body r) "body") "" (. req now r) (. req entropy r) "" "" "" ""))
+  (let o (create-post d uid (new req (. req method r) (. req path r) "" (http.form (. req body r) "body") "" (. req now r) (. req entropy r) "" "" "" "" ""))
     (if (== (http.status (. res http o)) 201) (web (. res db o) (http.redirect "/")) (home d r a 400 (json-error o)))))
 (def web-logout ((d db) (r req) (a session.auth)) res (web (end-session d r a) (cookie.clear (http.redirect "/") (cookie-name))))
 
 ; ---- routing
-(sum proute (signup) (login) (profile (name bytes)) (user-posts (name bytes)) (show-post (id int)) (home) (web-signup) (web-login))
-(sum aroute (logout) (me) (create-post) (delete-post (id int)) (follow (name bytes)) (unfollow (name bytes)) (feed) (web-post) (web-logout))
+(sum proute (signup) (login) (profile (name bytes)) (user-posts (name bytes)) (show-post (id int)) (home) (web-signup) (web-login)
+  (avatar-of (name bytes)) (blob-link) (live-js))
+(sum aroute (logout) (me) (create-post) (delete-post (id int)) (follow (name bytes)) (unfollow (name bytes)) (feed) (web-post) (web-logout)
+  (set-avatar) (upload-file) (get-file (id int)) (direct-upload) (confirm-upload (id int)))
 (sum route (pub (p proute)) (priv (a aroute)) (missing) (bad-method))
 (def seg ((p bytes) k) bytes (bytes.split-nth p 47 (+ k 1)))
 (def nsegs ((p bytes)) (bytes.count-byte p 47))
@@ -213,6 +279,7 @@
 (def classify ((r req)) route
   (let m (. req method r) (let p (. req path r) (let n (nsegs p) (let s0 (seg p 0) (let s1 (seg p 1)
     (if (bytes.eq p "/") (pub-if m "GET" (make proute home))
+    (if (bytes.eq p "/live.js") (pub-if m "GET" (make proute live-js))
     (if (bytes.eq p "/join") (pub-if m "POST" (make proute web-signup))
     (if (bytes.eq p "/signin") (pub-if m "POST" (make proute web-login))
     (if (bytes.eq p "/new") (priv-if m "POST" (make aroute web-post))
@@ -223,21 +290,32 @@
     (if (bytes.eq p "/me") (priv-if m "GET" (make aroute me))
     (if (bytes.eq p "/feed") (priv-if m "GET" (make aroute feed))
     (if (bytes.eq p "/posts") (priv-if m "POST" (make aroute create-post))
+    (if (and (== n 1) (bytes.eq s0 "avatar")) (priv-if m "POST" (make aroute set-avatar))
+    (if (and (== n 1) (bytes.eq s0 "files")) (priv-if m "POST" (make aroute upload-file))
+    (if (and (== n 1) (bytes.eq s0 "uploads")) (priv-if m "POST" (make aroute direct-upload))
+    (if (and (== n 2) (and (bytes.eq s0 "files") (>= (id-seg p 1) 0))) (priv-if m "GET" (make aroute get-file (id-seg p 1)))
+    (if (and (== n 2) (and (bytes.eq s0 "uploads") (>= (id-seg p 1) 0))) (priv-if m "POST" (make aroute confirm-upload (id-seg p 1)))
+    (if (and (== n 4) (bytes.eq s0 "blobs")) (pub-if m "GET" (make proute blob-link))
     (if (and (== n 2) (bytes.eq s0 "users")) (pub-if m "GET" (make proute profile s1))
     (if (and (== n 3) (and (bytes.eq s0 "users") (bytes.eq (seg p 2) "posts"))) (pub-if m "GET" (make proute user-posts s1))
+    (if (and (== n 3) (and (bytes.eq s0 "users") (bytes.eq (seg p 2) "avatar"))) (pub-if m "GET" (make proute avatar-of s1))
     (if (and (== n 2) (and (bytes.eq s0 "posts") (>= (id-seg p 1) 0)))
       (if (bytes.eq m "GET") (make route pub (make proute show-post (id-seg p 1))) (priv-if m "DELETE" (make aroute delete-post (id-seg p 1))))
     (if (and (== n 2) (bytes.eq s0 "follow"))
       (if (bytes.eq m "POST") (make route priv (make aroute follow s1)) (priv-if m "DELETE" (make aroute unfollow s1)))
-      (make route missing))))))))))))))))))))))
+      (make route missing))))))))))))))))))))))))))))))
 (def run-pub ((d db) (x proute) (r req) (a session.auth)) res
   (case proute x (signup () (signup d r)) (login () (login d r)) (profile (name) (profile d name))
     (user-posts (name) (user-posts d name r)) (show-post (id) (show-post d id))
-    (home () (home d r a 200 "")) (web-signup () (web-session (signup d r) r)) (web-login () (web-session (login d r) r))))
+    (home () (home d r a 200 "")) (web-signup () (web-session (signup d r) r)) (web-login () (web-session (login d r) r))
+    (avatar-of (name) (avatar-of d name r)) (blob-link () (web d (storage.serve d (. req path r) (. req now r))))
+    (live-js () (web d (http.with-header (http.respond 200 (live-js)) "content-type" "text/javascript")))))
 (def run-priv ((d db) (x aroute) uid (r req) (a session.auth)) res
   (case aroute x (logout () (logout d r a)) (me () (me d uid)) (create-post () (create-post d uid r)) (delete-post (id) (delete-post d uid id))
     (follow (name) (follow d uid name)) (unfollow (name) (unfollow d uid name)) (feed () (feed d uid r))
-    (web-post () (web-post d uid r a)) (web-logout () (web-logout d r a))))
+    (web-post () (web-post d uid r a)) (web-logout () (web-logout d r a))
+    (set-avatar () (set-avatar d uid r)) (upload-file () (upload-file d uid r)) (get-file (id) (get-file d uid id r))
+    (direct-upload () (direct-upload d uid r)) (confirm-upload (id) (confirm-upload d uid id r))))
 (def gate ((d db) (rt route) uid) int ; 0: go on; else the status to answer before any handler runs
   (case route rt (pub (x) 0) (priv (x) (if (< uid 0) 401 0)) (missing () 404) (bad-method () 405)))
 (def respond ((d db) (r req) (a session.auth)) res ; a: the session check (framework/session.pure) passed
@@ -253,14 +331,20 @@
 
 ; ---- on the web framework (framework/http.pure, docs/architecture.md): the app keeps its own request and
 ; response records, and main maps them to and from HTTP.
-;   pure serve lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure examples/app/feed.pure main \
-;     --frame http.framer --trap http.trap --db DIR --key session=KEYFILE
-(def main ((d db) (x http.in)) http.dbout
-  (let r (http.parse x)
-    (let o (handle d (new req (. http.request method r) (. http.request path r) (. http.request query r) (. http.request body r)
-                        (http.header r "authorization") (. http.request now r) (. http.request entropy r)
-                        (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r)))
-      (new http.dbout (. res db o) (http.render (. res http o) 0)))))
+;   pure serve FILES examples/app/feed.pure main --frame live.framer --trap live.trap --push push --db DIR --key session=KEYFILE
+; One port serves HTTP and the WebSocket at /cable (framework/live.pure): the connection's state says which it speaks.
+(def to-req ((r http.request)) req
+  (new req (. http.request method r) (. http.request path r) (. http.request query r) (. http.request body r)
+    (http.header r "authorization") (. http.request now r) (. http.request entropy r)
+    (http.header r "content-type") (http.header r "cookie") (http.header r "sec-fetch-site") (csrf.given r) (. http.request blob r)))
+(def main ((d db) (x live.in)) live.out
+  (if (live.ws x) (cable d x)
+    (let r (http.parse (live.http x))
+      (if (bytes.eq (. http.request path r) "/cable") (cable-open d r)
+        (let o (handle d (to-req r))
+          ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body
+          (live.with-notify (live.http-out (. res db o) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0) 0)
+            (post-topics d (. res db o))))))))
 
 ;
 ; ---- background jobs (docs/jobs.md).  The host runs `work` on a timer and after commits, one transaction per step:
@@ -268,12 +352,18 @@
 ;     --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
 (rec config (env bytes) (base-url bytes) (welcome-mail int) (sweep-every-ms int)) ; one field per setting, all required
 (rec tick.in (now int) (entropy bytes))
-(sum work-ev (tick (x tick.in)) (gmail.send (st jobs.job) (o gmail.send-out) (x tick.in)))
-(sum work-next (done) (gmail.send (st jobs.job) (call gmail.req)))
+(sum work-ev (tick (x tick.in)) (gmail.send (st jobs.job) (o gmail.send-out) (x tick.in))
+  (s3.put-blob (st jobs.job) (o s3.put-out) (x tick.in)) (s3.head (st jobs.job) (o s3.head-out) (x tick.in)) (s3.delete (st jobs.job) (o s3.delete-out) (x tick.in)))
+(sum work-next (done) (gmail.send (st jobs.job) (call gmail.req))
+  (s3.put-blob (st jobs.job) (call s3.blob-req)) (s3.head (st jobs.job) (call s3.req)) (s3.delete (st jobs.job) (call s3.req)))
+(def lease () (max (mailer.lease) (storage.lease))) ; the longest call a job makes: a big upload
 (rec work-out (db db) (wait int) (next work-next))
-(def welcome-kind () 1)
-(def sweep-kind () 2)
-(def welcome-later ((d db) uid now) db (jobs.enqueue d now (welcome-kind) (table.be64 uid))) ; in the signup's transaction
+; the app's jobs: (codec job) derives each variant's stable kind and the args encoding, so no kind is numbered by
+; hand, and `perform` must `case` every variant (a new one does not compile until it is handled)
+(sum job (welcome (uid int)) (sweep (after int)))
+(codec job)
+(def enqueue ((d db) now (v job)) db (jobs.enqueue d now (job.kind v) (job.args v)))
+(def welcome-later ((d db) uid now) db (enqueue d now (make job welcome uid))) ; in the signup's transaction
 ; the message is built when the job runs, from the user as stored then and the deployment's base URL
 (def welcome-mail ((d db) uid (c config)) mail
   (new mail (. email address (email.get d uid)) (j "Welcome to Feed, " (user-name d uid))
@@ -286,40 +376,47 @@
     (for i 0 (len a) s (new sweep-st d from (len a))
       (let x (get a i (new token 0 "" 0 0))
         (new sweep-st (if (>= now (. token exp x)) (token.del (. sweep-st db s) (. token id x)) (. sweep-st db s)) (. token id x) (len a))))))
-(def run-sweep ((d db) (jb jobs.job) now (c config)) db
-  (let args (. jobs.job args jb) (let f (sweep d (if (== (len args) 8) (table.at64 args 0) 0) now)
-    (if (== (. sweep-st n f) (sweep-batch)) (jobs.again-with (. sweep-st db f) jb (+ now 1000) (table.be64 (. sweep-st last f)))
-      (jobs.again-with (. sweep-st db f) jb (+ now (max 1000 (. config sweep-every-ms c))) "")))))
+(def run-sweep ((d db) (jb jobs.job) from now (c config)) db
+  (let f (sweep d from now)
+    (if (== (. sweep-st n f) (sweep-batch)) (jobs.again-with (. sweep-st db f) jb (+ now 1000) (job.args (make job sweep (. sweep-st last f))))
+      (jobs.again-with (. sweep-st db f) jb (+ now (max 1000 (. config sweep-every-ms c))) (job.args (make job sweep 0))))))
 (def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
 (def mail-step ((jb jobs.job) (g mailer.go)) work-out
   (case mailer.go g (send (q d) (new work-out d 0 (make work-next gmail.send jb q))) (skip (d) (finished d))))
+(def store-step ((jb jobs.job) (g storage.go)) work-out
+  (case storage.go g (put (q d) (new work-out d 0 (make work-next s3.put-blob jb q))) (head (q d) (new work-out d 0 (make work-next s3.head jb q)))
+    (del (q d) (new work-out d 0 (make work-next s3.delete jb q))) (skip (d) (finished d))))
 (def perform ((d db) (jb jobs.job) now (c config)) work-out
-  (let k (. jobs.job kind jb)
-    (if (== k (welcome-kind))
-      (if (. config welcome-mail c) (mail-step jb (mailer.send d jb (welcome-mail d (table.at64 (. jobs.job args jb) 0) c))) (finished (jobs.done d jb)))
-    (if (== k (sweep-kind)) (finished (run-sweep d jb now c))
-    (if (== k (mailer.kind)) (mail-step jb (mailer.start d jb))
+  (if (storage.kind jb) (store-step jb (storage.start d jb))
+  (case job.decoded (job.dec (. jobs.job kind jb) (. jobs.job args jb))
+    (ok (v) (case job v
+      (welcome (uid) (if (. config welcome-mail c) (mail-step jb (mailer.send d jb (welcome-mail d uid c))) (finished (jobs.done d jb))))
+      (sweep (from) (finished (run-sweep d jb from now c)))))
+    (unknown () (if (mailer.owns jb) (mail-step jb (mailer.start d jb))
       (finished (jobs.fail d jb))))))) ; a kind this version does not know: kept in the dead set
 (def work ((d db) (ev work-ev) (c config)) work-out
   (case work-ev ev
-    (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (sweep-kind) "")
-      (case jobs.picked (jobs.pick d0 now (mailer.lease)) (idle (w) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
-    (gmail.send (jb o x) (finished (mailer.after d jb o (. tick.in now x))))))
+    (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (job.kind (make job sweep 0)) (job.args (make job sweep 0)))
+      (case jobs.picked (jobs.pick d0 now (lease)) (idle (w) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
+    (gmail.send (jb o x) (finished (mailer.after d jb o (. tick.in now x))))
+    (s3.put-blob (jb o x) (finished (storage.after-put d jb o (. tick.in now x))))
+    (s3.head (jb o x) (finished (storage.after-head d jb o (. tick.in now x))))
+    (s3.delete (jb o x) (finished (storage.after-delete d jb o (. tick.in now x))))))
 
 ; ---- tests: each is a sequence of requests through handle, threading the database by hand
 (def ent (s) bytes (bytes 32 i (+ (* s 7) i)))                     ; the entropy a request with seed s carries
 (def tok (s) bytes (bytes.hex (bytes.slice (ent s) 16 32)))               ; so the token a signup or login with seed s issues
 (def call ((d db) (m bytes) (target bytes) (b bytes) s now) res ; target: path?query; s > 0: authenticated as the session from seed s
   (let qi (bytes.index-of-byte target 63) (let p (if (< qi 0) target (bytes.slice target 0 qi)) (let q (if (< qi 0) "" (bytes.slice target (+ qi 1) (len target)))
-    (handle d (new req m p q b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "application/x-www-form-urlencoded" "" "" ""))))))
+    (handle d (new req m p q b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "application/x-www-form-urlencoded" "" "" "" ""))))))
 (def st ((r res)) (http.status (. res http r)))
 (def bd ((r res)) bytes (http.body (. res http r)))
 (def has ((r res) (x bytes)) (bytes.contains (bd r) x))
-(def jcall ((d db) (m bytes) (p bytes) (b bytes) s) res (handle d (new req m p "" b (if (> s 0) (j "Bearer " (tok s)) "") 5000 (ent s) "application/json" "" "" "")))
+(def jcall ((d db) (m bytes) (p bytes) (b bytes) s) res (handle d (new req m p "" b (if (> s 0) (j "Bearer " (tok s)) "") 5000 (ent s) "application/json" "" "" "" "")))
 ; browser requests: a cookie jar of one cookie, the CSRF token a page carried, the entropy seed and the clock
 (rec browser (cookie bytes) (csrf bytes) (seed int) (now int))
 (def visit ((d db) (m bytes) (p bytes) (b bytes) (w browser)) res
-  (handle d (new req m p "" b "" (. browser now w) (ent (. browser seed w)) "application/x-www-form-urlencoded" (. browser cookie w) "same-origin" (. browser csrf w))))
+  (handle d (new req m p "" b "" (. browser now w) (ent (. browser seed w)) "application/x-www-form-urlencoded" (. browser cookie w) "same-origin" (. browser csrf w) "")))
 (def set-cookie ((r res)) bytes ; "s=VALUE" from the response's set-cookie header, "" if none
   (let h (. http.response headers (. res http r)) (let a (bytes.find h "set-cookie: ")
     (if (< a 0) "" (let v (bytes.slice h (+ a 12) (len h)) (bytes.slice v 0 (bytes.index-of-byte v 59)))))))
@@ -339,6 +436,16 @@
   (and (== (st r) 201) (bytes.eq (bd r) (j (j "{\"id\":1,\"token\":\"" (tok 1)) "\"}")))))
 (test app-signup-taken (== (st (call (world) "POST" "/signup" "name=ada&email=a%40b.c&password=hunter222" 9 5)) 409))
 (test app-signup-bad-name (== (st (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5)) 400))
+(test app-signup-bad-email-keeps-nothing ; the user row was saved before the email failed its check: answering d drops it
+  (let r (call (db-empty) "POST" "/signup" "name=ada&email=nobody&password=hunter222" 9 5)
+    (and (and (== (st r) 400) (has r "bad email")) (and (== (db-count (after r)) 0) (== (jobs.queued (after r)) 0)))))
+(test app-post-blank (let r (call (world) "POST" "/posts" "  \n " 1 7000) (and (== (st r) 400) (has r "not only spaces"))))
+(test app-rule-names (and (bytes.eq (user.rule-name (make user.rule name-chars)) "name-chars") (== (post.rule-index (make post.rule body-present)) 2)))
+(test app-tables-reject-invalid-rows ; a row written around save (raw key) that breaks a check fails T.valid
+  (not (post.valid (db-put (world) (post.key 9) (post.enc (new post 9 1 0 ""))))))
+(test app-unknown-job-dead (let d (drain (jobs.enqueue (db-empty) 0 12345 "") 1000 (cfg-quiet)) (== (jobs.dead d) 1)))
+(test app-cached-is-the-function (and (bytes.eq (json.bytes (post-obj-cached 1 "ada" 2 "x")) (json.bytes (post-obj 1 "ada" 2 "x")))
+  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c")) (html.bytes (post-li 3 "a<b" "c")))))
 (test app-signup-short-password (== (st (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=x" 9 5)) 400))
 (test app-login (let r (call (world) "POST" "/login" "name=bob&password=hunter222" 7 9000)
   (and (== (st r) 200) (== (st (call (after r) "GET" "/me" "" 7 9001)) 200))))
@@ -405,7 +512,7 @@
   (let d (web-world) (let other (signed-in-as d "eve" 5) (let d2 (after (visit d "POST" "/join" "name=eve&email=e%40e.f&password=hunter222" (new browser "" "" 5 1000)))
     (let t (page-token (visit d2 "GET" "/" "" other)) (== (st (visit d2 "POST" "/new" "body=hi" (with-token (dee) t 6000))) 403))))))
 (test app-web-cross-site-refused (let d (web-world) (let t (page-token (visit d "GET" "/" "" (dee)))
-  (== (st (handle d (new req "POST" "/new" "" "body=hi" "" 6000 (ent 4) "application/x-www-form-urlencoded" (. browser cookie (dee)) "cross-site" t))) 403))))
+  (== (st (handle d (new req "POST" "/new" "" "body=hi" "" 6000 (ent 4) "application/x-www-form-urlencoded" (. browser cookie (dee)) "cross-site" t ""))) 403))))
 (test app-web-forged-cookie (let d (web-world) (let c (. browser cookie (dee))
   (and (== (st (visit d "GET" "/me" "" (new browser (j (bytes.slice c 0 (- (len c) 1)) "0") "" 4 5000))) 401) (== (st (visit d "GET" "/me" "" (dee))) 200)))))
 (test app-web-cookie-expires (and (== (st (visit (web-world) "GET" "/me" "" (new browser (. browser cookie (dee)) "" 4 (+ 999 (ttl))))) 200)
@@ -423,16 +530,18 @@
 (def cfg-quiet () config (new config "test" "https://feed.test" 0 3600000))
 (def tick-at ((d db) now (c config)) work-out (work d (make work-ev tick (new tick.in now (ent 0))) c))
 (def wdb ((o work-out)) db (. work-out db o))
-(def calls ((o work-out)) (case work-next (. work-out next o) (done () 0) (gmail.send (jb q) 1)))
+(def calls ((o work-out)) (case work-next (. work-out next o) (done () 0) (gmail.send (jb q) 1) (s3.put-blob (jb q) 2) (s3.head (jb q) 3) (s3.delete (jb q) 4)))
 (def outcome ((o work-out) (out gmail.send-out) now) work-out ; the runtime made the call; this is what Gmail answered
-  (case work-next (. work-out next o) (done () o) (gmail.send (jb q) (work (wdb o) (make work-ev gmail.send jb out (new tick.in now (ent 0))) (cfg)))))
+  (case work-next (. work-out next o) (done () o) (gmail.send (jb q) (work (wdb o) (make work-ev gmail.send jb out (new tick.in now (ent 0))) (cfg)))
+    (s3.put-blob (jb q) o) (s3.head (jb q) o) (s3.delete (jb q) o)))
 (def drain ((d db) now (c config)) db (for i 0 6 dd d (wdb (tick-at dd now c))))
 (def sessions ((d db)) (token.count d))
 (test app-signup-enqueues-welcome (and (== (jobs.queued (signup-as (db-empty) "ada" 1)) 1)
   (== (jobs.queued (after (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5))) 0))) ; a failed signup enqueues nothing
 (test app-welcome-mail (case work-next (. work-out next (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg))) (done () 0)
-  (gmail.send (jb q) (and (== (. jobs.job kind jb) (welcome-kind))
-    (bytes.contains (. gmail.req body q) (codec.b64url (gmail.message "ada@example.com" "Welcome to Feed, ada" "Hello ada,\n\nYour account is ready. Sign in at https://feed.test/\n")))))))
+  (gmail.send (jb q) (and (== (. jobs.job kind jb) (job.kind (make job welcome 0)))
+    (bytes.contains (. gmail.req body q) (codec.b64url (gmail.message "ada@example.com" "Welcome to Feed, ada" "Hello ada,\n\nYour account is ready. Sign in at https://feed.test/\n")))))
+  (s3.put-blob (jb q) 0) (s3.head (jb q) 0) (s3.delete (jb q) 0)))
 (test app-welcome-sent-once (let o (outcome (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg)) (make gmail.send-out sent "m1") 2100)
   (let d (wdb o) (and (and (not (calls o)) (== (jobs.queued d) 1)) ; only the session sweep is left
     (and (not (calls (tick-at d 2200 (cfg)))) (not (calls (tick-at (wdb (tick-at d 2200 (cfg))) 99999999 (cfg)))))))))
@@ -442,11 +551,54 @@
   (and (not (calls (tick-at d 2200 (cfg)))) (calls (tick-at (wdb (tick-at d 2200 (cfg))) 9000 (cfg)))))) ; the 2200 tick runs the sweep
 (test app-welcome-lease-lost-not-resent ; the process died mid-call: the job comes back interrupted and is not sent again
   (let d (wdb (tick-at (wdb (tick-at (signup-as (db-empty) "ada" 1) 2000 (cfg))) 2000 (cfg))) ; the welcome call, then the sweep
-    (and (not (calls (tick-at d (+ 2001 (mailer.lease)) (cfg)))) (== (jobs.dead (wdb (tick-at d (+ 2001 (mailer.lease)) (cfg)))) 1))))
+    (and (not (calls (tick-at d (+ 2001 (lease)) (cfg)))) (== (jobs.dead (wdb (tick-at d (+ 2001 (lease)) (cfg)))) 1))))
 (test app-welcome-mail-off (let d (drain (signup-as (db-empty) "ada" 1) 2000 (cfg-quiet)) (and (== (jobs.queued d) 1) (== (jobs.dead d) 0))))
 (test app-sweep-expired-sessions (and (== (sessions (drain (world) 5000 (cfg-quiet))) 3) (== (sessions (drain (world) (+ 1000 (ttl)) (cfg-quiet))) 0)))
 
+; files: multipart uploads through handle, the upload job through work, links followed as a browser would
+(def mp ((field bytes) (fname bytes) (data bytes)) bytes ; a multipart/form-data body with one file
+  (bytes.cat3 (bytes.cat3 "--XyZ\r\nContent-Disposition: form-data; name=\"" field "\"; filename=\"") (bytes.concat fname "\"\r\nContent-Type: image/png\r\n\r\n")
+    (bytes.concat data "\r\n--XyZ--\r\n")))
+(def mcall ((d db) (p bytes) (b bytes) s now) res
+  (handle d (new req "POST" p "" b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s) "multipart/form-data; boundary=XyZ" "" "" "" "")))
+(def png () bytes (bytes.concat "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x30\x00\x00\x00\x30\x08\x02\x00\x00\x00" "pixels"))
+(def location ((r res)) bytes (let h (. http.response headers (. res http r)) (let a (bytes.find h "location: ")
+  (if (< a 0) "" (let v (bytes.slice h (+ a 10) (len h)) (bytes.slice v 0 (bytes.index-of-byte v 13)))))))
+(def with-avatar () db (after (mcall (world) "/avatar" (mp "avatar" "me.png" (png)) 1 5000)))
+(def s3-put ((o work-out) (out s3.put-out) now) work-out
+  (case work-next (. work-out next o) (s3.put-blob (jb q) (work (wdb o) (make work-ev s3.put-blob jb out (new tick.in now (ent 0))) (cfg-quiet))) (done () o)
+    (gmail.send (jb q) o) (s3.head (jb q) o) (s3.delete (jb q) o)))
+(test app-avatar-upload (let r (mcall (world) "/avatar" (mp "avatar" "me.png" (png)) 1 5000)
+  (and (== (st r) 201) (let l (location (call (after r) "GET" "/users/ada/avatar" "" 0 5000))
+    (and (bytes.starts-with l "/blobs/1/") (let f (call (after r) "GET" l "" 0 5001)
+      (and (and (== (st f) 200) (bytes.eq (bd f) (png))) (bytes.contains (. http.response headers (. res http f)) "content-type: image/png"))))))))
+(test app-avatar-must-be-an-image (let d (world) (let r (mcall d "/avatar" (mp "avatar" "x.png" "<svg onload=alert(1)>") 1 5000)
+  (and (== (st r) 415) (== (db-count (after r)) (db-count d))))))
+(test app-avatar-needs-session (and (== (st (mcall (world) "/avatar" (mp "avatar" "me.png" (png)) 0 5000)) 401) (== (st (call (world) "GET" "/users/bob/avatar" "" 0 5000)) 404)))
+(test app-avatar-replaced-purges-old (let d (after (mcall (with-avatar) "/avatar" (mp "avatar" "new.png" (png)) 1 6000))
+  (and (and (not (storage.exists d 1)) (== (storage.attached d (owner-key 1) "avatar") 2)) (bytes.starts-with (location (call d "GET" "/users/ada/avatar" "" 0 6000)) "/blobs/2/"))))
+(test app-file-owner-only (let r (mcall (world) "/files" (mp "file" "notes.txt" "secret") 1 5000) (let d (after r)
+  (and (and (== (st r) 201) (has r "{\"id\":1}"))
+    (and (and (== (st (call d "GET" "/files/1" "" 2 5000)) 404) (== (st (call d "GET" "/files/1" "" 0 5000)) 401))
+      (let l (location (call d "GET" "/files/1" "" 1 5000))
+        (and (bytes.eq (bd (call d "GET" l "" 0 5001)) "secret") (== (st (call d "GET" l "" 0 99999999)) 404))))))))
+(test app-file-served-as-attachment (let d (after (mcall (world) "/files" (mp "file" "x.html" "<script>alert(1)</script>") 1 5000))
+  (let h (. http.response headers (. res http (call d "GET" (location (call d "GET" "/files/1" "" 1 5000)) "" 0 5001)))
+    (and (bytes.contains h "content-type: application/octet-stream") (and (bytes.contains h "content-disposition: attachment; filename=\"x.html\"") (bytes.contains h "sandbox"))))))
+(def next-call ((d db) now) work-out ; tick until a step makes a call (other jobs, like the welcome mails, finish first)
+  (for i 0 10 o (tick-at d now (cfg-quiet)) (if (calls o) o (tick-at (wdb o) now (cfg-quiet)))))
+(test app-upload-job-to-s3 (let o (next-call (with-avatar) 6000)
+  (and (== (calls o) 2) (let d (wdb (s3-put o (make s3.put-out stored "e1") 6100))
+    (and (== (. storage.blob state (storage.get d 1)) 1)
+      (bytes.starts-with (location (call d "GET" (location (call d "GET" "/users/ada/avatar" "" 0 7000)) "" 0 7000)) "https://s3.test/blobs/"))))))
+(test app-direct-upload (let r (jcall (world) "POST" "/uploads" "{\"filename\":\"v.mov\",\"content-type\":\"video/quicktime\",\"size\":3000000}" 1)
+  (and (and (== (st r) 201) (has r "\"url\":\"https://s3.test/blobs/")) (let d (after r)
+    (and (and (== (st (call d "POST" "/uploads/1" "" 2 5000)) 404) (== (st (call d "GET" (location (call d "GET" "/files/1" "" 1 5000)) "" 0 5001)) 404))
+      (let d2 (after (call d "POST" "/uploads/1" "" 1 5000)) (== (calls (next-call d2 6000)) 3)))))))
+
 ; ---- proofs
+; files: a private file is decided readable for its owner only (and storage-private-owner-only in framework/storage.pure)
+(prove app-files-private ((d db) uid id) (or (not (storage.allowed (storage.decide d uid id))) (or (!= (storage.public d id) 0) (== (storage.owner d id) uid))))
 ; sessions: a stored session names its user until it expires (unless the hash is already taken, which a fresh
 ; 128-bit token's is not), and ending it ends it.  The roundtrip is proved for every length (the own solver, since
 ; prefix-sum loops stopped being unrolled); the logout claim is still bounded.  "Storing one session never changes
@@ -503,3 +655,139 @@
 ; every table is consistent in the test world: each row decodes, each index holds exactly its rows' entries
 (test app-tables-valid (let d (after (call (world) "DELETE" "/posts/1" "" 1 7000))
   (and (and (and (user.valid d) (email.valid d)) (and (token.valid d) (post.valid d))) (and (follows.valid d) (inbox.valid d)))))
+
+;
+; ---- live updates (framework/live.pure, docs/live.md).  A commit that creates posts publishes, for each, the topics
+; of its author's posts channel and of the feed of the author and every follower (post-topics, in main).  The host
+; then runs `push` on each connection holding one of those topics: it re-checks the session and sends, per channel
+; it was woken for, what is new after the subscription's cursor.  Nothing is sent from the request that posted.
+(def ch-feed () 1)  ; key: the connection's own user, always
+(def ch-posts () 2) ; key: the author, any user (posts are public)
+(def page-max () 20)
+(def tb ((t int)) bytes (live.be64 t))
+(def post-topics ((d0 db) (d1 db)) bytes ; the posts committed between d0 and d1 (ids are never reused)
+  (let a (post.next-id d0) (flat (- (post.next-id d1) a) i (let pid (+ a i)
+    (if (not (post.has d1 pid)) ""
+      (let au (. post author (post.get d1 pid))
+        (bytes.cat3 (tb (live.topic (ch-posts) au)) (tb (live.topic (ch-feed) au))
+          (flat (follows.by-to.count d1 au) k (tb (live.topic (ch-feed) (. follows from (follows.by-to.nth d1 au k))))))))))))
+(def live-js () bytes "(function(){var ul=document.querySelector('ul.feed'),last=0;if(ul&&ul.firstElementChild)last=+ul.firstElementChild.id.slice(5);
+function go(){var ws=new WebSocket((location.protocol=='https:'?'wss://':'ws://')+location.host+'/cable');
+ws.onopen=function(){ws.send(JSON.stringify({command:'subscribe',channel:'feed',after:last}))};
+ws.onmessage=function(e){var m=JSON.parse(e.data);if(m.channel!='feed')return;
+if(!ul){ul=document.createElement('ul');ul.className='feed';document.body.appendChild(ul)}
+ul.insertAdjacentHTML('afterbegin',m.message.html);last=Math.max(last,m.message.id)};
+ws.onclose=function(e){setTimeout(go,e.code==1008?60000:2000)}}go()})();
+")
+; the handshake: a WebSocket request to /cable from this site, with a live session (cookie or bearer)
+(def cable-open ((d db) (r http.request)) live.out
+  (if (not (ws.upgrade r)) (live.http-out d (http.render (http.text 426 "websocket upgrade expected\n") 0) 0)
+  (if (not (ws.same-origin r)) (live.http-out d (http.render (http.text 403 "cross-origin websocket\n") 0) 0)
+    (let q (to-req r) (let a (session.decide "GET" (. req cookie q) (. req site q) "" (. req now q) (cookie-name)) (let uid (auth d q a)
+      (if (< uid 0) (live.http-out d (http.render (http.text 401 "sign in first\n") 0) 0)
+        (live.ws-out d (bytes.concat (ws.handshake r) (live.welcome)) (live.open uid (blake3 (token-of q a)))))))))))
+(def channel-name (ch) bytes (if (== ch (ch-feed)) "feed" "posts"))
+(def channel-of ((name bytes)) (if (bytes.eq name "feed") (ch-feed) (if (bytes.eq name "posts") (ch-posts) 0)))
+; the key a subscription request gets: the feed is always the connection's own; -1 refuses it
+(def posts-key ((d db) (m bytes)) (user-id d (json.get-str m "name")))
+(def channel-key ((d db) (st bytes) ch (m bytes))
+  (if (== ch (ch-feed)) (live.ident st) (if (== ch (ch-posts)) (posts-key d m) -1)))
+(def cable ((d db) (x live.in)) live.out ; one frame on an upgraded connection
+  (let st (. live.in state x)
+    (case live.msg (live.read x)
+      (reply (o c) (new live.out d o c st (live.topics st) ""))
+      (text (m) (cable-command d st m (. live.in now x))))))
+(def cable-command ((d db) (st bytes) (m bytes) now) live.out
+  (let c (live.command m) (let name (live.channel-name m) (let ch (channel-of name) (let key (channel-key d st ch m)
+    (if (or (not (json.valid m)) (or (== ch 0) (< key 0))) (live.ws-out d (live.reject name) st)
+    (if (bytes.eq c "subscribe") (deliver d (live.subscribe st ch key (json.get-int m "after" (- (post.next-id d) 1))) (live.confirm name) "" 1 now)
+    (if (bytes.eq c "unsubscribe") (live.ws-out d "" (live.unsubscribe st ch key))
+      (live.ws-out d (live.reject name) st)))))))))
+; --push push: the connection's channels that fired get what is new since their cursors
+(def push ((d db) (x live.in)) live.out
+  (if (live.ws x) (deliver d (. live.in state x) "" (. live.in in x) 0 (. live.in now x)) (live.http-out d "" 0)))
+(rec sent (out bytes) (st bytes) (more int))
+(def post-message ((d db) (p post)) json ; the post as JSON, with its rendered list item for pages
+  (json.obj (jf+ (jf+ (jf+ (jf "id" (json.int (. post id p))) (jf "author" (json.str (user-name d (. post author p)))))
+                      (jf+ (jf "at" (json.int (. post at p))) (jf "body" (json.str (. post body p)))))
+                 (jf "html" (json.str (html.bytes (post-item d p)))))))
+; a feed entry goes out only if the viewer may see it in their feed: their own post or one by someone they follow
+(def feed-message ((d db) pid) bytes (live.message "feed" (post-message d (post.get d pid))))
+(def feed-piece ((d db) viewer pid) bytes (if (keep d pid viewer 1) (feed-message d pid) ""))
+(def sub-step ((d db) (a sent) i viewer) sent ; subscription i: one page after its cursor
+  (let st (. sent st a) (let ch (live.channel st i) (let key (live.key st i) (let cur (live.cursor st i)
+    (if (== ch (ch-feed))
+      (let rows (inbox.user.after d key cur (page-max)) (let n (len rows)
+        (if (== n 0) a
+          (new sent (bytes.concat (. sent out a) (flat n k (feed-piece d viewer (. inbox post (get rows k (new inbox 0 0))))))
+            (live.set-cursor st i (. inbox post (get rows (- n 1) (new inbox 0 0)))) (or (. sent more a) (== n (page-max)))))))
+      (let rows (post.by-author.after d key cur (page-max)) (let n (len rows)
+        (if (== n 0) a
+          (new sent (bytes.concat (. sent out a) (flat n k (live.message "posts" (post-message d (get rows k (new post 0 0 0 ""))))))
+            (live.set-cursor st i (. post id (get rows (- n 1) (new post 0 0 0 "")))) (or (. sent more a) (== n (page-max)))))))))))))
+(def deliver ((d db) (st bytes) (pre bytes) (fired bytes) all now) live.out
+  (if (!= (session-user d (live.cred st) now) (live.ident st)) (live.end d (live.disconnect "session ended"))
+    (let s (for i 0 (live.nsubs st) a (new sent pre st 0)
+             (if (or all (live.fired fired (live.topic (live.channel st i) (live.key st i)))) (sub-step d a i (live.ident st)) a))
+      (let o (live.ws-out d (. sent out s) (. sent st s)) (if (. sent more s) (live.with-notify o (live.topics (. sent st s))) o)))))
+
+; tests: a connection is a fold of main and push over its frames, threading `state` by hand
+(def ws-key () bytes "dGhlIHNhbXBsZSBub25jZQ==")
+(def upgrade-req ((auth bytes) (origin bytes)) bytes
+  (bytes.cat3 "GET /cable HTTP/1.1\r\nhost: feed.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: "
+    (ws-key) (bytes.cat3 "\r\n" auth (bytes.concat origin "\r\n"))))
+(def open-as ((d db) s) live.out (main d (live.input (upgrade-req (bytes.cat3 "authorization: Bearer " (tok s) "\r\n") "") "" 5000)))
+(def lst ((o live.out)) bytes (. live.out state o))
+(def lout ((o live.out)) bytes (. live.out out o))
+(def send-frame ((d db) (st bytes) (m bytes) now) live.out (main d (live.input (ws.client-frame 1 m "k3y!") st now)))
+(def pushed ((d db) (st bytes) (topics bytes) now) live.out (push d (live.input topics st now)))
+(def sub-feed () bytes "{\"command\":\"subscribe\",\"channel\":\"feed\"}")
+(def frames-with ((o live.out) (x bytes)) (bytes.contains (lout o) x))
+(test app-live-handshake (let o (open-as (world) 2)
+  (and (and (bytes.starts-with (lout o) "HTTP/1.1 101 ") (frames-with o "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    (and (frames-with o "{\"type\":\"welcome\"}") (and (== (live.ident (lst o)) 2) (== (len (. live.out topics o)) 0))))))
+(test app-live-handshake-refused (let d (world)
+  (and (and (bytes.contains (lout (main d (live.input (upgrade-req "" "") "" 5000))) "HTTP/1.1 401 ") ; no session
+         (bytes.contains (lout (main d (live.input (upgrade-req (bytes.cat3 "authorization: Bearer " (tok 2) "\r\n") "origin: https://evil.test\r\n") "" 5000))) "HTTP/1.1 403 "))
+    (and (== (len (lst (main d (live.input (upgrade-req "" "") "" 5000)))) 0) (bytes.contains (lout (main d (live.input "GET /cable HTTP/1.1\r\n\r\n" "" 5000))) "HTTP/1.1 426 ")))))
+(test app-live-subscribe (let d (world) (let o (send-frame d (lst (open-as d 2)) (sub-feed) 5000)
+  (and (and (frames-with o "{\"type\":\"confirm\",\"channel\":\"feed\"}") (not (frames-with o "\"message\"")))
+    (bytes.eq (. live.out topics o) (tb (live.topic (ch-feed) 2)))))))
+(test app-live-backlog (let d (world) (let o (send-frame d (lst (open-as d 2)) "{\"command\":\"subscribe\",\"channel\":\"feed\",\"after\":0}" 5000)
+  (and (and (frames-with o "\"message\":{\"id\":1,") (frames-with o "\"message\":{\"id\":2,")) (== (live.cursor (lst o) 0) 2)))))
+; ada posts: the commit notifies bob's feed (bob follows ada), ada's own and ada's posts channel, not cy's
+(test app-live-post-notifies (let d (world) (let o (main d (live.input "POST /posts HTTP/1.1\r\nauthorization: Bearer XX\r\ncontent-length: 2\r\n\r\nhi" "" 6000))
+  (let n (. live.out notify (main d (live.input (bytes.cat3 "POST /posts HTTP/1.1\r\nauthorization: Bearer " (tok 1) "\r\ncontent-length: 2\r\n\r\nhi") "" 6000)))
+    (and (== (len (. live.out notify o)) 0)
+      (and (and (live.fired n (live.topic (ch-feed) 2)) (live.fired n (live.topic (ch-feed) 1)))
+        (and (live.fired n (live.topic (ch-posts) 1)) (not (live.fired n (live.topic (ch-feed) 3))))))))))
+(test app-live-push (let d (world) (let s1 (lst (send-frame d (lst (open-as d 2)) (sub-feed) 5000))
+  (let d2 (post-as d 1 "live!" 6000) (let o (pushed d2 s1 (tb (live.topic (ch-feed) 2)) 6001)
+    (and (and (frames-with o "\"body\":\"live!\"") (frames-with o "\\u003cli id=\\\"post-3\\\"\\u003e"))
+      (and (== (live.cursor (lst o) 0) 3) (== (len (lout (pushed d2 (lst o) (tb (live.topic (ch-feed) 2)) 6002))) 0))))))))
+(test app-live-push-only-fired (let d (world) (let s1 (lst (send-frame d (lst (open-as d 2)) (sub-feed) 5000))
+  (== (len (lout (pushed (post-as d 1 "x" 6000) s1 (tb (live.topic (ch-posts) 1)) 6001))) 0))))
+; cy follows nobody: a forged feed subscription for bob's timeline still gets cy's own feed, so nothing of ada's
+(test app-live-feed-is-own (let d (world) (let o (send-frame d (lst (open-as d 3)) "{\"command\":\"subscribe\",\"channel\":\"feed\",\"name\":\"bob\",\"after\":0}" 5000)
+  (and (== (live.key (lst o) 0) 3) (not (frames-with o "\"message\""))))))
+(test app-live-posts-channel (let d (world) (let s3 (lst (send-frame d (lst (open-as d 3)) "{\"command\":\"subscribe\",\"channel\":\"posts\",\"name\":\"ada\"}" 5000))
+  (let o (pushed (post-as d 1 "public" 6000) s3 (tb (live.topic (ch-posts) 1)) 6001)
+    (and (frames-with o "{\"channel\":\"posts\",\"message\":{\"id\":3,") (bytes.contains (lout (send-frame d s3 "{\"command\":\"subscribe\",\"channel\":\"posts\",\"name\":\"nobody\"}" 5000)) "\"reject\""))))))
+; the session ends (logout): the next push disconnects instead of sending
+(test app-live-logout-disconnects (let d (world) (let s1 (lst (send-frame d (lst (open-as d 2)) (sub-feed) 5000))
+  (let d2 (post-as (after (call d "POST" "/logout" "" 2 5500)) 1 "after logout" 6000) (let o (pushed d2 s1 (tb (live.topic (ch-feed) 2)) 6001)
+    (and (and (== (. live.out close o) 1) (frames-with o "\"disconnect\"")) (not (frames-with o "after logout"))))))))
+(test app-live-control (let d (world) (let s (lst (open-as d 2))
+  (and (bytes.eq (lout (main d (live.input (ws.client-frame 9 "hb" "abcd") s 5000))) "\x8a\x02hb")
+    (== (. live.out close (main d (live.input (ws.client-frame 8 "\x03\xe8" "abcd") s 5000))) 1)))))
+(test app-live-paged (let d (for i 0 25 dd (world) (post-as dd 1 "p" (+ 6000 i))) (let o (send-frame d (lst (open-as d 2)) "{\"command\":\"subscribe\",\"channel\":\"feed\",\"after\":0}" 7000)
+  (and (and (== (live.cursor (lst o) 0) 20) (> (len (. live.out notify o)) 0))
+    (== (live.cursor (lst (pushed d (lst o) (tb (live.topic (ch-feed) 2)) 7001)) 0) 27)))))
+(test app-live-js (let r (call (world) "GET" "/live.js" "" 0 5000) (and (== (st r) 200) (has r "new WebSocket"))))
+
+; Proofs: a feed entry is sent only when the viewer wrote it or follows its author (feed-piece sends "" otherwise).
+; The feed's key is the connection's own by construction (channel-key; tested by app-live-feed-is-own): a claim
+; through channel-key or the JSON rendering costs over a minute and gigabytes, so those stay tests.
+(prove app-live-feed-only-followed ((d db) viewer pid)
+  (or (not (keep d pid viewer 1)) (let a (. post author (post.get d pid)) (or (== a viewer) (follows.has d viewer a)))))
+(prove wrong-app-live-feed-anyone ((d db) viewer pid) (keep d pid viewer 1))

@@ -8,8 +8,8 @@ A JSON API for a social feed. Run it with a durable database and two workers:
 
 ```bash
 head -c 64 /dev/urandom > /tmp/session.key
-build/pure serve lib/bytes.pure lib/table.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure examples/app/feed.pure main \
-  --frame http.framer --trap http.trap --port 8080 --db /tmp/feeddb --workers 2 --key session=/tmp/session.key
+build/pure serve $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure main \
+  --frame live.framer --trap live.trap --push push --port 8080 --db /tmp/feeddb --workers 2 --key session=/tmp/session.key
 curl -X POST localhost:8080/signup -d 'name=ada&email=ada%40example.com&password=hunter222'   # {"id":1,"token":"..."}
 curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 ```
@@ -22,8 +22,12 @@ curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 | `POST /posts`, `GET /posts/ID`, `DELETE /posts/ID` | write: yes | 1-280 byte posts, JSON-escaped on output; only the author may delete |
 | `POST /follow/NAME`, `DELETE /follow/NAME` | yes | follow (backfills the 20 newest posts) and unfollow |
 | `GET /feed?before=&limit=` | yes | keyset-paginated timeline (fan-out on write, filtered on read) |
+| `POST /avatar`, `GET /users/NAME/avatar` | upload: yes | multipart image (sniffed, at most 5 MB), public; the GET redirects to a signed link (`docs/storage.md`) |
+| `POST /files`, `GET /files/ID`, `POST /uploads`, `POST /uploads/ID` | yes | private files: multipart upload, or a presigned S3 PUT then confirm; only the owner gets a link |
+| `GET /blobs/ID/UNTIL/SIG` | link | a signed link: 303 to a presigned S3 GET, or the bytes while the upload job is pending |
 | `GET /`, `POST /join`, `POST /signin` | no | HTML: sign-in forms, or your timeline with a post form; join and sign-in set a signed session cookie (`framework/session.pure`) |
 | `POST /new`, `POST /signout` | yes (cookie + CSRF token) | HTML forms: post, sign out (deletes the session and clears the cookie) |
+| `GET /cable`, `GET /live.js` | yes (cookie or bearer, same origin) | WebSocket: channels `feed` (your timeline) and `posts` (a user's); each new post is pushed to its followers as it commits, resumable by cursor (`docs/live.md`); `/live.js` is the page's client |
 
 Bodies are forms or JSON objects (`content-type: application/json`); invalid JSON is answered 400 before routing. Every non-GET request that carries the session cookie needs its CSRF token, checked in `handle` before routing (`session.decide`), so no handler can skip it. Pages are `framework/html.pure` templates, so post bodies and names are escaped by construction. See `docs/web.md`.
 
@@ -32,12 +36,15 @@ Design choices worth copying:
 - **Auth is structural.** `classify` turns a request into `(sum route (pub proute) (priv aroute) (missing) (bad-method))`. Handlers in `run-priv` take a `uid` and are only reached through `gate`, which answers 401 unless the session is live. A new private route cannot forget the check: it has to be an `aroute` variant, and `case` must cover it.
 - **Sessions are stored by hash.** The database maps `blake3(token)` to uid and expiry, so a copy of the database (a backup, say) does not hold usable tokens.
 - **Storage is typed tables** (`docs/tables.md`): `user` (unique `by-name`), `email`, `token` (sessions, unique `by-hash`), `post` (index `by-author`), `follows` (composite key, index `by-to`) and `inbox` (timelines). No handler writes a raw key (the job queue in `lib/jobs.pure` keeps its own), so no index or mirror can drift; `app-tables-valid` checks every table's invariant after a sequence of requests.
+- **Validations live on the tables.** Name, email and post body rules are `(check ...)` clauses, so no handler can save a row that breaks them: `save` answers `invalid` with a `T.rule` variant, and `user-error`, `email-error` and `post-error` map every rule to a message (a new rule does not compile until it has one). Signup saves the user, then the email; when the email is refused it answers with the database it was given, which drops the user row too (`app-signup-bad-email-keeps-nothing`). Only the password rule is in the handler, since the password is never stored.
+- **Jobs are a sum.** `(sum job (welcome (uid int)) (sweep (after int)))` with `(codec job)`; `perform` cases over it, and the mailer's jobs are its own `mailer.job` sum.
+- **Rendering is cached by content.** A post's JSON (`post-obj`) and its feed item (`post-li`) are `(cached ...)` functions of the post's fields and its author's name; every GET gets an ETag and a 304 when the client has it (`docs/caching.md`).
 - **The private field lives in its own table.** The email is in `email`, read only by `me`, so the public profile cannot reach it, and `pure test --reads` shows which keys each test read.
 - **Timelines tolerate staleness.** Deleting a post or unfollowing does not rewrite follower timelines; the feed filters on read. Writes stay O(followers) and reads stay correct.
 
 On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /users/ada` 132k req/s (p50 110 µs, p99 288 µs), `GET /users/ada/posts` 105k req/s (`bench/http_load.c`, 16 connections, 3 s). Signup, including 1,000 BLAKE3 rounds and a durable commit, takes about 1.2 ms end to end with curl.
 
-**Tests and proofs.** 44 tests (each a sequence of requests through `handle`; 28 before templates and sessions) run with the 83 of the libraries it loads in about 90 ms. Proofs, with `PURE_PROVE_ONLY=app- build/pure prove $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure` (and `PURE_PROVE_ONLY=bounded-app-`):
+**Tests and proofs.** 66 tests (each a sequence of requests through `handle`; 28 before templates and sessions) run with the libraries' tests (236 in all) in about 125 ms. Proofs, with `PURE_PROVE_ONLY=app- build/pure prove $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure` (and `PURE_PROVE_ONLY=bounded-app-`):
 
 | Claim | Result |
 |---|---|
@@ -52,6 +59,7 @@ On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /u
 | `app-no-5xx`: no request makes `handle` answer 5xx | proved, 6.5 s |
 | `app-profile-ignores-email`: the public profile's status, length and every byte are the same whatever the stored email | proved, 17 ms |
 | `app-*-status`: one status summary per handler (all but `delete-post`, whose writes `bounded-app-delete-others-noop` reads), then `run-pub`, `run-priv`; `app-param-opaque` makes request parameters opaque | proved, 1 ms to 1.1 s each |
+| `app-files-private`: a private file is decided readable for its owner only | proved, 3 ms |
 | `bounded-app-delete-others-noop`: deleting someone else's post changes no key | bounded, 0.15 s (10 s before) |
 
 All 24 `app-` claims prove with the own solver in 5.8 s and 380 MB: `PURE_PROVE_ONLY=app- build/pure prove $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure`. Function summaries, uninterpreted loops and calls, and `flat` (PR 54, `docs/design.md`, Function summaries) closed gaps 1, 2 (for deterministic code) and 4.
@@ -79,7 +87,7 @@ Ranked by how much they cost an agent writing an app like this one, cost being w
 9. **Proof workflow.** Verdicts are not cached on disk, so every `pure prove` re-proves everything it loads (`PURE_PROVE_ONLY` is a stopgap). Cache verdicts by the claim's Merkle hash in `$PURE_CACHE`, like code, and `make prove` becomes incremental. The own solver also blows up on array-heavy claims that Z3 does in under a second (above).
 10. **Done: keys and config.** `pure serve --key NAME=FILE` and `(mac name msg)` sign with a key that never becomes a value (`docs/web.md`); `--config FILE` (repeatable, base then environment) fills a typed config record that entries take as their last parameter, refusing missing and unknown settings (`docs/jobs.md`). API credentials for outgoing calls are `--sign`. Was: **Secrets and config.** No way to pass a signing key or an API key to a handler.
 11. **Password hashing is not memory-hard.** 1,000 BLAKE3 rounds is a stopgap. Add argon2id as a primitive. (A constant-time compare is done: `bytes.ct-eq`, `session.eq32`.)
-12. **HTTP surface.** No multipart and no chunked request bodies. Done since: several headers of one name (`Set-Cookie`), cookie helpers, linear percent-decoding and forms in `framework/http.pure`.
+12. **HTTP surface.** No chunked request bodies. Done since: multipart forms and spooled bodies over 1 MiB (`docs/storage.md`), several headers of one name (`Set-Cookie`), cookie helpers, linear percent-decoding and forms in `framework/http.pure`.
 
 ## Rails parity: what a typical Rails app relies on
 
@@ -87,20 +95,20 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 
 | Rank | Rails feature | Pure today | Status | What is needed |
 |---|---|---|---|---|
-| 1 | ActiveRecord models, associations, validations | typed tables (`docs/tables.md`): derived codecs, unique and secondary indexes kept in step, has-many as index or composite-key ranges, pages, `T.valid`, generated claims | partial | Foreign keys and cascading deletes (a `references` clause with generated checks and claims), validations as declared predicates with claims, natural bytes keys |
+| 1 | ActiveRecord models, associations, validations | typed tables (`docs/tables.md`): derived codecs, unique and secondary indexes kept in step, has-many as index or composite-key ranges, pages, `T.valid`, generated claims; validations as `(check ...)` clauses (length, range, presence, character sets, functions, db-reading functions), enforced by every save as an `invalid` variant the handler must `case`, checked on every stored row by `T.valid`, with a `save-checks` claim | partial | Foreign keys and cascading deletes (a `references` clause generating a `fn-db` check, the cascade and a claim), natural bytes keys, all failing rules at once (save reports the first) |
 | 2 | Migrations / schema changes | `(migration M (from A) (to B) (via F))` with total row functions, layout stamps in the db (so backups carry them), `pure migrate` (one durable transaction, `T.valid` before commit), `pure serve` refusing mismatched layouts | partial | Batched online migrations for tables past ~1M rows (one arena-bounded transaction today), editing tables in `pure session` |
 | 3 | ERB / HTML views, partials, layouts, escaping | `framework/html.pure`: sealed `html`, escaping by construction (no raw HTML), partials and layouts as functions, linear joins | done (first cut) | A template form compiled to Pure with HTML escaping by default (the type of raw HTML differs from text), linear output (gap 4), partials as ordinary functions |
 | 4 | JSON rendering (jbuilder, `render json:`) and params parsing | `lib/json.pure` encoder and validating reader; `http.form` | partial (no derived encoders or record decoding) | Derived `json` encoders from records; JSON and form parsers to records in `lib/`, in the runtime where speed matters |
 | 5 | Sessions, cookies, CSRF, `has_secure_password`, auth | `framework/session.pure`: cookies, HMAC-signed cookie sessions (key held by the runtime), masked CSRF tokens checked before routing | partial (argon2id, key rotation, encrypted cookies missing) | Cookie parse/serialise helpers, several `Set-Cookie` headers, signed cookies (HMAC primitive + secret from config), CSRF tokens, argon2id |
-| 6 | Background jobs (ActiveJob, Sidekiq), cron | `--tick FN` runs a transaction on a timer and after commits, with an outbox for contract calls; `lib/jobs.pure`: durable queue in the db (enqueue in the request's transaction, leases, retries with backoff, dead set, recurring jobs, cron-style slots); the feed app sweeps sessions hourly | done (first cut) | Typed job kinds with derived codecs (after typed tables), ticking on every worker, priorities and named queues |
+| 6 | Background jobs (ActiveJob, Sidekiq), cron | `--tick FN` runs a transaction on a timer and after commits, with an outbox for contract calls; `lib/jobs.pure`: durable queue in the db (enqueue in the request's transaction, leases, retries with backoff, dead set, recurring jobs, cron-style slots); job kinds are the app's sum with a derived `(codec S)` (stable hashed ids, `case` over every kind, a changed shape decodes as unknown); the feed app sweeps sessions hourly | done (first cut) | Ticking on every worker, priorities and named queues |
 | 7 | Credentials, config, environments | `--config` files (base + environment) into a typed record, refused when incomplete or misspelt; secrets only as `--key` / `--sign`, never values | done (first cut) | Key rotation; encrypted credentials files if deployments want them in the repo |
 | 8 | Routing (`routes.rb`, resources, path helpers) | by hand: `classify` to a sum type | partial | A route table form that generates the classifier, the route sum and path builders, with an exhaustiveness and auth claim generated per route |
 | 9 | Logging, request IDs, error reporting | server prints nothing per request; handlers cannot log | missing | Structured access log by the runtime (route, status, µs, db commit seq); handlers return log lines as a response field, so they stay pure; trap reports with the request |
 | 10 | Mailers (ActionMailer) | `framework/mailer.pure`: mail through a job and the Gmail contract, enqueued in the same transaction, at most once (proved), retried only when certainly not sent; the feed app sends a welcome mail per signup | done (first cut) | HTML and multipart mail via `framework/html.pure`; an SMTP or SES contract; previews |
-| 11 | File uploads and storage (ActiveStorage) | 16 MB bodies; fake S3 over contracts | partial | Multipart parsing; streaming bodies; S3 with SigV4 over TLS; blobs outside the B+tree |
+| 11 | File uploads and storage (ActiveStorage) | bodies over 1 MiB spooled to disk by the host (never in memory), blob references outside the B+tree, `framework/multipart.pure`, `framework/storage.pure`: files in S3 by background job, direct uploads through presigned PUTs, owner-only access (proved), signed expiring links, type sniffing and image size, attachments; the feed app has avatars and private files (`docs/storage.md`) | done (first cut) | Variants (thumbnails); S3 multipart upload for objects over a few hundred MB (the PUT reads the blob into memory); other services; purging unattached files |
 | 12 | Time zones, dates, i18n | `now` in ms only | missing | Calendar and time-zone library in Pure (tz data as a fixture), date formatting, translation tables as data |
-| 13 | Caching (fragment, low-level, HTTP) | none | missing | ETag/Last-Modified from the db commit sequence; memoised pure functions keyed by Merkle hash and read set (a natural fit for exact read sets) |
-| 14 | WebSockets / ActionCable, SSE | none | missing | Long-lived connections in the event loop; a channel is a pure step function over messages; pub/sub across workers from db commits |
+| 13 | Caching (fragment, low-level, HTTP) | `(cached NAME F)`: `pure serve` caches F by the bytes of its (int and bytes, never db) arguments, so a hit is exactly the call and nothing is ever invalidated (`docs/caching.md`); `http.fresh`: ETag from a hash of the body, 304 when it matches; the feed caches post JSON and HTML fragments (2.8x on a post listing) | done (first cut) | Whole GET handlers cached by read set and commit (needs recent write sets in shared memory), a cache shared across workers, cache-control helpers |
+| 14 | WebSockets / ActionCable, SSE | connection `state`, `topics`, `notify` and `--push` in the host; `framework/websocket.pure` (RFC 6455 in Pure) and `framework/live.pure` (channels, subscriptions with cursors, session re-checked on every push); the feed pushes each new post to followers' sockets as it commits, and the page prepends it (`docs/live.md`) | done (first cut) | Server heartbeats (a per-connection timer hook), an SSE helper, fragmented and binary messages, pub/sub across several servers |
 | 15 | Asset pipeline, JS, CSS (Propshaft, importmap) | none | missing | Static file serving with content-hashed names; precompiled assets embedded at build time |
 | 16 | Rate limiting, CORS, security headers | by hand | missing | Middleware as functions around `handle`; rate counters in the db or in worker memory |
 | 17 | Console, runner, seeds, admin | `pure run` on a fixed program; fixtures as data | partial | `pure console --db DIR` to evaluate expressions against a live snapshot; seeds as fixtures |
