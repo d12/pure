@@ -64,6 +64,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
+| `docs/rust.md` | Why the implementation stays in C rather than Rust: measured port of the SAT core, memory-bug history, what would change the decision. |
 | `research/reports/` | Two research reports on precise test selection that led to this design. |
 | `research/notes/` | Sourced notes behind the reports. |
 | `research/python-prototype/` | The earlier Python prototype and experiments, plus `postgres/` hermeticity experiments. Frozen reference material; do not extend it. |
