@@ -12,7 +12,7 @@ User=pure
 Group=pure
 Environment=PURE_CACHE=/var/cache/pure
 Environment=PURE_WORKERS=4
-ExecStart=/bin/sh -c 'exec /usr/local/bin/pure serve /srv/pure/app/*.pure http --db /var/lib/pure --workers $PURE_WORKERS --health /healthz --port 8080'
+ExecStart=/bin/sh -c 'exec /usr/local/bin/pure serve /srv/pure/app/*.pure main --frame http.framer --trap http.trap --db /var/lib/pure --workers $PURE_WORKERS --health-port 8081 --port 8080'
 Restart=always
 RestartSec=1
 # a commit is durable before its response is sent, so stopping (or crashing) loses nothing acknowledged

@@ -2,6 +2,8 @@
 
 Nat asked (2026-12-13) whether Z3 or a similar tool could prove that the Pure implementation has no memory bugs, using an outside prover rather than Pure's own. Short answer: **yes for the parsers and other self-contained functions, one function at a time; no for the whole binary as it is built today.** This note records what was tried, what it costs and a plan. The first round proved copies of functions (`research/verify/`); the second round (below) proves the shipped code itself, with `make verify` (`tests/verify/`).
 
+> **Update (framework split, `docs/architecture.md`):** the HTTP request parser (`process()` in the old `src/http.c`) and the C response writer whose header overflow the CBMC run found are gone. HTTP is parsed and rendered by `framework/http.pure`, in Pure, so that hostile input is now handled by total, bounds-checked code; `tests/verify/http_process.c` was removed with it. The host's remaining byte handling (`process()` and `apply_out` in `src/host.c`) only copies buffers and is a smaller target for a new harness.
+
 ## The tools
 
 Z3 is a solver, not a C verifier: something has to turn C into formulas with a memory model first. The candidates:
@@ -50,7 +52,7 @@ Every run is CBMC 5.95.1 with `--bounds-check --pointer-check --pointer-overflow
 | harness | code | bound | result |
 |---|---|---|---|
 | `db_keys.c` | `kcmp`, `slice`, `succ_of`, `key_copy` (src/db.c): the key compare and search word that every tree operation uses, plus read-set merging | every pair of keys up to 12 bytes, any contents, any shared-prefix length | **proved**: 229 checks plus antisymmetry of `kcmp`, in 7 s (SAT), 12 s (Z3) |
-| `http_process.c` | the whole `process()` (src/http.c): every buffer access, and every slice handed to `handle_one` lies inside the received bytes | every input up to HN bytes, plus 1-4 bytes of unconstrained slack | before PR #31's `Content-Length` rewrite: **proved** for HN = 10 in 55 s (Z3; it did not check the slices). After it, with the slice checks: **no result**. The SAT backend runs out of memory even at HN = 6 (66 s). With Z3, CBMC writes an SMT2 file of over 3M lines that Z3 rejects as malformed (403 s), with or without the slice checks. The new parser's loops made a whole-function proof too big again. Kept as a benchmark, not in `make verify`. |
+| `http_process.c` (removed) | the whole `process()` (src/http.c): every buffer access, and every slice handed to `handle_one` lies inside the received bytes | every input up to HN bytes, plus 1-4 bytes of unconstrained slack | before PR #31's `Content-Length` rewrite: **proved** for HN = 10 in 55 s (Z3; it did not check the slices). After it, with the slice checks: **no result**. The SAT backend runs out of memory even at HN = 6 (66 s). With Z3, CBMC writes an SMT2 file of over 3M lines that Z3 rejects as malformed (403 s), with or without the slice checks. The new parser's loops made a whole-function proof too big again. Kept as a benchmark, not in `make verify`. |
 | `db_leaf.c` | one tree operation (put, del, find, seek, next, prev, rank, nth) on a leaf built by `dn_new`, with `DB_B` = 4 so that five keys split | leaves of up to 4 keys, keys up to 3 bytes | **does not finish.** One `db_find` on a 2-key leaf with fixed key lengths is 2.3M variables and 30M clauses. With symbolic key lengths it runs out of memory in post-processing, on either backend. Kept as the benchmark for the fixes below. |
 
 ### A real bug: stack overflow in the response writer

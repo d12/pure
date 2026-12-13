@@ -40,7 +40,7 @@ A one-off ASan + UBSan build (`gcc -O1 -fsanitize=address,undefined`) ran the te
 
 ## Where Rust would help
 
-- **Hostile input.** Three places parse bytes we do not control: the HTTP request parser (`process` in `src/http.c`, ~25 lines), log and record recovery after a crash (`src/dbfile.c`, `src/dbstore.c`), and backup restore (`src/backup.c`). A bounds-checked slice parser makes an out-of-bounds read impossible rather than tested-against. This is the strongest argument for Rust and it covers well under 10% of the code.
+- **Hostile input.** Three places parse bytes we do not control: the HTTP request parser (then `process` in `src/http.c`, ~25 lines; since the framework split it is Pure, `framework/http.pure`, `docs/architecture.md`), log and record recovery after a crash (`src/dbfile.c`, `src/dbstore.c`), and backup restore (`src/backup.c`). A bounds-checked slice parser makes an out-of-bounds read impossible rather than tested-against. This is the strongest argument for Rust and it covers well under 10% of the code.
 - **Exhaustive `match` over AST/term kinds.** Adding a node kind and forgetting a case in one of the many switches (types, codegen, SMT, solver rewrites) becomes a compile error. `gcc -Wswitch-enum` on the enum switches gets part of this in C.
 - **Refactors by agents at scale.** Ownership makes certain lifetime mistakes (a pointer into a `realloc`ed buffer, like the solver's `sv_wl` watch lists or the clause arena) impossible. These have not occurred yet, but they are the classic C failure for a growing codebase.
 

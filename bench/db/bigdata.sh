@@ -15,7 +15,7 @@ runs() { $L run $1 $U read 16 $WARM >/dev/null; for m in read write; do $L run $
 sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
 for e in ${*:-pure pg my}; do case $e in
 pure)
-  echo "== pure, $MEM"; (incg taskset -c 0-2 build/pure serve lib/bytes.pure bench/db/app.pure app --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &)
+  echo "== pure, $MEM"; (incg taskset -c 0-2 build/pure serve lib/bytes.pure framework/http.pure bench/db/app.pure main --frame http.framer --trap http.trap --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &)
   until curl -sf localhost:8090/c >/dev/null; do sleep 0.05; done; runs pure
   pkill -f '[b]uild/pure serve'; while pgrep -x pure >/dev/null; do sleep 0.05; done ;;
 pg)

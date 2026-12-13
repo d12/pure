@@ -262,7 +262,7 @@ Sandbox Xeon (Intel Xeon @ 2.10 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13 -O2, `m
 
 For context on the same machine and keys: `std::map<std::string, std::string>` (a mutable red-black tree, g++ -O2) takes 1.8 µs per put and 1.75 µs per random get; SQLite 3.53 in memory through Python's `sqlite3` (a `WITHOUT ROWID` table, transactions of 1,000) takes 4.3 µs per insert, 4.5 µs per point select and 0.44 µs per key scanned; those include Python's per-call overhead, which was not separated out. The Pure tree's gets are faster than `std::map`'s while also keeping every old version; its puts are about 2x slower, because each copies about five 1.2 KB nodes.
 
-Over HTTP (`pure serve examples/db.pure http`, `build/http_load PORT PATH 16 5`, load generator on the same 4 cores): `GET /users/500` with 1,000 users served 65,000 requests/s (p50 210 µs), the same rate as `examples/web.pure`'s hello world on that run (64,000/s), so the database read is invisible at this scale. `GET /users`, a range scan over all 1,000 users in Pure, served 6,100 requests/s.
+Over HTTP (`pure serve examples/db.pure http`, before the framework split (`docs/architecture.md`), `build/http_load PORT PATH 16 5`, load generator on the same 4 cores): `GET /users/500` with 1,000 users served 65,000 requests/s (p50 210 µs), the same rate as `examples/web.pure`'s hello world on that run (64,000/s), so the database read is invisible at this scale. `GET /users`, a range scan over all 1,000 users in Pure, served 6,100 requests/s.
 
 On disk, same machine, `make dbfile-check` (the sandbox's virtual disk; an fdatasync costs 0.1 to 0.6 ms here and will differ on EBS or NVMe):
 
