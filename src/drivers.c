@@ -1,4 +1,4 @@
-/* Command-line drivers (minimal; the session/bench drivers are the next step, see README.md). */
+/* Command-line drivers (minimal; the session/bench drivers are the next step, see docs/design.md). */
 static void usage(void) { die("usage: kxc run FILE FN [ARGS...] | kxc test FILE | kxc prove FILE | kxc disasm FILE FN"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
