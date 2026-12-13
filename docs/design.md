@@ -15,6 +15,8 @@ Where things now live:
 | `examples/sums.pure` | Sum types (shapes, an option, a parse result) and proofs over them |
 | `examples/csv.pure` | A program built on the standard library (parse, sort and format a CSV row) |
 | `lib/bytes.pure`, `lib/ints.pure`, `lib/hash.pure` | The standard library, written in Pure, with tests and proofs (see "Standard library") |
+| `examples/db.pure` | The database as a value: a users API as `(db, request) -> (db', response)`, tests, proofs, and an HTTP handler for `pure serve` |
+| `docs/db.md` | Database design: persistent B+tree, commit out of the arena, disk layout, read sets and selection, SMT encoding, measurements |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
 | `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
@@ -75,6 +77,8 @@ A handler is an ordinary definition `(def handle ((req request)) response ...)`,
 
 The server is one epoll loop per worker: non-blocking accept, keep-alive and pipelining, HTTP/1.0 `connection: close`, 64 KB header and 16 MB body limits. For each request it resets the arena, builds the request record and its byte blocks in it, calls the production-mode JIT code and copies the response out; nothing survives a request but the bytes written back, so there is still no GC. An arena exhaustion or other trap inside the handler becomes a 500 (`sigsetjmp` around the call) instead of killing the server. `--workers N` forks after compiling; each worker has its own copy of the arena and its own `SO_REUSEPORT` socket.
 
+A handler may also take the database: `(def h ((d db) (req R)) S ...)` where `S` has a `db` field. The server passes the committed database, and after the call commits the result's `db` (copying its new nodes out of the arena) and releases the old root; a trap commits nothing. Such a handler runs in one worker. `pure serve examples/db.pure http` serves a users API this way; see `docs/db.md`.
+
 Integration tests are plain tests calling `handle` on `(new request ...)`, so they run exactly the code a live request runs and get exact selection: editing `user` reruns only the three tests whose requests reached it. Not yet: the `db` and `clock` arguments of step 8, HTTP/1.1 chunked request bodies, TLS (to sit behind a proxy), and URL percent-decoding (the handler sees the raw path).
 
 ## The language (native prototype)
@@ -87,7 +91,7 @@ The surface syntax is an interchange format for agents. The canonical program is
 (sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
-T: int | bytes | (arr T) | R | S
+T: int | bytes | db | (arr T) | R | S
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0
@@ -101,6 +105,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (make S variant v...)                 build a variant
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
+db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 ```
@@ -308,8 +313,10 @@ One Pure worker doing real routing serves 8× single-process Puma's constant hel
 6. **Data types beyond i64:**
    - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Standard library: done (`lib/`, above). Next: richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n));
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
+   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Next: a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n));
+   - the database as a persistent value (`Db -> Db` transactions): the in-memory core is done (`src/db.c`, `examples/db.pure`, design and measurements in `docs/db.md`): a `db` type, seven primitives, a persistent B+tree with path copying, commits out of the arena into a refcounted heap, read sets logged per test (`pure test --reads`), an SMT encoding for get/put/del/has, and `pure serve` committing a handler's database between requests. 1M keys: get 1.1 µs, put 3.6 µs in committed transactions, range scans 0.2–0.3 µs/key (`make db-check`). Next: the append-only on-disk node log with content-hashed roots, fixtures as data, read sets joined to traces for selection (checked by the session's full rerun), in-place update of nodes a transaction owns, and ordered queries in the proof fragment.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
-8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule. Done for `request -> response` (`pure serve`, `src/http.c`, `examples/web.pure`; see "The web layer" above). Next: the `db` and `clock` arguments, percent-decoding and form parsing in Pure, chunked bodies, a sequence-of-requests test form, routes as a sum type (sums landed in #11), and the HTTP benchmark on Graviton.
+8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule. Done for `request -> response` (`pure serve`, `src/http.c`, `examples/web.pure`; see "The web layer" above). Next: the `clock` argument (the `db` argument is done: `(def h ((d db) (req R)) S)`, see `docs/db.md`), percent-decoding and form parsing in Pure, chunked bodies, a sequence-of-requests test form, routes as a sum type (sums landed in #11), and the HTTP benchmark on Graviton.
 
 ## Known limits and caveats
 

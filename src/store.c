@@ -35,6 +35,7 @@ static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state =
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
     Def *old = defs[d->sym];
+    if (old && old->native) { err = "a primitive cannot be redefined"; return 0; }
     if (check) {
         defs[d->sym] = d;
         int ok = check_def(d);
@@ -56,7 +57,7 @@ static void load_forms(const char *text, size_t n, const char *path) {
     rp = text; rend = text + n;
     for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx());
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
-        put_def(d, 0); }
+        if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
 }
 static void load_finish(void) {
     for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }

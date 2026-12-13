@@ -22,6 +22,7 @@ static u8 sort_declared[MAXT];
 static void smt_sort(Buf *b, int t);
 static void elem_sort(Buf *b, int t) { if (t == T_BYTES) bput(b, "(_ BitVec 8)", 12); else smt_sort(b, telem[t]); }
 static void smt_dflt(Buf *b, int t) {
+    if (tkind[t] == 4) { db_smt_dflt(b); return; }
     if (tkind[t] == 0) { bput(b, ZERO, strlen(ZERO)); return; }
     if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; if (!r->vnf[0]) { bprintf(b, "mkT%d_0", t); return; } /* nullary constructors are bare */
         bprintf(b, "(mkT%d_0", t); for (int i = 0; i < r->vnf[0]; i++) { bput(b, " ", 1); smt_dflt(b, r->vfty[0][i]); } bput(b, ")", 1); return; }
@@ -30,6 +31,7 @@ static void smt_dflt(Buf *b, int t) {
     if (t == T_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[t]); bput(b, "))", 2);
 }
 static void smt_sort(Buf *b, int t) {
+    if (tkind[t] == 4) { db_smt_sort(b); return; }
     if (tkind[t] == 0) { bput(b, "(_ BitVec 64)", 13); return; }
     if (!sort_declared[t] && tkind[t] == 3 && defs[telem[t]]->nv) { /* a sum: one constructor per variant */
         Def *r = defs[telem[t]]; Buf d = { 0 }; bprintf(&d, "(declare-datatypes ((T%d 0)) ((", t);
@@ -184,7 +186,7 @@ static int smt(Buf *b, Node *e) {
         if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); int okl = smt(b, e->kid[1]); smt_lambda--; if (!okl) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
         bput(b, " ", 1); if (e->k == K_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[at]); bput(b, ")))))", 5); return 1; }
     case K_LOC: bprintf(b, "l%d", e->a); return 1;
-    case K_CALL: { Def *c = defs[e->a]; if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0; bput(b, "(", 1); fname(b, c);
+    case K_CALL: { Def *c = defs[e->a]; if (c->native) return db_smt_call(b, e); if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0; bput(b, "(", 1); fname(b, c);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
         for (int i = 0; i < c->nor; i++) bprintf(b, " o%d", new_oracle(c->orsort[i])); /* this call site's own oracles */
         bput(b, ")", 1); return 1; }
@@ -294,6 +296,7 @@ static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(val, "(mkT%d", t);
         for (int f = 0; f < r->nf; f++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, f); bput(val, " ", 1); if (!smt_canon(decl, val, r->fty[f], sub)) return 0; }
         bput(val, ")", 1); return 1; }
+    if (tkind[t] == 4) return db_smt_canon(decl, val, path);
     if (t != T_BYTES && tkind[telem[t]] != 0) return 0;
     const char *es = t == T_BYTES ? "(_ BitVec 8)" : "(_ BitVec 64)";
     bprintf(decl, "(declare-const %s_n (_ BitVec 64))\n(declare-const %s_d (Array (_ BitVec 64) %s))\n(assert (and (bvsge %s_n %s) (bvsle %s_n #x%016llx)))\n", path, path, es, path, ZERO, path, (unsigned long long)smt_maxlen);
@@ -357,6 +360,7 @@ static MX *model_of(const char *var) { /* (get-value (var)) -> its term */
     char *keep = strdup(buf); mx_p = keep; MX *m = mx_read(); if (m->nk == 1 && m->k[0]->nk == 2) return m->k[0]->k[1]; return NULL;
 }
 static int build_val(int t, const char *path, i64 *out) {
+    if (tkind[t] == 4) return 0; /* reading a database back from a model: not yet */
     if (tkind[t] == 0) { MX *m = model_of(path); u64 v; if (!m || !mx_bv(m, &v)) return 0; *out = (i64)v; return 1; }
     if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; char sub[256]; snprintf(sub, sizeof sub, "%s_t", path);
         MX *m = model_of(sub); u64 v; if (!m || !mx_bv(m, &v) || v >= (u64)r->nv) return 0; i64 f[257]; f[0] = v;
@@ -373,7 +377,7 @@ static int build_val(int t, const char *path, i64 *out) {
 }
 static int loops_abstracted(Def *d, Node *e) {
     if (e->k == K_FOR && (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT || e->kid[1]->v - e->kid[0]->v > smt_unroll)) return 1;
-    if (e->k == K_CALL && loops_abstracted(defs[e->a], defs[e->a]->body)) return 1;
+    if (e->k == K_CALL && !defs[e->a]->native && loops_abstracted(defs[e->a], defs[e->a]->body)) return 1;
     for (int i = 0; i < e->n; i++) if (e->kid[i] && loops_abstracted(d, e->kid[i])) return 1;
     return 0;
 }

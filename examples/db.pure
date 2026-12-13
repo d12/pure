@@ -1,0 +1,85 @@
+; The database is a value (docs/db.md): db is an immutable ordered map from bytes to bytes.
+;   (db-empty)          the empty database
+;   (db-put d k v)      d with k set to v          (db-del d k)     d without k
+;   (db-get d k x)      the value at k, or x        (db-has d k)     1 if k is present, else 0
+;   (db-seek d k x)     the least key >= k, or x    (db-count d)     number of keys
+; A handler is (db, request) -> (db', response). Tests build their start state with code (seed), so a
+; test is still a pure function of the code it ran; `pure test FILE --reads` prints what each read.
+(rec req (method int) (id int) (body bytes)) ; method: 1 GET, 2 POST (create), 3 DELETE, 4 LIST
+(rec resp (status int) (body bytes))
+(rec tx (db db) (resp resp))
+
+(def cat ((a bytes) (b bytes)) bytes (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+(def eq ((a bytes) (b bytes)) (for i 0 (len a) ok (== (len a) (len b)) (and ok (== (bget a i 0) (bget b i 0)))))
+(def has-prefix ((s bytes) (p bytes)) (for i 0 (len p) ok (>= (len s) (len p)) (and ok (== (bget s i 0) (bget p i 0)))))
+(def be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255))) ; big-endian, so keys sort numerically for n >= 0
+(def unbe64 ((s bytes)) (for i 0 8 n 0 (bor (shl n 8) (bget s i 0))))
+(def user-key (id) bytes (cat "user/" (be64 id)))
+(def succ ((k bytes)) bytes (cat k "\0")) ; the least key above k
+
+(def get-user ((d db) (id int)) tx
+  (let k (user-key id) (new tx d (if (db-has d k) (new resp 200 (db-get d k "")) (new resp 404 "")))))
+(def create-user ((d db) (name bytes)) tx
+  (let id (+ (unbe64 (db-get d "seq" (be64 0))) 1)
+    (new tx (db-put (db-put d "seq" (be64 id)) (user-key id) name) (new resp 201 (be64 id)))))
+(def delete-user ((d db) (id int)) tx
+  (let k (user-key id) (if (db-has d k) (new tx (db-del d k) (new resp 204 "")) (new tx d (new resp 404 "")))))
+(rec scan (key bytes) (n int))
+(def count-users ((d db)) ; a range scan over the user/ keys, bounded by the database size
+  (. scan n (while i 0 (db-count d) s (new scan (db-seek d "user/" "") 0)
+    (has-prefix (. scan key s) "user/")
+    (new scan (db-seek d (succ (. scan key s)) "") (+ (. scan n s) 1)))))
+(def handle ((d db) (r req)) tx
+  (let m (. req method r)
+    (if (== m 1) (get-user d (. req id r))
+    (if (== m 2) (create-user d (. req body r))
+    (if (== m 3) (delete-user d (. req id r))
+    (if (== m 4) (new tx d (new resp 200 (be64 (count-users d))))
+    (new tx d (new resp 405 ""))))))))
+
+; Over HTTP (`pure serve examples/db.pure http --port 8080`): the server passes the committed
+; database and commits the db field of the result. GET/POST /users, GET/DELETE /users/N.
+(rec hreq (method bytes) (path bytes) (body bytes))
+(rec hres (db db) (status int) (body bytes))
+(def p10 (k) (for i 0 k p 1 (* p 10)))
+(def fmt (n) bytes (let k (for i 1 19 c 1 (if (>= n (p10 i)) (+ i 1) c)) (bytes k i (+ 48 (% (/ n (p10 (- (- k 1) i))) 10)))))
+(def parse-int ((s bytes) (from int)) (for i from (len s) n 0 (let c (bget s i 0) (if (and (>= c 48) (<= c 57)) (+ (* n 10) (- c 48)) n))))
+(def http ((d db) (h hreq)) hres
+  (let p (. hreq path h) (let m (. hreq method h)
+    (let r (if (eq p "/users") (new req (if (eq m "POST") 2 (if (eq m "GET") 4 0)) 0 (. hreq body h))
+             (if (has-prefix p "/users/") (new req (if (eq m "GET") 1 (if (eq m "DELETE") 3 0)) (parse-int p 7) "") (new req -1 0 "")))
+      (if (< (. req method r) 0) (new hres d 404 "not found\n")
+        (let t (handle d r) (let s (status t)
+          (new hres (after t) s (if (or (== s 201) (== (. req method r) 4)) (cat (fmt (unbe64 (body t))) "\n") (cat (body t) (if (== s 200) "\n" "")))))))))))
+
+(def seed () db (db-put (db-put (db-put (db-put (db-empty) "seq" (be64 2)) (user-key 1) "ada") (user-key 2) "grace") "zzz" "not a user"))
+(def status ((t tx)) (. resp status (. tx resp t)))
+(def body ((t tx)) bytes (. resp body (. tx resp t)))
+(def after ((t tx)) db (. tx db t))
+
+(test get-existing (let t (handle (seed) (new req 1 1 "")) (and (== (status t) 200) (eq (body t) "ada"))))
+(test get-missing (== (status (handle (seed) (new req 1 9 ""))) 404))
+(test create-then-get
+  (let t1 (handle (seed) (new req 2 0 "linus"))
+    (let t2 (handle (after t1) (new req 1 (unbe64 (body t1)) ""))
+      (and (== (unbe64 (body t1)) 3) (and (== (status t2) 200) (eq (body t2) "linus"))))))
+(test list-users (== (unbe64 (body (handle (seed) (new req 4 0 "")))) 2))
+(test delete-then-list
+  (let t1 (handle (seed) (new req 3 1 ""))
+    (and (== (status t1) 204) (== (unbe64 (body (handle (after t1) (new req 4 0 "")))) 1))))
+(test old-snapshot-unchanged ; a write returns a new database; the one it started from is intact
+  (let d (seed) (let t (handle d (new req 3 2 "")) (and (db-has d (user-key 2)) (not (db-has (after t) (user-key 2)))))))
+(test http-create
+  (let r (http (seed) (new hreq "POST" "/users" "linus")) (and (== (. hres status r) 201) (eq (. hres body r) "3\n"))))
+(test http-get-404 (== (. hres status (http (seed) (new hreq "GET" "/users/77" ""))) 404))
+(test many-keys ; 1000 puts, then a scan of all of them
+  (let d (for i 0 1000 d (seed) (db-put d (user-key (+ 100 i)) "x")) (== (count-users d) 1002)))
+
+(prove put-then-has ((d db) (k bytes) (v bytes)) (db-has (db-put d k v) k))
+(prove del-then-missing ((d db) (k bytes)) (not (db-has (db-del d k) k)))
+(prove put-get-len ((d db) (k bytes) (v bytes)) (== (len (db-get (db-put d k v) k "")) (len v)))
+(prove missing-gives-default ((d db) (k bytes)) (or (db-has d k) (== (bget (db-get d k "?") 0 0) 63)))
+(prove delete-then-get-404 ((d db) (id int)) (== (status (get-user (after (delete-user d id)) id)) 404))
+(prove create-keeps-others ((d db) (id int) (name bytes)) ; creating a user never removes an existing one
+  (or (not (db-has d (user-key id))) (db-has (after (create-user d name)) (user-key id))))
+(prove wrong-put-has-other ((k bytes) (j bytes)) (db-has (db-put (db-empty) k "") j))

@@ -1,0 +1,255 @@
+/* ------------------------------------------------------------ the database: a persistent value
+ * A database is an immutable ordered map from bytes to bytes (docs/db.md).  `db-put` returns a new
+ * map and leaves its argument intact, sharing every node off the changed path, so a transaction is
+ * just a function Db -> Db and a test that builds its own database is still a pure function of the
+ * code it executed: exact selection needs nothing new.
+ *
+ * The tree is a B+tree whose internal entries are (minimum key of child, child), with a subtree key
+ * count per node.  Nodes are variable-sized: [rc][leaf][n][count] then n (key, value|child) pairs.
+ * A transaction allocates new nodes in the per-call arena like any other block, so reads and writes
+ * never touch malloc; db_keep() then copies the nodes and byte blocks a committed root reaches out
+ * of the arena into refcounted heap memory (old nodes it reaches just gain a reference), and
+ * db_release() drops a root that no snapshot needs any more.  The value `0` is the empty database.
+ *
+ * The primitives are ordinary definitions to the rest of the compiler: a fixed signature, no body,
+ * and C code in both slot tables.  Callers reach them through `call [slot]` like any callee, so code
+ * generation is unchanged, and the generated code already keeps the C calling convention (16-byte
+ * aligned stack, callee-saved registers preserved).  The traced slot holds a wrapper that marks the
+ * primitive as executed and appends what it read to the read log (the test's read set). */
+#define DB_B 32 /* most entries per node; non-root nodes keep at least DB_B / 2 */
+/* [rc][leaf][n][size][cp][count], n (slice, key offset, value|child) triples, then the keys: each a
+ * block [len][data] after a zero word.  Every key of a node shares its first cp bytes (the common
+ * prefix of the first and last key), and the slice is the next 8 bytes, big-endian, zero-padded: slices
+ * that differ order their keys, so a search compares words in one array and reads a key only on a tie. */
+typedef struct DN { u32 rc; u8 leaf, pad; u16 n; u32 size; u16 cp, pad2; i64 cnt; i64 e[]; } DN;
+#define DS(x, i) ((u64)(x)->e[3 * (i)])
+#define DK(x, i) ((i64)(x) + (x)->e[3 * (i) + 1])
+#define DV(x, i) ((x)->e[3 * (i) + 2])
+static u64 db_nodes_kept, db_nodes_freed;
+static int db_young(const void *p) { return (const u8 *)p >= arena_base && (const u8 *)p < arena_base + arena_size; }
+static void *db_alloc(size_t n) { u64 *c = arena_ctl; u64 p = c[0]; c[0] += (n + 7) & ~7UL; if (c[0] > c[1]) on_trap(0); return (void *)p; }
+/* The committed heap: its own reserved region, so a block's owner is decided by its address.  Exact
+ * 16-byte size classes up to 4 KB, powers of two above, a free list per class; a block is [class][user]. */
+static u8 *heap_base, *heap_top; static size_t heap_size = 1UL << 36; static void *heap_free[320];
+static int db_ours(const void *p) { return (const u8 *)p >= heap_base && (const u8 *)p < heap_top; }
+static void *heap_alloc(size_t n) {
+    if (!heap_base) { for (; heap_size >= 1UL << 26; heap_size >>= 1) { heap_base = mmap(NULL, heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (heap_base != MAP_FAILED) break; }
+        if (heap_base == MAP_FAILED) die("mmap db heap"); heap_top = heap_base; madvise(heap_base, heap_size, MADV_HUGEPAGE); /* fewer TLB misses on a random walk */ }
+    n += 8; int c; size_t sz;
+    if (n <= 4096) { sz = (n + 15) & ~15UL; c = sz / 16; } else { c = 256; for (sz = 8192; sz < n; sz <<= 1) c++; }
+    u64 *b = heap_free[c]; if (b) heap_free[c] = *(void **)(b + 1);
+    else { if (heap_top + sz > heap_base + heap_size) on_trap(0); b = (u64 *)heap_top; heap_top += sz; }
+    b[0] = c; return b + 1;
+}
+static void heap_release(void *p) { u64 *b = (u64 *)p - 1; *(void **)(b + 1) = heap_free[b[0]]; heap_free[b[0]] = b; }
+static int kcmp(i64 a, i64 b) {
+    i64 la = *(i64 *)a, lb = *(i64 *)b; int c = memcmp((u8 *)a + 8, (u8 *)b + 8, la < lb ? la : lb);
+    return c ? c : (la > lb) - (la < lb);
+}
+/* a node from entries whose keys may live anywhere; the keys are copied in */
+static u64 slice(const u8 *d, i64 l, i64 cp) { u64 v = 0; if (cp + 8 <= l) { memcpy(&v, d + cp, 8); return __builtin_bswap64(v); } for (int j = 0; j < 8; j++) v = v << 8 | (cp + j < l ? d[cp + j] : 0); return v; }
+static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the children (they may be cold) */
+    size_t sz = sizeof(DN) + 24 * n; for (int i = 0; i < n; i++) sz += 16 + ((*(i64 *)e[2 * i] + 7) & ~7);
+    DN *x = db_alloc(sz); x->rc = 0; x->leaf = leaf; x->pad = 0; x->n = n; x->size = sz; x->pad2 = 0;
+    i64 f = n ? e[0] : 0, g = n ? e[2 * n - 2] : 0, lf = n ? *(i64 *)f : 0, lg = n ? *(i64 *)g : 0, cp = 0;
+    while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
+    x->cp = cp; size_t off = sizeof(DN) + 24 * n;
+    for (int i = 0; i < n; i++) { i64 k = e[2 * i], l = *(i64 *)k; *(i64 *)((u8 *)x + off) = 0; memcpy((u8 *)x + off + 8, (void *)k, 8 + l);
+        x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; x->e[3 * i + 2] = e[2 * i + 1]; off += 16 + ((l + 7) & ~7); }
+    if (leaf) x->cnt = n; else if (cnt >= 0) x->cnt = cnt; else { x->cnt = 0; for (int i = 0; i < n; i++) x->cnt += ((DN *)DV(x, i))->cnt; }
+    return x;
+}
+/* entries with absolute key pointers, as dn_new takes them */
+static void entries(DN *x, i64 *s) { for (int i = 0; i < x->n; i++) { s[2 * i] = DK(x, i); s[2 * i + 1] = DV(x, i); } }
+/* how many keys of x are < k (up = 0) or <= k (up = 1).  A key that leaves the shared prefix is below or
+ * above every key; inside it, the slices decide unless they tie. */
+static int rank(DN *x, i64 k, int up) {
+    i64 lk = *(i64 *)k, cp = x->cp, m = lk < cp ? lk : cp; const u8 *kd = (u8 *)k + 8;
+    int c = memcmp(kd, (u8 *)DK(x, 0) + 8, m); if (c < 0 || (!c && lk < cp)) return 0; if (c > 0) return x->n;
+    u64 q = slice(kd, lk, cp); int lo = 0, hi = x->n;
+    while (lo < hi) { int mid = (lo + hi) / 2; u64 s = DS(x, mid); int r = s < q ? -1 : s > q ? 1 : kcmp(DK(x, mid), k);
+        if (r < 0 || (up && !r)) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static int lower(DN *x, i64 k) { return rank(x, k, 0); }
+static int child_ix(DN *x, i64 k) { int r = rank(x, k, 1); return r ? r - 1 : 0; }
+/* a node's entries after an edit, as one node or two halves; the scratch holds up to DB_B + 1 entries */
+static void emit(int leaf, int n, const i64 *e, DN **a, DN **b, i64 cnt) {
+    if (n <= DB_B) { *a = dn_new(leaf, n, e, cnt); *b = NULL; return; }
+    int h = n / 2; *a = dn_new(leaf, h, e, -1); *b = dn_new(leaf, n - h, e + 2 * h, -1);
+}
+static int db_added; /* did the last ins add a key (or replace a value)? */
+static DN *ins(DN *x, i64 k, i64 v, DN **split) {
+    i64 s[2 * (DB_B + 1)]; int n = x->n;
+    if (x->leaf) {
+        int i = lower(x, k);
+        if (i < n && !kcmp(DK(x, i), k)) { entries(x, s); s[2 * i + 1] = v; DN *y = dn_new(1, n, s, n); *split = NULL; db_added = 0; return y; }
+        entries(x, s); memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v;
+        DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a;
+    }
+    int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs);
+    entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
+    if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
+    DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a;
+}
+static i64 db_put(i64 d, i64 k, i64 v) {
+    DN *x = (DN *)d; if (!x) { i64 e[2] = { k, v }; return (i64)dn_new(1, 1, e, 1); }
+    DN *sp, *a = ins(x, k, v, &sp); if (!sp) return (i64)a;
+    i64 e[4] = { DK(a, 0), (i64)a, DK(sp, 0), (i64)sp }; return (i64)dn_new(0, 2, e, a->cnt + sp->cnt);
+}
+/* returns x itself when k is absent: an unchanged map shares every node */
+static DN *del(DN *x, i64 k) {
+    i64 s[2 * (2 * DB_B)]; int n = x->n;
+    if (x->leaf) {
+        int i = lower(x, k); if (i == n || kcmp(DK(x, i), k)) return x;
+        entries(x, s); memmove(s + 2 * i, s + 2 * i + 2, 16 * (n - i - 1)); return dn_new(1, n - 1, s, n - 1);
+    }
+    int i = child_ix(x, k); DN *c0 = (DN *)DV(x, i), *c = del(c0, k); if (c == c0) return x;
+    entries(x, s);
+    if (c->n >= DB_B / 2) { s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c; return dn_new(0, n, s, x->cnt - 1); }
+    /* underfull: pool its entries with a sibling's and re-split, or merge when they fit in one node */
+    int j = i > 0 ? i - 1 : i + 1, l = i < j ? i : j; DN *L = l == i ? c : (DN *)DV(x, l), *R = l == i ? (DN *)DV(x, j) : c;
+    i64 m[2 * (2 * DB_B)]; entries(L, m); entries(R, m + 2 * L->n); int t = L->n + R->n;
+    DN *a, *b; emit(c->leaf, t, m, &a, &b, L->cnt + R->cnt);
+    s[2 * l] = DK(a, 0); s[2 * l + 1] = (i64)a;
+    if (b) { s[2 * l + 2] = DK(b, 0); s[2 * l + 3] = (i64)b; }
+    else { memmove(s + 2 * l + 2, s + 2 * l + 4, 16 * (n - l - 2)); n--; }
+    return dn_new(0, n, s, x->cnt - 1);
+}
+static i64 db_del(i64 d, i64 k) {
+    DN *x = (DN *)d; if (!x) return 0; DN *y = del(x, k); if (y == x) return d;
+    while (!y->leaf && y->n == 1) y = (DN *)DV(y, 0); /* the root shrinks */
+    return y->n ? (i64)y : 0;
+}
+static i64 db_find(i64 d, i64 k) { /* the stored value block, or 0 */
+    DN *x = (DN *)d; if (!x) return 0;
+    while (!x->leaf) x = (DN *)DV(x, child_ix(x, k));
+    int i = lower(x, k); return i < x->n && !kcmp(DK(x, i), k) ? DV(x, i) : 0;
+}
+static i64 db_get(i64 d, i64 k, i64 dflt) { i64 v = db_find(d, k); return v ? v : dflt; }
+static i64 db_has(i64 d, i64 k) { return db_find(d, k) != 0; }
+/* the least key >= k, or dflt.  Separators are exact child minima, so when k is above every key of
+ * its child the answer is the next child's separator: one root-to-leaf walk. */
+static i64 db_seek(i64 d, i64 k, i64 dflt) {
+    DN *x = (DN *)d; if (!x) return dflt; i64 r = dflt;
+    while (!x->leaf) { int i = child_ix(x, k); if (i + 1 < x->n) r = DK(x, i + 1); x = (DN *)DV(x, i); }
+    int i = lower(x, k); return i < x->n ? DK(x, i) : r;
+}
+static i64 db_count(i64 d) { return d ? ((DN *)d)->cnt : 0; }
+static i64 db_empty(void) { return 0; }
+
+/* ---- commit: copy what a kept root reaches out of the arena into the heap; heap nodes and blocks it
+ * reaches gain a reference.  A committed value block is [class][rc][len][data] (rc >= 1); a key inside
+ * a heap node has a zero word there instead, so a value taken from a key is copied, not shared.  Any
+ * other block (a string literal in machine code) is immutable and never freed: it is shared as is. */
+static i64 blob_keep(i64 b) {
+    if (db_ours((void *)b) && ((i64 *)b)[-1]) { ((i64 *)b)[-1]++; return b; }
+    if (!db_young((void *)b) && !db_ours((void *)b)) return b;
+    i64 n = *(i64 *)b; i64 *p = heap_alloc(16 + n); p[0] = 1; memcpy(p + 1, (void *)b, 8 + n); return (i64)(p + 1);
+}
+static void blob_release(i64 b) { if (db_ours((void *)b) && --((i64 *)b)[-1] == 0) heap_release((i64 *)b - 1); }
+static DN *dn_keep(DN *x) {
+    if (!db_young(x)) { x->rc++; return x; }
+    if (x->rc == 0xFFFFFFFFu) { DN *y = (DN *)x->cnt; y->rc++; return y; } /* already copied by this commit */
+    DN *y = heap_alloc(x->size); memcpy(y, x, x->size); y->rc = 1; db_nodes_kept++;
+    for (int i = 0; i < x->n; i++) DV(y, i) = x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i));
+    x->rc = 0xFFFFFFFFu; x->cnt = (i64)y; /* forwarding: the arena copy is dead once the call ends */
+    return y;
+}
+static i64 db_keep(i64 d) { return d ? (i64)dn_keep((DN *)d) : 0; }
+static void db_release(i64 d) {
+    DN *x = (DN *)d; if (!x || --x->rc) return;
+    for (int i = 0; i < x->n; i++) { if (x->leaf) blob_release(DV(x, i)); else db_release(DV(x, i)); }
+    heap_release(x); db_nodes_freed++;
+}
+
+/* ---- read sets: what a traced run observed of any database, as closed key intervals.  0 stands for
+ * an unbounded end.  A database a test builds from a fixture differs from the fixture only at keys the
+ * test wrote, so the log over-approximates the fixture keys the result depends on (docs/db.md). */
+typedef struct { i64 lo, hi; } DbRead; /* copies of the key blocks, outside the arena */
+static DbRead *db_rlog; static int db_rlog_n, db_rlog_cap;
+static i64 key_copy(i64 k) { if (!k) return 0; i64 n = *(i64 *)k; i64 *p = xmalloc(8 + n); memcpy(p, (void *)k, 8 + n); return (i64)p; }
+static void db_rlog_reset(void) { for (int i = 0; i < db_rlog_n; i++) { free((void *)db_rlog[i].lo); if (db_rlog[i].hi != db_rlog[i].lo) free((void *)db_rlog[i].hi); } db_rlog_n = 0; }
+/* is a the successor of b (b followed by one zero byte)?  No key lies strictly between them */
+static int succ_of(i64 a, i64 b) { i64 la = *(i64 *)a, lb = *(i64 *)b; return la == lb + 1 && !((u8 *)a)[8 + lb] && !memcmp((u8 *)a + 8, (u8 *)b + 8, lb); }
+static void db_read(i64 lo, i64 hi) {
+    if (db_rlog_n) { DbRead *r = &db_rlog[db_rlog_n - 1]; /* a scan by successor extends one interval */
+        if (lo && r->hi && r->lo != r->hi && succ_of(lo, r->hi)) { free((void *)r->hi); r->hi = key_copy(hi); return; }
+        if (lo && hi == lo && r->lo == r->hi && r->lo && !kcmp(r->lo, lo)) return; }
+    if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
+    i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
+}
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NPRIM };
+static int db_sym[DB_NPRIM];
+#define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
+static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
+static i64 dbt_put(i64 d, i64 k, i64 v) { DB_MARK(DB_PUT); return db_put(d, k, v); }
+static i64 dbt_del(i64 d, i64 k) { DB_MARK(DB_DEL); return db_del(d, k); }
+static i64 dbt_get(i64 d, i64 k, i64 x) { DB_MARK(DB_GET); db_read(k, k); return db_get(d, k, x); }
+static i64 dbt_has(i64 d, i64 k) { DB_MARK(DB_HAS); db_read(k, k); return db_has(d, k); }
+/* seek observes that no key lies in [k, result) and that result is one */
+static i64 dbt_seek(i64 d, i64 k, i64 x) { DB_MARK(DB_SEEK); i64 r = db_seek(d, k, 0); db_read(k, r); return r ? r : x; }
+static i64 dbt_count(i64 d) { DB_MARK(DB_COUNT); db_read(0, 0); return db_count(d); }
+
+static void db_init(void) {
+    static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
+        [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
+        [DB_PUT] = { "db-put", db_put, dbt_put, 3, { T_DB, T_BYTES, T_BYTES }, T_DB },
+        [DB_DEL] = { "db-del", db_del, dbt_del, 2, { T_DB, T_BYTES }, T_DB },
+        [DB_GET] = { "db-get", db_get, dbt_get, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_HAS] = { "db-has", db_has, dbt_has, 2, { T_DB, T_BYTES }, T_INT },
+        [DB_SEEK] = { "db-seek", db_seek, dbt_seek, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_COUNT] = { "db-count", db_count, dbt_count, 1, { T_DB }, T_INT },
+    };
+    for (int p = 0; p < DB_NPRIM; p++) {
+        Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
+        d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
+        Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
+        d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
+    }
+}
+static void db_print(FILE *f, i64 d) { fprintf(f, "(db %lld keys)", (long long)db_count(d)); }
+static void db_print_key(FILE *f, i64 k) {
+    if (!k) { fputs("..", f); return; } i64 n = *(i64 *)k; fputc('"', f);
+    for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)k)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); }
+    fputc('"', f);
+}
+static void db_print_reads(FILE *f) {
+    for (int i = 0; i < db_rlog_n; i++) { fputs(i ? " " : "  reads ", f);
+        if (db_rlog[i].lo && db_rlog[i].lo == db_rlog[i].hi) db_print_key(f, db_rlog[i].lo);
+        else { fputc('[', f); db_print_key(f, db_rlog[i].lo); fputc(' ', f); db_print_key(f, db_rlog[i].hi); fputc(']', f); } }
+    if (db_rlog_n) fputc('\n', f);
+}
+
+/* ---- the SMT encoding: a database is (Array bytes DbE), DbE = dbnone | (dbsome value).  Stored
+ * values are canonical blocks, so select/store are exactly get/put/del.  Ordered queries (seek,
+ * count) need quantifiers over the key order and stay outside the fragment for now. */
+static void db_smt_sort(Buf *b) {
+    if (!sort_declared[T_DB]) { Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p); sort_declared[T_DB] = 1;
+        fprintf(z3in, "(declare-datatypes ((DbE 0)) ((dbnone (dbsome (dbsv T%d)))))\n", T_BYTES); }
+    bprintf(b, "(Array T%d DbE)", T_BYTES);
+}
+static void db_smt_dflt(Buf *b) { Buf t = { 0 }; db_smt_sort(&t); bprintf(b, "((as const %.*s) dbnone)", (int)t.n, t.p); free(t.p); }
+static int db_smt_call(Buf *b, Node *e) {
+    int p = defs[e->a]->native - 1, t = smt_tmp++; Buf s0 = { 0 }; db_smt_sort(&s0); free(s0.p);
+#define K(i) do { if (!smt(b, e->kid[i])) return 0; } while (0)
+    switch (p) {
+    case DB_EMPTY: db_smt_dflt(b); return 1;
+    case DB_PUT: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " (dbsome ", 9); K(2); bput(b, "))", 2); return 1;
+    case DB_DEL: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " dbnone)", 8); return 1;
+    case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
+    case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
+    }
+#undef K
+    return 0;
+}
+/* a database parameter: a free array whose present values are made canonical (length at most the
+ * block limit, data zero outside it), so every value a get returns is one a program could build */
+static int db_smt_canon(Buf *decl, Buf *val, const char *path) {
+    Buf s0 = { 0 }; db_smt_sort(&s0); bprintf(decl, "(declare-const %s_m %.*s)\n", path, (int)s0.n, s0.p); free(s0.p);
+    int T = T_BYTES;
+    bprintf(val, "(lambda ((%s_k T%d)) (let ((%s_q (select %s_m %s_k))) (ite ((_ is dbsome) %s_q) (let ((%s_x (dbsv %s_q))) (let ((%s_n (ite (bvule (lenT%d %s_x) #x%016llx) (lenT%d %s_x) %s))) "
+                "(dbsome (mkT%d %s_n (lambda ((%s_j (_ BitVec 64))) (ite (bvult %s_j %s_n) (select (datT%d %s_x) %s_j) #x00)))))) dbnone)))",
+            path, T, path, path, path, path, path, path, path, T, path, (unsigned long long)smt_maxlen, T, path, ZERO, T, path, path, path, path, T, path, path);
+    bprintf(&cex_vars, " %s_m", path); return 1;
+}

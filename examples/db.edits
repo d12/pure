@@ -1,0 +1,11 @@
+; `pure session examples/db.pure examples/db.edits`: edits to code that reads and writes the database.
+; 1. delete-user rewritten (delete unconditionally, choose the status separately): proved equal on
+;    every database, so the selected tests do not rerun.
+(def delete-user ((d db) (id int)) tx
+  (let k (user-key id) (new tx (db-del d k) (new resp (if (db-has d k) 204 404) ""))))
+; 2. the fixture gains a key no user code reads: all 9 tests ran seed, so all 9 rerun (and still
+;    pass).  Their read sets (`pure test --reads`) show only the 3 that called db-count observed it;
+;    joining read sets to traces would rerun those 3 (docs/db.md).
+(def seed () db (db-put (db-put (db-put (db-put (db-put (db-empty) "seq" (be64 2)) (user-key 1) "ada") (user-key 2) "grace") "zzz" "not a user") "config/theme" "dark"))
+; 3. a primitive cannot be redefined: rejected, store unchanged.
+(def db-get ((d db) (k bytes) (x bytes)) bytes x)
