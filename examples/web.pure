@@ -101,6 +101,8 @@
 (prove echo-status ((req request)) (or (== (status-of (echo req)) 200) (== (status-of (echo req)) 405)))
 (prove bounded-echo-is-body ((req request)) (or (not (is req "POST")) (bytes-eq (. response body (echo req)) (. request body req))))
 (prove bounded-user-status ((id bytes)) (or (== (status-of (user id)) 200) (== (status-of (user id)) 400)))
+; the whole router: every response of handle has one of four statuses, for every request (own solver ~0.5 s; Z3 gives up)
+(prove router-status ((req request)) (let s (status-of (handle req)) (or (or (== s 200) (== s 400)) (or (== s 404) (== s 405)))))
 (prove wrong-text-always-ok (s (b bytes)) (== (status-of (text s b)) 200))
 ; Whole-router claims (every status of `handle` is one of 200/400/404/405) come back "unknown" from
 ; Z3 in 20 s: a target for the in-tree solver and for induction, not yet a proof.

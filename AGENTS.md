@@ -30,7 +30,7 @@ Two conventional concessions are deliberately dropped:
   - Developer: Apple M2 Pro, arm64-apple-darwin.
   - Agent sandbox: x86-64 Linux (Intel Xeon, KVM). x86-64 exists for development and testing here; ARM64 is the real target.
 
-Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: int-only proofs use the own solver (`src/solver.c`); Z3 still answers array and datatype queries until the own solver covers them. Nothing in prior literature is assumed true: question it and test it with experiments.
+Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: every claim in the repository is answered by the own solver (`src/solver.c`, `src/theory.c`); Z3 remains the fallback for queries the own solver leaves `unknown` and the `PURE_SOLVER=check` oracle. Nothing in prior literature is assumed true: question it and test it with experiments.
 
 ## Repository map
 
@@ -48,6 +48,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/solver.c` | Own SMT solver for QF_BV: SMT-LIB parsing, rewrites, bit-blasting, CDCL; serves `smt.c` in-process (`PURE_SOLVER`). |
+| `src/theory.c` | Datatypes, arrays and lambdas for the own solver (`#include`d by `solver.c`): tuples, read-over-write, beta reduction, Ackermann and extensionality closure at check-sat, width reduction of order-only values. |
 | `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
@@ -74,7 +75,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ```bash
 make            # build/pure
 make test       # run tests in every examples/*.pure
-make prove      # run proofs; own solver, z3 on PATH only for array/datatype claims
+make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
