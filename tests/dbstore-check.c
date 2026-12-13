@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
 
     /* 2. concurrency through the serve protocol */
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir); if (system(cmd)) {}
-    int W = 4, M = 5000; dbs_ckpt_bytes = 64 << 10; dbs_compact_min = 512 << 10; dbs_compact_ratio = 1; dbstore_open(dir, 1, 1, 0, 1); double t = now(); /* ratio 1: cleaning alone would keep it from compacting */
+    int W = 4, M = 5000; dbs_ckpt_bytes = 64 << 10; dbs_compact_min = 192 << 10; dbs_compact_ratio = 1; dbstore_open(dir, 1, 1, 0, 1); double t = now(); /* ratio 1: cleaning alone would keep it from compacting */
     for (int w = 0; w < W; w++) if (!fork()) { dbs_w = w; char k[32], v[32];
         for (int i = 0; i < M; i++) { DbSnap sv = dbs_snap(); i64 d0 = sv.root, nd = 0; arena_reset();
             for (int pass = 0; pass < 2; pass++) { i64 c = db_get(d0, ab("counter"), 0); i64 n = c ? *(i64 *)(c + 8) : 0; i64 *nb = db_alloc(16); nb[0] = 8; nb[1] = n + 1;
