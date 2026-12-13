@@ -151,10 +151,22 @@
 (def http.json ((status int) (body bytes)) http.response (http.with-header (http.respond status body) "content-type" "application/json"))
 (def http.status ((r http.response)) (. http.response status r))
 (def http.body ((r http.response)) bytes (. http.response body r))
+; conditional GET (Rails' fresh_when): the validator is a hash of the body, so it changes exactly when the body does,
+; whatever the body was computed from.  inm: the request's if-none-match.  A 200 gets its etag; if inm names it, the
+; answer is 304 with no body (the client's copy is current).  The body is still computed: this saves bytes on the
+; wire, and (cached ...) is what saves the work (docs/caching.md).
+(test http-fresh (let r (http.text 200 "hi") (let e (http.etag "hi")
+  (and (bytes.contains (http.render (http.fresh "" r) 0) e) (bytes.starts-with (http.render (http.fresh (bytes.concat "W/" e) r) 0) "HTTP/1.1 304 Not Modified\r\ncontent-type")))))
+(def http.etag ((body bytes)) bytes (http.cat3 "\"" (bytes.hex (bytes.slice (blake3 body) 0 16)) "\""))
+(def http.fresh ((inm bytes) (r http.response)) http.response
+  (if (!= (. http.response status r) 200) r
+    (let e (http.etag (. http.response body r))
+      (if (bytes.contains inm e) (http.with-header (new http.response 304 (. http.response headers r) "") "etag" e) (http.with-header r "etag" e)))))
 (def http.render ((r http.response) close) bytes
   (let s (http.status-code (. http.response status r)) (let b (. http.response body r)
-    (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\ncontent-length: "))
-      (http.cat3 (bytes.format-int (len b)) "\r\n" (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
+    (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\n"))
+      (bytes.concat (if (== s 304) "" (http.cat3 "content-length: " (bytes.format-int (len b)) "\r\n")) ; a 304 has no body, nor a length claiming one
+        (bytes.concat (. http.response headers r) (if close "connection: close\r\n" "")))
       (bytes.concat "\r\n" b)))))
 
 ;

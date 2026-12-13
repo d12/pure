@@ -467,7 +467,7 @@ static void find_muls(Node *e) {
 static int inl_off = -1;
 static int inl_on(void) { if (inl_off < 0) { const char *v = getenv("PURE_INLINE"); inl_off = v && *v == '0'; } return !inl_off; }
 static int esize(Def *c);
-static int inlinable(int sym) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && c->body && esize(c) <= INL_MAX; }
+static int inlinable(int sym) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && !memo_mark[sym] && c->body && esize(c) <= INL_MAX; } /* a cached function keeps its slot (src/memo.c) */
 static int esz_node(Node *e, int lim) {
     int s = e->k == K_CALL && inlinable(e->a) ? esize(defs[e->a]) : 1;
     for (int i = 0; i < e->n && s <= lim; i++) if (e->kid[i]) s += esz_node(e->kid[i], lim - s);
