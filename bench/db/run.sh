@@ -28,7 +28,7 @@ bench/db/setup.sh >/dev/null; pg_down; my_down
 for e in $ENGINES; do case $e in
 pure)
   say "pure: U=$U workers=$W"
-  pure_up() { (taskset -c 0-2 build/pure serve lib/bytes.pure bench/db/app.pure app --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &); until curl -sf localhost:8090/c >/dev/null; do sleep 0.01; done; }
+  pure_up() { (taskset -c 0-2 build/pure serve lib/bytes.pure framework/http.pure bench/db/app.pure main --frame http.framer --trap http.trap --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &); until curl -sf localhost:8090/c >/dev/null; do sleep 0.01; done; }
   pkill -f '[b]uild/pure serve'; sleep 0.3; rm -rf $D/pure $D/pure-import; mkdir -p $D/pure
   # the COPY counterpart: the same data set as sorted-on-import entries, written bottom-up as a new database
   t0=$(date +%s.%N); build/dbload kv pure $U | taskset -c 0-2 build/pure backup import - -o $D/pure-import

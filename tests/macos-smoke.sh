@@ -30,13 +30,13 @@ case "$(uname -sm)" in
 esac
 [ "$(uname -s)" = Darwin ] && step "codesign accepts the Mach-O" codesign -v -v "$T/send-points"
 
-P=$(port 1); build/pure serve examples/web.pure handle --port "$P" --workers 2 > "$T/serve.log" 2>&1 & S=$!; waitport "$P"
+P=$(port 1); build/pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer --trap http.trap --port "$P" --workers 2 > "$T/serve.log" 2>&1 & S=$!; waitport "$P"
 step "serve web.pure, 2 workers (kqueue)" sh -c "curl -s localhost:$P/ > $T/h && grep -q Welcome $T/h && for i in 1 2 3 4 5 6 7 8; do curl -s localhost:$P/ > /dev/null || exit 1; done"
 stop
-P=$(port 2); build/pure serve examples/db.pure http --port "$P" --workers 2 --db "$T/db" > "$T/db.log" 2>&1 & S=$!; waitport "$P"
+P=$(port 2); build/pure serve lib/bytes.pure framework/http.pure examples/db.pure main --frame http.framer --trap http.trap --port "$P" --workers 2 --db "$T/db" > "$T/db.log" 2>&1 & S=$!; waitport "$P"
 step "serve db.pure --db, 2 workers (shared mutex)" sh -c "curl -s -X POST -d ann localhost:$P/users > $T/c && test \"\$(cat $T/c)\" = 1 && curl -s -X POST -d bob localhost:$P/users > $T/c && test \"\$(cat $T/c)\" = 2"
 stop
-P=$(port 3); build/pure serve examples/db.pure http --port "$P" --db "$T/db" > "$T/db2.log" 2>&1 & S=$!; waitport "$P"
+P=$(port 3); build/pure serve lib/bytes.pure framework/http.pure examples/db.pure main --frame http.framer --trap http.trap --port "$P" --db "$T/db" > "$T/db2.log" 2>&1 & S=$!; waitport "$P"
 step "database survives a restart"      sh -c "curl -s -X POST -d cy localhost:$P/users > $T/c && test \"\$(cat $T/c)\" = 3 || { cat $T/db2.log $T/c; exit 1; }"
 stop
 step "backup export + restore"          sh -c "build/pure backup export $T/db -o $T/full.bk && build/pure backup verify $T/full.bk && build/pure backup restore $T/full.bk -o $T/db3"

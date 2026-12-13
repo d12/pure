@@ -14,6 +14,8 @@ These rules come from Nat and override anything below that conflicts with them, 
 
 A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the native prototype in `src/` (the `pure` binary; source files use `.pure`). It is described in `docs/design.md`.
 
+**Two layers (Nat):** the language (`src/`, `lib/`) provides the base functionality, and the web framework (`framework/`) is a separate layer built on it. The core never speaks HTTP for serving: no request line, header, status code or route in `src/host.c`. Web features go in `framework/` as Pure, or need a generic host hook named in `docs/architecture.md`. See that file for the line and its one exception (the outgoing transport for contracts).
+
 Optimise, in this order of concern:
 
 1. **Correctness.** Program behaviour should be provable, fast enough to run many proofs in CI and during development.
@@ -58,13 +60,15 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, compaction, forward-replay recovery, scrub, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations); lays out the Mach-O image too. |
 | `src/macho.c` | ARM64 macOS Mach-O for `pure build --target macos` (the default on a Mac): load commands, in-tree SHA-256, ad-hoc code signature. |
-| `src/http.c` | `pure serve`: epoll (kqueue on macOS) HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
+| `src/host.c` | `pure serve`, the language's host: runs a Pure entry over byte streams and knows no protocol. Binds an input record (`in`, `now`, `entropy`) and an output record (`used`/`out`/`close`/`need`) by field name; `--frame FN` (a Pure framer finds each message), `--trap FN`, `--health-port N`; epoll/kqueue loop, workers, per-call arenas, db transactions and group commit; flows that call other services through `contract`s (`docs/effects.md`). The host contract is in `docs/architecture.md`. |
 | `src/crypto.c` | In-tree crypto for TLS and signing: SHA-2, HMAC, HKDF, AES-128-GCM (hardware AES), X25519, RSA/ECDSA verification. |
 | `src/tls.c` | TLS 1.3 client (sans-I/O engine): handshake, records, X.509 chain and host checks against a PEM trust store. `make tls-check`. |
 | `src/sign.c` | AWS SigV4 request signing (runtime-side: keys and clock never become values). |
 | `src/client.c` | Outgoing HTTP(S) for contracts: endpoints, non-blocking pooled connections in the serve loop, response framing, OAuth 2 refresh, a blocking client for runtime calls. |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
 | `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. `bench/db/`: the database against Postgres and MySQL on one web-app workload (results in `docs/db.md`). |
+| `framework/` | The web framework, a separate layer in Pure on top of the language (`docs/architecture.md`): `http.pure` (HTTP/1.1 framing, parsing, headers, responses) and `examples/web.pure`. Apps load it with `; load: lib/bytes.pure framework/http.pure`. |
+| `docs/architecture.md` | The divide between the language and the web framework: what belongs where, the host contract, the rules for keeping the line. Read before touching `pure serve`, `src/host.c` or `framework/`. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `examples/app/` | `feed.pure`: a social-feed JSON API (sessions, posts, follows, paginated feed) built to dogfood Pure; run by `make check`. |
 | `docs/dogfood.md` | What building the app found missing, ranked, and the Rails-parity roadmap. |
@@ -98,7 +102,7 @@ make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recov
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
 make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
 make asan          # build/pure-asan: ASan + UBSan, for the tests you touch in parsers, recovery, allocator, arenas
-make fuzz          # coverage-guided fuzzing under ASan: HTTP, node log, dbstore, backup restore (docs/fuzz.md)
+make fuzz          # coverage-guided fuzzing under ASan: the host with the framework's HTTP framer, node log, dbstore, backup restore (docs/fuzz.md)
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.

@@ -1,7 +1,7 @@
-; load: lib/bytes.pure
+; load: lib/bytes.pure framework/http.pure
 ; A fake S3-like object store, the "other service" for examples/effects.pure (docs/effects.md).
 ; It is an ordinary Pure database handler, so it is tested like any other program:
-;   pure serve lib/bytes.pure examples/objstore.pure store --port 9001
+;   pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001
 ; PUT /BUCKET/KEY stores the body (200), GET returns it (200) or 404 NoSuchKey, DELETE answers 204.
 ; Faults are injected by key name, so every outcome of the contract can be produced live:
 ;   a key containing "flaky"    answers 503 SlowDown to the first PUT, then behaves
@@ -30,6 +30,10 @@
     (if (bytes.eq m "GET") (store-get d k)
     (if (bytes.eq m "DELETE") (ok (db-del d k) 204 "")
       (ok d 405 "MethodNotAllowed")))))))))))
+
+(def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
+  (let r (http.parse x) (let o (store d (new sreq (. http.request method r) (. http.request path r) (. http.request body r)))
+    (new http.dbout (. sres db o) (http.render (http.with-header (http.respond (. sres status o) (. sres body o)) "location" (. sres location o)) 0)))))
 
 (def status ((r sres)) (. sres status r))
 (test objstore-put-get

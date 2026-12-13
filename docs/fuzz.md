@@ -18,7 +18,7 @@ Use `make asan` when changing parsers, recovery, the allocator or the arenas, an
 
 | target | entry point | seeds |
 |---|---|---|
-| `http` | `process()` in `src/http.c`, pipelined requests into the `examples/web.pure` router | 5 request streams |
+| `http` | `process()` in `src/host.c` with `framework/http.pure`'s framer (`--frame http.framer`), pipelined requests into the `framework/examples/web.pure` router: the HTTP parser is Pure now (`docs/architecture.md`) | 5 request streams |
 | `dbfile` | `dbfile_open()` recovery of a node log, then a walk of the recovered tree | a 12-commit log |
 | `dbstore` | `dbstore_open()`: superblocks, CKPT, TXN replay, truncation; then a walk | 40 commits with checkpoints |
 | `backup` | `bk_restore()` of a full backup, and of a full plus a mutated incremental, loading the tree | a full and an incremental |

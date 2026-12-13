@@ -1,15 +1,13 @@
-; The web layer: a handler is a pure function from a request record to a response record.
-; `pure serve examples/web.pure handle --port 8080` binds fields by name: method, path, query and
-; body get those parts of the request, any other bytes field the header of that name (empty if
-; absent). From the response it sends status, body, and every other non-empty bytes field as a header.
+; load: lib/bytes.pure framework/http.pure
+; A web app on the framework: handle is a pure function from http.request to http.response, and main is the
+; one line that puts it on the host (docs/architecture.md):
+;   pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer --trap http.trap --port 8080
+; The host hands main one request's bytes (http.framer found its end); framework/http.pure parses and renders HTTP/1.1.
 ; Routing and response building are ordinary Pure, so these tests are integration tests that get
 ; exact selection: editing `user` reruns only the tests whose requests reached it.
-(rec request (method bytes) (path bytes) (query bytes) (body bytes) (user-agent bytes))
-(rec response (status int) (content-type bytes) (body bytes))
+(def main ((x http.in)) http.out (http.send (handle (http.parse x))))
 
-; bytes helpers (until the standard library lands)
-(def bytes-eq ((a bytes) (b bytes))
-  (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (bget a i 0) (bget b i 0)))))))
+; bytes helpers
 (def cat ((a bytes) (b bytes)) bytes
   (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
 (def slice ((s bytes) (lo int) (hi int)) bytes (bytes (- (min hi (len s)) lo) i (bget s (+ lo i) 0)))
@@ -35,74 +33,80 @@
 (def query-param ((q bytes) (name bytes)) bytes ; value of name=... in a&b=c query strings, or ""
   (let at (for i 0 (len q) r -1
             (if (and (< r 0) (and (or (== i 0) (== (bget q (- i 1) 0) 38))
-                  (and (bytes-eq (slice q i (+ i (len name))) name) (== (bget q (+ i (len name)) 0) 61))))
+                  (and (bytes.eq (slice q i (+ i (len name))) name) (== (bget q (+ i (len name)) 0) 61))))
               (+ (+ i (len name)) 1) r))
     (if (< at 0) "" (slice q at (found q (index-from q 38 at))))))
 
 ; responses
-(def text ((status int) (body bytes)) response (new response status "text/plain" body))
-(def json ((status int) (body bytes)) response (new response status "application/json" body))
-(def not-found ((req request)) response (text 404 (cat (cat "no route for " (. request path req)) "\n")))
-(def is ((req request) (m bytes)) (bytes-eq (. request method req) m))
+; constant header lines rather than http.text/http.json, so whole-router proofs need not reason about building them
+(def text ((status int) (body bytes)) http.response (new http.response status "content-type: text/plain\r\n" body))
+(def json ((status int) (body bytes)) http.response (new http.response status "content-type: application/json\r\n" body))
+(def not-found ((req http.request)) http.response (text 404 (cat (cat "no route for " (. http.request path req)) "\n")))
+(def is ((req http.request) (m bytes)) (bytes.eq (. http.request method req) m))
 
 ; routes
-(def index ((req request)) response
+(def index ((req http.request)) http.response
   (if (is req "GET") (text 200 "Welcome to Pure\n") (text 405 "only GET here\n")))
-(def hello ((name bytes)) response (text 200 (cat (cat "Hello, " name) "!\n")))
-(def user ((id bytes)) response
+(def hello ((name bytes)) http.response (text 200 (cat (cat "Hello, " name) "!\n")))
+(def user ((id bytes)) http.response
   (let n (parse-nat id)
     (if (< n 0) (json 400 "{\"error\":\"id must be a number\"}")
       (json 200 (cat (cat (cat (cat "{\"id\":" (fmt-int n)) ",\"name\":\"user-") (fmt-int n)) "\"}")))))
-(def add ((a bytes) (b bytes)) response
+(def add ((a bytes) (b bytes)) http.response
   (let x (parse-nat a) (let y (parse-nat b)
     (if (or (< x 0) (< y 0)) (text 400 "add takes two naturals\n") (text 200 (cat (fmt-int (+ x y)) "\n"))))))
-(def search ((req request)) response
-  (let q (query-param (. request query req) "q")
+(def search ((req http.request)) http.response
+  (let q (query-param (. http.request query req) "q")
     (if (== (len q) 0) (text 400 "missing q\n") (text 200 (cat (cat "results for " q) "\n")))))
-(def echo ((req request)) response
-  (if (is req "POST") (text 200 (. request body req)) (text 405 "POST only\n")))
-(def agent ((req request)) response (text 200 (cat (. request user-agent req) "\n")))
+(def echo ((req http.request)) http.response
+  (if (is req "POST") (text 200 (. http.request body req)) (text 405 "POST only\n")))
+(def agent ((ua bytes)) http.response (text 200 (cat ua "\n")))
 
-(def handle ((req request)) response
-  (let p (. request path req) (let n (nsegs p) (let s0 (seg p 0)
-    (if (bytes-eq p "/") (index req)
-    (if (and (== n 2) (bytes-eq s0 "hello")) (hello (seg p 1))
-    (if (and (== n 2) (bytes-eq s0 "users")) (if (is req "GET") (user (seg p 1)) (text 405 "GET only\n"))
-    (if (and (== n 3) (bytes-eq s0 "add")) (add (seg p 1) (seg p 2))
-    (if (bytes-eq p "/search") (search req)
-    (if (bytes-eq p "/echo") (echo req)
-    (if (bytes-eq p "/agent") (agent req)
+; Header lookups (loops over the header block) happen in handle, before routing, so route is loop-free in
+; its dispatch and the whole-router proof below stays cheap: router-status quantifies over every request
+; and every user-agent value.
+(def handle ((req http.request)) http.response (route req (http.header req "user-agent")))
+(def route ((req http.request) (ua bytes)) http.response
+  (let p (. http.request path req) (let n (nsegs p) (let s0 (seg p 0)
+    (if (bytes.eq p "/") (index req)
+    (if (and (== n 2) (bytes.eq s0 "hello")) (hello (seg p 1))
+    (if (and (== n 2) (bytes.eq s0 "users")) (if (is req "GET") (user (seg p 1)) (text 405 "GET only\n"))
+    (if (and (== n 3) (bytes.eq s0 "add")) (add (seg p 1) (seg p 2))
+    (if (bytes.eq p "/search") (search req)
+    (if (bytes.eq p "/echo") (echo req)
+    (if (bytes.eq p "/agent") (agent ua)
       (not-found req))))))))))))
 
 ; integration tests: plain Pure tests calling the handler on constructed requests
-(def fetch ((path bytes) (query bytes)) response (handle (new request "GET" path query "" "test")))
-(def status-of ((r response)) (. response status r))
-(def body-is ((r response) (b bytes)) (bytes-eq (. response body r) b))
+(def req ((method bytes) (path bytes) (query bytes) (body bytes)) http.request (new http.request method path query "user-agent: test\r\n" body 0 ""))
+(def fetch ((path bytes) (query bytes)) http.response (handle (req "GET" path query "")))
+(def status-of ((r http.response)) (. http.response status r))
+(def body-is ((r http.response) (b bytes)) (bytes.eq (. http.response body r) b))
 (test route-index (body-is (fetch "/" "") "Welcome to Pure\n"))
-(test route-index-post (== (status-of (handle (new request "POST" "/" "" "" ""))) 405))
+(test route-index-post (== (status-of (handle (req "POST" "/" "" ""))) 405))
 (test route-hello (body-is (fetch "/hello/Nat" "") "Hello, Nat!\n"))
 (test route-user (and (== (status-of (fetch "/users/42" "")) 200) (body-is (fetch "/users/42" "") "{\"id\":42,\"name\":\"user-42\"}")))
-(test route-user-json (bytes-eq (. response content-type (fetch "/users/7" "")) "application/json"))
+(test route-user-json (bytes.eq (http.header-in (. http.response headers (fetch "/users/7" "")) "content-type") "application/json"))
 (test route-user-bad-id (== (status-of (fetch "/users/abc" "")) 400))
 (test route-user-empty-id (== (status-of (fetch "/users/" "")) 400))
 (test route-add (body-is (fetch "/add/40/2" "") "42\n"))
 (test route-search (body-is (fetch "/search" "x=1&q=pure&y=2") "results for pure\n"))
 (test route-search-missing (== (status-of (fetch "/search" "qq=1")) 400))
-(test route-echo (body-is (handle (new request "POST" "/echo" "" "ping" "")) "ping"))
+(test route-echo (body-is (handle (req "POST" "/echo" "" "ping")) "ping"))
 (test route-agent (body-is (fetch "/agent" "") "test\n"))
 (test route-404 (and (== (status-of (fetch "/nope" "")) 404) (body-is (fetch "/nope" "") "no route for /nope\n")))
 (test route-404-deep (== (status-of (fetch "/hello/a/b" "")) 404))
-(test seg-parts (and (bytes-eq (seg "/a/bc/d" 1) "bc") (and (bytes-eq (seg "/a" 1) "") (== (nsegs "/a/bc/d") 3))))
-(test fmt (and (bytes-eq (fmt-int 0) "0") (bytes-eq (fmt-int -905) "-905")))
+(test seg-parts (and (bytes.eq (seg "/a/bc/d" 1) "bc") (and (bytes.eq (seg "/a" 1) "") (== (nsegs "/a/bc/d") 3))))
+(test fmt (and (bytes.eq (fmt-int 0) "0") (bytes.eq (fmt-int -905) "-905")))
 
 ; properties of the router, in the provable fragment
-(prove not-found-is-404 ((req request)) (== (status-of (not-found req)) 404))
-(prove index-status ((req request)) (or (== (status-of (index req)) 200) (== (status-of (index req)) 405)))
-(prove echo-status ((req request)) (or (== (status-of (echo req)) 200) (== (status-of (echo req)) 405)))
-(prove bounded-echo-is-body ((req request)) (or (not (is req "POST")) (bytes-eq (. response body (echo req)) (. request body req))))
+(prove not-found-is-404 ((req http.request)) (== (status-of (not-found req)) 404))
+(prove index-status ((req http.request)) (or (== (status-of (index req)) 200) (== (status-of (index req)) 405)))
+(prove echo-status ((req http.request)) (or (== (status-of (echo req)) 200) (== (status-of (echo req)) 405)))
+(prove bounded-echo-is-body ((req http.request)) (or (not (is req "POST")) (bytes.eq (. http.response body (echo req)) (. http.request body req))))
 (prove bounded-user-status ((id bytes)) (or (== (status-of (user id)) 200) (== (status-of (user id)) 400)))
-; the whole router: every response of handle has one of four statuses, for every request (own solver ~0.5 s; Z3 gives up)
-(prove router-status ((req request)) (let s (status-of (handle req)) (or (or (== s 200) (== s 400)) (or (== s 404) (== s 405)))))
+; the whole router: every response has one of four statuses, for every request and header value (own solver ~0.5 s)
+(prove router-status ((req http.request) (ua bytes)) (let s (status-of (route req ua)) (or (or (== s 200) (== s 400)) (or (== s 404) (== s 405)))))
 (prove wrong-text-always-ok (s (b bytes)) (== (status-of (text s b)) 200))
 ; Whole-router claims (every status of `handle` is one of 200/400/404/405) come back "unknown" from
 ; Z3 in 20 s: a target for the in-tree solver and for induction, not yet a proof.

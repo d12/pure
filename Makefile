@@ -8,7 +8,7 @@ SRCS     := $(wildcard src/*.c)
 BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 # lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
 # "; load: FILES" is loaded together with those files (one store, names global).
-EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure)
+EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 .PHONY: all test prove check arm64 macos blake3-check tls-check db-check dbfile-check backup-check dbstore-check asan fuzz clean

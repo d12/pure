@@ -1,9 +1,9 @@
-; load: lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure
+; load: lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure framework/http.pure
 ; A receipts service over two real services (docs/effects.md): receipts are objects in S3, and storing one
 ; sends a notification through the Gmail API.  The program performs no I/O and holds no credential: it
 ; returns calls as data, the runtime signs them (SigV4, OAuth 2), speaks TLS and molds every answer into
 ; the contracts of lib/s3.pure and lib/gmail.pure.  Against AWS and Google:
-;   pure serve lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure examples/receipts.pure step --port 8080 \
+;   pure serve lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure framework/http.pure examples/receipts.pure main --frame http.framer --trap http.trap --port 8080 \
 ;     --endpoint s3=https://BUCKET.s3.us-east-1.amazonaws.com --sign s3=aws4:us-east-1:s3 \
 ;     --endpoint gmail=https://gmail.googleapis.com --sign gmail=oauth2:https://oauth2.googleapis.com/token
 ; tests/services.sh runs it against local HTTPS stand-ins instead (tests/fakes.py).
@@ -11,25 +11,23 @@
 ;   GET /receipts/NAME     200 with the receipt, 404
 ;   DELETE /receipts/NAME  204
 ;   GET /inbox/WORD        the ids of sent messages that mention WORD, one per line
-(rec request (method bytes) (path bytes) (query bytes) (body bytes))
-(rec response (status int) (body bytes))
 
 (sum put-st (create (name bytes) (data bytes) (attempt int)))
 (sum send-st (notify (name bytes) (attempt int)))
 (sum get-st (fetch (name bytes)))
 (sum del-st (remove (name bytes)))
 (sum list-st (inbox))
-(sum event (start (req request))
+(sum event (start (x http.in))
   (s3.put (st put-st) (o s3.put-out)) (s3.get (st get-st) (o s3.get-out)) (s3.delete (st del-st) (o s3.delete-out))
   (gmail.send (st send-st) (o gmail.send-out)) (gmail.list (st list-st) (o gmail.list-out)))
-(sum next (reply (res response))
+(sum next (reply (res http.response))
   (s3.put (st put-st) (call s3.req)) (s3.get (st get-st) (call s3.req)) (s3.delete (st del-st) (call s3.req))
   (gmail.send (st send-st) (call gmail.req)) (gmail.list (st list-st) (call gmail.req)))
 
 (def max-attempts () 3)
 (def notify-to () bytes "receipts-ops@example.test")
 (def key ((name bytes)) bytes (s3.plain-path (bytes.concat "receipts/" name))) ; route admits only plain names, so no encoding is needed
-(def answer (s (b bytes)) next (make next reply (new response s b)))
+(def answer (s (b bytes)) next (make next reply (http.respond s b)))
 (def line ((a bytes) (b bytes)) bytes (bytes.concat (bytes.concat a b) "\n"))
 (def put-name ((st put-st)) bytes (case put-st st (create (n d a) n)))
 (def put-attempt ((st put-st)) (case put-st st (create (n d a) a)))
@@ -81,24 +79,27 @@
     (auth-expired () (answer 502 "mail authorisation revoked\n")) (failed (s r) (answer 502 (line "mail failed: " r)))
     (unreachable (t) (answer (if (== t 2) 504 502) "mail unreachable\n")) (nonconforming (s b) (answer 502 "mail answered outside its contract\n"))))
 (def valid-name ((n bytes)) (and (> (len n) 0) (and (<= (len n) 200) (and (s3.plain-key n) (not (bytes.contains n ".."))))))
-(def route ((req request)) next
-  (let p (. request path req) (let m (. request method req) (let s1 (bytes.split-nth p 47 1) (let n (bytes.split-nth p 47 2)
+(def route ((req http.request)) next
+  (let p (. http.request path req) (let m (. http.request method req) (let s1 (bytes.split-nth p 47 1) (let n (bytes.split-nth p 47 2)
     (if (not (and (== (bytes.split-count p 47) 3) (valid-name n))) (answer 404 "no route\n")
     (if (bytes.eq s1 "inbox") (if (bytes.eq m "GET") (make next gmail.list (make list-st inbox) (gmail.list-req n 10 "")) (answer 405 "GET\n"))
     (if (not (bytes.eq s1 "receipts")) (answer 404 "no route\n")
-    (if (bytes.eq m "PUT") (do-create (make put-st create n (. request body req) 1))
+    (if (bytes.eq m "PUT") (do-create (make put-st create n (. http.request body req) 1))
     (if (bytes.eq m "GET") (make next s3.get (make get-st fetch n) (s3.get-req (key n)))
     (if (bytes.eq m "DELETE") (make next s3.delete (make del-st remove n) (s3.delete-req (key n)))
       (answer 405 "GET, PUT or DELETE\n"))))))))))))
 (def step ((ev event)) next
-  (case event ev (start (req) (route req))
+  (case event ev (start (x) (route (http.parse x)))
     (s3.put (st o) (after-put st o)) (s3.get (st o) (after-get st o)) (s3.delete (st o) (after-delete st o))
     (gmail.send (st o) (after-send st o)) (gmail.list (st o) (after-list st o))))
+; the host's view of a step: the same, with the reply rendered as HTTP by the framework (docs/architecture.md)
+(sum wire (reply (o http.out)) (s3.put (st put-st) (call s3.req)) (s3.get (st get-st) (call s3.req)) (s3.delete (st del-st) (call s3.req)) (gmail.send (st send-st) (call gmail.req)) (gmail.list (st list-st) (call gmail.req)))
+(def main ((ev event)) wire (case next (step ev) (reply (r) (make wire reply (http.send r))) (s3.put (s c) (make wire s3.put s c)) (s3.get (s c) (make wire s3.get s c)) (s3.delete (s c) (make wire s3.delete s c)) (gmail.send (s c) (make wire gmail.send s c)) (gmail.list (s c) (make wire gmail.list s c))))
 
 ; ---- tests: outcomes are values, so every branch is tested without a service, a mock or a credential
-(def status-of ((n next)) (case next n (reply (r) (. response status r)) (s3.put (s c) -1) (s3.get (s c) -2) (s3.delete (s c) -3) (gmail.send (s c) -4) (gmail.list (s c) -5)))
+(def status-of ((n next)) (case next n (reply (r) (. http.response status r)) (s3.put (s c) -1) (s3.get (s c) -2) (s3.delete (s c) -3) (gmail.send (s c) -4) (gmail.list (s c) -5)))
 (def send-attempt ((n next)) (case next n (reply (r) 0) (s3.put (s c) 0) (s3.get (s c) 0) (s3.delete (s c) 0) (gmail.send (s c) (case send-st s (notify (x a) a))) (gmail.list (s c) 0)))
-(def begin ((m bytes) (p bytes) (b bytes)) next (step (make event start (new request m p "" b))))
+(def begin ((m bytes) (p bytes) (b bytes)) next (route (new http.request m p "" "" b 0 "")))
 (def st1 () put-st (make put-st create "r1" "total 12.50" 1))
 (def ns (a) send-st (make send-st notify "r1" a))
 (test flow-put-creates (let n (begin "PUT" "/receipts/r1" "total 12.50")

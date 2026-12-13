@@ -9,7 +9,7 @@ macOS on arm64 is the developer target (M2 Pro). Everything below was written an
 | JIT code region | `mmap` RWX | `MAP_JIT`; `pthread_jit_write_protect_np` toggled around each write; `sys_icache_invalidate` | `src/runtime.c` |
 | Code pack (`$PURE_CACHE`) | executed in place from the file mapping | copied into the `MAP_JIT` region (unsigned file pages cannot execute) | `src/pack.c` |
 | Slot, trace and arena tables | `0x1000_0000` | `0x10_0000_0000` (the low 4 GB is `__PAGEZERO`) | `src/codegen.c` |
-| Readiness in `pure serve` | epoll | kqueue (level-triggered, read or write interest, like the epoll use) | `src/os.c`, `src/http.c` |
+| Readiness in `pure serve` | epoll | kqueue (level-triggered, read or write interest, like the epoll use) | `src/os.c`, `src/host.c` |
 | `serve --workers N` | each worker binds its own `SO_REUSEPORT` socket, and the kernel balances connections across them | one listening socket bound before `fork` and shared (BSD `SO_REUSEPORT` sends every connection to one socket) | `src/http.c` |
 | Durable commit | `fdatasync` | `fcntl(F_FULLFSYNC)` (macOS `fsync` stops at the drive's cache); falls back to `fsync` | `src/os.c` |
 | Log preallocation | `fallocate` 64 MB ahead | none: plain appends (the existing fallback) | `src/os.c` |
@@ -50,7 +50,7 @@ The script prints `PASS`/`FAIL` per step and exits with the number of failures. 
 5. `pure session examples/basics.pure examples/basics.edits` (the edit loop, with its full-rerun soundness check).
 6. `pure run examples/basics.pure send-points 2 1` = 350.
 7. `pure build examples/basics.pure send-points -o OUT`. Then `OUT 2 1` = 350, `OUT -3 2` agrees with `pure run`, and `codesign -v -v OUT` accepts the signature.
-8. `pure serve examples/web.pure handle --workers 2` answers on kqueue.
+8. `pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer --workers 2` answers on kqueue.
 9. `pure serve examples/db.pure http --workers 2 --db DIR`: two POSTs through the process-shared mutex and `F_FULLFSYNC`. Then a restart that replays the commits and continues at id 3.
 10. `pure backup export`, `verify` and `restore` of that database.
 11. `make blake3-check`, then (unless `SKIP_HEAVY=1`) `make dbfile-check` and `make dbstore-check` (kill -9 crash recovery, concurrent workers).
