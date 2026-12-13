@@ -38,13 +38,15 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 |---|---|
 | `src/pure.c` | Entry point of the native compiler/runtime in C. A unity build: it `#include`s the section files below in order, so there is one translation unit. |
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
+| `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
 | `src/ast.c` | AST, definitions, conversion from s-expressions, Merkle hashing. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
 | `src/tests.c` | Test tracing and the selection rule. |
 | `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
-| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`); `#include`d by `pure.c`, not compiled separately. |
+| `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
+| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`); `#include`d by `pure.c`, not compiled separately. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
@@ -61,11 +63,12 @@ make test       # run tests in every examples/*.pure
 make prove      # run proofs; needs z3 on PATH
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
+make blake3-check  # BLAKE3 against the official test vectors
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
 
-Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. Native macOS needs `MAP_JIT` support, which is not done yet (see the roadmap).
+Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. On macOS (arm64 only) the JIT uses `MAP_JIT`; that path is written but not yet built or run on a Mac (see `docs/design.md`).
 
 ## Invariants that must hold
 
