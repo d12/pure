@@ -38,7 +38,7 @@
     (rate-limited (r) 1) (server-error (s) 1) (not-sent (t) 1) (maybe-sent (t) 1)))
 
 ; ---- subscriptions
-(def webpush.sub-of ((endpoint bytes) (p256dh bytes) (auth bytes)) webpush.sub (new webpush.sub endpoint (codec.b64url-dec p256dh) (codec.b64url-dec auth)))
+(def webpush.sub-of ((endpoint bytes) (p256dh bytes) (auth bytes)) webpush.sub (new webpush.sub endpoint (codec.unb64url p256dh) (codec.unb64url auth)))
 (def webpush.sub-ok ((s webpush.sub)) ; well formed: an https endpoint, a 65-byte point and a 16-byte secret (the runtime still checks the host)
   (and (and (bytes.starts-with (. webpush.sub endpoint s) "https://") (== (len (. webpush.sub p256dh s)) 65)) (== (len (. webpush.sub auth s)) 16)))
 
@@ -59,12 +59,12 @@
 (def webpush.encrypt ((s webpush.sub) (plain bytes) (entropy bytes)) bytes (webpush.seal s plain (webpush.salt-of entropy) (webpush.key-of entropy)))
 
 ; ---- RFC 8292: VAPID.  aud is the endpoint's origin, exp unix seconds (at most 24 h ahead), sub a mailto: or https: URL.
-(def webpush.app-key () bytes (codec.b64url-raw (public-key "vapid"))) ; the page's applicationServerKey
+(def webpush.app-key () bytes (codec.b64url-np (public-key "vapid"))) ; the page's applicationServerKey
 (def webpush.jwt-of ((aud bytes) exp (sub bytes)) bytes ; header.claims, base64url; the strings are the app's own constants and an origin
-  (bytes.cat3 (codec.b64url-raw "{\"typ\":\"JWT\",\"alg\":\"ES256\"}") "."
-    (codec.b64url-raw (bytes.concat (bytes.cat3 "{\"aud\":\"" aud "\",\"exp\":") (bytes.cat3 (bytes.format-int exp) ",\"sub\":\"" (bytes.concat sub "\"}"))))))
+  (bytes.cat3 (codec.b64url-np "{\"typ\":\"JWT\",\"alg\":\"ES256\"}") "."
+    (codec.b64url-np (bytes.concat (bytes.cat3 "{\"aud\":\"" aud "\",\"exp\":") (bytes.cat3 (bytes.format-int exp) ",\"sub\":\"" (bytes.concat sub "\"}"))))))
 (def webpush.vapid ((aud bytes) exp (sub bytes)) bytes
-  (let si (webpush.jwt-of aud exp sub) (bytes.concat (bytes.cat3 "vapid t=" si ".") (bytes.cat3 (codec.b64url-raw (sign "vapid" si)) ", k=" (webpush.app-key)))))
+  (let si (webpush.jwt-of aud exp sub) (bytes.concat (bytes.cat3 "vapid t=" si ".") (bytes.cat3 (codec.b64url-np (sign "vapid" si)) ", k=" (webpush.app-key)))))
 
 ; ---- the call.  now: ms.  opts: ttl, seconds the service keeps it for an offline browser; urgency very-low, low, normal or
 ; high; topic, up to 32 base64url characters, replaces an undelivered message with the same topic ("" for none); contact, the
@@ -79,9 +79,9 @@
 (def webpush.rfc-sub () webpush.sub
   (webpush.sub-of "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV" "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4" "BTBZMqHH6r4Tts7J_aSIgg"))
 (def webpush.rfc-body () bytes
-  (codec.b64url-dec "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"))
+  (codec.unb64url "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"))
 (test webpush-rfc8291-example
-  (bytes.eq (webpush.seal (webpush.rfc-sub) "When I grow up, I want to be a watermelon" (codec.b64url-dec "DGv6ra1nlYgDCS1FRnbzlw") (codec.b64url-dec "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+  (bytes.eq (webpush.seal (webpush.rfc-sub) "When I grow up, I want to be a watermelon" (codec.unb64url "DGv6ra1nlYgDCS1FRnbzlw") (codec.unb64url "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
     (webpush.rfc-body)))
 (test webpush-sub-ok (and (webpush.sub-ok (webpush.rfc-sub)) (not (webpush.sub-ok (webpush.sub-of "http://x/y" "AA" "AA")))))
 (test webpush-bad-key-empty (== (len (webpush.seal (webpush.sub-of "https://a/b" "AAAA" "BTBZMqHH6r4Tts7J_aSIgg") "hi" (bytes 16 i i) (bytes 32 i 7))) 0))
@@ -89,7 +89,7 @@
 (test webpush-max-fits (== (len (webpush.encrypt (webpush.rfc-sub) (bytes 3993 i 0) (bytes 32 i i))) 4096))
 (test webpush-vapid-shape (let v (webpush.vapid "https://push.example.net" 1700000000 "mailto:ops@example.com")
   (and (and (bytes.starts-with v "vapid t=eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.") (>= (bytes.find v ", k=B") 0)) (== (len (webpush.app-key)) 87))))
-(test webpush-jwt-claims (bytes.eq (codec.b64url-dec (bytes.slice (webpush.jwt-of "https://a.b" 5 "mailto:x@y") 37 1000)) "{\"aud\":\"https://a.b\",\"exp\":5,\"sub\":\"mailto:x@y\"}"))
+(test webpush-jwt-claims (bytes.eq (codec.unb64url (bytes.slice (webpush.jwt-of "https://a.b" 5 "mailto:x@y") 37 1000)) "{\"aud\":\"https://a.b\",\"exp\":5,\"sub\":\"mailto:x@y\"}"))
 (test webpush-mold (and (and (== (webpush.retryable (webpush.mold (new webpush.raw 0 503 "" ""))) 1) (== (webpush.retryable (webpush.mold (new webpush.raw 0 410 "" ""))) 0))
   (and (== (webpush.retryable (webpush.mold (new webpush.raw 4 0 "" ""))) 0) (== (webpush.retryable (webpush.mold (new webpush.raw 2 0 "" ""))) 1))))
 
