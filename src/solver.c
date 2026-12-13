@@ -606,6 +606,7 @@ static void sv_reduce_db(void) { /* delete the worse half of learnt clauses by L
     }
     sv_nlearnts = j;
 }
+static volatile int sv_cancel; /* set by another thread: the query in progress answers unknown at its next check (src/session.c) */
 static long sv_luby(int x) { int size, seq; for (size = 1, seq = 0; size < x + 1; seq++, size = 2 * size + 1); while (size - 1 != x) { size = (size - 1) >> 1; seq--; x = x % size; } return 1L << seq; }
 static long sat_conflicts, sat_decisions, sat_props;
 /* 10: unsat, 20: sat, 0: unknown (time budget exhausted, matching the 10 s Z3 timeout smt.c sets) */
@@ -618,7 +619,7 @@ static int sat_solve(double budget, int assume) { /* assume: a literal decided f
             int btl, lbd, n = sv_analyze(c, &btl, &lbd); sv_backtrack(btl);
             if (n == 1) sv_enq(sv_lrn[0], -1); else sv_enq(sv_lrn[0], sv_clause_new(sv_lrn, n, 1, lbd));
             sv_var_inc /= 0.95;
-            if ((cl & 63) == 0 && now() - t0 > budget) return 0;
+            if ((cl & 63) == 0 && (now() - t0 > budget || sv_cancel)) return 0;
             continue;
         }
         if (cl >= next_restart) { sv_backtrack(0); cl = 0; next_restart = 100 * sv_luby(++restarts); }
@@ -696,7 +697,7 @@ static const char *sv_check_sat_once(void) {
     for (int i = 0; i < sv_nbbside; i++) if (sv_bb_side[i] > 1) { int L = sv_bb_side[i]; sv_def_clause(&L, 1); } /* q, r are defined by it in every later query */
     double t1 = now(); sv_t_blast += t1 - t0;
     int res = 0;
-    if (t1 - t0 <= budget) {
+    if (t1 - t0 <= budget && !sv_cancel) {
         for (int i = 0; i < ncone; i++) if (!sv_lv[2 * sv_cone[i]]) sv_h_ins(sv_cone[i]); /* the decision candidates: this cone only */
         long c0 = sat_conflicts; res = rl > 1 ? sat_solve(budget - (t1 - t0), rl) : 20;
         if (sv_stats) fprintf(stderr, "own solver: %d terms, %d aig nodes (%d new), cone %d, %ld new clauses, %d learnt kept, %ld conflicts, blast %.2f ms, sat %.2f ms -> %s\n",
@@ -709,7 +710,7 @@ static const char *sv_check_sat_once(void) {
         sv_model[v] = x; }
     sv_backtrack(0);
     if (res == 10) return "unsat";
-    if (res == 0) { sv_late = budget < sv_budget; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
+    if (res == 0) { sv_late = budget < sv_budget || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     if (!sv_th_model_ok()) { sv_retry = 1; return "unknown"; }
