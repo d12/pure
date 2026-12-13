@@ -227,7 +227,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -244,6 +244,10 @@ static i64 dbt_prev(i64 d, i64 k, i64 x) { DB_MARK(DB_PREV); i64 r = db_prev(d, 
 static i64 dbt_rank(i64 d, i64 k) { DB_MARK(DB_RANK); db_read(0, k); return db_rank(d, k); }
 static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 0); db_read(0, r); return r ? r : x; }
 
+/* (blake3 s): the 32-byte BLAKE3 hash of s, for password hashes and keyed tokens.  A primitive in C because
+ * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
+static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
+static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -257,6 +261,7 @@ static void db_init(void) {
         [DB_PREV] = { "db-prev", db_prev, dbt_prev, 3, { T_DB, T_BYTES, T_BYTES }, T_BYTES },
         [DB_RANK] = { "db-rank", db_rank, dbt_rank, 2, { T_DB, T_BYTES }, T_INT },
         [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
+        [DB_B3] = { "blake3", b3_prim, b3t_prim, 1, { T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;

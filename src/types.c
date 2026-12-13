@@ -2,8 +2,12 @@
  * Monomorphic and local: a definition checks against its own annotations and
  * its callees' signatures only, so an edit re-checks the definition and its
  * direct callers (put_def does both). Types never reach codegen. */
-static const char *terr;
+static const char *terr; static char terr_buf[512];
 static int *tc_lty;
+static int ty_str(char *b, int n, int t) { /* a type as source text, for error messages */
+    int k = tkind[t]; if (k != 2) return snprintf(b, n, "%s", k == 0 ? "int" : k == 1 ? "bytes" : k == 4 ? "db" : sym_name[telem[t]]);
+    int m = snprintf(b, n, "(arr "); m += ty_str(b + m, n > m ? n - m : 0, telem[t]); return m + snprintf(b + m, n > m ? n - m : 0, ")");
+}
 static int tc(Node *e) {
     int t = -1, a, b;
 #define SUB(i) ((a = tc(e->kid[i])) < 0 ? -1 : a)
@@ -27,7 +31,8 @@ static int tc(Node *e) {
         if (e->kid[3]) WANT(3, T_INT, "while condition must be an int");
         if (SUB(4) < 0) return -1; if (a != b) { terr = "loop body type differs from the accumulator's"; return -1; } t = b; break;
     case K_CALL: { Def *c = defs[e->a];
-        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { terr = "argument type mismatch"; return -1; } }
+        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { char x[128], y[128]; ty_str(x, sizeof x, c->pty[i]); ty_str(y, sizeof y, a);
+            snprintf(terr_buf, sizeof terr_buf, "argument %d of %s: expected %s, got %s", i + 1, sym_name[c->sym], x, y); terr = terr_buf; return -1; } }
         t = c->rty; break; }
     case K_LEN: if (SUB(0) < 0) return -1; if (tkind[a] == 0 || tkind[a] == 4) { terr = "len takes an array or bytes"; return -1; } t = T_INT; break;
     case K_GET: if (SUB(0) < 0) return -1; if (tkind[a] != 2) { terr = "get takes an (arr T); use bget for bytes"; return -1; }
