@@ -1,0 +1,21 @@
+# One backup of the live database (docs/backup.md).  Reads the database only: it never blocks a commit.
+[Unit]
+Description=Pure database backup
+After=pure.service
+RequiresMountsFor=/var/lib/pure
+
+[Service]
+Type=oneshot
+User=pure
+Group=pure
+ExecStart=/usr/local/bin/pure backup export /var/lib/pure/data -d /var/lib/pure/backups --full-every 24 --keep-fulls 7
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ReadWritePaths=/var/lib/pure/backups
+ReadOnlyPaths=/var/lib/pure

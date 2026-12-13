@@ -1,0 +1,41 @@
+# Pure on one node (docs/backup.md, "Running Pure on one node").
+# Needs `pure serve --db DIR` from the storage engine; recovery happens on open, so Restart=always is safe.
+[Unit]
+Description=Pure application server
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/pure
+
+[Service]
+Type=simple
+User=pure
+Group=pure
+Environment=PURE_CACHE=/var/cache/pure
+ExecStart=/bin/sh -c 'exec /usr/local/bin/pure serve /srv/pure/app/*.pure http --db /var/lib/pure --port 8080'
+Restart=always
+RestartSec=1
+# a commit is durable before its response is sent, so stopping (or crashing) loses nothing acknowledged
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=1048576
+# the database is read in place; let it use memory, but never swap the server out under it
+OOMScoreAdjust=-500
+StateDirectory=pure
+CacheDirectory=pure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/pure /var/cache/pure
+# the JIT maps code pages writable then executable, so MemoryDenyWriteExecute must stay off
+MemoryDenyWriteExecute=no
+
+[Install]
+WantedBy=multi-user.target
