@@ -37,6 +37,10 @@ make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure
 build/pure build examples/basics.pure count-primes -o build/count-primes
 qemu-aarch64 build/count-primes 200000           # 17984; runs natively on Graviton
 make blake3-check                                  # src/blake3.c against the official test vectors
+
+# HTTP/1.1 server over a pure handler (src/http.c); bench/http.sh compares it with Ruby
+build/pure serve examples/web.pure handle --port 8080 [--workers N]
+curl localhost:8080/users/42                       # {"id":42,"name":"user-42"}
 ```
 
 On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at `0x10_0000_0000` instead of `0x1000_0000`; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. The macOS path has been type-checked against stub Darwin declarations (`clang --target=aarch64-linux-gnu -D__APPLE__`) but not yet compiled with the real SDK or run on an M2.
@@ -60,6 +64,14 @@ A stale or diverged symbol table can only cost hits, never correctness: the key 
 ### Native executables (`pure build`)
 
 `src/elf.c` writes a static ARM64 Linux ELF with no libc, loader or section headers: a 64-byte ELF header, two program headers, then code. The code is FN's static call closure, compiled by the same `codegen()` as the JIT in production mode, so what tests ran is byte-for-byte what ships. Calls still go through the slot table: the second segment is a zero-fill RW mapping at `SLOTS_P`, and `_start` fills each used slot with an `adr`-computed address, so the file needs no relocations. `_start` parses argv as decimal i64s (missing ones are 0), calls FN, writes the result and a newline with `write`, and exits 0 via `exit`. The output is identical whether built on x86-64 or ARM64.
+
+### The web layer (`pure serve`)
+
+A handler is an ordinary definition `(def handle ((req request)) response ...)`, where `request` and `response` are records the program declares; `examples/web.pure` routes seven paths (a path parameter, a query parameter, a POST body, a header, 400/404/405) in Pure. `src/http.c` binds by field name, so the program decides what a request carries and the runtime has no request type of its own: the bytes fields `method`, `path`, `query` and `body` get those parts of the request and any other bytes field the header of that name (case-insensitive, empty if absent); from the response it sends `status`, `body`, and every other non-empty bytes field as a header (CR/LF in values are replaced, so a handler cannot inject headers).
+
+The server is one epoll loop per worker: non-blocking accept, keep-alive and pipelining, HTTP/1.0 `connection: close`, 64 KB header and 16 MB body limits. For each request it resets the arena, builds the request record and its byte blocks in it, calls the production-mode JIT code and copies the response out; nothing survives a request but the bytes written back, so there is still no GC. An arena exhaustion or other trap inside the handler becomes a 500 (`sigsetjmp` around the call) instead of killing the server. `--workers N` forks after compiling; each worker has its own copy of the arena and its own `SO_REUSEPORT` socket.
+
+Integration tests are plain tests calling `handle` on `(new request ...)`, so they run exactly the code a live request runs and get exact selection: editing `user` reruns only the three tests whose requests reached it. Not yet: the `db` and `clock` arguments of step 8, HTTP/1.1 chunked request bodies, TLS (to sit behind a proxy), and URL percent-decoding (the handler sees the raw path).
 
 ## The language (native prototype)
 
@@ -169,6 +181,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
   - Running 6,000 tests (mean 6 definitions executed, static closure up to 31): 30–56 ms with closure-sized traces, against 120–158 ms when every test cleared and scanned the whole trace table.
   - `basics.pure` warm start: compile 0.007–0.02 ms from the pack, against 0.14–0.25 ms cold.
 
+- `web.pure`: 16 of 16 tests on x86-64 (0.04 ms for all of them). `curl` against `pure serve` returns the same bodies for `/`, `/hello/Nat`, `/users/42`, `/users/abc` (400), `/add/40/2`, `/search?q=pure`, `POST /echo`, `/agent`, `/nope` (404) and `DELETE /` (405). Proofs (Z3): `not-found-is-404`, `index-status`, `echo-status` proved in 6–12 ms; `bounded-echo-is-body` 0.17 s; `bounded-user-status` (every `user` response is 200 or 400) 11 s; `wrong-text-always-ok` refuted. The whole-router claim "every status of `handle` is 200, 400, 404 or 405" is `unknown` after 20 s, so it is not in the example: a target for the in-tree solver and loop induction. Loops inside a `bytes`/`arr` element are outside the fragment, which is why `digits` uses a loop-free `pow10`.
+
 ## Benchmarks (`bench/`)
 
 Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.
@@ -247,6 +261,21 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
 - `put_def`'s recursion check clears a `nsym`-byte visited array for each callee: 2 × 106 KB per edit, most of its 23 µs median. An epoch-stamped visited array, as `closure()` already uses, would make it proportional to the reachable callees.
 - Cold builds cost about 8 µs per definition end to end (parse, check, hash, both compiles), about 0.8 s for 100k definitions in one thread. Re-reading the whole file costs about 0.5 s, so the edit loop must keep the live store and apply edits rather than reload the file.
 
+### HTTP (`bench/http.sh`)
+
+Keep-alive requests/s with `bench/http_load.c` (in-tree; no wrk or ab in the sandbox), 16 connections with one request in flight each, 5 s per row, server and load generator sharing the 4-vCPU sandbox Xeon (so these are floors, and the generator's 16 threads compete with the server). Ruby 3.3.6 without YJIT, Puma 8.2, the Rack app in `bench/hello.ru` (`[200, {...}, ["Hello, world!\n"]]`). Puma closes a keep-alive connection after 1,000 requests; the generator reconnects.
+
+| server | route | req/s | p50 | p99 |
+|---|---|---|---|---|
+| `pure serve`, 1 worker | `/hello/world` (routing + `cat`) | 68,600 | 216 µs | 473 µs |
+| `pure serve`, 1 worker | `/users/42` (parse + JSON) | 59,900 | 243 µs | 564 µs |
+| `pure serve`, 2 workers | `/hello/world` | 173,300 | 82 µs | 256 µs |
+| Puma, 1 process × 5 threads | `/` (constant body) | 8,500 | 1.7 ms | 4.0 ms |
+| Puma, 2 workers × 5 threads | `/` | 16,600 | 0.76 ms | 3.0 ms |
+| WEBrick | `/` | 352 | 44 ms | 52 ms |
+
+One Pure worker doing real routing serves 8× single-process Puma's constant hello-world, and 10× with two of each. WEBrick's 44 ms is a delayed-ACK stall per request (it writes headers and body separately), not compute. Two runs agreed within 10% except Puma 1-process (8.5k–9.1k). Not yet measured: Puma under YJIT, Graviton, and a load generator on a separate machine.
+
 ## Next steps (the plan when this was handed off)
 
 1. **Benchmarks and an edit-loop driver**:
@@ -260,7 +289,7 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
    - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Next: a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
-8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule.
+8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule. Done for `request -> response` (`pure serve`, `src/http.c`, `examples/web.pure`; see "The web layer" above). Next: the `db` and `clock` arguments, percent-decoding and form parsing in Pure, chunked bodies, a sequence-of-requests test form, routes as a sum type (sums landed in #11), and the HTTP benchmark on Graviton.
 
 ## Known limits and caveats
 
