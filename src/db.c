@@ -93,6 +93,10 @@ static void emit(int leaf, int n, const i64 *e, DN **a, DN **b, i64 cnt) {
     int h = n / 2; *a = dn_new(leaf, h, e, -1); *b = dn_new(leaf, n - h, e + 2 * h, -1);
 }
 static int db_added; /* did the last ins add a key (or replace a value)? */
+/* db_mut_lo: while one owner rebuilds a tree alone (recovery replay), nodes it allocated in the arena above this
+ * mark are reachable only from its current root, so ins() may change them in place instead of copying the path */
+static u64 db_mut_lo;
+static int dn_mine(DN *x) { return db_mut_lo && (u64)x >= db_mut_lo && (u64)x < arena_ctl[0]; }
 /* a byte copy of x elsewhere: its self-relative children and values move by the distance it moved */
 static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = 0; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
@@ -107,7 +111,7 @@ static DN *ins(DN *x, i64 k, i64 v, DN **split) {
         DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a; }
     if (x->leaf) {
         int i = lower(x, k);
-        if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
+        if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
         if (i > 0 && i < n && n < DB_B) { /* strictly inside, no split: the first and last keys, so the shared prefix and every slice, stay */
             i64 l = *(i64 *)k; size_t ka = x->size - sizeof(DN) - 24 * n, sz = x->size + 24 + 16 + ((l + 7) & ~7); DN *y = db_alloc(sz);
             memcpy(y, x, sizeof(DN)); y->rc = 0; y->n = n + 1; y->size = sz; y->cnt = n + 1;
@@ -121,7 +125,7 @@ static DN *ins(DN *x, i64 k, i64 v, DN **split) {
         DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a;
     }
     int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs);
-    if (!cs && (i > 0 || kcmp(k, DK(x, 0)) >= 0)) { DN *y = dn_copy(x, x->size); dv_set(y, i, (i64)c); y->cnt = x->cnt + db_added; *split = NULL; return y; } /* the child's minimum stayed: only its pointer changes */
+    if (!cs && (i > 0 || kcmp(k, DK(x, 0)) >= 0)) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, (i64)c); y->cnt = x->cnt + db_added; *split = NULL; return y; } /* the child's minimum stayed: only its pointer changes */
     entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
     if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
     DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a;
