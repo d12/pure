@@ -234,10 +234,11 @@ static int fl_wait_ms(void) {
     double t = now(), m = -1; for (int i = 0; i < FL_SLOTS; i++) { Flow *f = fl_live[i]; if (f && f->o && (m < 0 || f->o->deadline < m)) m = f->o->deadline; }
     return m < 0 ? -1 : m <= t ? 0 : (int)((m - t) * 1000) + 1;
 }
-static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contract NAME, or every contract named NAME.something; the last match wins */
-    size_t cl = strlen(cn); const char *dot = strchr(cn, '.'); size_t pl = dot ? (size_t)(dot - cn) : cl;
-    for (int j = fl_neps - 1; j >= 0; j--) { size_t n = strlen(fl_eps[j].name); if ((n == cl && !memcmp(fl_eps[j].name, cn, n)) || (n == pl && !memcmp(fl_eps[j].name, cn, n))) return &fl_eps[j]; }
-    return 0;
+static Endp *fl_endpoint(const char *cn) { /* --endpoint NAME=ADDR binds contract NAME, or every contract named NAME.something (NAME may hold dots
+ * itself: oidc.apple binds oidc.apple.keys and oidc.apple.token); the longest NAME wins, and among equals the last given */
+    size_t cl = strlen(cn); Endp *best = 0; size_t bn = 0;
+    for (int j = 0; j < fl_neps; j++) { size_t n = strlen(fl_eps[j].name); if (n <= cl && !memcmp(fl_eps[j].name, cn, n) && (n == cl || cn[n] == '.') && n >= bn) { best = &fl_eps[j]; bn = n; } }
+    return best;
 }
 static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and --tick alike */
     static int done; if (done) return; done = 1;
