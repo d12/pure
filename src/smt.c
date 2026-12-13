@@ -286,7 +286,9 @@ static int smt_ufcall(Buf *b, Def *c, Node *e) {
     for (int i = 0; i < nsums_of[c->sym]; i++) { Def *s = defs[sums_of[c->sym][i]]; if (s && s->sum_state == 2) smt_axiom(s); }
     int cv = smt_canon_open(b, c->rty);
     smt_uf_open(b, N, e->n); for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } smt_uf_close(b, e->n);
-    if (cv) smt_canon_close(b, c->rty, c->native && (!strcmp(sym_name[c->sym], "blake3") || !strcmp(sym_name[c->sym], "mac")) ? "#x0000000000000020" : NULL, cv); return 1;
+    const char *fl = 0, *nm = sym_name[c->sym]; /* natives whose results have a fixed length */
+    if (c->native) fl = !strcmp(nm, "blake3") || !strcmp(nm, "mac") ? "#x0000000000000020" : !strcmp(nm, "sign") ? "#x0000000000000040" : !strcmp(nm, "public-key") ? "#x0000000000000041" : 0;
+    if (cv) smt_canon_close(b, c->rty, fl, cv); return 1;
 }
 static int smt(Buf *b, Node *e) {
     switch (e->k) {

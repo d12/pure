@@ -10,26 +10,6 @@
  * The engine does no I/O ("sans-I/O"): tls_feed takes bytes read from the socket, t->out holds bytes
  * to write, t->app collects decrypted application data.  The same engine therefore serves the
  * non-blocking epoll client in src/client.c and the blocking one used by `pure backup` (src/s3.c). */
-typedef struct { const u8 *p; size_t n; } Der;
-static int der_next(Der *in, int *tag, Der *v) { /* one TLV from the front of in; 0 if malformed */
-    if (in->n < 2) return 0; *tag = in->p[0]; size_t l = in->p[1], h = 2;
-    if (l & 0x80) { int k = l & 0x7f; if (k < 1 || k > 3 || in->n < 2 + (size_t)k) return 0; l = 0; for (int i = 0; i < k; i++) l = l << 8 | in->p[2 + i]; h += k; }
-    if (in->n - h < l) return 0; v->p = in->p + h; v->n = l; in->p += h + l; in->n -= h + l; return 1;
-}
-static int der_want(Der *in, int tag, Der *v) { int t; return der_next(in, &t, v) && t == tag; }
-static int oid_is(Der o, const char *hex) { size_t n = strlen(hex) / 2; u8 b[32]; unhex(b, hex, n); return o.n == n && !memcmp(o.p, b, n); }
-#define OID_RSA      "2a864886f70d010101"
-#define OID_RSA256   "2a864886f70d01010b"
-#define OID_RSA384   "2a864886f70d01010c"
-#define OID_RSA512   "2a864886f70d01010d"
-#define OID_RSAPSS   "2a864886f70d01010a"
-#define OID_EC       "2a8648ce3d0201"
-#define OID_ECDSA256 "2a8648ce3d040302"
-#define OID_ECDSA384 "2a8648ce3d040303"
-#define OID_P256     "2a8648ce3d030107"
-#define OID_P384     "2b81040022"
-#define OID_SAN      "551d11"
-#define OID_BASIC    "551d13"
 /* a public key: RSA (n, e) or an EC point on curve 0 (P-256) or 1 (P-384) */
 typedef struct { int kind, curve; Der n, e, pt; } PubKey; /* kind 1 RSA, 2 EC */
 typedef struct { Der tbs, issuer, subject, san, sigalg, sig; PubKey key; i64 nb, na; int ca; } Cert;
