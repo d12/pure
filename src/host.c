@@ -207,10 +207,14 @@ static i64 guarded(i64 x) { /* 0 after a trap */
     i64 rs; if (sigsetjmp(hst_jmp, 1)) { hst_in_handler = 0; if (hst_o.db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (hst_o.db < 0) { hst_in_handler = 1; rs = ((i64(*)(i64))hst_h->code[0])(x); hst_in_handler = 0; return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
-    typedef i64 (*hfn)(i64, i64); DbSnap v = dbs_snap();
+    typedef i64 (*hfn)(i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0;
     hst_in_handler = 1; rs = ((hfn)hst_h->code[0])(v.root, x); hst_in_handler = 0; i64 nd = FLD(rs, hst_o.db);
     if (nd != v.root) { dbs_lock(); hst_locked = 1;
-        if (dbs_cur().tok != v.tok) { dbs->reruns++; v = dbs_cur(); hst_in_handler = 1; rs = ((hfn)hst_h->code[0])(v.root, x); hst_in_handler = 0; nd = FLD(rs, hst_o.db); }
+        DbSnap cur = dbs_cur(); i64 rb;
+        /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation, so
+         * the diff skips shared subtrees), else rerun it serially on the current version */
+        if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(v.root, v.seq, nd, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
+        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_in_handler = 1; rs = ((hfn)hst_h->code[0])(v.root, x); hst_in_handler = 0; nd = FLD(rs, hst_o.db); }
         u64 c = dbs_commit(v.root, nd); if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
     return rs;
@@ -269,7 +273,7 @@ static int hst_health = -1;
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
-    if (hst_o.db >= 0) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r)); dbs_unpin(); }
+    if (hst_o.db >= 0) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }
 static int flush_out(Conn *c) {
@@ -343,7 +347,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     host_setup(hname, tname, fname);
     if (hst_o.db >= 0) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
-    double tc; compile_all(0, &tc); pack_flush();
+    double tc; compile_all(0, &tc); pack_flush(); if (hst_o.db >= 0) db_serve_logged();
     signal(SIGPIPE, SIG_IGN);
 #if defined(__APPLE__)
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
