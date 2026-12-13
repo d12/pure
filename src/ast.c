@@ -14,7 +14,7 @@ static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 
 static void ser_ref(Buf *b, int sym, int merkle);
 static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
 static void add_dep(int sym);
-static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case;
+static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case, S_contract;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
@@ -35,7 +35,7 @@ typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, 
  * fills in tags and offsets from the sum's definition, which is a dependency like a record's. */
 static Node *mk(u8 k, int n) { Node *e = xcalloc(1, sizeof *e); e->k = k; e->n = n; if (n) e->kid = xcalloc(n, sizeof(Node *)); return e; }
 
-enum { D_FN, D_TEST, D_PROVE, D_REC };
+enum { D_FN, D_TEST, D_PROVE, D_REC, D_CONTRACT }; /* a contract's callees are [request record, outcome sum, mold] (docs/effects.md) */
 typedef struct Def {
     int sym; u8 kind; int np, nloc; Node *body;
     int pty[6], rty; int *lty;   /* parameter, result and local types */
@@ -157,6 +157,7 @@ static H def_hash(Def *d, int merkle) {
     Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2);
     if (d->kind == D_REC && d->nv) { bput(&b, &d->nv, 4); for (int v = 0; v < d->nv; v++) { ser_ref(&b, d->vname[v], 0); bput(&b, &d->vnf[v], 4);
             for (int i = 0; i < d->vnf[v]; i++) { ser_ref(&b, d->vfname[v][i], 0); ser_type(&b, d->vfty[v][i], merkle); } } }
+    else if (d->kind == D_CONTRACT) { for (int i = 0; i < 3; i++) ser_ref(&b, d->callees[i], merkle); }
     else if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
     else { for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i], merkle); ser_type(&b, d->rty, merkle); ser(&b, d->body, merkle); }
     H h = hbytes(b.p, b.n); free(b.p); return h;
@@ -193,6 +194,10 @@ static Def *parse_def(SX *f) {
             d->vnf[v] = p->n - 1; d->vfname[v] = xmalloc(d->vnf[v] * sizeof(int) + 1); d->vfty[v] = xmalloc(d->vnf[v] * sizeof(int) + 1);
             for (int i = 0; i < d->vnf[v]; i++) { SX *q = p->kid[1 + i]; if (q->k != 2 || q->n != 2 || q->kid[0]->k != 1) die("variant field: (name T)");
                 d->vfname[v][i] = q->kid[0]->sym; d->vfty[v][i] = parse_type(q->kid[1]); } }
+        body = NULL;
+    } else if (h == S_contract) { /* (contract C REQ OUT MOLD): the only way a program reaches another service */
+        if (f->n != 5) die("(contract name request-record outcome-sum mold)"); d->kind = D_CONTRACT;
+        for (int i = 2; i < 5; i++) { if (f->kid[i]->k != 1) die("contract: names expected"); int before = cl_n; add_dep(f->kid[i]->sym); if (cl_n == before) die("contract: request, outcome and mold must differ"); }
         body = NULL;
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
     else if (!strcmp(sym_name[h], "fixture")) { if (f->kid[1]->k != 1) die("(fixture name \"path\")"); db_fixture_parse(d, f);
