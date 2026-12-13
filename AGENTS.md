@@ -58,7 +58,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
 | `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
-| `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. |
+| `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. `bench/db/`: the database against Postgres and MySQL on one web-app workload (results in `docs/db.md`). |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
