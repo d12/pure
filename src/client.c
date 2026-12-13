@@ -9,15 +9,18 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
 typedef struct Out Out;
 typedef struct Endp {
     char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved;
     int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh */
     Out *idle[16]; int nidle; u64 opened, reused;
+    int pub, dyn, refs; double dns_exp; struct Endp *tmpl; PKey *sa; char saemail[256], sascope[256], saaud[512]; /* pub: --endpoint NAME=public; dyn: one host reached through it; sa: gcp-sa key */
 } Endp;
 struct Out {
-    int kind, fd, st; Endp *e; Tls *t; /* kind 1 (a Conn is 0); st: 0 connecting, 1 TLS handshake, 2 request in flight, 3 idle in the pool */
+    int kind, fd, st; Endp *e; Tls *t; /* kind 1 (a Conn is 0); st: 0 connecting, 1 TLS handshake, 2 request in flight, 3 idle in the pool, 4 resolving its host (UDP to the name servers) */
+    u16 qid;
     Buf req; size_t roff; Buf in; int reused, queued, sent, head, idem; double deadline, idle_since; void *f;
 };
 static int cl_ep = -1; static int cl_ca_loaded; /* cl_ca (--ca) is declared in src/backup.c */
@@ -37,6 +40,95 @@ static void parse_url(const char *s, Endp *e, char *path, size_t pn) {
 static int ep_resolve(Endp *e) {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai; char port[16]; snprintf(port, sizeof port, "%d", e->port);
     if (getaddrinfo(e->host, port, &hints, &ai)) return 0; memcpy(&e->addr, ai->ai_addr, sizeof e->addr); freeaddrinfo(ai); e->resolved = now(); return 1;
+}
+
+/* ---- addresses that come from data (--endpoint NAME=public; docs/effects.md, "Calls to addresses from data")
+ * The request record's `origin` ("https://HOST[:PORT]" or "http://...") names the server.  Users choose these (webhook
+ * URLs, Web Push endpoints), so the runtime refuses, as transport 4 with nothing sent, an origin that is malformed or
+ * whose host resolves to any private, loopback, link-local, shared, documentation, benchmarking, multicast or reserved
+ * address, unless --allow-net CIDR admits it.  The host is resolved once (A records only: the client is IPv4) and the
+ * connection goes to the address that was checked, so DNS cannot answer differently between the check and the connect
+ * (rebinding); the answer is kept for its TTL (30 s to 5 min) and pooled connections stay on it.  Resolution does not
+ * block: an Out starts by asking the name servers of /etc/resolv.conf over UDP from the serve loop.  Each host gets its
+ * own Endp (pool, signing copied from the template), up to DYN_MAX per worker; redirects are never followed. */
+#define DYN_MAX 512
+static u32 net_ok[16][2]; static int net_nok; static Endp *dyn_eps[DYN_MAX]; static int dyn_n; static struct sockaddr_in dns_srv[3]; static int dns_n = -1;
+static u32 cidr_mask(int b) { return b <= 0 ? 0 : b >= 32 ? ~0u : ~0u << (32 - b); }
+static void net_allow(const char *spec) { /* --allow-net A.B.C.D/N */
+    char a[64]; int b = 32; const char *sl = strchr(spec, '/'); snprintf(a, sizeof a, "%.*s", sl ? (int)(sl - spec) : (int)strlen(spec), spec); if (sl) b = atoi(sl + 1);
+    struct in_addr ia; if (net_nok >= 16 || inet_pton(AF_INET, a, &ia) != 1 || b < 0 || b > 32) die("--allow-net A.B.C.D/N (at most 16)");
+    net_ok[net_nok][0] = ntohl(ia.s_addr) & cidr_mask(b); net_ok[net_nok++][1] = b;
+}
+static int ip_blocked(u32 a) { /* host order */
+    static const u32 R[][2] = { { 0x00000000, 8 }, { 0x0a000000, 8 }, { 0x64400000, 10 }, { 0x7f000000, 8 }, { 0xa9fe0000, 16 }, { 0xac100000, 12 }, { 0xc0000000, 24 },
+        { 0xc0000200, 24 }, { 0xc0586300, 24 }, { 0xc0a80000, 16 }, { 0xc6120000, 15 }, { 0xc6336400, 24 }, { 0xcb007100, 24 }, { 0xe0000000, 4 }, { 0xf0000000, 4 } };
+    for (int i = 0; i < net_nok; i++) if (((a ^ net_ok[i][0]) & cidr_mask(net_ok[i][1])) == 0) return 0;
+    for (size_t i = 0; i < sizeof R / sizeof R[0]; i++) if (((a ^ R[i][0]) & cidr_mask(R[i][1])) == 0) return 1;
+    return 0;
+}
+/* "https://host[:port]", lower-cased into host; 0 unless well formed: letters, digits, '-' and '.' only (IDNs arrive as
+ * punycode), no userinfo, path or trailing dot, a port in 1..65535, and a host of digits and dots only if a dotted quad */
+static int origin_parse(const u8 *s, size_t n, int *tls, char *host, int *port) {
+    if (n > 8 && !memcmp(s, "https://", 8)) { *tls = 1; *port = 443; s += 8; n -= 8; } else if (n > 7 && !memcmp(s, "http://", 7)) { *tls = 0; *port = 80; s += 7; n -= 7; } else return 0;
+    size_t i = 0; int digits_only = 1;
+    for (; i < n && s[i] != ':'; i++) { u8 c = s[i]; if (!(isalnum(c) || c == '-' || c == '.') || i >= 253) return 0; if (!isdigit(c) && c != '.') digits_only = 0; host[i] = tolower(c); }
+    host[i] = 0; if (!i || host[0] == '.' || host[0] == '-' || host[i - 1] == '.' || strstr(host, "..")) return 0;
+    if (i < n) { if (i + 1 == n || n - i > 6) return 0; int p = 0; for (size_t j = i + 1; j < n; j++) { if (!isdigit(s[j])) return 0; p = p * 10 + s[j] - '0'; } if (p < 1 || p > 65535) return 0; *port = p; }
+    struct in_addr ia; if (digits_only && inet_pton(AF_INET, host, &ia) != 1) return 0;
+    return 1;
+}
+static void dns_servers(void) {
+    dns_n = 0; FILE *f = fopen("/etc/resolv.conf", "r"); char l[256];
+    while (f && fgets(l, sizeof l, f) && dns_n < 3) { char a[64]; struct in_addr ia; if (sscanf(l, " nameserver %63s", a) == 1 && inet_pton(AF_INET, a, &ia) == 1) {
+        dns_srv[dns_n] = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(53), .sin_addr = ia }; dns_n++; } }
+    if (f) fclose(f);
+}
+static int dns_query(Out *o) { /* sends one A query to every name server; 0 on failure */
+    if (dns_n < 0) dns_servers(); if (!dns_n) return 0;
+    int fd = os_nonblock(socket(AF_INET, SOCK_DGRAM, 0)); if (fd < 0) return 0; u8 q[300], r[2]; size_t n = 12; rand_bytes(r, 2); o->qid = r[0] << 8 | r[1];
+    memset(q, 0, 12); q[0] = r[0]; q[1] = r[1]; q[2] = 1; q[5] = 1; /* recursion desired, one question */
+    for (const char *h = o->e->host; *h;) { const char *d = strchr(h, '.'); size_t l = d ? (size_t)(d - h) : strlen(h); if (!l || l > 63) { close(fd); return 0; } q[n++] = l; memcpy(q + n, h, l); n += l; h += l + !!d; }
+    q[n++] = 0; q[n++] = 0; q[n++] = 1; q[n++] = 0; q[n++] = 1; int sent = 0;
+    for (int i = 0; i < dns_n; i++) sent += sendto(fd, q, n, 0, (struct sockaddr *)&dns_srv[i], sizeof dns_srv[i]) == (ssize_t)n;
+    if (!sent) { close(fd); return 0; } o->fd = fd; o->st = 4; ev_add(cl_ep, fd, OS_IN, o); return 1;
+}
+static size_t dns_skip(const u8 *p, size_t n, size_t i) { /* past a (possibly compressed) name; n+1 if malformed */
+    for (int k = 0; k < 128 && i < n; k++) { u8 l = p[i]; if (!l) return i + 1; if ((l & 0xc0) == 0xc0) return i + 2 <= n ? i + 2 : n + 1; if (l & 0xc0) return n + 1; i += 1 + l; }
+    return n + 1;
+}
+/* an answer: 1 resolved to an allowed address (into e), 4 no address or any address refused, 0 not ours or not usable yet */
+static int dns_answer(Out *o, const u8 *p, size_t n) {
+    if (n < 12 || (p[0] << 8 | p[1]) != o->qid || !(p[2] & 0x80)) return 0; int rc = p[3] & 15; if (rc == 3) return 4; if (rc) return 0;
+    int qd = p[4] << 8 | p[5], an = p[6] << 8 | p[7]; size_t i = 12; for (int k = 0; k < qd; k++) { i = dns_skip(p, n, i) + 4; if (i > n) return 0; }
+    u32 pick = 0, ttl = 300; int got = 0;
+    for (int k = 0; k < an; k++) { i = dns_skip(p, n, i); if (i + 10 > n) return 0; int ty = p[i] << 8 | p[i + 1], cl = p[i + 2] << 8 | p[i + 3]; u32 t = be32(p + i + 4); size_t rl = p[i + 8] << 8 | p[i + 9]; i += 10; if (i + rl > n) return 0;
+        if (ty == 1 && cl == 1 && rl == 4) { u32 a = be32(p + i); if (ip_blocked(a)) return 4; if (!got++) pick = a; if (t < ttl) ttl = t; } i += rl; }
+    if (!got) return 4;
+    o->e->addr.sin_family = AF_INET; o->e->addr.sin_port = htons(o->e->port); o->e->addr.sin_addr.s_addr = htonl(pick); o->e->resolved = now(); o->e->dns_exp = now() + (ttl < 30 ? 30 : ttl);
+    return 1;
+}
+/* the Endp for one host behind a public template, made on first use; 0 when the table is full of hosts in use */
+static void out_close(Out *o);
+static Endp *dyn_endp(Endp *t, int tls, const char *host, int port) {
+    for (int i = 0; i < dyn_n; i++) { Endp *e = dyn_eps[i]; if (e->tmpl == t && e->tls == tls && e->port == port && !strcmp(e->host, host)) return e; }
+    int slot = dyn_n < DYN_MAX ? dyn_n++ : -1;
+    for (int i = 0; slot < 0 && i < DYN_MAX; i++) { Endp *e = dyn_eps[i]; while (e->nidle) out_close(e->idle[--e->nidle]); if (!e->refs) { free(e); slot = i; } }
+    if (slot < 0) return 0;
+    Endp *e = xmalloc(sizeof *e); *e = *t; e->nidle = 0; e->opened = e->reused = 0; e->refs = 0; e->pub = 0; e->dyn = 1; e->tmpl = t; e->tls = tls; e->port = port; snprintf(e->host, sizeof e->host, "%s", host);
+    e->resolved = 0; e->dns_exp = 0; struct in_addr ia;
+    if (inet_pton(AF_INET, host, &ia) == 1) { e->addr = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = ia }; e->resolved = now(); e->dns_exp = 1e18; }
+    if (tls) cl_ca_load(); dyn_eps[slot] = e; return e;
+}
+/* where a call goes: the contract's endpoint, or for a public one the host its request names; 0 with *why = 4 if refused */
+static Endp *call_endp(Endp *t, const u8 *origin, size_t on, int *why) {
+    *why = 0; if (!t->pub) return t; int tls, port; char host[256];
+    if (!origin_parse(origin, on, &tls, host, &port)) { *why = 4; return 0; }
+    size_t hn = strlen(host); int local = !strcmp(host, "localhost") || (hn > 10 && !strcmp(host + hn - 10, ".localhost")); /* RFC 6761: loopback, never asked of DNS */
+    if (local && ip_blocked(0x7f000001)) { *why = 4; return 0; }
+    Endp *e = dyn_endp(t, tls, host, port); if (!e) { *why = 1; return 0; }
+    if (local) { e->addr = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(0x7f000001) }; e->resolved = now(); e->dns_exp = 1e18; }
+    if (e->dns_exp > 1e17 && ip_blocked(ntohl(e->addr.sin_addr.s_addr))) { *why = 4; return 0; } /* literal and loopback addresses: checked on every call */
+    return e;
 }
 
 /* ---- responses: 0 incomplete, 1 complete, -1 malformed.  1xx interim responses are skipped. */
@@ -95,6 +187,7 @@ static int aws_creds(void) {
 
 /* ---- requests.  h: the program's header fields (lower-case names, CR/LF already cleaned). */
 static int oauth_refresh(Endp *e);
+static int sa_refresh(Endp *e);
 static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, const u8 *query, size_t qn, Hdr *h, int nh, const u8 *body, size_t bn, Buf *o) {
     Hdr all[80]; int na = 0; char hosth[300]; int hostn = (e->tls ? e->port == 443 : e->port == 80) ? snprintf(hosth, sizeof hosth, "%s", e->host) : snprintf(hosth, sizeof hosth, "%s:%d", e->host, e->port);
     all[na++] = (Hdr){ "host", 4, (u8 *)hosth, hostn };
@@ -105,7 +198,7 @@ static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, co
         all[na++] = (Hdr){ "x-amz-content-sha256", 20, (u8 *)ph, 64 }; all[na++] = (Hdr){ "x-amz-date", 10, (u8 *)amz, 16 };
         aws_creds(); if (aws_token[0]) all[na++] = (Hdr){ "x-amz-security-token", 20, (u8 *)aws_token, strlen(aws_token) };
         aws4_sign(aws_id, aws_secret, e->region, e->service, amz, method, pn ? path : (u8 *)"/", pn ? pn : 1, query, qn, all, na, ph, &auth); }
-    else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
+    else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->auth == 4 && now() > e->tokexp - 60) sa_refresh(e); if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
     bput(o, method, strlen(method)); bput(o, " ", 1); if (pn) bput(o, path, pn); else bput(o, "/", 1); if (qn) { bput(o, "?", 1); bput(o, query, qn); } bput(o, " HTTP/1.1\r\n", 11);
     for (int i = 0; i < na; i++) { bput(o, all[i].n, all[i].nn); bput(o, ": ", 2); bput(o, all[i].v, all[i].vn); bput(o, "\r\n", 2); }
     if (auth.n) bput(o, auth.p, auth.n); bput(o, "\r\n", 2); bput(o, body, bn); free(auth.p);
@@ -146,25 +239,63 @@ static int oauth_refresh(Endp *e) {
     if (!ok) { fprintf(stderr, "pure serve: %s: oauth2 token refresh failed (transport %d, status %d)\n", e->name, tr, r.status); e->tokexp = now() + 5; }
     free(body.p); free(rq.p); free(raw.p); free(r.body.p); return ok;
 }
-static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL */
+/* gcp-sa: a Google service account (the JSON file Google issues).  The runtime signs an RS256 JWT with its private key,
+ * trades it at token_uri for an access token (RFC 7523) and keeps that until a minute before it expires, like oauth2. */
+static void b64url_put(Buf *b, const u8 *p, size_t n) {
+    static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (size_t i = 0; i < n; i += 3) { u32 w = p[i] << 16 | (i + 1 < n ? p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); char c[4] = { A[w >> 18 & 63], A[w >> 12 & 63], A[w >> 6 & 63], A[w & 63] }; bput(b, c, i + 2 < n ? 4 : i + 1 < n ? 3 : 2); }
+}
+static int json_str_esc(const char *s, const char *k, char *out, size_t on) { /* "k": "value" with \n, \/, \", \\ undone */
+    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k); const char *p = strstr(s, pat); if (!p) return 0; p += strlen(pat); while (*p == ' ' || *p == ':' || *p == '\n' || *p == '\t') p++; if (*p++ != '"') return 0;
+    size_t n = 0; for (; *p && *p != '"'; p++) { char c = *p; if (c == '\\') { c = *++p; c = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c; if (!c) return 0; } if (n + 1 >= on) return 0; out[n++] = c; }
+    out[n] = 0; return *p == '"';
+}
+static int sa_refresh(Endp *e) {
+    Endp *te = e->tokep; Buf j = { 0 }, c = { 0 }, body = { 0 }, rq = { 0 }, raw = { 0 }; long t = (long)time(0); u8 sig[512]; size_t sn;
+    b64url_put(&j, (const u8 *)"{\"alg\":\"RS256\",\"typ\":\"JWT\"}", 27); bput(&j, ".", 1);
+    bprintf(&c, "{\"iss\":\"%s\",\"scope\":\"%s\",\"aud\":\"%s\",\"iat\":%ld,\"exp\":%ld}", e->saemail, e->sascope, e->saaud, t, t + 3600);
+    b64url_put(&j, (u8 *)c.p, c.n); int ok = rsa_pkcs1_sign(e->sa->n, e->sa->nn, e->sa->d, e->sa->dn, (u8 *)j.p, j.n, sig, &sn);
+    bput(&j, ".", 1); b64url_put(&j, sig, sn);
+    bput(&body, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=", 75); bput(&body, j.p, j.n);
+    Hdr ct = { "content-type", 12, (u8 *)"application/x-www-form-urlencoded", 33 }; build_req(te, "POST", (u8 *)e->tokpath, strlen(e->tokpath), 0, 0, &ct, 1, (u8 *)body.p, body.n, &rq);
+    Resp r = { 0 }; int tr = ok ? sync_call(te, "POST", &rq, 10000, &r, &raw) : 1; ok = 0;
+    if (!tr && r.status == 200 && r.body.n) { bput(&r.body, "", 0); double ex = 3600; const char *x = strstr(r.body.p, "\"expires_in\"");
+        if (json_str_esc(r.body.p, "access_token", e->tok, sizeof e->tok)) ok = 1; if (x && (x = strchr(x + 12, ':'))) ex = atof(x + 1); e->tokexp = now() + ex; }
+    if (!ok) { fprintf(stderr, "pure serve: %s: service-account token exchange failed (transport %d, status %d)\n", e->name, tr, r.status); e->tokexp = now() + 5; }
+    free(j.p); free(c.p); free(body.p); free(rq.p); free(raw.p); free(r.body.p); return ok;
+}
+static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE] */
+    if (!strncmp(spec, "gcp-sa:", 7)) { char path[1024], *sc; snprintf(path, sizeof path, "%s", spec + 7); if ((sc = strstr(path, ":https://"))) *sc++ = 0;
+        snprintf(e->sascope, sizeof e->sascope, "%s", sc ? sc : "https://www.googleapis.com/auth/cloud-platform");
+        FILE *f = fopen(path, "rb"); if (!f) die("--sign %s=gcp-sa:%s: cannot open the service-account file", e->name, path);
+        static char b[16384]; size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0; static char pem[8192]; char uri[512];
+        if (!json_str_esc(b, "client_email", e->saemail, sizeof e->saemail) || !json_str_esc(b, "private_key", pem, sizeof pem)) die("--sign %s=gcp-sa: %s lacks client_email or private_key", e->name, path);
+        if (!json_str_esc(b, "token_uri", uri, sizeof uri)) strcpy(uri, "https://oauth2.googleapis.com/token"); snprintf(e->saaud, sizeof e->saaud, "%s", uri);
+        e->sa = xcalloc(1, sizeof(PKey)); if (!pkey_parse((u8 *)pem, strlen(pem), e->sa) || e->sa->kind != 1) die("--sign %s=gcp-sa: the private_key in %s is not an RSA key", e->name, path);
+        memset(b, 0, sizeof b); memset(pem, 0, sizeof pem);
+        e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(uri, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 4; return; }
     if (!strncmp(spec, "aws4:", 5)) { const char *c = strchr(spec + 5, ':'); if (!c || c - spec - 5 >= 32 || strlen(c + 1) >= 32) die("--sign NAME=aws4:REGION:SERVICE");
         memcpy(e->region, spec + 5, c - spec - 5); e->region[c - spec - 5] = 0; strcpy(e->service, c + 1); e->auth = 1;
         if (!aws_creds()) die("--sign %s=aws4: no credentials", e->name); }
     else if (!strncmp(spec, "bearer:", 7)) { const char *v = getenv(spec + 7); if (!v || strlen(v) >= sizeof e->tok) die("--sign %s=bearer:%s: the variable is not set", e->name, spec + 7); strcpy(e->tok, v); e->auth = 2; }
     else if (!strncmp(spec, "oauth2:", 7)) { e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(spec + 7, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 3; }
-    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL");
+    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
 }
 
 /* ---- the non-blocking client */
-static void out_close(Out *o) { if (o->fd >= 0) { ev_del(cl_ep, o->fd); close(o->fd); } tls_free(o->t); free(o->req.p); free(o->in.p); free(o); }
-static void out_watch(Out *o) { int want_out = o->st == 0 || (o->t ? o->t->out.n > 0 : (o->st == 2 && o->roff < o->req.n));
+static void out_close(Out *o) { if (o->fd >= 0) { ev_del(cl_ep, o->fd); close(o->fd); } o->e->refs--; tls_free(o->t); free(o->req.p); free(o->in.p); free(o); }
+static void out_watch(Out *o) { if (o->st == 4) return; int want_out = o->st == 0 || (o->t ? o->t->out.n > 0 : (o->st == 2 && o->roff < o->req.n));
     ev_mod(cl_ep, o->fd, OS_IN | (want_out ? OS_OUT : 0), o); }
-static Out *out_new(Endp *e) {
-    if (now() - e->resolved > 60) ep_resolve(e); /* addresses move (S3 rotates them); blocking, at most once a minute */
-    int fd = os_nonblock(socket(AF_INET, SOCK_STREAM, 0)), one = 1; if (fd < 0) return 0; os_nosigpipe(fd); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+static int out_connect(Out *o) { /* 0 if no connection could be started */
+    Endp *e = o->e; int fd = os_nonblock(socket(AF_INET, SOCK_STREAM, 0)), one = 1; if (fd < 0) return 0; os_nosigpipe(fd); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (connect(fd, (struct sockaddr *)&e->addr, sizeof e->addr) && errno != EINPROGRESS) { close(fd); return 0; }
-    Out *o = xcalloc(1, sizeof *o); o->kind = 1; o->fd = fd; o->e = e; e->opened++;
-    ev_add(cl_ep, fd, OS_IN | OS_OUT, o); return o;
+    o->fd = fd; o->st = 0; e->opened++; ev_add(cl_ep, fd, OS_IN | OS_OUT, o); return 1;
+}
+static Out *out_new(Endp *e) {
+    if (!e->dyn && now() - e->resolved > 60) ep_resolve(e); /* addresses move (S3 rotates them); blocking, at most once a minute */
+    Out *o = xcalloc(1, sizeof *o); o->kind = 1; o->fd = -1; o->e = e; e->refs++;
+    if (e->dyn && now() > e->dns_exp ? !dns_query(o) : !out_connect(o)) { out_close(o); return 0; }
+    return o;
 }
 static Out *out_get(Endp *e) { /* a pooled connection the server has not closed and that has been idle under 4 s, or a new one */
     while (e->nidle) { Out *o = e->idle[--e->nidle]; if (now() - o->idle_since < 4) { e->reused++; o->reused = 1; return o; } out_close(o); }
@@ -193,6 +324,8 @@ static void out_finish(Out *o, int tr, Resp *r) {
     if (!keep) out_close(o);
 }
 static void out_event(Out *o, u32 ev) {
+    if (o->st == 4) { u8 b[1500]; int r = 0; ssize_t n; while (!r && (n = recv(o->fd, b, sizeof b, 0)) > 0) r = dns_answer(o, b, n);
+        if (!r) return; ev_del(cl_ep, o->fd); close(o->fd); o->fd = -1; if (r == 4 || !out_connect(o)) out_finish(o, r == 4 ? 4 : 1, 0); return; }
     if (o->st == 3) { /* idle in the pool: the server closed it or sent something unasked */
         Endp *e = o->e; for (int i = 0; i < e->nidle; i++) if (e->idle[i] == o) { e->idle[i] = e->idle[--e->nidle]; break; } out_close(o); return; }
     if (o->st == 0) { int err = 0; socklen_t l = sizeof err; getsockopt(o->fd, SOL_SOCKET, SO_ERROR, &err, &l);

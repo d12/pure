@@ -8,7 +8,7 @@ static u64 cache_hits, cache_misses;
 #endif
 static H code_key(Def *d, int arch, int trc) {
     /* what the machine code depends on: the body with callees as slot ids, own slot id, target, mode */
-    Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2); u64 bid = PURE_BUILD_ID; bput(&b, &bid, 8); /* the compiler itself */
+    Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2); u64 bid[2] = { PURE_BUILD_ID, SLOTS_P }; bput(&b, bid, 16); /* the compiler itself, and the table addresses its code names */
     for (int i = 0; i < d->ncallees; i++) { bput(&b, &d->callees[i], 4); Def *c = defs[d->callees[i]]; if (c && c->kind == D_REC) bput(&b, &c->sh, 16); } /* field offsets */
     if (d->body && !trc) inl_key(&b, d); /* the bodies copied in by inlining */
     H h = hbytes(b.p, b.n); free(b.p); return h;
@@ -31,9 +31,6 @@ static CEnt *cache_find(H k, int insert) {
  * per thread, toggled around each write, and the icache is flushed explicitly. */
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0 /* a hint on macOS; runtime_init checks the address it got */
-#endif
 static void *install(const u8 *code, int len) {
     if (!code_region) { code_region = mmap(NULL, code_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0); if (code_region == MAP_FAILED) die("mmap code (MAP_JIT)"); }
     code_used = (code_used + 15) & ~15UL; if (code_used + len > code_cap) die("code region full");
@@ -56,8 +53,7 @@ static void *install(const u8 *code, int len) {
 static u64 *arena_ctl; static u8 *arena_base; static size_t arena_size = 1UL << 34;
 static void on_trap(int sig) { (void)sig; static const char m[] = "pure: arena exhausted or array longer than 2^32 (resource trap)\n"; if (write(2, m, sizeof m - 1)) {} _exit(3); }
 static void arena_init(void) {
-    arena_ctl = mmap((void *)ARENA, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (arena_ctl == MAP_FAILED) die("mmap arena control");
+    arena_ctl = (u64 *)ARENA; /* mapped with the tables (runtime_init) */
     for (; arena_size >= 1UL << 24; arena_size >>= 1) { arena_base = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (arena_base != MAP_FAILED) break; }
     if (arena_base == MAP_FAILED) die("mmap arena");
     arena_ctl[1] = (u64)arena_base + arena_size; signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);
@@ -97,11 +93,16 @@ static void perfmap(Def *d, int trc) {
 }
 static int compile_def(Def *d, int trc) { code_for(d, trc); slots[trc][d->sym] = (u64)d->code[trc]; perfmap(d, trc); return d->codelen[trc]; }
 static void runtime_init(void) {
-    for (int t = 0; t < 2; t++) {
-        void *p = mmap((void *)(t ? SLOTS_T : SLOTS_P), 8UL * MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (p != (void *)(t ? SLOTS_T : SLOTS_P)) die("mmap slots"); slots[t] = p;
-    }
-    if (mmap((void *)TRACE, MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)TRACE) die("mmap trace");
+    /* slots (production, traced), trace bytes, arena control: each mapped exactly there or not at all */
+    for (;;) { u64 at[4] = { SLOTS_P, SLOTS_T, TRACE, ARENA }, len[4] = { 8UL * MAXSYM, 8UL * MAXSYM, MAXSYM, 16384 }; int k = 0;
+        while (k < 4 && os_map_fixed(at[k], len[k])) k++;
+        if (k == 4) break;
+        while (k--) munmap((void *)at[k], len[k]);
+#if defined(__APPLE__)
+        if ((tbase += 0x1000000000UL) < 0x400000000000UL) continue;
+#endif
+        die("cannot map the slot tables at 0x%llx: the address is taken", (unsigned long long)SLOTS_P); }
+    slots[0] = (u64 *)SLOTS_P; slots[1] = (u64 *)SLOTS_T;
     arena_init();
 }
 static void sym_init(void) {

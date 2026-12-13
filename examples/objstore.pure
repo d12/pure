@@ -33,7 +33,7 @@
 
 (def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
   (let r (http.parse x) (let o (store d (new sreq (. http.request method r) (. http.request path r) (. http.request body r)))
-    (new http.dbout (. sres db o) (http.render (http.with-header (http.respond (. sres status o) (. sres body o)) "location" (. sres location o)) 0)))))
+    (new http.dbout (. sres db o) (http.render (http.with-header (http.respond (. sres status o) (. sres body o)) "location" (. sres location o)) 0) ""))))
 
 (def status ((r sres)) (. sres status r))
 (test objstore-put-get

@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
         struct stat sb; stat(data, &sb); u64 size = sb.st_size;
         copy_file(data, cut, DBS_HDR + rnd() % (size - DBS_HDR + 1), 0); copy_file(data, flip, size, 1);
         { char sp[4200]; u64 at = copy_file(data, scrub, size, 2); snprintf(sp, sizeof sp, "%s/data", scrub); size_t n; char *m = read_file(sp, &n);
-          u64 bad = dbs_scrub((u8 *)m, n); CHECK(at && bad <= at, "round %d: scrub missed a flipped bit at %llu (chain checks to %llu)", r, (unsigned long long)at, (unsigned long long)bad); free(m); scrubs++; }
+          /* at 0: the writer was killed before its first record (slow fsync, e.g. F_FULLFSYNC on macOS), nothing to flip */
+          if (at) { u64 bad = dbs_scrub((u8 *)m, n); CHECK(bad <= at, "round %d: scrub missed a flipped bit at %llu (chain checks to %llu)", r, (unsigned long long)at, (unsigned long long)bad); scrubs++; } free(m); }
         int v = verify(dir, acked, &have); CHECK(!v, "round %d: reopen gave %d (commit %llu, acknowledged %llu)", r, v, (unsigned long long)have, (unsigned long long)acked);
         u64 got; v = verify(cut, 0, &got); CHECK(!v && got <= have, "round %d: cut copy gave %d at commit %llu", r, v, (unsigned long long)got); cuts++;
         v = verify(flip, 0, &got); CHECK(!v && got <= have, "round %d: flipped copy gave %d at commit %llu", r, v, (unsigned long long)got); flips++;
@@ -71,7 +72,7 @@ int main(int argc, char **argv) {
 
     /* 2. concurrency through the serve protocol */
     snprintf(cmd, sizeof cmd, "rm -rf %s", dir); if (system(cmd)) {}
-    int W = 4, M = 5000; dbs_ckpt_bytes = 64 << 10; dbs_compact_min = 512 << 10; dbs_compact_ratio = 1; dbstore_open(dir, 1, 1, 0, 1); double t = now(); /* ratio 1: cleaning alone would keep it from compacting */
+    int W = 4, M = 5000; dbs_ckpt_bytes = 64 << 10; dbs_compact_min = 192 << 10; dbs_compact_ratio = 1; dbstore_open(dir, 1, 1, 0, 1); double t = now(); /* ratio 1: cleaning alone would keep it from compacting */
     for (int w = 0; w < W; w++) if (!fork()) { dbs_w = w; char k[32], v[32];
         for (int i = 0; i < M; i++) { DbSnap sv = dbs_snap(); i64 d0 = sv.root, nd = 0; arena_reset();
             for (int pass = 0; pass < 2; pass++) { i64 c = db_get(d0, ab("counter"), 0); i64 n = c ? *(i64 *)(c + 8) : 0; i64 *nb = db_alloc(16); nb[0] = 8; nb[1] = n + 1;

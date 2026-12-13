@@ -8,6 +8,8 @@
  * The concrete semantics (sv_ev) are the SMT-LIB ones, which smt.c already maps to ARM64's. */
 #include <setjmp.h>
 #include <pthread.h>
+#include <poll.h>
+#include <signal.h>
 /* runs inside a stdio cookie callback: exit() would re-enter it while flushing smt.c's stream, so leave with _exit */
 static void sv_die(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); fflush(stdout); _exit(1); }
 
@@ -663,7 +665,8 @@ static int sat_solve(double budget, int assume) { /* assume: a literal decided f
 
 /* ------------------------------------------------------------ check-sat: assertions -> AIG -> CNF -> CDCL -> checked model */
 static u64 *sv_model; static int sv_nmodel;
-static int sv_stats; static double sv_t_blast, sv_t_sat, sv_budget = 10.0; /* seconds; auto mode gives up after 1 s and asks Z3 */
+static int sv_mode; /* 1 own, 2 check, 3 auto */
+static int sv_stats; static double sv_t_blast, sv_t_sat, sv_budget = 10.0; /* seconds per query; then auto mode asks Z3 (it once did after 1 s, which lost proofs Z3 then could not finish) */
 static int sv_incr;              /* PURE_SOLVER_INCR=1: keep the AIG and clauses across queries (measured no faster yet: docs/design.md) */
 static double sv_timeout;        /* the caller's deadline per query, (set-option :timeout ms); 0: none */
 static long sv_sim_sat, sv_nq; static int sv_late; /* the last unknown came from the caller's deadline */   /* queries answered by simulation; queries that reached the SAT core */
@@ -697,7 +700,10 @@ static void sv_def_clause(int *L, int n) {
 }
 
 static const char *sv_check_sat_once(void) {
-    sv_retry = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < sv_budget ? sv_timeout : sv_budget; sv_late = 0;
+    /* auto mode hands a query to Z3 after 1 s, but a closure retry (hidden reads, shifted instances) is a query only the
+     * own solver's theory makes small: Z3 gets the same text without that and can run unbounded, so these get 10 s */
+    double base = sv_mode == 3 && (sv_deep || sv_shift) && sv_budget < 10.0 ? 10.0 : sv_budget;
+    sv_retry = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < base ? sv_timeout : base; sv_late = 0;
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) { if (sv_stats) fprintf(stderr, "own solver: an assertion is outside the fragment\n"); return "unknown"; } root = sv_tand(root, sv_sasrt[i]); }
     if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
     root = sv_th_shrink(root); /* order-only values -> a few bits */
@@ -740,7 +746,7 @@ static const char *sv_check_sat_once(void) {
         sv_model[v] = x; }
     sv_backtrack(0);
     if (res == 10) return "unsat";
-    if (res == 0) { sv_late = budget < sv_budget || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
+    if (res == 0) { sv_late = budget < base || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     if (!sv_th_model_ok()) { sv_retry = 1; return "unknown"; }
@@ -751,7 +757,15 @@ static const char *sv_check_sat_once(void) {
 static const char *sv_check_sat_go(void) {
     static int maxr = -1; if (maxr < 0) { const char *v = getenv("PURE_SOLVER_EXT_ROUNDS"); maxr = v ? atoi(v) : 2; }
     const char *r = "unknown";
-    for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; }
+    sv_shift = sv_hidden = 0; for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; }
+    /* still resting on an array equality: once more with instances at the shifted indices concatenations read at
+     * (they help key comparisons and cost others, so they come last) */
+    if (!strcmp(r, "unknown") && sv_retry && !sv_late && sv_ext_inc) { sv_shift = 1; for (sv_xr = 1; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; } sv_shift = 0; }
+    /* reads that only array values mention (an id read from a function's result, inside a key): with them in the
+     * cone, their Ackermann constraints and summary instances: first the reads of functions with summaries, then all.
+     * In auto mode also after running out of the first second: Z3 would get the query without that closure */
+    for (sv_deep = 1; sv_deep <= 2 && !strcmp(r, "unknown") && (sv_retry || sv_mode == 3) && !sv_late && sv_hidden; sv_deep++) for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; }
+    sv_deep = 0;
     return r;
 }
 /* beta reduction and the theory closure can blow up: past 4M new terms (128 MB, plus the hash table) the query answers unknown, so auto asks Z3 instead of running out of memory */
@@ -837,34 +851,52 @@ static void sv_cmd(SV *x, Buf *o) {
  * transcript, so no Z3 process exists unless such a query arrives.  =z3 leaves smt.c on Z3; =check runs both on
  * every query, fails on any sat/unsat disagreement, and checks Z3's counterexamples against our semantics too. */
 static Buf sv_in, sv_out, sv_log; static size_t sv_outpos;
-static FILE *sv_zin, *sv_zout; static int sv_mode; /* 1 own, 2 check, 3 auto */
+static FILE *sv_zout; static int sv_zfd = -1;
 static FILE *sv_trace; /* PURE_SOLVER_LOG=file: the transcript smt.c sent */
 static int sv_zlive, sv_from_z3, sv_disagree, sv_queries, sv_fallbacks;
 static void sv_zline(char *b, int cap) { if (!fgets(b, cap, sv_zout)) sv_die("z3 died"); b[strcspn(b, "\n")] = 0; }
+static pid_t sv_zpid; static int sv_zgone;
+static void sv_zkill(void) { kill(sv_zpid, SIGKILL); waitpid(sv_zpid, NULL, 0); close(sv_zfd); fclose(sv_zout); sv_zfd = -1; sv_zout = NULL; sv_zlive = 0; sv_zgone = 1; }
+/* Z3 does not always keep its own :timeout (lambdas over datatypes ran for minutes): a fallback answer not back within
+ * 20 s is "unknown", and Z3 is stopped and not asked again in this run (each new one would replay the whole log) */
+static int sv_zline_by(char *b, int cap, int ms) {
+    struct pollfd pf = { fileno(sv_zout), POLLIN, 0 }; /* sv_zout is unbuffered, so nothing waits in stdio */
+    if (poll(&pf, 1, ms) <= 0) { sv_zkill(); return 0; }
+    sv_zline(b, cap); return 1;
+}
+/* every write to Z3 goes through here: in auto mode a Z3 that stops reading its input for 20 s (busy on an earlier
+ * command) is stopped the same way, so a slow fallback never blocks the proofs; check mode waits for it */
+static void sv_zw(const void *p, size_t n) {
+    const char *c = p; while (n && sv_zlive) { if (sv_mode == 3) { struct pollfd pf = { sv_zfd, POLLOUT, 0 }; if (poll(&pf, 1, 20000) <= 0) { sv_zkill(); return; } }
+        ssize_t w = write(sv_zfd, c, n); if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; sv_die("z3 died"); } c += w; n -= w; }
+}
+static void sv_zs(const char *t) { sv_zw(t, strlen(t)); }
 static void sv_zsexp(Buf *b) { int d = 0, st = 0, c; while ((c = fgetc(sv_zout)) != EOF) { if (c == '(') { d++; st = 1; } if (c == ')') d--; if (c != '\n') bput(b, (char *)&c, 1); if (st && !d) break; } while (c != EOF && c != '\n') c = fgetc(sv_zout); }
 static int sv_zspawn(void) {
-    if (sv_mode == 3 && system("command -v z3 >/dev/null 2>&1")) return 0;
+    if (sv_mode == 3 && (sv_zgone || system("command -v z3 >/dev/null 2>&1"))) return 0;
     int a[2], b[2]; if (pipe(a) || pipe(b)) sv_die("pipe");
     pid_t pid = fork(); if (pid < 0) sv_die("fork");
     if (!pid) { dup2(a[0], 0); dup2(b[1], 1); close(a[1]); close(b[0]); execlp("z3", "z3", "-in", "-smt2", NULL); _exit(127); }
-    close(a[0]); close(b[1]); sv_zin = fdopen(a[1], "w"); sv_zout = fdopen(b[0], "r");
-    fputs("(set-option :print-success false)\n(set-option :timeout 10000)\n", sv_zin); fwrite(sv_log.p, 1, sv_log.n, sv_zin);
-    return sv_zlive = 1;
+    sv_zpid = pid;
+    close(a[0]); close(b[1]); sv_zfd = a[1]; sv_zout = fdopen(b[0], "r"); setvbuf(sv_zout, NULL, _IONBF, 0); sv_zlive = 1;
+    sv_zs("(set-option :print-success false)\n(set-option :timeout 10000)\n"); sv_zw(sv_log.p, sv_log.n);
+    return sv_zlive;
 }
 static void sv_run(SV *x, const char *txt, size_t len) {
     const char *c = x->n > 0 && x->kid[0]->n < 0 ? sv_name[x->kid[0]->sym] : "";
     int query = !strcmp(c, "check-sat") || !strcmp(c, "get-value");
     if (sv_trace) { fwrite(txt, 1, len, sv_trace); fputc('\n', sv_trace); fflush(sv_trace); }
-    if (!query) { bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive) { fwrite(txt, 1, len, sv_zin); fputc('\n', sv_zin); } }
+    if (!query) { bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive) { sv_zw(txt, len); sv_zs("\n"); } }
     if (sv_mode == 3 && !strcmp(c, "get-value") && sv_from_z3) { /* the model is Z3's */
-        Buf zb = { 0 }; fwrite(txt, 1, len, sv_zin); fputc('\n', sv_zin); fflush(sv_zin); sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
+        Buf zb = { 0 }; sv_zw(txt, len); sv_zs("\n"); if (!sv_zlive) { bput(&sv_out, "()\n", 3); return; } sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
     size_t before = sv_out.n; sv_cmd(x, &sv_out);
     if (!strcmp(c, "check-sat")) sv_from_z3 = 0;
     if (sv_mode == 3 && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
-        char z[256]; fputs("(check-sat)\n", sv_zin); fflush(sv_zin); sv_zline(z, sizeof z); sv_fallbacks++;
+        char z[256]; sv_zs("(check-sat)\n"); sv_fallbacks++;
+        if (!sv_zlive || !sv_zline_by(z, sizeof z, 20000)) { if (sv_stats) fprintf(stderr, "own solver: z3 gave no answer in 20 s, stopped\n"); return; }
         sv_out.n = before; bprintf(&sv_out, "%s\n", z); sv_from_z3 = 1; return; }
     if (sv_mode != 2 || !query) return;
-    fwrite(txt, 1, len, sv_zin); fputc('\n', sv_zin); fflush(sv_zin);
+    sv_zw(txt, len); sv_zs("\n");
     if (!strcmp(c, "check-sat")) {
         char z[256]; sv_zline(z, sizeof z); sv_queries++;
         const char *own = sv_out.p + before; int ol = (int)strcspn(own, "\n");
@@ -929,7 +961,6 @@ static int solver_open(FILE **in, FILE **out) {
     if (!sv_mode) die("PURE_SOLVER must be auto, own, z3 or check");
     if (getenv("PURE_SOLVER_LOG")) sv_trace = fopen(getenv("PURE_SOLVER_LOG"), "w");
     if (sv_mode == 2) sv_zspawn();
-    if (sv_mode == 3) sv_budget = 1.0;
     if (getenv("PURE_SOLVER_INCR") && !strcmp(getenv("PURE_SOLVER_INCR"), "1")) sv_incr = 1;
 #ifdef __APPLE__
     *in = funopen(NULL, NULL, sv_write_a, NULL, NULL); *out = funopen(NULL, sv_read_a, NULL, NULL, NULL);

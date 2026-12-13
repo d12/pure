@@ -20,8 +20,8 @@ static int cmpi(const void *a, const void *b) { return kcmp(K[*(int *)a], K[*(in
 static i64 dinv(DN *x, int root, int depth, int *ld, i64 *prev) {
     CHECK(x->n >= (root ? 1 : DB_B / 2) && x->n <= DB_B, "node size %d", x->n);
     if (x->leaf) { if (*ld < 0) *ld = depth; CHECK(*ld == depth, "leaf depth");
-        for (int i = 0; i < x->n; i++) { CHECK(!*prev || kcmp(*prev, DK(x, i)) < 0, "order"); *prev = DK(x, i); } CHECK(x->cnt == x->n, "leaf count"); return x->n; }
-    i64 c = 0; for (int i = 0; i < x->n; i++) { DN *ch = (DN *)DV(x, i); CHECK(!kcmp(DK(x, i), DK(ch, 0)), "separator"); c += dinv(ch, 0, depth + 1, ld, prev); }
+        for (int i = 0; i < x->n; i++) { i64 k = key_copy(dk(x, i)); CHECK(!*prev || kcmp(*prev, k) < 0, "order"); *prev = k; } CHECK(x->cnt == x->n, "leaf count"); return x->n; }
+    i64 c = 0; for (int i = 0; i < x->n; i++) { DN *ch = (DN *)DV(x, i); CHECK(!kcmp(DK(x, i), dk(ch, 0)), "separator"); c += dinv(ch, 0, depth + 1, ld, prev); }
     CHECK(c == x->cnt, "count"); return c;
 }
 static void check_tree(i64 d) { if (!d) return; int ld = -1; i64 prev = 0; CHECK(dinv((DN *)d, 1, 0, &ld, &prev) == db_count(d), "size"); }

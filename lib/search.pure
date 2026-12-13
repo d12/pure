@@ -1,0 +1,160 @@
+; load: lib/bytes.pure lib/ints.pure lib/table.pure lib/folddata.pure
+; Pure standard library: text search (docs/search.md).  Load it, with what it needs, beside any program that searches
+; or declares a table with a (search ...) clause:
+;   pure test lib/bytes.pure lib/ints.pure lib/table.pure lib/folddata.pure lib/search.pure my.pure
+;
+; The fold: what Postgres's lower(unaccent(x)) gives, then punctuation and symbols removed and whitespace collapsed
+; to single spaces, trimmed ("  Joe’s  Café-Bloc " -> "joes cafebloc", "Smíchoff" -> "smichoff", "Straße" ->
+; "strasse").  ASCII is folded here; code points from U+0080 come from lib/folddata.pure, generated from Postgres's
+; unaccent.rules and the Unicode data by tools/foldgen.py.  Invalid UTF-8 folds its ASCII bytes and keeps the others.
+;
+; Text matching follows Crux's gym search: the folded query must occur in the folded text, ranked by tier
+;   0 a field is exactly the query, 1 a field starts with the query as whole words, 2 a field starts with it,
+;   3 a word starts with it, 4 it occurs anywhere (queries of 3 bytes or more only; shorter ones match word starts)
+; and then by id.  Similarity is pg_trgm's: shared trigrams of the padded words over the trigrams of either.
+
+(rec search.hit (id int) (rank int))   ; a match: the row's id, its tier (search.hits) or score in 1/1000 (search.similar)
+
+; folddata.blob: u32 n, n entries (u24 start, u8 kind, u32 data) sorted by start, then the string pool
+(def search.b (o) (bget (folddata.blob) o 0))
+(def search.u32 (o) (bor (shl (search.b o) 24) (bor (shl (search.b (+ o 1)) 16) (bor (shl (search.b (+ o 2)) 8) (search.b (+ o 3))))))
+(def search.start (k) (shr (search.u32 (+ 4 (* 8 k))) 8))
+(def search.entry (cp) ; offset of the last entry whose start is <= cp (cp >= 128: the first entry starts there)
+  (let n (search.u32 0) (+ 4 (* 8 (for t 0 13 k 0 (let b (shl 1 (- 12 t)) (if (and (< (+ k b) n) (<= (search.start (+ k b)) cp)) (+ k b) k)))))))
+(def search.utf8 (c) bytes ; the UTF-8 encoding of code point c
+  (let n (if (< c 128) 1 (if (< c 2048) 2 (if (< c 65536) 3 4)))
+    (bytes n i (if (== i 0) (bor (if (== n 1) 0 (if (== n 2) 192 (if (== n 3) 224 240))) (shr c (* 6 (- n 1)))) (bor 128 (band (shr c (* 6 (- (- n 1) i))) 63))))))
+(def search.ascii-gone (c) ; ASCII bytes the fold removes: controls and [[:punct:]]
+  (or (or (< c 32) (== c 127)) (or (or (and (>= c 33) (<= c 47)) (and (>= c 58) (<= c 64))) (or (and (>= c 91) (<= c 96)) (and (>= c 123) (<= c 126))))))
+(def search.ascii (c) bytes
+  (if (and (>= c 65) (<= c 90)) (bytes 1 k (+ c 32))
+    (if (or (== c 32) (and (>= c 9) (<= c 13))) " " (if (search.ascii-gone c) "" (bytes 1 k c)))))
+(def search.piece ((s bytes) i ok) bytes ; the fold of the code point starting at byte i ("" inside one); ok: s is valid UTF-8
+  (let c (bget s i 0)
+    (if (< c 128) (search.ascii c) (if (not ok) (bytes 1 k c) (if (< c 192) ""
+      (let n (if (< c 224) 2 (if (< c 240) 3 4))
+        (let cp (for j 1 n v (band c (shr 127 n)) (bor (shl v 6) (band (bget s (+ i j) 0) 63)))
+          (let e (search.entry cp) (let kind (search.b (+ e 3)) (let data (search.u32 (+ e 4))
+            (if (== kind 0) (bytes.slice s i (+ i n)) (if (== kind 1) "" (if (== kind 2) " "
+              (if (== kind 3) (search.utf8 (+ cp (- data (shl (shr data 31) 32))))
+                (let p (+ (+ 4 (* 8 (search.u32 0))) (shr data 8)) (bytes (band data 255) j (search.b (+ p j))))))))))))))))))
+(def search.squash ((t bytes)) bytes ; runs of spaces to one space, none at either end
+  (let last (for i 0 (len t) l -1 (if (!= (bget t i 0) 32) i l))
+    (if (== 0 (while i 0 (len t) bad 0 (== bad 0) (and (== (bget t i 0) 32) (or (or (== i 0) (> i last)) (== (bget t (- i 1) 0) 32))))) t
+      (flat (+ last 1) i (let c (bget t i 0) (if (and (== c 32) (or (== i 0) (== (bget t (- i 1) 0) 32))) "" (bytes 1 k c)))))))
+(def search.fold ((s bytes)) bytes (let ok (bytes.utf8-ok s) (search.squash (flat (len s) i (search.piece s i ok)))))
+
+; Trigrams.  Text to index is a doc: each field folded, after a newline, and one newline at the end ("\nfoo bar\n").
+; Spreading every separator (space, newline) to three spaces and taking the trigrams that do not end in two spaces
+; gives pg_trgm's set: each word w padded as "  w " ("  f", " fo", "foo", "oo ").  A trigram is an int, b0 b1 b2.
+(def search.spread ((t bytes)) bytes (flat (len t) i (let c (bget t i 0) (if (or (== c 32) (== c 10)) "   " (bytes 1 k c)))))
+(def search.compact ((a (arr int)) (keep (arr int))) (arr int) ; the elements whose keep is 1, in order
+  (let n (len a) (let pre (bytes.scan-sum keep) (let st (bytes.lg (+ n 1)) (arr (get pre (- n 1) 0) k (get a (bytes.locate pre st k) 0))))))
+(def search.distinct ((a (arr int))) (arr int) ; sorted, without repeats
+  (let s (ints.merge-sort a) (search.compact s (arr (len s) i (or (== i 0) (!= (get s i 0) (get s (- i 1) 0)))))))
+(def search.trigrams ((u bytes)) (arr int) ; of spread text: sorted, distinct, none ending in two spaces
+  (let n (max 0 (- (len u) 2))
+    (search.distinct (search.compact (arr n j (bor (shl (bget u j 0) 16) (bor (shl (bget u (+ j 1) 0) 8) (bget u (+ j 2) 0))))
+                                     (arr n j (not (and (== (bget u (+ j 1) 0) 32) (== (bget u (+ j 2) 0) 32))))))))
+(def search.grams ((doc bytes)) (arr int) (search.trigrams (search.spread doc)))
+(def search.doc ((fields (arr bytes))) bytes ; "\n" fold(f) for each field, then "\n"
+  (bytes.concat (flat (len fields) i (bytes.concat "\n" (search.fold (get fields i "")))) "\n"))
+(def search.need ((fq bytes)) (arr int) ; trigrams every text containing fq (folded, not empty) has, as search matches it
+  (if (< (len fq) 3) (search.grams (bytes.concat "\n" fq)) (search.grams fq)))
+(def search.tier ((doc bytes) (fq bytes)) ; 0 to 4 as above, 5 if fq does not occur
+  (if (bytes.contains doc (bytes.cat3 "\n" fq "\n")) 0 (if (bytes.contains doc (bytes.cat3 "\n" fq " ")) 1
+    (if (bytes.contains doc (bytes.concat "\n" fq)) 2 (if (bytes.contains doc (bytes.concat " " fq)) 3 (if (bytes.contains doc fq) 4 5))))))
+(def search.worst ((fq bytes)) (if (< (len fq) 3) 3 4)) ; the last tier that matches: short queries match word starts only
+(def search.score (common nq nr) (/ (* 1000 common) (max 1 (- (+ nq nr) common)))) ; pg_trgm similarity, in 1/1000
+
+; Index entries (written by tables, docs/search.md): gpre is the trigram prefix (index, then scope values), dpre the doc
+; prefix; a row's doc entry is dpre pk -> be64(#trigrams) doc, and each trigram g of the doc is gpre g pk -> "".
+(def search.gkey ((gpre bytes) g) bytes (bytes.concat gpre (bytes 3 i (band (shr g (* 8 (- 2 i))) 255))))
+(def search.stored ((doc bytes)) bytes (bytes.concat (table.be64 (len (search.grams doc))) doc))
+(def search.doc-of ((v bytes)) bytes (bytes.slice v 8 (len v)))
+(def search.add ((d db) (gpre bytes) (dpre bytes) (pk bytes) (doc bytes)) db
+  (let g (search.grams doc) (db-put (for i 0 (len g) acc d (db-put acc (bytes.concat (search.gkey gpre (get g i 0)) pk) ""))
+                                    (bytes.concat dpre pk) (bytes.concat (table.be64 (len g)) doc))))
+(def search.drop ((d db) (gpre bytes) (dpre bytes) (pk bytes)) db
+  (let k (bytes.concat dpre pk) (let g (search.grams (search.doc-of (db-get d k "")))
+    (db-del (for i 0 (len g) acc d (db-del acc (bytes.concat (search.gkey gpre (get g i 0)) pk))) k))))
+(def search.row-ok ((d db) (gpre bytes) (dpre bytes) (pk bytes) (doc bytes)) ; the row's doc entry and every trigram entry
+  (let v (db-get d (bytes.concat dpre pk) "") (let g (search.grams doc)
+    (and (bytes-same v (bytes.concat (table.be64 (len g)) doc)) (for i 0 (len g) ok 1 (and ok (db-has d (bytes.concat (search.gkey gpre (get g i 0)) pk))))))))
+(def search.entries ((d db) (dpre bytes) n) ; trigram entries the docs under dpre claim (n docs)
+  (let lo (db-rank d dpre) (for i 0 n s 0 (+ s (table.at64 (db-get d (db-nth d (+ lo i) "") "") 0)))))
+
+; Queries.  The posting list of the query's rarest trigram holds every match (each match has every trigram of
+; search.need), so the work is one rank per query trigram, then one doc read per row in that list.
+(def search.rarest ((d db) (gpre bytes) (need (arr int))) ; the trigram of need with the fewest rows
+  (let c (arr (len need) i (table.span d (search.gkey gpre (get need i 0)) 8))
+    (get need (for i 1 (len need) b 0 (if (< (get c i 0) (get c b 0)) i b)) 0)))
+(def search.by-tier ((ids (arr int)) (tiers (arr int)) worst) (arr search.hit) ; tier order, ids in order within a tier
+  (let n (len ids) (let order (for t 0 (+ worst 1) o (arr 0 i 0) (ints.concat o (search.compact (arr n i i) (arr n i (== (get tiers i 0) t)))))
+    (arr (len order) k (let i (get order k 0) (new search.hit (get ids i 0) (get tiers i 0)))))))
+(def search.hits ((d db) (gpre bytes) (dpre bytes) (q bytes)) (arr search.hit) ; every row matching q, best first
+  (let fq (search.fold q)
+    (if (== (len fq) 0) (arr 0 i (new search.hit 0 0))
+      (let p (search.gkey gpre (search.rarest d gpre (search.need fq))) (let lo (db-rank d p) (let n (table.span d p 8)
+        (let ids (arr n i (table.at-key-int (db-nth d (+ lo i) "") (len p)))
+          (search.by-tier ids (arr n i (search.tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) fq)) (search.worst fq)))))))))
+; Every word anywhere (Crux's team message search: each word of the query must occur, in any order).  Candidates come
+; from the rarest trigram any word needs; a row matches when each word matches as search.hits would match it alone,
+; and ranks by its worst word's tier.
+(def search.words ((fq bytes)) (arr bytes) (arr (if (== (len fq) 0) 0 (bytes.split-count fq 32)) i (bytes.split-nth fq 32 i)))
+(def search.words-tier ((doc bytes) (ws (arr bytes))) ; the worst word's tier, 5 if some word does not match
+  (for i 0 (len ws) t 0 (let w (get ws i "") (let x (search.tier doc w) (max t (if (> x (search.worst w)) 5 x))))))
+(def search.hits-words ((d db) (gpre bytes) (dpre bytes) (q bytes)) (arr search.hit)
+  (let ws (search.words (search.fold q))
+    (if (== (len ws) 0) (arr 0 i (new search.hit 0 0))
+      (let need (for i 0 (len ws) a (arr 0 j 0) (ints.concat a (search.need (get ws i ""))))
+        (let p (search.gkey gpre (search.rarest d gpre need)) (let lo (db-rank d p) (let n (table.span d p 8)
+          (let ids (arr n i (table.at-key-int (db-nth d (+ lo i) "") (len p)))
+            (search.by-tier ids (arr n i (search.words-tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) ws)) 4)))))))))
+(def search.similar ((d db) (gpre bytes) (dpre bytes) (q bytes) least limit) (arr search.hit) ; rows sharing trigrams with q, score >= least
+  ; A row scoring >= least shares c >= m = ceil(least nq / 1000) of the query's nq trigrams (the score's denominator is at
+  ; least nq), so it is in one of the nq - m + 1 shortest posting lists: only those are read in full; a candidate's
+  ; count in the m - 1 longest (the common trigrams, "ing", "  c") is one db-has each.
+  (let qg (search.grams (search.doc (arr 1 i q))) (let nq (len qg) (let g24 16777215
+    (let by (ints.merge-sort (arr nq i (bor (shl (table.span d (search.gkey gpre (get qg i 0)) 8) 24) (get qg i 0))))
+      (let nl (min nq (+ (- nq (max 1 (/ (+ (* (max 0 least) nq) 999) 1000))) 1))
+        (let los (arr nl i (db-rank d (search.gkey gpre (band (get by i 0) g24)))) (let pre (bytes.scan-sum (arr nl i (shr (get by i 0) 24)))
+          (let total (get pre (- nl 1) 0) (let st (bytes.lg (+ nl 1)) (let kl (+ (len gpre) 3)
+            (let all (ints.merge-sort (arr total k (let j (bytes.locate pre st k) (table.at-key-int (db-nth d (+ (get los j 0) (- k (get pre (- j 1) 0))) "") kl))))
+              (let starts (search.compact (arr total i i) (arr total i (or (== i 0) (!= (get all i 0) (get all (- i 1) 0)))))
+                (let m (len starts)
+                  (let keys (arr m j (let id (get all (get starts j 0) 0) (let pk (table.key-int id)
+                              (let c (+ (- (get starts (+ j 1) total) (get starts j 0))
+                                        (for x nl nq n 0 (+ n (db-has d (bytes.concat (search.gkey gpre (band (get by x 0) g24)) pk)))))
+                                (let s (search.score c nq (table.at64 (db-get d (bytes.concat dpre pk) "") 0))
+                                  (if (>= s least) (bor (shl (- 1000 s) 44) (band id 17592186044415)) -1))))))
+                    (let best (ints.merge-sort (search.compact keys (arr m j (>= (get keys j 0) 0))))
+                      (arr (min (max 0 limit) (len best)) k (let x (get best k 0) (new search.hit (band x 17592186044415) (- 1000 (shr x 44)))))))))))))))))))))
+(test search-fold-ascii (and (bytes-same (search.fold "  Joe's   Climbing-GYM! ") "joes climbinggym") (bytes-same (search.fold "") "")))
+(test search-fold-accents (and (and (bytes-same (search.fold "Smíchoff") "smichoff") (bytes-same (search.fold "Straße Œuvre") "strasse oeuvre"))
+  (and (bytes-same (search.fold "Łódź") "lodz") (bytes-same (search.fold "ÉCOLE d’escalade") "ecole descalade"))))
+(test search-fold-scripts (and (and (bytes-same (search.fold "Ελλάδα") "ελλαδα") (bytes-same (search.fold "Ёлка") "елка"))
+  (and (bytes-same (search.fold "e\xcc\x81te\xcc\x81") "ete") (bytes-same (search.fold "ボルダリング") "ボルダリング"))))
+(test search-fold-idempotent (let s "Ǆungla — Bloc Café, ÅRHUS" (bytes-same (search.fold (search.fold s)) (search.fold s))))
+(test search-fold-invalid-utf8 (bytes-same (search.fold "AB\xff\xfeC") "ab\xff\xfec"))
+(test search-grams (let g (search.grams "\nab cd\n") (and (== (len g) 6) (== (get g 0 0) (+ (shl 32 16) (+ (shl 32 8) 97))))))
+(test search-need (and (== (len (search.need "a")) 1) (and (== (len (search.need "ab")) 2) (== (len (search.need "rock sp")) 5))))
+(test search-tiers (let doc "\nthe arc\n" (and (and (== (search.tier doc "the arc") 0) (== (search.tier doc "the") 1))
+  (and (and (== (search.tier doc "the a") 2) (== (search.tier doc "arc") 3)) (and (== (search.tier doc "rc") 4) (== (search.tier doc "x") 5))))))
+(test search-words (let ws (search.words "rock sp") (and (== (len ws) 2) (and (== (search.words-tier "\nspot the rock\n" ws) 3) (== (search.words-tier "\nrock\n" ws) 5)))))
+(test search-score (and (== (search.score 4 4 4) 1000) (== (search.score 2 4 6) 250)))
+
+(prove search-utf8-ascii (c) (or (or (< c 0) (> c 127)) (let s (search.utf8 c) (and (== (len s) 1) (== (bget s 0 0) c)))))
+(prove search-utf8-len (c) (or (< c 128) (or (> c 1114111) (let n (len (search.utf8 c)) (and (>= n 2) (<= n 4))))))
+(prove search-ascii-lower (c) (or (or (< c 65) (> c 90)) (== (bget (search.ascii c) 0 0) (+ c 32))))
+(prove search-ascii-no-upper (c) (or (or (< c 0) (> c 127)) (let s (search.ascii c) (or (== (len s) 0) (let b (bget s 0 0) (or (< b 65) (> b 90)))))))
+
+; Proofs see the index maintenance only through these summaries (post 1: no fact, so each call is an opaque value).
+; A table's claims are about its row and its unique entries, which save writes after the search entries, so they
+; need nothing from inside; encoding the fold (a 21 KB table, loops over code points, sorts) would only cost memory.
+(summary search-doc-opaque search.doc ((fields (arr bytes))) r 1)
+(summary search-add-opaque search.add ((d db) (gpre bytes) (dpre bytes) (pk bytes) (doc bytes)) r 1)
+(summary search-drop-opaque search.drop ((d db) (gpre bytes) (dpre bytes) (pk bytes)) r 1)
+(summary search-hits-opaque search.hits ((d db) (gpre bytes) (dpre bytes) (q bytes)) r 1)
+(summary search-hits-words-opaque search.hits-words ((d db) (gpre bytes) (dpre bytes) (q bytes)) r 1)
+(summary search-similar-opaque search.similar ((d db) (gpre bytes) (dpre bytes) (q bytes) least limit) r 1)

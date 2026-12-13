@@ -1,0 +1,52 @@
+; load: lib/bytes.pure lib/json.pure lib/codec.pure
+; Firebase Cloud Messaging (HTTP v1) for the iOS and Android shells.  Load with lib/bytes.pure lib/json.pure lib/codec.pure.
+; The endpoint is fixed; it authenticates with a Google service account, which the runtime holds:
+;   pure serve ... --endpoint fcm=https://fcm.googleapis.com --sign fcm=gcp-sa:/etc/pure/firebase-sa.json
+; The runtime signs an RS256 JWT with the account's private key, trades it for an access token at the account's
+; token_uri (refreshed a minute before it expires) and sends it as the bearer: no key or token is ever a value.
+; docs/effects.md, "Push notifications".
+
+(rec fcm.req (method bytes) (path bytes) (body bytes) (content-type bytes) (timeout-ms int))
+(rec fcm.raw (transport int) (status int) (body bytes) (retry-after bytes))
+; sent: FCM accepted it (its message name).  gone: the token is no longer valid for this app (404 UNREGISTERED, 403
+; SENDER_ID_MISMATCH): drop it.  rejected: a malformed message (400).  auth-expired: the runtime's token was refused (401).
+(sum fcm.out (sent (name bytes)) (gone) (rejected (status int) (reason bytes)) (rate-limited (retry-after bytes)) (auth-expired)
+  (server-error (status int)) (not-sent (transport int)) (maybe-sent (transport int)) (nonconforming (status int) (body bytes)))
+(def fcm.reason ((b bytes)) bytes ; the error status FCM names: {"error":{"status":"UNREGISTERED",...}}
+  (if (json.valid b) (json.str-at b (json.field b (json.field b 0 "error") "status")) ""))
+(def fcm.mold ((r fcm.raw)) fcm.out
+  (let t (. fcm.raw transport r) (let s (. fcm.raw status r) (let b (. fcm.raw body r)
+    (if (== t 1) (make fcm.out not-sent t) (if (!= t 0) (make fcm.out maybe-sent t)
+      (if (== s 200) (let n (if (json.valid b) (json.get-str b "name") "") (if (== (len n) 0) (make fcm.out nonconforming s b) (make fcm.out sent n)))
+        (if (or (== s 404) (and (== s 403) (bytes.eq (fcm.reason b) "SENDER_ID_MISMATCH"))) (make fcm.out gone)
+          (if (== s 400) (make fcm.out rejected s (fcm.reason b)) (if (== s 401) (make fcm.out auth-expired)
+            (if (== s 429) (make fcm.out rate-limited (. fcm.raw retry-after r))
+              (if (and (>= s 500) (<= s 599)) (make fcm.out server-error s) (make fcm.out nonconforming s b)))))))))))))
+(contract fcm.send fcm.req fcm.out fcm.mold)
+(def fcm.retryable ((o fcm.out))
+  (case fcm.out o (sent (n) 0) (gone () 0) (rejected (s r) 0) (nonconforming (s b) 0)
+    (rate-limited (a) 1) (auth-expired () 1) (server-error (s) 1) (not-sent (t) 1) (maybe-sent (t) 1)))
+
+; a notification to one device token; data: extra string fields for the app (json.nofields for none)
+(def fcm.message ((token bytes) (title bytes) (text bytes) (data json.fields)) json
+  (json.obj (json.f "message" (json.obj (json.f+ (json.f+ (json.f "token" (json.str token))
+    (json.f "notification" (json.obj (json.f+ (json.f "title" (json.str title)) (json.f "body" (json.str text))))))
+    (json.f "data" (json.obj data)))))))
+(def fcm.req-of ((project bytes) (m json)) fcm.req
+  (new fcm.req "POST" (bytes.cat3 "/v1/projects/" (codec.pct-encode project 0) "/messages:send") (json.bytes m) "application/json; charset=UTF-8" 10000))
+
+; ---- tests
+(test fcm-message (bytes.eq (json.bytes (fcm.message "tok" "Hi" "There" (json.f "kind" (json.str "send"))))
+  "{\"message\":{\"token\":\"tok\",\"notification\":{\"title\":\"Hi\",\"body\":\"There\"},\"data\":{\"kind\":\"send\"}}}"))
+(test fcm-req (bytes.eq (. fcm.req path (fcm.req-of "crux-app" (json.null))) "/v1/projects/crux-app/messages:send"))
+(test fcm-sent (case fcm.out (fcm.mold (new fcm.raw 0 200 "{\"name\": \"projects/p/messages/0:1\"}" "")) (sent (n) (bytes.eq n "projects/p/messages/0:1"))
+  (gone () 0) (rejected (s r) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0)))
+(test fcm-unregistered-gone (and (not (fcm.retryable (fcm.mold (new fcm.raw 0 404 "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"details\":[{\"errorCode\":\"UNREGISTERED\"}]}}" ""))))
+  (case fcm.out (fcm.mold (new fcm.raw 0 403 "{\"error\":{\"status\":\"SENDER_ID_MISMATCH\"}}" "")) (gone () 1) (sent (n) 0) (rejected (s r) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0))))
+(test fcm-bad-request-reason (case fcm.out (fcm.mold (new fcm.raw 0 400 "{\"error\":{\"status\":\"INVALID_ARGUMENT\"}}" "")) (rejected (s r) (bytes.eq r "INVALID_ARGUMENT"))
+  (gone () 0) (sent (n) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0)))
+(test fcm-200-without-name-nonconforming (not (fcm.retryable (fcm.mold (new fcm.raw 0 200 "<html>" "")))))
+
+(prove fcm-5xx-retried (s) (or (or (< s 500) (> s 599)) (fcm.retryable (fcm.mold (new fcm.raw 0 s "" "")))))
+(prove fcm-transport-retried (t s) (or (== t 0) (fcm.retryable (fcm.mold (new fcm.raw t s "" "")))))
+(prove wrong-fcm-404-retried (s) (or (!= s 404) (fcm.retryable (fcm.mold (new fcm.raw 0 s "" "")))))

@@ -1,0 +1,73 @@
+# Command-line programs
+
+Pure runs programs that are not servers: tools that read arguments, the environment, stdin and files, and write stdout, stderr, files and an exit code. The design keeps the rule that a program is a pure function. A program never performs I/O. It returns the effects it wants as values, and the runtime (`pure run`, `src/cli.c`) performs them and calls the program again with the results. So a test runs a program on a literal record and inspects every effect it asked for, with no file system, mock or fixture.
+
+## The entry
+
+```
+pure run FILES ENTRY [ARGS...]
+```
+
+When `ENTRY` takes one record and returns a record, `pure run` treats it as a program. (Any other entry keeps the old behaviour: int, bytes and `(arr int)` arguments, the result printed.) The records are the program's own. The runtime binds their fields by name, as `pure serve` does (`docs/architecture.md`). Every field is optional, and a field the runtime does not know is refused at startup.
+
+**Input record:**
+
+| field | type | filled with |
+|---|---|---|
+| `args` | `(arr bytes)` | the arguments after `ENTRY` |
+| `env` | `(arr bytes)` | the environment as `NAME=value` entries, sorted bytewise (so the order never depends on the shell) |
+| `stdin` | `bytes` | all of stdin, read once before the first step |
+| `now` | `int` | wall-clock milliseconds, per step |
+| `entropy` | `bytes` | 32 random bytes, per step |
+| `step` | `int` | 0, 1, 2, ... |
+| `state` | any `T` | the previous step's `state`; the zero value of `T` on step 0 (0, `""`, `[]`, every field zero, a sum's first variant) |
+| `files` | `(arr F)` | one entry per path in the previous step's `read` |
+| `wrote` | `(arr int)` | 1 or 0 for each entry of the previous step's `write` |
+| `dirs` | `(arr D)` | one entry per path in the previous step's `list` |
+
+**Output record:**
+
+| field | type | effect |
+|---|---|---|
+| `out` | `bytes` | written to stdout after the step |
+| `err` | `bytes` | written to stderr after the step |
+| `code` | `int` | the exit status (low 8 bits) when the program stops |
+| `again` | `int` | nonzero: perform the effects below and call the entry again; 0 (or absent): stop |
+| `state` | `T` | handed to the next step; same type as the input's `state` |
+| `read` | `(arr bytes)` | paths to read before the next step |
+| `write` | `(arr W)` | files to write, in order, before the reads |
+| `list` | `(arr bytes)` | directories to list before the next step |
+
+The element records are bound by name too: `F` has `(path bytes) (ok int) (data bytes)`, `W` has `(path bytes) (data bytes) (append int)` (create or truncate, or append), and `D` has `(path bytes) (ok int) (names (arr bytes)) (kinds (arr int))` (names sorted bytewise without `.` and `..`; kind 1 for a directory, 0 for anything else, symlinks included, so a walk never loops). `lib/sys.pure` declares them as `sys.file`, `sys.write` and `sys.dir`, with `sys.in`/`sys.out` for one-step programs. The pairs go together: a program with `files` must have `read`, `wrote` goes with `write`, and `dirs` with `list`.
+
+A failure is a value, never an exception: a file that cannot be read is `ok = 0`, a write that fails is a 0 in `wrote`. A trap (arena exhaustion, an array longer than 2^32) ends the run with exit status 3, as everywhere else. `PURE_MAX_STEPS` (default 10^8) stops a program that never clears `again`, with exit status 4: each step terminates, like every Pure call, and the step bound is the runtime's resource limit like `--max-steps` for flows.
+
+## Memory between steps
+
+Every step starts with an empty arena. Before it is reset, the runtime copies what the next step will see (the state, and the read, write and listing results) out of the arena by its type, keeping sharing, and frees the copy it made the step before. So a program's memory is one step's work plus its state, however many steps it runs. The arguments, environment and stdin are built once, outside the arena, and live for the whole run. A `db` cannot be part of the state yet.
+
+## Why effects are values
+
+- **Tests are still pure functions of the code they execute.** A test calls the entry on a record: `examples/wc.pure` feeds `files` directly, including one that failed to read; `examples/tree.pure` walks a fake tree by handing it listings one level at a time. Selection, traces and the edit loop need nothing new.
+- **Proofs see every effect.** What a program writes is a field of its result, so "never writes outside DIR" or "exits non-zero whenever a read failed" is an ordinary claim about the entry.
+- **Determinism.** Given the same arguments, environment, stdin, files and clock, a run is the same. Listings and the environment are sorted for that reason.
+- **No closures, no callbacks.** A multi-step program is a state machine whose state is a typed value, the same shape as flows (`docs/effects.md`).
+
+## The library (`lib/sys.pure`)
+
+Arguments: `sys.flag args "-v"`, `sys.option args "--out" default` (`--out=FILE` or `--out FILE`), `sys.option-int`, `sys.positional args vals` (the arguments that are not options, flags or the values of the options named in `vals`; everything after `--`; a lone `-`). The environment: `sys.env-get env "HOME" default`. Text: `sys.split s c`, `sys.lines` (drops a final newline and `\r`), `sys.words`, `sys.unlines`. Arrays: `sys.where keep` (the indices of nonzero entries), `sys.pick`, `sys.flatten`. Paths: `sys.path dir name`. Splitting and filtering are O(n log n) by prefix sums and binary search, as `bytes.join` is, since there is no array-building fold.
+
+## Examples
+
+```
+pure run lib/bytes.pure lib/sys.pure examples/wc.pure wc.main [-l] FILES...        # wc: lines, words, bytes
+pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
+```
+
+`wc` matches coreutils' line and byte counts on every file in `src/` and `docs/` and its word counts except where a "word" has no printable ASCII byte (a lone `≠`: coreutils does not count those), reports `wc: FILE: cannot read` with status 1 for a missing file, and counts stdin when no file is named. `tree` lists `/usr/share` (29,728 paths, one listing step per level) in 0.19 s including load and compile, against 0.03 s for `find` (sandbox Xeon; `time (pure run ... tree.main /usr/share | wc -l)`).
+
+## Limits and next steps
+
+- `pure build` still makes executables that take int arguments and print an int. A native executable of a program entry needs the step loop and the effects in the ELF's `_start` (system calls, no libc).
+- stdin is read whole before the first step, and there is no streaming output between steps other than `out` per step. Reading stdin in chunks (an input field per step) would make filters over unbounded input possible.
+- No processes, sockets, file metadata (sizes, times, permissions), removal or renames yet. Each would be one more output field and input field pair.

@@ -47,6 +47,10 @@
 (test tables-composite-del (let d (member.del (clubs) 10 1) (and (== (member.by-person.count d 1) 1) (member.valid d))))
 (test tables-valid (and (and (account.valid (two)) (note.valid (notes))) (member.valid (clubs))))
 (test tables-valid-catches-a-missing-index-entry (not (account.valid (db-del (two) (account.by-name.prefix "bob")))))
+; T.IX.sound d v and T.fresh d: parts of T.valid a claim can assume as hypotheses, "(or (not (T.IX.sound d v)) ...)"
+; (examples/app/feed.pure, app-logout-ends-session)
+(test tables-sound-and-fresh (let d (two) (and (and (account.by-name.sound d "ada") (account.by-name.sound d "zed")) (and (account.fresh d)
+  (and (not (account.by-name.sound (db-put d (account.by-name.prefix "q") (table.key-int 7)) "q")) (not (account.fresh (db-put d (account.key 3) "x"))))))))
 (test tables-valid-catches-a-bad-row (not (account.valid (db-put (two) (account.key 2) "short"))))
 (test tables-valid-catches-a-stray-index-entry (not (note.valid (db-put (notes) (table.cat (note.by-owner.prefix 7) (table.key-int 9)) ""))))
 (test tables-tables-are-disjoint (let d (notes) (and (== (account.count d) 2) (== (db-count (account.del d 1)) (- (db-count d) 3)))))
