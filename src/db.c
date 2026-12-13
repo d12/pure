@@ -97,6 +97,14 @@ static int db_added; /* did the last ins add a key (or replace a value)? */
 static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = 0; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     i64 s[2 * (DB_B + 1)]; int n = x->n;
+    /* x->pad: a node packed for the file (src/dbstore.c, no zero word before its keys).  Its bytes are never
+     * copied into a node that can be committed, which needs the zero words: it is rebuilt by dn_new instead. */
+    if (x->pad) { if (x->leaf) { int i = lower(x, k); entries(x, s);
+            if (i < n && !kcmp(DK(x, i), k)) { s[2 * i + 1] = v; *split = NULL; db_added = 0; return dn_new(1, n, s, n); }
+            memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v; DN *a, *b; emit(1, n + 1, s, &a, &b, n + 1); *split = b; db_added = 1; return a; }
+        int i = child_ix(x, k); DN *cs, *c = ins((DN *)DV(x, i), k, v, &cs); entries(x, s); s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c;
+        if (cs) { memmove(s + 2 * i + 4, s + 2 * i + 2, 16 * (n - i - 1)); s[2 * i + 2] = DK(cs, 0); s[2 * i + 3] = (i64)cs; n++; }
+        DN *a, *b; emit(0, n, s, &a, &b, x->cnt + db_added); *split = b; return a; }
     if (x->leaf) {
         int i = lower(x, k);
         if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }

@@ -135,16 +135,25 @@ static u64 em_blob(Em *m, i64 b) {
     size_t n = 8 + *(i64 *)b; em_room(m, n); u64 off = m->l->end + m->b->n; bput(m->b, (void *)b, n); while (m->b->n & 7) bput(m->b, "", 1);
     if (counted) *hd = (*hd & 0xffff) | off << 16; return off;
 }
-/* an empty value is written as no block at all: it points at the zero word in front of its own key, which reads
- * as a block of length 0 (a file node is immutable and uncounted, so nothing ever writes that word).  At 1M users
- * of bench/db, 40M of the 63.6M values are empty. */
-static void em_empty(DN *y, u64 off, u64 *c) { if (y->leaf) for (int i = 0; i < y->n; i++) if (!c[i]) c[i] = off + y->e[3 * i + 1] - 8; }
+/* a node as written to the file: packed, without the zero word heap nodes keep in front of each key (a file
+ * node is immutable and uncounted, so the word has no use there; 8 bytes per key), marked by pad = 1 so
+ * that src/db.c never copies its bytes into a heap node.  An empty value is no block at all: it points at
+ * file offset 16, a zero word of the header that nothing ever writes, which reads as length 0 (40M of the
+ * 63M values of bench/db at 1M users are empty).  Returns the copy inside b, at the end of b. */
+#define DBS_ZERO 16
+static size_t em_packed_size(DN *x) { size_t z = sizeof(DN) + 24 * x->n; for (int i = 0; i < x->n; i++) z += 8 + ((*(i64 *)DK(x, i) + 7) & ~7); return z; }
+static DN *em_pack(Buf *b, DN *x) {
+    size_t at = b->n, z = em_packed_size(x); bput(b, x, sizeof(DN) + 24 * x->n); DN *y = (DN *)(b->p + at); y->rc = 0; y->pad = 1; y->size = z; size_t off = sizeof(DN) + 24 * x->n;
+    for (int i = 0; i < x->n; i++) { i64 k = DK(x, i), l = *(i64 *)k; bput(b, (void *)k, 8 + l); while ((b->n - at) & 7) bput(b, "", 1); y = (DN *)(b->p + at); y->e[3 * i + 1] = off; off += 8 + ((l + 7) & ~7); }
+    return y;
+}
+static void em_empty(DN *y, u64 *c) { if (y->leaf) for (int i = 0; i < y->n; i++) if (!c[i]) c[i] = DBS_ZERO; }
 static u64 em_node(Em *m, DN *x) {
     if (em_in(m, x)) return (u8 *)x - m->map;
     u64 *hd = (u64 *)x - 1; int ours = m->reuse && db_ours(x); if (ours && *hd >> 16) return *hd >> 16;
     u64 c[DB_B]; for (int i = 0; i < x->n; i++) c[i] = x->leaf ? (*(i64 *)DV(x, i) ? em_blob(m, DV(x, i)) : 0) : em_node(m, (DN *)DV(x, i));
-    em_room(m, x->size); u64 off = m->l->end + m->b->n; size_t at = m->b->n; bput(m->b, x, x->size); DN *y = (DN *)(m->b->p + at); y->rc = 0;
-    em_empty(y, off, c);
+    em_room(m, em_packed_size(x)); u64 off = m->l->end + m->b->n; DN *y = em_pack(m->b, x);
+    em_empty(y, c);
     for (int i = 0; i < x->n; i++) *DVP(y, i) = c[i] - (off + ((u8 *)DVP(y, i) - (u8 *)y));
     if (ours) *hd = (*hd & 0xffff) | off << 16; return off;
 }
@@ -201,9 +210,9 @@ typedef struct { i64 k[DBS_FILL + DB_B]; u64 off[DBS_FILL + DB_B]; i64 cnt[DBS_F
 static CbLv cbl[24]; static int cbn; static Em *cbm;
 static u64 cb_node(int leaf, int n, i64 *k, u64 *off, i64 *cnt, i64 *total) {
     i64 e[2 * DB_B], c = 0; for (int i = 0; i < n; i++) { e[2 * i] = k[i]; e[2 * i + 1] = 0; c += leaf ? 1 : cnt[i]; }
-    u64 mark = arena_ctl[0]; DN *x = dn_new(leaf, n, e, c); em_room(cbm, x->size);
-    u64 o = cbm->l->end + cbm->b->n; size_t at = cbm->b->n; bput(cbm->b, x, x->size); DN *y = (DN *)(cbm->b->p + at); y->rc = 0;
-    if (leaf) em_empty(y, o, off);
+    u64 mark = arena_ctl[0]; DN *x = dn_new(leaf, n, e, c); em_room(cbm, em_packed_size(x));
+    u64 o = cbm->l->end + cbm->b->n; DN *y = em_pack(cbm->b, x);
+    em_empty(y, off);
     for (int i = 0; i < n; i++) *DVP(y, i) = off[i] - (o + ((u8 *)DVP(y, i) - (u8 *)y));
     arena_ctl[0] = mark; *total = c; return o;
 }
