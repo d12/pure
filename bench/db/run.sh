@@ -1,17 +1,20 @@
 #!/bin/bash
 # The whole bench/db comparison, one engine at a time (so each has the machine's memory to itself):
 # load, check that answers match, read- and write-heavy mixes at 1 and 16 connections, durable and not,
-# storage size, crash recovery.  Servers run on CPUs 0-2 and the load generator on CPU 3.
+# storage size, crash recovery.  Servers run on CPUs 0-2 and the load generator on CPU 3.  Each engine
+# gets a discarded WARM-second warm-up run after loading, so every one starts from a warm cache.
+# Pure runs `pure serve --db` (durable: fdatasync per commit, group commit) with PURE_WORKERS workers.
 # usage: U=1000000 SECS=20 bench/db/run.sh [pure] [pg] [my]     (needs bench/db/setup.sh's packages)
 set -u
 cd "$(dirname "$0")/../.."
-U=${U:-1000000}; SECS=${SECS:-20}; D=$PWD/build/dbdata; PG=/usr/lib/postgresql/16/bin
+U=${U:-1000000}; SECS=${SECS:-20}; WARM=${WARM:-20}; W=${PURE_WORKERS:-3}; D=$PWD/build/dbdata; PG=/usr/lib/postgresql/16/bin
 ENGINES=${*:-pure pg my}
 make -s build/pure >/dev/null 2>&1 || make -s
 gcc -O2 -pthread -o build/dbload bench/db/dbload.c -I/usr/include/postgresql -lpq $(mysql_config --cflags --libs) || exit 1
 L="taskset -c 3 build/dbload"
 say() { echo "== $*"; }
 runs() { # backend, durable label
+  [ "$2" = off ] || $L run $1 $U read 16 $WARM >/dev/null
   for m in read write; do for c in 1 16; do $L run $1 $U $m $c $SECS | grep RESULT | sed "s/\$/ durability=$2/"; done; done; }
 pg_up() { su postgres -c "taskset -c 0-2 $PG/pg_ctl -D $D/pg -l $D/pg/log.txt -w start" >/dev/null; }
 pg_down() { su postgres -c "$PG/pg_ctl -D $D/pg stop -m fast" >/dev/null 2>&1; }
@@ -24,14 +27,15 @@ recover() { # backend, how to kill, how to restart, how to probe
 bench/db/setup.sh >/dev/null; pg_down; my_down
 for e in $ENGINES; do case $e in
 pure)
-  say "pure: U=$U"
-  pkill -f "pure serve" ; sleep 0.3
-  (taskset -c 0 build/pure serve lib/bytes.pure bench/db/app.pure app --port 8090 >/dev/null 2>&1 &); sleep 0.5
+  say "pure: U=$U workers=$W"
+  pure_up() { (taskset -c 0-2 build/pure serve lib/bytes.pure bench/db/app.pure app --port 8090 --db $D/pure --workers $W >>$D/pure.log 2>&1 &); until curl -sf localhost:8090/c >/dev/null; do sleep 0.01; done; }
+  pkill -f '[b]uild/pure serve'; sleep 0.3; rm -rf $D/pure; mkdir -p $D/pure; pure_up
   $L load pure $U; $L check pure $U 3000 | tail -1
-  echo "rss_bytes=$(( $(ps -o rss= -p $(pgrep -f 'pure serve')) * 1024 ))"
-  runs pure none
-  echo "recovery: none (no disk format yet: a restart loses every commit)"
-  pkill -f "pure serve" ;;
+  echo "file_bytes=$(du -sb $D/pure | cut -f1) rss_kb_per_worker=$(ps -o rss= -p $(pgrep -f '[b]uild/pure serve' | head -1))"
+  runs pure fsync
+  echo "file_bytes_after_runs=$(du -sb $D/pure | cut -f1)"
+  recover pure "pkill -9 -f '[b]uild/pure serve'; while pgrep -x pure >/dev/null; do sleep 0.05; done" "pure_up" "curl -sf localhost:8090/u/1"
+  pkill -f '[b]uild/pure serve' ;;
 pg)
   say "postgres: U=$U"; pg_up
   $L load pg:$D/pg $U 2>&1 | grep -v NOTICE; $L check pg:$D/pg $U 3000 | tail -1
