@@ -81,13 +81,13 @@ Events are applied at most once: `stripe.mark` writes `~se/<event id>` in the sa
 | `stripe-sig-needs-fresh-t`, `stripe-sig-needs-tag` | a signature is accepted only with `t` within the tolerance and a `v1` equal to the HMAC, for every header, tag and time | 0.1 ms |
 | `wrong-stripe-fresh-a-minute` | refuted: the tolerance is not a minute | 0.0 ms |
 | `stripe-mark-seen` | marking is what `stripe.seen` reads | 0.0 ms |
-| `billing-unverified-changes-nothing` | a webhook whose signature does not verify changes no key: no job, no marker, no state | see below |
-| `billing-event-at-most-once` | an event already applied is applied again as nothing at all, for every database, event and time | |
-| `billing-applied-is-marked` | applying an event marks it | |
-| `billing-hook-never-writes-state` | plan state (`gs/...`) is never written by the webhook request, only by an event fetched from Stripe | |
-| `wrong-billing-unseen-is-noop` | refuted: a new event does change the database | |
+| `billing-unverified-changes-nothing` | a webhook whose signature does not verify changes no key: no job, no marker, no state | 0.5 ms |
+| `billing-event-at-most-once` | an event already applied is applied again as nothing at all, for every database, event and time | 0.9 ms |
+| `billing-applied-is-marked` | applying an event marks it | 0.5 ms |
+| `billing-hook-never-writes-state` | plan state (`gs/...`) is never written by the webhook request, only by an event fetched from Stripe | 0.1 ms |
+| `wrong-billing-every-ref-names-a-gym` | refuted: a checkout reference names a gym only for a positive id | 0.3 s |
 
-Own solver, z3 on PATH as the fallback, sandbox Xeon: `pure prove lib/bytes.pure lib/codec.pure lib/json.pure lib/stripe.pure`. `stripe.sig-t` and `stripe.sig-has` (loops over the header) are made opaque by summaries, so the signature claims are about the decision built on them; `mac` is outside the proof fragment, so the webhook claims take the HMAC as a parameter and hold for every value of it.
+Own solver, z3 on PATH as the fallback, sandbox Xeon: `pure prove lib/bytes.pure lib/codec.pure lib/json.pure lib/stripe.pure`, and for the app `PURE_PROVE_ONLY=billing pure prove $(head -1 examples/billing.pure | cut -d' ' -f3-) examples/billing.pure` (the prefix skips re-proving every library loaded with it). The billing claims are cheap because `stripe.check` is made opaque by a summary: they hold for whatever it decides. `stripe.sig-t` and `stripe.sig-has` (loops over the header) are made opaque by summaries, so the signature claims are about the decision built on them; `mac` is outside the proof fragment, so the webhook claims take the HMAC as a parameter and hold for every value of it.
 
 ## Live test
 

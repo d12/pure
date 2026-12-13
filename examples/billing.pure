@@ -218,5 +218,5 @@
 ; plan state (gs/...) changes only when an event fetched from Stripe is applied: never in a webhook request
 (prove billing-hook-never-writes-state ((d db) (r http.request) (tag bytes) id)
   (== (db-has (. http.tx db (webhook-tx d r tag)) (gk "gs/" id)) (db-has d (gk "gs/" id))))
-(prove wrong-billing-unseen-is-noop ((d db) (e stripe.event) now (c config) (k bytes))
-  (or (stripe.seen d e) (case applied (process d e now c) (later () 1) (done (d2) (== (db-has d2 k) (db-has d k))))))
+; refuted: a checkout's reference names a gym only for a positive id (0 and negatives name none)
+(prove wrong-billing-every-ref-names-a-gym (n) (> (ref-gym (gym-ref n)) 0))
