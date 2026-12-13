@@ -176,4 +176,4 @@ All under `experiments/exact-tests/`:
 - `pytrace_demo.py`, `pytrace_results.json` – the Python tracing demonstration
 - `postgres/` – the Postgres hermeticity scripts and results
 
-Notes with sources and reproduction commands are in `research_notes/Exact test selection system design/`.
+Notes with sources and reproduction commands are in `research/notes/Exact test selection system design/`.
