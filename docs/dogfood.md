@@ -7,7 +7,9 @@
 A JSON API for a social feed. Run it with a durable database and two workers:
 
 ```bash
-build/pure serve lib/bytes.pure framework/http.pure examples/app/feed.pure main --frame http.framer --trap http.trap --port 8080 --db /tmp/feeddb --workers 2
+head -c 64 /dev/urandom > /tmp/session.key
+build/pure serve lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/session.pure examples/app/feed.pure main \
+  --frame http.framer --trap http.trap --port 8080 --db /tmp/feeddb --workers 2 --key session=/tmp/session.key
 curl -X POST localhost:8080/signup -d 'name=ada&email=ada%40example.com&password=hunter222'   # {"id":1,"token":"..."}
 curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 ```
@@ -20,6 +22,10 @@ curl localhost:8080/feed -H "Authorization: Bearer TOKEN"
 | `POST /posts`, `GET /posts/ID`, `DELETE /posts/ID` | write: yes | 1-280 byte posts, JSON-escaped on output; only the author may delete |
 | `POST /follow/NAME`, `DELETE /follow/NAME` | yes | follow (backfills the 20 newest posts) and unfollow |
 | `GET /feed?before=&limit=` | yes | keyset-paginated timeline (fan-out on write, filtered on read) |
+| `GET /`, `POST /join`, `POST /signin` | no | HTML: sign-in forms, or your timeline with a post form; join and sign-in set a signed session cookie (`framework/session.pure`) |
+| `POST /new`, `POST /signout` | yes (cookie + CSRF token) | HTML forms: post, sign out (deletes the session and clears the cookie) |
+
+Bodies are forms or JSON objects (`content-type: application/json`); invalid JSON is answered 400 before routing. Every non-GET request that carries the session cookie needs its CSRF token, checked in `handle` before routing (`session.decide`), so no handler can skip it. Pages are `framework/html.pure` templates, so post bodies and names are escaped by construction. See `docs/web.md`.
 
 Design choices worth copying:
 
@@ -30,7 +36,7 @@ Design choices worth copying:
 
 On the sandbox Xeon (4 cores shared with the load generator, 2 workers): `GET /users/ada` 132k req/s (p50 110 µs, p99 288 µs), `GET /users/ada/posts` 105k req/s (`bench/http_load.c`, 16 connections, 3 s). Signup, including 1,000 BLAKE3 rounds and a durable commit, takes about 1.2 ms end to end with curl.
 
-**Tests and proofs.** 43 tests (each a sequence of requests through `handle`) run in 29 ms. Proofs, with `PURE_PROVE_ONLY=app- build/pure prove lib/bytes.pure examples/app/feed.pure` (and `PURE_PROVE_ONLY=bounded-app-`):
+**Tests and proofs.** 43 tests (each a sequence of requests through `handle`; 28 before templates and sessions) run with the 83 of the libraries it loads in about 90 ms. Proofs, with `PURE_PROVE_ONLY=app- build/pure prove $(sed -n '1s/^; load: //p' examples/app/feed.pure) examples/app/feed.pure` (and `PURE_PROVE_ONLY=bounded-app-`):
 
 | Claim | Result |
 |---|---|
@@ -64,14 +70,14 @@ Ranked by how much they cost an agent writing an app like this one, cost being w
 2. **Partly done: relational proofs.** Loops and calls are now deterministic functions of their inputs, so two runs share them and non-interference claims like `app-profile-ignores-email` prove as ordinary claims. Still missing: aligning two runs of a loop over different inputs. Original gap: **No relational proofs.** "The public profile does not depend on the email" is a two-run property (non-interference). Loops are abstracted per occurrence, so two runs of the same code get unrelated oracles and equality cannot be proved. Fix: a `(prove-same ...)` form that encodes two copies with shared oracles for shared inputs (self-composition with loop alignment). This is the property class behind "no response leaks another user's data".
 3. **The database is bytes to bytes, so all the structure is hand-written.** The app has ten key prefixes, hand-written encoders and decoders, a name index and a follower mirror kept in step by hand, and counters in the database. An agent that forgets one `db-put` of a mirror gets silent corruption that the tests may not hit. Fix: **typed tables**. `(table users user (key id) (unique name) (index ...))` with a codec derived from the record, generated get/put/scan functions that maintain indexes atomically, and generated claims (index consistent with table, decode∘encode = id). Migrations follow from it (item 1 of the Rails list).
 4. **Done: `(flat n i piece)`** concatenates n pieces in one pass (O(total)), and JSON escaping and percent-decoding in the app use it. Still missing: `(cat a b ...)`. Original gap: **No linear way to build output.** There is no builder and no variadic concat. JSON escaping and percent-decoding are O(n²) (each output byte re-scans or binary-searches the input), and every response is nested `bytes.concat`. Fix: a primitive `(cat a b ...)` and `(join (arr bytes) sep)`, plus a `(flat n i body)` form whose element is bytes, so escaping is one pass. Without loops in element bodies, this also helps gap 1.
-5. **No JSON value or encoder.** The first draft emitted `{{"id":1},{"name":"ada"}}`, which is not JSON, and the tests asserted those exact bytes, so they passed. Fix: derive `(json R x)` from a record's field names and types (strings escaped, ints formatted), and a JSON parser to records for request bodies. Agents should never write JSON by concatenation.
+5. **Done: JSON values and a reader** (`lib/json.pure`, `docs/web.md`): sealed `json` values are well-formed by construction, and a strict validator plus index-based readers parse request bodies. Still missing: deriving `(json R x)` from a record. Was: **No JSON value or encoder.** The first draft emitted `{{"id":1},{"name":"ada"}}`, which is not JSON, and the tests asserted those exact bytes, so they passed. Fix: derive `(json R x)` from a record's field names and types (strings escaped, ints formatted), and a JSON parser to records for request bodies. Agents should never write JSON by concatenation.
 6. **Tests say only `=> 0`.** A failing test that is a chain of `and`s does not say which conjunct failed or what the values were. Debugging needed a throwaway `def` and `pure run`. Fix: `(expect-eq a b)` and `(expect cond label)` forms that report both values, and a request-sequence test form that threads the db (each test here threads it by hand with `after`).
 7. **At most 6 parameters.** The request helper `call` needed 7 and had to pack the query into the path. Fix: pass extra arguments on the stack, or in a record by convention.
 8. **Loops over database ranges are awkward.** "For each follower" is a `while` bounded by `(db-count d)`, a cursor record and a prefix test. Fix: `(db-fold d lo hi k v acc init body)`. It would also give the read-set logger and the SMT encoding one precise range instead of a chain of `db-next` calls.
 9. **Proof workflow.** Verdicts are not cached on disk, so every `pure prove` re-proves everything it loads (`PURE_PROVE_ONLY` is a stopgap). Cache verdicts by the claim's Merkle hash in `$PURE_CACHE`, like code, and `make prove` becomes incremental. The own solver also blows up on array-heavy claims that Z3 does in under a second (above).
-10. **Secrets and config.** No way to pass a signing key or an API key to a handler. Fix: bind `--config FILE` values to request fields, like `now` and `entropy`, so they stay inputs.
-11. **Password hashing is not memory-hard.** 1,000 BLAKE3 rounds is a stopgap. Add argon2id as a primitive, and a constant-time compare.
-12. **HTTP surface.** Only one header per name in a response (so one `Set-Cookie`), no cookie parsing helpers, no multipart, no chunked request bodies, no percent-decoding in the runtime (the app does it in Pure).
+10. **Done: keys and config.** `pure serve --key NAME=FILE` and `(mac name msg)` sign with a key that never becomes a value (`docs/web.md`); `--config FILE` (repeatable, base then environment) fills a typed config record that entries take as their last parameter, refusing missing and unknown settings (`docs/jobs.md`). API credentials for outgoing calls are `--sign`. Was: **Secrets and config.** No way to pass a signing key or an API key to a handler.
+11. **Password hashing is not memory-hard.** 1,000 BLAKE3 rounds is a stopgap. Add argon2id as a primitive. (A constant-time compare is done: `bytes.ct-eq`, `session.eq32`.)
+12. **HTTP surface.** No multipart and no chunked request bodies. Done since: several headers of one name (`Set-Cookie`), cookie helpers, linear percent-decoding and forms in `framework/http.pure`.
 
 ## Rails parity: what a typical Rails app relies on
 
@@ -81,14 +87,14 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 |---|---|---|---|---|
 | 1 | ActiveRecord models, associations, validations | `db` ordered map of bytes; records; hand-written codecs and indexes (gap 3) | partial | Typed tables with derived codecs, unique and secondary indexes maintained atomically, has-many as key ranges, generated consistency claims |
 | 2 | Migrations / schema changes | none: a record edit changes the layout, but stored bytes stay as they were | missing | Versioned table schemas; a migration is a pure function `old row -> new row`, run online by the server (and provable total); backups record the schema version |
-| 3 | ERB / HTML views, partials, layouts, escaping | concatenation only | missing | A template form compiled to Pure with HTML escaping by default (the type of raw HTML differs from text), linear output (gap 4), partials as ordinary functions |
-| 4 | JSON rendering (jbuilder, `render json:`) and params parsing | by hand (gap 5); form decoding in the app | partial | Derived `json` encoders from records; JSON and form parsers to records in `lib/`, in the runtime where speed matters |
-| 5 | Sessions, cookies, CSRF, `has_secure_password`, auth | now possible: `entropy`, `now`, `blake3`; bearer tokens in the app | partial | Cookie parse/serialise helpers, several `Set-Cookie` headers, signed cookies (HMAC primitive + secret from config), CSRF tokens, argon2id |
-| 6 | Background jobs (ActiveJob, Sidekiq), cron | none; flows call services but only inside a request | missing | Durable jobs: a job is a record in the db plus a pure step function, run by the server with retries and backoff; scheduled jobs from `now`. Builds on the durable flows in `docs/effects.md` |
-| 7 | Credentials, config, environments | none (gap 10) | missing | `--config` file bound to request fields; per-environment files; secrets never in the db |
+| 3 | ERB / HTML views, partials, layouts, escaping | `framework/html.pure`: sealed `html`, escaping by construction (no raw HTML), partials and layouts as functions, linear joins | done (first cut) | A template form compiled to Pure with HTML escaping by default (the type of raw HTML differs from text), linear output (gap 4), partials as ordinary functions |
+| 4 | JSON rendering (jbuilder, `render json:`) and params parsing | `lib/json.pure` encoder and validating reader; `http.form` | partial (no derived encoders or record decoding) | Derived `json` encoders from records; JSON and form parsers to records in `lib/`, in the runtime where speed matters |
+| 5 | Sessions, cookies, CSRF, `has_secure_password`, auth | `framework/session.pure`: cookies, HMAC-signed cookie sessions (key held by the runtime), masked CSRF tokens checked before routing | partial (argon2id, key rotation, encrypted cookies missing) | Cookie parse/serialise helpers, several `Set-Cookie` headers, signed cookies (HMAC primitive + secret from config), CSRF tokens, argon2id |
+| 6 | Background jobs (ActiveJob, Sidekiq), cron | `--tick FN` runs a transaction on a timer and after commits, with an outbox for contract calls; `lib/jobs.pure`: durable queue in the db (enqueue in the request's transaction, leases, retries with backoff, dead set, recurring jobs, cron-style slots); the feed app sweeps sessions hourly | done (first cut) | Typed job kinds with derived codecs (after typed tables), ticking on every worker, priorities and named queues |
+| 7 | Credentials, config, environments | `--config` files (base + environment) into a typed record, refused when incomplete or misspelt; secrets only as `--key` / `--sign`, never values | done (first cut) | Key rotation; encrypted credentials files if deployments want them in the repo |
 | 8 | Routing (`routes.rb`, resources, path helpers) | by hand: `classify` to a sum type | partial | A route table form that generates the classifier, the route sum and path builders, with an exhaustiveness and auth claim generated per route |
 | 9 | Logging, request IDs, error reporting | server prints nothing per request; handlers cannot log | missing | Structured access log by the runtime (route, status, µs, db commit seq); handlers return log lines as a response field, so they stay pure; trap reports with the request |
-| 10 | Mailers (ActionMailer) | contracts can call an HTTP mail API, but without TLS | partial | TLS client and request signing for contracts; an outbox in the db so a mail is sent iff the transaction commits; mail templates via item 3 |
+| 10 | Mailers (ActionMailer) | `framework/mailer.pure`: mail through a job and the Gmail contract, enqueued in the same transaction, at most once (proved), retried only when certainly not sent; the feed app sends a welcome mail per signup | done (first cut) | HTML and multipart mail via `framework/html.pure`; an SMTP or SES contract; previews |
 | 11 | File uploads and storage (ActiveStorage) | 16 MB bodies; fake S3 over contracts | partial | Multipart parsing; streaming bodies; S3 with SigV4 over TLS; blobs outside the B+tree |
 | 12 | Time zones, dates, i18n | `now` in ms only | missing | Calendar and time-zone library in Pure (tz data as a fixture), date formatting, translation tables as data |
 | 13 | Caching (fragment, low-level, HTTP) | none | missing | ETag/Last-Modified from the db commit sequence; memoised pure functions keyed by Merkle hash and read set (a natural fit for exact read sets) |

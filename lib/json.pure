@@ -1,0 +1,238 @@
+; load: lib/bytes.pure
+; Pure standard library: JSON (RFC 8259).  Load with lib/bytes.pure.
+;
+; Writing.  A `json` value can only be made by the constructors here (its field is sealed: only json.*
+; definitions build or read it), so every `json` is well-formed JSON by construction.  Strings are escaped,
+; including < > & (as \u003c ...), so a JSON value can be embedded in an HTML <script> block; bytes that are not
+; valid UTF-8 make each high byte \ufffd.  Objects are built from `json.fields`, arrays from `json.items`
+; or from an (arr json) with json.list, all in linear time.
+;   (json.obj (json.f+ (json.f "id" (json.int 7)) (json.f "name" (json.str name))))  ->  {"id":7,"name":"..."}
+;
+; Reading.  json.valid is a strict validator (one pass, an int state, nesting depth at most 40).  The readers
+; take the document and an index and answer an index, so a document is never copied or turned into a tree:
+;   (json.field s 0 "user")  index of the value of member "user" of the top-level object, or -1
+;   (json.at s i 3)          index of element 3 of the array at i, or -1
+;   (json.str-at s i) (json.int-at s i dflt) (json.bool-at s i dflt) (json.kind s i) (json.length s i)
+; Readers are total on any input, but only answer meaningfully on a document json.valid accepted: check it
+; once at the edge (http.json-body does).  Duplicate member names: the first one wins.
+
+(rec json (_b bytes))
+(rec json.fields (_b bytes)) ; "name":value,... (the inside of an object)
+(rec json.items (_b bytes))  ; value,... (the inside of an array)
+(rec json.it (p int) (n int))
+
+; ---- writing
+(def json.bytes ((v json)) bytes (. json _b v))
+(def json.null () json (new json "null"))
+(def json.bool (b) json (new json (if b "true" "false")))
+(def json.int (n) json (new json (bytes.format-int n)))
+(def json.w (c ok) ; escaped width of byte c; ok: the whole string is valid UTF-8
+  (if (or (== c 34) (== c 92)) 2 (if (or (or (== c 8) (== c 9)) (or (or (== c 10) (== c 12)) (== c 13))) 2
+  (if (< c 32) 6 (if (or (or (== c 60) (== c 62)) (== c 38)) 6 (if (and (>= c 128) (not ok)) 6 1))))))
+(def json.eb (c ok o) ; byte o of the escape of c
+  (let w (json.w c ok)
+    (if (== w 1) c
+    (if (== o 0) 92
+    (if (== w 2) (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 (if (== c 13) 114 c)))))
+    (if (== o 1) 117 (bytes.hex-digit (band (shr (if (>= c 128) 65533 c) (* 4 (- 5 o))) 15))))))))
+(def json.quote ((s bytes)) bytes ; "s" with escapes
+  (let ok (bytes.utf8-ok s) (let n (len s) (let ws (arr n i (json.w (bget s i 0) ok)) (let pre (bytes.scan-sum ws)
+    (if (== (get pre (- n 1) 0) n) (bytes.cat3 "\"" s "\"")
+      (let st (bytes.lg (+ n 1))
+        (bytes.cat3 "\"" (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.eb (bget s i 0) ok (- k (get pre (- i 1) 0))))) "\""))))))))
+(def json.str ((s bytes)) json (new json (json.quote s)))
+(def json.f ((name bytes) (v json)) json.fields (new json.fields (bytes.cat3 (json.quote name) ":" (. json _b v))))
+(def json.nofields () json.fields (new json.fields ""))
+(def json.sep ((a bytes) (b bytes)) bytes (if (== (len a) 0) b (if (== (len b) 0) a (bytes.cat3 a "," b))))
+(def json.f+ ((a json.fields) (b json.fields)) json.fields (new json.fields (json.sep (. json.fields _b a) (. json.fields _b b))))
+(def json.obj ((f json.fields)) json (new json (bytes.cat3 "{" (. json.fields _b f) "}")))
+(def json.e ((v json)) json.items (new json.items (. json _b v)))
+(def json.noitems () json.items (new json.items ""))
+(def json.e+ ((a json.items) (b json.items)) json.items (new json.items (json.sep (. json.items _b a) (. json.items _b b))))
+(def json.arr ((i json.items)) json (new json (bytes.cat3 "[" (. json.items _b i) "]")))
+(def json.list ((xs (arr json))) json ; [x0,x1,...] in one linear join
+  (let n (len xs)
+    (new json (if (== n 0) "[]" (bytes.join (arr (+ (* 2 n) 1) i
+      (if (== i 0) "[" (if (== i (* 2 n)) "]" (if (band i 1) (. json _b (get xs (shr i 1) (new json "null"))) ",")))))))))
+
+; ---- validating
+; State: -1 invalid, else mode (6 bits) | depth << 6 | aux << 12 | stack << 20 (bit k: level k is an object).
+; Modes: 0 value, 1 value or ], 2 key or }, 3 key, 4 colon, 5 after a value, 6 string, 7 escape, 8 \u digits,
+; 9 literal, 10-17 number (-, 0, int, ., frac, e, e sign, exp).  aux: in strings bit 7 = key, low bits the UTF-8
+; state or the \u digits left; in literals 8 * which (true false null) + position.
+(def json.ws (c) (or (or (== c 32) (== c 10)) (or (== c 13) (== c 9))))
+(def json.mk (m d a k) (bor (bor m (shl d 6)) (bor (shl a 12) (shl k 20))))
+(def json.max-depth () 40)
+(def json.close (d k c) ; ] or } closing the innermost level
+  (if (== d 0) -1 (let top (band (shr k (- d 1)) 1)
+    (if (or (and (== c 93) (== top 0)) (and (== c 125) (== top 1))) (json.mk 5 (- d 1) 0 (bxor k (shl top (- d 1)))) -1))))
+(def json.value-start (d k c)
+  (if (== c 123) (if (>= d (json.max-depth)) -1 (json.mk 2 (+ d 1) 0 (bor k (shl 1 d))))
+  (if (== c 91) (if (>= d (json.max-depth)) -1 (json.mk 1 (+ d 1) 0 k))
+  (if (== c 34) (json.mk 6 d 0 k) (if (== c 45) (json.mk 10 d 0 k) (if (== c 48) (json.mk 11 d 0 k)
+  (if (and (>= c 49) (<= c 57)) (json.mk 12 d 0 k)
+  (if (== c 116) (json.mk 9 d 1 k) (if (== c 102) (json.mk 9 d 9 k) (if (== c 110) (json.mk 9 d 17 k) -1))))))))))
+(def json.after (d k c)
+  (if (json.ws c) (json.mk 5 d 0 k)
+  (if (== c 44) (if (== d 0) -1 (json.mk (if (band (shr k (- d 1)) 1) 3 0) d 0 k))
+  (if (or (== c 93) (== c 125)) (json.close d k c) -1))))
+(def json.str-step (d k a c)
+  (let u (band a 31) (let key (band a 128)
+    (if (and (== u 0) (== c 34)) (json.mk (if key 4 5) d 0 k)
+    (if (and (== u 0) (== c 92)) (json.mk 7 d key k)
+    (if (< c 32) -1 (let v (bytes.utf8-step u c) (if (< v 0) -1 (json.mk 6 d (bor key v) k)))))))))
+(def json.esc-char (c) (or (or (or (== c 34) (== c 92)) (or (== c 47) (== c 98))) (or (or (== c 102) (== c 110)) (or (== c 114) (== c 116)))))
+(def json.lit-step (d k a c)
+  (let id (shr a 3) (let p (band a 7)
+    (if (!= c (bget (if (== id 0) "true" (if (== id 1) "false" "null")) p 0)) -1
+      (if (== (+ p 1) (if (== id 1) 5 4)) (json.mk 5 d 0 k) (json.mk 9 d (+ a 1) k))))))
+(def json.num-step (m d k c)
+  (let dg (and (>= c 48) (<= c 57)) (let e (or (== c 101) (== c 69))
+    (if (== m 10) (if (== c 48) (json.mk 11 d 0 k) (if dg (json.mk 12 d 0 k) -1))
+    (if (== m 11) (if (== c 46) (json.mk 13 d 0 k) (if e (json.mk 15 d 0 k) (json.after d k c)))
+    (if (== m 12) (if dg (json.mk 12 d 0 k) (if (== c 46) (json.mk 13 d 0 k) (if e (json.mk 15 d 0 k) (json.after d k c))))
+    (if (== m 13) (if dg (json.mk 14 d 0 k) -1)
+    (if (== m 14) (if dg (json.mk 14 d 0 k) (if e (json.mk 15 d 0 k) (json.after d k c)))
+    (if (== m 15) (if (or (== c 43) (== c 45)) (json.mk 16 d 0 k) (if dg (json.mk 17 d 0 k) -1))
+    (if (== m 16) (if dg (json.mk 17 d 0 k) -1)
+    (if (== m 17) (if dg (json.mk 17 d 0 k) (json.after d k c)) -1)))))))))))
+(def json.step (st c)
+  (if (< st 0) -1
+  (let m (band st 63) (let d (band (shr st 6) 63) (let a (band (shr st 12) 255) (let k (shr st 20)
+    (if (<= m 1) (if (json.ws c) st (if (and (== m 1) (== c 93)) (json.close d k c) (json.value-start d k c)))
+    (if (== m 2) (if (json.ws c) st (if (== c 34) (json.mk 6 d 128 k) (if (== c 125) (json.close d k c) -1)))
+    (if (== m 3) (if (json.ws c) st (if (== c 34) (json.mk 6 d 128 k) -1))
+    (if (== m 4) (if (json.ws c) st (if (== c 58) (json.mk 0 d 0 k) -1))
+    (if (== m 5) (json.after d k c)
+    (if (== m 6) (json.str-step d k a c)
+    (if (== m 7) (if (== c 117) (json.mk 8 d (bor (band a 128) 4) k) (if (json.esc-char c) (json.mk 6 d (band a 128) k) -1))
+    (if (== m 8) (if (< (bytes.hex-val c) 0) -1 (let n (- (band a 7) 1) (json.mk (if (== n 0) 6 8) d (bor (band a 128) n) k)))
+    (if (== m 9) (json.lit-step d k a c) (json.num-step m d k c))))))))))))))))
+(def json.end-ok (st)
+  (let m (band st 63) (and (and (>= st 0) (== (band (shr st 6) 63) 0)) (or (or (== m 5) (== m 11)) (or (or (== m 12) (== m 14)) (== m 17))))))
+(def json.valid ((s bytes)) (json.end-ok (while i 0 (len s) st 0 (>= st 0) (json.step st (bget s i 0)))))
+
+; ---- reading a valid document by index
+(def json.skip-ws ((s bytes) i) ; first index >= i that is not white space (len s at the end); -1 stays -1
+  (if (< i 0) -1 (let r (while j i (len s) r -1 (< r 0) (if (json.ws (bget s j 0)) -1 j)) (if (< r 0) (len s) r))))
+(def json.str-end ((s bytes) i) ; s[i] is a quote: the index just past the closing one
+  (let r (while k (+ i 1) (len s) a 0 (>= a 0) (let c (bget s k 0) (if (== a 1) 0 (if (== c 92) 1 (if (== c 34) (- -1 (+ k 1)) 0)))))
+    (if (< r 0) (- -1 r) (len s))))
+(def json.box-end ((s bytes) i) ; s[i] is { or [: the index just past its match.  a = 4 * depth + (0 | 1 in a string | 2 after \)
+  (let r (while k i (len s) a 0 (>= a 0)
+           (let c (bget s k 0) (let f (band a 3)
+             (if (== f 2) (- a 1) (if (== f 1) (if (== c 92) (+ a 1) (if (== c 34) (- a 1) a))
+             (if (== c 34) (+ a 1) (if (or (== c 123) (== c 91)) (+ a 4)
+             (if (or (== c 125) (== c 93)) (if (== (shr a 2) 1) (- -1 (+ k 1)) (- a 4)) a))))))))
+    (if (< r 0) (- -1 r) (len s))))
+(def json.scalar-end ((s bytes) i)
+  (let r (while k i (len s) e -1 (< e 0) (let c (bget s k 0) (if (or (json.ws c) (or (== c 44) (or (== c 93) (== c 125)))) k -1)))
+    (if (< r 0) (len s) r)))
+(def json.end ((s bytes) i) ; the index just past the value at (or after white space from) i
+  (let j (json.skip-ws s i) (let c (bget s j 0)
+    (if (< j 0) -1 (if (== c 34) (json.str-end s j) (if (or (== c 123) (== c 91)) (json.box-end s j) (json.scalar-end s j)))))))
+(def json.kind ((s bytes) i) ; 0 nothing, 1 null, 2 bool, 3 number, 4 string, 5 array, 6 object
+  (let c (bget s (json.skip-ws s i) 0)
+    (if (== c 110) 1 (if (or (== c 116) (== c 102)) 2 (if (or (== c 45) (and (>= c 48) (<= c 57))) 3
+    (if (== c 34) 4 (if (== c 91) 5 (if (== c 123) 6 0))))))))
+(def json.key-is ((s bytes) q (name bytes)) ; s[q] is a quote: does the string there decode to name?
+  (let raw (bytes.slice s (+ q 1) (- (json.str-end s q) 1))
+    (if (< (bytes.index-of-byte raw 92) 0) (bytes.eq raw name) (bytes.eq (json.unescape raw) name))))
+(def json.member-step ((s bytes) p (name bytes)) ; p: where a key may start.  >= 0: the next p; -1: absent; <= -2: -2 - the value's index
+  (let q (json.skip-ws s p)
+    (if (!= (bget s q 0) 34) -1
+      (let co (json.skip-ws s (json.str-end s q))
+        (if (!= (bget s co 0) 58) -1
+          (let v (json.skip-ws s (+ co 1))
+            (if (json.key-is s q name) (- -2 v)
+              (let n (json.skip-ws s (json.end s v)) (if (== (bget s n 0) 44) (+ n 1) -1)))))))))
+(def json.field ((s bytes) at (name bytes)) ; the value of member name of the object at at, or -1
+  (let o (json.skip-ws s at)
+    (if (!= (bget s o 0) 123) -1
+      (let r (while t 0 (len s) p (+ o 1) (>= p 0) (json.member-step s p name)) (if (<= r -2) (- -2 r) -1)))))
+(def json.walk ((s bytes) at k) json.it ; step through the array at at: stops at element k or the end (p = -1)
+  (let o (json.skip-ws s at) (let f (json.skip-ws s (+ o 1))
+    (while t 0 (len s) it (new json.it (if (or (!= (bget s o 0) 91) (== (bget s f 0) 93)) -1 f) 0) (and (>= (. json.it p it) 0) (< (. json.it n it) k))
+      (let n (json.skip-ws s (json.end s (. json.it p it)))
+        (new json.it (if (== (bget s n 0) 44) (json.skip-ws s (+ n 1)) -1) (+ (. json.it n it) 1)))))))
+(def json.at ((s bytes) at k) ; element k of the array at at, or -1
+  (if (or (< k 0) (< at 0)) -1 (let it (json.walk s at k) (if (== (. json.it n it) k) (. json.it p it) -1))))
+(def json.length ((s bytes) at) ; elements of the array at at (0 if it is not an array)
+  (if (< at 0) 0 (let it (json.walk s at (len s)) (if (< (. json.it p it) 0) (. json.it n it) (+ (. json.it n it) 1)))))
+(def json.int-at ((s bytes) i dflt) ; an integer in canonical form that fits 64 bits, else dflt
+  (if (< i 0) dflt (let j (json.skip-ws s i) (let t (bytes.slice s j (json.scalar-end s j)) (let v (bytes.parse-int t)
+    (if (and (bytes.is-int t) (bytes.eq (bytes.format-int v) t)) v dflt))))))
+(def json.bool-at ((s bytes) i dflt) (let c (bget s (json.skip-ws s i) 0) (if (== c 116) 1 (if (== c 102) 0 dflt))))
+(def json.str-at ((s bytes) i) bytes ; the decoded string at i, "" if there is none
+  (let j (json.skip-ws s i)
+    (if (or (< j 0) (!= (bget s j 0) 34)) ""
+      (let raw (bytes.slice s (+ j 1) (- (json.str-end s j) 1)) (if (< (bytes.index-of-byte raw 92) 0) raw (json.unescape raw))))))
+(def json.get-str ((s bytes) (name bytes)) bytes (json.str-at s (json.field s 0 name)))       ; member of the top-level object
+(def json.get-int ((s bytes) (name bytes) dflt) (json.int-at s (json.field s 0 name) dflt))
+
+; ---- unescaping a string's contents, linear: widths, prefix sums, a binary search per output byte.  A
+; backslash starts an escape iff an even run of backslashes precedes it (nb: the last non-backslash so far).
+(def json.esc-at ((r bytes) (nb (arr int)) i)
+  (and (and (>= i 0) (== (bget r i 0) 92)) (== 0 (band (- (- i 1) (get nb (- i 1) -1)) 1))))
+(def json.u-at ((r bytes) (nb (arr int)) i) (and (json.esc-at r nb i) (== (bget r (+ i 1) 0) 117)))
+(def json.hex4 ((r bytes) i) (for t 0 4 v 0 (bor (shl v 4) (max 0 (bytes.hex-val (bget r (+ i t) 0))))))
+(def json.cp-at ((r bytes) (nb (arr int)) i) ; the code point of the \u escape at i; -1: the low half of a pair (emits nothing)
+  (let h (json.hex4 r (+ i 2))
+    (if (and (>= h 55296) (<= h 56319))
+      (let lo (json.hex4 r (+ i 8)) (if (and (json.u-at r nb (+ i 6)) (and (>= lo 56320) (<= lo 57343))) (+ 65536 (+ (shl (- h 55296) 10) (- lo 56320))) 65533))
+    (if (and (>= h 56320) (<= h 57343))
+      (let hi (json.hex4 r (- i 4)) (if (and (json.u-at r nb (- i 6)) (and (>= hi 55296) (<= hi 56319))) -1 65533))
+      h))))
+(def json.u8-len (cp) (if (< cp 0) 0 (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4)))))
+(def json.u8-byte (cp o)
+  (let n (json.u8-len cp) (let sh (* 6 (- (- n 1) o)) (let lead (if (== n 2) 192 (if (== n 3) 224 240))
+    (if (== n 1) cp (if (== o 0) (bor lead (shr cp sh)) (bor 128 (band (shr cp sh) 63))))))))
+(def json.uw ((r bytes) (nb (arr int)) i)
+  (if (or (json.esc-at r nb (- i 1)) (or (or (json.u-at r nb (- i 2)) (json.u-at r nb (- i 3))) (or (json.u-at r nb (- i 4)) (json.u-at r nb (- i 5))))) 0
+    (if (json.u-at r nb i) (json.u8-len (json.cp-at r nb i)) 1)))
+(def json.ub ((r bytes) (nb (arr int)) i o)
+  (if (json.u-at r nb i) (json.u8-byte (json.cp-at r nb i) o)
+    (if (json.esc-at r nb i) (let c (bget r (+ i 1) 0) (if (== c 98) 8 (if (== c 102) 12 (if (== c 110) 10 (if (== c 114) 13 (if (== c 116) 9 c))))))
+      (bget r i 0))))
+(def json.unescape ((r bytes)) bytes
+  (let n (len r) (let nb (bytes.scan-max (arr n i (if (== (bget r i 0) 92) -1 i)))
+    (let pre (bytes.scan-sum (arr n i (json.uw r nb i))) (let st (bytes.lg (+ n 1))
+      (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.ub r nb i (- k (get pre (- i 1) 0))))))))))
+
+; ---- tests
+(test json-write (bytes.eq (json.bytes (json.obj (json.f+ (json.f+ (json.f "id" (json.int -7)) (json.nofields))
+    (json.f+ (json.f "name" (json.str "a\"b\\c\n<\x01")) (json.f "xs" (json.arr (json.e+ (json.e (json.bool 1)) (json.e+ (json.noitems) (json.e (json.null))))))))))
+  "{\"id\":-7,\"name\":\"a\\\"b\\\\c\\n\\u003c\\u0001\",\"xs\":[true,null]}"))
+(test json-list (and (bytes.eq (json.bytes (json.list (arr 3 i (json.int i)))) "[0,1,2]") (bytes.eq (json.bytes (json.list (arr 0 i (json.null)))) "[]")))
+(test json-utf8 (and (bytes.eq (json.quote "caf\xc3\xa9") "\"caf\xc3\xa9\"") (bytes.eq (json.quote "a\xffb") "\"a\\ufffdb\"")))
+(test json-valid-yes (and (and (and (json.valid "{}") (json.valid " [1, -0.5e+3, \"x\\u00e9\\n\", true, false, null, {\"a\": []}] "))
+  (and (json.valid "0") (json.valid "\"\""))) (and (json.valid "{\"a\":{\"b\":[[[]]]}}") (json.valid "-12.25E-1"))))
+(test json-valid-no (and (and (and (not (json.valid "")) (not (json.valid "{"))) (and (not (json.valid "[1,]")) (not (json.valid "{\"a\" 1}"))))
+  (and (and (and (not (json.valid "01")) (not (json.valid "1."))) (and (not (json.valid "tru")) (not (json.valid "truex"))))
+    (and (and (not (json.valid "\"a\nb\"")) (not (json.valid "\"\\x\""))) (and (not (json.valid "[1 2]")) (and (not (json.valid "{\"a\":1}}")) (not (json.valid "\"\xc3\""))))))))
+(test json-depth (and (json.valid (bytes.cat3 (bytes 40 i 91) "" (bytes 40 i 93))) (not (json.valid (bytes.cat3 (bytes 41 i 91) "" (bytes 41 i 93))))))
+(test json-mismatched (and (not (json.valid "[}")) (not (json.valid "{\"a\":[1}]"))))
+(def json-doc () bytes " {\"id\": 12, \"name\": \"ada \\\"l\\\"\", \"tags\": [\"x\", {\"k\": [1, \"]\"]}, -3], \"ok\": true, \"n\\u0061me2\": \"\\ud83d\\ude00\"} ")
+(test json-read (let s (json-doc) (and (and (and (json.valid s) (== (json.get-int s "id" 0) 12)) (and (bytes.eq (json.get-str s "name") "ada \"l\"") (== (json.bool-at s (json.field s 0 "ok") 0) 1)))
+  (and (and (== (json.length s (json.field s 0 "tags")) 3) (== (json.int-at s (json.at s (json.field s 0 "tags") 2) 0) -3))
+    (and (and (bytes.eq (json.get-str s "name2") "\xf0\x9f\x98\x80") (== (json.field s 0 "missing") -1)) (and (== (json.kind s (json.at s (json.field s 0 "tags") 1)) 6) (== (json.at s (json.field s 0 "tags") 3) -1)))))))
+(test json-read-missing (and (and (== (json.get-int "5" "x" 9) 9) (bytes.eq (json.get-str "[\"a\"]" "x") "")) (and (== (json.length "[]" 0) 0) (== (json.int-at "99999999999999999999" 0 -1) -1))))
+(test json-unescape (and (and (bytes.eq (json.unescape "a\\\\nb") "a\\nb") (bytes.eq (json.unescape "\\\\\\n\\t\\/") "\\\n\t/"))
+  (and (bytes.eq (json.unescape "\\u00e9\\u20ac\\ud800x") "\xc3\xa9\xe2\x82\xac\xef\xbf\xbdx") (bytes.eq (json.unescape "\\ude00") "\xef\xbf\xbd"))))
+; every byte, and every pair of bytes, survives quote -> validate -> read back
+(def json-rt ((s bytes)) (let q (json.quote s) (and (json.valid q) (bytes.eq (json.str-at q 0) (if (bytes.utf8-ok s) s (bytes (len s) i (if (>= (bget s i 0) 128) 0 (bget s i 0))))))))
+(def json-rt-ascii ((s bytes)) (let q (json.quote s) (and (json.valid q) (bytes.eq (json.str-at q 0) s))))
+(test json-roundtrip-bytes (== 0 (for c 0 128 bad 0 (bor bad (not (json-rt-ascii (bytes 1 i c)))))))
+(test json-roundtrip-pairs (== 0 (for x 0 16384 bad 0 (bor bad (not (json-rt-ascii (bytes 3 i (if (== i 1) 34 (if (== i 0) (shr x 7) (band x 127))))))))))
+(test json-high-bytes-valid (== 0 (for c 128 256 bad 0 (bor bad (not (json.valid (json.quote (bytes 2 i (+ c i)))))))))
+
+; ---- proofs
+; The escape of every byte is valid inside a JSON string (with ok = 1, bytes >= 128 pass through: they are valid
+; when the whole string is, which json-high-bytes-valid and json-utf8 check).
+(prove json-escape-valid (c ok) (or (or (< c 0) (> c 255)) (or (and ok (>= c 128))
+  (json.valid (bytes.cat3 "\"" (bytes (json.w c ok) o (json.eb c ok o)) "\"")))))
+(prove json-escape-no-raw-specials (c ok o) (or (or (or (< c 0) (> c 255)) (or (< o 0) (>= o (json.w c ok))))
+  (let b (json.eb c ok o) (and (and (!= b 60) (!= b 62)) (and (!= b 38) (>= b 32))))))
+(prove json-escape-quote-escaped (c ok o) (or (or (< o 0) (>= o (json.w c ok))) (or (!= (json.eb c ok o) 34) (== o 1))))
+(prove json-close-pops (d k) (or (or (or (< d 1) (> d 40)) (or (< k 0) (>= k (shl 1 40)))) (let s (json.close d (bor k (shl 1 (- d 1))) 125) (and (>= s 0) (== (band (shr s 6) 63) (- d 1))))))
+(prove wrong-json-escape-keeps-high (c) (or (< c 128) (== (json.w c 0) 1)))
