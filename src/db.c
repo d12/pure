@@ -237,7 +237,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_MAC, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -258,6 +258,27 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
+/* (mac name msg): HMAC-SHA256 of msg under the key the runtime holds for name.  The key never becomes a
+ * value: no primitive returns it, so no response, log or database can carry it (docs/architecture.md).
+ * pure serve loads keys with --key NAME=FILE and traps on a name it has no key for; every other command
+ * (test, run, prove's confirmations) uses a fixed public key derived from the name, so tests stay pure
+ * functions of the code and a production key is never needed, or usable, outside the server. */
+static struct { char name[64]; u8 key[64]; int n; } mac_keys[16]; static int mac_nkeys, mac_serving;
+static void mac_add_key(const char *spec) {
+    const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || mac_nkeys >= 16) die("--key NAME=FILE (at most 16 keys, names under 64 bytes)");
+    FILE *f = fopen(eq + 1, "rb"); if (!f) die("--key: cannot open %s", eq + 1);
+    u8 b[4096]; size_t n = fread(b, 1, sizeof b, f); fclose(f); if (n < 32) die("--key %.*s: the key file must hold at least 32 bytes (head -c 64 /dev/urandom > FILE)", (int)(eq - spec), spec);
+    memcpy(mac_keys[mac_nkeys].name, spec, eq - spec); if (n > 64) sha256(b, n, mac_keys[mac_nkeys].key), n = 32; else memcpy(mac_keys[mac_nkeys].key, b, n);
+    mac_keys[mac_nkeys++].n = (int)n; memset(b, 0, sizeof b);
+}
+static i64 mac_prim(i64 nm, i64 m) {
+    u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32;
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; u8 tk[32]; const u8 *k = 0; int kn = 0;
+    for (int i = 0; i < mac_nkeys; i++) if ((i64)strlen(mac_keys[i].name) == nn && !memcmp(mac_keys[i].name, ns, nn)) { k = mac_keys[i].key; kn = mac_keys[i].n; }
+    if (!k) { if (mac_serving) { fprintf(stderr, "pure serve: (mac \"%.*s\" ...) has no key: pass --key %.*s=FILE\n", (int)nn, ns, (int)nn, ns); __builtin_trap(); } Sha256 s; sha256_init(&s); sha256_up(&s, "pure test key ", 14); sha256_up(&s, ns, nn); sha256_fin(&s, tk); k = tk; kn = 32; }
+    hmac256(k, kn, (u8 *)m + 8, *(i64 *)m, (u8 *)p + 8); return p;
+}
+static i64 mact_prim(i64 nm, i64 m) { DB_MARK(DB_MAC); return mac_prim(nm, m); }
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
@@ -297,6 +318,7 @@ static void db_init(void) {
         [DB_RANK] = { "db-rank", db_rank, dbt_rank, 2, { T_DB, T_BYTES }, T_INT },
         [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
         [DB_B3] = { "blake3", b3_prim, b3t_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_MAC] = { "mac", mac_prim, mact_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
