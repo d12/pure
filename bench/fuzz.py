@@ -39,6 +39,17 @@ class G:
             i = s.fresh(); return "(bget (bytes (band %s 15) %s %s) %s %s)" % (s.e(env, d - 1, fns), i, s.e(env + [i], d - 1, fns), s.e(env, d - 1, fns), s.e(env, d - 1, fns))
         if k < 0.95: return '(bget "%s" %s %s)' % (r.choice(["", "a", "hello", "Zz9"]), s.e(env, d - 1, fns), s.e(env, d - 1, fns))
         if k < 0.97: return "(len (arr (band %s 7) %s 0))" % (s.e(env, d - 1, fns), s.fresh())
+        if k < 0.975 and env: # a range test on one local: one unsigned compare
+            v = r.choice(env); c = "(and (%s %s %s) (%s %s %s))" % (r.choice([">=", ">"]), v, s.lit(), r.choice(["<=", "<"]), v, s.lit())
+            return r.choice(["(if %s %s %s)" % (c, s.e(env, d - 1, fns), s.e(env, d - 1, fns)), c, "(+ (%s 1 0) 0)" % ("if " + c)])
+        if k < 0.985: # a counted loop over a block: unchecked reads, and products of the counter
+            a, i, c, w = s.fresh(), s.fresh(), s.fresh(), s.fresh(); byte = r.random() < 0.5
+            blk = "(%s (band %s 15) %s %s)" % ("bytes" if byte else "arr", s.e(env, d - 1, fns), w, s.e(env + [w], d - 1, fns))
+            rd = "(%s %s %s %s)" % ("bget" if byte else "get", a, r.choice([i, i, "(+ %s 1)" % i]), s.e(env, 1, fns))
+            mul = "(* %s %s)" % ((i, r.choice(env + [s.lit()]) if env else s.lit()) if r.random() < 0.5 else (r.choice(env + [s.lit()]) if env else s.lit(), i))
+            body = "(+ %s (bxor %s %s))" % (c, rd, mul)
+            if r.random() < 0.3: body = "(+ %s (get (arr (len %s) %s (+ %s %s)) %s 0))" % (body, a, w, w, mul, i)
+            return "(let %s %s (for %s %s (len %s) %s %s %s))" % (a, blk, i, r.choice(["0", "0", "1", "-1"]), a, c, s.e(env, 1, fns), body)
         return "(. pt %s (new pt %s %s))" % (r.choice("xy"), s.e(env, d - 1, fns), s.e(env, d - 1, fns))
 
 def prog(seed, deep):

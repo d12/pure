@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
         double t0 = now(); rp = p; rend = nl; Def *d = parse_def(readx());
         double t1 = now(); if (!put_def(d, 1)) die("edit rejected: %s", err);
         double t2 = now(); memset(seen, 0, nsym); remerkle(d->sym, seen);
-        double t3 = now(); compile_def(d, 0); compile_def(d, 1);
+        double t3 = now(); compile_def(d, 0); compile_def(d, 1); reinline(d->sym);
         double t4 = now(); int k = 0; int s = d->sym;
         for (int i = 0; rtest && i < nrtest[s]; i++) if (stale(&tests[rtest[s][i]])) sel[k++] = rtest[s][i];
         double t5 = now(); for (int i = 0; i < k; i++) run_test(sel[i]);

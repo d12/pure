@@ -86,7 +86,7 @@ The guarantees depend on these. A change that weakens one must say so explicitly
 - **Tests are pure functions of the code they execute.** No globals, I/O, load-time code or dynamic dispatch. Calls resolve statically by name. Anything that breaks this breaks exact test selection.
 - **Every program terminates.** No recursion; loops have explicit bounds.
 - **Total, hardware-defined semantics.** Arithmetic is ARM64's: wrapping 64-bit, `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, shift amounts mod 64. Every primitive is defined on every input, and the SMT encoding must match the generated machine code exactly.
-- **Codegen of a definition depends only on its own body.** Calls go through the slot table, so an edit recompiles one definition and relinking is one pointer store.
+- **Codegen of a definition depends only on its own body**, except that production code inlines small callees: then it depends on its body and the inlined bodies, all named in its `code_key`, and an edit marks the inlining callers for rebuild (`reinline`/`prod_sync`, see `docs/design.md`, Inlining). Traced code (what tests run) never inlines. Calls go through the slot table, so an edit recompiles one definition in the edit loop and relinking is one pointer store.
 - **Content addressing.** Definitions are identified by Merkle hash; code and proofs are cached under it.
 - **Edits are atomic.** A rejected edit leaves the definition store untouched and well-formed.
 - **Selection is sound.** Any optimisation to test selection (e.g. proof-driven early cutoff) must be checked against a full rerun before it is trusted.
