@@ -22,3 +22,6 @@
 (prove penalty-bounded (a) (and (>= (penalty a) 0) (<= (penalty a) 50)))
 (prove points-rewrite (g a) (== (base-points g) (+ (* g 100) 100)))
 (prove wrong-claim (x) (> (+ x 1) x))
+; constants outside int32 take the register path on x86-64 (it once wrote the result to the wrong register)
+(def wide-ops (x) (bxor (+ (band x 9223372036854775807) 4294967296) (bor (- x 4294967296) 8589934592)))
+(test wide-immediates (== (wide-ops -8) 9223372028264841216))

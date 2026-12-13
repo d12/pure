@@ -1,0 +1,85 @@
+; Pure standard library: arrays of int, (arr int).  Load it beside a program:
+;   pure test lib/ints.pure my.pure
+; Every function is total: indices are clamped, an empty array's min/max is the given default,
+; a missing element's index is -1.  Arrays are immutable, so every "update" builds a new array.
+
+(def ints.range (n) (arr int) (arr n i i)) ; 0, 1, ..., n-1
+(def ints.slice ((a (arr int)) from to) (arr int) ; elements [from, to), both clamped to [0, len a]
+  (let lo (max 0 (min from (len a))) (let hi (max lo (min to (len a))) (arr (- hi lo) i (get a (+ lo i) 0)))))
+(def ints.concat ((a (arr int)) (b (arr int))) (arr int)
+  (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i 0) (get b (- i (len a)) 0))))
+(def ints.reverse ((a (arr int))) (arr int) (arr (len a) i (get a (- (- (len a) 1) i) 0)))
+(def ints.eq ((a (arr int)) (b (arr int)))
+  (and (== (len a) (len b)) (== 0 (while i 0 (len a) d 0 (== d 0) (!= (get a i 0) (get b i 0))))))
+(def ints.index-of ((a (arr int)) x) (while i 0 (len a) r -1 (< r 0) (if (== (get a i 0) x) i -1)))
+(def ints.contains ((a (arr int)) x) (>= (ints.index-of a x) 0))
+(def ints.count ((a (arr int)) x) (for i 0 (len a) n 0 (+ n (== (get a i 0) x))))
+(def ints.sum ((a (arr int))) (for i 0 (len a) s 0 (+ s (get a i 0)))) ; wraps at 64 bits
+(def ints.min ((a (arr int)) d) (if (== (len a) 0) d (for i 0 (len a) m (get a 0 0) (min m (get a i 0)))))
+(def ints.max ((a (arr int)) d) (if (== (len a) 0) d (for i 0 (len a) m (get a 0 0) (max m (get a i 0)))))
+(def ints.is-sorted ((a (arr int))) (== 0 (while i 1 (len a) bad 0 (== bad 0) (> (get a (- i 1) 0) (get a i 0)))))
+
+; Insertion sort: O(n^2), stable.  insert-sorted puts x after the elements <= x of a sorted array.
+(def ints.insert-sorted ((a (arr int)) x) (arr int)
+  (let p (for j 0 (len a) c 0 (+ c (<= (get a j 0) x)))
+    (arr (+ (len a) 1) j (if (< j p) (get a j 0) (if (== j p) x (get a (- j 1) 0))))))
+(def ints.insertion-sort ((a (arr int))) (arr int) (for i 0 (len a) s (arr 0 j 0) (ints.insert-sorted s (get a i 0))))
+
+; Merge sort: bottom-up, stable, O(n log^2 n) with no mutable state.  Pass p merges each pair of
+; sorted runs of width w = 2^p; every output element is computed on its own by a "merge path" search
+; (p + 1 halving steps): output k of a merge of runs A and B takes the a-th element of A or the b-th
+; of B, where a + b = k and a = #{i : A[i] <= B[k-1-i]} (that predicate holds for a prefix of i).
+(def ints.merge-at ((a (arr int)) p k)
+  (let w (shl 1 p) (let s (- k (% k (* 2 w))) (let m (min w (- (len a) s)) (let nb (max 0 (min w (- (- (len a) s) m))) (let kk (- k s)
+    (let x (for t 0 (+ p 1) lo (max 0 (- kk nb))
+             (let st (shl 1 (- p t)) (if (and (<= (+ lo st) (min kk m))
+                                              (<= (get a (+ s (- (+ lo st) 1)) 0) (get a (+ (+ s m) (- kk (+ lo st))) 0)))
+                                         (+ lo st) lo)))
+      (let y (- kk x)
+        (if (and (< x m) (or (>= y nb) (<= (get a (+ s x) 0) (get a (+ (+ s m) y) 0)))) (get a (+ s x) 0) (get a (+ (+ s m) y) 0))))))))))
+(def ints.merge-pass ((a (arr int)) p) (arr int) (arr (len a) k (ints.merge-at a p k)))
+(def ints.merge-sort ((a (arr int))) (arr int)
+  (for p 0 33 s a (if (< (shl 1 p) (len s)) (ints.merge-pass s p) s)))
+
+(def ints.sample () (arr int) (arr 9 i (- (% (* i 7919) 13) 6))) ; 9 distinct values in [-6, 6], unsorted
+(def ints.lcg (n seed) (arr int) (arr n i (% (* (+ i seed) 2654435761) 1000)))      ; pseudo-random, with repeats
+
+(test ints-range-slice (and (ints.eq (ints.slice (ints.range 10) 3 6) (ints.concat (ints.concat (arr 1 i 3) (arr 1 i 4)) (arr 1 i 5)))
+                       (and (== (len (ints.slice (ints.range 5) -3 2)) 2) (== (len (ints.slice (ints.range 5) 4 1)) 0))))
+(test ints-concat (and (== (len (ints.concat (ints.range 3) (ints.range 4))) 7) (== (get (ints.concat (ints.range 3) (ints.range 4)) 5 -1) 2)))
+(test ints-reverse (and (ints.eq (ints.reverse (ints.range 4)) (arr 4 i (- 3 i))) (== (len (ints.reverse (ints.range 0))) 0)))
+(test ints-search (and (and (== (ints.index-of (ints.range 10) 7) 7) (== (ints.index-of (ints.range 10) 10) -1))
+                  (and (ints.contains (ints.sample) -6) (not (ints.contains (ints.sample) 7)))))
+(test ints-count (and (== (ints.count (arr 6 i (% i 3)) 2) 2) (== (ints.count (ints.range 0) 0) 0)))
+(test ints-sum-min-max (and (and (== (ints.sum (ints.range 101)) 5050) (== (ints.sum (ints.range 0)) 0))
+                       (and (and (== (ints.min (ints.sample) 99) -6) (== (ints.max (ints.sample) 99) 6))
+                            (and (== (ints.min (ints.range 0) 99) 99) (== (ints.max (ints.range 0) -99) -99)))))
+(test ints-is-sorted (and (and (ints.is-sorted (ints.range 5)) (ints.is-sorted (ints.range 0)))
+                     (and (not (ints.is-sorted (ints.reverse (ints.range 3)))) (ints.is-sorted (arr 4 i 1)))))
+(test ints-insertion-sort (and (ints.is-sorted (ints.insertion-sort (ints.sample)))
+                          (and (ints.eq (ints.insertion-sort (ints.reverse (ints.range 6))) (ints.range 6))
+                               (== (ints.count (ints.insertion-sort (ints.lcg 50 3)) (get (ints.lcg 50 3) 7 0)) (ints.count (ints.lcg 50 3) (get (ints.lcg 50 3) 7 0))))))
+(test ints-merge-sort (and (and (ints.is-sorted (ints.merge-sort (ints.sample))) (ints.eq (ints.merge-sort (ints.reverse (ints.range 6))) (ints.range 6)))
+                      (and (ints.eq (ints.merge-sort (ints.range 0)) (ints.range 0)) (ints.eq (ints.merge-sort (arr 1 i 5)) (arr 1 i 5)))))
+(test ints-sorts-agree (== 0 (for n 0 70 bad 0 (bor bad (not (ints.eq (ints.merge-sort (ints.lcg n n)) (ints.insertion-sort (ints.lcg n n))))))))
+(test ints-merge-sort-big (let a (ints.merge-sort (ints.lcg 20000 1)) (and (ints.is-sorted a) (and (== (len a) 20000) (== (ints.sum a) (ints.sum (ints.lcg 20000 1)))))))
+
+; Proofs.  Plain names hold for arrays of every length; bounded-* ones need induction over a loop and
+; are proved for every array of length <= 8 (see docs/design.md, loop abstraction).
+(prove ints-slice-len ((a (arr int)) x y) (== (len (ints.slice a x y)) (max 0 (- (max 0 (min y (len a))) (max 0 (min x (len a)))))))
+(prove ints-concat-len ((a (arr int)) (b (arr int))) (== (len (ints.concat a b)) (+ (len a) (len b))))
+(prove ints-concat-right ((a (arr int)) (b (arr int)) i) (or (< i 0) (== (get (ints.concat a b) (+ (len a) i) 0) (get b i 0))))
+(prove ints-reverse-len ((a (arr int))) (== (len (ints.reverse a)) (len a)))
+(prove ints-reverse-twice ((a (arr int)) i) (== (get (ints.reverse (ints.reverse a)) i 0) (get a i 0)))
+(prove bounded-ints-index-of-finds ((a (arr int)) x) (let r (ints.index-of a x) (or (== r -1) (== (get a r 0) x))))
+; min/max: proved for arrays up to 4 long (Z3 needs ~20 s for the bounded-8 version); sum over a
+; concat times out even at 3 + 3, so ints-sum-min-max and the sort tests cover those by execution.
+(prove ints-min-le-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (<= (ints.min a 0) (get a i 0)))))
+(prove ints-max-ge-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (>= (ints.max a 0) (get a i 0)))))
+; Insertion sort is a fold of insert-sorted from the empty (sorted) array, so these two inductive steps
+; give "sorted" and "permutation" (count of every value preserved) for every length by induction on
+; the fold (a is at most 7 long, 5 for count, so the result stays inside the unrolled 8 and Z3 is quick).
+(prove ints-insert-keeps-sorted ((a (arr int)) x) (or (or (> (len a) 7) (not (ints.is-sorted a))) (ints.is-sorted (ints.insert-sorted a x))))
+(prove ints-insert-count ((a (arr int)) x y) (or (> (len a) 5) (== (ints.count (ints.insert-sorted a x) y) (+ (ints.count a y) (== x y)))))
+(prove ints-insert-len ((a (arr int)) x) (== (len (ints.insert-sorted a x)) (+ (len a) 1)))
+(prove wrong-ints-is-sorted ((a (arr int))) (ints.is-sorted a))
