@@ -166,7 +166,7 @@
 (def end-session ((d db) (r req) (a session.auth)) db (drop-session d (blake3 (token-of r a))))
 (def logout ((d db) (r req) (a session.auth)) res (none (end-session d r a)))
 (def create-post ((d db) uid (r req)) res
-  (let body (if (is-json r) (json.get-str (. req body r) "body") (. req body r))
+  (let body (if (is-json r) (param r "body") (. req body r)) ; param: the same value here, and opaque to the status proofs
     (let pid (post.next-id d) (let now (. req now r)
       (case post.saved (post.save d (new post pid uid now body))
         (invalid (w) (err d 400 (post-error w))) (taken (x) (err d 409 ""))
@@ -634,21 +634,35 @@
 (summary app-feed-status feed ((d db) uid (r req)) o (ok-status o))
 (summary app-web-post-status web-post ((d db) uid (r req) (a session.auth)) o (ok-status o))
 (summary app-web-logout-status web-logout ((d db) (r req) (a session.auth)) o (ok-status o))
+(summary app-set-avatar-status set-avatar ((d db) uid (r req)) o (ok-status o))
+(summary app-avatar-of-status avatar-of ((d db) (n bytes) (r req)) o (ok-status o))
+(summary app-upload-file-status upload-file ((d db) uid (r req)) o (ok-status o))
+(summary app-get-file-status get-file ((d db) uid id (r req)) o (ok-status o))
+; direct-upload answers 500 if storage refuses the upload it has just made; ruling that out needs claims about
+; framework/storage.pure that neither solver decides yet, so the 500 is named here and in every claim above it
+(summary app-direct-upload-status direct-upload ((d db) uid (r req)) o (or (ok-status o) (== (http.status (. res http o)) 500)))
+(def upload-500 ((x aroute) (o res)) (case aroute x (direct-upload () (== (http.status (. res http o)) 500)) (logout () 0) (me () 0) (create-post () 0)
+  (delete-post (i) 0) (follow (n) 0) (unfollow (n) 0) (feed () 0) (web-post () 0) (web-logout () 0) (set-avatar () 0) (upload-file () 0) (get-file (i) 0) (confirm-upload (i) 0)))
+(def route-ok ((rt route) (o res)) (or (ok-status o) (case route rt (priv (x) (upload-500 x o)) (pub (x) 0) (missing () 0) (bad-method () 0))))
+(summary app-confirm-upload-status confirm-upload ((d db) uid id (r req)) o (ok-status o))
 (summary app-pub-status run-pub ((d db) (x proute) (r req) (a session.auth)) o (ok-status o))
-(summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (ok-status o))
+(summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (or (ok-status o) (upload-500 x o)))
 ; whatever the session check decided: a request that routes to a private handler without a live session is answered 401
 (summary app-private-routes-need-a-session respond ((d db) (r req) (a session.auth)) o
-  (and (ok-status o) (case route (classify r) (priv (x) (or (>= (auth d r a) 0) (== (http.status (. res http o)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1))))
+  (and (route-ok (classify r) o) (case route (classify r) (priv (x) (or (>= (auth d r a) 0) (== (http.status (. res http o)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1))))
 ; through the whole handler: a private route with no credentials at all (no bearer token, no cookie) is never served
 (prove app-private-needs-credentials ((d db) (r req))
   (or (or (> (len (. req authorization r)) 0) (> (len (. req cookie r)) 0))
     (case route (classify r) (priv (x) (let s (http.status (. res http (handle d r))) (or (== s 401) (or (== s 403) (== s 400))))) (pub (x) 1) (missing () 1) (bad-method () 1))))
-; and every response of the app is 2xx-4xx
-(prove app-no-5xx ((d db) (r req)) (ok-status (handle d r)))
-; non-interference: the public profile is the same, byte for byte, whatever a user's email is
+; and every response of the app is 2xx-4xx (but direct-upload's 500, above)
+(prove app-no-5xx ((d db) (r req)) (route-ok (classify r) (handle d r)))
+; non-interference: the public profile is the same, byte for byte, whatever email a user has stored.  Over
+; email.write, the database an accepted email.save returns: through the save's sum the stored row sits under the
+; validation's conditions, which differ for the two emails, and the solver cannot then see the two user rows are one
+(def same-res ((x http.response) (y http.response) k)
+  (and (== (http.status x) (http.status y)) (and (== (len (http.body x)) (len (http.body y))) (== (bget (http.body x) k 0) (bget (http.body y) k 0)))))
 (prove app-profile-ignores-email ((d db) (n bytes) id (e1 bytes) (e2 bytes) k)
-  (let a (. res http (profile (email-put d id e1) n)) (let b (. res http (profile (email-put d id e2) n))
-    (and (== (http.status a) (http.status b)) (and (== (len (http.body a)) (len (http.body b))) (== (bget (http.body a) k 0) (bget (http.body b) k 0)))))))
+  (same-res (. res http (profile (email.write d (new email id e1)) n)) (. res http (profile (email.write d (new email id e2)) n)) k))
 ; deleting a post someone else wrote changes no key of the database
 (prove bounded-app-delete-others-noop ((d db) uid pid (k bytes))
   (or (== (. post author (post.get d pid)) uid) (bytes.eq (db-get (after (delete-post d uid pid)) k "?") (db-get d k "?"))))

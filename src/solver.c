@@ -76,7 +76,7 @@ static int sv_traw(int op, int w, int a, int b, int c, u64 v) {
     u64 i = sv_th(op, w, a, b, c, v) & (sv_thtcap - 1);
     for (; sv_tht[i]; i = (i + 1) & (sv_thtcap - 1)) { SvTm *t = &sv_tm[sv_tht[i] - 1]; if (t->op == op && t->w == w && t->a[0] == a && t->a[1] == b && t->a[2] == c && t->v == v) return sv_tht[i] - 1; }
     if (sv_ntm >= sv_tmlim) { sv_tmlim = 0x7fffffff; sv_fail("own solver: term limit"); }
-    if (sv_ntm == sv_captm) { sv_captm = sv_captm ? 2 * sv_captm : 1 << 14; sv_tm = realloc(sv_tm, sv_captm * sizeof(SvTm)); }
+    if (sv_ntm == sv_captm) { int nc = sv_captm ? 2 * sv_captm : 1 << 14; SvTm *n = realloc(sv_tm, nc * sizeof(SvTm)); if (!n) { sv_tmlim = 0x7fffffff; sv_fail("own solver: out of memory for terms"); } sv_tm = n; sv_captm = nc; }
     SvTm *t = &sv_tm[sv_ntm]; t->op = op; t->w = w; t->a[0] = a; t->a[1] = b; t->a[2] = c; t->v = v;
     t->par = op == O_PARAM || (op > O_PARAM && ((a >= 0 && sv_tm[a].par) || (b >= 0 && sv_tm[b].par) || (c >= 0 && sv_tm[c].par)));
     sv_tmeta(sv_ntm); sv_tht[i] = sv_ntm + 1; return sv_ntm++;
