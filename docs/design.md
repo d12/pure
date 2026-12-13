@@ -7,7 +7,7 @@ Where things now live:
 | Path | What it is |
 |---|---|
 | `docs/PROMPTS.md` | The user's prompts, verbatim |
-| `src/pure.c` | The native prototype in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge |
+| `src/*.c` | The native prototype in C: a unity build rooted at `src/pure.c` (see AGENTS.md for the per-file map) |
 | `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`), included by `pure.c` |
 | `examples/basics.pure` | Example program with tests and proofs |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
@@ -51,14 +51,14 @@ prims: + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 
 ## How the guarantees are bought
 
-- **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `src/pure.c` implement this, with a reverse index from each definition to its tests (`rtest`).
+- **Exact test selection.** Calls are resolved statically by name, and there are no globals, I/O or load-time code. So a test's result is a function of the code of the definitions it executed. Traced builds add one byte store per function entry (`mov byte [TRACE+sym], 1`). A test is rerun iff a definition in its trace has a different shallow hash, or no longer exists. `stale()` and `run_test()` in `src/tests.c` implement this, with a reverse index from each definition to its tests (`rtest`).
 - **One edit recompiles one function.** Every call goes through a slot table at a fixed address (`SLOTS_P`/`SLOTS_T`). Machine code therefore depends only on its own body, and the code cache key (`code_key`) is the shallow hash plus slot ids, target and mode. Relinking is one pointer store.
 - **Proofs are cached by content.** Each definition is defined in a long-running Z3 process exactly once, under its Merkle hash (`smt_define`). Equivalence of two versions of a function is one query (`prove_equiv`). Loops with constant bounds of at most 64 iterations are unrolled; anything else reports "outside fragment".
 - **Edits are atomic.** `put_def` checks callees exist, arity matches for the definition and its callers, and no recursion. A failing edit leaves the store untouched, so it is always well-formed.
 
 ## Code generation
 
-`codegen()` in `src/pure.c` runs two passes:
+`codegen()` in `src/codegen.c` runs two passes:
 
 1. A counting pass that weights every slot use by loop depth.
 2. A real pass that keeps the heaviest locals and temporaries in callee-saved registers (rbx and r12–r15 on x86-64; x19–x28 on ARM64), with the rest in stack slots.

@@ -36,7 +36,14 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 
 | Path | Contents |
 |---|---|
-| `src/pure.c` | The native compiler/runtime in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge. Single translation unit. |
+| `src/pure.c` | Entry point of the native compiler/runtime in C. A unity build: it `#include`s the section files below in order, so there is one translation unit. |
+| `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
+| `src/ast.c` | AST, definitions, conversion from s-expressions, Merkle hashing. |
+| `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
+| `src/runtime.c` | Code region, code cache, slot tables. |
+| `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
+| `src/tests.c` | Test tracing and the selection rule. |
+| `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`); `#include`d by `pure.c`, not compiled separately. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
