@@ -30,7 +30,7 @@ Two conventional concessions are deliberately dropped:
   - Developer: Apple M2 Pro, arm64-apple-darwin.
   - Agent sandbox: x86-64 Linux (Intel Xeon, KVM). x86-64 exists for development and testing here; ARM64 is the real target.
 
-Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency that the roadmap plans to replace. Nothing in prior literature is assumed true: question it and test it with experiments.
+Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: int-only proofs use the own solver (`src/solver.c`); Z3 still answers array and datatype queries until the own solver covers them. Nothing in prior literature is assumed true: question it and test it with experiments.
 
 ## Repository map
 
@@ -47,7 +47,8 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
-| `src/smt.c` | Z3 proof bridge (SMT-LIB over 64-bit bit-vectors). |
+| `src/solver.c` | Own SMT solver for QF_BV: SMT-LIB parsing, rewrites, bit-blasting, CDCL; serves `smt.c` in-process (`PURE_SOLVER`). |
+| `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
 | `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. |
@@ -67,7 +68,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ```bash
 make            # build/pure
 make test       # run tests in every examples/*.pure
-make prove      # run proofs; needs z3 on PATH
+make prove      # run proofs; own solver, z3 on PATH only for array/datatype claims
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
@@ -76,7 +77,7 @@ make db-check      # src/db.c on 1M keys against a reference, with timings
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
 
-Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. On macOS (arm64 only) the JIT uses `MAP_JIT`; that path is written but not yet built or run on a Mac (see `docs/design.md`).
+Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH (for array/datatype proofs and `PURE_SOLVER=check`, which cross-checks every query against Z3). For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. On macOS (arm64 only) the JIT uses `MAP_JIT`; that path is written but not yet built or run on a Mac (see `docs/design.md`).
 
 ## Invariants that must hold
 
