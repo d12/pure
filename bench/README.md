@@ -6,6 +6,8 @@ Results, machine and analysis are in `docs/design.md` under "Benchmarks". Everyt
 bench/run.sh [RUBY]     # speed table; RUBY should be built with YJIT (default: ruby on PATH)
 bench/size.sh           # code size of the kernels: Pure vs gcc .text, x86-64 and ARM64
 python3 bench/gen_scale.py build/bench/scale.pure build/bench/scale.edits   # 100k defs, 6k tests, 200 edits
+python3 bench/gen_scale.py build/bench/scale2.pure build/bench/scale2.edits 100000 6000 200 10 0.3 0.05   # 30% refactor edits, 5% heavy tests
+build/pure session build/bench/scale2.pure build/bench/scale2.edits --no-check [--no-prove | --prove-always]   # proof cost model
 gcc -O2 -w -o build/bench/scale bench/scale.c && build/bench/scale build/bench/scale.pure build/bench/scale.edits
 python3 bench/fuzz.py REF NEW [FIRST [COUNT [deep]]]   # differential codegen fuzz: two compilers must agree
 ```

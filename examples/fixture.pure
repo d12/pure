@@ -1,0 +1,32 @@
+; Fixtures are data (docs/db.md): (fixture name "path") is a zero-argument function whose value is the
+; database in a data file, either ("key" "value") pairs or a database file written by `pure serve --db`.
+; The path is relative to this file.  A fixture is loaded once, outside every test; a test that calls it
+; records the content's hash in its trace and, through the db primitives, the keys it read.
+;
+; `pure session examples/fixture.pure examples/fixture.edits` edits the fixture: each edit reruns only the
+; tests whose read sets contain a changed key, and the full rerun after every edit confirms the rest
+; would have given the same results.
+(fixture users "data/users.fixture")
+
+(def cat ((a bytes) (b bytes)) bytes (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+(def eq ((a bytes) (b bytes)) (for i 0 (len a) ok (== (len a) (len b)) (and ok (== (bget a i 0) (bget b i 0)))))
+(def has-prefix ((s bytes) (p bytes)) (for i 0 (len p) ok (>= (len s) (len p)) (and ok (== (bget s i 0) (bget p i 0)))))
+(def be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def user-key (id) bytes (cat "user/" (be64 id)))
+(def name-of ((d db) (id int)) bytes (db-get d (user-key id) ""))
+(def theme ((d db)) bytes (db-get d "config/theme" "light"))
+(rec scan (key bytes) (n int))
+(def count-users ((d db)) ; a range scan of the user/ keys, bounded by db-count, so it reads every key
+  (. scan n (while i 0 (db-count d) s (new scan (db-seek d "user/" "") 0)
+    (has-prefix (. scan key s) "user/")
+    (new scan (db-seek d (cat (. scan key s) "\0") "") (+ (. scan n s) 1)))))
+
+(test fx-ada (eq (name-of (users) 1) "ada"))
+(test fx-grace (has-prefix (name-of (users) 2) "grace"))
+(test fx-grace-exact (eq (name-of (users) 2) "grace")) ; fails once the data renames her: the rerun catches it
+(test fx-missing (eq (name-of (users) 9) ""))
+(test fx-two-users (== (count-users (users)) 2))
+(test fx-theme (> (len (theme (users))) 0))
+(test fx-rename-ada ; a write on top of the fixture: reads of keys the test wrote itself
+  (eq (name-of (db-put (users) (user-key 1) "ada l.") 1) "ada l."))
+(test fx-third-user (let d (db-put (users) (user-key 3) "linus") (and (eq (name-of d 3) "linus") (eq (name-of d 1) "ada"))))

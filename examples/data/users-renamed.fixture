@@ -1,0 +1,6 @@
+; users-theme.fixture with user 2 renamed
+("seq" "\x00\x00\x00\x00\x00\x00\x00\x02")
+("user/\x00\x00\x00\x00\x00\x00\x00\x01" "ada")
+("user/\x00\x00\x00\x00\x00\x00\x00\x02" "grace hopper")
+("zzz" "not a user")
+("config/theme" "dark")

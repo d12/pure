@@ -275,8 +275,37 @@ static void shift(int p, int d, Op a, Op b) {
     int ra = opreg(a, AA), rb = opreg(b, AB);
     ei((p == P_SHL ? 0x9AC02000 : 0x9AC02800) | rb << 16 | ra << 5 | d);
 }
+/* signed division by a constant 2 <= |d| <= 2^62 as a high multiply (Hacker's Delight 10-1): q =
+ * hi(M n) (+/- n), arithmetic shift by s, plus 1 if negative.  Truncates exactly like sdiv/idiv for
+ * every 64-bit n; checked against C's / on 6M (n, d) pairs including INT64_MIN. */
+static void magic(i64 d, i64 *M, int *s) {
+    const u64 two63 = 1ULL << 63; u64 ad = d < 0 ? -(u64)d : (u64)d, t = two63 + ((u64)d >> 63), anc = t - 1 - t % ad;
+    int p = 63; u64 q1 = two63 / anc, r1 = two63 - q1 * anc, q2 = two63 / ad, r2 = two63 - q2 * ad, delta;
+    do { p++; q1 *= 2; r1 *= 2; if (r1 >= anc) { q1++; r1 -= anc; } q2 *= 2; r2 *= 2; if (r2 >= ad) { q2++; r2 -= ad; } delta = ad - r2; } while (q1 < delta || (q1 == delta && r1 == 0));
+    *M = (i64)(q2 + 1); if (d < 0) *M = -*M; *s = p - 64;
+}
+static void divmod_const(int ismod, int d, Op a, i64 dv) {
+    i64 M; int s; magic(dv, &M, &s); int adj = dv > 0 && M < 0 ? 1 : dv < 0 && M > 0 ? -1 : 0;
+    if (ARCH == X64) { /* n in rcx; rdx:rax = M * n; q in rdx */
+        load(XB, a); mov_ri(XA, M); x_rex(0, XB); e8(0xF7); e8(0xE8 | XB);
+        if (adj) x_rr((u8[]){ adj > 0 ? 0x01 : 0x29 }, 1, XB, XC);
+        if (s) { x_rex(0, XC); e8(0xC1); e8(0xF8 | XC); e8(s); }
+        mov_rr(XA, XC); x_rex(0, XA); e8(0xC1); e8(0xE8 | XA); e8(63); x_rr((u8[]){ 0x01 }, 1, XA, XC);
+        if (!ismod) { mov_rr(d, XC); return; }
+        if (fits32(dv)) { x_rr((u8[]){ 0x69 }, 1, XC, XC); e32((u32)dv); } else { mov_ri(XA, dv); x_rr((u8[]){ 0x0F, 0xAF }, 2, XC, XA); }
+        x_rr((u8[]){ 0x29 }, 1, XC, XB); mov_rr(d, XB); return;
+    }
+    int ra = opreg(a, AA); a_movimm(16, M);
+    ei(0x9B407C00 | 16 << 16 | ra << 5 | AC);                                    /* smulh x11, n, M */
+    if (adj) ei((adj > 0 ? 0x8B000000 : 0xCB000000) | ra << 16 | AC << 5 | AC);
+    if (s) ei(0x93400000 | (u32)s << 16 | 63 << 10 | AC << 5 | AC);              /* asr */
+    ei(0x8B400000 | AC << 16 | 63 << 10 | AC << 5 | AC);                          /* add x11, x11, x11 lsr 63 */
+    if (!ismod) { a_mov(d, AC); return; }
+    a_movimm(16, dv); ei(0x9B008000 | 16 << 16 | ra << 10 | AC << 5 | d);        /* msub d, q, dv, n */
+}
 static void divmod(int ismod, int d, Op a, Op b) { /* ARM64 semantics: x/0 = 0, x%0 = x, MIN/-1 = MIN */
     if (a.k == O_IMM && b.k == O_IMM) { mov_ri(d, fold(ismod ? P_MOD : P_DIV, a.v, b.v)); return; }
+    if (b.k == O_IMM && b.v != INT64_MIN && (b.v < 0 ? -b.v : b.v) >= 2 && (b.v < 0 ? -b.v : b.v) <= 1LL << 62) { divmod_const(ismod, d, a, b.v); return; }
     if (ARCH == A64) {
         int ra = opreg(a, AA), rb = opreg(b, AB);
         if (!ismod) ei(0x9AC00C00 | rb << 16 | ra << 5 | d);
@@ -402,6 +431,123 @@ static void par_move(int n, const int *dst, Op *src) {
 
 /* ---- expressions */
 static Op gen(Node *e, int dst);
+static Node *cg_body; static int cg_nloc; /* the body being compiled, after inlining, and its local count */
+/* Facts in force while a loop body is generated.  sr: (* i k) with i the loop's counter and k
+ * invariant in the loop is a running product t (t = lo*k on entry, t += k per step; equal at every
+ * iteration under wrapping arithmetic).  safe: index i of block s is in [0, len s), because i counts
+ * up from a constant >= 0 to (len s) and s, a local, is never reassigned. */
+static struct { Node *mul; int t; } sr[64]; static int nsr;
+static struct { int s, i; } safe[64]; static int nsafe;
+static int safe_bound(Node *lo, Node *hi) { return lo->k == K_INT && lo->v >= 0 && hi->k == K_LEN && hi->kid[0]->k == K_LOC; }
+static int bnd[4096], nbnd, bnd_iv, bnd_acc; /* locals bound inside the loop being scanned */
+static void bound_in(Node *e) {
+    if (e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) { if (nbnd < 4096) bnd[nbnd++] = e->a; else nbnd = 4097; }
+    if (e->k == K_FOR) { if (nbnd < 4096) bnd[nbnd++] = (int)e->v; else nbnd = 4097; }
+    for (int i = 0; i < e->n; i++) if (e->kid[i]) bound_in(e->kid[i]);
+}
+static int invariant(int x) { if (x == bnd_iv || x == bnd_acc || nbnd > 4096) return 0; for (int i = 0; i < nbnd; i++) if (bnd[i] == x) return 0; return 1; }
+static Node *sr_other(Node *m) { return m->kid[0]->k == K_LOC && m->kid[0]->a == bnd_iv ? m->kid[1] : m->kid[0]; }
+static void find_muls(Node *e) {
+    if (e->k == K_PRIM && e->op == P_MUL && nsr < 64 && ((e->kid[0]->k == K_LOC && e->kid[0]->a == bnd_iv) || (e->kid[1]->k == K_LOC && e->kid[1]->a == bnd_iv))) {
+        Node *o = sr_other(e); i64 v = o->v;
+        if (o->k == K_LOC ? invariant(o->a) : o->k == K_INT && !(v >= -1 && v <= 1) && (v & (v - 1)) && v != 3 && v != 5 && v != 9) { sr[nsr].mul = e; sr[nsr].t = -1; nsr++; }
+    }
+    for (int i = 0; i < e->n; i++) if (e->kid[i]) find_muls(e->kid[i]);
+}
+
+/* ---- inlining (production code only).  A call to a small function becomes a copy of its body,
+ * with fresh locals and its parameters bound by let (or replaced, when the argument is a local or a
+ * constant, which have no effects to order).  The copy makes the caller's code depend on the
+ * callee's body, so this is the one place codegen reads another definition: code_key hashes every
+ * inlined body (inl_key), and an edit marks the definitions whose key changed for recompilation
+ * (reinline in runtime.c).  Traced code never inlines: a test's trace stays one mark per executed
+ * definition, and the edit loop still recompiles one definition per edit. */
+#define INL_MAX 48      /* expanded nodes of an inlinable body */
+#define INL_BUDGET 1024 /* nodes a definition may gain by inlining at its own call sites */
+static int inl_off = -1;
+static int inl_on(void) { if (inl_off < 0) { const char *v = getenv("PURE_INLINE"); inl_off = v && *v == '0'; } return !inl_off; }
+static int esize(Def *c);
+static int inlinable(int sym) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && c->body && esize(c) <= INL_MAX; }
+static int esz_node(Node *e, int lim) {
+    int s = e->k == K_CALL && inlinable(e->a) ? esize(defs[e->a]) : 1;
+    for (int i = 0; i < e->n && s <= lim; i++) if (e->kid[i]) s += esz_node(e->kid[i], lim - s);
+    return s;
+}
+static int esize(Def *c) { if (!c->esz_ok) { int s = esz_node(c->body, INL_MAX); c->esz = s > INL_MAX ? INL_MAX + 1 : s; c->esz_ok = 1; } return c->esz; }
+typedef struct IBlk { struct IBlk *next; size_t used, cap; char p[]; } IBlk;
+static IBlk *ia;
+static void *ialloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (!ia || ia->used + n > ia->cap) { size_t c = n > 65536 ? n : 65536; IBlk *b = xmalloc(sizeof *b + c); b->next = ia; b->used = 0; b->cap = c; ia = b; }
+    void *r = ia->p + ia->used; ia->used += n; memset(r, 0, n); return r;
+}
+static void ifree(void) { while (ia) { IBlk *n = ia->next; free(ia); ia = n; } }
+typedef struct { int base, np; Node *sub[6]; } IMap;
+static int inl_used;
+/* the decision at a call site: inside an inlined body (depth > 0) it depends on the callee alone,
+ * which is what lets inl_key memoise a callee's whole expansion as one hash */
+static int inl_site(int sym, int depth) {
+    if (!inlinable(sym)) return 0;
+    if (depth == 0) { if (inl_used + esize(defs[sym]) > INL_BUDGET) return 0; inl_used += esize(defs[sym]); }
+    return 1;
+}
+static Node *inode(Node *e, int n) { Node *c = ialloc(sizeof *c); *c = *e; c->n = n; c->kid = n ? ialloc(n * sizeof(Node *)) : NULL; return c; }
+static Node *inl(Node *e, IMap *m, int depth) {
+    if (e->k == K_LOC && e->a < m->np && m->sub[e->a]) return inode(m->sub[e->a], 0);
+    Node *c = inode(e, e->n);
+    if (e->k == K_LOC || e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) c->a = e->a + m->base;
+    if (e->k == K_FOR) c->v = e->v + m->base;
+    for (int i = 0; i < e->n; i++) if (e->kid[i]) c->kid[i] = inl(e->kid[i], m, depth);
+    if (e->k != K_CALL || !inl_site(e->a, depth)) return c;
+    Def *f = defs[e->a]; IMap n = { cg_nloc, f->np }; Node *lets[6] = { 0 }; cg_nloc += f->nloc;
+    for (int i = 0; i < f->np; i++) { Node *a = c->kid[i];
+        if (a->k == K_INT || a->k == K_LOC) n.sub[i] = a;
+        else { Node *l = ialloc(sizeof *l); l->k = K_LET; l->n = 2; l->kid = ialloc(2 * sizeof(Node *)); l->a = n.base + i; l->kid[0] = a; lets[i] = l; } }
+    Node *r = inl(f->body, &n, depth + 1);
+    for (int i = f->np - 1; i >= 0; i--) if (lets[i]) { lets[i]->kid[1] = r; r = lets[i]; }
+    return r;
+}
+static void inl_expand(Def *d, int trc) {
+    ifree(); cg_nloc = d->nloc; cg_body = d->body; inl_used = 0;
+    if (d->body && !trc && inl_on()) { IMap id = { 0 }; cg_body = inl(d->body, &id, 0); }
+}
+/* What the expansion reads, site by site in inl's order (arguments before the call): whether the
+ * call is inlined and, if so, the callee's body hash, its callee ids, the layouts of its records
+ * and, recursively, its own expansion (ik, memoised per store generation). */
+static void ik_walk(Buf *b, Node *e, int depth);
+static H ik(Def *f) {
+    if (!f->ik_ok) { Buf b = { 0 }; ik_walk(&b, f->body, 1); f->ik = hbytes(b.p, b.n); free(b.p); f->ik_ok = 1; }
+    return f->ik;
+}
+static void ik_walk(Buf *b, Node *e, int depth) {
+    for (int i = 0; i < e->n; i++) if (e->kid[i]) ik_walk(b, e->kid[i], depth);
+    if (e->k != K_CALL) return;
+    u8 ok = inl_site(e->a, depth); bput(b, &ok, 1); if (!ok) return;
+    Def *f = defs[e->a]; bput(b, &f->sh, 16);
+    for (int i = 0; i < f->ncallees; i++) { bput(b, &f->callees[i], 4); Def *r = defs[f->callees[i]]; if (r && r->kind == D_REC) bput(b, &r->sh, 16); }
+    H h = ik(f); bput(b, &h, 16);
+}
+static void inl_key(Buf *b, Def *d) { inl_used = 0; if (inl_on()) ik_walk(b, d->body, 0); }
+/* Keep the memos exact after sym is replaced by d.  An ik includes its inlined callees' iks, so it
+ * is stale above sym; an invalid ik has no valid one above it, so the walk stops there.  A caller's
+ * size depends on sym's only through the clamped esize, so it is recomputed only while sizes
+ * change: an edit pays for the callers its size change reaches, not for its whole caller cone. */
+static void ik_inval(int sym) { for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]]; if (u && u->ik_ok) { u->ik_ok = 0; ik_inval(u->sym); } } }
+/* An ik also records, at each call site, whether the callee is inlinable, so a callee whose size
+ * changes invalidates its direct callers' iks even when no body above it changed.  (Without this, a
+ * caller that had not inlined u kept a valid ik after u became inlinable, so its key no longer
+ * described its code: stale production code, and a key the code cache could match wrongly.) */
+static void esz_recheck(int sym) {
+    for (int i = 0; i < nrdeps[sym]; i++) { Def *u = defs[rdeps[sym][i]]; if (!u || !u->esz_ok) continue;
+        int o = u->esz; u->esz_ok = 0; if (esize(u) == o) continue;
+        for (int j = 0; j < nrdeps[u->sym]; j++) { Def *p = defs[rdeps[u->sym][j]]; if (p && p->ik_ok) { p->ik_ok = 0; ik_inval(p->sym); } }
+        esz_recheck(u->sym); }
+}
+static void inl_replaced(Def *d, Def *old) {
+    ik_inval(d->sym);
+    if (!old || (old->esz_ok && (d->kind != D_FN || !d->body || esize(d) != old->esz))) esz_recheck(d->sym); /* !old: callers loaded before it sized it as missing */
+}
+
 static void gen_to(Node *e, int D) { put(D, gen(e, D)); }
 static int simple(Node *e) { return e->k == K_INT || e->k == K_LOC; }
 static Op opnd_of(Node *e) { if (e->k == K_INT) return IMM(e->v); return VS(e->a); }
@@ -414,8 +560,21 @@ static int cheap(Node *e) {
     if (e->k != K_PRIM || e->op == P_DIV || e->op == P_MOD || is_cmp(e) || e->op == P_NOT || e->op == P_MIN || e->op == P_MAX) return 99;
     int c = 1; for (int i = 0; i < e->n; i++) c += cheap(e->kid[i]); return c;
 }
+/* (and (>= x lo) (<= x hi)) with x a local and constants lo <= hi (> and < too): x in [lo, hi] is
+ * one unsigned compare, (x - lo) <=u (hi - lo), exact under wrapping subtraction */
+static int range_of(Node *c, i64 *lo, i64 *hi) {
+    if (c->k != K_AND || !is_cmp(c->kid[0]) || !is_cmp(c->kid[1])) return 0;
+    Node *a = c->kid[0], *b = c->kid[1];
+    if (a->kid[0]->k != K_LOC || a->kid[1]->k != K_INT || b->kid[0]->k != K_LOC || b->kid[1]->k != K_INT || a->kid[0]->a != b->kid[0]->a) return 0;
+    i64 l = a->kid[1]->v, h = b->kid[1]->v;
+    if (a->op == P_GT) { if (l == INT64_MAX) return 0; l++; } else if (a->op != P_GE) return 0;
+    if (b->op == P_LT) { if (h == INT64_MIN) return 0; h--; } else if (b->op != P_LE) return 0;
+    if (l > h) return 0; *lo = l; *hi = h; return 1;
+}
+static int is_cond(Node *c) { i64 l, h; return is_cmp(c) || range_of(c, &l, &h); }
 /* flags for comparison node c; returns the condition that holds when c is true */
 static int emit_cond(Node *c) {
+    i64 lo, hi; if (range_of(c, &lo, &hi)) { arith(P_SUB, RA(), VS(c->kid[0]->kid[0]->a), IMM(lo)); return emit_cmp(C_BE, RG(RA()), IMM((i64)((u64)hi - (u64)lo))); }
     int cc = c->op - P_EQ; Node *l = c->kid[0], *r = c->kid[1];
     if (cc == C_EQ || cc == C_NE) {
         Node *bn = is_zero(r) && is_band(l) ? l : is_zero(l) && is_band(r) ? r : NULL;
@@ -426,7 +585,7 @@ static int emit_cond(Node *c) {
 }
 /* jump to lab when the truth of c is want */
 static void jump_if(Node *c, int lab, int want) {
-    if (is_cmp(c)) { int cc = emit_cond(c); jcc(want ? cc : inv(cc), lab); return; }
+    if (is_cond(c)) { int cc = emit_cond(c); jcc(want ? cc : inv(cc), lab); return; }
     if (c->k == K_PRIM && c->op == P_NOT) { jump_if(c->kid[0], lab, !want); return; }
     if (c->k == K_AND || c->k == K_OR) {
         if ((c->k == K_AND) == want) { int skip = newlab(); jump_if(c->kid[0], skip, !want); jump_if(c->kid[1], lab, want); place(skip); }
@@ -443,6 +602,7 @@ static Op gen(Node *e, int dst) {
     case K_INT: case K_LOC: return opnd_of(e);
     case K_PRIM: {
         int p = e->op;
+        if (p == P_MUL) for (int k = nsr - 1; k >= 0; k--) if (sr[k].mul == e) return VS(sr[k].t);
         if (p == P_NEG || p == P_NOT) {
             Op a = gen(e->kid[0], REGD(RA())); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
             if (a.k == O_IMM) mov_ri(d, fold(p, a.v, 0));
@@ -451,6 +611,12 @@ static Op gen(Node *e, int dst) {
             return done(D, d);
         }
         if (is_cmp(e)) { int cc = emit_cond(e); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); setcc_to(cc, d); return done(D, d); }
+        if ((p == P_ADD || p == P_SUB) && e->kid[1]->k == K_INT) { /* (+ (+ x c1) c2) is (+ x c1+c2) under wrapping */
+            u64 c = 0; Node *x = e;
+            while (x->k == K_PRIM && (x->op == P_ADD || x->op == P_SUB) && x->kid[1]->k == K_INT) { c += x->op == P_ADD ? (u64)x->kid[1]->v : -(u64)x->kid[1]->v; x = x->kid[0]; }
+            Op a = gen(x, REGD(RA())); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+            arith(P_ADD, d, a, IMM((i64)c)); return done(D, d);
+        }
         Op a = gen(e->kid[0], simple(e->kid[1]) ? REGD(RA()) : ANY), b = gen(e->kid[1], ANY);
         int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
         if (p <= P_MOD || (p >= P_BAND && p <= P_BXOR)) { if (p == P_DIV || p == P_MOD) divmod(p == P_MOD, d, a, b); else arith(p, d, a, b); }
@@ -465,10 +631,10 @@ static Op gen(Node *e, int dst) {
         return done(D, d);
     }
     case K_IF: {
-        if (is_cmp(e->kid[0]) && e->kid[1]->k == K_INT && e->kid[2]->k == K_INT && e->kid[1]->v + e->kid[2]->v == 1 && (e->kid[1]->v | e->kid[2]->v) == 1) { /* (if c 1 0) is c */
+        if (is_cond(e->kid[0]) && e->kid[1]->k == K_INT && e->kid[2]->k == K_INT && e->kid[1]->v + e->kid[2]->v == 1 && (e->kid[1]->v | e->kid[2]->v) == 1) { /* (if c 1 0) is c */
             int cc = emit_cond(e->kid[0]); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); setcc_to(e->kid[1]->v ? cc : inv(cc), d); return done(D, d);
         }
-        if (is_cmp(e->kid[0]) && cheap(e->kid[1]) <= 2 && cheap(e->kid[2]) <= 2) { /* both arms are a few total ops: compute both and select, no branch to mispredict */
+        if (is_cond(e->kid[0]) && cheap(e->kid[1]) <= 2 && cheap(e->kid[2]) <= 2) { /* both arms are a few total ops: compute both and select, no branch to mispredict */
             Op t = gen(e->kid[1], ANY), f = gen(e->kid[2], ANY);
             if (t.k == O_IMM) { int r = alloc_tmp(); put(r, t); t = VS(r); }
             if (f.k == O_IMM) { int r = alloc_tmp(); put(r, f); f = VS(r); }
@@ -498,15 +664,24 @@ static Op gen(Node *e, int dst) {
         gen_to(e->kid[0], iv);
         Op hop; if (simple(e->kid[1])) hop = opnd_of(e->kid[1]); else { int h = alloc_tmp(); gen_to(e->kid[1], h); hop = VS(h); }
         gen_to(e->kid[2], acc);
+        int sr0 = nsr, sf0 = nsafe, ng = 0, gt[8]; Op gk[8];
+        if (safe_bound(e->kid[0], e->kid[1]) && nsafe < 64) { safe[nsafe].s = e->kid[1]->kid[0]->a; safe[nsafe].i = iv; nsafe++; }
+        { nbnd = 0; bound_in(e->kid[4]); if (e->kid[3]) bound_in(e->kid[3]); bnd_iv = iv; bnd_acc = acc;
+          int m0 = nsr; find_muls(e->kid[4]); if (e->kid[3]) find_muls(e->kid[3]);
+          for (int k = m0; k < nsr; k++) { Node *o = sr_other(sr[k].mul); Op op = o->k == K_INT ? IMM(o->v) : VS(o->a); int g;
+              for (g = 0; g < ng; g++) if (gk[g].k == op.k && gk[g].v == op.v) break;
+              if (g == ng) { if (ng == 8) { nsr = k; break; } gk[ng] = op; gt[ng] = alloc_tmp(); int d = dst_reg(gt[ng]); arith(P_MUL, d, VS(iv), op); store_r(gt[ng], d); ng++; }
+              sr[k].t = gt[g]; } }
         int ltop = newlab(), ldone = newlab(), lbody = newlab();
         if (e->kid[3] || e->kid[0]->k != K_INT || hop.k != O_IMM || e->kid[0]->v >= hop.v) jmp(ltop);
         loopdepth++; place(lbody);
         gen_to(e->kid[4], acc);
         { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
+        for (int g = 0; g < ng; g++) { int d = dst_reg(gt[g]); arith(P_ADD, d, VS(gt[g]), gk[g]); store_r(gt[g], d); }
         place(ltop);
         int cc = emit_cmp(C_LT, VS(iv), hop);
         if (e->kid[3]) { jcc(inv(cc), ldone); jump_if(e->kid[3], lbody, 1); } else jcc(cc, lbody);
-        loopdepth--; place(ldone);
+        loopdepth--; place(ldone); nsr = sr0; nsafe = sf0;
         return VS(acc);
     }
     case K_CALL: {
@@ -544,6 +719,9 @@ static Op gen(Node *e, int dst) {
         return done(D, d);
     }
     case K_GET: case K_BGET: { /* (get a i d): element i, or d when i is outside [0, len) (one unsigned compare) */
+        if (e->kid[0]->k == K_LOC && e->kid[1]->k == K_LOC) for (int k = 0; k < nsafe; k++) if (safe[k].s == e->kid[0]->a && safe[k].i == e->kid[1]->a) {
+            int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D), ri = opreg(VS(e->kid[1]->a), RA()), rb = opreg(VS(e->kid[0]->a), RB());
+            ld_elem(d, rb, ri, e->k == K_BGET); return done(D, d); }
         Op pa = gen(e->kid[0], ANY), pi = gen(e->kid[1], REGD(RA()));
         int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D), ld = newlab(), lend = newlab();
         int ri = opreg(pi, RA()), rb = opreg(pa, RB());
@@ -564,10 +742,11 @@ static Op gen(Node *e, int dst) {
         ld_abs(C, ARENA); r_add(A, C); ld_abs(B, ARENA + 8); r_cmp(A, B); jcc(C_A, ltrap); st_abs(ARENA, A);
         store_r(p, C); st_word(C, 0, opreg(VS(h), A));
         put(iv, IMM(0)); jmp(ltop);
+        int sf0 = nsafe; if (e->kid[0]->k == K_LEN && e->kid[0]->kid[0]->k == K_LOC && nsafe < 64) { safe[nsafe].s = e->kid[0]->kid[0]->a; safe[nsafe].i = iv; nsafe++; }
         loopdepth++; place(lbody);
         { Op v = gen(e->kid[1], REGD(A)); int rv = opreg(v, A), rp = opreg(VS(p), B), ri = opreg(VS(iv), C); st_elem(rp, ri, rv, byte); }
         { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
-        place(ltop); jcc(emit_cmp(C_LT, VS(iv), VS(h)), lbody); loopdepth--;
+        place(ltop); jcc(emit_cmp(C_LT, VS(iv), VS(h)), lbody); loopdepth--; nsafe = sf0;
         jmp(lend); place(ltrap); trap(); place(lend);
         if (dst == ANY) return VS(p);
         put(dst, VS(p)); return dst <= -2 ? RG(-2 - dst) : VS(dst);
@@ -596,7 +775,7 @@ static void trace_marks(Def *d) { trace_mark(d->sym); nrec_used = 0; collect_rec
 static int frame_x(void) { int S = 8 * nmem; if (!leaf && !((nsaved + nmem) & 1)) S += 8; return S; }
 static int frame_a(void) { int F = (8 * (nmem + nsaved + !leaf) + 15) & ~15; if (F > 4095) die("frame too large"); return F; }
 static void emit_body(Def *d) {
-    cpos = 0; nlab = 0; nfix = 0; lastjmp_end = -1; loopdepth = 0; ntmp = d->nloc; nev = 0; njmp = 0; relax = 0;
+    cpos = 0; nlab = 0; nfix = 0; lastjmp_end = -1; loopdepth = 0; ntmp = cg_nloc; nsr = nsafe = 0; nev = 0; njmp = 0; relax = 0;
     if (ARCH == X64) {
         for (int i = 0; i < nsaved; i++) { int r = saved[i]; if (r >= 8) e8(0x41); e8(0x50 + (r & 7)); }
         int S = frame_x(); if (S) x_alu_i(5, 4, S);
@@ -613,7 +792,7 @@ static void emit_body(Def *d) {
         for (int i = 0; i < d->np; i++) if (vreg[i] >= 0) { dr[n] = vreg[i]; s[n] = RG(ARCH == X64 ? X_ARGS[i] : i); n++; }
         par_move(n, dr, s);
     }
-    load(RET, gen(d->body, REGD(RET)));
+    load(RET, gen(cg_body, REGD(RET)));
     if (ARCH == X64) {
         int S = frame_x(); if (S) x_alu_i(0, 4, S);
         for (int i = nsaved - 1; i >= 0; i--) { int r = saved[i]; if (r >= 8) e8(0x41); e8(0x58 + (r & 7)); }
@@ -682,7 +861,8 @@ static void liveness(int n) {
 static int codegen(Def *d, int arch, int trc) {
     ARCH = arch; traced = trc; cur_sym = d->sym;
     counting = 1; nsaved = 0; nmem = 0; leaf = 0; ncalls = 0; nmoves = 0;
-    for (int i = 0; i < d->nloc; i++) vs_init(i); vinit = d->nloc;
+    inl_expand(d, trc);
+    for (int i = 0; i < cg_nloc; i++) vs_init(i); vinit = cg_nloc;
     emit_body(d); int total = ntmp;
     leaf = ncalls == 0;
     liveness(total);

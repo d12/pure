@@ -1,6 +1,6 @@
 # The database as a persistent value
 
-Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The on-disk format, fixtures as data and the read-set selection rule are designed here but not built yet. Measurements are at the end.
+Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The append-only node log (`src/dbfile.c`, `tests/dbfile-check.c`), fixtures as data and the read-set selection rule (`examples/fixture.pure`, `examples/fixture.edits`) are built; The production database (`pure serve --db DIR --workers N`: durable group commit, checkpoints, crash recovery, many workers on one database) is built in `src/dbstore.c` and described in "The production database" below. Measurements are at the end.
 
 ## Why a value
 
@@ -27,6 +27,10 @@ The same choice gives the other properties for free: a request can never see a h
 | `(db-has d k)` | `db bytes -> int` | 1 if `k` is present, else 0 |
 | `(db-seek d k x)` | `db bytes bytes -> bytes` | the least key `>= k`, or `x` |
 | `(db-count d)` | `db -> int` | number of keys |
+| `(db-next d k x)` | `db bytes bytes -> bytes` | the least key `> k`, or `x` |
+| `(db-prev d k x)` | `db bytes bytes -> bytes` | the greatest key `< k`, or `x` |
+| `(db-rank d k)` | `db bytes -> int` | number of keys `< k` |
+| `(db-nth d i x)` | `db int bytes -> bytes` | the key of rank `i` (from 0), or `x` |
 
 Keys and values are bytes, ordered bytewise (shorter first on a tie). Typed tables are a library concern: a row is a record encoded into bytes, and a table is a key prefix, as `examples/db.pure` does with `user/` plus a big-endian id, so that keys sort numerically. A range scan is a bounded loop of seeks: the least key above `k` is `k` followed by one zero byte, so `(db-seek d (succ k) "")` steps forward. Loops need explicit bounds, and `(db-count d)` is always a sufficient one.
 
@@ -56,9 +60,17 @@ The committed heap is its own reserved address range with a size-class allocator
 
 Reference counts are only touched at commit, never by generated code. That is safe because generated code can only reach committed nodes through the root it was given, which the runtime holds until the call ends.
 
-## On disk (designed, not built)
+## On disk
 
-The disk format is the committed heap, appended to a file:
+Built in `src/dbfile.c`: the append-only log, root records, recovery and reading in place. Content hashes per node, versions and compaction, and concurrency below are still design.
+
+Backups of a log (logical full and incremental files, verification, restore by bulk load) are in `src/backup.c` and `docs/backup.md`.
+
+- **Self-relative pointers.** A child or value reference inside a node is stored as the target's address minus the slot's own address, in memory and on disk alike, so a tree means the same thing wherever it is mapped: a file is opened with one `mmap` and searched in place, with nothing decoded or relocated. Mapped nodes are a third kind of block next to arena and heap: immutable and uncounted, like string literals in machine code, so commit and release skip them. A committed heap node remembers its file offset (the high bits of its heap block header), so it is written once.
+- **Commit** (`dbfile_commit`) appends the nodes and value blocks the root reaches that the file does not hold yet, children first, then an 80-byte root record (root offset, sequence number, key count, the BLAKE3 hash of the commit's bytes, the hash of the record itself), in one `pwrite` and one `fdatasync`.
+- **Recovery** (`dbfile_open`) takes the last root record whose two hashes check, scanning back from the end in 8-byte steps, and truncates the file after it. Write order inside a commit does not matter: the record is checked against the bytes, not trusted. `make dbfile-check` truncates a file of 120 random commits at every commit boundary and 2,760 random lengths, with and without random garbage after the cut, and flips a byte inside the last commit of each prefix; every one of 3,120 files reopens at the last complete commit with exactly that commit's contents.
+
+The rest of this section is the original design:
 
 - **Append-only node log.** A commit writes the nodes that `db_keep` copies (exactly the new nodes reachable from the new root) to the end of one file, children before parents, with child pointers replaced by file offsets. Then it appends a root record (root offset, commit sequence number, the root's content hash, a checksum) and calls `fsync`. Recovery reads the last root record whose checksum is valid; a torn write at the tail is ignored. No write-ahead log is needed, because nothing is ever overwritten.
 - **Read in place.** The node layout above uses offsets inside a node and would use offsets between nodes on disk, so the file can be mapped and searched in place, like the code pack (`src/pack.c`). Opening a database is reading one root record.
@@ -66,12 +78,82 @@ The disk format is the committed heap, appended to a file:
 - **Versions and compaction.** Old root records are old versions, kept for as long as configured. Compaction copies the nodes reachable from the retained roots into a new file and swaps it in, as a garbage collector would; the old file stays valid until the swap.
 - **Concurrency.** One writer commits at a time. Readers take a snapshot by pinning a root and never block. Concurrent writers can run optimistically: each records its read set (below), and at commit its read set is checked against the keys written since its snapshot (the diff of two roots). If they are disjoint, the transaction is serializable after the intervening commits and its writes are replayed on the new root; otherwise it reruns. This is the read set used a second time, for isolation instead of selection.
 
+## The production database
+
+Built in `src/dbstore.c`, checked by `make dbstore-check`. `pure serve FILES H --db DIR --workers N` serves one durable database from N worker processes. What a web application needs, and how this database provides it without the shape of a SQL engine:
+
+| need | here |
+|---|---|
+| multi-key atomic transactions | a handler is `(db, request) -> (db', response)`: everything it writes commits together or not at all, serializably |
+| durability | an acknowledged commit survives `kill -9` and power loss: its record is fdatasync'd before any response leaves |
+| uniqueness constraints | inside the transaction: `(db-has d (index-key ...))` before the put; serializability makes check-then-put race-free |
+| secondary indexes | more keys written in the same transaction (`email/<email> -> id` next to `user/<id> -> row`); they can never disagree with the rows |
+| counters, sequences | read-modify-write in the transaction (`examples/db.pure`'s `seq`) |
+| range and prefix queries, newest-first | `db-seek`/`db-next` forward, `db-prev` backward, one tree walk per step and no key building |
+| counts and pagination | `db-rank` (keys below k) and `db-nth` (key at rank i) are one walk each, from per-node subtree counts: a range count or a jump to page 5,000 costs O(log n), where SQL engines scan |
+| data larger than RAM | the tree lives in a file mapped in place; only the nodes changed since the last checkpoint are in memory |
+| backups | `pure backup` (`src/backup.c`, `docs/backup.md`) |
+| bounded disk use | compaction in a forked child, swapped in under the lock (below) |
+
+### One file of chained records
+
+`DIR/data` is append-only. A 4 KB header (magic `PUREDB02`) holds two superblock slots; then records, each an 80-byte header `[hash][magic][kind][len][seq][time][aux][prev]` and a payload. `hash` is BLAKE3 over the rest of the header and the payload, and `prev` is the hash of the record before, so the records form a hash chain and each record's hash identifies the database's whole history up to it.
+
+- **TXN** records are the logical write set of one commit: the keys at which the new database differs from the one it replaced, each with its new value or a tombstone. They come from `db_diff` of the two versions (it skips every shared subtree, so it costs what changed) and are written as `[len][key][len][value]` blocks, so replay hands values to the tree by pointer, straight out of the mapped file.
+- **CKPT** records (with **NODES** records before them when a checkpoint is large) are the tree itself in `src/dbfile.c`'s node format (self-relative nodes, read in place), only the nodes not in the file already, with the root's offset in `aux`. After one is fdatasync'd, a superblock slot is pointed at it (alternating slots, each hashed).
+
+A commit writes one small record (about 150 bytes for `examples/db.pure`'s create-user, against 4.7 KB for appending its node path as `src/dbfile.c` does); node paths are written once per checkpoint (by default every 64 MB of TXN records or 1 GB of changed nodes in memory, `PURE_DB_CKPT_MB` and `PURE_DB_HEAP_MB`), so a node that many commits touch, the root first of all, is written once per checkpoint rather than once per commit. After a checkpoint the server swaps the heap root for the mapped one, and the heap nodes are freed once no reader holds them, so memory holds only what changed since the last checkpoint and the rest is paged by the kernel.
+
+**Recovery** takes the newest superblock whose hash and checkpoint record check, maps that checkpoint's root, and replays the records after it forward. It walks record by record, so key or value bytes that happen to look like a record are never parsed as one (a hazard of scanning backwards for a magic number); it stops at the first record whose magic, length, sequence number, chain link or hash is wrong, and truncates the file there. A crash between a checkpoint and its superblock is harmless: the replay meets the checkpoint record and switches to it.
+
+### Many workers, one database
+
+Workers are processes, because the arena and slot tables sit at fixed addresses. Before forking, the store maps the committed heap (its allocator state included) and a control block `MAP_SHARED`, and maps the file over a reserved 1 TB range, so every worker sees every committed node at one address and self-relative pointers between heap and file mean the same everywhere.
+
+- **Reads never block.** A request pins the current version (an epoch, read under a seqlock, with a full fence between storing the pin and reading the root; a committer publishes, fences and then reads the pins, so either it sees the pin or the reader sees the new version and retries) and runs the handler with no lock.
+- **Writes are serializable by rerunning.** A handler whose result database differs from its input takes the commit lock. If nothing committed since its snapshot, its result commits as is. Otherwise it reruns on the current version under the lock, and that rerun is exactly the serial execution. This is sound only because a handler is a pure function of `(db, request)`: no read sets, write locks or validation are needed, and a rerun cannot have side effects. Superseded versions are freed when no pin is at or below their epoch.
+- **Group commit.** A worker runs every request that is ready in one `epoll` round, then makes sure the highest commit it wrote or read is durable before sending any of the responses: whoever takes the sync lock first runs one `fdatasync` covering every record already appended, for all workers. A read waits too if the version it read is not yet durable, so no client ever sees data a crash could take back.
+- A resource trap in a handler releases the lock and pin and commits nothing.
+
+### Compaction
+
+Superseded nodes and old TXN records are garbage in an append-only file. After a checkpoint, if the file is larger than twice the size of the last compacted file plus `PURE_DB_COMPACT_MB` (default 256 MB; the live size is kept in the superblock, so a restart does not forget it):
+
+1. The checkpoint has just left the current tree entirely in the file, so a forked child (a grandchild, adopted by init) copies exactly that tree into `DIR/data.new`, as NODES records of about 8 MB and a final CKPT, then a superblock and an `fdatasync`. It reads only the mapped file and touches no shared memory; workers keep committing to `DIR/data` meanwhile.
+2. The first commit after the child finishes, under the commit lock, copies the TXN records written since the copy began into the new file (re-chained, with their original sequence numbers and times), replays them onto the copied tree, syncs, renames `data.new` over `data`, syncs the directory, and publishes the result as a new *generation* followed by a checkpoint.
+3. The file of generation g is mapped at reserved range g mod 2 in every worker, so self-relative pointers between the shared heap and the file keep their meaning; a worker remaps when it first sees a new generation. A result computed on an older generation reruns (the commit token includes the generation). The previous range is unmapped, which frees the old file's blocks, once no worker pins a version from before the switch and every older version has been released; only then may another compaction reuse that range.
+
+A crash at any point leaves either the old file (an unfinished `data.new` is deleted at open) or the complete new one. Over HTTP (`PURE_DB_CKPT_MB=8 PURE_DB_COMPACT_MB=32`, 4 workers, 25 s of `POST /users` at 33,000/s): 38 MB compacted to 13 MB (copy 35 ms in the background, switch 4.3 ms under the lock with 1,072 commits replayed), 64 to 31 MB (79 ms, 8.9 ms), 94 to 52 MB (148 ms, 22 ms). The copy runs at about 350 MB/s here, so a 10 GB database compacts in about 30 s in the background; the pause is proportional to the commits that arrived during the copy.
+
+**Scrub.** Recovery checks every record after the newest checkpoint, which is where a crash can tear the file. A checkpoint also reuses nodes from older records, and those are checked by `dbs_scrub`, which walks the whole hash chain from the first record and returns the offset where it breaks. That is a check for media corruption rather than crashes, at the cost of reading the whole file. Per-node checksums verified on first read would make it incremental.
+
+### Measured
+
+Sandbox Xeon (4 vCPUs, KVM, virtual disk where an `fdatasync` costs about 80 µs), `build/http_load` on the same 4 cores, `pure serve examples/db.pure http --db DIR`:
+
+| load | 1 worker | 4 workers |
+|---|---:|---:|
+| `POST /users` (read-modify-write of a shared counter + insert, durable) | 42,800/s, p50 0.71 ms | 36,400/s, p50 0.80 ms |
+| `GET /users/500` | 78,900/s, p50 0.39 ms | 266,000/s, p50 0.07 ms |
+
+Every POST increments one counter key, so with 4 workers almost every write conflicts and reruns under the lock; writes are serial by design, and the 4-worker figure is the serial rate minus the wasted optimistic runs. 117k POSTs with a checkpoint every MB, `kill -9`, restart: the server replayed 6,454 commits after the last checkpoint and came back with all 116,838 users. The file grew by about 150 bytes per commit.
+
+`make dbstore-check`: 30 rounds of a writer committing deterministic transactions (one `fdatasync` per acknowledged commit, a checkpoint every 16 KB, a compaction every ~100 KB of growth) killed with `SIGKILL` at a random moment; every reopen held every acknowledged commit and exactly the contents of the commit it reported, and the next writer continued from there. Each round also cuts a copy at a random length and flips a random bit after the newest checkpoint in another (all reopened at a consistent earlier commit), and flips a random bit anywhere after the header in a third (the scrub found every one). 4 workers doing 20,000 durable read-modify-writes of one counter, with checkpoints every 64 KB and 4 to 5 compactions in forked children during the run, lost no increment (17,000 commits/s, 1.7 commits per `fdatasync` because each worker syncs after every commit there), and the file reopened to the same database. A deliberately wrong check (requiring 1,000 more commits than acknowledged) fails, so the check is live.
+
+`make db-check` also checks `db-next`, `db-prev`, `db-rank` and `db-nth` for every key of a 1M-key tree against the sorted reference: 0.78 µs for all four per key; a scan by `db-next` costs 106 ns per key and by `db-prev` 117 ns (a scan by `db-seek` of a built successor key: 164 ns).
+
+### Not yet
+
+- **Hot keys serialize writes.** Rerunning is exact but wastes the optimistic run when every write conflicts (a global counter). Options: a worker that keeps conflicting takes the lock before running; or per-key commutative updates.
+- **Checkpoints run under the commit lock** (about 1 MB of nodes per ms of pause); a background checkpoint from a pinned version would remove the pause.
+- A worker that crashes while holding the commit lock (a bug in C, not a handler trap) leaves the shared state inconsistent; the server should then restart all workers, which recover from the file.
+
 ## Tests from a fixed state
 
 There are two ways to give a test its start state, and the second is what read sets are for.
 
 1. **Seeds are code.** `(def seed () db ...)` builds the state, and a test calls it. This is what `examples/db.pure` does, and selection is exact with no new machinery: `seed` and everything it calls are in the trace of every test that used it.
-2. **Fixtures are data** (designed). A large start state, such as a copy of production data, is a store definition `(fixture name "path")` whose shallow hash is the root content hash of the database in that file. Tests refer to it by name like a zero-argument function. Editing the fixture changes its hash, so under the plain trace rule every test that used it reruns, which is correct but coarse.
+2. **Fixtures are data** (built). A large start state, such as a copy of production data, is a store definition `(fixture name "path")`, the path relative to the file that names it. The file is either a database log (opened in place; the shallow hash is the hash of its last root record) or text, a sequence of `("key" "value")` pairs with the string escapes of `.pure` source (the shallow hash is the hash of the text; a key given twice is an error). Tests call it like a zero-argument function. It is loaded once per process, outside any test, and its code is a C stub per fixture (up to 64) that returns the installed version's root and, in traced mode, marks the fixture as executed, so the fixture's hash enters the trace like a callee's. Under the plain trace rule every test that called a fixture reruns when it changes; the read sets below narrow that.
 
 ## Read sets join traces
 
@@ -85,10 +167,17 @@ In traced mode (`pure test`), each primitive's traced slot holds a wrapper that 
 
 Consecutive seeks of a scan coalesce into one interval. `pure test FILE --reads` prints each test's read set; in `examples/db.pure`, `get-existing` reads one key and `list-users` reads `["user/" "zzz"]` plus everything (its loop is bounded by `db-count`).
 
-**The selection rule with read sets** (designed). Calls to fixtures are evaluated once per process, outside any test, and a call site gets the cached value, so a fixture's own code never enters a test's trace; the trace records the fixture's root hash instead. When a fixture changes from value F to F′:
+**The selection rule with read sets** (built, in `pure session`). Each test keeps the read set of its last run. When a fixture changes from value F to F′:
 
-1. Compute the diff of F and F′ as a set of key intervals: walk both trees together and skip every subtree with equal content hashes, so the cost is proportional to the change, not to the database.
-2. A test that ran with F, whose trace is otherwise unchanged, reruns if and only if its read set intersects the diff.
+1. Compute the diff of F and F′, the sorted keys at which they differ (`db_diff`): walk both trees in key order together, and when both walks stand at the first key of the same subtree (the same node in memory, or the same offset of the same file, since an append-only file never changes an offset) skip it. Two versions of one database cost time proportional to the change: 10 changed keys of 1M take 604 steps. Two independent builds (two text fixtures) cost a merge of both.
+2. A test that ran with F, whose trace is otherwise unchanged, reruns if and only if its read set contains a changed key. A test that does not rerun takes F′'s hash in its trace.
+3. After an equivalence-proved edit (early cutoff) the recorded read set belongs to the old body, so it is widened to everything: the test reruns on the next fixture change. (Keeping it would also be sound, because the new body returns what the old one returns on every input, but then the recorded set would no longer be the one a rerun logs, which is what the full-rerun check compares.)
+
+The session's full rerun after each edit now also checks every test's read log against the recorded one (exact equality, or a widened set), so a skipped test is checked on both its result and what it read. Making `db_reads_meet` always answer "no" makes that check report `UNSOUND` on the first edit that renames a user, as it should.
+
+`examples/fixture.edits` (8 tests, every one calls the `users` fixture): adding `config/theme` reruns 2 (the theme lookup and the `db-count`-bounded scan); renaming user 2 reruns 3 (two lookups of user 2, one of which now fails, and the scan); the same map written in another order changes the file's hash but the diff is empty, so nothing reruns; returning to the first data after a proved rewrite of `name-of` reruns all 8 with z3 (6 widened sets) and 4 without. Each fixture edit costs 6 to 12 µs to hash and select, and every full rerun agrees.
+
+One caveat, the same as for the arena everywhere: a resource trap is not a value. A `db-put` on F′ copies nodes whose size depends on neighbouring keys the test never read, so arena use can differ between F and F′. The arena is 16 GB and a trap ends the process, so this cannot turn a pass into a different pass, only into a crash that a rerun would see.
 
 Why this is sound. A test observes a database only through the primitives, and each primitive's result is determined by the argument's contents on the logged interval. Every database a test can hold is F, or F after puts and deletes made by the test itself. At a key the test wrote, the result does not depend on F; at any other key, the database agrees with F. So the log over-approximates the keys of F that the test's results depend on (it also lists keys the test wrote itself, which only costs precision). If F and F′ agree on every logged interval, each primitive returns the same value in both runs, so by induction over the run the test executes the same code and returns the same result. The same argument covers a seed written as code once seeds are cached like fixtures, keyed by their Merkle hash, and the session's full-rerun check (`pure session`) is how such an optimisation gets verified before it is trusted, as with proof-driven early cutoff.
 
@@ -121,14 +210,25 @@ For context on the same machine and keys: `std::map<std::string, std::string>` (
 
 Over HTTP (`pure serve examples/db.pure http`, `build/http_load PORT PATH 16 5`, load generator on the same 4 cores): `GET /users/500` with 1,000 users served 65,000 requests/s (p50 210 µs), the same rate as `examples/web.pure`'s hello world on that run (64,000/s), so the database read is invisible at this scale. `GET /users`, a range scan over all 1,000 users in Pure, served 6,100 requests/s.
 
+On disk, same machine, `make dbfile-check` (the sandbox's virtual disk; an fdatasync costs 0.1 to 0.6 ms here and will differ on EBS or NVMe):
+
+| operation | result |
+|---|---:|
+| bulk load of 1M keys in key order, 1,000 durable commits of 1,000 puts | 2.4 µs/put, 0.58 ms write+fdatasync per commit, 91 MB file |
+| 1,000 commits of one random put each (request-sized) | 203 µs per commit, of which write+fdatasync 186 µs; 4.7 KB appended per commit |
+| reopen the 1M-key file | 0.08 ms (find and check one root record) |
+| get every key from the mapped file, page cache warm | 1.2 µs/get (the heap tree: 1.1 µs) |
+| diff of two versions of the file, 10 of 1M keys changed | 1.2 ms, 604 steps |
+
+A random put appends its whole root-to-leaf path (about 4.7 KB at 1M keys), so a log of small commits grows fast; compaction (below) is what bounds it.
+
 In tests (`pure test examples/db.pure`): 9 tests in 1.9 ms including 1,000 puts and a 1,002-key scan; the same tests pass on ARM64 under qemu.
 
 ## Limits and next steps
 
 - **Puts copy a path.** Inside one call, a node created by that call and not yet shared could be updated in place, as arrays will be once uniquely owned blocks are tracked; that would make a transaction of many puts cost about one path copy per node instead of one per put. Commit copies the new nodes once more into the heap; writing them straight into the heap when a call is known to be a transaction would remove that copy.
-- **No disk yet.** The append-only node log, root records, content hashes and compaction above are the next piece, followed by fixtures as data, the read-set selection rule and its full-rerun check in `pure session`.
-- **One committed database per process.** `pure serve --workers N` refuses a database handler for N > 1 until the database is a shared mapped file with a single writer.
-- **Read sets are logged but not yet used for selection** (`pure test --reads` prints them).
+- **The log is not wired into `pure serve`**, and has no per-node content hashes, compaction or retention policy yet; that belongs to the production database workstream. A fixture's identity is its file's bytes (text) or its last root record (log), not a canonical content hash, so a rewrite with equal contents is detected as a change with an empty diff.
+- **Fixtures:** at most 64 per process, text fixtures are parsed with the source reader (fine for thousands of pairs, slow for millions; a log is the format for big ones), and a fixture call is outside the proof fragment.
 - **Ordered queries are outside the proof fragment**, and counterexamples with database parameters are not yet rebuilt and confirmed on the machine.
 - **ELF builds (`pure build`) have no database.**
 - **The committed heap never returns memory to the operating system**; freed nodes go to per-size free lists.

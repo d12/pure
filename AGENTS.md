@@ -30,7 +30,7 @@ Two conventional concessions are deliberately dropped:
   - Developer: Apple M2 Pro, arm64-apple-darwin.
   - Agent sandbox: x86-64 Linux (Intel Xeon, KVM). x86-64 exists for development and testing here; ARM64 is the real target.
 
-Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: int-only proofs use the own solver (`src/solver.c`); Z3 still answers array and datatype queries until the own solver covers them. Nothing in prior literature is assumed true: question it and test it with experiments.
+Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: every claim in the repository is answered by the own solver (`src/solver.c`, `src/theory.c`); Z3 remains the fallback for queries the own solver leaves `unknown` and the `PURE_SOLVER=check` oracle. Nothing in prior literature is assumed true: question it and test it with experiments.
 
 ## Repository map
 
@@ -48,15 +48,21 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
 | `src/solver.c` | Own SMT solver for QF_BV: SMT-LIB parsing, rewrites, bit-blasting, CDCL; serves `smt.c` in-process (`PURE_SOLVER`). |
+| `src/theory.c` | Datatypes, arrays and lambdas for the own solver (`#include`d by `solver.c`): tuples, read-over-write, beta reduction, Ackermann and extensionality closure at check-sat, width reduction of order-only values. |
 | `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
+| `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
+| `src/backup.c` | `pure backup`: logical full and incremental backups of a database directory (`--db`) or node log (frames hashed and chained, state sums), verify, restore by k-way merge and bulk load. Format and operations in `docs/backup.md`; checked on 1M keys by `make backup-check`. |
+| `deploy/` | Single-node deployment: systemd units for the server and the backup timer, `install.sh`. |
+| `src/dbstore.c` | The production database behind `pure serve --db DIR`: hash-chained TXN/CKPT records in one file, group commit, checkpoints, compaction, forward-replay recovery, scrub, shared heap and snapshot pins for worker processes; checked by `make dbstore-check` (`tests/dbstore-check.c`). |
 | `src/elf.c` | Static ARM64 Linux ELF writer for `pure build` (no libc, no relocations). |
-| `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. |
+| `src/http.c` | `pure serve`: epoll HTTP/1.1 server that binds request/response records by field name and calls a JIT'd handler per request, arena reset between requests. Also runs flow handlers that call other services through `contract`s (`docs/effects.md`). |
 | `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`, `build`, `session`, `serve`); `#include`d by `pure.c`, not compiled separately. |
 | `bench/` | Benchmarks: kernels in Pure, C, Ruby, Python and JS (`run.sh`), code size (`size.sh`), the 100k-definition scale driver (`gen_scale.py`, `scale.c`), and HTTP req/s vs Puma/WEBrick (`http.sh`, `http_load.c`, `hello.ru`). Results are in `docs/design.md`. |
 | `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`; a first line `; load: FILES` names library files to load with it. |
 | `lib/` | The standard library in Pure (`bytes`, `ints`, `hash`), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
+| `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `research/reports/` | Two research reports on precise test selection that led to this design. |
 | `research/notes/` | Sourced notes behind the reports. |
@@ -68,11 +74,14 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ```bash
 make            # build/pure
 make test       # run tests in every examples/*.pure
-make prove      # run proofs; own solver, z3 on PATH only for array/datatype claims
+make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make blake3-check  # BLAKE3 against the official test vectors
 make db-check      # src/db.c on 1M keys against a reference, with timings
+make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
+make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
+make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
@@ -86,7 +95,7 @@ The guarantees depend on these. A change that weakens one must say so explicitly
 - **Tests are pure functions of the code they execute.** No globals, I/O, load-time code or dynamic dispatch. Calls resolve statically by name. Anything that breaks this breaks exact test selection.
 - **Every program terminates.** No recursion; loops have explicit bounds.
 - **Total, hardware-defined semantics.** Arithmetic is ARM64's: wrapping 64-bit, `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, shift amounts mod 64. Every primitive is defined on every input, and the SMT encoding must match the generated machine code exactly.
-- **Codegen of a definition depends only on its own body.** Calls go through the slot table, so an edit recompiles one definition and relinking is one pointer store.
+- **Codegen of a definition depends only on its own body**, except that production code inlines small callees: then it depends on its body and the inlined bodies, all named in its `code_key`, and an edit marks the inlining callers for rebuild (`reinline`/`prod_sync`, see `docs/design.md`, Inlining). Traced code (what tests run) never inlines. Calls go through the slot table, so an edit recompiles one definition in the edit loop and relinking is one pointer store.
 - **Content addressing.** Definitions are identified by Merkle hash; code and proofs are cached under it.
 - **Edits are atomic.** A rejected edit leaves the definition store untouched and well-formed.
 - **Selection is sound.** Any optimisation to test selection (e.g. proof-driven early cutoff) must be checked against a full rerun before it is trusted.
