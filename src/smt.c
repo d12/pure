@@ -11,10 +11,42 @@ static void z3_start(void) {
 #define ONE "#x0000000000000001"
 static int smt_tmp, smt_loop, smt_unroll = 64;
 static int smt_define(Def *d);
+/* Sorts: int is a 64-bit vector; a block type T is a datatype (mkT len data)
+ * whose data array is canonical (default element outside [0, len)), so SMT
+ * equality of two values is equality of what any program can observe. */
+static u8 sort_declared[MAXT];
+static void smt_sort(Buf *b, int t);
+static void elem_sort(Buf *b, int t) { if (t == T_BYTES) bput(b, "(_ BitVec 8)", 12); else smt_sort(b, telem[t]); }
+static void smt_dflt(Buf *b, int t) {
+    if (tkind[t] == 0) { bput(b, ZERO, strlen(ZERO)); return; }
+    bprintf(b, "(mkT%d %s ((as const (Array (_ BitVec 64) ", t, ZERO); elem_sort(b, t); bput(b, ")) ", 3);
+    if (t == T_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[t]); bput(b, "))", 2);
+}
+static void smt_sort(Buf *b, int t) {
+    if (tkind[t] == 0) { bput(b, "(_ BitVec 64)", 13); return; }
+    if (!sort_declared[t]) { sort_declared[t] = 1; Buf d = { 0 };
+        bprintf(&d, "(declare-datatypes ((T%d 0)) (((mkT%d (lenT%d (_ BitVec 64)) (datT%d (Array (_ BitVec 64) ", t, t, t, t);
+        elem_sort(&d, t); bput(&d, "))))))\n", 7); bput(&d, "", 1); fputs(d.p, z3in); free(d.p); }
+    bprintf(b, "T%d", t);
+}
 static void fname(Buf *b, Def *d) { bprintf(b, "d%016llx%016llx", (unsigned long long)d->mk.a, (unsigned long long)d->mk.b); }
 static int smt(Buf *b, Node *e) {
     switch (e->k) {
     case K_INT: bprintf(b, "#x%016llx", (unsigned long long)e->v); return 1;
+    case K_STR: { Buf s0 = { 0 }; bprintf(&s0, "((as const (Array (_ BitVec 64) (_ BitVec 8))) #x00)");
+        for (i64 i = 0; i < e->v; i++) { Buf s1 = { 0 }; bprintf(&s1, "(store %.*s #x%016llx #x%02x)", (int)s0.n, s0.p, (unsigned long long)i, e->str[i]); free(s0.p); s0 = s1; }
+        Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p);
+        bprintf(b, "(mkT%d #x%016llx %.*s)", T_BYTES, (unsigned long long)e->v, (int)s0.n, s0.p); free(s0.p); return 1; }
+    case K_LEN: bprintf(b, "(lenT%d ", e->kid[0]->ty); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
+    case K_GET: case K_BGET: { int t = smt_tmp++, at = e->kid[0]->ty;
+        bprintf(b, "(let ((g%d ", t); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (i%d ", t); if (!smt(b, e->kid[1])) return 0;
+        bprintf(b, ")) (ite (bvult i%d (lenT%d g%d)) %s(select (datT%d g%d) i%d)%s ", t, at, t, e->k == K_BGET ? "((_ zero_extend 56) " : "", at, t, t, e->k == K_BGET ? ")" : "");
+        if (!smt(b, e->kid[2])) return 0; bput(b, "))", 2); return 1; }
+    case K_ARR: case K_BYTES: { int t = smt_tmp++, at = e->ty; Buf s0 = { 0 }; smt_sort(&s0, at); free(s0.p);
+        bprintf(b, "(let ((n%d ", t); if (!smt(b, e->kid[0])) return 0;
+        bprintf(b, ")) (let ((n%d (ite (bvslt n%d %s) %s n%d))) (mkT%d n%d (lambda ((l%d (_ BitVec 64))) (ite (bvult l%d n%d) ", t, t, ZERO, ZERO, t, at, t, e->a, e->a, t);
+        if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); if (!smt(b, e->kid[1])) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
+        bput(b, " ", 1); if (e->k == K_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[at]); bput(b, ")))))", 5); return 1; }
     case K_LOC: bprintf(b, "l%d", e->a); return 1;
     case K_CALL: { Def *c = defs[e->a]; if (smt_define(c) < 0) return 0; bput(b, "(", 1); fname(b, c);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
@@ -67,8 +99,8 @@ static int smt(Buf *b, Node *e) {
 static int smt_define(Def *d) {
     if (d->smt_state) return d->smt_state; merkle(d);
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
-    for (int i = 0; i < d->np; i++) bprintf(&b, "(l%d (_ BitVec 64))", i);
-    bput(&b, ") (_ BitVec 64) ", 16);
+    for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
+    bput(&b, ") ", 2); smt_sort(&b, d->rty); bput(&b, " ", 1);
     if (!smt(&b, d->body)) { free(b.p); return d->smt_state = -1; }
     bput(&b, ")\n", 2); fputs(b.p, z3in); free(b.p); return d->smt_state = 1;
 }
@@ -81,28 +113,49 @@ static const char *z3_check(const char *query) {
 static void z3_model(char *out, int cap) { /* reads one balanced s-expression */
     int depth = 0, n = 0, started = 0; int c;
     while ((c = fgetc(z3out)) != EOF) { if (c == '(') { depth++; started = 1; } if (c == ')') depth--; if (n < cap - 1 && c != '\n') out[n++] = c; if (started && !depth) break; }
+    while (c != EOF && c != '\n') c = fgetc(z3out); /* the rest of the line, so the next reply starts fresh */
     out[n] = 0;
+}
+/* Universally quantified parameters.  A block parameter is built canonically
+ * from a free length and a free data array, with 0 <= len <= 2^32 (longer
+ * blocks trap on the machine, so no execution can observe one).  Nested blocks
+ * would need canonical elements too; they are outside the fragment for now. */
+static int smt_params(Buf *b, Def *p) {
+    for (int i = 0; i < p->np; i++) { int t = p->pty[i];
+        if (tkind[t] == 0) { bprintf(b, "(declare-const a%d (_ BitVec 64))\n", i); continue; }
+        if (t != T_BYTES && tkind[telem[t]] != 0) return 0; }
+    for (int i = 0; i < p->np; i++) { int t = p->pty[i]; if (tkind[t] == 0) continue; const char *es = t == T_BYTES ? "(_ BitVec 8)" : "(_ BitVec 64)";
+        bprintf(b, "(declare-const a%d_n (_ BitVec 64))\n(declare-const a%d_d (Array (_ BitVec 64) %s))\n(assert (and (bvsge a%d_n %s) (bvsle a%d_n #x0000000100000000)))\n", i, i, es, i, ZERO, i);
+        bprintf(b, "(define-fun a%d () T%d (mkT%d a%d_n (lambda ((j (_ BitVec 64))) (ite (bvult j a%d_n) (select a%d_d j) %s))))\n", i, t, t, i, i, i, t == T_BYTES ? "#x00" : ZERO); }
+    return 1;
+}
+static void get_cex(Def *p, char *cex, int cexcap) {
+    Buf q = { 0 }; bput(&q, "(get-value (", 12);
+    for (int i = 0; i < p->np; i++) { if (tkind[p->pty[i]] == 0) bprintf(&q, " a%d", i); else bprintf(&q, " a%d_n a%d_d", i, i); }
+    bput(&q, "))\n", 3); fputs(q.p, z3in); fflush(z3in); free(q.p); z3_model(cex, cexcap);
 }
 /* proves (prove name (x...) e): e != 0 for all inputs.  -> 1 proved, 0 refuted, -1 outside, -2 unknown */
 static int prove(Def *p, char *cex, int cexcap) {
     if (smt_define(p) < 0) return -1;
+    for (int i = 0; i < p->np; i++) { Buf t = { 0 }; smt_sort(&t, p->pty[i]); free(t.p); }
     Buf b = { 0 }; bput(&b, "(push)\n", 7);
-    for (int i = 0; i < p->np; i++) bprintf(&b, "(declare-const a%d (_ BitVec 64))\n", i);
+    if (!smt_params(&b, p)) { free(b.p); return -1; }
     bput(&b, "(assert (= (", 12); fname(&b, p); for (int i = 0; i < p->np; i++) bprintf(&b, " a%d", i); bprintf(&b, ") %s))\n(check-sat)\n", ZERO);
     const char *r = z3_check(b.p); free(b.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
-    if (res == 0 && cex) { Buf q = { 0 }; bput(&q, "(get-value (", 12); for (int i = 0; i < p->np; i++) bprintf(&q, " a%d", i); bput(&q, "))\n", 3); fputs(q.p, z3in); fflush(z3in); free(q.p); z3_model(cex, cexcap); }
+    if (res == 0 && cex) get_cex(p, cex, cexcap);
     fputs("(pop)\n", z3in); fflush(z3in); return res;
 }
 /* are two versions of a function equal on every input? same codes as prove */
 static int prove_equiv(Def *a, Def *b, char *cex, int cexcap) {
-    if (a->np != b->np) return 0;
+    if (a->np != b->np || a->rty != b->rty) return 0; for (int i = 0; i < a->np; i++) if (a->pty[i] != b->pty[i]) return 0;
     if (smt_define(a) < 0 || smt_define(b) < 0) return -1;
+    for (int i = 0; i < a->np; i++) { Buf t = { 0 }; smt_sort(&t, a->pty[i]); free(t.p); }
     Buf q = { 0 }; bput(&q, "(push)\n", 7);
-    for (int i = 0; i < a->np; i++) bprintf(&q, "(declare-const a%d (_ BitVec 64))\n", i);
+    if (!smt_params(&q, a)) { free(q.p); return -1; }
     bput(&q, "(assert (not (= (", 17); fname(&q, a); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i);
     bput(&q, ") (", 3); fname(&q, b); for (int i = 0; i < a->np; i++) bprintf(&q, " a%d", i); bput(&q, "))))\n(check-sat)\n", 16);
     const char *r = z3_check(q.p); free(q.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
-    if (res == 0 && cex) { Buf g = { 0 }; bput(&g, "(get-value (", 12); for (int i = 0; i < a->np; i++) bprintf(&g, " a%d", i); bput(&g, "))\n", 3); fputs(g.p, z3in); fflush(z3in); free(g.p); z3_model(cex, cexcap); }
+    if (res == 0 && cex) get_cex(a, cex, cexcap);
     fputs("(pop)\n", z3in); fflush(z3in); return res;
 }
 

@@ -50,7 +50,7 @@ static int intern(const char *s, int n) {
 }
 
 /* ------------------------------------------------------------ reader */
-typedef struct SX { u8 k; int n; i64 v; int sym; struct SX **kid; const char *src; int srclen; } SX; /* k: 0 int, 1 sym, 2 list */
+typedef struct SX { u8 k; int n; i64 v; int sym; struct SX **kid; const char *src; int srclen; u8 *str; } SX; /* k: 0 int, 1 sym, 2 list, 3 string (bytes in str, length in v) */
 static const char *rp, *rend;
 static void skipws(void) { for (;;) { while (rp < rend && (*rp == ' ' || *rp == '\n' || *rp == '\t' || *rp == '\r')) rp++; if (rp < rend && *rp == ';') { while (rp < rend && *rp != '\n') rp++; continue; } return; } }
 static SX *readx(void) {
@@ -61,6 +61,15 @@ static SX *readx(void) {
         for (;;) { skipws(); if (rp >= rend) die("unclosed ("); if (*rp == ')') { rp++; break; }
             if (x->n == cap) { cap *= 2; x->kid = realloc(x->kid, cap * sizeof(SX *)); } x->kid[x->n++] = readx(); }
     } else if (*rp == ')') die("unexpected )");
+    else if (*rp == '"') { /* "..." with escapes \\ \" \n \t \r \0 \xHH; any byte is representable */
+        rp++; Buf b = { 0 };
+        for (;;) { if (rp >= rend) die("unclosed string"); u8 c = *rp++; if (c == '"') break;
+            if (c == '\\') { if (rp >= rend) die("bad escape"); c = *rp++;
+                if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r'; else if (c == '0') c = 0;
+                else if (c == 'x') { if (rend - rp < 2 || !isxdigit((u8)rp[0]) || !isxdigit((u8)rp[1])) die("bad \\x escape"); char h[3] = { rp[0], rp[1], 0 }; c = (u8)strtol(h, 0, 16); rp += 2; }
+                else if (c != '\\' && c != '"') die("bad escape"); }
+            bput(&b, &c, 1); }
+        x->k = 3; x->v = b.n; x->str = (u8 *)b.p; }
     else {
         const char *s = rp; while (rp < rend && !strchr(" \n\t\r();", *rp)) rp++;
         int n = rp - s; char *end;

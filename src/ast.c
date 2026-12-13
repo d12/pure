@@ -1,17 +1,36 @@
 /* ------------------------------------------------------------ AST */
-enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR };
+enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR,
+       K_STR, K_LEN, K_GET, K_BGET, K_ARR, K_BYTES };
+/* Types.  Values are 64-bit words: an int, or a pointer to an immutable block
+ * [len][elements] in the per-call arena.  (arr T) elements are words, bytes
+ * elements are bytes.  Every operation that reads memory names its element
+ * width in the syntax (get vs bget), so the machine code of a definition never
+ * depends on another definition's types, only the type check does. */
+enum { T_INT, T_BYTES };
+#define MAXT 4096
+static int tkind[MAXT] = { 0, 1 }, telem[MAXT], ntypes = 2; /* kind: 0 int, 1 bytes, 2 arr */
+static int arr_of(int el) { for (int t = 2; t < ntypes; t++) if (telem[t] == el) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 2; telem[ntypes] = el; return ntypes++; }
+static void ser_type(Buf *b, int t) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t]); }
+static int S_int, S_bytes, S_arr, S_len, S_get, S_bget;
+static int parse_type(SX *x) {
+    if (x->k == 1 && x->sym == S_int) return T_INT;
+    if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
+    if (x->k == 2 && x->n == 2 && x->kid[0]->k == 1 && x->kid[0]->sym == S_arr) return arr_of(parse_type(x->kid[1]));
+    die("bad type: expected int, bytes or (arr T)"); return 0;
+}
 enum { P_ADD, P_SUB, P_MUL, P_DIV, P_MOD, P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_MIN, P_MAX,
        P_EQ, P_NE, P_LT, P_LE, P_GT, P_GE, P_NEG, P_NOT, NPRIM };
 static const char *prim_names[NPRIM] = { "+", "-", "*", "/", "%", "band", "bor", "bxor", "shl", "shr", "min", "max",
                                          "==", "!=", "<", "<=", ">", ">=", "neg", "not" };
 static int prim_sym[NPRIM];
 static int S_def, S_test, S_prove, S_if, S_let, S_for, S_while, S_and, S_or;
-typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; } Node;
+typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty; u8 *str; } Node; /* ty: set by the type check */
 static Node *mk(u8 k, int n) { Node *e = xcalloc(1, sizeof *e); e->k = k; e->n = n; if (n) e->kid = xcalloc(n, sizeof(Node *)); return e; }
 
 enum { D_FN, D_TEST, D_PROVE };
 typedef struct Def {
     int sym; u8 kind; int np, nloc; Node *body;
+    int pty[6], rty; int *lty;   /* parameter, result and local types */
     H sh;                 /* shallow hash: body with callees by name */
     H mk; u8 mk_state;    /* Merkle hash: callees by Merkle hash; 0 stale 1 busy 2 ok */
     int *callees; int ncallees;
@@ -32,6 +51,7 @@ static Node *conv_bind(SX *name, SX *rest, int *idx) {
 }
 static Node *conv(SX *x) {
     if (x->k == 0) { Node *e = mk(K_INT, 0); e->v = x->v; return e; }
+    if (x->k == 3) { Node *e = mk(K_STR, 0); e->v = x->v; e->str = x->str; return e; }
     if (x->k == 1) {
         for (int i = env_n - 1; i >= 0; i--) if (env_sym[i] == x->sym) { Node *e = mk(K_LOC, 0); e->a = env_idx[i]; return e; }
         if (!strcmp(sym_name[x->sym], "true")) { Node *e = mk(K_INT, 0); e->v = 1; return e; }
@@ -46,6 +66,11 @@ static Node *conv(SX *x) {
         if (x->n != 4) die("let takes 3"); Node *e = mk(K_LET, 2); e->kid[0] = conv(x->kid[2]);
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e;
     }
+    if (h == S_len) { if (x->n != 2) die("(len a)"); Node *e = mk(K_LEN, 1); e->kid[0] = conv(x->kid[1]); return e; }
+    if (h == S_get || h == S_bget) { if (x->n != 4) die("(get a i default)"); Node *e = mk(h == S_get ? K_GET : K_BGET, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
+    if (h == S_arr || h == S_bytes) { /* (arr n i body): element i is body, for i in [0, max(n,0)) */
+        if (x->n != 4) die("(arr n i body)"); Node *e = mk(h == S_arr ? K_ARR : K_BYTES, 2); e->kid[0] = conv(x->kid[1]);
+        int save = env_n; conv_bind(x->kid[2], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e; }
     if (h == S_for || h == S_while) {
         int w = h == S_while; if (x->n != 7 + w) die("for/while arity");
         Node *e = mk(K_FOR, 5);
@@ -67,8 +92,9 @@ static Node *conv(SX *x) {
 /* serialisation for hashing */
 static void ser(Buf *b, Node *e, int merkle) {
     u8 hd[4] = { e->k, e->op, (u8)e->n, (u8)(e->n >> 8) }; bput(b, hd, 4);
-    if (e->k == K_INT) bput(b, &e->v, 8);
-    if (e->k == K_LOC || e->k == K_LET || e->k == K_FOR) bput(b, &e->a, 4);
+    if (e->k == K_INT || e->k == K_STR) bput(b, &e->v, 8);
+    if (e->k == K_STR) bput(b, e->str, e->v);
+    if (e->k == K_LOC || e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) bput(b, &e->a, 4);
     if (e->k == K_FOR) bput(b, &e->v, 8);
     if (e->k == K_CALL) {
         if (merkle) { Def *c = defs[e->a]; bput(b, &c->mk, 16); }
@@ -77,7 +103,8 @@ static void ser(Buf *b, Node *e, int merkle) {
     for (int i = 0; i < e->n; i++) { if (e->kid[i]) ser(b, e->kid[i], merkle); else bput(b, "\xff\xff\xff\xff", 4); }
 }
 static H def_hash(Def *d, int merkle) {
-    Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2); ser(&b, d->body, merkle);
+    Buf b = { 0 }; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2);
+    for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i]); ser_type(&b, d->rty); ser(&b, d->body, merkle);
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
 static void merkle(Def *d) {
@@ -90,11 +117,14 @@ static Def *parse_def(SX *f) {
     int h = f->kid[0]->sym; Def *d = xcalloc(1, sizeof *d);
     if (f->kid[1]->k != 1) die("name expected"); d->sym = f->kid[1]->sym;
     env_n = 0; cur_nloc = 0; cl_n = 0; SX *body;
-    if (h == S_def || h == S_prove) {
-        if (f->n != 4 || f->kid[2]->k != 2) die("(def name (params) body)");
+    if (h == S_def || h == S_prove) { /* params: x (an int) or (x T); (def f params T body) gives a result type, default int */
+        if ((f->n != 4 && !(h == S_def && f->n == 5)) || f->kid[2]->k != 2) die("(def name (params) [type] body)");
         d->kind = h == S_def ? D_FN : D_PROVE; d->np = f->kid[2]->n; if (d->np > 6) die("max 6 params");
-        for (int i = 0; i < d->np; i++) { int ix; conv_bind(f->kid[2]->kid[i], 0, &ix); }
-        body = f->kid[3];
+        for (int i = 0; i < d->np; i++) { SX *p = f->kid[2]->kid[i]; int ix;
+            if (p->k == 2) { if (p->n != 2) die("param: x or (x T)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; }
+            conv_bind(p, 0, &ix); }
+        d->rty = f->n == 5 ? parse_type(f->kid[3]) : T_INT;
+        body = f->kid[f->n - 1];
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
     else die("unknown top-level form %s", sym_name[h]);
     d->body = conv(body); d->nloc = cur_nloc;

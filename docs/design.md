@@ -10,6 +10,7 @@ Where things now live:
 | `src/*.c` | The native prototype in C: a unity build rooted at `src/pure.c` (see AGENTS.md for the per-file map) |
 | `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`, `build`), included by `pure.c` |
 | `examples/basics.pure` | Example program with tests and proofs |
+| `examples/data.pure` | Arrays, bytes (strings) and proofs over them |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
 | `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
@@ -46,15 +47,28 @@ On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()`
 The surface syntax is an interchange format for agents. The canonical program is the store of definitions, keyed by hash.
 
 ```
-(def f (a b) expr)        function on 64-bit integers; no recursion, so every call terminates
-(test name expr)          closed expression; passes iff it evaluates to nonzero
-(prove name (x y) expr)   claim: expr != 0 for ALL 64-bit values of x, y
-expr: int | var | (if c t e) | (let x v body) | (and a b) | (or a b)
+(def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
+(test name expr)            closed int expression; passes iff it evaluates to nonzero
+(prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
+T: int | bytes | (arr T)
+expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0
+      (arr n i body)    (arr T): element i = body, for i in [0, max(n,0))
+      (bytes n i body)  bytes: element i = low byte of body
+      (len a)           length of an (arr T) or bytes
+      (get a i d)       element i of an (arr T), or d if i is out of range
+      (bget s i d)      byte i of bytes, zero-extended, or d if out of range
       (prim args) | (f args)
-prims: + - * / % band bor bxor shl shr min max == != < <= > >= neg not
+prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
+strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 ```
+
+**Data is immutable blocks in a per-call arena.** A value is a 64-bit word: an int, or a pointer to `[len][elements]`, words for `(arr T)` and bytes for `bytes`. Blocks are never mutated, so a string literal lives inside the function's own machine code, and sharing is always safe. Every top-level call (a test, a `run`, later a request) starts with an empty bump arena (`ARENA` control words at a fixed address, 16 GB reserved with `MAP_NORESERVE`), and nothing but the result outlives it, so there is no GC. Allocation is inline: one load, add, compare and store. An arena overflow, or a length above 2^32, executes a trap instruction (`ud2`/`brk`) and the process exits with code 3: it is a resource limit like stack overflow, not a value, and proofs are about executions that do not trap.
+
+**The type check is local.** `src/types.c` checks a definition against its own annotations and its callees' signatures only; `put_def` re-checks the direct callers when a signature changes, and a failed check leaves the store untouched. Types never reach code generation: every operation that reads memory names its element width in the syntax (`get` versus `bget`), so the machine code of a definition still depends only on its own body. Parameter and result types are part of the shallow hash. Accessors are total: reads take an explicit default for out-of-range indices (one unsigned compare covers negative indices), and constructors clamp negative lengths to 0.
+
+**Proofs cover data.** A block type `T` is an SMT datatype `(mkT len data)` with an `(Array (_ BitVec 64) E)` data field. Constructors are Z3 lambdas that put the default element outside `[0, len)`, so values are canonical and SMT equality is observable equality. A block parameter of a `prove` is built the same way from a free length in `[0, 2^32]` and a free array. Nested block parameters (`(arr (arr int))`) are outside the fragment for now, as are loops whose bounds are not constants (`(for i 0 (len s) ...)`); constructors with symbolic lengths are fine. In `examples/data.pure`, `cat-len`, `cat-right`, `upper-len` and `upper-idempotent` are proved for strings of every length in 1 to 94 ms each, and the first draft of `cat-right` was refuted with a real counterexample (a negative index).
 
 **Arithmetic follows the ARM64 hardware.** Arithmetic wraps at 64 bits; `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, and shift amounts are taken mod 64. This is the chosen target-specific design: ARM's `sdiv` and `msub` implement it with no branches, and SMT-LIB bit-vectors express it exactly, so proofs are about the real machine semantics. x86-64 emulates it with two branches around `idiv`.
 
@@ -79,6 +93,8 @@ Comparisons fuse into branches, `for` loops are rotated, and results stay in the
 From the native prototype, on this session's Xeon VM unless noted:
 
 - `basics.pure`: 7 of 7 tests pass on x86-64, and on ARM64 under qemu.
+- `data.pure`: 10 of 10 tests pass on x86-64 and on ARM64 under qemu; 24 definitions compile in 0.19 ms (3,880 bytes x86-64, 4,744 bytes ARM64). Proofs: 6 proved, `wrong-upper-first` refuted with `s = "pp"`.
+- Bytes throughput: build a 100 MB string, upper-case it, count one byte (`(count-byte (upper (bytes n i (+ 97 (% i 26)))) 65)`, n = 10^8): Pure 534 ms; the same loops in C take 513 ms at -O0 and 258 ms at -O2 (`gcc`, wall time including page faults). Pure is at C -O0 here; the gap to -O2 is per-element bounds checks, the `%` branch pair and no vectorisation.
   - 19 definitions compile in 0.11 ms (1,195 bytes of x86-64 code; 1,764 bytes on ARM64).
   - `count-primes 200000` returns 17,984, correct, in 19.8 ms natively and 48.8 ms under qemu.
 - Proofs:
@@ -109,7 +125,7 @@ From the Python prototype (`research/python-prototype/`, report 2):
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
 5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
-   - records, arrays and strings, with per-request arena allocation (a request is a pure function, so it needs no GC);
+   - arrays, bytes/strings and the per-call arena: done (`examples/data.pure`). Next: records (named fixed-layout blocks whose layout hash joins the shallow hash of every user), sum types/options, a standard library of string and array functions written in Pure, bounded proofs over loops with symbolic bounds (`for i 0 (len s)` unrolled up to a declared maximum length, reported as "proved up to N"), in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
 8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule.
@@ -120,5 +136,7 @@ From the Python prototype (`research/python-prototype/`, report 2):
 - **No memory is reclaimed.** Code from replaced definitions leaks in the code region, and replaced AST nodes leak.
 - **Fixed limits:** at most 6 parameters per function; ARM64 frames are capped at 4,095 bytes; symbol and trace tables are fixed at 1M entries.
 - **Trace cost scales with symbols, not work.** `run_test` clears and scans the whole trace table per test, so a 100k-symbol program costs about 100 KB per test.
+- **Array-building folds are O(n²).** `(for ... acc (arr ...))` copies the accumulator on every step until in-place update of uniquely owned blocks lands.
+- **`pure build` rejects block types and allocation** until the ELF sets up an arena.
 - **Z3 is an external dependency,** and its first query is slow (~290 ms).
 - **ARM64 has only been tested under qemu,** not on real Graviton or M2 hardware.
