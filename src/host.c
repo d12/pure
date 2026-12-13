@@ -418,13 +418,14 @@ static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) re
  * keys K", and is closed.  It is the host's operations port, separate from the program's, so the program's
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
  * loop runs and, with a database, it can pin the current version. */
-static int hst_health = -1;
+static int hst_health = -1; static struct stat hst_st;
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
     if (lv_r) n += snprintf(b + n, 160, " live %llu subs %llu pushes %llu published %llu overruns %llu", (unsigned long long)lv_conns, (unsigned long long)lv_nsubs, (unsigned long long)lv_pushes, (unsigned long long)lv_pubs, (unsigned long long)lv_overruns);
     if (tk_on()) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
-    if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin(); }
+    if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin();
+        if (dbs_file) n += snprintf(b + n, 256, " file %llu disk %llu db-live %llu cleaned %llu punched %llu", (unsigned long long)dbs->end, (unsigned long long)(fstat(dbsf.fd, &hst_st) ? 0 : hst_st.st_blocks * 512), (unsigned long long)dbs->live, (unsigned long long)dbs->cleaned, (unsigned long long)dbs->punched); }
     if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }

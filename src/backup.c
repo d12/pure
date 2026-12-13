@@ -123,7 +123,15 @@ static int bk_dbs_pick(const char *dir, u64 at, u64 at_time, u64 *seq, H *src, c
     u64 size = st.st_size; u8 *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
     if (m == MAP_FAILED || *(u64 *)m != DBS_MAGIC) { if (m != MAP_FAILED) munmap(m, size); snprintf(err, 256, "%s: not a database (magic)", path); return 0; }
     u64 cand[2] = { 0, 0 }, cs[2] = { 0, 0 }; H prev = { 0, 0 }; int first = 1; /* cand[0]: offset of the newest commit's record, cand[1]: the one before */
-    for (u64 off = DBS_HDR; off + sizeof(DbRec) <= size;) { DbRec *r = (DbRec *)(m + off);
+    /* from the newest checkpoint that is not past at: a file cut into segments has holes before it (src/dbstore.c,
+     * Segments), and only the two checkpoints the superblocks name, with the log after them, are kept whole */
+    u64 start = DBS_HDR, sh = ((u64 *)m)[3], bn = 0; int nsb = 0;
+    for (int i = 0; i < 2; i++) { DbSuper *s = (DbSuper *)(m + 1024 + 64 * i); if (s->magic != DBS_SUPM || !heq(hbytes((u8 *)s + 16, sizeof *s - 16), s->hash)) continue; nsb++;
+        if (s->ckpt < DBS_HDR || s->ckpt + sizeof(DbRec) > size || (start != DBS_HDR && s->n < bn)) continue;
+        DbRec *r = (DbRec *)(m + s->ckpt); if (r->kind != REC_CKPT || r->seq != s->seq || r->len > size - s->ckpt - sizeof *r || (at && s->seq > at) || (at_time && r->time > at_time)) continue;
+        if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { start = s->ckpt; bn = s->n; } }
+    if (start == DBS_HDR && sh && nsb) { munmap(m, size); snprintf(err, 256, "%s: no checkpoint at or before the given commit or time is kept", path); return 0; }
+    for (u64 off = start; off + sizeof(DbRec) <= size;) { DbRec *r = (DbRec *)(m + off);
         if (r->magic != DBS_RECM || r->kind < REC_TXN || r->kind > REC_NODES || r->len > size - off - sizeof *r || (r->len & 7) || (!first && !heq(r->prev, prev))) break;
         if ((at && r->seq > at) || (at_time && r->time > at_time)) break;
         if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; cand[0] = off; cs[0] = r->seq; } else if (r->kind != REC_NODES) cand[0] = off; /* a large checkpoint's NODES records precede its CKPT */
