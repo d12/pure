@@ -63,7 +63,7 @@ typedef struct {
     u64 pubv, epoch, seq, gen; i64 root; /* the published version, under the seqlock pubv */
     u64 written, durable;                /* highest sequence number appended, and covered by an fdatasync */
     u64 pins[DBS_MAXW];                  /* the epoch each worker reads, or ~0 */
-    u64 end, ckpt_off, since, nsuper; H prev;
+    u64 end, ckpt_off, since, nsince, nsuper; H prev; /* since: log bytes after the newest checkpoint; nsince: commits */
     u64 ph, pt; struct { u64 epoch; i64 root; } pend[DBS_NPEND]; /* superseded heap roots waiting for readers */
     u64 live, switch_epoch, drop_gen;    /* compaction: live bytes after the last one; the epoch of the last switch; the generation whose predecessor may be unmapped */
     u64 cstate, c_from, c_seq, c_root, c_end, c_live; H c_prev; u64 alloc; /* 1 running, 2 done: copied tree of commit c_seq (file offset c_from) in data.new */
@@ -98,7 +98,7 @@ static u8 *dbs_slot[2]; static u64 dbs_slotn, dbs_mygen, dbs_mydrop; static char
 static int dbs_sh_new = 23, dbs_rfd = -1; static u32 *dbs_segt; static u8 *dbs_sst; static u64 *dbs_sqe, dbs_nseg; /* sst: 0 in use, 1 dead (waits a checkpoint), 2 queued at epoch sqe, 3 punched */
 static int dbs_acct_bad;
 static double dbs_clean_ratio = 1.25;
-static double dbs_compact_ratio = 2; static u64 dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
+static double dbs_compact_ratio = 2; static u64 dbs_ckpt_commits = 50000, dbs_ckpt_bytes = 64UL << 20, dbs_ckpt_heap = 1UL << 30, dbs_compact_min = 256UL << 20;
 /* a compaction child paces its writes: dirty pages are written back in 8 MB steps and it waits for the step
  * before, so it never builds the backlog that the serving fdatasyncs would wait behind (a device flush
  * writes back everything), and it keeps under PURE_DB_COMPACT_MBPS (default 64; 0 = no limit) unless the file
@@ -505,7 +505,7 @@ static void dbs_switch(void) {
     if (os_datasync(fd) || rename(p, q)) die("cannot install the compacted database"); dbs_syncdir();
     if (flock(fd, LOCK_EX | LOCK_NB)) die("cannot lock the compacted database");
     close(dbsf.fd); dbsf.fd = fd; dbsf.map = b; dbs_mygen = g;
-    dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->live = dbs->c_live; dbs->used = l.end; dbs->compactions++;
+    dbs->end = l.end; dbs->alloc = l.end; dbs->prev = l.prev; dbs->nsuper = 1; dbs->since = since; dbs->nsince = 0; dbs->live = dbs->c_live; dbs->used = l.end; dbs->compactions++;
     dbs->switch_epoch = dbs->epoch + 1; dbs->cstate = 0;
     dbs_publish_gen(root, seq, g); /* the gen moved with it, so any result computed on the old file reruns */
     dbs_checkpoint();
@@ -527,7 +527,7 @@ static void dbs_checkpoint(void) {
     dbs_fsync(); dbs_super(dbsf.fd, dbs->seq, at, dbs->nsuper + 1, dbs->live); dbs_fsync(); dbs->nsuper++;
     if (dbs->acct) { dbs_retire(begin); dbs->ck_root = ro; dbs->ck_begin = begin; dbs->ck_bytes = l.end - begin; }
     dbs_usage();
-    dbs->ckpt_off = at; dbs->since = 0; dbs->ckpts++; __atomic_store_n(&dbs->written, dbs->seq, __ATOMIC_RELEASE); __atomic_store_n(&dbs->durable, dbs->seq, __ATOMIC_RELEASE);
+    dbs->ckpt_off = at; dbs->since = dbs->nsince = 0; dbs->ckpts++; __atomic_store_n(&dbs->written, dbs->seq, __ATOMIC_RELEASE); __atomic_store_n(&dbs->durable, dbs->seq, __ATOMIC_RELEASE);
     dbs_publish(ro ? (i64)(dbsf.map + ro) : 0, dbs->seq);
 }
 /* the write set of a commit, straight into the record: db_diff's walk (shared subtrees skipped), emitting
@@ -590,16 +590,19 @@ static u64 dbs_commit_ws(i64 start, i64 nd, DbWs *w) { /* start: current; nd: st
     if (nd == start || !w->n) return 0; u64 seq = dbs->seq + 1;
     if (dbs_file) {
         Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
-        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n;
+        dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n; dbs->nsince++;
     }
     dbs_publish(db_keep(nd), seq); dbs->commits++;
     __atomic_store_n(&dbs->written, seq, __ATOMIC_RELEASE);
-    if (dbs_file && (dbs->since > dbs_ckpt_bytes || hs->used > dbs_ckpt_heap)) { dbs_checkpoint();
+    if (dbs_file && (dbs->since > dbs_ckpt_bytes || dbs->nsince > dbs_ckpt_commits || hs->used > dbs_ckpt_heap)) { /* commits bound recovery's replay: about 20 us each with a warm cache, 75 us cold, at 1M users */ dbs_checkpoint();
         if (dbs->cstate == 1 && dbs->c_pid > 0 && kill(dbs->c_pid, 0) && errno == ESRCH) { char p[4200]; dbs_path(p, sizeof p, "data.new"); unlink(p);
             if (dbs->verbose) fprintf(stderr, "pure db: the compaction child %lld died; starting over\n", (long long)dbs->c_pid); dbs->c_pid = 0; dbs->cstate = 0; }
         if (!dbs->cstate && dbs->drop_gen == dbs->gen && (dbs->used > dbs_compact_ratio * dbs->live + dbs_compact_min || dbs->end > (dbs->fsh && dbs_nsegs(dbs->fsh) << dbs->fsh < dbs_slotn ? dbs_nsegs(dbs->fsh) << dbs->fsh : dbs_slotn) / 2)) dbs_compact_start(); }
     return seq;
 }
+/* a clean stop (SIGTERM, SIGINT): checkpoint what the log holds after the newest checkpoint, so the next start
+ * replays nothing.  Under the commit lock, from the event loop (never from the handler: the lock may be held). */
+static void dbs_shutdown(void) { if (!dbs || !dbs_file) return; dbs_lock(); if (dbs->nsince) dbs_checkpoint(); dbs_unlock(); }
 static DbWs dbs_ws1;
 static u64 dbs_commit(i64 start, i64 nd) { dbs_ws(&dbs_ws1, start, nd); return dbs_commit_ws(start, nd, &dbs_ws1); }
 /* wait until every commit up to need is on disk: whoever takes the sync lock first syncs for everyone
@@ -674,7 +677,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     pthread_mutex_init(&dbs->synclock, &a);
     pthread_mutex_init(&dbs->lock, &a); pthread_mutexattr_destroy(&a);
     for (int w = 0; w < DBS_MAXW; w++) dbs->pins[w] = ~0ULL;
-    const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
+    const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_CKPT_COMMITS"))) dbs_ckpt_commits = strtoull(e, 0, 10); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
     if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_COMPACT_RATIO"))) dbs_compact_ratio = atof(e);
     if ((e = getenv("PURE_DB_SEG_KB"))) { int k = 10; while (k < 29 && (1ULL << k) < (u64)(atof(e) * 1024)) k++; dbs_sh_new = k < 14 ? 14 : k; } /* new files only */
     if ((e = getenv("PURE_DB_CLEAN_RATIO"))) dbs_clean_ratio = atof(e);
@@ -718,8 +721,8 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
         pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (DbRec *r; (r = dbs_rec(off, size, &prev)); off += sizeof *r + r->len) {
         if (at_seq && r->seq > at_seq) break;
-        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay_ops(r, &x, &root, &nops, mark); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; }
-        else if (r->kind == REC_CKPT) { arena_ctl[0] = mark; db_release(root); x = root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
+        if (r->kind == REC_TXN) { if (r->seq != seq + 1 || !dbs_txn_ok(r)) break; dbs_replay_ops(r, &x, &root, &nops, mark); seq = r->seq; nrec++; dbs->since += sizeof *r + r->len; dbs->nsince++; }
+        else if (r->kind == REC_CKPT) { arena_ctl[0] = mark; db_release(root); x = root = r->aux ? (i64)(dbsf.map + r->aux) : 0; seq = r->seq; dbs->ckpt_off = off; dbs->since = dbs->nsince = 0; if (dbs->acct) dbs->acct = dbs_load_table(dbsf.map, off, (off >> dbs->fsh) + 1); }
         if (dbs->acct) dbs_spans(dbs_segt, dbs->fsh, off, sizeof *r + r->len);
         prev = r->hash; }
     u64 top = arena_ctl[0]; dbs_fold(&x, &root, mark); dbs_fold_at = 0; pf_stop = 1; for (int i = 0; i < npf; i++) pthread_join(pft[i], 0);
