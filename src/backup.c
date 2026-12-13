@@ -312,6 +312,49 @@ static int bk_chain_to(const char *dir, BkFile *f, int n, u64 to, char ***paths)
 }
 static void bk_hex(char *o, H h) { sprintf(o, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
 
+/* ---- import: entries in any order, laid out as a TXN payload without tombstones ([len][key] then [len][value],
+ * lengths 8-byte little-endian, each block padded to 8), from files or stdin.  Sorted here (radix on the first 8
+ * key bytes, then the ties by key), a key given twice is refused, and the result is written bottom-up as a new
+ * database at commit 1: the counterpart of COPY for an initial load. */
+typedef struct { u64 pre; i64 k; } BkIe;
+static int bk_iecmp(const void *a, const void *b) { const BkIe *x = a, *y = b; return x->pre != y->pre ? (x->pre > y->pre) - (x->pre < y->pre) : kcmp(x->k, y->k); }
+static void bk_isort(BkIe *a, BkIe *t, u64 n) {
+    u64 *c = xmalloc(65536 * 8); BkIe *src = a, *dst = t;
+    for (int s = 0; s < 64; s += 16) { memset(c, 0, 65536 * 8); for (u64 i = 0; i < n; i++) c[(src[i].pre >> s) & 0xffff]++;
+        int one = 0; for (int j = 0; j < 65536; j++) if (c[j] == n) one = 1; if (one) continue; /* every key has the same 16 bits here */
+        u64 o = 0; for (int j = 0; j < 65536; j++) { u64 x = c[j]; c[j] = o; o += x; }
+        for (u64 i = 0; i < n; i++) dst[c[(src[i].pre >> s) & 0xffff]++] = src[i];
+        BkIe *x = src; src = dst; dst = x; }
+    if (src != a) memcpy(a, src, n * sizeof *a); free(c);
+    for (u64 i = 0, j; i < n; i = j) { for (j = i + 1; j < n && a[j].pre == a[i].pre; j++) {} if (j - i > 1) qsort(a + i, j - i, sizeof *a, bk_iecmp); }
+}
+static int bk_import(char **paths, int np, const char *o) {
+    { char dp[4200]; struct stat st; snprintf(dp, sizeof dp, "%s/data", o); if (!stat(dp, &st)) die("%s exists: import writes a new database", dp); }
+    double t0 = now(); typedef struct { const u8 *p; u64 n; } In; In *in = xcalloc(np, sizeof *in); u64 n = 0;
+    for (int f = 0; f < np; f++) {
+        if (!strcmp(paths[f], "-")) { size_t cap = 1 << 26, m = 0; u8 *b = xmalloc(cap); ssize_t r;
+            while ((r = read(0, b + m, cap - m)) > 0) { m += r; if (m == cap) { b = realloc(b, cap *= 2); if (!b) die("oom"); } }
+            in[f].p = b; in[f].n = m; }
+        else { int fd = open(paths[f], O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) die("cannot open %s", paths[f]);
+            in[f].n = st.st_size; in[f].p = st.st_size ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : (u8 *)""; if (in[f].p == MAP_FAILED) die("cannot map %s", paths[f]); close(fd); }
+        const u8 *p = in[f].p, *e = p + in[f].n;
+        while (p < e) { if (e - p < 16) break; i64 kl = *(i64 *)p; if (kl < 0 || (u64)kl > (u64)(e - p) - 16) break; p += (8 + kl + 7) & ~7UL;
+            i64 vl = *(i64 *)p; if (vl < 0 || (u64)vl > (u64)(e - p) - 8) break; p += (8 + vl + 7) & ~7UL; n++; }
+        if (p != e) die("%s: malformed entry at byte %llu (want [len][key][len][value], 8-byte lengths, blocks padded to 8)", paths[f], (unsigned long long)(p - in[f].p));
+    }
+    double t1 = now(); BkIe *a = xmalloc((n ? n : 1) * sizeof *a), *t = xmalloc((n ? n : 1) * sizeof *t); u64 i = 0;
+    for (int f = 0; f < np; f++) for (const u8 *p = in[f].p, *e = p + in[f].n; p < e; i++) { i64 kl = *(i64 *)p; a[i].k = (i64)p; a[i].pre = slice(p + 8, kl, 0); p += (8 + kl + 7) & ~7UL; p += (8 + *(i64 *)p + 7) & ~7UL; }
+    bk_isort(a, t, n);
+    i64 *kv = (i64 *)t; /* the scratch array becomes the (key, value) pairs */
+    for (i = 0; i < n; i++) { if (i && !kcmp(a[i - 1].k, a[i].k)) { i64 k = a[i].k, kl = *(i64 *)k; fprintf(stderr, "import: key given twice: \"");
+            for (i64 j = 0; j < kl && j < 64; j++) { u8 c = ((u8 *)k)[8 + j]; fprintf(stderr, c >= 32 && c < 127 && c != '"' && c != '\\' ? "%c" : "\\x%02x", c); } die("\""); }
+        kv[2 * i] = a[i].k; kv[2 * i + 1] = a[i].k + ((8 + *(i64 *)a[i].k + 7) & ~7); }
+    free(a); double t2 = now();
+    dbs_build(o, 1, kv, n); double t3 = now();
+    printf("imported %llu keys into %s: read %.3f s, sort %.3f s, build and write %.3f s\n", (unsigned long long)n, o, t1 - t0, t2 - t1, t3 - t2);
+    return 0;
+}
+
 /* ---- pure backup ... */
 static void bk_usage(void) {
     die("usage:\n"
@@ -319,7 +362,8 @@ static void bk_usage(void) {
         "      DB: a database directory (pure serve --db) or a node log file (fixtures); NS: CLOCK_REALTIME nanoseconds\n"
         "  pure backup verify FILE...                 every file on its own (frames, chain hash, order; state of a full)\n"
         "  pure backup restore (FILE... | -d DIR [--to SEQ]) [-o NEWDBDIR | --fixture NEWLOGFILE]   neither: verify the chain end to end only\n"
-        "  pure backup list DIR");
+        "  pure backup list DIR\n"
+        "  pure backup import (FILE | -)... -o NEWDBDIR   a new database from entries in any order: [len][key][len][value], 8-byte lengths, padded to 8");
 }
 static int backup_main(int argc, char **argv) {
     if (argc < 3) bk_usage(); const char *cmd = argv[2]; char err[512] = ""; arena_reset(); /* bulk load builds each node in the arena first */
@@ -330,7 +374,7 @@ static int backup_main(int argc, char **argv) {
         else if (!strcmp(a, "--at") && nx) at = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--to") && nx) to = strtoull(argv[++i], 0, 10);
         else if (!strcmp(a, "--at-time") && nx) at_time = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--fixture") && nx) fix = argv[++i];
         else if (!strcmp(a, "--full-every") && nx) full_every = atoi(argv[++i]); else if (!strcmp(a, "--keep-fulls") && nx) keep = atoi(argv[++i]);
-        else if (a[0] == '-') bk_usage(); else if (np < 256) pos[np++] = argv[i];
+        else if (a[0] == '-' && a[1]) bk_usage(); else if (np < 256) pos[np++] = argv[i];
     }
     if (!strcmp(cmd, "export")) {
         if (np != 1 || (!o == !dir)) bk_usage();
@@ -391,6 +435,7 @@ static int backup_main(int argc, char **argv) {
         if (dst) printf(", write %.3f s -> %s\n", tw, dst);
         return 0;
     }
+    if (!strcmp(cmd, "import")) { if (!np || !o) bk_usage(); return bk_import(pos, np, o); }
     if (!strcmp(cmd, "list")) {
         if (np != 1) bk_usage(); BkFile *fl; int n = bk_list(pos[0], &fl);
         for (int i = 0; i < n; i++) printf("%020llu %s %s\n", (unsigned long long)fl[i].seq, fl[i].kind == BK_FULL ? "full" : "inc ", fl[i].name);
