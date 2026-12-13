@@ -137,8 +137,10 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
   (sign name msg) ES256 (P-256, RFC 6979 deterministic, r || s, 64 bytes) under the runtime-held EC key name (--key NAME=PEM);
   (public-key name) that key's public point (65 bytes, 04 X Y)
+  (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) or "E" 04 X Y (ES256); else 0 (lib/jwt.pure builds keys from JWKs)
   (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
-blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len
+blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len;
+  (file-ref name path) the ref of a file of pure serve --files NAME=DIR, "" if none (always "" outside serve; docs/assets.md)
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x)
 (bytes-same a b) 1 if two byte strings are equal (one compare; = in proofs), else 0
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not

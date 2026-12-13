@@ -10,8 +10,8 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 
 | Rank | Gap | Why it blocks parity | Effort |
 |---|---|---|---|
-| 1 | Static assets and the SPA shell | The product *is* a React SPA (210k lines of TS, 72 screens) plus a PWA service worker; Pure cannot serve a JS/CSS bundle or `serviceworker.js` today | S–M |
-| 2 | Sign in with Google and Apple (OIDC) | Crux has no passwords: every account signs in through Google or Apple, on the web and in the native shells | M |
+| 1 | ~~Static assets and the SPA shell~~ **done** (`docs/assets.md`) | The product *is* a React SPA (210k lines of TS, 72 screens) plus a PWA service worker; Pure cannot serve a JS/CSS bundle or `serviceworker.js` today | S–M |
+| 2 | ~~Sign in with Google and Apple (OIDC)~~ **done** (`docs/signin.md`) | Crux has no passwords: every account signs in through Google or Apple, on the web and in the native shells | M |
 | 3 | Outgoing calls to URLs chosen at run time | Web Push endpoints, user-registered webhooks and per-user OAuth APIs (Patreon) are URLs from data; contracts bind endpoints at startup | M |
 | 4 | Push notifications (Web Push + FCM) | Teams, competitions, chat, comments and reminders all notify by push; needs ECDSA/RSA *signing* and P-256 ECDH, which `src/crypto.c` does not have | M |
 | 5 | Payments: Stripe | Gym plans, trials, payment links, billing portal, team dues through Stripe Connect, webhooks; all revenue | M |
@@ -46,9 +46,9 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 
 | Crux uses | Pure today | Status | Notes |
 |---|---|---|---|
-| React SPA built by rspack/Shakapacker, fingerprinted JS/CSS, compressed, immutable cache headers | nothing serves files | **missing** (gap 1) | The JS toolchain stays as it is; Pure only has to serve its output. A framework `static` handler over files listed at startup (content hash in the name, precompressed `.br`/`.gz`, `cache-control: immutable`), with the bytes read from blobs or a read-only mapping in the host. |
+| React SPA built by rspack/Shakapacker, fingerprinted JS/CSS, compressed, immutable cache headers | `--files`, `out-blob`, `framework/assets.pure` | **yes** (`docs/assets.md`) | The JS toolchain stays as it is; Pure only has to serve its output. A framework `static` handler over files listed at startup (content hash in the name, precompressed `.br`/`.gz`, `cache-control: immutable`), with the bytes read from blobs or a read-only mapping in the host. |
 | `app#*` controllers: server-rendered HTML shell per SPA URL with SEO title/description/OG tags, hreflang, JSON boot context (current user, gym, flags) | `framework/html.pure`, `lib/json.pure` | **yes** (after gap 1) | Per-URL meta needs DB reads, which handlers have. |
-| Service worker, web manifest, offline page, offline sync endpoints (`climb_sync_state`, gym sync lists) | static files: missing; sync endpoints: ordinary JSON handlers | **missing** → gap 1 | |
+| Service worker, web manifest, offline page, offline sync endpoints (`climb_sync_state`, gym sync lists) | `assets.alias` (service worker at the root, no-cache), manifest content type; sync endpoints: ordinary JSON handlers | **yes** | |
 | Marketing site, 36 ERB pages, gym directory pages | `framework/html.pure` | **yes** | Volume of templates argues for the template form in `docs/dogfood.md` rank 3. |
 | Sitemaps (XML, paged), `robots`, redirects, slug redirects that follow renames and merges | bytes building, `http.redirect`, tables | **yes** | |
 | 849 routes, locale-prefixed scopes, route constraints | hand-written `classify` | **partial** | Route table form: `docs/dogfood.md` rank 8. |
@@ -61,7 +61,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 
 | Crux uses | Pure today | Status | Notes |
 |---|---|---|---|
-| Sign in with Google and Apple (OmniAuth 2): redirect with state, code exchange, ID token check; Apple's client secret is an ES256 JWT Crux signs | outgoing contracts, HMAC; RSA/ECDSA **verification** only (for TLS), and not exposed to Pure | **missing** (gap 2) | Needs: JWT verify against a JWKS (RS256, ES256) as a primitive; ES256 signing with a runtime-held key (`--key`-style, like `mac`), so the key never becomes a value; Google/Apple token contracts. |
+| Sign in with Google and Apple (OmniAuth 2): redirect with state, code exchange, ID token check; Apple's client secret is an ES256 JWT Crux signs | `lib/jwt.pure` over `(sig-verify ...)`, `framework/oidc.pure`, `(sign "apple" ...)` for the client secret | **yes** (`docs/signin.md`, `examples/signin.pure`) | Needs: JWT verify against a JWKS (RS256, ES256) as a primitive; ES256 signing with a runtime-held key (`--key`-style, like `mac`), so the key never becomes a value; Google/Apple token contracts. |
 | Native app sign-in (app sign-in tokens handed from the browser to the shell) | signed tokens via `mac` | **yes** | |
 | Cookie sessions (Devise), guest user, sign-out | `framework/session.pure` signed sessions, CSRF | **yes** | |
 | Public API bearer keys, per-key scopes | tables + lookup by hash | **yes** | |
