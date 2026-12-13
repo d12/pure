@@ -30,7 +30,7 @@ static void ctx_push(const char *t, int n, int nb, const int *b) {
     Ctx *c = &ctx[nctx++]; c->t = xmalloc(n + 1); memcpy(c->t, t, n); c->t[n] = 0; c->frame = ctx_frame; c->nb = nb; for (int i = 0; i < nb; i++) c->b[i] = b[i];
 }
 static void ctx_pop(int to) { while (nctx > to) free(ctx[--nctx].t); }
-static int ctx_closed(void) { return !smt_lambda && !smt_open; }
+static int ctx_closed(void) { return !smt_lambda && !smt_open && ctx_root && ctx_root->kind == D_PROVE; } /* only claims: a function's own body gains little, and copying its bindings cost seconds on the app */
 static int smt_define(Def *d);
 /* Sorts: int is a 64-bit vector; a block type T is a datatype (mkT len data)
  * whose data array is canonical (default element outside [0, len)), so SMT
@@ -168,9 +168,12 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
     int acc = (int)e->v, iv = e->a; Def *d = smt_cur; if (d->lty[acc] != T_INT) return 0;
     int nab0 = smt_nabs, abs0 = smt_abs_cur; Buf lo = { 0 }, hi = { 0 }, ini = { 0 }, cond = { 0 }, body = { 0 };
     int ok = smt(&lo, e->kid[0]) && smt(&hi, e->kid[1]) && smt(&ini, e->kid[2]);
-    smt_open++; ok = ok && (!e->kid[3] || smt(&cond, e->kid[3])) && smt(&body, e->kid[4]); smt_open--;
-    smt_abs_cur = abs0;
-    if (!ok || smt_nabs != nab0) { free(lo.p); free(hi.p); free(ini.p); free(cond.p); free(body.p); return 0; } /* nested abstraction: no inference */
+    u64 x0 = smt_xc; smt_open++; ok = ok && (!e->kid[3] || smt(&cond, e->kid[3])) && smt(&body, e->kid[4]); smt_open--;
+    smt_abs_cur = abs0; u64 cost = smt_xc - x0 + body.n + cond.n; smt_xc = x0;
+    /* each template costs solver queries over the body: past PURE_SMT_INFER_COST (expanded bytes) inference is skipped,
+     * as exact iterations are past PURE_SMT_UNROLL_COST (JSON field lookups would cost seconds per loop) */
+    static long imax = -1; if (imax < 0) { const char *v = getenv("PURE_SMT_INFER_COST"); imax = v ? atol(v) : 20000; }
+    if (!ok || smt_nabs != nab0 || (long)cost > imax) { free(lo.p); free(hi.p); free(ini.p); free(cond.p); free(body.p); return 0; } /* nested abstraction: no inference */
     u8 *seen = xcalloc(d->nloc + 1, 1); seen[acc] = seen[iv] = 1; for (int i = 0; i < 5; i++) free_locals(e->kid[i], seen);
     Buf pre = { 0 }; bput(&pre, "(push)\n", 7);
     for (int i = 0; i < d->nloc; i++) if (seen[i]) { bprintf(&pre, "(declare-const l%d ", i); smt_sort(&pre, d->lty[i]); bput(&pre, ")\n", 2); }
@@ -601,12 +604,37 @@ static H prove_deps(Def *p) {
     free(seen); free(st); H k = hbytes(kb.p, kb.n); free(kb.p); return k;
 }
 typedef struct { H k; int r; char *cex; } PV; static PV *pv; static int npv, cappv;
+/* Verdicts persist across runs in $PURE_CACHE/proofs under the proof key and the compiler (PURE_BUILD_ID, which covers
+ * the encoder and the solver).  The key names the claim's whole closure and every summary it may assume, so a recorded
+ * verdict is a fact about exactly this code: proved, bounded and refuted are kept, unknown is tried again.
+ * record: key 16, verdict 4, model length 4, model.  PURE_PROOF_CACHE=off (any value) proves everything again. */
+static int pcx_on = -1; static u64 pcx_hits;
+static H pcx_key(H k) { u8 b[25]; memcpy(b, &k, 16); u64 bid = PURE_BUILD_ID; memcpy(b + 16, &bid, 8); b[24] = 'P'; return hbytes(b, 25); }
+static void pcx_put(H k, int r, const char *cex);
+static void pcx_load(void) {
+    pcx_on = pack_on && !getenv("PURE_PROOF_CACHE"); if (!pcx_on) return;
+    char p[1100]; pack_path(p, "proofs"); int fd = open(p, O_RDONLY); if (fd < 0) return; struct stat st; u8 *buf = NULL; size_t n = 0;
+    if (!fstat(fd, &st) && st.st_size > 0 && st.st_size < (1L << 30)) { flock(fd, LOCK_SH); buf = xmalloc(st.st_size); ssize_t got = read(fd, buf, st.st_size); flock(fd, LOCK_UN); n = got > 0 ? got : 0; }
+    close(fd);
+    for (size_t at = 0; at + 24 <= n;) { H k; int r; u32 cl; memcpy(&k, buf + at, 16); memcpy(&r, buf + at + 16, 4); memcpy(&cl, buf + at + 20, 4);
+        if (at + 24 + cl > n || cl > 4095) break; char *c = xmalloc(cl + 1); memcpy(c, buf + at + 24, cl); c[cl] = 0;
+        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r | 0x100, c }; at += 24 + cl; } /* 0x100: from disk */
+    free(buf);
+}
+static void pcx_put(H k, int r, const char *cex) {
+    if (!pcx_on || (r != 1 && r != 2 && r != 0)) return; char p[1100]; pack_path(p, "proofs");
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) return; u32 cl = strlen(cex); if (cl > 4095) cl = 4095;
+    Buf b = { 0 }; bput(&b, &k, 16); bput(&b, &r, 4); bput(&b, &cl, 4); bput(&b, cex, cl);
+    flock(fd, LOCK_EX); struct stat st; if (!fstat(fd, &st) && st.st_size > (64L << 20)) { if (ftruncate(fd, 0)) {} }
+    if (write(fd, b.p, b.n) != (ssize_t)b.n) {} flock(fd, LOCK_UN); close(fd); free(b.p);
+}
 static int prove(Def *p, char *cex, int cexcap) {
     if (p->sumof) p->sum_state = 1; /* a summary does not assume itself */
-    H k = prove_deps(p); int r = -2, hit = 0;
-    for (int i = 0; i < npv; i++) if (heq(pv[i].k, k)) { r = pv[i].r; if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
+    if (pcx_on < 0) pcx_load();
+    H k = pcx_key(prove_deps(p)); int r = -2, hit = 0;
+    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
     if (!hit) { char c0[4096] = ""; r = prove_go(p, c0, sizeof c0); if (cex) snprintf(cex, cexcap, "%s", c0);
-        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r, strdup(c0) }; }
+        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); }
     if (p->sumof) { p->sum_state = r == 1 ? 2 : 3; if (r == 1) smt_axiom(p); }
     return r;
 }

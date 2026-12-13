@@ -286,5 +286,5 @@
 ; and a file that does not exist is never allowed
 (prove storage-missing-denied ((d db) viewer id) (or (storage.exists d id) (not (storage.allowed (storage.decide d viewer id)))))
 ; an upload outcome recorded after the job lost its lease changes nothing
-(prove bounded-storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
+(prove storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
   (or (jobs.owned d j) (bytes.eq (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))
