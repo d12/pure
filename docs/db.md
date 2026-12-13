@@ -1,6 +1,6 @@
 # The database as a persistent value
 
-Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The append-only node log (`src/dbfile.c`, `tests/dbfile-check.c`), fixtures as data and the read-set selection rule (`examples/fixture.pure`, `examples/fixture.edits`) are built; `pure serve` does not write the log yet, and the production database (durability for serving, backup and restore) is its own workstream. Measurements are at the end.
+Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The append-only node log (`src/dbfile.c`, `tests/dbfile-check.c`), fixtures as data and the read-set selection rule (`examples/fixture.pure`, `examples/fixture.edits`) are built; The production database (`pure serve --db DIR --workers N`: durable group commit, checkpoints, crash recovery, many workers on one database) is built in `src/dbstore.c` and described in "The production database" below. Measurements are at the end.
 
 ## Why a value
 
@@ -27,6 +27,10 @@ The same choice gives the other properties for free: a request can never see a h
 | `(db-has d k)` | `db bytes -> int` | 1 if `k` is present, else 0 |
 | `(db-seek d k x)` | `db bytes bytes -> bytes` | the least key `>= k`, or `x` |
 | `(db-count d)` | `db -> int` | number of keys |
+| `(db-next d k x)` | `db bytes bytes -> bytes` | the least key `> k`, or `x` |
+| `(db-prev d k x)` | `db bytes bytes -> bytes` | the greatest key `< k`, or `x` |
+| `(db-rank d k)` | `db bytes -> int` | number of keys `< k` |
+| `(db-nth d i x)` | `db int bytes -> bytes` | the key of rank `i` (from 0), or `x` |
 
 Keys and values are bytes, ordered bytewise (shorter first on a tie). Typed tables are a library concern: a row is a record encoded into bytes, and a table is a key prefix, as `examples/db.pure` does with `user/` plus a big-endian id, so that keys sort numerically. A range scan is a bounded loop of seeks: the least key above `k` is `k` followed by one zero byte, so `(db-seek d (succ k) "")` steps forward. Loops need explicit bounds, and `(db-count d)` is always a sufficient one.
 
@@ -73,6 +77,64 @@ The rest of this section is the original design:
 - **Content hashes.** Each node gets a BLAKE3 hash of its entries and its children's hashes when it is written. The root hash is then the identity of a database value: equal databases have equal hashes regardless of the order of writes that built them, and a structural diff of two versions skips every subtree whose hashes match.
 - **Versions and compaction.** Old root records are old versions, kept for as long as configured. Compaction copies the nodes reachable from the retained roots into a new file and swaps it in, as a garbage collector would; the old file stays valid until the swap.
 - **Concurrency.** One writer commits at a time. Readers take a snapshot by pinning a root and never block. Concurrent writers can run optimistically: each records its read set (below), and at commit its read set is checked against the keys written since its snapshot (the diff of two roots). If they are disjoint, the transaction is serializable after the intervening commits and its writes are replayed on the new root; otherwise it reruns. This is the read set used a second time, for isolation instead of selection.
+
+## The production database
+
+Built in `src/dbstore.c`, checked by `make dbstore-check`. `pure serve FILES H --db DIR --workers N` serves one durable database from N worker processes. What a web application needs, and how this database provides it without the shape of a SQL engine:
+
+| need | here |
+|---|---|
+| multi-key atomic transactions | a handler is `(db, request) -> (db', response)`: everything it writes commits together or not at all, serializably |
+| durability | an acknowledged commit survives `kill -9` and power loss: its record is fdatasync'd before any response leaves |
+| uniqueness constraints | inside the transaction: `(db-has d (index-key ...))` before the put; serializability makes check-then-put race-free |
+| secondary indexes | more keys written in the same transaction (`email/<email> -> id` next to `user/<id> -> row`); they can never disagree with the rows |
+| counters, sequences | read-modify-write in the transaction (`examples/db.pure`'s `seq`) |
+| range and prefix queries, newest-first | `db-seek`/`db-next` forward, `db-prev` backward, one tree walk per step and no key building |
+| counts and pagination | `db-rank` (keys below k) and `db-nth` (key at rank i) are one walk each, from per-node subtree counts: a range count or a jump to page 5,000 costs O(log n), where SQL engines scan |
+| data larger than RAM | the tree lives in a file mapped in place; only the nodes changed since the last checkpoint are in memory |
+| backups | `pure backup` (`src/backup.c`, `docs/backup.md`) |
+
+### One file of chained records
+
+`DIR/data` is append-only. A 4 KB header (magic `PUREDB02`) holds two superblock slots; then records, each an 80-byte header `[hash][magic][kind][len][seq][time][aux][prev]` and a payload. `hash` is BLAKE3 over the rest of the header and the payload, and `prev` is the hash of the record before, so the records form a hash chain and each record's hash identifies the database's whole history up to it.
+
+- **TXN** records are the logical write set of one commit: the keys at which the new database differs from the one it replaced, each with its new value or a tombstone. They come from `db_diff` of the two versions (it skips every shared subtree, so it costs what changed) and are written as `[len][key][len][value]` blocks, so replay hands values to the tree by pointer, straight out of the mapped file.
+- **CKPT** records are the tree itself in `src/dbfile.c`'s node format (self-relative nodes, read in place), only the nodes not in the file already, with the root's offset in `aux`. After one is fdatasync'd, a superblock slot is pointed at it (alternating slots, each hashed).
+
+A commit writes one small record (about 150 bytes for `examples/db.pure`'s create-user, against 4.7 KB for appending its node path as `src/dbfile.c` does); node paths are written once per checkpoint (by default every 64 MB of TXN records or 1 GB of changed nodes in memory, `PURE_DB_CKPT_MB` and `PURE_DB_HEAP_MB`), so a node that many commits touch, the root first of all, is written once per checkpoint rather than once per commit. After a checkpoint the server swaps the heap root for the mapped one, and the heap nodes are freed once no reader holds them, so memory holds only what changed since the last checkpoint and the rest is paged by the kernel.
+
+**Recovery** takes the newest superblock whose hash and checkpoint record check, maps that checkpoint's root, and replays the records after it forward. It walks record by record, so key or value bytes that happen to look like a record are never parsed as one (a hazard of scanning backwards for a magic number); it stops at the first record whose magic, length, sequence number, chain link or hash is wrong, and truncates the file there. A crash between a checkpoint and its superblock is harmless: the replay meets the checkpoint record and switches to it.
+
+### Many workers, one database
+
+Workers are processes, because the arena and slot tables sit at fixed addresses. Before forking, the store maps the committed heap (its allocator state included) and a control block `MAP_SHARED`, and maps the file over a reserved 1 TB range, so every worker sees every committed node at one address and self-relative pointers between heap and file mean the same everywhere.
+
+- **Reads never block.** A request pins the current version (an epoch, read under a seqlock, with a full fence between storing the pin and reading the root; a committer publishes, fences and then reads the pins, so either it sees the pin or the reader sees the new version and retries) and runs the handler with no lock.
+- **Writes are serializable by rerunning.** A handler whose result database differs from its input takes the commit lock. If nothing committed since its snapshot, its result commits as is. Otherwise it reruns on the current version under the lock, and that rerun is exactly the serial execution. This is sound only because a handler is a pure function of `(db, request)`: no read sets, write locks or validation are needed, and a rerun cannot have side effects. Superseded versions are freed when no pin is at or below their epoch.
+- **Group commit.** A worker runs every request that is ready in one `epoll` round, then makes sure the highest commit it wrote or read is durable before sending any of the responses: whoever takes the sync lock first runs one `fdatasync` covering every record already appended, for all workers. A read waits too if the version it read is not yet durable, so no client ever sees data a crash could take back.
+- A resource trap in a handler releases the lock and pin and commits nothing.
+
+### Measured
+
+Sandbox Xeon (4 vCPUs, KVM, virtual disk where an `fdatasync` costs about 80 µs), `build/http_load` on the same 4 cores, `pure serve examples/db.pure http --db DIR`:
+
+| load | 1 worker | 4 workers |
+|---|---:|---:|
+| `POST /users` (read-modify-write of a shared counter + insert, durable) | 42,800/s, p50 0.71 ms | 36,400/s, p50 0.80 ms |
+| `GET /users/500` | 78,900/s, p50 0.39 ms | 266,000/s, p50 0.07 ms |
+
+Every POST increments one counter key, so with 4 workers almost every write conflicts and reruns under the lock; writes are serial by design, and the 4-worker figure is the serial rate minus the wasted optimistic runs. 117k POSTs with a checkpoint every MB, `kill -9`, restart: the server replayed 6,454 commits after the last checkpoint and came back with all 116,838 users. The file grew by about 150 bytes per commit.
+
+`make dbstore-check`: 30 rounds of a writer committing deterministic transactions (one `fdatasync` per acknowledged commit, a checkpoint every 16 KB) killed with `SIGKILL` at a random moment; every reopen held every acknowledged commit and exactly the contents of the commit it reported, and the next writer continued from there. Each round also cut a copy at a random length and flipped a random bit in another; all 60 reopened at a consistent earlier commit. 4 workers doing 20,000 durable read-modify-writes of one counter lost no increment (16,500 commits/s, 1.7 commits per `fdatasync` because each worker syncs after every commit there), and the file reopened to the same database. A deliberately wrong check (requiring 1,000 more commits than acknowledged) fails, so the check is live.
+
+`make db-check` also checks `db-next`, `db-prev`, `db-rank` and `db-nth` for every key of a 1M-key tree against the sorted reference: 0.78 µs for all four per key; a scan by `db-next` costs 106 ns per key and by `db-prev` 117 ns (a scan by `db-seek` of a built successor key: 164 ns).
+
+### Not yet
+
+- **Space is not reclaimed.** Superseded nodes and old TXN records stay in the file. Next: compaction that copies the live tree into a new file from a forked child (the root is fully checkpointed first, so the child touches no shared memory), replays the TXN records that arrived meanwhile, and renames it over `DIR/data`; workers remap at a reserved second address range.
+- **Hot keys serialize writes.** Rerunning is exact but wastes the optimistic run when every write conflicts (a global counter). Options: a worker that keeps conflicting takes the lock before running; or per-key commutative updates.
+- **Checkpoints run under the commit lock** (about 1 MB of nodes per ms of pause); a background checkpoint from a pinned version would remove the pause.
+- A worker that crashes while holding the commit lock (a bug in C, not a handler trap) leaves the shared state inconsistent; the server should then restart all workers, which recover from the file.
 
 ## Tests from a fixed state
 
@@ -155,7 +217,6 @@ In tests (`pure test examples/db.pure`): 9 tests in 1.9 ms including 1,000 puts 
 - **Puts copy a path.** Inside one call, a node created by that call and not yet shared could be updated in place, as arrays will be once uniquely owned blocks are tracked; that would make a transaction of many puts cost about one path copy per node instead of one per put. Commit copies the new nodes once more into the heap; writing them straight into the heap when a call is known to be a transaction would remove that copy.
 - **The log is not wired into `pure serve`**, and has no per-node content hashes, compaction or retention policy yet; that belongs to the production database workstream. A fixture's identity is its file's bytes (text) or its last root record (log), not a canonical content hash, so a rewrite with equal contents is detected as a change with an empty diff.
 - **Fixtures:** at most 64 per process, text fixtures are parsed with the source reader (fine for thousands of pairs, slow for millions; a log is the format for big ones), and a fixture call is outside the proof fragment.
-- **One committed database per process.** `pure serve --workers N` refuses a database handler for N > 1 until the database is a shared mapped file with a single writer.
 - **Ordered queries are outside the proof fragment**, and counterexamples with database parameters are not yet rebuilt and confirmed on the machine.
 - **ELF builds (`pure build`) have no database.**
 - **The committed heap never returns memory to the operating system**; freed nodes go to per-size free lists.
