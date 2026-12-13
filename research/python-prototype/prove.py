@@ -1,4 +1,4 @@
-"""Equivalence proofs for kx definitions with Z3.
+"""Equivalence proofs for Pure definitions with Z3.
 
 Covers the scalar fragment: integers, booleans, strings, records read through
 `get` (as uninterpreted fields), conditionals, lets, and calls to other
@@ -7,7 +7,7 @@ the fragment and reported as such.
 
 A proof means: for ALL arguments, old and new return the same value."""
 import z3
-from kx import Sym
+from pure import Sym
 
 _V = z3.Datatype('Val')
 _V.declare('I', ('i', z3.IntSort())); _V.declare('B', ('b', z3.BoolSort()))
@@ -27,7 +27,7 @@ def _bool(k, e):
     if k == 'val': return Val.b(e)
     raise NotInFragment('bool expected')
 
-def _fdiv(a, b):   # kx `div`: floor division, 0 when dividing by zero
+def _fdiv(a, b):   # Pure `div`: floor division, 0 when dividing by zero
     return z3.If(b == 0, 0, z3.If(b > 0, a / b, (-a) / (-b)))
 
 _getters = {}
