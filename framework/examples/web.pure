@@ -78,7 +78,7 @@
       (not-found req))))))))))))
 
 ; integration tests: plain Pure tests calling the handler on constructed requests
-(def req ((method bytes) (path bytes) (query bytes) (body bytes)) http.request (new http.request method path query "user-agent: test\r\n" body 0 ""))
+(def req ((method bytes) (path bytes) (query bytes) (body bytes)) http.request (new http.request method path query "user-agent: test\r\n" body 0 "" ""))
 (def fetch ((path bytes) (query bytes)) http.response (handle (req "GET" path query "")))
 (def status-of ((r http.response)) (. http.response status r))
 (def body-is ((r http.response) (b bytes)) (bytes.eq (. http.response body r) b))

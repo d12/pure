@@ -59,7 +59,7 @@ typedef struct Def {
 } Def;
 static Def *defs[MAXSYM];
 /* database hooks (src/db.c, included after smt.c) */
-static void db_rlog_reset(void); static void db_print(FILE *f, i64 d); static void db_reads_save(int ti); static void db_reads_widen(int ti); struct SX; static void db_fixture_parse(struct Def *d, struct SX *f);
+static void db_rlog_reset(void); static void blob_reset(void); static void db_print(FILE *f, i64 d); static void db_reads_save(int ti); static void db_reads_widen(int ti); struct SX; static void db_fixture_parse(struct Def *d, struct SX *f);
 static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_smt_call(Buf *b, Node *e); static int db_smt_canon(Buf *decl, Buf *val, const char *path);
 static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* static callers */
 

@@ -237,7 +237,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_MAC, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -304,6 +304,9 @@ static int db_wlog_meets(i64 k) {
     for (int i = 0; i < db_wlog_n; i++) { i64 lo = db_wlog[2 * i], hi = db_wlog[2 * i + 1]; if ((!lo || kcmp(lo, k) <= 0) && (!hi || kcmp(k, hi) <= 0)) return 1; }
     return 0;
 }
+/* blobs and presigned URLs (src/blob.c, after the outgoing transport it signs with) */
+static i64 blob_of_prim(i64 b); static i64 blob_oft_prim(i64 b); static i64 blob_read_prim(i64 r, i64 o, i64 n); static i64 blob_readt_prim(i64 r, i64 o, i64 n);
+static i64 blob_find_prim(i64 r, i64 p, i64 f); static i64 blob_findt_prim(i64 r, i64 p, i64 f); static i64 presign_prim(i64 n, i64 t, i64 a); static i64 presignt_prim(i64 n, i64 t, i64 a);
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -319,6 +322,10 @@ static void db_init(void) {
         [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
         [DB_B3] = { "blake3", b3_prim, b3t_prim, 1, { T_BYTES }, T_BYTES },
         [DB_MAC] = { "mac", mac_prim, mact_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_BLOB_OF] = { "blob-of", blob_of_prim, blob_oft_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_BLOB_READ] = { "blob-read", blob_read_prim, blob_readt_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
+        [DB_BLOB_FIND] = { "blob-find", blob_find_prim, blob_findt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_INT },
+        [DB_PRESIGN] = { "presign", presign_prim, presignt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
