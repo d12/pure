@@ -306,23 +306,26 @@ static int sv_pair_new(int e, int i) {
     sv_pairs[g] = key; sv_npairs++; return 1;
 }
 #define SV_TH_CAP 200000
+#define SV_TH_TERMS (8 << 20) /* terms the closure may add (~256 MB): past it the query is unknown, so auto hands it to Z3 instead of running out of memory */
 static int sv_th_close(int root) {
     sv_csgen++; sv_th_bad = sv_th_incomplete = 0; sv_ninrd = sv_ninae = sv_nextra = 0;
     if (sv_cappairs) memset(sv_pairs, 0, sv_cappairs * sizeof(u64)); sv_npairs = 0;
     sv_cvisit(root);
     if (!sv_ninrd && !sv_ninae && !sv_nextra) { sv_nlastrd = sv_nlastae = 0; return sv_th_bad ? -1 : root; }
-    int rdone = 0, adone = 0; int *wit = NULL, nwit = 0;
+    int rdone = 0, adone = 0; int *wit = NULL, nwit = 0, ntm0 = sv_ntm;
     for (int changed = 1; changed && !sv_th_bad;) { changed = 0;
         if (sv_nextra > SV_TH_CAP) { sv_th_incomplete = 1; break; }
         for (; rdone < sv_ninrd; rdone++) { changed = 1; SvRd r = sv_rd[sv_inrd[rdone]]; /* Ackermann against every earlier read of the same array */
-            for (int j = 0; j < rdone && sv_nextra <= SV_TH_CAP; j++) { SvRd q = sv_rd[sv_inrd[j]]; if (q.arr != r.arr) continue;
+            if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
+            for (int j = 0; j < rdone && sv_nextra <= SV_TH_CAP && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); j++) { SvRd q = sv_rd[sv_inrd[j]]; if (q.arr != r.arr) continue;
                 int c = sv_tor(sv_tnot(sv_veq(r.idx, q.idx)), sv_veq(r.res, q.res)); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } }
         for (; adone < sv_ninae; adone++) { changed = 1; int e = sv_inae[adone]; SvVI vi = *sv_vinfo(e); /* extensionality: a witness of a difference */
             if (vi.wit < 0) { vi.wit = sv_vfresh(SRT(sv_tsort(vi.aa))->idx, -1); sv_vinfo(e)->wit = vi.wit; }
             sv_push(&wit, &nwit, vi.wit); sv_cvisit_val(vi.wit);
             sv_cadd(sv_tor(e, sv_tnot(sv_veq(sv_asel(vi.aa, vi.wit), sv_asel(vi.ab, vi.wit))))); }
         for (int k = 0; k < sv_ninae && sv_nextra <= SV_TH_CAP; k++) { int e = sv_inae[k]; SvVI vi = *sv_vinfo(e); int is = SRT(sv_tsort(vi.aa))->idx;
-            for (int m = 0; m < sv_ninrd + nwit; m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd];
+            if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
+            for (int m = 0; m < sv_ninrd + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd];
                 if (sv_tsort(i) != is || !sv_pair_new(e, i)) continue; changed = 1;
                 int c = sv_tor(sv_tnot(e), sv_veq(sv_asel(vi.aa, i), sv_asel(vi.ab, i))); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } }
     }

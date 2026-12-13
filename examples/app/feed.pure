@@ -1,0 +1,309 @@
+; load: lib/bytes.pure
+; A small social feed served by `pure serve --db DIR`: signup/login with bearer sessions, posts,
+; follows and a paginated feed, as a JSON API. Written to dogfood Pure; docs/dogfood.md lists what hurt.
+;
+;   POST /signup  form name,email,password -> 201 {"id","token"}     POST /login form name,password -> {"id","token"}
+;   POST /logout  (auth)                                                GET  /me (auth) -> {"id","name","email",...}
+;   GET  /users/NAME -> public profile        GET /users/NAME/posts?before=ID&limit=N -> public posts, newest first
+;   POST /posts (auth, body = text) -> 201    GET /posts/ID       DELETE /posts/ID (auth, author only)
+;   POST /follow/NAME, DELETE /follow/NAME (auth)                       GET /feed?before=ID&limit=N (auth)
+;
+; Auth is structural: classify sorts every route into pub or priv, and a priv handler (run-priv) is only
+; reached with the uid of a live session, so it cannot forget the check. The email is stored under its
+; own key (e/) that only `me` reads, so no public response can contain it.
+(rec req (method bytes) (path bytes) (query bytes) (body bytes) (authorization bytes) (now int) (entropy bytes))
+(rec res (db db) (status int) (content-type bytes) (body bytes))
+
+; ---- bytes, numbers, keys
+(def j ((a bytes) (b bytes)) bytes (bytes.concat a b))
+(def be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255))) ; big-endian, so keys sort numerically for n >= 0
+(def at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def k1 ((p bytes) a) bytes (j p (be64 a)))
+(def k2 ((p bytes) a b) bytes (j (k1 p a) (be64 b)))
+(def user-key (id) bytes (k1 "u/" id))      ; -> be64 created ++ salt(16) ++ pwhash(32) ++ name
+(def name-key ((name bytes)) bytes (j "n/" name)) ; -> be64 id (unique names)
+(def email-key (id) bytes (k1 "e/" id))     ; -> email; read only by `me`
+(def sess-key ((th bytes)) bytes (j "s/" th)) ; blake3(token) -> be64 uid ++ be64 expiry ms
+(def post-key (id) bytes (k1 "p/" id))      ; -> be64 author ++ be64 at ++ body
+(def by-author (a p) bytes (k2 "a/" a p))   ; posts of a, by id
+(def follows (a b) bytes (k2 "f/" a b))     ; a follows b
+(def follower (b a) bytes (k2 "g/" b a))    ; b is followed by a
+(def tl-key (u p) bytes (k2 "t/" u p))      ; post p is in u's timeline (fan-out on write)
+(def next-id ((d db) (counter bytes)) (+ 1 (at64 (db-get d counter (be64 0)) 0)))
+(def range-count ((d db) (p bytes) a) (- (db-rank d (k1 p (+ a 1))) (db-rank d (k1 p a)))) ; keys p ++ be64 a ++ ...
+
+; ---- records stored as bytes
+(rec user (id int) (name bytes) (salt bytes) (pw bytes) (created int))
+(def enc-user ((u user)) bytes (j (j (j (be64 (. user created u)) (. user salt u)) (. user pw u)) (. user name u)))
+(def dec-user (id (v bytes)) user
+  (new user id (bytes.slice v 56 (len v)) (bytes.slice v 8 24) (bytes.slice v 24 56) (at64 v 0)))
+(rec post (id int) (author int) (at int) (body bytes))
+(def enc-post ((p post)) bytes (j (j (be64 (. post author p)) (be64 (. post at p))) (. post body p)))
+(def dec-post (id (v bytes)) post (new post id (at64 v 0) (at64 v 8) (bytes.slice v 16 (len v))))
+(def user-name ((d db) id) bytes (. user name (dec-user id (db-get d (user-key id) ""))))
+(def user-id ((d db) (name bytes)) (let v (db-get d (name-key name) "") (if (== (len v) 8) (at64 v 0) -1)))
+
+; ---- sessions and passwords
+(def hexd (v) (if (< v 10) (+ 48 v) (+ 87 v)))
+(def hex ((s bytes)) bytes (bytes (* 2 (len s)) i (hexd (band (shr (bget s (/ i 2) 0) (* 4 (- 1 (% i 2)))) 15))))
+(def ttl () 2592000000) ; 30 days in ms
+(def session-user ((d db) (th bytes) now) ; uid of a live session, else -1
+  (let v (db-get d (sess-key th) "") (if (and (== (len v) 16) (< now (at64 v 8))) (at64 v 0) -1)))
+(def bearer ((r req)) bytes
+  (let a (. req authorization r) (if (bytes.starts-with a "Bearer ") (bytes.slice a 7 (len a)) "")))
+(def auth ((d db) (r req)) (let t (bearer r) (if (== (len t) 0) -1 (session-user d (blake3 t) (. req now r)))))
+(def put-session ((d db) uid (th bytes) exp) db (db-put d (sess-key th) (j (be64 uid) (be64 exp))))
+(def open-session ((d db) uid (token bytes) now) db (put-session d uid (blake3 token) (+ now (ttl))))
+(def pw-hash ((salt bytes) (pw bytes)) bytes ; key stretching: 1000 rounds of BLAKE3 (not memory-hard)
+  (for i 0 1000 h (blake3 (j salt pw)) (blake3 (j h salt))))
+
+; ---- request bodies: application/x-www-form-urlencoded
+(def amp-from ((s bytes) at) (let e (while i 0 (len s) r -1 (< r 0) (if (and (>= i at) (== (bget s i 0) 38)) i -1)) (if (< e 0) (len s) e)))
+(def form-raw ((q bytes) (name bytes)) bytes
+  (let at (while i 0 (len q) r -1 (< r 0)
+            (if (and (or (== i 0) (== (bget q (- i 1) 0) 38)) (and (bytes.match-at q name i) (== (bget q (+ i (len name)) 0) 61)))
+              (+ (+ i (len name)) 1) -1))
+    (if (< at 0) "" (bytes.slice q at (amp-from q at)))))
+(rec pd (i int) (o int)) ; input index, output bytes before it
+(def pd-step ((s bytes) (st pd)) pd (new pd (+ (. pd i st) (if (== (bget s (. pd i st) 0) 37) 3 1)) (+ (. pd o st) 1)))
+(def pd-len ((s bytes)) (. pd o (while t 0 (len s) st (new pd 0 0) (< (. pd i st) (len s)) (pd-step s st))))
+(def pd-at ((s bytes) k) (. pd i (while t 0 (len s) st (new pd 0 0) (< (. pd o st) k) (pd-step s st))))
+(def hexv (c) (if (and (>= c 48) (<= c 57)) (- c 48) (if (and (>= c 97) (<= c 102)) (- c 87) (if (and (>= c 65) (<= c 70)) (- c 55) 0))))
+(def pct-decode ((s bytes)) bytes ; O(n^2): each output byte rescans the input (no builder)
+  (bytes (pd-len s) k (let i (pd-at s k) (let c (bget s i 0)
+    (if (== c 37) (+ (* 16 (hexv (bget s (+ i 1) 0))) (hexv (bget s (+ i 2) 0))) (if (== c 43) 32 c))))))
+(def form ((b bytes) (name bytes)) bytes (pct-decode (form-raw b name)))
+(def query-int ((q bytes) (name bytes) dflt) (let s (form-raw q name) (if (bytes.is-int s) (bytes.parse-int s) dflt)))
+
+; ---- validation
+(def name-char (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))) (== c 95)))
+(def name-ok ((s bytes)) (and (and (>= (len s) 1) (<= (len s) 32)) (for i 0 (len s) ok 1 (and ok (name-char (bget s i 0))))))
+(def email-ok ((s bytes)) (and (<= (len s) 254) (> (bytes.index-of-byte s 64) 0)))
+(def password-ok ((s bytes)) (and (>= (len s) 8) (<= (len s) 128)))
+(def body-ok ((s bytes)) (and (>= (len s) 1) (<= (len s) 280)))
+
+; ---- JSON
+(def esc-w (c) (if (or (== c 34) (== c 92)) 2 (if (< c 32) 6 1)))
+(def json-esc ((s bytes) n) bytes ; n = escaped length; O(n^2) prefix offsets, then a binary search per output byte
+  (let pre (arr (len s) i (for k 0 i a 0 (+ a (esc-w (bget s k 0)))))
+    (bytes n k (let i (for t 0 32 p 0 (let b (shl 1 (- 31 t)) (if (and (< (+ p b) (len s)) (<= (get pre (+ p b) 0) k)) (+ p b) p)))
+      (let c (bget s i 0) (let o (- k (get pre i 0))
+        (if (or (== c 34) (== c 92)) (if (== o 0) 92 c)
+          (if (< c 32) (if (== o 0) 92 (if (== o 1) 117 (if (< o 4) 48 (hexd (if (== o 4) (shr c 4) (band c 15)))))) c))))))))
+(def json-str ((s bytes)) bytes
+  (let n (for i 0 (len s) a 0 (+ a (esc-w (bget s i 0)))) (j (j "\"" (if (== n (len s)) s (json-esc s n))) "\"")))
+(def jint (n) bytes (bytes.format-int n))
+(def kv ((k bytes) (v bytes)) bytes (j (j (j "\"" k) "\":") v)) ; "k":v
+(def cm ((a bytes) (b bytes)) bytes (j (j a ",") b))        ; a,b
+(def obj ((fields bytes)) bytes (j (j "{" fields) "}"))   ; {fields}
+(def post-json ((d db) (p post)) bytes
+  (obj (cm (cm (kv "id" (jint (. post id p))) (kv "author" (json-str (user-name d (. post author p)))))
+           (cm (kv "at" (jint (. post at p))) (kv "body" (json-str (. post body p)))))))
+
+(def reply ((d db) s (body bytes)) res (new res d s "application/json" body))
+(def err ((d db) s (msg bytes)) res (reply d s (j (j "{\"error\":\"" msg) "\"}"))) ; msg: a literal needing no escapes (keeps err provable)
+(def none ((d db)) res (new res d 204 "" ""))
+
+; ---- reading lists: newest first from key `start` back while keys keep `prefix`, at most `limit` posts.
+; check = 1 keeps only posts by viewer or someone viewer follows (timelines keep stale entries after an unfollow or delete).
+(rec walk (key bytes) (n int) (out bytes) (last int))
+(def walk-step ((d db) (w walk) viewer check) walk
+  (let key (. walk key w) (let pid (at64 key (- (len key) 8)) (let v (db-get d (post-key pid) "")
+    (let p (dec-post pid v)
+      (let ok (and (> (len v) 0) (or (not check) (or (== (. post author p) viewer) (db-has d (follows viewer (. post author p))))))
+        (new walk (db-prev d key "") (+ (. walk n w) ok)
+          (if ok (j (j (. walk out w) (if (> (. walk n w) 0) "," "")) (post-json d p)) (. walk out w))
+          (if ok pid (. walk last w)))))))))
+(def list-posts ((d db) (prefix bytes) before limit viewer check) bytes
+  (let lim (max 1 (min limit 100))
+    (let w (while t 0 (db-count d) w (new walk (db-prev d (j prefix (be64 before)) "") 0 "" 0)
+             (and (< (. walk n w) lim) (bytes.starts-with (. walk key w) prefix)) (walk-step d w viewer check))
+      (obj (cm (kv "posts" (j (j "[" (. walk out w)) "]")) (kv "next" (if (== (. walk n w) lim) (jint (. walk last w)) "null")))))))
+(def page-before ((r req)) (let b (query-int (. req query r) "before" 9223372036854775807) (if (<= b 0) 9223372036854775807 b)))
+(def page-limit ((r req)) (query-int (. req query r) "limit" 20))
+
+; ---- writes
+(rec fan (key bytes) (db db))
+(def fan-out ((d db) author pid) db ; put pid in every follower's timeline
+  (let pre (k1 "g/" author)
+    (. fan db (while t 0 (db-count d) f (new fan (db-next d pre "") d) (bytes.starts-with (. fan key f) pre)
+      (new fan (db-next d (. fan key f) "") (db-put (. fan db f) (tl-key (at64 (. fan key f) 10) pid) ""))))))
+(def backfill ((d db) me who) db ; who's 20 newest posts into me's timeline
+  (let pre (k1 "a/" who)
+    (. fan db (while t 0 20 f (new fan (db-prev d (k1 pre 9223372036854775807) "") d) (bytes.starts-with (. fan key f) pre)
+      (new fan (db-prev d (. fan key f) "") (db-put (. fan db f) (tl-key me (at64 (. fan key f) 10)) ""))))))
+
+; ---- public handlers
+(def session-reply ((d db) s uid (token bytes) now) res
+  (reply (open-session d uid token now) s (obj (cm (kv "id" (jint uid)) (kv "token" (json-str token))))))
+(def signup ((d db) (r req)) res
+  (let b (. req body r) (let name (form b "name") (let email (form b "email") (let pw (form b "password")
+    (if (not (name-ok name)) (err d 400 "name: 1-32 of a-z 0-9 _")
+    (if (not (email-ok email)) (err d 400 "bad email")
+    (if (not (password-ok pw)) (err d 400 "password: 8-128 bytes")
+    (if (>= (user-id d name) 0) (err d 409 "name taken")
+      (let id (next-id d "#u") (let e (. req entropy r) (let salt (bytes.slice e 0 16)
+        (let u (new user id name salt (pw-hash salt pw) (. req now r))
+          (session-reply (db-put (db-put (db-put (db-put d "#u" (be64 id)) (user-key id) (enc-user u)) (name-key name) (be64 id)) (email-key id) email)
+            201 id (hex (bytes.slice e 16 32)) (. req now r)))))))))))))))
+(def login ((d db) (r req)) res
+  (let b (. req body r) (let id (user-id d (form b "name"))
+    (let u (dec-user id (db-get d (user-key id) ""))
+      (if (or (< id 0) (not (bytes.eq (pw-hash (. user salt u) (form b "password")) (. user pw u)))) (err d 401 "wrong name or password")
+        (session-reply d 200 id (hex (bytes.slice (. req entropy r) 16 32)) (. req now r)))))))
+(def profile-fields ((d db) id) bytes
+  (cm (cm (kv "id" (jint id)) (kv "name" (json-str (user-name d id))))
+      (cm (kv "followers" (jint (range-count d "g/" id))) (kv "following" (jint (range-count d "f/" id))))))
+(def profile-json ((d db) id) bytes (obj (profile-fields d id)))
+(def profile ((d db) (name bytes)) res
+  (let id (user-id d name) (if (< id 0) (err d 404 "no such user") (reply d 200 (profile-json d id)))))
+(def user-posts ((d db) (name bytes) (r req)) res
+  (let id (user-id d name) (if (< id 0) (err d 404 "no such user")
+    (reply d 200 (list-posts d (k1 "a/" id) (page-before r) (page-limit r) id 0)))))
+(def show-post ((d db) id) res
+  (let v (db-get d (post-key id) "") (if (== (len v) 0) (err d 404 "no such post") (reply d 200 (post-json d (dec-post id v))))))
+
+; ---- handlers that need a session: uid is always a live session's user
+(def me ((d db) uid) res
+  (reply d 200 (obj (cm (profile-fields d uid) (kv "email" (json-str (db-get d (email-key uid) "")))))))
+(def logout ((d db) (r req)) res (none (db-del d (sess-key (blake3 (bearer r))))))
+(def create-post ((d db) uid (r req)) res
+  (let body (. req body r)
+    (if (not (body-ok body)) (err d 400 "post: 1-280 bytes")
+      (let pid (next-id d "#p") (let now (. req now r)
+        (let d2 (db-put (db-put (db-put (db-put d "#p" (be64 pid)) (post-key pid) (enc-post (new post pid uid now body))) (by-author uid pid) "") (tl-key uid pid) "")
+          (reply (fan-out d2 uid pid) 201 (obj (cm (kv "id" (jint pid)) (kv "at" (jint now)))))))))))
+(def delete-post ((d db) uid pid) res
+  (let v (db-get d (post-key pid) "")
+    (if (== (len v) 0) (err d 404 "no such post")
+      (if (!= (at64 v 0) uid) (err d 403 "not your post")
+        (none (db-del (db-del (db-del d (post-key pid)) (by-author uid pid)) (tl-key uid pid)))))))
+(def follow ((d db) uid (name bytes)) res
+  (let t (user-id d name)
+    (if (< t 0) (err d 404 "no such user") (if (== t uid) (err d 400 "cannot follow yourself")
+      (if (db-has d (follows uid t)) (none d)
+        (none (backfill (db-put (db-put d (follows uid t) "") (follower t uid) "") uid t)))))))
+(def unfollow ((d db) uid (name bytes)) res
+  (let t (user-id d name) (if (< t 0) (err d 404 "no such user") (none (db-del (db-del d (follows uid t)) (follower t uid))))))
+(def feed ((d db) uid (r req)) res (reply d 200 (list-posts d (k1 "t/" uid) (page-before r) (page-limit r) uid 1)))
+
+; ---- routing
+(sum proute (signup) (login) (profile (name bytes)) (user-posts (name bytes)) (show-post (id int)))
+(sum aroute (logout) (me) (create-post) (delete-post (id int)) (follow (name bytes)) (unfollow (name bytes)) (feed))
+(sum route (pub (p proute)) (priv (a aroute)) (missing) (bad-method))
+(def seg ((p bytes) k) bytes (bytes.split-nth p 47 (+ k 1)))
+(def nsegs ((p bytes)) (bytes.count-byte p 47))
+(def id-seg ((p bytes) k) (let s (seg p k) (if (and (bytes.is-int s) (> (len s) 0)) (bytes.parse-int s) -1)))
+(def pub-if ((m bytes) (want bytes) (x proute)) route (if (bytes.eq m want) (make route pub x) (make route bad-method)))
+(def priv-if ((m bytes) (want bytes) (x aroute)) route (if (bytes.eq m want) (make route priv x) (make route bad-method)))
+(def classify ((r req)) route
+  (let m (. req method r) (let p (. req path r) (let n (nsegs p) (let s0 (seg p 0) (let s1 (seg p 1)
+    (if (bytes.eq p "/signup") (pub-if m "POST" (make proute signup))
+    (if (bytes.eq p "/login") (pub-if m "POST" (make proute login))
+    (if (bytes.eq p "/logout") (priv-if m "POST" (make aroute logout))
+    (if (bytes.eq p "/me") (priv-if m "GET" (make aroute me))
+    (if (bytes.eq p "/feed") (priv-if m "GET" (make aroute feed))
+    (if (bytes.eq p "/posts") (priv-if m "POST" (make aroute create-post))
+    (if (and (== n 2) (bytes.eq s0 "users")) (pub-if m "GET" (make proute profile s1))
+    (if (and (== n 3) (and (bytes.eq s0 "users") (bytes.eq (seg p 2) "posts"))) (pub-if m "GET" (make proute user-posts s1))
+    (if (and (== n 2) (and (bytes.eq s0 "posts") (>= (id-seg p 1) 0)))
+      (if (bytes.eq m "GET") (make route pub (make proute show-post (id-seg p 1))) (priv-if m "DELETE" (make aroute delete-post (id-seg p 1))))
+    (if (and (== n 2) (bytes.eq s0 "follow"))
+      (if (bytes.eq m "POST") (make route priv (make aroute follow s1)) (priv-if m "DELETE" (make aroute unfollow s1)))
+      (make route missing)))))))))))))))))
+(def run-pub ((d db) (x proute) (r req)) res
+  (case proute x (signup () (signup d r)) (login () (login d r)) (profile (name) (profile d name))
+    (user-posts (name) (user-posts d name r)) (show-post (id) (show-post d id))))
+(def run-priv ((d db) (x aroute) uid (r req)) res
+  (case aroute x (logout () (logout d r)) (me () (me d uid)) (create-post () (create-post d uid r)) (delete-post (id) (delete-post d uid id))
+    (follow (name) (follow d uid name)) (unfollow (name) (unfollow d uid name)) (feed () (feed d uid r))))
+(def gate ((d db) (rt route) uid) int ; 0: go on; else the status to answer before any handler runs
+  (case route rt (pub (x) 0) (priv (x) (if (< uid 0) 401 0)) (missing () 404) (bad-method () 405)))
+(def handle ((d db) (r req)) res
+  (let rt (classify r) (let uid (case route rt (priv (x) (auth d r)) (pub (x) -1) (missing () -1) (bad-method () -1))
+    (let g (gate d rt uid)
+      (if (!= g 0) (err d g (if (== g 401) "sign in first" (if (== g 404) "no such route" "method not allowed")))
+        (case route rt (pub (x) (run-pub d x r)) (priv (x) (run-priv d x uid r)) (missing () (err d 404 "")) (bad-method () (err d 405 ""))))))))
+
+; ---- tests: each is a sequence of requests through handle, threading the database by hand
+(def ent (s) bytes (bytes 32 i (+ (* s 7) i)))                     ; the entropy a request with seed s carries
+(def tok (s) bytes (hex (bytes.slice (ent s) 16 32)))               ; so the token a signup or login with seed s issues
+(def call ((d db) (m bytes) (target bytes) (b bytes) s now) res ; target: path?query; s > 0: authenticated as the session from seed s
+  (let qi (bytes.index-of-byte target 63) (let p (if (< qi 0) target (bytes.slice target 0 qi)) (let q (if (< qi 0) "" (bytes.slice target (+ qi 1) (len target)))
+    (handle d (new req m p q b (if (> s 0) (j "Bearer " (tok s)) "") now (ent s)))))))
+(def st ((r res)) (. res status r))
+(def bd ((r res)) bytes (. res body r))
+(def has ((r res) (x bytes)) (bytes.contains (. res body r) x))
+(def after ((r res)) db (. res db r))
+(def signup-as ((d db) (name bytes) s) db
+  (after (call d "POST" "/signup" (j (j "name=" name) (j (j "&email=" name) "%40example.com&password=hunter222")) s 1000)))
+(def post-as ((d db) s (text bytes) now) db (after (call d "POST" "/posts" text s now)))
+(def world () db ; ada (session 1, posts 1 and 2), bob (session 2, follows ada), cy (session 3)
+  (let d (signup-as (signup-as (signup-as (db-empty) "ada" 1) "bob" 2) "cy" 3)
+    (post-as (post-as (after (call d "POST" "/follow/ada" "" 2 2000)) 1 "hello" 3000) 1 "second \"post\"\n" 4000)))
+
+(test app-signup (let r (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=hunter222" 1 5)
+  (and (== (st r) 201) (bytes.eq (bd r) (j (j "{\"id\":1,\"token\":\"" (tok 1)) "\"}")))))
+(test app-signup-taken (== (st (call (world) "POST" "/signup" "name=ada&email=a%40b.c&password=hunter222" 9 5)) 409))
+(test app-signup-bad-name (== (st (call (db-empty) "POST" "/signup" "name=Ada!&email=a%40b.c&password=hunter222" 9 5)) 400))
+(test app-signup-short-password (== (st (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=x" 9 5)) 400))
+(test app-login (let r (call (world) "POST" "/login" "name=bob&password=hunter222" 7 9000)
+  (and (== (st r) 200) (== (st (call (after r) "GET" "/me" "" 7 9001)) 200))))
+(test app-login-wrong (== (st (call (world) "POST" "/login" "name=bob&password=hunter333" 7 9000)) 401))
+(test app-login-nobody (== (st (call (world) "POST" "/login" "name=zed&password=hunter222" 7 9000)) 401))
+(test app-me (let r (call (world) "GET" "/me" "" 2 5000)
+  (and (== (st r) 200) (bytes.eq (bd r) "{\"id\":2,\"name\":\"bob\",\"followers\":0,\"following\":1,\"email\":\"bob@example.com\"}"))))
+(def anon ((d db) (m bytes) (p bytes)) (== (st (call d m p "" 0 5000)) 401))
+(test app-every-private-route-needs-a-session
+  (let d (world) (and (and (and (anon d "GET" "/me") (anon d "GET" "/feed")) (and (anon d "POST" "/posts") (anon d "DELETE" "/posts/1")))
+    (and (and (anon d "POST" "/follow/ada") (anon d "DELETE" "/follow/ada")) (and (anon d "POST" "/logout") (== (st (call d "GET" "/me" "" 9 5000)) 401))))))
+(test app-session-expires (and (== (st (call (world) "GET" "/me" "" 1 (+ 999 (ttl)))) 200) (== (st (call (world) "GET" "/me" "" 1 (+ 1000 (ttl)))) 401)))
+(test app-logout (let r (call (world) "POST" "/logout" "" 1 5000)
+  (and (== (st r) 204) (and (== (st (call (after r) "GET" "/me" "" 1 5001)) 401) (== (st (call (after r) "GET" "/me" "" 2 5001)) 200)))))
+(test app-profile-is-public-and-hides-email (let r (call (world) "GET" "/users/ada" "" 0 5000)
+  (and (== (st r) 200) (and (bytes.eq (bd r) "{\"id\":1,\"name\":\"ada\",\"followers\":1,\"following\":0}") (not (has r "example.com"))))))
+(test app-profile-missing (== (st (call (world) "GET" "/users/zed" "" 0 5000)) 404))
+(test app-show-post-escapes (bytes.eq (bd (call (world) "GET" "/posts/2" "" 0 5000))
+  "{\"id\":2,\"author\":\"ada\",\"at\":4000,\"body\":\"second \\\"post\\\"\\u000a\"}"))
+(test app-feed (let r (call (world) "GET" "/feed" "" 2 5000)
+  (and (== (st r) 200) (and (bytes.starts-with (bd r) "{\"posts\":[{\"id\":2,") (has r "\"next\":null")))))
+(test app-feed-pages (let d (world)
+  (let r1 (call d "GET" "/feed?limit=1" "" 2 5000) (let r2 (call d "GET" "/feed?limit=1&before=2" "" 2 5000)
+    (and (and (has r1 "{\"id\":2,") (has r1 "\"next\":2}")) (and (has r2 "{\"id\":1,") (not (has r2 "{\"id\":2,"))))))))
+(test app-feed-skips-strangers (bytes.eq (bd (call (world) "GET" "/feed" "" 3 5000)) "{\"posts\":[],\"next\":null}"))
+(test app-follow-backfills (let d (after (call (world) "POST" "/follow/ada" "" 3 6000)) (has (call d "GET" "/feed" "" 3 6001) "{\"id\":1,")))
+(test app-unfollow-hides (let d (after (call (world) "DELETE" "/follow/ada" "" 2 6000))
+  (and (not (has (call d "GET" "/feed" "" 2 6001) "\"id\":1,")) (has (call d "GET" "/users/ada" "" 0 6001) "\"followers\":0"))))
+(test app-follow-self (== (st (call (world) "POST" "/follow/bob" "" 2 6000)) 400))
+(test app-new-post-fans-out (let d (post-as (world) 1 "third" 7000) (has (call d "GET" "/feed" "" 2 7001) "\"body\":\"third\"")))
+(test app-delete-others-post (let r (call (world) "DELETE" "/posts/1" "" 2 7000)
+  (and (== (st r) 403) (== (st (call (after r) "GET" "/posts/1" "" 0 7001)) 200))))
+(test app-delete-own-post (let d (after (call (world) "DELETE" "/posts/1" "" 1 7000))
+  (and (== (st (call d "GET" "/posts/1" "" 0 7001)) 404) (not (has (call d "GET" "/feed" "" 2 7001) "\"id\":1,")))))
+(test app-user-posts (let r (call (world) "GET" "/users/ada/posts?limit=5" "" 0 7000) (and (has r "\"id\":2,") (has r "\"id\":1,"))))
+(test app-post-too-long (== (st (call (world) "POST" "/posts" (bytes 281 i 120) 1 7000)) 400))
+(test app-404-405 (and (== (st (call (world) "GET" "/nope" "" 0 7000)) 404) (== (st (call (world) "PUT" "/me" "" 1 7000)) 405)))
+(test app-pct-decode (bytes.eq (pct-decode "a%40b+c%2Fd") "a@b c/d"))
+(test app-gets-never-write (let d (world) (and (== (db-count (after (call d "GET" "/feed" "" 2 5000))) (db-count d))
+  (== (db-count (after (call d "GET" "/users/ada/posts" "" 0 5000))) (db-count d)))))
+
+; ---- proofs
+; sessions: a stored session names its user until it expires; deleting it (logout) ends it; other tokens are unaffected
+(prove app-session-roundtrip ((d db) (th bytes) uid exp now)
+  (== (session-user (put-session d uid th exp) th now) (if (< now exp) uid -1)))
+(prove app-logout-ends-session ((d db) (th bytes) now) (== (session-user (db-del d (sess-key th)) th now) -1))
+(prove app-sessions-independent ((d db) (a bytes) (b bytes) uid exp now) ; tokens differing in the first byte (with bytes.eq a b: bounded only)
+  (or (== (bget a 0 0) (bget b 0 0)) (== (session-user (put-session d uid a exp) b now) (session-user d b now))))
+; the gate: a private route with no live session is answered 401 before any handler runs
+(prove app-gate-private ((d db) (x aroute)) (== (gate d (make route priv x) -1) 401))
+; routing: no request other than POST /signup and POST /login reaches a public handler unless it is a GET
+(prove app-only-gets-are-public ((r req))
+  (or (or (bytes.eq (. req method r) "GET") (or (bytes.eq (. req path r) "/signup") (bytes.eq (. req path r) "/login")))
+    (case route (classify r) (pub (x) 0) (priv (x) 1) (missing () 1) (bad-method () 1))))
+; deleting a post someone else wrote changes no key of the database
+(prove bounded-app-delete-others-noop ((d db) uid pid (k bytes))
+  (or (== (at64 (db-get d (post-key pid) "") 0) uid)
+    (bytes.eq (db-get (after (delete-post d uid pid)) k "?") (db-get d k "?"))))
+(prove bounded-app-post-roundtrip (id author at (body bytes))
+  (let p (dec-post id (enc-post (new post id author at body)))
+    (and (and (== (. post author p) author) (== (. post at p) at)) (bytes.eq (. post body p) body))))

@@ -61,7 +61,8 @@ enum { O_CONST, O_VAR, O_PARAM, O_NOT, O_AND, O_ITE, O_EQ, O_BNOT, O_NEG, O_ADD,
        /* structured values (datatypes, arrays): eliminated before bit-blasting, see "structured values" below */
        O_TUP, O_BOUND, O_LAM, O_ACONST, O_AVAR, O_ASTORE, O_ASEL, O_FSEL, O_ISC, O_VEQ, O_AEQ };
 typedef struct { u8 op, w, par; int a[3]; u64 v; } SvTm; /* w = 0: Bool; par: mentions a define-fun parameter */
-static SvTm *sv_tm; static int sv_ntm, sv_captm, *sv_tht, sv_thtcap;
+static void sv_fail(const char *m);
+static SvTm *sv_tm; static int sv_ntm, sv_captm, *sv_tht, sv_thtcap, sv_tmlim = 0x7fffffff; /* sv_tmlim: a check-sat that grows the terms past it answers unknown */
 static void sv_tmeta(int t); static int sv_smk(int op, int w, int a, int b, int c, u64 v);
 static u64 sv_mask(int w) { return w >= 64 ? ~0ULL : w ? (1ULL << w) - 1 : 1; }
 static i64 sv_sx(u64 x, int w) { return w >= 64 || !w ? (i64)x : (i64)(x << (64 - w)) >> (64 - w); }
@@ -73,6 +74,7 @@ static int sv_traw(int op, int w, int a, int b, int c, u64 v) {
     }
     u64 i = sv_th(op, w, a, b, c, v) & (sv_thtcap - 1);
     for (; sv_tht[i]; i = (i + 1) & (sv_thtcap - 1)) { SvTm *t = &sv_tm[sv_tht[i] - 1]; if (t->op == op && t->w == w && t->a[0] == a && t->a[1] == b && t->a[2] == c && t->v == v) return sv_tht[i] - 1; }
+    if (sv_ntm >= sv_tmlim) { sv_tmlim = 0x7fffffff; sv_fail("own solver: term limit"); }
     if (sv_ntm == sv_captm) { sv_captm = sv_captm ? 2 * sv_captm : 1 << 14; sv_tm = realloc(sv_tm, sv_captm * sizeof(SvTm)); }
     SvTm *t = &sv_tm[sv_ntm]; t->op = op; t->w = w; t->a[0] = a; t->a[1] = b; t->a[2] = c; t->v = v;
     t->par = op == O_PARAM || (op > O_PARAM && ((a >= 0 && sv_tm[a].par) || (b >= 0 && sv_tm[b].par) || (c >= 0 && sv_tm[c].par)));
@@ -662,7 +664,7 @@ static void sv_def_clause(int *L, int n) {
     if (!k) sv_die("own solver: definitional clauses unsatisfiable");
     if (k == 1) sv_enq(L[0], -1); else sv_clause_new(L, k, 0, 0);
 }
-static const char *sv_check_sat(void) {
+static const char *sv_check_sat_go(void) {
     double t0 = now(), budget = sv_timeout > 0 && sv_timeout < sv_budget ? sv_timeout : sv_budget; sv_late = 0;
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) return "unknown"; root = sv_tand(root, sv_sasrt[i]); }
     if ((root = sv_th_close(root)) < 0) return "unknown"; /* arrays and datatypes -> pure bit-vector constraints */
@@ -711,6 +713,11 @@ static const char *sv_check_sat(void) {
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     if (!sv_th_model_ok()) return "unknown";
     return "sat";
+}
+/* beta reduction and the theory closure can blow up: past 4M new terms (128 MB, plus the hash table) the query answers unknown, so auto asks Z3 instead of running out of memory */
+static const char *sv_check_sat(void) {
+    sv_tmlim = sv_ntm + (4 << 20); if (setjmp(sv_jb)) { sv_tmlim = 0x7fffffff; return "unknown"; }
+    const char *r = sv_check_sat_go(); sv_tmlim = 0x7fffffff; return r;
 }
 static void sv_value(Buf *o, u64 v, int w) {
     if (!w) { bprintf(o, v ? "true" : "false"); return; }
