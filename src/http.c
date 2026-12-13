@@ -20,7 +20,7 @@ typedef struct { int fd; char *in; size_t nin, capin; char *out; size_t nout, ca
 static Def *srv_h, *srv_req, *srv_res;
 /* a handler (def h ((d db) (req R)) S ...) whose S has a db field is a transaction: the server passes
  * the committed database, and after the call commits S's db (docs/db.md).  A trap aborts it. */
-static int srv_dbf = -1; static i64 srv_db;
+static int srv_dbf = -1; static u64 srv_need; static int srv_locked; /* src/dbstore.c: the shared database, a commit's sync target */
 static sigjmp_buf srv_jmp; static volatile sig_atomic_t srv_in_handler;
 static void srv_trap(int sig) { if (srv_in_handler) siglongjmp(srv_jmp, sig); _exit(3); }
 static void cbuf(char **p, size_t *n, size_t *cap, const void *s, size_t k) {
@@ -166,10 +166,16 @@ static void handle_one(Conn *c, const char *m, size_t mn, const char *tgt, size_
         ((i64 *)rq)[1 + i] = v;
     }
     i64 rs; int sig;
-    if ((sig = sigsetjmp(srv_jmp, 1))) { srv_in_handler = 0; respond_raw(c, 500, "resource trap\n"); return; }
-    srv_in_handler = 1; rs = fl_on ? fl_run(rq) : srv_dbf < 0 ? ((i64(*)(i64))srv_h->code[0])(rq) : ((i64(*)(i64, i64))srv_h->code[0])(srv_db, rq); srv_in_handler = 0;
-    if (!rs) { respond_raw(c, 500, "flow exceeded its step limit\n"); return; }
-    if (srv_dbf >= 0) { i64 nd = ((i64 *)rs)[1 + srv_dbf]; if (nd != srv_db) { i64 k = db_keep(nd); db_release(srv_db); srv_db = k; } }
+    if ((sig = sigsetjmp(srv_jmp, 1))) { srv_in_handler = 0; if (srv_dbf >= 0) { if (srv_locked) dbs_unlock(); srv_locked = 0; dbs_unpin(); } respond_raw(c, 500, "resource trap\n"); return; }
+    if (fl_on) { srv_in_handler = 1; rs = fl_run(rq); srv_in_handler = 0; if (!rs) { respond_raw(c, 500, "flow exceeded its step limit\n"); return; } }
+    else if (srv_dbf < 0) { srv_in_handler = 1; rs = ((i64(*)(i64))srv_h->code[0])(rq); srv_in_handler = 0; }
+    else { /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
+        typedef i64 (*hfn)(i64, i64); u64 s; i64 d0 = dbs_snap(&s);
+        srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(d0, rq); srv_in_handler = 0; i64 nd = ((i64 *)rs)[1 + srv_dbf];
+        if (nd != d0) { dbs_lock(); srv_locked = 1;
+            if (dbs->seq != s) { dbs->reruns++; d0 = dbs->root; s = dbs->seq; srv_in_handler = 1; rs = ((hfn)srv_h->code[0])(d0, rq); srv_in_handler = 0; nd = ((i64 *)rs)[1 + srv_dbf]; }
+            u64 c = dbs_commit(d0, nd); if (c) s = c; srv_locked = 0; dbs_unlock(); }
+        dbs_unpin(); if (s > srv_need) srv_need = s; }
     i64 status = 200; const u8 *rb = (const u8 *)""; i64 rbn = 0; char h[4096]; int n = 0;
     for (int i = 0; i < srv_res->nf; i++) {
         const char *f = sym_name[srv_res->fname[i]]; i64 v = ((i64 *)rs)[1 + i];
@@ -223,7 +229,7 @@ static int flush_out(Conn *c) {
 static void conn_free(int ep, Conn *c) { epoll_ctl(ep, EPOLL_CTL_DEL, c->fd, 0); close(c->fd); free(c->in); free(c->out); free(c); }
 static void serve_loop(int ls) {
     int ep = epoll_create1(0); struct epoll_event ev = { .events = EPOLLIN, .data.ptr = 0 }; epoll_ctl(ep, EPOLL_CTL_ADD, ls, &ev);
-    struct epoll_event evs[256];
+    struct epoll_event evs[256]; Conn *ready[256]; int rdead[256], nready = 0;
     for (;;) {
         int k = epoll_wait(ep, evs, 256, -1); if (k < 0) { if (errno == EINTR) continue; die("epoll_wait"); }
         for (int i = 0; i < k; i++) {
@@ -236,15 +242,20 @@ static void serve_loop(int ls) {
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
                 if (r > 0) { c->nin += r; continue; } if (r == 0 || errno != EAGAIN) dead = 1; break; }
-            process(c);
+            process(c); ready[nready] = c; rdead[nready++] = dead;
+        }
+        /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
+        if (srv_need) { dbs_sync(srv_need); srv_need = 0; }
+        for (int i = 0; i < nready; i++) { Conn *c = ready[i]; int dead = rdead[i];
             int r = flush_out(c);
             if (r < 0 || (r == 0 && (c->close || dead))) { conn_free(ep, c); continue; }
             if (r == 1) { struct epoll_event e = { .events = EPOLLOUT, .data.ptr = c }; epoll_ctl(ep, EPOLL_CTL_MOD, c->fd, &e); }
             else if (dead) conn_free(ep, c);
         }
+        nready = 0;
     }
 }
-static int serve(const char *hname, int port, int workers) {
+static int serve(const char *hname, int port, int workers, const char *dbdir) {
     srv_h = defs[intern(hname, strlen(hname))];
     int dbh = srv_h && srv_h->np == 2 && srv_h->pty[0] == T_DB;
     if (srv_h && srv_h->kind == D_FN && srv_h->np == 1 && tkind[srv_h->pty[0]] == 3 && defs[telem[srv_h->pty[0]]]->nv && tkind[srv_h->rty] == 3 && defs[telem[srv_h->rty]]->nv) fl_setup(hname);
@@ -252,11 +263,12 @@ static int serve(const char *hname, int port, int workers) {
         srv_req = defs[telem[srv_h->pty[dbh]]]; srv_res = defs[telem[srv_h->rty]]; }
     if (dbh) { for (int i = 0; i < srv_res->nf; i++) if (srv_res->fty[i] == T_DB) srv_dbf = i;
         if (srv_dbf < 0) die("serve: %s takes a db, so its result needs a db field", hname);
-        if (workers > 1) die("serve: a database handler runs in one worker (one committed database per process)"); }
+        if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
+        dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     double tc; compile_all(0, &tc); pack_flush();
     struct sigaction sa = { 0 }; sa.sa_handler = srv_trap; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
     signal(SIGPIPE, SIG_IGN);
-    for (int w = 1; w < workers; w++) if (fork() == 0) break; /* each worker owns its arena copy and its own listening socket */
+    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; } /* each worker owns its arena copy and its own listening socket */
     int ls = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(ls, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
