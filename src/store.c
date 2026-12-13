@@ -18,7 +18,7 @@ static int reaches(int from, int target) {
         for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (rc_mark[c] != rc_epoch) { rc_mark[c] = rc_epoch; rc_stack[sp++] = c; } } }
     return 0;
 }
-static const char *err;
+static const char *err; static int err_sym = -1; /* put_group: the definition whose check failed */
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         static char eb[256];
@@ -72,8 +72,8 @@ static int put_group(Def **ds, int n) {
     if (!ok) { free(old); return 0; }
     for (int i = 0; i < n; i++) defs[ds[i]->sym] = ds[i];
     u8 *in = xcalloc(MAXSYM, 1); for (int i = 0; i < n; i++) in[ds[i]->sym] = 1;
-    for (int i = 0; ok && i < n; i++) ok = check_def(ds[i]);
-    for (int i = 0; ok && i < n; i++) for (int k = 0; ok && i < n && k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) ok = check_def(defs[u]); }
+    for (int i = 0; ok && i < n; i++) if (!(ok = check_def(ds[i]))) err_sym = ds[i]->sym;
+    for (int i = 0; ok && i < n; i++) for (int k = 0; ok && i < n && k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u] && !(ok = check_def(defs[u]))) err_sym = u; }
     for (int i = 0; ok && i < n; i++) { Def *d = ds[i]; if (d->kind == D_FN || d->kind == D_REC) for (int c = 0; ok && c < d->ncallees; c++) if (reaches(d->callees[c], d->sym)) { ok = 0; err = d->kind == D_REC ? "records may not contain themselves" : "recursion is not allowed"; } }
     for (int i = 0; i < n; i++) defs[ds[i]->sym] = old[i];
     if (!ok) { for (int i = 0; i < n; i++) for (int k = 0; k < nrdeps[ds[i]->sym]; k++) { int u = rdeps[ds[i]->sym][k]; if (!in[u] && defs[u]) typecheck(defs[u]); } }
@@ -82,15 +82,27 @@ static int put_group(Def **ds, int n) {
 }
 static const char *fix_dir;
 static void set_fix_dir(const char *path) { static char b[4096]; const char *s = path ? strrchr(path, '/') : NULL; if (!s) { fix_dir = NULL; return; } snprintf(b, sizeof b, "%.*s", (int)(s - path), path); fix_dir = b; }
+/* What pure serve --reload (src/reload.c) needs to tell what a saved file changed: the file that defined each
+ * definition, and the text of each top-level form that expands (table, codec, migration, cached) with the
+ * definitions it expanded to, since those forms register state outside the store and load only once. */
+static int ld_fi = -1, ld_depth; static u8 *def_file; /* file index + 1; 0: not from a file */
+typedef struct { int fi; const char *s; size_t n; int *syms, nsyms, seen; } LdForm; static LdForm *ld_forms; static int ld_nforms, ld_capforms;
+static void ld_note(int fi, const char *s, size_t n, const int *syms, int ns) {
+    if (ld_nforms == ld_capforms) { ld_capforms = ld_capforms ? 2 * ld_capforms : 16; ld_forms = realloc(ld_forms, ld_capforms * sizeof *ld_forms); }
+    LdForm *f = &ld_forms[ld_nforms++]; f->fi = fi; f->s = s; f->n = n; f->nsyms = ns; f->seen = 0; f->syms = xmalloc((ns + 1) * sizeof(int)); memcpy(f->syms, syms, ns * sizeof(int));
+}
 static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
-    for (;;) { skipws(); if (rp >= rend) break; SX *x = readx();
-        { Buf g = { 0 }; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
+    for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
+        { Buf g = { 0 }; int a = nall; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
             if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
-            const char *srp = rp, *srend = rend; load_forms(g.p, g.n, path); rp = srp; rend = srend; continue; } } /* g.p stays: defs point into it */
+            const char *srp = rp, *srend = rend; ld_depth++; load_forms(g.p, g.n, path); ld_depth--; rp = srp; rend = srend;
+            if (!ld_depth && ld_fi >= 0) ld_note(ld_fi, s0, sn, all_syms + a, nall - a);
+            continue; } } /* g.p stays: defs point into it */
         Def *d = parse_def(x);
         if (path && defs[d->sym]) die("%s: %s is already defined (names are global across the files loaded)", path, sym_name[d->sym]);
-        if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err); }
+        if (!put_def(d, 0)) die("%s: %s", sym_name[d->sym], err);
+        if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1; }
 }
 /* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
  * lazily by merkle(); load only has to reject cycles, which merkle() used to find.  Colour DFS over the
@@ -120,8 +132,16 @@ static char *read_file(const char *path, size_t *n) {
  * order the files are given; a file is only a way to ship definitions.  Hence no (use "path") form: it
  * would make a definition's meaning depend on the file system at load time.  The only rule is that a
  * name is defined once across all the files, checked here, so no file silently replaces another's code. */
+/* the app version: a hash over the content hashes of the files, in the order given (what `pure version FILES`
+ * prints and pure serve reports); the files' names, times and anything else on disk play no part */
+static char **ld_paths; static int ld_n; static H *ld_fh; static struct stat *ld_st;
+static H files_version(const H *fh, int n) { return hbytes(fh, (size_t)n * sizeof(H)); }
+static void hex_h(H h, char *o) { snprintf(o, 33, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
 static void load_files(char **paths, int nfiles) {
-    for (int i = 0; i < nfiles; i++) { size_t n; char *src = read_file(paths[i], &n); load_forms(src, n, paths[i]); }
+    ld_paths = paths; ld_n = nfiles; ld_fh = xcalloc(nfiles, sizeof(H)); ld_st = xcalloc(nfiles, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, 1);
+    if (nfiles > 254) die("at most 254 files");
+    for (int i = 0; i < nfiles; i++) { size_t n; stat(paths[i], &ld_st[i]); /* before the read: a save after it shows as a later change */
+        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; load_forms(src, n, paths[i]); ld_fi = -1; }
     load_finish();
 }
 

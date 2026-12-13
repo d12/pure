@@ -24,13 +24,14 @@
 #include <netdb.h>
 struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e);
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
-    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; } Conn; /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
-typedef struct { Def *r; int in, now, entropy, blob, state; } InK;           /* field indices, -1 when the record lacks one */
-typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify; } OutK;
+    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+typedef struct { Def *r; int in, now, entropy, blob, state, version, stale; } InK;           /* field indices, -1 when the record lacks one */
+typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want; } OutK;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
 static size_t hst_max_in = (size_t)64 << 20; /* a connection that buffers more unconsumed bytes is closed */
 static const u8 *hst_bref; /* the spooled body of the message being run (src/blob.c), or none */
 static Conn *hst_cur; /* the connection whose state the entry, framer or push sees */
+static char rl_hex[33]; static const char *hst_stale; /* the live app version; why a message cannot run (src/reload.c) */
 static u64 hst_calls, hst_sync; static int hst_locked; /* hst_sync: the commit a response waits for (group commit) */
 static sigjmp_buf hst_jmp; static volatile sig_atomic_t hst_in_handler;
 static void hst_trap_sig(int sig) { if (hst_in_handler) siglongjmp(hst_jmp, sig); _exit(3); }
@@ -44,24 +45,25 @@ static i64 mkbytes(const char *s, size_t n) { i64 p = arena_block(n, 1); memcpy(
 /* binding by name: every field of the record must be one the host fills (or reads), with the right type */
 static int bind_field(Def *r, int i, const char *n, int ty, const char *f) { if (strcmp(sym_name[r->fname[i]], n)) return 0; if (r->fty[i] != ty) die("serve: field %s of %s must be %s", n, sym_name[r->sym], f); return 1; }
 static void in_bind_opt(InK *k, Def *r, int need_in) {
-    k->r = r; k->in = k->now = k->entropy = k->blob = k->state = -1;
+    k->r = r; k->in = k->now = k->entropy = k->blob = k->state = k->version = k->stale = -1;
     for (int i = 0; i < r->nf; i++) { if (bind_field(r, i, "in", T_BYTES, "bytes")) k->in = i; else if (bind_field(r, i, "now", T_INT, "int")) k->now = i;
         else if (bind_field(r, i, "entropy", T_BYTES, "bytes")) k->entropy = i; else if (bind_field(r, i, "blob", T_BYTES, "bytes")) k->blob = i;
         else if (need_in && bind_field(r, i, "state", T_BYTES, "bytes")) k->state = i;
-        else die("serve: input record %s has field %s; the host fills only in, now, entropy, blob and state", sym_name[r->sym], sym_name[r->fname[i]]); }
+        else if (bind_field(r, i, "version", T_BYTES, "bytes")) k->version = i; else if (bind_field(r, i, "stale", T_BYTES, "bytes")) k->stale = i;
+        else die("serve: input record %s has field %s; the host fills only in, now, entropy, blob, state, version and stale", sym_name[r->sym], sym_name[r->fname[i]]); }
     if (k->in < 0 && need_in) die("serve: input record %s needs (in bytes)", sym_name[r->sym]);
 }
 static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
-    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = -1; const char *un = mode == 2 ? "len" : "used";
+    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = -1; const char *un = mode == 2 ? "len" : "used";
     for (int i = 0; i < r->nf; i++) { if (mode != 1 && bind_field(r, i, un, T_INT, "int")) k->used = i; else if (bind_field(r, i, "out", T_BYTES, "bytes")) k->out = i;
         else if (bind_field(r, i, "close", T_INT, "int")) k->close = i; else if (mode != 1 && bind_field(r, i, "need", T_INT, "int")) k->need = i;
-        else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i;
+        else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i; else if (mode == 2 && bind_field(r, i, "want", T_BYTES, "bytes")) k->want = i;
         else if (mode != 2 && bind_field(r, i, "state", T_BYTES, "bytes")) k->state = i; else if (mode != 2 && bind_field(r, i, "topics", T_BYTES, "bytes")) k->topics = i;
         else if (mode != 2 && bind_field(r, i, "notify", T_BYTES, "bytes")) k->notify = i;
-        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, close, need, state, topics, notify and a db" : mode == 1 ? "out, close, state, topics, notify and a db (with --frame or for --push)" : "len, out, close, need and spool (a --frame result)"); }
+        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, close, need, state, topics, notify and a db" : mode == 1 ? "out, close, state, topics, notify and a db (with --frame or for --push)" : "len, out, close, need, spool and want (a --frame result)"); }
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
@@ -79,6 +81,8 @@ static i64 mk_input_k(InK *k, const char *b, size_t n) {
     if (k->entropy >= 0) { u8 r[32]; hst_entropy(r); FLD(x, k->entropy) = mkbytes((const char *)r, 32); }
     if (k->blob >= 0) FLD(x, k->blob) = hst_bref ? mkbytes((const char *)hst_bref, 48) : mkbytes("", 0);
     if (k->state >= 0) FLD(x, k->state) = hst_cur && hst_cur->st ? mkbytes(hst_cur->st, hst_cur->nst) : mkbytes("", 0);
+    if (k->version >= 0) FLD(x, k->version) = mkbytes(rl_hex, 32);
+    if (k->stale >= 0) FLD(x, k->stale) = hst_stale ? mkbytes(hst_stale, strlen(hst_stale)) : mkbytes("", 0);
     return x;
 }
 static i64 mk_input(const char *b, size_t n) { return mk_input_k(&hst_in, b, n); }
@@ -311,14 +315,25 @@ static void trapped(Conn *c, Flow *f) {
 /* call the entry while bytes are buffered and it consumes some; a call that consumes nothing waits for `need` */
 /* --frame FN: the framer sees every buffered byte and says how long the first message is; the entry then sees
  * exactly that message (and is not told about later ones), and the host consumes it.  0 if nothing to run yet */
+static int rl_want(const char *w, size_t n, Conn *c, char *why, size_t wn); static void rl_park_add(Conn *c); static H rl_live;
 static int frame(Conn *c) {
-    c->mlen = c->nin; if (!hst_f) return 1;
+    c->mlen = c->nin; if (!hst_f) return 1; i64 rs;
+    for (int again = 0;; again++) {
     if (fl_on) { if (!fl_nfree) { fl_busy++; c->close = 1; return 0; } /* scratch in the slice the flow will take */
         arena_ctl[0] = (u64)arena_base + (u64)fl_free[fl_nfree - 1] * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else arena_reset();
-    i64 rs; if (!fl_call(hst_f->code[0], mk_input(c->in, c->nin), &rs)) { c->close = 1; return 0; }
+    if (!fl_call(hst_f->code[0], mk_input(c->in, c->nin), &rs)) { c->close = 1; return 0; }
     i64 n = FLD(rs, hst_fo.used);
     if (n <= 0) { apply_out(c, rs, &hst_fo, c->nin); return 0; } /* consumes nothing: an error reply and close, or wait for `need` */
     c->mlen = (size_t)n > c->nin ? c->nin : (size_t)n; c->mclose = hst_fo.close >= 0 && FLD(rs, hst_fo.close);
+    i64 w = hst_fo.want >= 0 ? FLD(rs, hst_fo.want) : 0;
+    if (w && *(i64 *)w) { /* the message needs a version of the program (src/reload.c) */
+        H v0 = rl_live; char why[1024]; int r = rl_want((const char *)w + 8, *(i64 *)w, c, why, sizeof why);
+        if (r > 0 && !heq(v0, rl_live) && !again) continue; /* a reload just happened: frame again with the new framer */
+        if (!r) { c->mclose = 0; rl_park_add(c); return 0; }
+        if (r < 0) { c->park_t0 = 0; c->mclose = 0; hst_stale = why; i64 x = mk_input(c->in, c->mlen); hst_stale = 0; /* answered by --trap, with stale saying why */
+            if (!hst_t || !fl_call(hst_t->code[0], x, &rs)) { c->close = 1; return 0; }
+            apply_out(c, rs, &hst_to, c->mlen); return 0; } }
+    c->park_t0 = 0; break; }
     i64 sp = hst_fo.spool >= 0 ? FLD(rs, hst_fo.spool) : 0;
     if (sp > 0) { /* the next sp bytes are this message's body: to a blob file as they arrive, never buffered whole */
         if ((u64)sp > blob_max_spool || !(c->sp = spool_start(sp))) { c->close = 1; return 0; }
@@ -414,6 +429,7 @@ static void tk_run(void) {
 }
 static int tk_on(void) { return tk_h && dbs_w < tk_nw; }
 static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) return -1; /* a run finishing is an event of its own */ double t = now_ms(), m = tk_at < tk_last + tk_poll ? tk_at : tk_last + tk_poll; return m <= t ? 0 : (int)(m - t) + 1; }
+#include "reload.c"
 /* --health-port N: every connection to N gets one line, "ok pid P calls N" and, with a database, "commit C durable D
  * keys K", and is closed.  It is the host's operations port, separate from the program's, so the program's
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
@@ -421,7 +437,8 @@ static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) re
 static int hst_health = -1; static struct stat hst_st;
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
-    int n = snprintf(b, 256, "ok pid %d calls %llu", getpid(), (unsigned long long)hst_calls);
+    int n = snprintf(b, 256, "ok pid %d calls %llu version %s", getpid(), (unsigned long long)hst_calls, rl_hex);
+    if (rl_on) n += snprintf(b + n, 128, " reloads %llu rejected %llu last-reload-ms %.3f%s", (unsigned long long)rl_reloads, (unsigned long long)rl_rejects, rl_last_ms, rl_bad ? " disk-rejected" : "");
     if (lv_r) n += snprintf(b + n, 160, " live %llu subs %llu pushes %llu published %llu overruns %llu", (unsigned long long)lv_conns, (unsigned long long)lv_nsubs, (unsigned long long)lv_pushes, (unsigned long long)lv_pubs, (unsigned long long)lv_overruns);
     if (tk_on()) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
     if (hst_o.db >= 0 || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin();
@@ -436,7 +453,8 @@ static int flush_out(Conn *c) {
 }
 static void spool_abort(struct Spool *s);
 static Conn **ready; static int *rdead, nready;
-static void conn_free(int ep, Conn *c) { if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
+static void rl_park_del(Conn *c);
+static void conn_free(int ep, Conn *c) { rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static int cready; static int srv_ep; /* grows: a push can make every connection ready at once */
@@ -464,7 +482,7 @@ static void serve_loop(int ls) {
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
     for (;;) {
-        int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
+        int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int rw = rl_wait_ms(); if (rw >= 0 && (tw < 0 || rw < tw)) tw = rw; int k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
             if (c == &lv_pc) { char b[256]; while (read(lv_pipe[dbs_w][0], b, sizeof b) > 0) {} continue; } /* topics were published: drained below */
@@ -489,6 +507,7 @@ static void serve_loop(int ls) {
         blob_sweep();
         if (tk_on()) tk_run();
         if (lv_r) lv_run();
+        rl_turn(); /* --reload: saved files become the code every later call runs */
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
         /* group commit: no answer leaves before the commits it reports, or the versions it read, are durable */
         u64 dur = hst_o.db >= 0 ? __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) : 0, want = 0; int np = 0;
@@ -547,6 +566,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_o.db >= 0) db_serve_logged();
+    rl_setup(); /* the app version, and --reload's view of the files (src/reload.c) */
     signal(SIGPIPE, SIG_IGN);
 #if defined(__APPLE__)
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
@@ -560,6 +580,6 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (hport) hst_health = srv_listen(hport);
 #endif
     if (tk_on()) { int nw = workers < tk_nw ? workers : tk_nw; tk_last = now_ms() - tk_poll + (double)tk_poll * (dbs_w + 1) / nw; } /* spread the workers' polls over --tick-ms */
-    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "");
+    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on ? ", reloading on save" : "");
     serve_loop(ls); return 0;
 }
