@@ -168,8 +168,8 @@ On agents writing verified code, the evidence is mixed. Reported benchmark succe
 
 All under `experiments/exact-tests/`:
 
-- `kx.py` – the language, database and memoising evaluator
-- `app.kx` – the sample app and tests
+- `pure.py` – the language, database and memoising evaluator
+- `app.pure` – the sample app and tests
 - `prove.py` – Z3 equivalence proofs
 - `experiment.py`, `results.json` – the mutation, refactor and proof experiments
 - `scale.py`, `scale_results.json` – overhead at 3,000 definitions

@@ -1,4 +1,4 @@
-"""Measure test selection against ground truth on the kx sample app.
+"""Measure test selection against ground truth on the Pure sample app.
 
 For every single-site mutation of every definition:
   truth = tests whose result differs in a cold, memo-free run
@@ -7,10 +7,10 @@ For every single-site mutation of every definition:
   L3    = memoised re-evaluation; checked equal to the cold run
 """
 import copy, json, random, sys, time
-from kx import Sym, parse, Program, Machine
+from pure import Sym, parse, Program, Machine
 from prove import prove_equiv, prove_change
 
-SRC = open('app.kx').read()
+SRC = open('app.pure').read()
 FORMS = parse(SRC)
 REL = {'<': '<=', '<=': '<', '>': '>=', '>=': '>', '==': '!=', '!=': '=='}
 AR = {'+': '-', '-': '+', '*': '+'}

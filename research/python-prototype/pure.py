@@ -1,4 +1,4 @@
-"""kx: a prototype of a language + database built so that the set of affected
+"""Pure (Python prototype): a prototype of a language + database built so that the set of affected
 tests is always known exactly.
 
 Design (each point is what buys a guarantee):
