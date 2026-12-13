@@ -229,7 +229,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -250,6 +250,21 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
+/* (flat n i piece): the pieces for i in [0, n) concatenated, built in one pass.  Conversion (ast.c) makes it
+ * (flat-join (for i 0 n L (flat-nil) (flat-link L piece))) over three primitives users cannot name: link conses
+ * a piece onto a list in the arena with the running length (O(1)), join copies every piece into one block, once.
+ * The accumulator is that list at run time and bytes to the type check, which is also what it means: the SMT
+ * encoding reads nil as "", link as concatenation and join as the identity, so the loop is an ordinary fold. */
+static i64 fl_nil(void) { return 0; }
+static i64 fl_link(i64 l, i64 p) { i64 *x = db_alloc(24); x[0] = l; x[1] = p; x[2] = (l ? ((i64 *)l)[2] : 0) + *(i64 *)p; return (i64)x; }
+static i64 fl_join(i64 l) {
+    i64 n = l ? ((i64 *)l)[2] : 0; u8 *o = db_alloc(8 + n); *(i64 *)o = n; if (n & 7) memset(o + 8 + (n & ~7), 0, 8); /* the block's last word stays zero-padded */
+    for (i64 x = l; x; x = ((i64 *)x)[0]) { i64 p = ((i64 *)x)[1], m = *(i64 *)p; n -= m; memcpy(o + 8 + n, (u8 *)p + 8, m); }
+    return (i64)o;
+}
+static i64 flt_nil(void) { DB_MARK(DB_FNIL); return 0; }
+static i64 flt_link(i64 l, i64 p) { DB_MARK(DB_FLINK); return fl_link(l, p); }
+static i64 flt_join(i64 l) { DB_MARK(DB_FJOIN); return fl_join(l); }
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -264,6 +279,9 @@ static void db_init(void) {
         [DB_RANK] = { "db-rank", db_rank, dbt_rank, 2, { T_DB, T_BYTES }, T_INT },
         [DB_NTH] = { "db-nth", db_nth, dbt_nth, 3, { T_DB, T_INT, T_BYTES }, T_BYTES },
         [DB_B3] = { "blake3", b3_prim, b3t_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_FNIL] = { "flat nil", fl_nil, flt_nil, 0, { 0 }, T_BYTES },
+        [DB_FLINK] = { "flat link", fl_link, flt_link, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_FJOIN] = { "flat join", fl_join, flt_join, 1, { T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -303,6 +321,26 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_DEL: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " dbnone)", 8); return 1;
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
+    case DB_B3: return smt_ufcall(b, defs[e->a], e);
+    case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
+    case DB_FJOIN: K(0); return 1;
+    case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */
+        bprintf(b, "(let ((ca%d ", t); K(0); bprintf(b, ") (cb%d ", t); K(1);
+        bprintf(b, ")) (mkT%d (bvadd (lenT%d ca%d) (lenT%d cb%d)) (lambda ((cj%d (_ BitVec 64))) (ite (bvult cj%d (lenT%d ca%d)) (select (datT%d ca%d) cj%d) (select (datT%d cb%d) (bvsub cj%d (lenT%d ca%d)))))))",
+            T, T, t, T, t, t, t, T, t, T, t, t, T, t, t, T, t);
+        return 1; }
+    case DB_COUNT: case DB_RANK: case DB_NEXT: case DB_PREV: case DB_SEEK: case DB_NTH: {
+        /* ordered queries are functions of the key set and their other arguments: uninterpreted functions of exactly
+         * that, so values stored under keys never matter to them, and a put that keeps the key set keeps their answers */
+        static const char *nm[DB_NPRIM] = { [DB_COUNT] = "qcount", [DB_RANK] = "qrank", [DB_NEXT] = "qnext", [DB_PREV] = "qprev", [DB_SEEK] = "qseek", [DB_NTH] = "qnth" };
+        char ks[64], key[16]; snprintf(ks, sizeof ks, "(Array T%d (_ BitVec 1))", T_BYTES); snprintf(key, sizeof key, "T%d", T_BYTES);
+        char *ss[2] = { ks, p == DB_NTH ? "(_ BitVec 64)" : key }; int na = p == DB_COUNT ? 1 : 2, opt = p != DB_COUNT && p != DB_RANK;
+        smt_uf_need(nm[p], na, ss, opt ? "DbE" : "(_ BitVec 64)"); smt_abs_cur = 1;
+        if (opt) bprintf(b, "(let ((dq%d ", t);
+        smt_uf_open(b, nm[p], na); bprintf(b, " (lambda ((kq%d T%d)) (ite ((_ is dbsome) (select ", t, T_BYTES); K(0); bprintf(b, " kq%d)) #b1 #b0))", t);
+        if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
+        if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
+        return 1; }
     }
 #undef K
     return 0;

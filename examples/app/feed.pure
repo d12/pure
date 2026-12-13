@@ -64,14 +64,13 @@
             (if (and (or (== i 0) (== (bget q (- i 1) 0) 38)) (and (bytes.match-at q name i) (== (bget q (+ i (len name)) 0) 61)))
               (+ (+ i (len name)) 1) -1))
     (if (< at 0) "" (bytes.slice q at (amp-from q at)))))
-(rec pd (i int) (o int)) ; input index, output bytes before it
-(def pd-step ((s bytes) (st pd)) pd (new pd (+ (. pd i st) (if (== (bget s (. pd i st) 0) 37) 3 1)) (+ (. pd o st) 1)))
-(def pd-len ((s bytes)) (. pd o (while t 0 (len s) st (new pd 0 0) (< (. pd i st) (len s)) (pd-step s st))))
-(def pd-at ((s bytes) k) (. pd i (while t 0 (len s) st (new pd 0 0) (< (. pd o st) k) (pd-step s st))))
 (def hexv (c) (if (and (>= c 48) (<= c 57)) (- c 48) (if (and (>= c 97) (<= c 102)) (- c 87) (if (and (>= c 65) (<= c 70)) (- c 55) 0))))
-(def pct-decode ((s bytes)) bytes ; O(n^2): each output byte rescans the input (no builder)
-  (bytes (pd-len s) k (let i (pd-at s k) (let c (bget s i 0)
-    (if (== c 37) (+ (* 16 (hexv (bget s (+ i 1) 0))) (hexv (bget s (+ i 2) 0))) (if (== c 43) 32 c))))))
+(def hex-digit (c) (or (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102))) (and (>= c 65) (<= c 70))))
+(def pct-at ((s bytes) i) (and (== (bget s i 0) 37) (and (hex-digit (bget s (+ i 1) 0)) (hex-digit (bget s (+ i 2) 0))))) ; a %XY escape starts at i
+(def pct-decode ((s bytes)) bytes ; one pass: escapes never overlap (their digits are not %), so each input byte decides its own output
+  (flat (len s) i
+    (if (pct-at s i) (bytes 1 k (+ (* 16 (hexv (bget s (+ i 1) 0))) (hexv (bget s (+ i 2) 0))))
+      (if (or (pct-at s (- i 1)) (pct-at s (- i 2))) "" (bytes 1 k (let c (bget s i 0) (if (== c 43) 32 c)))))))
 (def form ((b bytes) (name bytes)) bytes (pct-decode (form-raw b name)))
 (def query-int ((q bytes) (name bytes) dflt) (let s (form-raw q name) (if (bytes.is-int s) (bytes.parse-int s) dflt)))
 
@@ -83,15 +82,12 @@
 (def body-ok ((s bytes)) (and (>= (len s) 1) (<= (len s) 280)))
 
 ; ---- JSON
-(def esc-w (c) (if (or (== c 34) (== c 92)) 2 (if (< c 32) 6 1)))
-(def json-esc ((s bytes) n) bytes ; n = escaped length; O(n^2) prefix offsets, then a binary search per output byte
-  (let pre (arr (len s) i (for k 0 i a 0 (+ a (esc-w (bget s k 0)))))
-    (bytes n k (let i (for t 0 32 p 0 (let b (shl 1 (- 31 t)) (if (and (< (+ p b) (len s)) (<= (get pre (+ p b) 0) k)) (+ p b) p)))
-      (let c (bget s i 0) (let o (- k (get pre i 0))
-        (if (or (== c 34) (== c 92)) (if (== o 0) 92 c)
-          (if (< c 32) (if (== o 0) 92 (if (== o 1) 117 (if (< o 4) 48 (hexd (if (== o 4) (shr c 4) (band c 15)))))) c))))))))
-(def json-str ((s bytes)) bytes
-  (let n (for i 0 (len s) a 0 (+ a (esc-w (bget s i 0)))) (j (j "\"" (if (== n (len s)) s (json-esc s n))) "\"")))
+(def json-esc ((c int)) bytes ; one byte of a JSON string: \" \\ and \u00XX for control bytes
+  (if (or (== c 34) (== c 92)) (bytes 2 k (if (== k 0) 92 c))
+    (if (< c 32) (bytes 6 k (if (== k 0) 92 (if (== k 1) 117 (if (< k 4) 48 (hexd (if (== k 4) (shr c 4) (band c 15)))))))
+      (bytes 1 k c))))
+(def json-str ((s bytes)) bytes ; one pass (was O(n^2) before flat)
+  (flat (+ (len s) 2) i (if (or (== i 0) (== i (+ (len s) 1))) "\"" (json-esc (bget s (- i 1) 0)))))
 (def jint (n) bytes (bytes.format-int n))
 (def kv ((k bytes) (v bytes)) bytes (j (j (j "\"" k) "\":") v)) ; "k":v
 (def cm ((a bytes) (b bytes)) bytes (j (j a ",") b))        ; a,b
@@ -306,10 +302,36 @@
   (or (== (bget a 0 0) (bget b 0 0)) (== (session-user (put-session d uid a exp) b now) (session-user d b now))))
 ; the gate: a private route with no live session is answered 401 before any handler runs
 (prove app-gate-private ((d db) (x aroute)) (== (gate d (make route priv x) -1) 401))
-; routing: no request other than POST /signup and POST /login reaches a public handler unless it is a GET
-(prove app-only-gets-are-public ((r req))
+; routing: no request other than POST /signup and POST /login reaches a public handler unless it is a GET.
+; A summary: proved once against classify's body, then every other proof sees classify only through it.
+(summary app-only-gets-are-public classify ((r req)) rt
   (or (or (bytes.eq (. req method r) "GET") (or (bytes.eq (. req path r) "/signup") (bytes.eq (. req path r) "/login")))
-    (case route (classify r) (pub (x) 0) (priv (x) 1) (missing () 1) (bad-method () 1))))
+    (case route rt (pub (x) 0) (priv (x) 1) (missing () 1) (bad-method () 1))))
+; every handler answers 2xx-4xx.  Each summary is proved once against its handler's body; the routers' summaries are then
+; proved from the handlers' summaries alone, and the whole-app claims below from the routers' (no claim re-reads a handler).
+(def ok-status ((o res)) (and (>= (. res status o) 200) (< (. res status o) 500)))
+(summary app-signup-status signup ((d db) (r req)) o (ok-status o))
+(summary app-login-status login ((d db) (r req)) o (ok-status o))
+(summary app-user-posts-status user-posts ((d db) (n bytes) (r req)) o (ok-status o))
+(summary app-show-post-status show-post ((d db) id) o (ok-status o))
+(summary app-logout-status logout ((d db) (r req)) o (ok-status o))
+(summary app-me-status me ((d db) uid) o (ok-status o))
+(summary app-create-post-status create-post ((d db) uid (r req)) o (ok-status o))
+(summary app-delete-post-status delete-post ((d db) uid pid) o (ok-status o))
+(summary app-follow-status follow ((d db) uid (n bytes)) o (ok-status o))
+(summary app-unfollow-status unfollow ((d db) uid (n bytes)) o (ok-status o))
+(summary app-feed-status feed ((d db) uid (r req)) o (ok-status o))
+(summary app-pub-status run-pub ((d db) (x proute) (r req)) o (ok-status o))
+(summary app-priv-status run-priv ((d db) (x aroute) uid (r req)) o (ok-status o))
+; through the whole handler: a request that routes to a private handler and carries no live session is answered 401
+(prove app-private-routes-need-a-session ((d db) (r req))
+  (case route (classify r) (priv (x) (or (>= (auth d r) 0) (== (. res status (handle d r)) 401))) (pub (x) 1) (missing () 1) (bad-method () 1)))
+; and every response of the app is 2xx-4xx
+(prove app-no-5xx ((d db) (r req)) (let s (. res status (handle d r)) (and (>= s 200) (< s 500))))
+; non-interference: the public profile is the same, byte for byte, whatever a user's email is
+(prove app-profile-ignores-email ((d db) (r req) id (e1 bytes) (e2 bytes) k)
+  (let a (profile (db-put d (email-key id) e1) (. req path r)) (let b (profile (db-put d (email-key id) e2) (. req path r))
+    (and (== (. res status a) (. res status b)) (and (== (len (. res body a)) (len (. res body b))) (== (bget (. res body a) k 0) (bget (. res body b) k 0)))))))
 ; deleting a post someone else wrote changes no key of the database
 (prove bounded-app-delete-others-noop ((d db) uid pid (k bytes))
   (or (== (at64 (db-get d (post-key pid) "") 0) uid)

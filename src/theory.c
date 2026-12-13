@@ -222,15 +222,32 @@ static int sv_smk(int op, int w, int a, int b, int c, u64 v) {
     }
     return sv_traw(op, w, a, b, c, v);
 }
+/* the constants an ite tree of constants can take (at most 8), or -1 if a leaf is not a constant */
+static int sv_leaves(int t, u64 *v, int n) {
+    if (n < 0) return n;
+    if (TC(t)) { for (int i = 0; i < n; i++) if (v[i] == sv_tm[t].v) return n; return n < 8 ? (v[n] = sv_tm[t].v, n + 1) : -1; }
+    if (sv_tm[t].op == O_ITE && sv_tm[t].w != 255) return sv_leaves(sv_tm[t].a[2], v, sv_leaves(sv_tm[t].a[1], v, n));
+    return -1;
+}
 static int sv_veq(int a, int b) {
     if (a == b) return sv_ttrue();
     int s = sv_tsort(a); if (s <= 64) return sv_teq(a, b);
     if (a > b) { int t = a; a = b; b = t; }
     if (sv_tm[a].op == O_TUP && sv_tm[b].op == O_TUP) {
-        int n = sv_tupn(a), r = sv_ttrue(); for (int i = 0; i < n && !(TC(r) && !sv_tm[r].v); i++) r = sv_tand(r, sv_veq(sv_tupk(a, i), sv_tupk(b, i))); return r; }
+        int n = sv_tupn(a), r = sv_ttrue(); /* bit-vector slots first: a difference there makes the array slots' equalities unnecessary */
+        for (int pass = 0; pass < 2; pass++) for (int i = 0; i < n && !(TC(r) && !sv_tm[r].v); i++) { int x = sv_tupk(a, i), y = sv_tupk(b, i);
+            if ((sv_tm[x].w == 255) == !pass) continue; r = sv_tand(r, sv_veq(x, y)); }
+        return r; }
     if (SRT(s)->kind == 2 && sv_tm[a].op == O_ACONST && sv_tm[b].op == O_ACONST) return sv_veq(sv_tm[a].a[0], sv_tm[b].a[0]);
     if (SRT(s)->kind == 2 && sv_closed(a) && sv_closed(b)) {
         int key = sv_traw(O_AEQ, 0, a, b, -1, 0), e = sv_t2x_get(key); if (e) return e - 1;
+        /* two built arrays that hold different constants at one of the first few indices differ: keys with distinct
+         * literal prefixes ("u/" ++ id against "e/" ++ id) are told apart here instead of by an extensionality witness */
+        int ia = SRT(s)->idx, oa = sv_tm[a].op, ob = sv_tm[b].op;
+        if (ia <= 64 && oa != O_AVAR && ob != O_AVAR) for (int j = 0; j < 4; j++) { int x = sv_asel(a, sv_tconst(ia, j)), y = sv_asel(b, sv_tconst(ia, j));
+            u64 vx[8], vy[8]; int nx = sv_leaves(x, vx, 0), ny = nx > 0 ? sv_leaves(y, vy, 0) : -1, meet = 0;
+            for (int p = 0; p < nx && !meet; p++) for (int q = 0; q < ny && !meet; q++) meet = vx[p] == vy[q];
+            if (nx > 0 && ny > 0 && !meet) return sv_tconst(0, 0); }
         e = sv_newvar(0); SvVI *vi = sv_vinfo(e); vi->aa = a; vi->ab = b; sv_t2x_set(key, e + 1); return e; }
     return sv_traw(O_VEQ, 0, a, b, -1, 0);
 }
@@ -307,30 +324,44 @@ static int sv_pair_new(int e, int i) {
 }
 #define SV_TH_CAP 200000
 #define SV_TH_TERMS (8 << 20) /* terms the closure may add (~256 MB): past it the query is unknown, so auto hands it to Z3 instead of running out of memory */
+static int sv_xr, sv_retry; /* extensionality rounds for this attempt; whether its unknown may go away with more */
+static int *sv_ax, sv_nax; /* axioms: (bound variable, its sort, Bool body) triples */
 static int sv_th_close(int root) {
     sv_csgen++; sv_th_bad = sv_th_incomplete = 0; sv_ninrd = sv_ninae = sv_nextra = 0;
     if (sv_cappairs) memset(sv_pairs, 0, sv_cappairs * sizeof(u64)); sv_npairs = 0;
     sv_cvisit(root);
     if (!sv_ninrd && !sv_ninae && !sv_nextra) { sv_nlastrd = sv_nlastae = 0; return sv_th_bad ? -1 : root; }
     int rdone = 0, adone = 0; int *wit = NULL, nwit = 0, ntm0 = sv_ntm;
-    for (int changed = 1; changed && !sv_th_bad;) { changed = 0;
+    if (sv_stats) fprintf(stderr, "own solver: closure starts with %d reads, %d array equalities, %d side constraints, %d terms\n", sv_ninrd, sv_ninae, sv_nextra, sv_ntm);
+    /* extensionality at a read index can read new indices through lambdas, and those feed it again: past sv_xr rounds
+     * the rest is left out (sound for unsat; a sat answer is then only "unknown", and check-sat may retry with more) */
+    int xrounds = sv_xr;
+    for (int changed = 1, round = 0; changed && !sv_th_bad; round++) { changed = 0;
         if (sv_nextra > SV_TH_CAP) { sv_th_incomplete = 1; break; }
         for (; rdone < sv_ninrd; rdone++) { changed = 1; SvRd r = sv_rd[sv_inrd[rdone]]; /* Ackermann against every earlier read of the same array */
             if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
             for (int j = 0; j < rdone && sv_nextra <= SV_TH_CAP && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); j++) { SvRd q = sv_rd[sv_inrd[j]]; if (q.arr != r.arr) continue;
                 int c = sv_tor(sv_tnot(sv_veq(r.idx, q.idx)), sv_veq(r.res, q.res)); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } }
+        for (int k = 0; k < sv_nax && !sv_th_bad; k++) for (int m = 0; m < sv_ninrd && sv_nextra <= SV_TH_CAP; m++) { /* axiom instances at every read of their sort */
+            int i = sv_rd[sv_inrd[m]].idx; if (sv_tsort(i) != sv_ax[3 * k + 1] || !sv_pair_new(-(k + 1), i)) continue; changed = 1;
+            if ((sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS)) break;
+            int c = sv_bsub(sv_ax[3 * k + 2], sv_ax[3 * k], i); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); }
         for (; adone < sv_ninae; adone++) { changed = 1; int e = sv_inae[adone]; SvVI vi = *sv_vinfo(e); /* extensionality: a witness of a difference */
             if (vi.wit < 0) { vi.wit = sv_vfresh(SRT(sv_tsort(vi.aa))->idx, -1); sv_vinfo(e)->wit = vi.wit; }
             sv_push(&wit, &nwit, vi.wit); sv_cvisit_val(vi.wit);
             sv_cadd(sv_tor(e, sv_tnot(sv_veq(sv_asel(vi.aa, vi.wit), sv_asel(vi.ab, vi.wit))))); }
+        if (round >= xrounds) { for (int k = 0; k < sv_ninae; k++) { int is = SRT(sv_tsort(sv_vinfo(sv_inae[k])->aa))->idx;
+                for (int m = 0; m < sv_ninrd + nwit; m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd]; if (sv_tsort(i) == is && sv_pair_new(sv_inae[k], i)) { sv_th_incomplete = 1; break; } } } continue; }
+        int nrd0 = sv_ninrd; /* the reads this round started with: instances made now do not feed themselves */
         for (int k = 0; k < sv_ninae && sv_nextra <= SV_TH_CAP; k++) { int e = sv_inae[k]; SvVI vi = *sv_vinfo(e); int is = SRT(sv_tsort(vi.aa))->idx;
             if (sv_ntm - ntm0 > SV_TH_TERMS) { sv_th_bad = 1; break; }
-            for (int m = 0; m < sv_ninrd + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i = m < sv_ninrd ? sv_rd[sv_inrd[m]].idx : wit[m - sv_ninrd];
+            for (int m = 0; m < nrd0 + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i = m < nrd0 ? sv_rd[sv_inrd[m]].idx : wit[m - nrd0];
                 if (sv_tsort(i) != is || !sv_pair_new(e, i)) continue; changed = 1;
                 int c = sv_tor(sv_tnot(e), sv_veq(sv_asel(vi.aa, i), sv_asel(vi.ab, i))); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } }
     }
     free(wit);
     if (sv_th_bad) return -1;
+    if (sv_stats) fprintf(stderr, "own solver: closure ends with %d reads, %d array equalities, %d constraints%s\n", sv_ninrd, sv_ninae, sv_nextra, sv_th_incomplete ? " (incomplete)" : "");
     for (int i = 0; i < sv_nextra; i++) root = sv_tand(root, sv_extra[i]);
     sv_nlastrd = sv_ninrd; sv_lastrd = realloc(sv_lastrd, (sv_ninrd + 1) * sizeof(int)); memcpy(sv_lastrd, sv_inrd, sv_ninrd * sizeof(int));
     sv_nlastae = sv_ninae; sv_lastae = realloc(sv_lastae, (sv_ninae + 1) * sizeof(int)); memcpy(sv_lastae, sv_inae, sv_ninae * sizeof(int));
