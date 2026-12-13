@@ -27,6 +27,23 @@
         (if (> (+ (* 3 (/ k 4)) (if (== r 0) 0 (- r 1))) (- (len s) 1)) 61
           (codec.b64-char (band (shr w (- 18 (* 6 r))) 63))))))))
 
+; base64url without padding (JWS, RFC 7515), and its decoder.  codec.b64-val: the 6-bit value of a base64url character,
+; -1 for anything else; codec.unb64url decodes in one pass (byte k takes its bits from characters 8k/6 and 8k/6 + 1),
+; "" when the input is not unpadded base64url (a stray character, or a length of 1 mod 4).  A trailing "=" pad is refused.
+(def codec.b64url-np ((s bytes)) bytes (let e (codec.b64url s) (bytes.slice e 0 (- (len e) (if (== (len s) 0) 0 (% (- 3 (% (len s) 3)) 3))))))
+(def codec.b64-val (c) (if (and (>= c 65) (<= c 90)) (- c 65) (if (and (>= c 97) (<= c 122)) (- c 71) (if (and (>= c 48) (<= c 57)) (+ c 4) (if (== c 45) 62 (if (== c 95) 63 -1))))))
+(def codec.b64url-ok ((s bytes)) (and (!= (% (len s) 4) 1) (== 0 (for i 0 (len s) bad 0 (bor bad (< (codec.b64-val (bget s i 0)) 0))))))
+(def codec.unb64url-raw ((s bytes)) bytes
+  (bytes (/ (* 6 (len s)) 8) k
+    (let b (* 8 k) (let c (/ b 6)
+      (band (shr (bor (shl (codec.b64-val (bget s c 0)) 6) (max 0 (codec.b64-val (bget s (+ c 1) 0)))) (- 4 (% b 6))) 255)))))
+(def codec.unb64url ((s bytes)) bytes (if (codec.b64url-ok s) (codec.unb64url-raw s) ""))
+(test codec-unb64url (and (and (bytes.eq (codec.unb64url "") "") (bytes.eq (codec.unb64url "Zg") "f"))
+  (and (and (bytes.eq (codec.unb64url "Zm8") "fo") (bytes.eq (codec.unb64url "Zm9v") "foo")) (and (bytes.eq (codec.unb64url "Zm9vYg") "foob") (bytes.eq (codec.unb64url "_-8") "\xff\xef")))))
+(test codec-unb64url-bad (and (and (bytes.eq (codec.unb64url "Zm9v=") "") (bytes.eq (codec.unb64url "Z") "")) (bytes.eq (codec.unb64url "Zm+v") "")))
+(test codec-b64url-np (and (and (bytes.eq (codec.b64url-np "f") "Zg") (bytes.eq (codec.b64url-np "foo") "Zm9v")) (bytes.eq (codec.b64url-np "fo") "Zm8")))
+(test codec-b64url-roundtrip (== 0 (for x 0 4096 bad 0 (let s (bytes (+ 1 (% x 5)) i (band (shr (* x 2654435761) (* 3 i)) 255)) (bor bad (not (bytes.eq (codec.unb64url (codec.b64url-np s)) s)))))))
+
 ; JSON: the index just past the n-th (from 0) occurrence of "key" that is followed by optional spaces and ':'.
 (def codec.json-ws (c) (or (or (== c 32) (== c 10)) (or (== c 13) (== c 9))))
 (def codec.json-colon ((s bytes) p) ; index after the ':' that follows p (spaces allowed), or -1

@@ -83,7 +83,7 @@ pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --fram
 pure serve lib/bytes.pure framework/http.pure examples/effects.pure main --frame http.framer --trap http.trap --port 8080 --endpoint store=127.0.0.1:9001 [--violations FILE] [--max-steps N]
 ```
 
-`--endpoint NAME=HOST:PORT` binds a contract, or every contract whose name starts with `NAME.`, to a service. Addresses are deployment configuration, not code, so the same program runs against a fake store in development and the real one in production.
+`--endpoint NAME=HOST:PORT` binds a contract, or every contract whose name starts with `NAME.`, to a service (NAME may itself contain dots, as in `oidc.apple`; the longest matching NAME wins). Addresses are deployment configuration, not code, so the same program runs against a fake store in development and the real one in production.
 
 ## What is enforced
 
