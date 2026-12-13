@@ -14,7 +14,7 @@ static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 
 static void ser_ref(Buf *b, int sym, int merkle);
 static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
 static void add_dep(int sym);
-static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case;
+static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case, S_contract;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
@@ -38,7 +38,7 @@ static char *nd_slab; static size_t nd_left;
 static void *nd_alloc(size_t n) { n = (n + 7) & ~(size_t)7; if (n > nd_left) { nd_left = n > (1 << 20) ? n : (1 << 20); nd_slab = xcalloc(1, nd_left); } void *r = nd_slab; nd_slab += n; nd_left -= n; return r; }
 static Node *mk(u8 k, int n) { Node *e = nd_alloc(sizeof *e); e->k = k; e->n = n; if (n) e->kid = nd_alloc(n * sizeof(Node *)); return e; }
 
-enum { D_FN, D_TEST, D_PROVE, D_REC };
+enum { D_FN, D_TEST, D_PROVE, D_REC, D_CONTRACT }; /* a contract's callees are [request record, outcome sum, mold] (docs/effects.md) */
 typedef struct Def {
     int sym; u8 kind; int np, nloc; Node *body;
     int pty[6], rty; int *lty;   /* parameter, result and local types */
@@ -48,15 +48,18 @@ typedef struct Def {
     H mk; u8 mk_state;    /* Merkle hash: callees by Merkle hash; 0 stale 1 busy 2 ok */
     int *callees; int ncallees;
     void *code[2]; int codelen[2]; /* [0] production, [1] traced */
+    H ckey[2];            /* code_key the installed code was generated under */
+    int esz; H ik; u8 esz_ok, ik_ok; /* inliner memos: expanded size and expansion hash (kept exact by inl_replaced) */
     int nor, *orsort;     /* solver-side: loop-remainder oracles this definition's encoding takes (see smt_loop_abs) */
     int smt_state;        /* solver-side: 0 undefined, 1 defined, -1 outside the fragment */
     u8 native;            /* a primitive with C code and no body (src/db.c): 1 + its index */
+    int fix; i64 froot;   /* a fixture (src/dbfile.c): 1 + its stub slot, and its database */
     struct Def *prev;     /* version this one replaced */
     char *src;
 } Def;
 static Def *defs[MAXSYM];
 /* database hooks (src/db.c, included after smt.c) */
-static void db_rlog_reset(void); static void db_print(FILE *f, i64 d);
+static void db_rlog_reset(void); static void db_print(FILE *f, i64 d); static void db_reads_save(int ti); static void db_reads_widen(int ti); struct SX; static void db_fixture_parse(struct Def *d, struct SX *f);
 static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_smt_call(Buf *b, Node *e); static int db_smt_canon(Buf *decl, Buf *val, const char *path);
 static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* static callers */
 
@@ -159,11 +162,13 @@ static H def_hash(Def *d, int merkle) {
     static Buf b; b.n = 0; u8 hd[2] = { d->kind, (u8)d->np }; bput(&b, hd, 2); /* reused: merkle() recurses before, never during, a def_hash */
     if (d->kind == D_REC && d->nv) { bput(&b, &d->nv, 4); for (int v = 0; v < d->nv; v++) { ser_ref(&b, d->vname[v], 0); bput(&b, &d->vnf[v], 4);
             for (int i = 0; i < d->vnf[v]; i++) { ser_ref(&b, d->vfname[v][i], 0); ser_type(&b, d->vfty[v][i], merkle); } } }
+    else if (d->kind == D_CONTRACT) { for (int i = 0; i < 3; i++) ser_ref(&b, d->callees[i], merkle); }
     else if (d->kind == D_REC) { bput(&b, &d->nf, 4); for (int i = 0; i < d->nf; i++) { ser_ref(&b, d->fname[i], 0); ser_type(&b, d->fty[i], merkle); } }
     else { for (int i = 0; i < d->np; i++) ser_type(&b, d->pty[i], merkle); ser_type(&b, d->rty, merkle); ser(&b, d->body, merkle); }
     return hbytes(b.p, b.n);
 }
 static void merkle(Def *d) {
+    if (d->fix) { d->mk = d->sh; d->mk_state = 2; return; } /* a fixture is named by its content */
     if (d->mk_state == 2) return; if (d->mk_state == 1) die("recursion through %s", sym_name[d->sym]);
     d->mk_state = 1; for (int i = 0; i < d->ncallees; i++) merkle(defs[d->callees[i]]);
     d->mk = def_hash(d, 1); d->mk_state = 2;
@@ -195,7 +200,13 @@ static Def *parse_def(SX *f) {
             for (int i = 0; i < d->vnf[v]; i++) { SX *q = p->kid[1 + i]; if (q->k != 2 || q->n != 2 || q->kid[0]->k != 1) die("variant field: (name T)");
                 d->vfname[v][i] = q->kid[0]->sym; d->vfty[v][i] = parse_type(q->kid[1]); } }
         body = NULL;
+    } else if (h == S_contract) { /* (contract C REQ OUT MOLD): the only way a program reaches another service */
+        if (f->n != 5) die("(contract name request-record outcome-sum mold)"); d->kind = D_CONTRACT;
+        for (int i = 2; i < 5; i++) { if (f->kid[i]->k != 1) die("contract: names expected"); int before = cl_n; add_dep(f->kid[i]->sym); if (cl_n == before) die("contract: request, outcome and mold must differ"); }
+        body = NULL;
     } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
+    else if (!strcmp(sym_name[h], "fixture")) { if (f->kid[1]->k != 1) die("(fixture name \"path\")"); db_fixture_parse(d, f);
+        d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0; return d; }
     else die("unknown top-level form %s", sym_name[h]);
     d->body = body ? conv(body) : NULL; d->nloc = cur_nloc;
     d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); memcpy(d->callees, cl_buf, cl_n * sizeof(int));

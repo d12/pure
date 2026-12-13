@@ -11,7 +11,7 @@ BUILD_ID := $(shell cat $(SRCS) | cksum | cut -d' ' -f1)
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 blake3-check db-check clean
+.PHONY: all test prove check arm64 blake3-check db-check dbfile-check backup-check clean
 
 all: $(PURE)
 
@@ -53,3 +53,13 @@ clean:
 db-check:
 	@mkdir -p build
 	$(CC) -O2 -w -o build/db-check tests/db-check.c && build/db-check
+
+# src/dbfile.c: durable commits of 1M keys, reopen in place, crash recovery on every torn prefix, db_diff.
+dbfile-check:
+	@mkdir -p build
+	$(CC) -O2 -w -o build/dbfile-check tests/dbfile-check.c && build/dbfile-check
+
+# src/backup.c: full + incremental backups of a 1M-key log, restore of every chain prefix against the log, damage refused.
+backup-check:
+	@mkdir -p build
+	$(CC) -O2 -w -o build/backup-check tests/backup-check.c && build/backup-check

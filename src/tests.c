@@ -41,7 +41,7 @@ static i64 run_test(int ti) {
         int dup = 0; for (int q = 0; q < nrtest[s]; q++) if (rtest[s][q] == ti) { dup = 1; break; }
         if (!dup) rtest_add(s, ti); }
     free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = n;
-    t->result = r; t->ok = r != 0; return r;
+    t->result = r; t->ok = r != 0; db_reads_save(ti); return r;
 }
 static int add_test(int sym) {
     if (ntests == captests) { captests = captests ? captests * 2 : 256; tests = realloc(tests, captests * sizeof(Test)); }

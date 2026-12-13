@@ -57,11 +57,15 @@ static const char *rp, *rend;
 static char *sx_ar; static size_t sx_arn, sx_arcap; static SX **sx_stk; static int sx_nstk, sx_capstk;
 static void *sx_alloc(size_t n) {
     n = (n + 15) & ~(size_t)15;
-    if (sx_arn + n > sx_arcap) { /* a new chunk; earlier chunks of this form stay valid until sx_reset */
-        size_t c = n > (1 << 20) ? n : (1 << 20); char *p = xmalloc(c + 16); *(char **)p = sx_ar; sx_ar = p; sx_arn = 16; sx_arcap = c + 16; }
+    if (sx_arn + n > sx_arcap) { /* a new chunk, headed [previous chunk][capacity]; earlier chunks stay valid until released */
+        size_t c = (n > (1 << 20) ? n : (1 << 20)) + 16; char *p = xmalloc(c); *(char **)p = sx_ar; *(size_t *)(p + 8) = c; sx_ar = p; sx_arn = 16; sx_arcap = c; }
     void *r = sx_ar + sx_arn; sx_arn += n; return r;
 }
-static void sx_reset(void) { while (sx_ar && *(char **)sx_ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = 16; }
+/* a nested reader (a fixture file read while its (fixture ...) form is converted) releases back to a mark, not to empty */
+typedef struct { char *ar; size_t arn, arcap; } SxMark;
+static SxMark sx_mark(void) { return (SxMark){ sx_ar, sx_arn, sx_arcap }; }
+static void sx_release(SxMark m) { while (sx_ar != m.ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = m.arn; sx_arcap = m.arcap; }
+static void sx_reset(void) { while (sx_ar && *(char **)sx_ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = 16; sx_arcap = sx_ar ? *(size_t *)(sx_ar + 8) : 0; }
 static u8 sx_delim[256];
 static void skipws(void) { for (;;) { while (rp < rend && (*rp == ' ' || *rp == '\n' || *rp == '\t' || *rp == '\r')) rp++; if (rp < rend && *rp == ';') { while (rp < rend && *rp != '\n') rp++; continue; } return; } }
 static SX *readx_go(void) {

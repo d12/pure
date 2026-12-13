@@ -1,0 +1,352 @@
+/* ------------------------------------------------------------ backups: logical export, verify, restore (docs/backup.md)
+ * A backup is a logical, versioned, self-describing stream of the database's (key, value) pairs in key
+ * order, taken from one root record of a node log (src/dbfile.c).  The log is append-only and a root
+ * record names an immutable tree, so a backup is consistent while the server keeps committing: the
+ * exporter maps the file read-only, picks a root, and walks it.  Nothing is locked or copied first.
+ *
+ * Why logical rather than a copy of the log: the log carries every old version and the engine's node
+ * layout; a logical stream is as small as the live data, readable by any later engine, and restores by
+ * a bottom-up bulk load (sorted input, no searches, no splits) into a fresh, compact log.
+ *
+ * An incremental backup holds exactly the keys whose values differ between its base's root and its own
+ * (puts and deletes, in key order), found by walking both trees together and skipping shared subtrees,
+ * so its cost is proportional to what changed.  A chain (full, inc, inc, ...) restores by one k-way merge
+ * in which the newest file wins each key, then one bulk load.
+ *
+ * Integrity, end to end.  Every frame (<= 64 KB of records) carries the BLAKE3 hash of its bytes, frames
+ * are chained (header hash, then each frame header) into the trailer, so a flipped, dropped, reordered or
+ * truncated byte fails verification.  The trailer also holds the state of the database after the file:
+ * its key count and the sum (mod 2^64, per 64-bit lane) of BLAKE3(klen, key, value) over its entries.  A
+ * sum is updated by an incremental in O(changes) (subtract what it removed, add what it put), and restore
+ * recomputes it over every entry it loads, so a restored database is checked against the source's
+ * contents, not just against the files' bytes.  Chains are linked by the base's root-record hash, its
+ * state and its sequence number, so a file cannot be applied to the wrong base. */
+#include <dirent.h>
+#include <errno.h>
+#define BK_MAGIC 0x314B414245525550ULL /* "PUREBAK1" */
+#define BK_VERSION 1
+#define BK_FRAME (64 << 10)
+enum { BK_FULL = 1, BK_INC = 2, BK_PUT = 1, BK_DEL = 2 };
+/* all fields little-endian (both targets are): 128 bytes */
+typedef struct { u64 magic; u32 version, kind; u64 seq, base_seq, time_ns, build; H src, base_src, base_state; u64 base_count, pad; H self; } BkHdr;
+typedef struct { u32 nrec, nbytes; H hash; } BkFrame; /* nrec == 0: the trailer, nbytes == sizeof(BkEnd) */
+typedef struct { u64 nrec, nframes, count; H state, chain; u64 pad; } BkEnd;
+typedef struct { u64 count; H sum; } BkState;
+
+static Buf bk_eb; /* scratch for entry hashes */
+static void bk_st(BkState *s, const u8 *k, i64 kl, const u8 *v, i64 vl, int sign) {
+    bk_eb.n = 0; bput(&bk_eb, &kl, 8); bput(&bk_eb, k, kl); bput(&bk_eb, v, vl); H h = hbytes(bk_eb.p, bk_eb.n);
+    if (sign > 0) { s->sum.a += h.a; s->sum.b += h.b; s->count++; } else { s->sum.a -= h.a; s->sum.b -= h.b; s->count--; }
+}
+static void bk_stb(BkState *s, i64 k, i64 v, int sign) { bk_st(s, (u8 *)k + 8, *(i64 *)k, (u8 *)v + 8, *(i64 *)v, sign); }
+static H bk_chain(H c, const BkFrame *f) { u8 b[16 + sizeof *f]; memcpy(b, &c, 16); memcpy(b + 16, f, sizeof *f); return hbytes(b, sizeof b); }
+static int bk_wall(int fd, const void *p, size_t n) {
+    for (const u8 *q = p; n;) { ssize_t w = write(fd, q, n); if (w < 0) { if (errno == EINTR) continue; return -1; } q += w; n -= w; }
+    return 0;
+}
+
+/* ---- writer */
+typedef struct { int fd, err; Buf b; u32 nrec; i64 pk; H chain; BkEnd end; } BkW;
+static void bk_flush(BkW *w) {
+    if (!w->nrec) return; BkFrame *f = (BkFrame *)w->b.p; f->nrec = w->nrec; f->nbytes = w->b.n - sizeof *f; f->hash = hbytes(w->b.p + sizeof *f, f->nbytes);
+    w->chain = bk_chain(w->chain, f); if (bk_wall(w->fd, w->b.p, w->b.n)) w->err = 1;
+    w->end.nframes++; w->b.n = sizeof *f; w->nrec = 0; w->pk = 0;
+}
+static void bk_varint(Buf *b, u64 v) { u8 t[10]; int n = 0; do { t[n++] = (v & 127) | (v > 127 ? 128 : 0); v >>= 7; } while (v); bput(b, t, n); }
+/* one record: op, then the key as (bytes shared with the previous key of the frame, suffix), then the value */
+static void bk_rec(BkW *w, int op, i64 k, i64 v) {
+    i64 kl = *(i64 *)k, sh = 0; const u8 *kd = (u8 *)k + 8;
+    if (w->pk) { i64 pl = *(i64 *)w->pk, m = pl < kl ? pl : kl; const u8 *pd = (u8 *)w->pk + 8; while (sh < m && pd[sh] == kd[sh]) sh++; }
+    u8 o = op; bput(&w->b, &o, 1); bk_varint(&w->b, sh); bk_varint(&w->b, kl - sh); bput(&w->b, kd + sh, kl - sh);
+    if (op == BK_PUT) { bk_varint(&w->b, *(i64 *)v); bput(&w->b, (u8 *)v + 8, *(i64 *)v); }
+    w->pk = k; w->nrec++; w->end.nrec++;
+    if (w->b.n - sizeof(BkFrame) >= BK_FRAME) bk_flush(w);
+}
+/* a full backup: every entry of root */
+static void bk_full(BkW *w, i64 root, BkState *s) {
+    DbIt t; it_init(&t, root);
+    for (; t.h; it_next(&t)) { DN *x = t.n[t.h - 1]; int i = t.i[t.h - 1]; i64 k = DK(x, i), v = DV(x, i); bk_rec(w, BK_PUT, k, v); bk_stb(s, k, v, 1); }
+}
+/* an incremental: the entries of b that differ from a, as puts and deletes; the walk is db_diff's, which
+ * skips every subtree the two roots share (the same node in memory or the same offset of the same file) */
+static void bk_inc(BkW *w, i64 a, i64 b, BkState *s) {
+    DbIt x, y; it_init(&x, a); it_init(&y, b);
+#define XK DK(x.n[x.h - 1], x.i[x.h - 1])
+#define XV DV(x.n[x.h - 1], x.i[x.h - 1])
+#define YK DK(y.n[y.h - 1], y.i[y.h - 1])
+#define YV DV(y.n[y.h - 1], y.i[y.h - 1])
+    while (x.h && y.h) {
+        int fx = it_fresh(&x), fy = it_fresh(&y), skip = 0;
+        for (int p = fx; p < x.h && !skip; p++) for (int q = fy; q < y.h; q++) if (db_same(x.n[p], y.n[q])) { it_pop(&x, p); it_pop(&y, q); skip = 1; break; }
+        if (skip) continue;
+        int c = kcmp(XK, YK);
+        if (c < 0) { bk_rec(w, BK_DEL, XK, 0); bk_stb(s, XK, XV, -1); it_next(&x); }
+        else if (c > 0) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, YK, YV, 1); it_next(&y); }
+        else { if (!blob_eq(XV, YV)) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, XK, XV, -1); bk_stb(s, YK, YV, 1); } it_next(&x); it_next(&y); }
+    }
+    for (; x.h; it_next(&x)) { bk_rec(w, BK_DEL, XK, 0); bk_stb(s, XK, XV, -1); }
+    for (; y.h; it_next(&y)) { bk_rec(w, BK_PUT, YK, YV); bk_stb(s, YK, YV, 1); }
+#undef XK
+#undef XV
+#undef YK
+#undef YV
+}
+
+/* ---- the root record with a given sequence number.  Commits are contiguous (each starts where the
+ * previous root record ends), so records are walked backward through r.start; only the chosen one has
+ * its data hash checked. seq 0 is the empty database before the first commit. */
+static int bk_root_at(DbFile *f, u64 seq, DbRoot *out) {
+    memset(out, 0, sizeof *out); if (!seq) return 1;
+    for (u64 at = f->end - sizeof(DbRoot); at >= 16 && at + sizeof(DbRoot) <= f->end;) {
+        DbRoot r; memcpy(&r, f->map + at, sizeof r);
+        if (r.magic != DBR_MAGIC || !heq(hbytes(&r, offsetof(DbRoot, self)), r.self) || r.seq < seq) return 0;
+        if (r.seq == seq) { if (!dbf_root_ok(f, at, &r)) return 0; *out = r; return 1; }
+        if (r.start < 16 + sizeof(DbRoot)) return 0; at = r.start - sizeof(DbRoot);
+    }
+    return 0;
+}
+static i64 bk_root_ptr(DbFile *f, DbRoot *r) { return r->root ? (i64)(f->map + r->root) : 0; }
+
+/* write one backup file atomically (temporary file, fsync, rename, fsync of the directory) */
+/* root at commit seq (its identity src) as a full backup, or as an incremental over broot, the root the
+ * base backup bh/be was taken from.  Sources are roots, not files: any store that can hand out a pinned
+ * root per commit can be backed up. */
+static int bk_write(const char *path, int kind, i64 root, u64 seq, H src, const BkHdr *bh, const BkEnd *be, i64 broot, BkEnd *out, char *err) {
+    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, getpid());
+    BkW w = { 0 }; w.fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (w.fd < 0) { snprintf(err, 256, "cannot create %s", tmp); return 0; }
+    BkHdr h = { BK_MAGIC, BK_VERSION, kind, seq, 0, 0, PURE_BUILD_ID };
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); h.time_ns = ts.tv_sec * 1000000000ULL + ts.tv_nsec; h.src = src;
+    BkState s = { 0 };
+    if (kind == BK_INC) { h.base_seq = bh->seq; h.base_src = bh->src; h.base_state = be->state; h.base_count = be->count; s.count = be->count; s.sum = be->state; }
+    h.self = hbytes(&h, offsetof(BkHdr, self)); if (bk_wall(w.fd, &h, sizeof h)) w.err = 1;
+    w.chain = h.self; bput(&w.b, &(BkFrame){ 0 }, sizeof(BkFrame));
+    if (kind == BK_FULL) bk_full(&w, root, &s); else bk_inc(&w, broot, root, &s);
+    bk_flush(&w);
+    w.end.count = s.count; w.end.state = s.sum; w.end.chain = w.chain;
+    BkFrame t = { 0, sizeof(BkEnd), hbytes(&w.end, sizeof w.end) };
+    if (bk_wall(w.fd, &t, sizeof t) || bk_wall(w.fd, &w.end, sizeof w.end) || fsync(w.fd)) w.err = 1;
+    close(w.fd); free(w.b.p);
+    if (w.err || rename(tmp, path)) { unlink(tmp); snprintf(err, 256, "cannot write %s", path); return 0; }
+    char dir[4200]; snprintf(dir, sizeof dir, "%s", path); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else strcpy(dir, ".");
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY); if (dfd >= 0) { fsync(dfd); close(dfd); }
+    if (s.count != (u64)db_count(root)) { snprintf(err, 256, "%s: state count %llu but the root holds %lld keys (wrong base?)", path, (unsigned long long)s.count, (long long)db_count(root)); return 0; }
+    *out = w.end; return 1;
+}
+
+/* ---- reader: a mapped file, verified as a whole before any record is used */
+typedef struct { const char *path; u8 *m; size_t n; BkHdr h; BkEnd e; u8 *fp, *p, *fe; u32 left; int op, done, fstart; Buf k, pk; const u8 *v; i64 vl; } BkR;
+static int bk_open(BkR *R, const char *path, char *err) {
+    memset(R, 0, sizeof *R); R->path = path; int fd = open(path, O_RDONLY); struct stat st;
+    if (fd < 0 || fstat(fd, &st)) { snprintf(err, 256, "%s: cannot open", path); if (fd >= 0) close(fd); return 0; }
+    R->n = st.st_size; if (R->n < sizeof(BkHdr) + sizeof(BkFrame) + sizeof(BkEnd)) { close(fd); snprintf(err, 256, "%s: too short for a backup", path); return 0; }
+    R->m = mmap(NULL, R->n, PROT_READ, MAP_PRIVATE, fd, 0); close(fd); if (R->m == MAP_FAILED) { R->m = 0; snprintf(err, 256, "%s: cannot map", path); return 0; }
+    madvise(R->m, R->n, MADV_SEQUENTIAL);
+    memcpy(&R->h, R->m, sizeof R->h);
+    if (R->h.magic != BK_MAGIC) { snprintf(err, 256, "%s: not a Pure backup", path); return 0; }
+    if (R->h.version != BK_VERSION) { snprintf(err, 256, "%s: backup format version %u, this build reads %d", path, R->h.version, BK_VERSION); return 0; }
+    if (!heq(hbytes(&R->h, offsetof(BkHdr, self)), R->h.self) || (R->h.kind != BK_FULL && R->h.kind != BK_INC)) { snprintf(err, 256, "%s: header checksum mismatch", path); return 0; }
+    H c = R->h.self; u64 at = sizeof(BkHdr), nf = 0, nr = 0;
+    for (;;) {
+        if (at + sizeof(BkFrame) > R->n) { snprintf(err, 256, "%s: truncated after frame %llu", path, (unsigned long long)nf); return 0; }
+        BkFrame f; memcpy(&f, R->m + at, sizeof f); at += sizeof f;
+        if (f.nbytes > R->n - at) { snprintf(err, 256, "%s: frame %llu runs past the end", path, (unsigned long long)nf); return 0; }
+        if (!heq(hbytes(R->m + at, f.nbytes), f.hash)) { snprintf(err, 256, "%s: checksum mismatch in frame %llu (offset %llu)", path, (unsigned long long)nf, (unsigned long long)at); return 0; }
+        if (!f.nrec) {
+            if (f.nbytes != sizeof(BkEnd) || at + f.nbytes != R->n) { snprintf(err, 256, "%s: malformed trailer", path); return 0; }
+            memcpy(&R->e, R->m + at, sizeof R->e);
+            if (!heq(R->e.chain, c) || R->e.nframes != nf || R->e.nrec != nr) { snprintf(err, 256, "%s: frames missing, reordered or replaced", path); return 0; }
+            break; }
+        c = bk_chain(c, &f); nf++; nr += f.nrec; at += f.nbytes;
+    }
+    R->fp = R->m + sizeof(BkHdr); return 1;
+}
+static void bk_close(BkR *R) { if (R->m) munmap(R->m, R->n); free(R->k.p); free(R->pk.p); R->m = 0; }
+static int bk_uv(BkR *R, u64 *v) { *v = 0; for (int s = 0; s < 64; s += 7) { if (R->p >= R->fe) return 0; u8 c = *R->p++; *v |= (u64)(c & 127) << s; if (!(c & 128)) return 1; } return 0; }
+/* the next record into R->k (a [len][data] block), R->op, R->v/R->vl: 1, 0 at the end, -1 if malformed.
+ * Keys must ascend strictly across the whole file. */
+static int bk_next(BkR *R) {
+    if (R->done) return 0;
+    if (!R->left) { BkFrame f; memcpy(&f, R->fp, sizeof f); if (!f.nrec) { R->done = 1; return 0; }
+        R->p = R->fp + sizeof f; R->fe = R->p + f.nbytes; R->left = f.nrec; R->fp = R->fe; R->fstart = 1; }
+    Buf t = R->pk; R->pk = R->k; R->k = t; /* the previous key moves to pk; the new one is built in k */
+    i64 pl = R->pk.n ? *(i64 *)R->pk.p : -1; u64 sh, sl;
+    if (R->p >= R->fe) return -1; R->op = *R->p++;
+    if ((R->op != BK_PUT && R->op != BK_DEL) || !bk_uv(R, &sh) || !bk_uv(R, &sl) || sl > (u64)(R->fe - R->p)) return -1;
+    if (sh && (R->fstart || sh > (u64)pl)) return -1; /* frames decode on their own: the first key of one shares nothing */
+    R->fstart = 0;
+    i64 kl = sh + sl; R->k.n = 0; bput(&R->k, &kl, 8); if (sh) bput(&R->k, R->pk.p + 8, sh); bput(&R->k, R->p, sl); R->p += sl;
+    if (pl >= 0 && kcmp((i64)R->k.p, (i64)R->pk.p) <= 0) return -1;
+    R->v = 0; R->vl = 0;
+    if (R->op == BK_PUT) { u64 vl; if (!bk_uv(R, &vl) || vl > (u64)(R->fe - R->p)) return -1; R->v = R->p; R->vl = vl; R->p += vl; }
+    if (--R->left == 0 && R->p != R->fe) return -1;
+    return 1;
+}
+
+/* ---- bulk load: sorted entries, bottom-up.  Each level buffers up to 2B entries and emits a full node of
+ * B when it reaches 2B, so every node but the last two of a level is full and those two share at least
+ * B entries (each >= B/2): the invariants of src/db.c hold without a single split.  Nodes are built by
+ * dn_new in the arena (reset after each) and copied into the committed heap with a count of one. */
+typedef struct { i64 e[4 * DB_B]; int n; u64 emitted; } BkLv;
+static BkLv bkl[24]; static int bknl;
+static DN *bk_node(int leaf, int n, i64 *e) {
+    u64 mark = arena_ctl[0]; DN *x = dn_new(leaf, n, e, -1), *y = heap_alloc(x->size); memcpy(y, x, x->size); y->rc = 1;
+    for (int i = 0; i < n; i++) dv_set(y, i, DV(x, i)); arena_ctl[0] = mark; db_nodes_kept++;
+    if (leaf) for (int i = 0; i < n; i++) free((void *)e[2 * i]); /* leaf keys were private copies; the node holds its own */
+    return y;
+}
+static void bk_push(int L, i64 k, i64 v) {
+    if (L == bknl) { if (L == 24) die("bulk load: tree too tall"); bknl++; bkl[L].n = 0; bkl[L].emitted = 0; }
+    BkLv *l = &bkl[L]; l->e[2 * l->n] = k; l->e[2 * l->n + 1] = v; l->n++;
+    if (l->n == 2 * DB_B) { DN *x = bk_node(L == 0, DB_B, l->e); memmove(l->e, l->e + 2 * DB_B, 16 * DB_B); l->n = DB_B; l->emitted++; bk_push(L + 1, DK(x, 0), (i64)x); }
+}
+static void bk_load(const u8 *k, i64 kl, const u8 *v, i64 vl) {
+    i64 *kb = xmalloc(8 + kl); kb[0] = kl; memcpy(kb + 1, k, kl);
+    i64 *vb = heap_alloc(16 + vl); vb[0] = 1; vb[1] = vl; memcpy(vb + 2, v, vl); /* a committed value block: [rc][len][data] */
+    bk_push(0, (i64)kb, (i64)(vb + 1));
+}
+static i64 bk_finish(void) {
+    for (int L = 0; L < bknl; L++) { BkLv *l = &bkl[L]; int n = l->n;
+        if (!l->emitted && L == bknl - 1 && n <= DB_B) { i64 r = n ? (i64)bk_node(L == 0, n, l->e) : 0; bknl = 0; return r; }
+        l->n = 0; if (n <= DB_B) { DN *x = bk_node(L == 0, n, l->e); bk_push(L + 1, DK(x, 0), (i64)x); }
+        else { int h = n / 2; DN *a = bk_node(L == 0, h, l->e), *b = bk_node(L == 0, n - h, l->e + 2 * h); bk_push(L + 1, DK(a, 0), (i64)a); bk_push(L + 1, DK(b, 0), (i64)b); }
+        l->emitted++; }
+    bknl = 0; return 0;
+}
+
+/* ---- restore a chain: verify every file and the links between them, merge (the newest file wins each
+ * key; a delete drops it), bulk-load unless dry, and check the state of the result against the last
+ * trailer.  Returns the root (in the committed heap) or -1 with err set. */
+static i64 bk_restore(char **paths, int n, int dry, BkState *out, u64 *seq, char *err) {
+    BkR *R = xcalloc(n, sizeof *R); i64 root = -1; BkState s = { 0 };
+    for (int i = 0; i < n; i++) {
+        if (!bk_open(&R[i], paths[i], err)) goto done;
+        if (i == 0 && R[i].h.kind != BK_FULL) { snprintf(err, 256, "%s: a chain starts with a full backup", paths[i]); goto done; }
+        if (i > 0 && (R[i].h.kind != BK_INC || R[i].h.base_seq != R[i - 1].h.seq || !heq(R[i].h.base_src, R[i - 1].h.src) || !heq(R[i].h.base_state, R[i - 1].e.state) || R[i].h.base_count != R[i - 1].e.count)) {
+            snprintf(err, 256, "%s: not an incremental on top of %s", paths[i], paths[i - 1]); goto done; }
+    }
+    int *act = xmalloc(n * sizeof(int));
+    for (int i = 0; i < n; i++) { int r = bk_next(&R[i]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[i]); free(act); goto done; } act[i] = r; }
+    for (;;) {
+        int w = -1; for (int i = 0; i < n; i++) if (act[i] && (w < 0 || kcmp((i64)R[i].k.p, (i64)R[w].k.p) <= 0)) w = i; /* the newest of the least keys */
+        if (w < 0) break;
+        if (R[w].op == BK_PUT) { const u8 *k = (u8 *)R[w].k.p + 8; i64 kl = *(i64 *)R[w].k.p; bk_st(&s, k, kl, R[w].v, R[w].vl, 1); if (!dry) bk_load(k, kl, R[w].v, R[w].vl); }
+        Buf wk = { 0 }; bput(&wk, R[w].k.p, R[w].k.n);
+        for (int i = 0; i < n; i++) if (act[i] && !kcmp((i64)R[i].k.p, (i64)wk.p)) { int r = bk_next(&R[i]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[i]); free(wk.p); free(act); goto done; } act[i] = r; }
+        free(wk.p);
+    }
+    free(act);
+    root = dry ? 0 : bk_finish();
+    if (s.count != R[n - 1].e.count || !heq(s.sum, R[n - 1].e.state)) {
+        snprintf(err, 256, "restored state differs from %s's (%llu keys, want %llu): a file in the chain is not what its base says", paths[n - 1], (unsigned long long)s.count, (unsigned long long)R[n - 1].e.count);
+        if (root > 0) db_release(root); root = -1; goto done; }
+    *out = s; *seq = R[n - 1].h.seq;
+done:
+    if (root < 0) bknl = 0;
+    for (int i = 0; i < n; i++) bk_close(&R[i]); free(R); return root;
+}
+
+/* ---- a backup directory: files named SEQ.full.pbk and SEQ.inc.pbk (SEQ: the commit, 20 digits).  The
+ * chain to a point T is the newest full at or below T and every incremental after it up to T. */
+typedef struct { u64 seq; int kind; char name[64]; } BkFile;
+static int bk_fcmp(const void *a, const void *b) { u64 x = ((BkFile *)a)->seq, y = ((BkFile *)b)->seq; return (x > y) - (x < y); }
+static int bk_list(const char *dir, BkFile **out) {
+    DIR *d = opendir(dir); if (!d) { *out = 0; return 0; } int n = 0, cap = 16; BkFile *f = xmalloc(cap * sizeof *f); struct dirent *e;
+    while ((e = readdir(d))) { unsigned long long s; char k[8]; int len;
+        if (sscanf(e->d_name, "%20llu.%4[a-z].pbk%n", &s, k, &len) != 2 || e->d_name[len] || (strcmp(k, "full") && strcmp(k, "inc"))) continue;
+        if (n == cap) f = realloc(f, (cap *= 2) * sizeof *f); f[n].seq = s; f[n].kind = strcmp(k, "full") ? BK_INC : BK_FULL; snprintf(f[n].name, 64, "%s", e->d_name); n++; }
+    closedir(d); qsort(f, n, sizeof *f, bk_fcmp); *out = f; return n;
+}
+static int bk_peek(const char *path, BkHdr *h) { int fd = open(path, O_RDONLY); int ok = fd >= 0 && read(fd, h, sizeof *h) == sizeof *h; if (fd >= 0) close(fd); return ok && h->magic == BK_MAGIC; }
+/* the chain ending at the newest file at or below `to`: follow each incremental's base link back to a
+ * full.  Links are read from the headers, not guessed from names, and restore checks them again. */
+static int bk_chain_to(const char *dir, BkFile *f, int n, u64 to, char ***paths) {
+    int at = -1; for (int i = 0; i < n && f[i].seq <= to; i++) if (at < 0 || f[i].seq > f[at].seq || f[i].kind == BK_FULL) at = i; /* a full beats an incremental of the same commit */
+    char **p = xmalloc((n + 1) * sizeof(char *)); int m = 0;
+    while (at >= 0) { p[m] = xmalloc(strlen(dir) + 70); sprintf(p[m], "%s/%s", dir, f[at].name); BkHdr h; if (!bk_peek(p[m], &h)) die("%s: not a Pure backup", p[m]); m++;
+        if (h.kind == BK_FULL) break; int b = -1; for (int i = 0; i < n; i++) if (f[i].seq == h.base_seq && (b < 0 || f[i].kind == BK_FULL)) b = i;
+        if (b < 0) die("%s: its base, a backup of commit %llu, is missing", p[m - 1], (unsigned long long)h.base_seq); at = b; }
+    for (int i = 0; i < m / 2; i++) { char *t = p[i]; p[i] = p[m - 1 - i]; p[m - 1 - i] = t; }
+    *paths = p; return m;
+}
+static void bk_hex(char *o, H h) { sprintf(o, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
+
+/* ---- pure backup ... */
+static void bk_usage(void) {
+    die("usage:\n"
+        "  pure backup export DBFILE (-o OUT | -d DIR) [--at SEQ] [--since BACKUP] [--full-every K] [--keep-fulls K]\n"
+        "  pure backup verify FILE...                 every file on its own (frames, chain hash, order; state of a full)\n"
+        "  pure backup restore (FILE... | -d DIR [--to SEQ]) [-o NEWDBFILE]   no -o: verify the chain end to end only\n"
+        "  pure backup list DIR");
+}
+static int backup_main(int argc, char **argv) {
+    if (argc < 3) bk_usage(); const char *cmd = argv[2]; char err[512] = ""; arena_reset(); /* bulk load builds each node in the arena first */
+    const char *o = 0, *dir = 0, *since = 0; u64 at = ~0ULL, to = ~0ULL; int full_every = 0, keep = 0; char *pos[256]; int np = 0;
+    for (int i = 3; i < argc; i++) {
+        const char *a = argv[i]; const char *nx = i + 1 < argc ? argv[i + 1] : 0;
+        if (!strcmp(a, "-o") && nx) o = argv[++i]; else if (!strcmp(a, "-d") && nx) dir = argv[++i]; else if (!strcmp(a, "--since") && nx) since = argv[++i];
+        else if (!strcmp(a, "--at") && nx) at = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--to") && nx) to = strtoull(argv[++i], 0, 10);
+        else if (!strcmp(a, "--full-every") && nx) full_every = atoi(argv[++i]); else if (!strcmp(a, "--keep-fulls") && nx) keep = atoi(argv[++i]);
+        else if (a[0] == '-') bk_usage(); else if (np < 256) pos[np++] = argv[i];
+    }
+    if (!strcmp(cmd, "export")) {
+        if (np != 1 || (!o == !dir)) bk_usage();
+        DbFile f; i64 live = dbfile_open(&f, pos[0], 0, 1); (void)live; DbRoot r;
+        if (at == ~0ULL) at = f.seq; if (!bk_root_at(&f, at, &r)) die("%s: no complete commit %llu", pos[0], (unsigned long long)at);
+        BkR base; int inc = 0; DbRoot br;
+        const char *bpath = since; char bbuf[4200]; BkFile *fl = 0; int nfl = 0;
+        if (dir) { mkdir(dir, 0755); nfl = bk_list(dir, &fl);
+            if (nfl && fl[nfl - 1].seq == at) { printf("%s: commit %llu is already backed up\n", dir, (unsigned long long)at); return 0; }
+            int since_full = 0; for (int i = nfl - 1; i >= 0 && fl[i].kind == BK_INC; i--) since_full++;
+            if (nfl && fl[nfl - 1].seq < at && (!full_every || since_full + 1 < full_every)) { snprintf(bbuf, sizeof bbuf, "%s/%s", dir, fl[nfl - 1].name); bpath = bbuf; } }
+        if (bpath) {
+            if (!bk_open(&base, bpath, err)) die("%s", err);
+            if (bk_root_at(&f, base.h.seq, &br) && heq(br.self, base.h.src) && br.count == base.e.count) inc = 1;
+            else if (since) die("%s: its commit %llu is not in %s (compacted, or another database): take a full backup", since, (unsigned long long)base.h.seq, pos[0]);
+            else fprintf(stderr, "%s: the base's commit is no longer in the log; taking a full backup\n", bpath);
+        }
+        char path[4200]; if (dir) snprintf(path, sizeof path, "%s/%020llu.%s.pbk", dir, (unsigned long long)at, inc ? "inc" : "full"); else snprintf(path, sizeof path, "%s", o);
+        BkEnd e; double t0 = now();
+        if (!bk_write(path, inc ? BK_INC : BK_FULL, bk_root_ptr(&f, &r), r.seq, r.self, inc ? &base.h : 0, inc ? &base.e : 0, inc ? bk_root_ptr(&f, &br) : 0, &e, err)) die("%s", err);
+        double dt = now() - t0; struct stat st; stat(path, &st); char hx[40]; bk_hex(hx, e.state);
+        printf("%s: %s backup of commit %llu: %llu records, %llu keys, %lld bytes, state %s, %.3f s\n", path, inc ? "incremental" : "full", (unsigned long long)at,
+               (unsigned long long)e.nrec, (unsigned long long)e.count, (long long)st.st_size, hx, dt);
+        if (bpath) bk_close(&base);
+        if (dir && keep > 0 && !inc) { /* retention: drop every file older than the keep-th newest full */
+            free(fl); nfl = bk_list(dir, &fl); int seen = 0; u64 cut = 0;
+            for (int i = nfl - 1; i >= 0; i--) if (fl[i].kind == BK_FULL && ++seen == keep) { cut = fl[i].seq; break; }
+            for (int i = 0; i < nfl && seen == keep; i++) if (fl[i].seq < cut) { char p[4200]; snprintf(p, sizeof p, "%s/%s", dir, fl[i].name); unlink(p); } }
+        free(fl); return 0;
+    }
+    if (!strcmp(cmd, "verify")) {
+        if (!np) bk_usage(); int bad = 0;
+        for (int i = 0; i < np; i++) { BkR R; double t0 = now();
+            if (!bk_open(&R, pos[i], err)) { printf("BAD %s\n", err); bad++; continue; }
+            BkState s = { 0 }; int r, nr = 0; while ((r = bk_next(&R)) > 0) { nr++; if (R.h.kind == BK_FULL) bk_st(&s, (u8 *)R.k.p + 8, *(i64 *)R.k.p, R.v, R.vl, 1); }
+            if (r < 0) { printf("BAD %s: malformed record %d\n", pos[i], nr); bad++; }
+            else if (R.h.kind == BK_FULL && (s.count != R.e.count || !heq(s.sum, R.e.state))) { printf("BAD %s: contents do not match the recorded state\n", pos[i]); bad++; }
+            else { char hx[40]; bk_hex(hx, R.e.state); printf("ok %s: %s, commit %llu, %llu records in %llu frames, %llu keys after, state %s, format %u, %.3f s\n", pos[i], R.h.kind == BK_FULL ? "full" : "incremental",
+                                    (unsigned long long)R.h.seq, (unsigned long long)R.e.nrec, (unsigned long long)R.e.nframes, (unsigned long long)R.e.count, hx, R.h.version, now() - t0);
+                if (R.h.kind == BK_INC) printf("   base: commit %llu, %llu keys\n", (unsigned long long)R.h.base_seq, (unsigned long long)R.h.base_count); }
+            bk_close(&R); }
+        return bad != 0;
+    }
+    if (!strcmp(cmd, "restore")) {
+        char **paths = pos; int n = np; BkFile *fl = 0;
+        if (dir) { if (np) bk_usage(); int nfl = bk_list(dir, &fl); n = bk_chain_to(dir, fl, nfl, to, &paths); if (!n) die("%s: no full backup at or below commit %llu", dir, (unsigned long long)to); }
+        if (!n) bk_usage();
+        if (o) { struct stat st; if (!stat(o, &st)) die("%s exists: restore writes a new database file", o); }
+        BkState s; u64 seq = 0; double t0 = now(); i64 root = bk_restore(paths, n, !o, &s, &seq, err); if (root < 0) die("restore failed: %s", err);
+        double tm = now() - t0, tw = 0;
+        if (o) { DbFile f; dbfile_open(&f, o, 1, 1); double t1 = now(); dbfile_commit(&f, root); tw = now() - t1; dbfile_close(&f); }
+        char hx[40]; bk_hex(hx, s.sum);
+        printf("%s %d file%s up to commit %llu: %llu keys, state %s verified; merge%s %.3f s%s", o ? "restored" : "verified", n, n > 1 ? "s" : "", (unsigned long long)seq, (unsigned long long)s.count, hx, o ? " and load" : "", tm, o ? "" : "\n");
+        if (o) printf(", write %.3f s -> %s\n", tw, o);
+        return 0;
+    }
+    if (!strcmp(cmd, "list")) {
+        if (np != 1) bk_usage(); BkFile *fl; int n = bk_list(pos[0], &fl);
+        for (int i = 0; i < n; i++) printf("%020llu %s %s\n", (unsigned long long)fl[i].seq, fl[i].kind == BK_FULL ? "full" : "inc ", fl[i].name);
+        return 0;
+    }
+    bk_usage(); return 1;
+}

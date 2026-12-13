@@ -1,0 +1,177 @@
+# Outgoing calls through contracts
+
+Status: the core is implemented. The `contract` form is checked by the compiler. `pure serve` runs flow handlers and makes their HTTP calls, molding each response into the contract's outcome sum and logging nonconforming responses as Pure fixtures. Tests, selection and proofs need no new machinery. `examples/effects.pure` is a document service that keeps its files in a fake S3-like store (`examples/objstore.pure`), and `examples/effects.edits` walks through edits to it. Sections marked *designed* are not built yet.
+
+## The problem
+
+Exact test selection rests on one fact: a test's result is a function of the code it executed (`docs/design.md`). A call to S3 or the Gmail API breaks that, because the result also depends on the state of a system the program does not control. There are two conventional answers, and both lose something:
+
+- **Mocks and stubs** make tests deterministic. But the mock is a second, hand-written model of the service, nothing ties it to the code's handling of real responses, and nothing tells you which responses the code was never tested against.
+- **Recorded responses (VCR)** are real, but they cover only what happened to be recorded, and when they go stale nobody notices.
+
+Neither says what the program does with a response nobody anticipated, and neither gives proofs anything to quantify over.
+
+## The idea
+
+Nat's framing, made concrete: every integration declares a **contract**, which is the closed set of outcomes the program may observe from one kind of call. That set always includes an explicit `nonconforming` outcome for anything the service does that the contract does not describe. A thin **mold** turns raw responses into that shape. Code never sees a raw response, only an outcome.
+
+Three choices make this fit the rest of Pure:
+
+1. **Code performs no I/O.** A handler does not call S3. It returns the call it wants made, as data, together with its state. The runtime makes the call and hands the outcome back to the handler as a value. So every definition stays a pure function and every test stays a function of the code it ran.
+2. **An outcome is an ordinary sum type.** `case` is exhaustive, so every branch is handled. A `prove` parameter of a sum type ranges over every variant, so a proof covers every possible outcome, including `nonconforming`.
+3. **The mold is ordinary Pure code.** It is a total function from a raw response record to the outcome sum. It is tested on raw responses like any function, and it is the only code that ever sees bytes from outside.
+
+The result is that external calls add no new kind of test and no new selection rule. They add one kind of definition, and one place in the runtime where the outside world enters.
+
+## The language surface
+
+```
+(contract C REQ OUT MOLD)
+```
+
+- `REQ` is a record: the outgoing request. The runtime binds its fields by name, the same convention `pure serve` uses for incoming requests. The bytes fields `method`, `path`, `query` and `body` form the request line and body. The int field `timeout-ms` sets the send and receive timeout (default 5000). Every other non-empty bytes field is sent as a header of that name.
+- `OUT` is a sum: the outcomes. It **must** have a variant named `nonconforming`.
+- `MOLD` is a function `(def m ((r RAW)) OUT ...)`, where `RAW` is a record the program declares and the runtime fills by field name. The int field `transport` gets 0 if a response arrived, 1 if the connection failed (nothing was sent), 2 if the call timed out after sending (the call may have taken effect), and 3 if the connection broke or the reply was not HTTP. The int field `status` gets the HTTP status, the bytes field `body` gets the body, and every other bytes field gets the response header of that name (empty if absent). So a contract that needs `ETag` or `Location` declares an `etag` or `location` field, and the runtime parses nothing else.
+
+Example, from `examples/effects.pure`:
+
+```
+(rec store.req (method bytes) (path bytes) (query bytes) (body bytes) (timeout-ms int))
+(rec store.raw (transport int) (status int) (body bytes) (location bytes))
+(sum store.put-out (stored) (throttled) (moved (to bytes)) (denied (status int)) (unreachable (transport int))
+  (nonconforming (status int) (body bytes)))
+(def store.put-mold ((r store.raw)) store.put-out ...)   ; 200/204 stored, 503/429 throttled, 3xx with a location moved, ...
+(contract store.put store.req store.put-out store.put-mold)
+```
+
+A Gmail send would be another contract. Because a send is not idempotent, its outcome sum separates "certainly not sent" from "may have been sent":
+
+```
+(sum gmail.send-out (sent (id bytes)) (rejected (reason bytes)) (rate-limited) (auth-expired)
+  (not-sent (transport int))          ; transport 1: nothing left the machine, safe to retry
+  (maybe-sent (transport int))        ; transport 2 or 3: the program must not blindly resend
+  (nonconforming (status int) (body bytes)))
+```
+
+The compiler cannot make a program retry safely, but it can make the program unable to ignore the difference: both variants must be handled by every `case`.
+
+### Flows: handlers that make calls
+
+A flow handler is one step function over two sums the program declares:
+
+```
+(sum event (start (req request))
+           (store.put (st put-st) (o store.put-out))
+           (store.get (st get-st) (o store.get-out)))
+(sum next  (reply (res response))
+           (store.put (st put-st) (call store.req))
+           (store.get (st get-st) (call store.req)))
+(def step ((ev event)) next ...)
+```
+
+- `event` has `(start (req R))`. `next` has `(reply (res S))`. `R` and `S` are the request and response records, bound by name as in `pure serve`.
+- Every other variant of `next` is named after a contract and holds the flow's state and the outgoing request. `event` has a variant with the same name, holding the same state type and that contract's outcome.
+
+The runtime calls `step` on `(start req)`. When the result is a `reply`, it answers. When the result is a contract variant, it makes the call, runs the mold, and calls `step` again with `(C st outcome)`. There are no closures. The flow's state is a value of a type the program declares, so a multi-step flow is a state machine: `examples/effects.pure` copies a document with a get followed by a put, and retries throttled puts.
+
+`pure serve` checks the shape at startup and refuses a variant that names no contract, has the wrong field types, or has no endpoint:
+
+```
+pure serve lib/bytes.pure examples/objstore.pure store --port 9001
+pure serve lib/bytes.pure examples/effects.pure step --port 8080 --endpoint store=127.0.0.1:9001 [--violations FILE] [--max-steps N]
+```
+
+`--endpoint NAME=HOST:PORT` binds a contract, or every contract whose name starts with `NAME.`, to a service. Addresses are deployment configuration, not code, so the same program runs against a fake store in development and the real one in production.
+
+## What is enforced
+
+- **There is no other way out.** Pure has no I/O primitive, so a program can only reach another service by returning a contract variant from a flow step. The runtime makes only calls that a `contract` declares, and it hands back only that contract's mold output.
+- **The contract is well formed** (`typecheck_contract` in `src/types.c`): the request is a record, the outcome is a sum with a `nonconforming` variant, and the mold is a one-parameter function from a record to exactly that sum. A contract is a definition in the store whose dependencies are those three. An edit that breaks it, such as dropping `nonconforming` or changing the mold's result type, is rejected atomically and leaves the store unchanged.
+- **Every outcome is handled.** `case` must have one arm per variant. Adding an outcome to a contract re-checks every user, so the edit is rejected until every `case` over it handles the new variant (`examples/effects.edits`, edit 2).
+- **Every response becomes an outcome.** The mold is total like all Pure code, so any raw response, including a transport failure, maps to exactly one variant. The runtime adds nothing a mold did not produce.
+- **Flows end.** The runtime stops a flow after `--max-steps` steps (default 16) and answers 500, a resource limit like arena exhaustion. Within the program, a bound is a provable property of the state: `put-retries-bounded` below proves that every retry raises the attempt counter and that none happens at attempt 3 or later.
+
+## Tests
+
+There are three layers. The first two are ordinary Pure tests.
+
+1. **Flow tests feed outcomes as values.** `(step (make event store.put st (make store.put-out throttled)))` is a pure call, so a test checks exactly what the program does with a throttle at attempt 1, with no service and no mock. Multi-step flows are tested by chaining steps (`flow-copy`). A test can construct any outcome, including ones that are hard to produce live, such as a timeout after sending or a nonconforming reply.
+2. **Mold tests feed raw responses.** `(store.put-mold (new store.raw 0 503 "SlowDown" ""))` checks the mapping from what the service sends to what the program sees. These are where recorded traffic belongs.
+3. **Live probes** *(designed)*: a `(probe name C request)` form that `pure probe` runs against a real endpoint, reporting the outcome variant each probe observed. Probes depend on the outside world, so they are not tests and are never selected. They run on a schedule, and a probe whose variant changes is reported as drift.
+
+### Nonconforming responses become fixtures
+
+When a mold answers `nonconforming` in production, the runtime appends the raw response to the violation log as Pure source:
+
+```
+; contract store.get: the mold answered nonconforming (pure serve, unix time 1797180478)
+(new store.raw 0 418 "I'm a teapot" "")
+```
+
+That line pastes directly into a mold test (`fixture-teapot` in `examples/effects.pure` came from it). This closes the loop on drift. The service does something new, the program handles it safely (every `nonconforming` arm), the log says exactly what happened, and an agent either widens the mold to an existing outcome or adds a new outcome variant. Exhaustiveness then forces every flow to handle the new variant, and selection reruns exactly the tests that can see the change.
+
+## Selection
+
+The rule does not change: a test reruns if and only if a definition in its trace changed. This is still sound, because tests are still pure functions of the code they ran. The outcome a flow test feeds is a constant in its body, and the raw response a mold test feeds is too. What the contract structure adds is that the traces fall along the contract's seams:
+
+| Edit | Tests that rerun |
+|---|---|
+| The mold (the service's error mapping changed) | Only the tests that ran the mold, which means the mold tests. Flow tests feed outcomes directly, so a mold edit cannot change them. In `effects.edits`, edit 1 reran 5 of 33 tests. |
+| The flow's handling of one outcome | The tests whose traces include that definition. In edit 4, a retry limit change reran 2 of 33, and one of them now fails, as it should. |
+| A new outcome variant | Rejected until every `case` handles it. Once accepted, the tests that ran code depending on the sum's layout rerun, which is the same record rule as everywhere else. |
+| The live service starts behaving differently | No code changed, so nothing reruns. A probe or the violation log reports it, and the fix is an edit to the mold or the contract, which selects as above. |
+
+Nat asked whether we can follow each branch to find exactly which tests are implicated. Today the trace is per definition, which is sound but coarser than per branch: a test that ran `after-put` through its `stored` arm is selected when the `throttled` arm changes. *Designed:* per-arm trace marks (one byte store at each `case` arm, set in traced builds only) would make the unit of selection a branch. The soundness argument stays the same, because the arm's code is then a definition-like unit with its own hash. The session's full-rerun check is how that refinement gets verified before it is trusted.
+
+### Coverage of outcomes *(designed)*
+
+Proofs cover every outcome for the properties they state, but tests are examples. A `pure test --contracts` report would list, for each contract outcome variant, the tests that fed it to a flow step and the proofs whose parameters range over it, and flag variants with neither. This needs runtime marks on `make` of a contract outcome inside tests, which are a traced-build-only change like the arm marks above.
+
+## Proofs
+
+A `prove` parameter of a sum type is a free tag that chooses among canonically built variants (`docs/design.md`). So a claim over `(o store.put-out)` holds for every outcome the store could ever produce, `nonconforming` included. That is what "prove correctness when external services are in play" means here: the claim quantifies over the contract instead of over the service. From `examples/effects.pure`, with the sandbox Xeon and Z3:
+
+| claim | meaning | time |
+|---|---|---:|
+| `put-never-500` | after a put, for every state and outcome, the flow either retries or answers 201, 502, 503 or 504 | 97 ms |
+| `put-retries-bounded` | every retry raises the attempt by one, and none happens at attempt 3 or later, so a flow makes at most 3 puts | 501 ms |
+| `put-nonconforming-is-502` | any nonconforming reply, whatever its status and body, becomes a 502 | 6 ms |
+| `get-never-500` | after a get, for every state and outcome, a 200, 404, 502, 503 or 504, or the copy's put | 31 ms |
+| `mold-put-transport` | any transport failure molds to `unreachable` | 4 ms |
+| `mold-put-2xx` | a 200 molds to `stored` | 1 ms |
+| `wrong-5xx-is-throttled` | deliberately false; refuted with status 512, confirmed on the machine code | 28 ms |
+
+These are the properties mocks cannot give: "no response from S3 can make this endpoint return 500" and "this flow cannot retry forever" hold for every response, not for the ones someone wrote down.
+
+Two encoding limits surfaced. A call to a zero-argument function (`(max-attempts)`) was emitted as `(f)`, which SMT-LIB rejects, so every claim that reached one failed. That is fixed in `src/smt.c` by emitting the bare constant. And Z3 answers `unknown`, with reason "incomplete (theory array)", to satisfiable queries whose free parameters are sums or records with bytes fields, because canonical bytes are lambdas inside datatypes. Proofs (`unsat`) over such parameters work, as the table shows, but a false claim over them is reported as `unknown` instead of refuted. That is why the `wrong-` claim takes an int and builds the record itself. The own solver's planned array support (`docs/design.md`, step 7) is the fix.
+
+## Retries, timeouts, multi-step and failure
+
+- **Timeouts** are a request field (`timeout-ms`) and an outcome (transport 2). A timeout is never an exception: it is a variant the flow must handle.
+- **Retries** are program logic over the state: `put-st` carries an attempt counter, and the bound is proved. *Designed:* a `delay-ms` request field for backoff, which the runtime honours before sending without blocking other requests (see below).
+- **Idempotency** is the contract's job, not the runtime's. A contract for a non-idempotent call separates `not-sent` (transport 1) from `maybe-sent` (transport 2 or 3), as in the Gmail example above. A flow that must retry a `maybe-sent` call carries an idempotency key in its state and sends it as a header field of the request record.
+- **Multi-step flows** are state machines whose state is a value, which has a consequence worth building on. *Designed:* a suspended flow is a pair (state, pending call), so it can be written to the database and resumed after a crash or a deploy. That is durable execution, in the style of Temporal, with no replay machinery, because there is nothing to replay: the state is explicit.
+- **Fan-out** *(designed)*: a `next` variant whose call field is an `(arr REQ)`, answered by an event holding an `(arr OUT)` in the same order, so independent calls run concurrently and the step still sees plain values.
+- **Database and calls together** *(designed)*: a flow step that also takes and returns a `db`. The runtime commits the database together with the pending call (an outbox), so a crash between commit and call re-sends the call on recovery instead of losing it. This is why `maybe-sent` exists.
+
+## Runtime
+
+`src/http.c`, flow section. For each step, the runtime calls the step's production code. If the result is a contract variant, the runtime builds the HTTP/1.1 request from the request record (CR and LF in values are replaced, so a field cannot inject a header), connects with the timeout, sends, reads to EOF (`connection: close`), checks `content-length`, fills the raw record in the arena, calls the mold's code, logs a `nonconforming` result, and builds the next event. Everything is in the request's arena, so a flow allocates nothing that outlives the request, as before. A trap anywhere in a flow answers 500 and commits nothing.
+
+The call is blocking: while a flow waits on S3, its worker serves no one else. Measured on the sandbox Xeon (4 vCPUs, one worker each, `build/http_load PORT PATH 16 5`, everything on the same machine):
+
+| path | req/s | p50 | p99 |
+|---|---:|---:|---:|
+| `GET /docs/a.txt` through the flow (one outgoing call, new TCP connection per call) | 10,900 | 1.31 ms | 3.45 ms |
+| the same object straight from `objstore.pure` | 66,200 | 0.22 ms | 0.48 ms |
+| `GET /nope` on the flow server (a flow that makes no call) | 68,600 | 0.21 ms | 0.46 ms |
+
+So running a handler as a flow costs nothing measurable when it makes no call. The outgoing call costs a connection setup and a blocked worker. *Designed:* park the flow in the epoll loop while its call is in flight. The state is a value, so parking it is free. Add pooled keep-alive connections per endpoint, and TLS. Real S3 and Gmail need TLS and request signing. Signing is pure (HMAC over the request), so it belongs in a Pure library behind the contract, with only the key supplied as configuration.
+
+## Limits and next steps
+
+- **No TLS and no connection reuse**, and the call blocks its worker (above).
+- **Endpoints are IPv4 `HOST:PORT`.** The path is the request record's, so a base path prefix is the program's job.
+- **No probes, outcome coverage report, per-arm traces, fan-out, backoff delay, durable flows or flow-with-database yet** (designed above).
+- **Refuting claims over sum or record parameters with bytes fields** needs the own solver's array support, because Z3 answers `unknown` there.
+- **Only HTTP.** Other protocols (SMTP, a queue) would be the same shape: a request record, a raw record bound by field name, and a mold, with a different transport in the runtime.

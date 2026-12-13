@@ -187,7 +187,9 @@ static int smt(Buf *b, Node *e) {
         if (e->k == K_BYTES) bput(b, "((_ extract 7 0) ", 17); int okl = smt(b, e->kid[1]); smt_lambda--; if (!okl) return 0; if (e->k == K_BYTES) bput(b, ")", 1);
         bput(b, " ", 1); if (e->k == K_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[at]); bput(b, ")))))", 5); return 1; }
     case K_LOC: bprintf(b, "l%d", e->a); return 1;
-    case K_CALL: { Def *c = defs[e->a]; if (c->native) return db_smt_call(b, e); if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0; bput(b, "(", 1); fname(b, c);
+    case K_CALL: { Def *c = defs[e->a]; if (c->native) return db_smt_call(b, e); if (c->fix) return 0; if (smt_define(c) < 0) return 0; if (c->nor && smt_lambda) return 0;
+        if (!e->n && !c->nor) { fname(b, c); return 1; } /* a constant: SMT-LIB has no (f) application */
+        bput(b, "(", 1); fname(b, c);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; }
         for (int i = 0; i < c->nor; i++) bprintf(b, " o%d", new_oracle(c->orsort[i])); /* this call site's own oracles */
         bput(b, ")", 1); return 1; }
@@ -378,7 +380,7 @@ static int build_val(int t, const char *path, i64 *out) {
 }
 static int loops_abstracted(Def *d, Node *e) {
     if (e->k == K_FOR && (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT || e->kid[1]->v - e->kid[0]->v > smt_unroll)) return 1;
-    if (e->k == K_CALL && !defs[e->a]->native && loops_abstracted(defs[e->a], defs[e->a]->body)) return 1;
+    if (e->k == K_CALL && !defs[e->a]->native && !defs[e->a]->fix && loops_abstracted(defs[e->a], defs[e->a]->body)) return 1;
     for (int i = 0; i < e->n; i++) if (e->kid[i] && loops_abstracted(d, e->kid[i])) return 1;
     return 0;
 }
@@ -387,6 +389,7 @@ static int compiled_for_cex;
 /* 1: the machine refutes the claim on the model; 0: it does not; -1: the model could not be rebuilt */
 static int run_cex(Def *p) {
     if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
+    prod_sync(); /* production code of definitions that inlined an edited one */
     arena_reset(); i64 a[6] = { 0 };
     for (int i = 0; i < p->np; i++) { char path[16]; snprintf(path, sizeof path, tkind[p->pty[i]] == 0 ? "a%d" : "p%d", i); if (!build_val(p->pty[i], path, &a[i])) return -1; }
     /* the model may make a loop run ~2^62 times: replay in a child under a deadline; no answer = unconfirmed */

@@ -1,0 +1,15 @@
+; `pure session examples/fixture.pure examples/fixture.edits`: edits to the data, not the code.
+; 1. a key no user lookup reads: the trace rule alone would rerun all 8 tests (each called users);
+;    only fx-theme (reads config/theme) and fx-two-users (bounded by db-count) read it.
+(fixture users "data/users-theme.fixture")
+; 2. user 2 renamed: fx-grace and fx-grace-exact read user/2 (the second now fails, as it should),
+;    fx-two-users reads everything; the other 5 do not rerun.
+(fixture users "data/users-renamed.fixture")
+; 3. the same map written in another order: the file's hash changed, the diff is empty, nothing reruns.
+(fixture users "data/users-reordered.fixture")
+; 4. name-of rewritten to read through db-has: proved equal on every database, so nothing reruns, and the
+;    tests that ran it get an unknown read set (their recorded one belongs to the old body).
+(def name-of ((d db) (id int)) bytes (let k (user-key id) (if (db-has d k) (db-get d k "") "")))
+; 5. back to the first data (config/theme and user/2 change): with z3 on PATH, edit 4 was proved, so the 6
+;    tests that ran name-of rerun (unknown read sets) plus fx-two-users and fx-theme, 8 of 8; without it, 4.
+(fixture users "data/users.fixture")

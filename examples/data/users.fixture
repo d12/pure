@@ -1,0 +1,5 @@
+; A fixture: ("key" "value") pairs, keys and values are bytes (escapes as in .pure strings).
+("seq" "\x00\x00\x00\x00\x00\x00\x00\x02")
+("user/\x00\x00\x00\x00\x00\x00\x00\x01" "ada")
+("user/\x00\x00\x00\x00\x00\x00\x00\x02" "grace")
+("zzz" "not a user")
