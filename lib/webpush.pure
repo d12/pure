@@ -1,0 +1,101 @@
+; load: lib/bytes.pure lib/codec.pure
+; Web Push (RFC 8030) to browsers and PWAs: payloads encrypted with RFC 8291 (aes128gcm, RFC 8188) and the sender
+; identified by VAPID (RFC 8292).  Load with lib/bytes.pure lib/codec.pure.  docs/effects.md, "Push notifications".
+;
+; A subscription is what the browser's PushManager.subscribe() hands the page: an endpoint URL on the browser's push
+; service (fcm.googleapis.com, updates.push.services.mozilla.com, web.push.apple.com, ...), and two keys, p256dh (the
+; browser's P-256 public key) and auth (a 16-byte secret), both base64url.  Every subscription names its own push
+; service, so the call goes through a public endpoint: `pure serve ... --endpoint webpush=public`, and the runtime
+; checks each host against its address policy (transport 4 if refused).
+;
+; Encryption is Pure over value-key primitives (p256-ecdh, p256-public, hmac-sha256, aes128gcm): the sender's key pair
+; and salt come from the call's entropy, so a test with fixed entropy reproduces RFC 8291's example byte for byte.
+; The VAPID JWT is signed with (sign "vapid" ...): the private key stays in the runtime (--key vapid=FILE, an EC
+; P-256 PEM); (webpush.app-key) is the applicationServerKey the page passes to subscribe().
+
+(rec webpush.sub (endpoint bytes) (p256dh bytes) (auth bytes)) ; keys raw: (webpush.sub-of endpoint p256dh-b64 auth-b64) decodes them
+(rec webpush.req (origin bytes) (method bytes) (path bytes) (body bytes) (authorization bytes) (ttl bytes) (urgency bytes) (topic bytes)
+  (content-encoding bytes) (content-type bytes) (timeout-ms int))
+(rec webpush.raw (transport int) (status int) (body bytes) (retry-after bytes))
+; delivered: the push service took it.  gone: the subscription expired or was revoked (404, 410): delete it.
+; too-large: over the service's limit (413).  rejected: the service refused this sender or request (400, 401, 403), so
+; resending the same thing will not help.  refused: the endpoint's host is not one the runtime may call.
+(sum webpush.out (delivered) (gone) (too-large) (rate-limited (retry-after bytes)) (rejected (status int)) (server-error (status int))
+  (not-sent (transport int)) (maybe-sent (transport int)) (refused) (nonconforming (status int) (body bytes)))
+(def webpush.mold ((r webpush.raw)) webpush.out
+  (let t (. webpush.raw transport r) (let s (. webpush.raw status r)
+    (if (== t 1) (make webpush.out not-sent t) (if (== t 4) (make webpush.out refused) (if (!= t 0) (make webpush.out maybe-sent t)
+      (if (and (>= s 200) (<= s 202)) (make webpush.out delivered)
+        (if (or (== s 404) (== s 410)) (make webpush.out gone) (if (== s 413) (make webpush.out too-large)
+          (if (== s 429) (make webpush.out rate-limited (. webpush.raw retry-after r))
+            (if (or (== s 400) (or (== s 401) (== s 403))) (make webpush.out rejected s)
+              (if (and (>= s 500) (<= s 599)) (make webpush.out server-error s) (make webpush.out nonconforming s (. webpush.raw body r))))))))))))))
+(contract webpush.send webpush.req webpush.out webpush.mold)
+; worth trying again later (with backoff): the same message may still be delivered.  A push is not idempotent, but a
+; duplicate notification is the lesser harm, and a topic makes the service replace an undelivered one.
+(def webpush.retryable ((o webpush.out))
+  (case webpush.out o (delivered () 0) (gone () 0) (too-large () 0) (rejected (s) 0) (refused () 0) (nonconforming (s b) 0)
+    (rate-limited (r) 1) (server-error (s) 1) (not-sent (t) 1) (maybe-sent (t) 1)))
+
+; ---- subscriptions
+(def webpush.sub-of ((endpoint bytes) (p256dh bytes) (auth bytes)) webpush.sub (new webpush.sub endpoint (codec.unb64url p256dh) (codec.unb64url auth)))
+(def webpush.sub-ok ((s webpush.sub)) ; well formed: an https endpoint, a 65-byte point and a 16-byte secret (the runtime still checks the host)
+  (and (and (bytes.starts-with (. webpush.sub endpoint s) "https://") (== (len (. webpush.sub p256dh s)) 65)) (== (len (. webpush.sub auth s)) 16)))
+
+; ---- RFC 8291: the message for one subscription.  salt: 16 bytes, sk: the sender's ephemeral private key (32 bytes).
+(def webpush.hkdf1 ((salt bytes) (ikm bytes) (info bytes) n) bytes ; HKDF-SHA256 for one block of output (n <= 32)
+  (bytes.slice (hmac-sha256 (hmac-sha256 salt ikm) (bytes.concat info "\x01")) 0 n))
+(def webpush.be32 (n) bytes (bytes 4 i (band (shr n (* 8 (- 3 i))) 255)))
+(def webpush.max-plain () 3993) ; 4096-byte record: 86 bytes of header, 16 of tag, 1 delimiter
+(def webpush.seal ((s webpush.sub) (plain bytes) (salt bytes) (sk bytes)) bytes ; the aes128gcm body, or "" if a key is bad or plain too long
+  (let ua (. webpush.sub p256dh s) (let as (p256-public sk) (let z (p256-ecdh sk ua)
+    (if (or (or (!= (len z) 32) (!= (len as) 65)) (or (!= (len salt) 16) (> (len plain) (webpush.max-plain)))) ""
+      (let ikm (webpush.hkdf1 (. webpush.sub auth s) z (bytes.concat (bytes.cat3 "WebPush: info\x00" ua as) "") 32)
+        (let cek (webpush.hkdf1 salt ikm "Content-Encoding: aes128gcm\x00" 16) (let nonce (webpush.hkdf1 salt ikm "Content-Encoding: nonce\x00" 12)
+          (bytes.concat (bytes.cat3 salt (webpush.be32 4096) (bytes.concat "\x41" as)) (aes128gcm cek nonce (bytes.concat plain "\x02")))))))))))
+; salt and key from 32 bytes of the call's entropy (HMAC as a PRF, so the two are independent)
+(def webpush.salt-of ((entropy bytes)) bytes (bytes.slice (hmac-sha256 entropy "webpush salt") 0 16))
+(def webpush.key-of ((entropy bytes)) bytes (hmac-sha256 entropy "webpush key"))
+(def webpush.encrypt ((s webpush.sub) (plain bytes) (entropy bytes)) bytes (webpush.seal s plain (webpush.salt-of entropy) (webpush.key-of entropy)))
+
+; ---- RFC 8292: VAPID.  aud is the endpoint's origin, exp unix seconds (at most 24 h ahead), sub a mailto: or https: URL.
+(def webpush.app-key () bytes (codec.b64url-np (public-key "vapid"))) ; the page's applicationServerKey
+(def webpush.jwt-of ((aud bytes) exp (sub bytes)) bytes ; header.claims, base64url; the strings are the app's own constants and an origin
+  (bytes.cat3 (codec.b64url-np "{\"typ\":\"JWT\",\"alg\":\"ES256\"}") "."
+    (codec.b64url-np (bytes.concat (bytes.cat3 "{\"aud\":\"" aud "\",\"exp\":") (bytes.cat3 (bytes.format-int exp) ",\"sub\":\"" (bytes.concat sub "\"}"))))))
+(def webpush.vapid ((aud bytes) exp (sub bytes)) bytes
+  (let si (webpush.jwt-of aud exp sub) (bytes.concat (bytes.cat3 "vapid t=" si ".") (bytes.cat3 (codec.b64url-np (sign "vapid" si)) ", k=" (webpush.app-key)))))
+
+; ---- the call.  now: ms.  opts: ttl, seconds the service keeps it for an offline browser; urgency very-low, low, normal or
+; high; topic, up to 32 base64url characters, replaces an undelivered message with the same topic ("" for none); contact, the
+; VAPID sub (mailto: or https:).
+(rec webpush.opts (ttl int) (urgency bytes) (topic bytes) (contact bytes))
+(def webpush.req-of ((s webpush.sub) (plain bytes) (entropy bytes) now (p webpush.opts)) webpush.req
+  (let o (codec.origin (. webpush.sub endpoint s))
+    (new webpush.req o "POST" (codec.path (. webpush.sub endpoint s)) (webpush.encrypt s plain entropy) (webpush.vapid o (+ (/ now 1000) 43200) (. webpush.opts contact p))
+      (bytes.format-int (max 0 (. webpush.opts ttl p))) (. webpush.opts urgency p) (. webpush.opts topic p) "aes128gcm" "application/octet-stream" 10000)))
+
+; ---- tests: RFC 8291 section 5, byte for byte, from its keys and salt
+(def webpush.rfc-sub () webpush.sub
+  (webpush.sub-of "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV" "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4" "BTBZMqHH6r4Tts7J_aSIgg"))
+(def webpush.rfc-body () bytes
+  (codec.unb64url "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"))
+(test webpush-rfc8291-example
+  (bytes.eq (webpush.seal (webpush.rfc-sub) "When I grow up, I want to be a watermelon" (codec.unb64url "DGv6ra1nlYgDCS1FRnbzlw") (codec.unb64url "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+    (webpush.rfc-body)))
+(test webpush-sub-ok (and (webpush.sub-ok (webpush.rfc-sub)) (not (webpush.sub-ok (webpush.sub-of "http://x/y" "AA" "AA")))))
+(test webpush-bad-key-empty (== (len (webpush.seal (webpush.sub-of "https://a/b" "AAAA" "BTBZMqHH6r4Tts7J_aSIgg") "hi" (bytes 16 i i) (bytes 32 i 7))) 0))
+(test webpush-too-long-empty (== (len (webpush.encrypt (webpush.rfc-sub) (bytes 3994 i 0) (bytes 32 i i))) 0))
+(test webpush-max-fits (== (len (webpush.encrypt (webpush.rfc-sub) (bytes 3993 i 0) (bytes 32 i i))) 4096))
+(test webpush-vapid-shape (let v (webpush.vapid "https://push.example.net" 1700000000 "mailto:ops@example.com")
+  (and (and (bytes.starts-with v "vapid t=eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.") (>= (bytes.find v ", k=B") 0)) (== (len (webpush.app-key)) 87))))
+(test webpush-jwt-claims (bytes.eq (codec.unb64url (bytes.slice (webpush.jwt-of "https://a.b" 5 "mailto:x@y") 37 1000)) "{\"aud\":\"https://a.b\",\"exp\":5,\"sub\":\"mailto:x@y\"}"))
+(test webpush-mold (and (and (== (webpush.retryable (webpush.mold (new webpush.raw 0 503 "" ""))) 1) (== (webpush.retryable (webpush.mold (new webpush.raw 0 410 "" ""))) 0))
+  (and (== (webpush.retryable (webpush.mold (new webpush.raw 4 0 "" ""))) 0) (== (webpush.retryable (webpush.mold (new webpush.raw 2 0 "" ""))) 1))))
+
+; ---- proofs over every raw response
+(prove webpush-gone-final ((r webpush.raw)) (or (or (!= (. webpush.raw transport r) 0) (and (!= (. webpush.raw status r) 404) (!= (. webpush.raw status r) 410)))
+  (case webpush.out (webpush.mold r) (gone () 1) (delivered () 0) (too-large () 0) (rate-limited (a) 0) (rejected (s) 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (refused () 0) (nonconforming (s b) 0))))
+(prove webpush-refused-not-retried (t s) (or (!= t 4) (not (webpush.retryable (webpush.mold (new webpush.raw t s "" ""))))))
+(prove webpush-2xx-delivered (s) (or (or (< s 200) (> s 202)) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))
+(prove wrong-webpush-5xx-final (s) (or (or (< s 500) (> s 599)) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))

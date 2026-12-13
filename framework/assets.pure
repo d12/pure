@@ -1,0 +1,223 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure
+; Static files for the web framework (docs/assets.md): a built front end (a React SPA's packs, its service worker,
+; web manifest, icons) served from a directory the host maps at startup.  The host knows no HTTP: it indexes the
+; files of `pure serve --files NAME=DIR` before the workers fork, (file-ref NAME path) answers a file's blob
+; reference (content hash, offset, length), and an output's out-blob field makes the host send a reference's bytes
+; from the mapping after the head (src/blob.c, src/host.c).  Everything about HTTP is here:
+;   - content types by extension, and x-content-type-options: nosniff;
+;   - precompressed variants: PATH.br and PATH.gz beside PATH (the JS build writes them) are chosen by
+;     accept-encoding (br, then gzip), with content-encoding and vary: accept-encoding; nothing compresses at run time;
+;   - ETags: the chosen file's content hash, so a file has a new tag exactly when its bytes change; if-none-match -> 304;
+;   - caching: a fingerprinted name (a run of at least 8 hex digits after '-' or '.', before a '.', as rspack and
+;     Vite write them) is public for a year and immutable; HTML, JSON, the web manifest and unfingerprinted JS
+;     (the service worker) are no-cache, so a deploy is seen on the next load and revalidation is a 304; the rest is
+;     public for an hour;
+;   - single byte ranges (video in Safari): 206 with content-range, or 416;
+;   - HEAD: the head of the GET, with its content-length and no body;
+;   - the service worker at the site root (assets.alias with assets.no-cache) and SPA fallback (assets.spa).
+; A request path maps to a file only by lookup in the startup index, so no path, "../" included, reaches a file
+; that was not in DIR.  Paths are used as sent (no percent-decoding): built asset names are plain ASCII.
+;
+;   (case assets.hit (assets.try r "public") (hit (res) res) (miss () (route r)))
+
+(rec assets.file (path bytes) (ref bytes) (br bytes) (gz bytes)) ; references; "" where there is no such file
+(sum assets.hit (miss) (hit (res http.response)))
+
+(def assets.rel ((p bytes)) bytes (if (== (bget p 0 0) 47) (bytes.slice p 1 (len p)) p)) ; "/a/b.js" -> "a/b.js"
+(def assets.find ((dir bytes) (path bytes)) assets.file
+  (let p (assets.rel path)
+    (if (== (len p) 0) (new assets.file p "" "" "")
+      (new assets.file p (file-ref dir p) (file-ref dir (bytes.concat p ".br")) (file-ref dir (bytes.concat p ".gz"))))))
+(def assets.ref? ((ref bytes)) (== (len ref) 48))
+(def assets.found ((f assets.file)) (assets.ref? (. assets.file ref f)))
+
+; ---- names
+(def assets.base-at ((p bytes)) (+ 1 (for i 0 (len p) k -1 (if (== (bget p i 0) 47) i k)))) ; index after the last '/'
+(def assets.ext ((p bytes)) bytes ; lower-cased extension of the last segment, "" if none
+  (let b (assets.base-at p) (let d (for i b (len p) k -1 (if (== (bget p i 0) 46) i k))
+    (if (< d b) "" (bytes.to-lower (bytes.slice p (+ d 1) (len p)))))))
+(def assets.lhex (c) (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102))))
+; state: run of hex digits so far (low 32 bits), found (bit 32)
+(def assets.fp-step ((p bytes) b st i)
+  (let c (bget p i 0) (let run (band st 4294967295) (let found (shr st 32)
+    (if (assets.lhex c) (bor (shl found 32) (+ run 1))
+      (let pre (bget p (- (- i run) 1) 0)
+        (shl (bor found (and (and (== c 46) (>= run 8)) (and (>= (- (- i run) 1) b) (or (== pre 45) (== pre 46))))) 32)))))))
+(def assets.fingerprinted ((p bytes)) (let b (assets.base-at p) (== 1 (shr (for i b (len p) st 0 (assets.fp-step p b st i)) 32))))
+
+(def assets.type ((p bytes)) bytes
+  (let e (assets.ext p)
+    (if (or (bytes.eq e "js") (bytes.eq e "mjs")) "text/javascript; charset=utf-8"
+    (if (bytes.eq e "css") "text/css; charset=utf-8"
+    (if (or (bytes.eq e "html") (bytes.eq e "htm")) "text/html; charset=utf-8"
+    (if (or (bytes.eq e "json") (bytes.eq e "map")) "application/json"
+    (if (bytes.eq e "webmanifest") "application/manifest+json"
+    (if (bytes.eq e "svg") "image/svg+xml"
+    (if (bytes.eq e "png") "image/png"
+    (if (or (bytes.eq e "jpg") (bytes.eq e "jpeg")) "image/jpeg"
+    (if (bytes.eq e "webp") "image/webp"
+    (if (bytes.eq e "avif") "image/avif"
+    (if (bytes.eq e "gif") "image/gif"
+    (if (bytes.eq e "ico") "image/vnd.microsoft.icon"
+    (if (bytes.eq e "woff2") "font/woff2"
+    (if (bytes.eq e "woff") "font/woff"
+    (if (bytes.eq e "ttf") "font/ttf"
+    (if (bytes.eq e "txt") "text/plain; charset=utf-8"
+    (if (bytes.eq e "xml") "application/xml"
+    (if (bytes.eq e "wasm") "application/wasm"
+    (if (bytes.eq e "mp4") "video/mp4"
+    (if (bytes.eq e "webm") "video/webm"
+    (if (bytes.eq e "mp3") "audio/mpeg"
+    (if (bytes.eq e "pdf") "application/pdf"
+      "application/octet-stream"))))))))))))))))))))))))
+
+(def assets.immutable () bytes "public, max-age=31536000, immutable")
+(def assets.no-cache () bytes "no-cache")
+(def assets.cache ((p bytes)) bytes
+  (if (assets.fingerprinted p) (assets.immutable)
+    (let e (assets.ext p)
+      (if (or (or (bytes.eq e "html") (bytes.eq e "htm")) (or (or (bytes.eq e "json") (bytes.eq e "webmanifest")) (or (bytes.eq e "js") (bytes.eq e "mjs"))))
+        (assets.no-cache) "public, max-age=3600"))))
+
+; ---- content negotiation: does accept-encoding (lower case) name tok, other than with q=0?
+(def assets.tok-end (c) (or (or (== c 0) (== c 44)) (or (== c 59) (== c 32))))
+(def assets.accepts ((ae bytes) (tok bytes))
+  (let i (bytes.find ae tok)
+    (and (and (>= i 0) (or (== i 0) (let c (bget ae (- i 1) 0) (or (== c 32) (== c 44)))))
+      (and (assets.tok-end (bget ae (+ i (len tok)) 0))
+        (let q (bytes.trim (bytes.slice ae (+ i (len tok)) (+ (+ i (len tok)) 8)))
+          (not (or (bytes.starts-with q ";q=0,") (or (bytes.eq q ";q=0") (bytes.starts-with q ";q=0.0")))))))))
+(def assets.coding ((f assets.file) (ae bytes)) ; 2 br, 1 gzip, 0 identity
+  (if (and (assets.ref? (. assets.file br f)) (assets.accepts ae "br")) 2
+    (if (and (assets.ref? (. assets.file gz f)) (assets.accepts ae "gzip")) 1 0)))
+(def assets.variant ((f assets.file) coding) bytes (if (== coding 2) (. assets.file br f) (if (== coding 1) (. assets.file gz f) (. assets.file ref f))))
+(def assets.etag ((ref bytes)) bytes (bytes.cat3 "\"" (bytes.hex (bytes.slice ref 0 16)) "\"")) ; the content hash: strong
+
+; ---- byte ranges: one range of "bytes=a-b", "bytes=a-" or "bytes=-n"; -1 no usable range (serve it all), -2 unsatisfiable
+(rec assets.span (from int) (to int)) ; inclusive; from -1: whole, -2: unsatisfiable
+(def assets.num ((s bytes)) (let v (http.digits s) (if (> v 1099511627776) -1 v))) ; -1 for "" or non-digits
+(def assets.range ((h bytes) size) assets.span
+  (if (or (not (bytes.starts-with h "bytes=")) (bytes.contains h ",")) (new assets.span -1 0)
+    (let r (bytes.slice h 6 (len h)) (let d (bytes.index-of-byte r 45)
+      (if (< d 0) (new assets.span -1 0)
+        (let a (assets.num (bytes.slice r 0 d)) (let b (assets.num (bytes.slice r (+ d 1) (len r)))
+          (if (== (len (bytes.slice r 0 d)) 0)
+            (if (<= b 0) (if (== b 0) (new assets.span -2 0) (new assets.span -1 0)) (new assets.span (max 0 (- size b)) (- size 1)))
+            (if (< a 0) (new assets.span -1 0)
+              (if (>= a size) (new assets.span -2 0)
+                (if (== (len (bytes.slice r (+ d 1) (len r))) 0) (new assets.span a (- size 1))
+                  (if (or (< b 0) (< b a)) (new assets.span -1 0) (new assets.span a (min b (- size 1)))))))))))))))
+(def assets.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def assets.sub ((ref bytes) from n) bytes ; the reference to n bytes of the slice from `from`
+  (bytes.cat3 (bytes.slice ref 0 32) (assets.be64 (+ (for i 0 8 v 0 (bor (shl v 8) (bget ref (+ 32 i) 0))) from)) (assets.be64 n)))
+
+; ---- the response
+(def assets.head ((f assets.file) (ref bytes) coding (cache bytes)) http.response
+  (http.with-header (http.with-header (http.with-header (http.with-header (http.with-header (http.respond 200 "")
+    "content-type" (assets.type (. assets.file path f))) "cache-control" cache) "etag" (assets.etag ref))
+    "vary" (if (or (assets.ref? (. assets.file br f)) (assets.ref? (. assets.file gz f))) "accept-encoding" ""))
+    "content-encoding" (if (== coding 2) "br" (if (== coding 1) "gzip" ""))))
+(def assets.with ((r http.response) status (blob bytes) (extra bytes) (extra-v bytes)) http.response
+  (http.with-header (http.with-header (new http.response status (. http.response headers r) "" blob) "x-content-type-options" "nosniff") extra extra-v))
+(def assets.size ((ref bytes)) (http.blob-len ref))
+; serve a found file with the given cache-control
+(def assets.serve-as ((q http.request) (f assets.file) (cache bytes)) http.response
+  (let ae (bytes.to-lower (http.header q "accept-encoding")) (let coding (assets.coding f ae) (let ref (assets.variant f coding)
+    (let h (assets.head f ref coding cache) (let size (assets.size ref)
+      (if (bytes.contains (http.header q "if-none-match") (assets.etag ref)) (assets.with h 304 "" "" "")
+        (let ir (http.header q "if-range") (let sp (if (or (> coding 0) (and (> (len ir) 0) (not (bytes.eq ir (assets.etag ref))))) (new assets.span -1 0) (assets.range (http.header q "range") size))
+          (let from (. assets.span from sp)
+            (if (== from -2) (assets.with h 416 "" "content-range" (bytes.concat "bytes */" (bytes.format-int size)))
+              (let ranged (>= from 0) (let n (if ranged (+ 1 (- (. assets.span to sp) from)) size)
+                (let blob (if ranged (assets.sub ref from n) ref)
+                  (let r (assets.with h (if ranged 206 200) blob "content-range"
+                           (if ranged (bytes.concat (bytes.cat3 "bytes " (bytes.format-int from) "-") (bytes.cat3 (bytes.format-int (. assets.span to sp)) "/" (bytes.format-int size))) ""))
+                    (let r2 (if (== coding 0) (http.with-header r "accept-ranges" "bytes") r)
+                      (if (bytes.eq (. http.request method q) "HEAD") (http.with-header (new http.response (http.status r2) (. http.response headers r2) "" "") "content-length" (bytes.format-int n)) r2)))))))))))))))))
+(def assets.serve ((q http.request) (f assets.file)) http.response (assets.serve-as q f (assets.cache (. assets.file path f))))
+(def assets.readable ((q http.request)) (let m (. http.request method q) (or (bytes.eq m "GET") (bytes.eq m "HEAD"))))
+; GET or HEAD of a file in dir at the request's path
+(def assets.try ((q http.request) (dir bytes)) assets.hit
+  (if (not (assets.readable q)) (make assets.hit miss)
+    (let f (assets.find dir (. http.request path q)) (if (assets.found f) (make assets.hit hit (assets.serve q f)) (make assets.hit miss)))))
+; one file at a fixed path, whatever the request's path: the service worker at /serviceworker.js from its fingerprinted
+; pack (whose scope must be the site root), with cache (assets.no-cache) so browsers pick up a new deploy at once
+(def assets.alias ((q http.request) (dir bytes) (file bytes) (cache bytes)) assets.hit
+  (let f (assets.find dir file) (if (and (assets.readable q) (assets.found f)) (make assets.hit hit (assets.serve-as q f cache)) (make assets.hit miss))))
+; SPA fallback: a GET for a page under prefix that is not a file (no '.' in its last segment) and accepts HTML gets
+; shell, the app's HTML, never cached (it names the current packs)
+(def assets.page ((q http.request) (prefix bytes))
+  (let p (. http.request path q)
+    (and (and (assets.readable q) (bytes.starts-with p prefix))
+      (and (< (bytes.index-of-byte (bytes.slice p (assets.base-at p) (len p)) 46) 0)
+        (let a (http.header q "accept") (or (== (len a) 0) (or (bytes.contains a "text/html") (bytes.contains a "*/*"))))))))
+(def assets.shell ((shell http.response)) http.response (http.with-header shell "cache-control" (assets.no-cache)))
+; a plain SPA build: its index.html
+(def assets.spa ((q http.request) (dir bytes) (prefix bytes)) assets.hit
+  (if (assets.page q prefix) (assets.alias q dir "index.html" (assets.no-cache)) (make assets.hit miss)))
+
+; ---- build manifests (Shakapacker's or Vite's manifest.json: {"application.js": "/packs/js/application-1a2b3c4d.js", ...})
+; (assets.pack dir "packs/manifest.json" "serviceworker.js") -> "/packs/js/serviceworker-....js", "" if absent.
+; The manifest is read on every call; wrap it as (cached ...) under pure serve (its files never change while it runs).
+(def assets.manifest ((dir bytes) (manifest bytes)) bytes (let r (file-ref dir manifest) (blob-read r 0 (assets.size r))))
+(def assets.pack-in ((doc bytes) (name bytes)) bytes (if (json.valid doc) (json.get-str doc name) ""))
+(def assets.pack ((dir bytes) (manifest bytes) (name bytes)) bytes (assets.pack-in (assets.manifest dir manifest) name))
+; Shakapacker's entrypoints: {"entrypoints": {"application": {"assets": {"js": [...], "css": [...]}}}}; k-th path of kind
+(def assets.entry-at ((doc bytes) (entry bytes) (kind bytes)) ; index of the array, -1 if absent
+  (if (not (json.valid doc)) -1 (json.field doc (json.field doc (json.field doc (json.field doc 0 "entrypoints") entry) "assets") kind)))
+(def assets.entry-count ((doc bytes) (entry bytes) (kind bytes)) (json.length doc (assets.entry-at doc entry kind)))
+(def assets.entry ((doc bytes) (entry bytes) (kind bytes) k) bytes (json.str-at doc (json.at doc (assets.entry-at doc entry kind) k)))
+
+; ---- tests (blob-of stands in for --files, which test does not have)
+(def assets.req ((m bytes) (path bytes) (headers bytes)) http.request (new http.request m path "" headers "" 0 "" ""))
+(def assets.f3 ((path bytes) (body bytes) br gz) assets.file
+  (new assets.file (assets.rel path) (blob-of body) (if br (blob-of (bytes.concat "BR:" body)) "") (if gz (blob-of (bytes.concat "GZ:" body)) "")))
+(def assets.out ((r http.response)) bytes (http.render r 0))
+(test assets-names (and (and (bytes.eq (assets.ext "packs/js/app-0123abcd.JS") "js") (bytes.eq (assets.ext "a.b/c") ""))
+  (and (and (assets.fingerprinted "packs/js/application-2b7c1d0e5f1a3b4c.js") (assets.fingerprinted "js/123-abcd1234.chunk.js"))
+    (and (and (not (assets.fingerprinted "serviceworker.js")) (not (assets.fingerprinted "packs/manifest.json")))
+      (and (not (assets.fingerprinted "abcd1234.js")) (assets.fingerprinted "assets/index.0a1b2c3d.css"))))))
+(test assets-types (and (and (bytes.eq (assets.type "a/b.css") "text/css; charset=utf-8") (bytes.eq (assets.type "site.webmanifest") "application/manifest+json"))
+  (and (bytes.eq (assets.type "x.woff2") "font/woff2") (bytes.eq (assets.type "README") "application/octet-stream"))))
+(test assets-cache-policy (and (and (bytes.eq (assets.cache "packs/js/app-0123abcdef.js") (assets.immutable)) (bytes.eq (assets.cache "serviceworker.js") "no-cache"))
+  (and (bytes.eq (assets.cache "index.html") "no-cache") (bytes.eq (assets.cache "favicon.png") "public, max-age=3600"))))
+(test assets-accepts (and (and (assets.accepts "gzip, deflate, br, zstd" "br") (assets.accepts "br" "br"))
+  (and (and (not (assets.accepts "gzip" "br")) (not (assets.accepts "br;q=0, gzip" "br"))) (and (not (assets.accepts "x-brotli" "br")) (assets.accepts "br;q=0.5" "br")))))
+(test assets-brotli-chosen (let o (assets.out (assets.serve (assets.req "GET" "/packs/js/app-0123abcdef.js" "accept-encoding: gzip, br\r\n") (assets.f3 "packs/js/app-0123abcdef.js" "var a=1;" 1 1)))
+  (and (and (bytes.contains o "content-encoding: br\r\n") (bytes.contains o "vary: accept-encoding\r\n"))
+    (and (bytes.contains o "cache-control: public, max-age=31536000, immutable\r\n") (and (bytes.contains o "content-length: 11\r\n") (bytes.contains o "content-type: text/javascript"))))))
+(test assets-gzip-then-identity (let f (assets.f3 "app.css" "a{}" 0 1)
+  (and (bytes.contains (assets.out (assets.serve (assets.req "GET" "/app.css" "accept-encoding: gzip\r\n") f)) "content-encoding: gzip")
+    (let r (assets.serve (assets.req "GET" "/app.css" "") f) (and (not (bytes.contains (assets.out r) "content-encoding")) (bytes.contains (assets.out r) "accept-ranges: bytes"))))))
+(test assets-body-is-blob (let r (assets.serve (assets.req "GET" "/a.txt" "") (assets.f3 "a.txt" "hello" 0 0))
+  (and (and (bytes.eq (blob-read (http.out-blob r) 0 100) "hello") (bytes.ends-with (assets.out r) "\r\n\r\n")) (bytes.contains (assets.out r) "content-length: 5\r\n"))))
+(test assets-etag-304 (let f (assets.f3 "a.txt" "hello" 0 0) (let e (assets.etag (. assets.file ref f))
+  (let r (assets.serve (assets.req "GET" "/a.txt" (bytes.cat3 "if-none-match: " e "\r\n")) f)
+    (and (and (== (http.status r) 304) (bytes.eq (http.out-blob r) "")) (and (bytes.contains (assets.out r) e) (not (bytes.contains (assets.out r) "content-length"))))))))
+(test assets-etag-per-encoding (let f (assets.f3 "a.js" "x" 1 0)
+  (not (bytes.eq (assets.etag (assets.variant f 2)) (assets.etag (assets.variant f 0))))))
+(test assets-range (let f (assets.f3 "v.mp4" "0123456789" 0 0)
+  (let r (assets.serve (assets.req "GET" "/v.mp4" "range: bytes=2-5\r\n") f)
+    (and (and (== (http.status r) 206) (bytes.eq (blob-read (http.out-blob r) 0 100) "2345"))
+      (and (bytes.contains (assets.out r) "content-range: bytes 2-5/10\r\n") (bytes.contains (assets.out r) "content-length: 4\r\n"))))))
+(def assets.ranged ((f assets.file) (h bytes)) bytes (blob-read (http.out-blob (assets.serve (assets.req "GET" "/v" (bytes.cat3 "range: " h "\r\n")) f)) 0 100))
+(test assets-ranges (let f (assets.f3 "v.mp4" "0123456789" 0 0)
+  (and (and (bytes.eq (assets.ranged f "bytes=7-") "789") (bytes.eq (assets.ranged f "bytes=-3") "789"))
+    (and (and (bytes.eq (assets.ranged f "bytes=8-99") "89") (bytes.eq (assets.ranged f "bytes=0-1,4-5") "0123456789"))
+      (and (== (http.status (assets.serve (assets.req "GET" "/v" "range: bytes=10-\r\n") f)) 416) (bytes.eq (assets.ranged f "bytes=5-2") "0123456789"))))))
+(test assets-head (let r (assets.serve (assets.req "HEAD" "/a.txt" "") (assets.f3 "a.txt" "hello" 0 0))
+  (let o (assets.out r) (and (and (bytes.eq (http.out-blob r) "") (bytes.contains o "content-length: 5\r\n")) (== (bytes.count-byte o 58) (bytes.count-byte (assets.out (assets.serve (assets.req "GET" "/a.txt" "") (assets.f3 "a.txt" "hello" 0 0))) 58))))))
+(test assets-miss-without-files (and (case assets.hit (assets.try (assets.req "GET" "/x.js" "") "public") (miss () 1) (hit (r) 0))
+  (case assets.hit (assets.try (assets.req "POST" "/x.js" "") "public") (miss () 1) (hit (r) 0))))
+(test assets-spa-page (and (and (assets.page (assets.req "GET" "/app/gyms/12" "accept: text/html,*/*\r\n") "/app") (not (assets.page (assets.req "GET" "/app/x.js" "accept: */*\r\n") "/app")))
+  (and (not (assets.page (assets.req "POST" "/app/gyms" "") "/app")) (not (assets.page (assets.req "GET" "/api/gyms" "accept: application/json\r\n") "/")))))
+(def assets.mf () bytes "{\"application.js\": \"/packs/js/application-0a1b2c3d.js\", \"entrypoints\": {\"application\": {\"assets\": {\"js\": [\"/packs/js/runtime-11aa22bb.js\", \"/packs/js/application-0a1b2c3d.js\"], \"css\": []}}}}")
+(test assets-manifest (and (and (bytes.eq (assets.pack-in (assets.mf) "application.js") "/packs/js/application-0a1b2c3d.js") (bytes.eq (assets.pack-in (assets.mf) "nope.js") ""))
+  (and (== (assets.entry-count (assets.mf) "application" "js") 2) (and (bytes.eq (assets.entry (assets.mf) "application" "js" 1) "/packs/js/application-0a1b2c3d.js") (== (assets.entry-count (assets.mf) "application" "css") 0)))))
+
+; ---- proofs
+; a fingerprinted name is the only way to the immutable policy; HTML is never cached without revalidation
+(prove assets-immutable-only-fingerprinted ((p bytes)) (or (assets.fingerprinted p) (not (bytes.eq (assets.cache p) (assets.immutable)))))
+; a client that names no encoding gets the file as built, never a compressed variant it might not decode
+(prove assets-identity-unless-accepted ((f assets.file)) (== (assets.coding f "") 0))
+(prove wrong-assets-upper-hex-fingerprints (c) (or (< c 65) (or (> c 70) (assets.lhex c)))) ; deliberately false: A-F are not fingerprint digits

@@ -56,7 +56,7 @@
 
 (def main ((d db) (x http.in)) http.dbout
   (let r (http.parse x) (let o (http d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))
-    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0)))))
+    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0) ""))))
 
 (def seed () db (db-put (db-put (db-put (db-put (db-empty) "seq" (be64 2)) (user-key 1) "ada") (user-key 2) "grace") "zzz" "not a user"))
 (def status ((t tx)) (. resp status (. tx resp t)))
