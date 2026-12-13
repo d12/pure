@@ -6,6 +6,8 @@
  *     on file systems that refuse it).
  *   os_prealloc(fd, off, len): extend the file with zeros (fallocate); macOS has no zero-extending
  *     equivalent that skips the size update on sync, so it reports failure and callers append.
+ *   os_punch(fd, off, len): give the blocks of a range back to the file system (reads as zeros; the size stays).
+ *     F_PUNCHHOLE on APFS wants block-aligned ranges, which segments are.
  *   os_accept(fd): a non-blocking accepted socket. */
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -22,6 +24,7 @@ enum { EV_IN = 1, EV_OUTB = 2, EV_HUP = 8 };
 #endif
 static int os_datasync(int fd) { return fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0; }
 static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
+static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
 static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
 static int os_nonblock(int fd) { if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); return fd; }
 static int os_accept(int ls) { int fd = accept(ls, 0, 0); if (fd >= 0) { os_nonblock(fd); os_nosigpipe(fd); } return fd; }
@@ -45,6 +48,7 @@ static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 #include <sys/epoll.h>
 static int os_datasync(int fd) { return fdatasync(fd); }
 static int os_prealloc(int fd, u64 off, u64 len) { return fallocate(fd, 0, off, len); }
+static int os_punch(int fd, u64 off, u64 len) { return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len); }
 static void os_nosigpipe(int fd) { (void)fd; }
 static int os_nonblock(int fd) { if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); return fd; }
 static int os_accept(int ls) { return accept4(ls, 0, 0, SOCK_NONBLOCK); }
@@ -61,4 +65,10 @@ static int ev_wait_ms(int q, OsEvent *e, int n, int ms) { return epoll_wait(q, e
 static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLLERR) ? EV_IN : 0) | (e->events & EPOLLOUT ? EV_OUTB : 0) | (e->events & (EPOLLHUP | EPOLLERR) ? EV_HUP : 0); }
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
+#endif
+/* pure serve --reload: has a file changed since it was last read?  (modification time in ns, size, inode) */
+#if defined(__APPLE__)
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
+#else
+static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
 #endif

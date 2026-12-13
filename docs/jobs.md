@@ -85,7 +85,7 @@ Proofs (sandbox Xeon, own solver):
 | `jobs-done-removes` | a finished job leaves the queue | 0.7 ms |
 | `jobs-last-attempt-dead` | at its last attempt, a retry sends the job to the dead set, never back to the queue | 7 ms |
 | `jobs-backoff-range` | every backoff is between 1 s and 75 min | 18 ms |
-| `bounded-jobs-lost-lease-noop` | an outcome recorded after the lease was lost changes no key | 0.9 s |
+| `jobs-lost-lease-noop` | an outcome recorded after the lease was lost changes no key | 1.9 s, for every length (was bounded) |
 
 ## `framework/mailer.pure`: mail through a job, at most once
 

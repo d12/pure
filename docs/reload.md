@@ -1,0 +1,76 @@
+# Hot reload and app versions (`pure serve --reload`)
+
+Nat asked (2026-12-13): saves to application files should show up in later requests, job runs and pushes without a restart, and a development client should be able to say "I expect version X; if it is not live yet, wait for the swap" so that an agent can edit a file and send a request at once instead of polling. It must never hang waiting for a version that was passed or will never appear (files saved out of order, say).
+
+Before this change `pure serve` read its files once at startup. `pure session` already applied edits incrementally (per-definition hashes, the code cache, slot patching); the reload path reuses that machinery inside the host.
+
+## Using it
+
+```bash
+pure serve FILES main --frame http.framer --trap http.trap --reload            # development
+pure version FILES                                                                 # the version those files are
+curl -H 'pure-want-version: latest' localhost:8080/...                             # run on whatever the files hold now
+curl -H "pure-want-version: $(pure version FILES)" localhost:8080/...             # run on exactly that version (or later)
+```
+
+Every response from an app that uses `http.stamp` (or `http.versioned`, as `examples/app/feed.pure` does) carries `pure-version: V`, the version that answered. The health port reports `version V reloads N rejected M last-reload-ms T`, plus `disk-rejected` while the files on disk are a version that was refused.
+
+Flags: `--reload` turns it on; `--reload-ms N` is how often each worker looks at the files (default 20); `--reload-wait-ms N` is the longest a request waits for a version that is neither live nor known (default 2000).
+
+## The version
+
+The app version is a hash of the contents of the files given to `pure serve`, in order: BLAKE3 over the files' 128-bit BLAKE3 content hashes, printed as 32 hex digits (`files_version` in `src/store.c`, `pure version FILES`). Only the program's own files count, so logs, databases or editor files beside them cannot change it, and names and modification times play no part: reverting a file brings its old version back. A version can be given as any prefix of at least 8 hex digits.
+
+## What a reload does
+
+Each worker (`src/reload.c`) stats its files every `--reload-ms` and whenever a request names a version. When a file's content hash differs from what is loaded, it reloads every changed file at once, as one edit:
+
+1. Parse the changed files again. A syntax error is caught (`die` longjmps under `die_jmp` while parsing) and rejects the reload.
+2. Compare each definition's shallow hash with the installed one. Only those that differ, or are new, go further.
+3. Definitions that are gone from their file must have no remaining user, and the host must not need them; then they leave the store.
+4. Install the changed set with `put_group` (`src/store.c`), the same all-or-none install that `pure session` uses for a `(table ...)` edit: everything is checked together with every user, and on any error the store is as it was.
+5. Compile only what changed (`code_for`, through the code cache), recompile the users of a changed record (field offsets), rebuild the production code that inlined a changed body (`reinline`/`prod_sync`), and point each slot at its new code.
+6. Clear the `(cached NAME F)` caches, because F may have changed (`memo_reset`), and refresh the host's pointers to its entry functions.
+
+A worker is one thread, and it reloads between calls, so every call after a reload (requests, `--tick` runs, `--push` runs, the next step of a flow) runs the new code and no call runs a mix of the two. Each worker reloads itself (workers are forked processes with their own code region and store). The same files give the same result in each, and the version history below is shared, so a worker that missed a version still knows what became of it.
+
+**Refused, and the old version keeps serving:** syntax and type errors (the message names the definition), recursion, a removed definition that something still calls, a name defined in two files, a change to a record the host binds by field name (the entry's input and output records, the framer's, the trap's, `--push`, `--tick`, flows and contracts, the config record), a change to the parameters or result of a function the host calls, a `(table ...)` whose layout changed or that is new (run `pure migrate`, then restart), and any change to a `(codec ...)`, `(migration ...)` or `(cached ...)` form (each registers state once at load). A table form whose layout is unchanged (its validations, say) reloads. The server log says what was refused and why; so does a request that asked for that version.
+
+## Waiting for a version
+
+The hook is protocol-neutral (`docs/architecture.md`): the framer's result may have `(want bytes)`, the version the message needs (hex, or `latest`), and the input record may have `(version bytes)` (the live version, filled on every call) and `(stale bytes)` (why a message could not run). `framework/http.pure` maps them to HTTP: `http.framer` reads the `pure-want-version` header into `want`, `http.trap` answers a non-empty `stale` with `409 Conflict` and the reason, and `http.versioned`/`http.stamp` add `pure-version` to a response.
+
+When a framed message has a `want`, the host decides before running it:
+
+| The wanted version is | What happens |
+|---|---|
+| live | it runs |
+| `latest` | the host checks the files first (synchronously), so any save that finished before the request was sent is live; it runs, or gets a 409 if what is on disk was refused |
+| on disk now, not yet loaded | the same synchronous check loads it, and it runs |
+| one that was refused | 409 at once, with the error |
+| one that was live and has been passed (the files moved on) | it runs on the newer version, whose `pure-version` says so |
+| unknown | the message waits, without blocking anything else, until a reload makes it live, or for `--reload-wait-ms`, then 409 naming the live version and the files on disk |
+
+So a request never waits for a version that cannot come: the files are checked when the request arrives (an agent that saves and then sends never waits for the poll), a refused or passed version is decided from the history that all workers share (`RlHist`, 256 entries in shared memory), and only a version no worker has seen on disk waits, with a bound. The one case that waits for the bound is a version that never reached the disk, for example a hash computed for an edit that a later save superseded before any worker looked; `latest` cannot hit it, which is why it is the recommended form for agents. A malformed want is a 409 at once. Without `--reload`, a want other than the live version is a 409 at once.
+
+## Measurements
+
+Sandbox Xeon (4 vCPUs), 2026-12-13, 30 edits each, the file replaced by rename as editors do (`bench/reload.py`).
+
+| | `framework/examples/web.pure` (242 defs, 3 workers) | `examples/app/feed.pure` (1,449 defs, 17 files, 2 workers, `--db`) |
+|---|---:|---:|
+| reload (parse the changed file, install, compile, patch) | median 0.44 ms, max 1.3 ms | median 1.75 ms, max 2.8 ms |
+| save, then a request with `pure-want-version: latest`, until its response | median 1.3 ms, p90 2.1 ms | median 2.7 ms, p90 3.5 ms |
+| save, `pure version FILES`, then a request with that version | median 3.3 ms (2.5 ms of it the `pure version` process) | |
+| save, then plain requests until the new answer appears (the poll) | median 15 ms, max 19 ms | median 17 ms, max 22 ms |
+| a plain request, no edit | median 0.16 ms | median 0.13 ms |
+
+The reload of the feed app is dominated by re-parsing `feed.pure` (360 lines): only changed definitions are compiled (one to four per edit here, plus up to three inlining callers). Looking at the files costs one `stat` per file per worker every 20 ms.
+
+## Limits
+
+- Development only. Production deploys restart (`deploy/`), and nothing here changes what a server without `--reload` does, except that it reports its version.
+- Flows parked on a contract call when a reload lands continue under the new code.
+- Removed definitions are dropped from the store; code compiled for them stays in the code region until restart (as with `pure session`, the region only grows).
+- A code generator failure after a reload's checks passed (a definition too large to compile) still ends the server, as it does at startup.
+- No inotify/kqueue file watch yet: polling at 20 ms is cheap and portable, and `latest` makes the poll irrelevant to an agent's latency.

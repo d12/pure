@@ -64,7 +64,7 @@ Measured on the sandbox Xeon, loopback, one worker (`curl --data-binary @200MB`)
 |---|---|
 | `storage-private-owner-only`: `decide` allows a private file to its owner only, for every database | proved, 3 ms |
 | `storage-missing-denied`: a file that does not exist is never allowed | proved, 2 ms |
-| `bounded-storage-lost-lease-noop`: an upload outcome recorded after the lease was lost changes no key | bounded, 1.8 s (needs `ulimit -s unlimited`: the prover recurses past the default stack on it) |
+| `storage-lost-lease-noop`: an upload outcome recorded after the lease was lost changes no key | proved for every length, 14 s (own solver with the Z3 fallback for one invariant step; it was bounded, and needed `ulimit -s unlimited` before the bit-blaster became iterative) |
 | `blob-slice-within`: a slice is never longer than its reference | proved, 89 ms |
 | `app-files-private` (feed app): the same, through the app's types | proved, 3 ms |
 | `app-only-gets-are-public` (feed app, whole router, with the new routes) | still proved, 0.58 s (a summary of `classify`) |
