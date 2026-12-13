@@ -13,7 +13,10 @@
  *   P \2 "l" -> 16-byte layout hash  P \2 "s" -> highest pk saved (ids are never reused) */
 #define TB_MAXF 32
 #define TB_MAXI 16
-typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired; } Table;
+#define TB_MAXC 32
+enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB };
+typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
+    int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32]; } Table;
 typedef struct { int sym, from, to, via, vnp; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
 static Table *table_named(int sym) { for (int i = 0; i < ntbls; i++) if (tbls[i].sym == sym) return &tbls[i]; return NULL; }
@@ -33,6 +36,29 @@ static void tb_enc_val(Buf *b, Table *t, int f, const char *x) { /* order-preser
 }
 static void bputs_(Buf *b, const char *s) { bput(b, s, strlen(s)); }
 static void tb_cats(Buf *b, int n) { for (int i = 1; i < n; i++) bprintf(b, "(table.cat "); }
+/* (check NAME RULE): a validation, enforced by every save (docs/tables.md, Validations).  RULE is (len f lo hi) on a
+ * bytes field, (range f lo hi) on an int field, (present f) (a byte that is not ASCII whitespace), (chars f "a-z0-9_")
+ * (every byte in the set; x-y is a range), (fn F) with F ((r T)) int, or (fn-db F) with F ((d db) (r T)) int. */
+static void tb_check(Table *t, SX *c) {
+    if (t->nc == TB_MAXC) die("table %s: at most %d checks", tn(t), TB_MAXC);
+    if (c->n != 3 || c->kid[1]->k != 1 || c->kid[2]->k != 2 || c->kid[2]->n < 2 || c->kid[2]->kid[0]->k != 1) die("table %s: (check name (len f lo hi)|(range f lo hi)|(present f)|(chars f \"set\")|(fn F)|(fn-db F))", tn(t));
+    int x = t->nc, ns = c->kid[1]->sym; SX *r = c->kid[2]; const char *k = sym_name[r->kid[0]->sym];
+    for (int i = 0; i < x; i++) if (t->csym[i] == ns) die("table %s: check %s repeated", tn(t), sym_name[ns]);
+    if (strlen(sym_name[ns]) > 48) die("table %s: check name too long", tn(t));
+    t->csym[x] = ns; t->cf[x] = -1;
+    if (!strcmp(k, "fn") || !strcmp(k, "fn-db")) { if (r->n != 2 || r->kid[1]->k != 1) die("table %s: check %s: (%s F)", tn(t), sym_name[ns], k); t->ckind[x] = k[2] ? CK_FNDB : CK_FN; t->cfn[x] = r->kid[1]->sym; t->nc++; return; }
+    int f = r->kid[1]->k == 1 ? tb_field(t, r->kid[1]->sym) : -1; if (f < 0) die("table %s: check %s names an unknown field", tn(t), sym_name[ns]); t->cf[x] = f;
+    if (!strcmp(k, "len") || !strcmp(k, "range")) { int L = k[0] == 'l';
+        if (r->n != 4 || r->kid[2]->k != 0 || r->kid[3]->k != 0) die("table %s: check %s: (%s f lo hi) with integer bounds", tn(t), sym_name[ns], k);
+        if (t->fty[f] != (L ? T_BYTES : T_INT)) die("table %s: check %s: %s applies to %s fields", tn(t), sym_name[ns], k, L ? "bytes" : "int");
+        t->ckind[x] = L ? CK_LEN : CK_RANGE; t->clo[x] = r->kid[2]->v; t->chi[x] = r->kid[3]->v; }
+    else if (!strcmp(k, "present")) { if (r->n != 2 || t->fty[f] != T_BYTES) die("table %s: check %s: (present f) on a bytes field", tn(t), sym_name[ns]); t->ckind[x] = CK_PRESENT; }
+    else if (!strcmp(k, "chars")) { if (r->n != 3 || r->kid[2]->k != 3 || t->fty[f] != T_BYTES) die("table %s: check %s: (chars f \"set\") on a bytes field", tn(t), sym_name[ns]);
+        t->ckind[x] = CK_CHARS; const u8 *q = r->kid[2]->str; int n = r->kid[2]->v;
+        for (int i = 0; i < n; i++) { int a = q[i], b = a; if (i + 2 < n && q[i + 1] == '-') { b = q[i + 2]; i += 2; } if (b < a) die("table %s: check %s: range %c-%c is empty", tn(t), sym_name[ns], a, b); for (int ch = a; ch <= b; ch++) t->cset[x][ch >> 3] |= 1 << (ch & 7); } }
+    else die("table %s: check %s: unknown rule %s (len, range, present, chars, fn, fn-db)", tn(t), sym_name[ns], k);
+    t->nc++;
+}
 static void tb_parse(SX *f, Table *t) {
     memset(t, 0, sizeof *t);
     if (f->n < 4 || f->kid[1]->k != 1 || f->kid[2]->k != 3) die("(table name \"prefix\" (field int|bytes)... (key f...) (unique ix f...)... (index ix f...)...)");
@@ -46,6 +72,7 @@ static void tb_parse(SX *f, Table *t) {
         if (!strcmp(h, "key")) { if (t->npk) die("table %s: one key clause", tn(t)); if (c->n - 1 > 5) die("table %s: at most 5 key fields", tn(t));
             for (int j = 1; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0 || t->fty[fi] != T_INT) die("table %s: key fields are int fields declared before the key clause", tn(t));
                 if (tb_ispk(t, fi) >= 0) die("table %s: key field repeated", tn(t)); t->pk[t->npk++] = fi; } }
+        else if (!strcmp(h, "check")) tb_check(t, c);
         else if (!strcmp(h, "unique") || !strcmp(h, "index")) { if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI); int x = t->ni++;
             t->iuniq[x] = h[0] == 'u'; if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (%s ix f...)", tn(t), h); t->isym[x] = c->kid[1]->sym;
             if (strlen(sym_name[t->isym[x]]) > 48) die("table %s: index name too long", tn(t));
@@ -53,7 +80,7 @@ static void tb_parse(SX *f, Table *t) {
             t->inf[x] = c->n - 2; if (t->inf[x] > 4) die("table %s: at most 4 fields per index", tn(t));
             for (int j = 2; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0) die("table %s: index %s names an unknown field", tn(t), sym_name[t->isym[x]]); t->ifl[x][j - 2] = fi; } }
         else { if (c->n != 2 || c->kid[1]->k != 1) die("table %s: field (name int) or (name bytes)", tn(t));
-            if (t->npk || t->ni) die("table %s: fields come before the key and index clauses", tn(t));
+            if (t->npk || t->ni || t->nc) die("table %s: fields come before the key, index and check clauses", tn(t));
             int ty = parse_type(c->kid[1]); if (ty != T_INT && ty != T_BYTES) die("table %s: field %s: only int and bytes fields", tn(t), h);
             if (tb_field(t, c->kid[0]->sym) >= 0) die("table %s: duplicate field %s", tn(t), h); if (t->nf == TB_MAXF) die("table %s: at most %d fields", tn(t), TB_MAXF);
             t->fsym[t->nf] = c->kid[0]->sym; t->fty[t->nf++] = ty; } }
@@ -77,6 +104,23 @@ static void tb_encs_raw(Buf *b, Table *t, const int *fl, int n, const char *r, i
         if (rawlast && i == n - 1 && t->fty[fl[i]] == T_BYTES) bputs_(b, x); else tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
 }
 static void tb_encs(Buf *b, Table *t, const int *fl, int n, const char *r) { tb_encs_raw(b, t, fl, n, r, 0); }
+/* validations: T.rule (one variant per check, in declaration order), T.ok.NAME per check, T.ok all of them */
+static void tb_checks(Buf *o, Table *t) {
+    const char *T = tn(t); bprintf(o, "(sum %s.rule", T); for (int x = 0; x < t->nc; x++) bprintf(o, " (%s)", sym_name[t->csym[x]]); bprintf(o, ")\n");
+    bprintf(o, "(def %s.rule-name ((w %s.rule)) bytes (case %s.rule w", T, T, T); for (int x = 0; x < t->nc; x++) bprintf(o, " (%s () \"%s\")", sym_name[t->csym[x]], sym_name[t->csym[x]]); bprintf(o, "))\n");
+    bprintf(o, "(def %s.rule-index ((w %s.rule)) (case %s.rule w", T, T, T); for (int x = 0; x < t->nc; x++) bprintf(o, " (%s () %d)", sym_name[t->csym[x]], x + 1); bprintf(o, "))\n");
+    for (int x = 0; x < t->nc; x++) { char fx[160] = ""; if (t->cf[x] >= 0) snprintf(fx, sizeof fx, "(. %s %s r)", T, sym_name[t->fsym[t->cf[x]]]);
+        bprintf(o, "(def %s.ok.%s ((d db) (r %s)) ", T, sym_name[t->csym[x]], T);
+        switch (t->ckind[x]) {
+        case CK_LEN: bprintf(o, "(let n (len %s) (and (>= n %lld) (<= n %lld)))", fx, (long long)t->clo[x], (long long)t->chi[x]); break;
+        case CK_RANGE: bprintf(o, "(let v %s (and (>= v %lld) (<= v %lld)))", fx, (long long)t->clo[x], (long long)t->chi[x]); break;
+        case CK_PRESENT: bprintf(o, "(table.present %s)", fx); break;
+        case CK_CHARS: bprintf(o, "(table.all-in %s ", fx); tb_lit(o, (char *)t->cset[x], 32); bprintf(o, ")"); break;
+        case CK_FN: bprintf(o, "(!= (%s r) 0)", sym_name[t->cfn[x]]); break;
+        case CK_FNDB: bprintf(o, "(!= (%s d r) 0)", sym_name[t->cfn[x]]); break; }
+        bprintf(o, ")\n"); }
+    bprintf(o, "(def %s.ok ((d db) (r %s)) ", T, T); for (int x = 1; x < t->nc; x++) bprintf(o, "(and "); for (int x = 0; x < t->nc; x++) { bprintf(o, "(%s.ok.%s d r)", T, sym_name[t->csym[x]]); if (x) bput(o, ")", 1); } bprintf(o, ")\n");
+}
 static void table_expand(SX *f, Buf *o) {
     if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); ntbls++;
     const char *T = tn(t); int npk = t->npk, kb = 8 * npk, onepk = npk == 1;
@@ -84,7 +128,8 @@ static void table_expand(SX *f, Buf *o) {
     int hdr = 8 * nv; char pkn[64]; snprintf(pkn, sizeof pkn, "%s", sym_name[t->fsym[t->pk[0]]]);
     /* the record */
     bprintf(o, "(rec %s", T); for (int i = 0; i < t->nf; i++) bprintf(o, " (%s %s)", sym_name[t->fsym[i]], t->fty[i] == T_INT ? "int" : "bytes"); bprintf(o, ")\n");
-    bprintf(o, "(sum %s.saved (ok (d db)) (taken (index int)))\n", T);
+    bprintf(o, t->nc ? "(sum %s.saved (ok (d db)) (taken (index int)) (invalid (rule %s.rule)))\n" : "(sum %s.saved (ok (d db)) (taken (index int)))\n", T, T);
+    if (t->nc) tb_checks(o, t);
     bprintf(o, "(def %s.layout () bytes ", T); { u8 h[16]; memcpy(h, &t->layout.a, 8); memcpy(h + 8, &t->layout.b, 8); tb_lit(o, (char *)h, 16); } bprintf(o, ")\n");
     bprintf(o, "(def %s.rows () bytes ", T); tb_pre(o, t, 0, "", 0); bprintf(o, ")\n");
     bprintf(o, "(def %s.layout-key () bytes ", T); tb_pre(o, t, 2, "l", 1); bprintf(o, ")\n");
@@ -175,6 +220,7 @@ static void table_expand(SX *f, Buf *o) {
     if (onepk) bprintf(o, "(let s (table.at64 (db-get d1 (%s.seq-key) \"\") 0) (if (> (. %s %s r) s) (db-put d1 (%s.seq-key) (table.be64 (. %s %s r))) d1))", T, T, pkn, T, T, pkn); else bprintf(o, "d1");
     bprintf(o, " k (%s.enc r)) r))))\n", T);
     bprintf(o, "(def %s.save ((d db) (r %s)) %s.saved ", T, T, T); int nu = 0;
+    for (int x = 0; x < t->nc; x++) { bprintf(o, "(if (not (%s.ok.%s d r)) (make %s.saved invalid (make %s.rule %s)) ", T, sym_name[t->csym[x]], T, T, sym_name[t->csym[x]]); nu++; }
     for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { bprintf(o, "(if (%s.%s.clash d r) (make %s.saved taken %d) ", T, sym_name[t->isym[x]], T, x + 1); nu++; }
     bprintf(o, "(make %s.saved ok (%s.write d r))", T, T); for (int i = 0; i < nu; i++) bput(o, ")", 1); bprintf(o, ")\n");
     bprintf(o, "(def %s.del ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) (db-del (%s.unlink d (%s.at d k)) k) d)))\n", T, T);
@@ -183,7 +229,8 @@ static void table_expand(SX *f, Buf *o) {
     bprintf(o, "(def %s.stamped ((d db)) (let v (db-get d (%s.layout-key) \"\") (let l (%s.layout) (and (== (len v) 16) (and (== (table.at64 v 0) (table.at64 l 0)) (== (table.at64 v 8) (table.at64 l 8)))))))\n", T, T, T);
     bprintf(o, "(def %s.empty ((d db)) (== (db-rank d ", T); tb_pre(o, t, 0, "", 0); bprintf(o, ") (db-rank d "); tb_pre(o, t, 3, "", 0); bprintf(o, ")))\n");
     bprintf(o, "(def %s.row-ok ((d db) (k bytes)) (let r (%s.at d k) ", T, T); for (int x = 0; x < t->ni; x++) bprintf(o, "(and ");
-    bprintf(o, "(and (== (len k) %d) (%s.value-ok (db-get d k \"\")))", rl + kb, T);
+    if (t->nc) bprintf(o, "(and (%s.ok d r) ", T);
+    bprintf(o, "(and (== (len k) %d) (%s.value-ok (db-get d k \"\")))", rl + kb, T); if (t->nc) bput(o, ")", 1);
     for (int x = 0; x < t->ni; x++) bprintf(o, t->iuniq[x] ? " (and (not (%s.%s.clash d r)) (db-has d (%s.%s.of r))))" : " (db-has d (%s.%s.of r)))", T, sym_name[t->isym[x]], T, sym_name[t->isym[x]]);
     bprintf(o, "))\n");
     /* every key in [P\0, P\1) is a well-formed row with all its index entries, and each index holds exactly as many keys
@@ -197,16 +244,21 @@ static void table_expand(SX *f, Buf *o) {
     char hyp[512]; { int n = 0, pl = strlen(t->pre); for (int i = 0; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, i + 1 < pl ? "(and (== (bget k %d 0) %d) " : "(== (bget k %d 0) %d)", i, (u8)t->pre[i]);
       for (int i = 1; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, ")"); }
     const char *same = "(let a (db-get d2 k \"?\") (let b (db-get d k \"?\") (and (== (len a) (len b)) (== (bget a i 0) (bget b i 0)))))";
-    bprintf(o, "(prove %s.save-has ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.has d2", T, T, T, T, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ")) (taken (x) 1)))\n");
+    bprintf(o, "(prove %s.save-has ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.has d2", T, T, T, T, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : "");
+    /* a loop in a check (present, chars, a function's) is abstracted per occurrence, so the save's test and the claim's
+     * get unrelated oracles: then the claim is proved for every field up to 8 bytes (bounded-) */
+    int loopy = 0; for (int x = 0; x < t->nc; x++) loopy |= t->ckind[x] >= CK_PRESENT;
+    if (t->nc) bprintf(o, "(prove %s%s.save-checks", loopy ? "bounded-" : "", T);
+    if (t->nc) bprintf(o, " ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.ok d r)) (taken (x) 1) (invalid (w) 1)))\n", T, T, T, T);
     /* reading one unique entry back through the puts of later ones needs their keys told apart; with bytes values on
      * both sides the solver often gives up past length 8, so those claims (not the last unique index's) are bounded- */
     int lastu = -1; for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) lastu = x;
     for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { const char *I = sym_name[t->isym[x]];
         bprintf(o, "(prove %s%s.save-finds-%s ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (let f (%s.%s d2", x == lastu ? "" : "bounded-", T, I, T, T, T, T, I); tb_fields_of(o, t, t->ifl[x], t->inf[x], "r"); bprintf(o, ") ");
         for (int i = 1; i < npk; i++) bprintf(o, "(and "); for (int i = 0; i < npk; i++) { const char *kf = sym_name[t->fsym[t->pk[i]]]; bprintf(o, "(== (. %s %s f) (. %s %s r))", T, kf, T, kf); if (i) bput(o, ")", 1); }
-        bprintf(o, ")) (taken (x) 1)))\n"); }
+        bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : ""); }
     bprintf(o, "(prove %s.del-removes ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") (not (%s.has (%s.del d", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")"); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")))\n");
-    bprintf(o, "(prove %s.save-stays-inside ((d db) (r %s) (k bytes) i) (or %s (case %s.saved (%s.save d r) (ok (d2) %s) (taken (x) 1))))\n", T, T, hyp, T, T, same);
+    bprintf(o, "(prove %s.save-stays-inside ((d db) (r %s) (k bytes) i) (or %s (case %s.saved (%s.save d r) (ok (d2) %s) (taken (x) 1)%s)))\n", T, T, hyp, T, T, same, t->nc ? " (invalid (w) 1)" : "");
     if (npk < 4) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
     /* a bytes field after the first sits at an offset decoded from the header: Z3 proves those in 5-10 s, near its
      * timeout, so they are claimed bounded- (every row whose fields are at most 8 bytes; full with function summaries) */
@@ -232,19 +284,117 @@ static void migration_expand(SX *f, Buf *o) {
         die("migration %s: via %s must be ((r %s)) %s or ((d db) (r %s)) %s", sym_name[m->sym], sym_name[m->via], tn(A), tn(B), tn(A), tn(B));
     m->vnp = F->np; nmigrs++; A->retired = 1;
     const char *M = sym_name[m->sym], *a = tn(A), *b = tn(B);
-    bprintf(o, "(rec %s.st (d db) (bad int) (at int))\n(sum %s.result (ok (d db)) (taken (index int) (row int)))\n", M, M);
+    int vc = B->nc > 0; /* B has checks: a row F maps to an invalid one refuses the migration too (bad < 0: minus the check's number) */
+    bprintf(o, "(rec %s.st (d db) (bad int) (at int))\n(sum %s.result (ok (d db)) (taken (index int) (row int))%s)\n", M, M, vc ? " (invalid (check int) (row int))" : "");
     bprintf(o, "(def %s.clear ((d db)) db (let lo (db-rank d ", M); tb_pre(o, A, 0, "", 0); bprintf(o, ") (let hi (db-rank d "); tb_pre(o, A, 3, "", 0); bprintf(o, ") (for i lo hi acc d (db-del acc (db-nth d i \"\"))))))\n");
-    bprintf(o, "(def %s.step ((d0 db) (s %s.st) i) %s.st (if (> (. %s.st bad s) 0) s\n  (case %s.saved (%s.save (. %s.st d s) (%s %s(%s.nth d0 i)))\n    (ok (d) (new %s.st d 0 0)) (taken (x) (new %s.st (. %s.st d s) x i)))))\n",
-            M, M, M, M, b, b, M, sym_name[m->via], m->vnp == 2 ? "d0 " : "", a, M, M, M);
+    bprintf(o, "(def %s.step ((d0 db) (s %s.st) i) %s.st (if (%s (. %s.st bad s) 0) s\n  (case %s.saved (%s.save (. %s.st d s) (%s %s(%s.nth d0 i)))\n    (ok (d) (new %s.st d 0 0)) (taken (x) (new %s.st (. %s.st d s) x i))",
+            M, M, M, vc ? "!=" : ">", M, b, b, M, sym_name[m->via], m->vnp == 2 ? "d0 " : "", a, M, M, M);
+    if (vc) bprintf(o, " (invalid (w) (new %s.st (. %s.st d s) (- 0 (%s.rule-index w)) i))", M, M, b);
+    bprintf(o, ")))\n");
     bprintf(o, "(def %s.finish ((d0 db) (d db)) db (%s.stamp ", M, b);
     if (A->npk == 1 && B->npk == 1) bprintf(o, "(let s (max (table.at64 (db-get d0 (%s.seq-key) \"\") 0) (table.at64 (db-get d (%s.seq-key) \"\") 0)) (if (> s 0) (db-put d (%s.seq-key) (table.be64 s)) d))", a, b, b); else bprintf(o, "d");
     bprintf(o, "))\n");
-    bprintf(o, "(def %s ((d db)) %s.result (let s (for i 0 (%s.count d) s (new %s.st (%s.clear d) 0 0) (%s.step d s i))\n  (if (> (. %s.st bad s) 0) (make %s.result taken (. %s.st bad s) (. %s.st at s)) (make %s.result ok (%s.finish d (. %s.st d s))))))\n",
-            M, M, a, M, M, M, M, M, M, M, M, M, M);
+    bprintf(o, "(def %s ((d db)) %s.result (let s (for i 0 (%s.count d) s (new %s.st (%s.clear d) 0 0) (%s.step d s i))\n  (if (> (. %s.st bad s) 0) (make %s.result taken (. %s.st bad s) (. %s.st at s)) ", M, M, a, M, M, M, M, M, M, M);
+    if (vc) bprintf(o, "(if (< (. %s.st bad s) 0) (make %s.result invalid (- 0 (. %s.st bad s)) (. %s.st at s)) ", M, M, M, M);
+    bprintf(o, "(make %s.result ok (%s.finish d (. %s.st d s))))))%s\n", M, M, M, vc ? ")" : "");
+}
+/* (codec S): a stable, versioned encoding of a sum whose variant fields are int or bytes (docs/tables.md, Codecs), for
+ * values that outlive the program that wrote them: queued jobs (lib/jobs.pure), a sum kept in a bytes column.
+ *   (S.kind v)       the variant's id: 48 bits of BLAKE3 over the sum's name, the variant's name and its fields' names
+ *                    and types.  Not its position, so reordering variants changes nothing stored, and changing a
+ *                    variant's fields gives it a new id: an old value then decodes as unknown, never as the wrong thing.
+ *   (S.args v)       the fields: a header of 8 bytes per field (an int, or a bytes field's length), then the contents
+ *   (S.dec kind a)   S.decoded = (ok (v S)) or (unknown): unknown unless kind is a variant's and a decodes exactly
+ *   (S.enc v), (S.of b)   kind and args in one bytes value, and back */
+static u64 codec_kinds[1024]; static int codec_kind_sym[1024], ncodec_kinds;
+static void cd_enc(Buf *o, int nf, const int *ty) { /* x0..x(nf-1) -> bytes: header (ints; each bytes field's end offset), contents */
+    int parts = nf; for (int i = 0; i < nf; i++) parts += ty[i] == T_BYTES; if (!parts) { bput(o, "\"\"", 2); return; }
+    tb_cats(o, parts); int k = 0;
+    for (int i = 0; i < nf; i++) { if (ty[i] == T_INT) bprintf(o, "(table.be64 x%d)", i);
+        else { int nb = 0; for (int j = 0; j <= i; j++) nb += ty[j] == T_BYTES; bprintf(o, "(table.be64 "); for (int j = 0; j < nb; j++) bprintf(o, "(+ "); bprintf(o, "%d", 8 * nf);
+            for (int j = 0; j <= i; j++) if (ty[j] == T_BYTES) bprintf(o, " (len x%d))", j); bprintf(o, ")"); }
+        if (k++) bput(o, ")", 1); }
+    for (int i = 0; i < nf; i++) if (ty[i] == T_BYTES) { bprintf(o, "x%d", i); if (k++) bput(o, ")", 1); }
+}
+static int nf_or_one(int n) { return n ? n : 1; }
+static void codec_expand(SX *f, Buf *o) {
+    if (f->n != 2 || f->kid[1]->k != 1) die("(codec S) with S a sum declared before it");
+    int ss = f->kid[1]->sym; Def *S = defs[ss]; const char *N = sym_name[ss];
+    if (!S || S->kind != D_REC || !S->nv) die("codec %s: declare the sum before (codec %s)", N, N);
+    u64 kind[256]; if (S->nv > 256) die("codec %s: at most 256 variants", N);
+    for (int v = 0; v < S->nv; v++) { if (S->vnf[v] > 30) die("codec %s: at most 30 fields per variant", N);
+        Buf l = { 0 }; bprintf(&l, "pure-codec-1 %s %s", N, sym_name[S->vname[v]]);
+        for (int i = 0; i < S->vnf[v]; i++) { int ty = S->vfty[v][i]; if (ty != T_INT && ty != T_BYTES) die("codec %s: variant %s: only int and bytes fields", N, sym_name[S->vname[v]]); bprintf(&l, " %s %d", sym_name[S->vfname[v][i]], ty); }
+        H h = hbytes(l.p, l.n); free(l.p); kind[v] = (h.a & 0xffffffffffffULL) | 1ULL << 47; /* 48 bits, never small: hand-numbered kinds stay apart */
+        for (int i = 0; i < ncodec_kinds; i++) if (codec_kinds[i] == kind[v]) die("codec %s: variant %s's id collides with one of %s (rename a variant)", N, sym_name[S->vname[v]], sym_name[codec_kind_sym[i]]);
+        if (ncodec_kinds == 1024) die("too many codec variants"); codec_kinds[ncodec_kinds] = kind[v]; codec_kind_sym[ncodec_kinds++] = ss; }
+    #define ARMS(fmt_each) for (int v = 0; v < S->nv; v++) { bprintf(o, " (%s (", sym_name[S->vname[v]]); for (int i = 0; i < S->vnf[v]; i++) bprintf(o, i ? " x%d" : "x%d", i); bprintf(o, ") "); fmt_each; bprintf(o, ")"); }
+    bprintf(o, "(sum %s.decoded (ok (v %s)) (unknown))\n", N, N);
+    bprintf(o, "(def %s.kind ((v %s)) (case %s v", N, N, N); ARMS(bprintf(o, "%llu", (unsigned long long)kind[v])); bprintf(o, "))\n");
+    for (int v = 0; v < S->nv; v++) { bprintf(o, "(def %s.%s.args (", N, sym_name[S->vname[v]]); for (int i = 0; i < S->vnf[v]; i++) bprintf(o, S->vfty[v][i] == T_INT ? "%sx%d" : "%s(x%d bytes)", i ? " " : "", i);
+        bprintf(o, ") bytes "); cd_enc(o, S->vnf[v], S->vfty[v]); bprintf(o, ")\n"); }
+    bprintf(o, "(def %s.args ((v %s)) bytes (case %s v", N, N, N); ARMS(bprintf(o, "(%s.%s.args", N, sym_name[S->vname[v]]); for (int i = 0; i < S->vnf[v]; i++) bprintf(o, " x%d", i); bprintf(o, ")")); bprintf(o, "))\n");
+    /* decoding one variant: fields at offsets from the header; exact: lengths in [0, 2^32] summing, with it, to len a */
+    for (int v = 0; v < S->nv; v++) { int nf = S->vnf[v], *ty = S->vfty[v], nb = 0; for (int i = 0; i < nf; i++) nb += ty[i] == T_BYTES;
+        const char *V = sym_name[S->vname[v]];
+        /* bytes fields' end offsets, from the header: nondecreasing from its end, the last one the value's length */
+        bprintf(o, "(def %s.%s.fits ((a bytes)) ", N, V); for (int i = 0; i < nb; i++) bprintf(o, "(and ");
+        { char prev[32]; snprintf(prev, sizeof prev, "%d", 8 * nf); int last = -1;
+          for (int i = 0; i < nf; i++) if (ty[i] == T_BYTES) last = i;
+          if (last < 0) bprintf(o, "(== (len a) %d)", 8 * nf); else bprintf(o, "(== (len a) (table.at64 a %d))", 8 * last);
+          for (int i = 0; i < nf; i++) if (ty[i] == T_BYTES) { bprintf(o, " (<= %s (table.at64 a %d)))", prev, 8 * i); snprintf(prev, sizeof prev, "(table.at64 a %d)", 8 * i); } }
+        bprintf(o, ")\n");
+        bprintf(o, "(def %s.%s.dec ((a bytes)) %s (make %s %s", N, V, N, N, V);
+        { char prev[32]; snprintf(prev, sizeof prev, "%d", 8 * nf);
+          for (int i = 0; i < nf; i++) { if (ty[i] == T_INT) { bprintf(o, " (table.at64 a %d)", 8 * i); continue; }
+              bprintf(o, " (table.slice a %s (table.at64 a %d))", prev, 8 * i); snprintf(prev, sizeof prev, "(table.at64 a %d)", 8 * i); } }
+        bprintf(o, "))\n"); }
+    bprintf(o, "(def %s.dec (kind (a bytes)) %s.decoded ", N, N);
+    for (int v = 0; v < S->nv; v++) { const char *V = sym_name[S->vname[v]]; bprintf(o, "(if (and (== kind %llu) (%s.%s.fits a)) (make %s.decoded ok (%s.%s.dec a)) ", (unsigned long long)kind[v], N, V, N, N, V); }
+    bprintf(o, "(make %s.decoded unknown)", N); for (int v = 0; v < S->nv; v++) bput(o, ")", 1); bprintf(o, ")\n");
+    bprintf(o, "(def %s.enc ((v %s)) bytes (table.cat (table.be64 (%s.kind v)) (%s.args v)))\n", N, N, N, N);
+    bprintf(o, "(def %s.of ((b bytes)) %s.decoded (if (< (len b) 8) (make %s.decoded unknown) (%s.dec (table.at64 b 0) (table.slice b 8 (len b)))))\n", N, N, N, N);
+    /* claims: every value decodes back to itself, field by field.  A bytes field after the first sits at an offset
+     * decoded from the header, and the exact-length check sums them: with two or more bytes fields in a variant, those
+     * fields' claims are bounded- (Z3 proves them for lengths up to 8 in about 11 s; full with function summaries) */
+    for (int v = 0; v < S->nv; v++) for (int fi = nf_or_one(S->vnf[v]) - 1, k0 = 0; k0 <= fi; k0++) { int nf = S->vnf[v], *ty = S->vfty[v];
+        const char *V = sym_name[S->vname[v]]; int nball = 0; for (int i = 0; i < nf; i++) nball += ty[i] == T_BYTES; int bounded = nf && ty[k0] == T_BYTES && nball > 1;
+        if (nf > 5 || nball > 2) break; /* a claim takes at most 6 parameters (the fields and i); past two bytes fields Z3 answers
+                                           unknown even bounded, so those variants are left to tests until function summaries */
+        if (nf) bprintf(o, "(prove %s%s.roundtrip-%s-%s (", bounded ? "bounded-" : "", N, V, sym_name[S->vfname[v][k0]]); else bprintf(o, "(prove %s.roundtrip-%s (", N, V);
+        for (int i = 0; i < nf; i++) bprintf(o, ty[i] == T_INT ? "x%d " : "(x%d bytes) ", i); bprintf(o, "i) ");
+        bprintf(o, "(case %s.decoded (%s.dec %llu (%s.%s.args", N, N, (unsigned long long)kind[v], N, V); for (int i = 0; i < nf; i++) bprintf(o, " x%d", i); bprintf(o, ")) (unknown () 0) (ok (w) (case %s w", N);
+        for (int z = 0; z < S->nv; z++) { bprintf(o, " (%s (", sym_name[S->vname[z]]); for (int i = 0; i < S->vnf[z]; i++) bprintf(o, i ? " y%d" : "y%d", i); bprintf(o, ") ");
+            if (z != v) { bprintf(o, "0)"); continue; }
+            if (!nf) bprintf(o, "1"); else if (ty[k0] == T_INT) bprintf(o, "(== y%d x%d)", k0, k0); else bprintf(o, "(and (== (len y%d) (len x%d)) (== (bget y%d i 0) (bget x%d i 0)))", k0, k0, k0, k0);
+            bprintf(o, ")"); }
+        bprintf(o, "))))\n"); }
+    /* S.args v is S.V.args of v's fields, and S.kind v is V's id, by their definitions: so these give every value's roundtrip */
+    #undef ARMS
+}
+/* (cached NAME F): NAME is F, cached by `pure serve` on the bytes of its arguments (src/memo.c, docs/caching.md).
+ * F takes up to 6 int and bytes parameters, never a db, so its result is a function of those bytes alone, and
+ * returns int, bytes or a record of int and bytes fields. */
+#define MEMO_MAX 64
+static int memo_n, memo_sym[MEMO_MAX]; static u8 memo_mark[MAXSYM];
+static int memo_rec_ok(int t) { if (tkind[t] != 3) return 0; Def *r = defs[telem[t]]; if (!r || r->kind != D_REC || r->nv) return 0; for (int i = 0; i < r->nf; i++) if (r->fty[i] != T_INT && r->fty[i] != T_BYTES) return 0; return 1; }
+static void cached_expand(SX *f, Buf *o) {
+    if (f->n != 3 || f->kid[1]->k != 1 || f->kid[2]->k != 1) die("(cached NAME F) with F defined before it");
+    int ns = f->kid[1]->sym; const char *N = sym_name[ns]; Def *F = defs[f->kid[2]->sym];
+    if (!F || F->kind != D_FN || F->native) die("cached %s: define %s before (cached %s %s)", N, sym_name[f->kid[2]->sym], N, sym_name[f->kid[2]->sym]);
+    for (int i = 0; i < F->np; i++) if (F->pty[i] != T_INT && F->pty[i] != T_BYTES) die("cached %s: %s's parameters must be int or bytes (no db: a cached result depends only on its arguments)", N, sym_name[F->sym]);
+    if (F->rty != T_INT && F->rty != T_BYTES && !memo_rec_ok(F->rty)) die("cached %s: %s must return int, bytes or a record of int and bytes fields", N, sym_name[F->sym]);
+    if (memo_n == MEMO_MAX) die("at most %d cached functions", MEMO_MAX);
+    memo_sym[memo_n++] = ns; memo_mark[ns] = 1;
+    bprintf(o, "(def %s (", N); for (int i = 0; i < F->np; i++) bprintf(o, F->pty[i] == T_INT ? "%sp%d" : "%s(p%d bytes)", i ? " " : "", i);
+    bprintf(o, ") %s (%s", F->rty == T_INT ? "int" : F->rty == T_BYTES ? "bytes" : sym_name[telem[F->rty]], sym_name[F->sym]);
+    for (int i = 0; i < F->np; i++) bprintf(o, " p%d", i); bprintf(o, "))\n");
 }
 static int expand_form(SX *f, Buf *o) {
     if (f->k != 2 || f->n < 1 || f->kid[0]->k != 1) return 0; const char *h = sym_name[f->kid[0]->sym];
     if (!strcmp(h, "table")) { table_expand(f, o); return 1; }
     if (!strcmp(h, "migration")) { migration_expand(f, o); return 1; }
+    if (!strcmp(h, "codec")) { codec_expand(f, o); return 1; }
+    if (!strcmp(h, "cached")) { cached_expand(f, o); return 1; }
     return 0;
 }
