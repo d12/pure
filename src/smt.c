@@ -23,12 +23,18 @@ static void smt_sort(Buf *b, int t);
 static void elem_sort(Buf *b, int t) { if (t == T_BYTES) bput(b, "(_ BitVec 8)", 12); else smt_sort(b, telem[t]); }
 static void smt_dflt(Buf *b, int t) {
     if (tkind[t] == 0) { bput(b, ZERO, strlen(ZERO)); return; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; if (!r->vnf[0]) { bprintf(b, "mkT%d_0", t); return; } /* nullary constructors are bare */
+        bprintf(b, "(mkT%d_0", t); for (int i = 0; i < r->vnf[0]; i++) { bput(b, " ", 1); smt_dflt(b, r->vfty[0][i]); } bput(b, ")", 1); return; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(b, "(mkT%d", t); for (int i = 0; i < r->nf; i++) { bput(b, " ", 1); smt_dflt(b, r->fty[i]); } bput(b, ")", 1); return; }
     bprintf(b, "(mkT%d %s ((as const (Array (_ BitVec 64) ", t, ZERO); elem_sort(b, t); bput(b, ")) ", 3);
     if (t == T_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[t]); bput(b, "))", 2);
 }
 static void smt_sort(Buf *b, int t) {
     if (tkind[t] == 0) { bput(b, "(_ BitVec 64)", 13); return; }
+    if (!sort_declared[t] && tkind[t] == 3 && defs[telem[t]]->nv) { /* a sum: one constructor per variant */
+        Def *r = defs[telem[t]]; Buf d = { 0 }; bprintf(&d, "(declare-datatypes ((T%d 0)) ((", t);
+        for (int v = 0; v < r->nv; v++) { bprintf(&d, " (mkT%d_%d", t, v); for (int i = 0; i < r->vnf[v]; i++) { bprintf(&d, " (fT%d_%d_%d ", t, v, i); smt_sort(&d, r->vfty[v][i]); bput(&d, ")", 1); } bput(&d, ")", 1); }
+        bput(&d, ")))\n", 5); bput(&d, "", 1); sort_declared[t] = 1; fputs(d.p, z3in); free(d.p); }
     if (!sort_declared[t] && tkind[t] == 3) { /* a record: a datatype with one constructor; records are acyclic */
         Def *r = defs[telem[t]]; Buf d = { 0 }; bprintf(&d, "(declare-datatypes ((T%d 0)) (((mkT%d", t, t);
         for (int i = 0; i < r->nf; i++) { bprintf(&d, " (fT%d_%d ", t, i); smt_sort(&d, r->fty[i]); bput(&d, ")", 1); }
@@ -154,9 +160,18 @@ static int smt(Buf *b, Node *e) {
         for (i64 i = 0; i < e->v; i++) { Buf s1 = { 0 }; bprintf(&s1, "(store %.*s #x%016llx #x%02x)", (int)s0.n, s0.p, (unsigned long long)i, e->str[i]); free(s0.p); s0 = s1; }
         Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p);
         bprintf(b, "(mkT%d #x%016llx %.*s)", T_BYTES, (unsigned long long)e->v, (int)s0.n, s0.p); free(s0.p); return 1; }
-    case K_NEW: { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); bprintf(b, "(mkT%d", e->ty);
+    case K_NEW: if (e->op == 1) { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); if (e->n == 1) { bprintf(b, "mkT%d_%d", e->ty, (int)e->kid[0]->v); return 1; }
+            bprintf(b, "(mkT%d_%d", e->ty, (int)e->kid[0]->v);
+            for (int i = 1; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
+    { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); bprintf(b, "(mkT%d", e->ty);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
-    case K_FIELD: bprintf(b, "(fT%d_%d ", e->kid[0]->ty, e->ix); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
+    case K_FIELD: if (e->op == 1) { int t = e->kid[0]->ty, nv = defs[telem[t]]->nv, x = smt_tmp++; /* the tag as a number */
+            bprintf(b, "(let ((s%d ", x); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3);
+            for (int v = 0; v < nv - 1; v++) bprintf(b, "(ite ((_ is mkT%d_%d) s%d) #x%016llx ", t, v, x, (unsigned long long)v);
+            bprintf(b, "#x%016llx", (unsigned long long)(nv - 1)); for (int v = 0; v < nv; v++) bput(b, ")", 1); return 1; }
+        if (e->op == 2) { int t = e->kid[0]->ty, v = -1; Def *r = defs[telem[t]]; for (int j = 0; j < r->nv; j++) if (r->vname[j] == (int)e->v) v = j;
+            bprintf(b, "(fT%d_%d_%d ", t, v, e->aux); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1; }
+        bprintf(b, "(fT%d_%d ", e->kid[0]->ty, e->ix); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
     case K_LEN: bprintf(b, "(lenT%d ", e->kid[0]->ty); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
     case K_GET: case K_BGET: { int t = smt_tmp++, at = e->kid[0]->ty;
         bprintf(b, "(let ((g%d ", t); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (i%d ", t); if (!smt(b, e->kid[1])) return 0;
@@ -270,6 +285,12 @@ static void z3_model(char *out, int cap) { /* reads one balanced s-expression */
 static Buf cex_vars; static u64 smt_maxlen = 1ULL << 32; /* bounded mode lowers it */
 static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
     if (tkind[t] == 0) { bprintf(decl, "(declare-const %s (_ BitVec 64))\n", path); bprintf(val, "%s", path); bprintf(&cex_vars, " %s", path); return 1; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; /* a free tag in [0, nv) picks the variant */
+        bprintf(decl, "(declare-const %s_t (_ BitVec 64))\n(assert (bvult %s_t #x%016llx))\n", path, path, (unsigned long long)r->nv); bprintf(&cex_vars, " %s_t", path);
+        for (int v = 0; v < r->nv; v++) { if (v < r->nv - 1) bprintf(val, "(ite (= %s_t #x%016llx) ", path, (unsigned long long)v); bprintf(val, r->vnf[v] ? "(mkT%d_%d" : "mkT%d_%d", t, v);
+            for (int i = 0; i < r->vnf[v]; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_v%d_%d", path, v, i); bput(val, " ", 1); if (!smt_canon(decl, val, r->vfty[v][i], sub)) return 0; }
+            if (r->vnf[v]) bput(val, ")", 1); if (v < r->nv - 1) bput(val, " ", 1); }
+        for (int v = 0; v < r->nv - 1; v++) bput(val, ")", 1); return 1; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(val, "(mkT%d", t);
         for (int f = 0; f < r->nf; f++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, f); bput(val, " ", 1); if (!smt_canon(decl, val, r->fty[f], sub)) return 0; }
         bput(val, ")", 1); return 1; }
@@ -337,6 +358,10 @@ static MX *model_of(const char *var) { /* (get-value (var)) -> its term */
 }
 static int build_val(int t, const char *path, i64 *out) {
     if (tkind[t] == 0) { MX *m = model_of(path); u64 v; if (!m || !mx_bv(m, &v)) return 0; *out = (i64)v; return 1; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; char sub[256]; snprintf(sub, sizeof sub, "%s_t", path);
+        MX *m = model_of(sub); u64 v; if (!m || !mx_bv(m, &v) || v >= (u64)r->nv) return 0; i64 f[257]; f[0] = v;
+        for (int i = 0; i < r->vnf[v]; i++) { snprintf(sub, sizeof sub, "%s_v%d_%d", path, (int)v, i); if (!build_val(r->vfty[v][i], sub, &f[1 + i])) return 0; }
+        u64 *c = arena_ctl; i64 p = c[0]; int n = 1 + r->vnf[v]; c[0] += 8 + 8 * n; *(i64 *)p = n; memcpy((i64 *)p + 1, f, 8 * n); *out = p; return 1; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; i64 f[256];
         for (int i = 0; i < r->nf; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, i); if (!build_val(r->fty[i], sub, &f[i])) return 0; }
         u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * r->nf; *(i64 *)p = r->nf; memcpy((i64 *)p + 1, f, 8 * r->nf); *out = p; return 1; }

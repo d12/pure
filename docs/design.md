@@ -12,6 +12,7 @@ Where things now live:
 | `examples/basics.pure` | Example program with tests and proofs |
 | `examples/data.pure` | Arrays, bytes (strings) and proofs over them |
 | `examples/records.pure` | Records (an order/line-item model) and proofs over them |
+| `examples/sums.pure` | Sum types (shapes, an option, a parse result) and proofs over them |
 | `research/python-prototype/` | The earlier Python prototype and its experiments (selection versus ground truth, refactors, Z3 equivalence, Python tracing demo), plus `postgres/`, the Postgres hermeticity experiments |
 | `research/reports/Precise test selection viability.md` | Report 1: literature, industry practice, the Crux test setup |
 | `research/reports/Exact test selection system design.md` | Report 2: hermetic databases, exact tracing, Python prototype results |
@@ -67,9 +68,10 @@ The surface syntax is an interchange format for agents. The canonical program is
 ```
 (def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
 (rec R (field T) ...)       record type: a fixed-layout immutable block; records may nest but not cycle
+(sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
-T: int | bytes | (arr T) | R
+T: int | bytes | (arr T) | R | S
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0
@@ -80,6 +82,8 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (bget s i d)      byte i of bytes, zero-extended, or d if out of range
       (new R v...)      build a record
       (. R field e)     read a field (R is named so the offset depends on this body and R only)
+      (make S variant v...)                 build a variant
+      (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
 prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
@@ -103,6 +107,8 @@ strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 **Every counterexample is confirmed on the machine.** The model is read back (a small parser for Z3's `as const`/`store`/`ite`/`let`/`lambda` array terms), the parameters are built in the arena exactly as the encoding describes them, and the claim's own compiled code is run on them. `REFUTED` is reported only when the real code returns 0. A model the code does not refute is `unknown` if it may rest on an oracle, and `MISMATCH` (an encoding bug, never a verdict) if no loop was abstracted. This also cross-checks the SMT encoding against both code generators on every refutation.
 
 **Cached code is keyed by the compiler too.** `code_key` includes `PURE_BUILD_ID`, a checksum of the compiler sources set by the Makefile, so a pack written by one compiler is never executed by another whose code generator differs.
+
+**Sum types are records with a tag.** A sum is a `[n][tag][fields]` block and a dependency of its users exactly like a record (same `D_REC` kind, same trace marks, code keys and re-checks). `case` desugars at conversion into a `let` and a chain of tag tests whose tag constants and field offsets the type check fills in from the sum's definition, so the code generator needed no new node kinds. The type check rejects a `case` that misses or repeats a variant; since an edit that adds a variant re-checks every user, it is rejected while any `case` is incomplete. In SMT a sum is a datatype with one constructor per variant; a `prove` parameter of a sum type is a free tag in `[0, nv)` choosing among canonically built variants. `examples/sums.edits` reorders variants (all tags change, 3 of 7 tests rerun), and drops or adds a variant (rejected, store unchanged).
 
 **Proofs cover data.** A block type `T` is an SMT datatype `(mkT len data)` with an `(Array (_ BitVec 64) E)` data field. Constructors are Z3 lambdas that put the default element outside `[0, len)`, so values are canonical and SMT equality is observable equality. A block parameter of a `prove` is built the same way from a free length in `[0, 2^32]` and a free array, and a record parameter from its fields, recursively. Arrays of blocks or records as parameters (`(arr (arr int))`, `(arr item)`) are outside the fragment for now, since every element would need to be canonical. Constructors with symbolic lengths are fine. In `examples/data.pure`, `cat-len`, `cat-right`, `upper-len` and `upper-idempotent` are proved for strings of every length in 1 to 94 ms each, and the first draft of `cat-right` was refuted with a real counterexample (a negative index).
 
@@ -133,6 +139,7 @@ From the native prototype, on this session's Xeon VM unless noted:
 - `basics.pure`: 7 of 7 tests pass on x86-64, and on ARM64 under qemu.
 - `data.pure`: 10 of 10 tests pass on x86-64 and on ARM64 under qemu; 24 definitions compile in 0.19 ms (3,880 bytes x86-64, 4,744 bytes ARM64). Proofs: 6 proved, `wrong-upper-first` refuted with `s = "pp"`.
 - Loop proofs (`data.pure`, Z3 5.5): with invariant inference `count-le-len` (0.4–0.6 s) and `sum-bytes-le-255-len` (0.5 s) are proved for every length. Before inference, `count-le-len` was only bounded in 314 ms; `bounded-upper-has-no-lower-a` 66 ms, `bounded-eq-refl` 4 ms; `wrong-upper-identity`, `wrong-few-x` (a string with 3+ `x`) and `wrong-sum-nonneg` refuted in 7–45 ms, each confirmed by running the compiled claim.
+- `sums.pure`: 7 of 7 tests on x86-64 and ARM64 (qemu). Proofs: `or-else-some` 1 ms, `scale-zero` 107 ms, `perimeter-doubles` 235 ms, `index-in-range` (a `while` search, every length) 0.3–0.5 s; `wrong-scale-keeps-perimeter` refuted and confirmed in 77 ms. Non-linear claims (`area (scale s 1) = area s`, three multiplications) still time out in Z3.
 - `records.pure`: 5 of 5 tests on x86-64 and ARM64 (qemu). Proofs: `swap-twice` 10 ms, `line-total-no-qty` 2 ms, `rename-keeps-total` 0.3 ms, `manhattan-symmetric` 0.8 s; `wrong-discount-unbounded` refuted in 34 ms. Non-linear claims are where Z3 struggles: `(* s c) / 100 <= s` for `0 <= s <= 10^6` took 8.9 s, so it is left out of the example; it is a good benchmark for the in-tree solver.
 - Bytes throughput: build a 100 MB string, upper-case it, count one byte (`(count-byte (upper (bytes n i (+ 97 (% i 26)))) 65)`, n = 10^8): Pure 534 ms; the same loops in C take 513 ms at -O0 and 258 ms at -O2 (`gcc`, wall time including page faults). Pure is at C -O0 here; the gap to -O2 is per-element bounds checks, the `%` branch pair and no vectorisation.
   - 19 definitions compile in 0.11 ms (1,195 bytes of x86-64 code; 1,764 bytes on ARM64).
@@ -250,7 +257,7 @@ Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the se
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
 5. **macOS JIT support**: written (`MAP_JIT`, write-protect toggling, `sys_icache_invalidate`, high table addresses); needs a real build and test run on the M2.
 6. **Data types beyond i64:**
-   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Next: sum types/options, a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
+   - arrays, bytes/strings, records and the per-call arena: done (`examples/data.pure`, `examples/records.pure`). Sum types: done (`examples/sums.pure`). Next: a standard library of string and array functions written in Pure, richer loop invariants (element-wise templates such as "every element read so far satisfies P", relational ones between two loops for equivalence proofs, and caching inferred invariants by Merkle hash), so more `bounded-*` claims become full proofs, in-place update when an accumulator block is uniquely owned (to make array-building folds O(n)), and arena support in `pure build`;
    - the database as a persistent value (`Db -> Db` transactions), with per-test read sets as in the Python prototype and the Postgres experiments.
 7. **An own solver** to drop the Z3 dependency: bit-blasting plus CDCL, with cheap normalisation and e-graph rewrites tried first.
 8. **The web layer:** handlers as `(db, request, clock) -> (db', response)`. Integration and browser tests then become sequences of pure requests, selected by the same trace rule.
