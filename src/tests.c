@@ -13,7 +13,7 @@ static int trace_has(Test *t, int s) { int lo = 0, hi = t->ntrace - 1; while (lo
 typedef i64 (*fn0)(void);
 static i64 run_test(int ti) {
     Test *t = &tests[ti]; Def *d = defs[t->sym];
-    volatile u8 *tr = (u8 *)TRACE; memset((void *)tr, 0, nsym);
+    volatile u8 *tr = (u8 *)TRACE; memset((void *)tr, 0, nsym); arena_reset();
     i64 r = ((fn0)d->code[1])();
     free(t->trace); free(t->trace_sh); int n = 0;
     const u64 *w = (const u64 *)TRACE; int nw = (nsym + 7) / 8; trace_bytes_scanned += nw * 8;

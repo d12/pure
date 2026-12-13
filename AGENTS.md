@@ -39,7 +39,8 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/pure.c` | Entry point of the native compiler/runtime in C. A unity build: it `#include`s the section files below in order, so there is one translation unit. |
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
 | `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
-| `src/ast.c` | AST, definitions, conversion from s-expressions, Merkle hashing. |
+| `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
+| `src/types.c` | Local type check (int, bytes, (arr T)); never consulted by codegen. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |

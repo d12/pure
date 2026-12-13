@@ -39,6 +39,20 @@ static void *install(const u8 *code, int len) {
     __builtin___clear_cache((char *)p, (char *)p + len); return p;
 }
 #endif
+/* The arena: every top-level call (a test, a run, later a request) starts from
+ * an empty arena and nothing outlives the call except its result, so no GC is
+ * needed.  Exhaustion is a resource trap, like a stack overflow: it is not a
+ * value, and proofs are about executions that do not trap. */
+static u64 *arena_ctl; static u8 *arena_base; static size_t arena_size = 1UL << 34;
+static void on_trap(int sig) { (void)sig; static const char m[] = "pure: arena exhausted or array longer than 2^32 (resource trap)\n"; if (write(2, m, sizeof m - 1)) {} _exit(3); }
+static void arena_init(void) {
+    arena_ctl = mmap((void *)ARENA, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (arena_ctl == MAP_FAILED) die("mmap arena control");
+    for (; arena_size >= 1UL << 24; arena_size >>= 1) { arena_base = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (arena_base != MAP_FAILED) break; }
+    if (arena_base == MAP_FAILED) die("mmap arena");
+    arena_ctl[1] = (u64)arena_base + arena_size; signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);
+}
+static void arena_reset(void) { arena_ctl[0] = (u64)arena_base; }
 static u64 *slots[2];
 static int compile_def(Def *d, int trc) {
     H k = code_key(d, HOST, trc); CEnt *c = cache_find(k, 0);
@@ -52,11 +66,13 @@ static void runtime_init(void) {
         if (p != (void *)(t ? SLOTS_T : SLOTS_P)) die("mmap slots"); slots[t] = p;
     }
     if (mmap((void *)TRACE, MAXSYM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)TRACE) die("mmap trace");
+    arena_init();
 }
 static void sym_init(void) {
     for (int p = 0; p < NPRIM; p++) prim_sym[p] = intern(prim_names[p], strlen(prim_names[p]));
 #define I(v, s) v = intern(s, strlen(s))
     I(S_def, "def"); I(S_test, "test"); I(S_prove, "prove"); I(S_if, "if"); I(S_let, "let"); I(S_for, "for"); I(S_while, "while"); I(S_and, "and"); I(S_or, "or");
+    I(S_int, "int"); I(S_bytes, "bytes"); I(S_arr, "arr"); I(S_len, "len"); I(S_get, "get"); I(S_bget, "bget");
 #undef I
 }
 
