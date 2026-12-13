@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE [--reads] | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE [--reads] | pure prove FILE | pure disasm FILE FN | pure build FILE FN -o OUT | pure session FILE EDITS [--no-check] [--no-prove] | pure serve FILE HANDLER [--port N] [--workers N]\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
     pack_open(); sym_init(); runtime_init(); db_init();
@@ -36,6 +36,10 @@ int main(int argc, char **argv) {
         for (int arch = 0; arch < 2; arch++) { char path[64]; snprintf(path, sizeof path, "/tmp/pure_%s.bin", arch ? "a64" : "x64");
             int len = codegen(d, arch, 0); FILE *f = fopen(path, "wb"); fwrite(cb, 1, len, f); fclose(f);
             printf("== %s, %d bytes: %s\n", arch ? "arm64" : "x86-64", len, path); }
+    } else if (!strcmp(argv[1], "serve")) {
+        if (argc < 4) usage(); int port = 8080, workers = 1;
+        for (int i = 4; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]); else if (!strcmp(argv[i], "--workers")) workers = atoi(argv[i + 1]); else usage(); }
+        return serve(argv[3], port, workers < 1 ? 1 : workers);
     } else if (!strcmp(argv[1], "build")) {
         if (argc < 6 || strcmp(argv[4], "-o")) usage();
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);

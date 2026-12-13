@@ -24,6 +24,8 @@ static void elem_sort(Buf *b, int t) { if (t == T_BYTES) bput(b, "(_ BitVec 8)",
 static void smt_dflt(Buf *b, int t) {
     if (tkind[t] == 4) { db_smt_dflt(b); return; }
     if (tkind[t] == 0) { bput(b, ZERO, strlen(ZERO)); return; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; if (!r->vnf[0]) { bprintf(b, "mkT%d_0", t); return; } /* nullary constructors are bare */
+        bprintf(b, "(mkT%d_0", t); for (int i = 0; i < r->vnf[0]; i++) { bput(b, " ", 1); smt_dflt(b, r->vfty[0][i]); } bput(b, ")", 1); return; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(b, "(mkT%d", t); for (int i = 0; i < r->nf; i++) { bput(b, " ", 1); smt_dflt(b, r->fty[i]); } bput(b, ")", 1); return; }
     bprintf(b, "(mkT%d %s ((as const (Array (_ BitVec 64) ", t, ZERO); elem_sort(b, t); bput(b, ")) ", 3);
     if (t == T_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[t]); bput(b, "))", 2);
@@ -31,6 +33,10 @@ static void smt_dflt(Buf *b, int t) {
 static void smt_sort(Buf *b, int t) {
     if (tkind[t] == 4) { db_smt_sort(b); return; }
     if (tkind[t] == 0) { bput(b, "(_ BitVec 64)", 13); return; }
+    if (!sort_declared[t] && tkind[t] == 3 && defs[telem[t]]->nv) { /* a sum: one constructor per variant */
+        Def *r = defs[telem[t]]; Buf d = { 0 }; bprintf(&d, "(declare-datatypes ((T%d 0)) ((", t);
+        for (int v = 0; v < r->nv; v++) { bprintf(&d, " (mkT%d_%d", t, v); for (int i = 0; i < r->vnf[v]; i++) { bprintf(&d, " (fT%d_%d_%d ", t, v, i); smt_sort(&d, r->vfty[v][i]); bput(&d, ")", 1); } bput(&d, ")", 1); }
+        bput(&d, ")))\n", 5); bput(&d, "", 1); sort_declared[t] = 1; fputs(d.p, z3in); free(d.p); }
     if (!sort_declared[t] && tkind[t] == 3) { /* a record: a datatype with one constructor; records are acyclic */
         Def *r = defs[telem[t]]; Buf d = { 0 }; bprintf(&d, "(declare-datatypes ((T%d 0)) (((mkT%d", t, t);
         for (int i = 0; i < r->nf; i++) { bprintf(&d, " (fT%d_%d ", t, i); smt_sort(&d, r->fty[i]); bput(&d, ")", 1); }
@@ -50,18 +56,103 @@ static int smt(Buf *b, Node *e);
  * input at any length.  "sat" may rest on an oracle value no execution produces; prove() settles it
  * by running the machine code.  Inside a lambda (an arr/bytes element) one value would stand for
  * every element, which is not sound, so loops there stay outside the fragment. */
+static const char *z3_check(const char *query);
+/* Invariant inference for an abstracted int loop (Houdini over a few interval templates).  Each
+ * template bounds the accumulator A at counter I, with E = I - lo the iterations done:
+ *   0: A >= init   1: A <= init   2: A >= 0   3: A <= init + E   4: A >= init - E   5: A <= 1
+ *   6: A <= init + 255 E
+ * each only while E <= 2^55, so no bound can wrap (a length is at most 2^32).
+ * A template survives if it holds at I = lo, A = init, and every step from a state satisfying all
+ * survivors preserves it, with every variable the loop reads left free (so it holds for whatever
+ * values they really have).  The survivors bound the oracle at the exit, which turns claims such
+ * as "a count never exceeds the length" into proofs for every length. */
+#define NTPL 7
+static void tpl(Buf *b, int k, const char *I, const char *A, const char *ini, const char *lo) {
+    char E[512]; snprintf(E, sizeof E, "(bvsub %s %s)", I, lo);
+    bprintf(b, "(or (bvsgt %s #x0080000000000000) ", E); /* every template is vacuous past 2^55 steps, where the bounds could wrap */
+    switch (k) {
+    case 0: bprintf(b, "(bvsge %s %s)", A, ini); break;
+    case 1: bprintf(b, "(bvsle %s %s)", A, ini); break;
+    case 2: bprintf(b, "(bvsge %s %s)", A, ZERO); break;
+    case 3: bprintf(b, "(bvsle %s (bvadd %s %s))", A, ini, E); break;
+    case 4: bprintf(b, "(bvsge %s (bvsub %s %s))", A, ini, E); break;
+    case 5: bprintf(b, "(bvsle %s %s)", A, ONE); break;
+    case 6: bprintf(b, "(bvsle %s (bvadd %s (bvmul #x00000000000000ff %s)))", A, ini, E); break;
+    }
+    bput(b, ")", 1);
+}
+static void free_locals(Node *e, u8 *seen) { if (!e) return; if (e->k == K_LOC) seen[e->a] = 1; for (int i = 0; i < e->n; i++) free_locals(e->kid[i], seen); }
+static int smt_invariants(Node *e) { /* bit k set: template k is an inductive invariant */
+    int acc = (int)e->v, iv = e->a; Def *d = smt_cur; if (d->lty[acc] != T_INT) return 0;
+    int nor0 = smt_nor; Buf lo = { 0 }, ini = { 0 }, cond = { 0 }, body = { 0 };
+    int ok = smt(&lo, e->kid[0]) && smt(&ini, e->kid[2]) && (!e->kid[3] || smt(&cond, e->kid[3])) && smt(&body, e->kid[4]);
+    if (!ok || smt_nor != nor0) { smt_nor = nor0; free(lo.p); free(ini.p); free(cond.p); free(body.p); return 0; } /* nested abstraction: no inference */
+    u8 *seen = xcalloc(d->nloc + 1, 1); seen[acc] = seen[iv] = 1; for (int i = 0; i < 5; i++) if (i != 1) free_locals(e->kid[i], seen);
+    Buf pre = { 0 }; bput(&pre, "(push)\n", 7);
+    for (int i = 0; i < d->nloc; i++) if (seen[i]) { bprintf(&pre, "(declare-const l%d ", i); smt_sort(&pre, d->lty[i]); bput(&pre, ")\n", 2); }
+    bprintf(&pre, "(declare-const hiq (_ BitVec 64))\n(define-fun loq () (_ BitVec 64) %.*s)\n(define-fun iniq () (_ BitVec 64) %.*s)\n", (int)lo.n, lo.p, (int)ini.n, ini.p);
+    bput(&pre, "", 1); fputs(pre.p, z3in); free(pre.p); free(seen);
+    int live = 0;
+    for (int k = 0; k < NTPL; k++) { Buf q = { 0 }; bput(&q, "(push)\n(assert (not ", 20); tpl(&q, k, "loq", "iniq", "iniq", "loq"); bput(&q, "))\n(check-sat)\n", 15);
+        if (!strcmp(z3_check(q.p), "unsat")) live |= 1 << k; free(q.p); fputs("(pop)\n", z3in); }
+    char I[32], A[32], I1[64]; snprintf(I, sizeof I, "l%d", iv); snprintf(A, sizeof A, "l%d", acc); snprintf(I1, sizeof I1, "(bvadd l%d %s)", iv, ONE);
+    for (int changed = 1; changed && live;) { changed = 0;
+        Buf h = { 0 }; bprintf(&h, "(push)\n(assert (and (bvsle loq %s) (bvslt %s hiq)", I, I);
+        if (e->kid[3]) bprintf(&h, " (not (= %.*s %s))", (int)cond.n, cond.p, ZERO);
+        for (int k = 0; k < NTPL; k++) if (live >> k & 1) { bput(&h, " ", 1); tpl(&h, k, I, A, "iniq", "loq"); }
+        bprintf(&h, "))\n(define-fun accq () (_ BitVec 64) %.*s)\n", (int)body.n, body.p); bput(&h, "", 1); fputs(h.p, z3in); free(h.p);
+        for (int k = 0; k < NTPL; k++) if (live >> k & 1) { Buf q = { 0 }; bput(&q, "(push)\n(assert (not ", 20); tpl(&q, k, I1, "accq", "iniq", "loq"); bput(&q, "))\n(check-sat)\n", 15);
+            if (strcmp(z3_check(q.p), "unsat")) { live &= ~(1 << k); changed = 1; } free(q.p); fputs("(pop)\n", z3in); }
+        fputs("(pop)\n", z3in);
+    }
+    fputs("(pop)\n", z3in); fflush(z3in);
+    if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "invariants of a loop in %s: mask %x\n", sym_name[d->sym], live);
+    free(lo.p); free(ini.p); free(cond.p); free(body.p); return live;
+}
+/* A loop without small constant bounds: the first smt_unroll_sym iterations exactly, then, if the
+ * loop is still running, a free "oracle" value for the result of the remaining iterations.  Every
+ * occurrence of such a loop in the fully expanded query gets its own oracle (a definition takes its
+ * oracles as extra parameters and hands each call site a fresh slice of them), so the real
+ * remainders are one assignment among those the solver considers: "unsat" (proved) holds for every
+ * input at any length.  The oracle is clamped to the loop's inferred invariants at the exit (for a
+ * while loop the exit counter is a second oracle between the cut-off point and hi).  "sat" may rest
+ * on an oracle value no execution produces; prove() settles it by running the machine code.  Inside
+ * a lambda (an arr/bytes element) one value would stand for every element, which is not sound, so
+ * loops there stay outside the fragment. */
 static int smt_loop_abs(Buf *b, Node *e) {
     if (smt_lambda) return 0;
     int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc];
+    int inv = smt_invariants(e);
     bprintf(b, "(let ((lo%d ", lp); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (hi%d ", lp); if (!smt(b, e->kid[1])) return 0;
-    bprintf(b, ")) (let ((l%d ", acc); if (!smt(b, e->kid[2])) return 0; bprintf(b, ") (act%d true)) ", lp); opened += 2;
+    bprintf(b, ")) (let ((ini%d ", lp); if (!smt(b, e->kid[2])) return 0; bprintf(b, ")) (let ((l%d ini%d) (act%d true)) ", acc, lp, lp); opened += 3;
     for (int k = 0; k < smt_unroll_sym; k++) {
         bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((go%d (and act%d (bvslt l%d hi%d)", iv, lp, (unsigned long long)k, lp, lp, iv, lp);
         if (e->kid[3]) { bput(b, " (not (= ", 9); if (!smt(b, e->kid[3])) return 0; bprintf(b, " %s))", ZERO); }
         bprintf(b, "))) (let ((l%d (ite go%d ", acc, lp); if (!smt(b, e->kid[4])) return 0; bprintf(b, " l%d)) (act%d go%d)) ", acc, lp, lp); opened += 3;
     }
     int o = new_oracle(at);
-    bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (ite (and act%d (bvslt l%d hi%d)) o%d l%d))", iv, lp, (unsigned long long)smt_unroll_sym, lp, iv, lp, o, acc);
+    bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (ite (and act%d (bvslt l%d hi%d)) ", iv, lp, (unsigned long long)smt_unroll_sym, lp, iv, lp);
+    if (!inv) bprintf(b, "o%d", o);
+    else {
+        char I[64], ini[32], lo[32], ov[32]; snprintf(ini, sizeof ini, "ini%d", lp); snprintf(lo, sizeof lo, "lo%d", lp); snprintf(ov, sizeof ov, "o%d", o);
+        if (e->kid[3]) { int x = new_oracle(T_INT); snprintf(I, sizeof I, "ex%d", lp);
+            bprintf(b, "(let ((ex%d (ite (bvslt o%d l%d) l%d (ite (bvsgt o%d hi%d) hi%d o%d)))) ", lp, x, iv, iv, x, lp, lp, x); }
+        else snprintf(I, sizeof I, "hi%d", lp);
+        /* the value: o if it satisfies every invariant at I, else the tightest bound it violates (the invariants hold at the real exit, so some value does) */
+        Buf c = { 0 }; bput(&c, "(and true", 9); for (int k = 0; k < NTPL; k++) if (inv >> k & 1) { bput(&c, " ", 1); tpl(&c, k, I, ov, ini, lo); } bput(&c, ")", 1);
+        bprintf(b, "(ite %.*s %s ", (int)c.n, c.p, ov); free(c.p);
+        /* fallback: a lower bound if one survived (they are all satisfiable together at a reachable exit), else an upper */
+        int lower[] = { 0, 2, 4 }, upper[] = { 1, 3, 5, 6 }, done = 0; char E[96]; snprintf(E, sizeof E, "(bvsub %s %s)", I, lo);
+        Buf lb = { 0 }; int nl = 0;
+        for (int j = 0; j < 3; j++) if (inv >> lower[j] & 1) { const char *v = lower[j] == 0 ? ini : lower[j] == 2 ? ZERO : NULL; Buf t = { 0 };
+            if (v) bprintf(&t, "%s", v); else bprintf(&t, "(bvsub %s %s)", ini, E);
+            if (!nl++) bprintf(&lb, "%.*s", (int)t.n, t.p); else { Buf m = { 0 }; bprintf(&m, "(let ((mx %.*s) (my %.*s)) (ite (bvsgt mx my) mx my))", (int)lb.n, lb.p, (int)t.n, t.p); free(lb.p); lb = m; } free(t.p); }
+        if (nl) { bprintf(b, "%.*s", (int)lb.n, lb.p); done = 1; } free(lb.p);
+        if (!done) { int k = -1; for (int j = 0; j < 4; j++) if (inv >> upper[j] & 1) { k = upper[j]; break; }
+            if (k == 1) bprintf(b, "%s", ini); else if (k == 3) bprintf(b, "(bvadd %s %s)", ini, E); else if (k == 5) bprintf(b, "%s", ONE); else bprintf(b, "(bvadd %s (bvmul #x00000000000000ff %s))", ini, E); }
+        bput(b, ")", 1); if (e->kid[3]) bput(b, ")", 1);
+    }
+    bprintf(b, " l%d))", acc);
     for (int i = 0; i < opened; i++) bput(b, ")", 1); return 1;
 }
 static int smt(Buf *b, Node *e) {
@@ -71,9 +162,18 @@ static int smt(Buf *b, Node *e) {
         for (i64 i = 0; i < e->v; i++) { Buf s1 = { 0 }; bprintf(&s1, "(store %.*s #x%016llx #x%02x)", (int)s0.n, s0.p, (unsigned long long)i, e->str[i]); free(s0.p); s0 = s1; }
         Buf t = { 0 }; smt_sort(&t, T_BYTES); free(t.p);
         bprintf(b, "(mkT%d #x%016llx %.*s)", T_BYTES, (unsigned long long)e->v, (int)s0.n, s0.p); free(s0.p); return 1; }
-    case K_NEW: { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); bprintf(b, "(mkT%d", e->ty);
+    case K_NEW: if (e->op == 1) { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); if (e->n == 1) { bprintf(b, "mkT%d_%d", e->ty, (int)e->kid[0]->v); return 1; }
+            bprintf(b, "(mkT%d_%d", e->ty, (int)e->kid[0]->v);
+            for (int i = 1; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
+    { Buf s0 = { 0 }; smt_sort(&s0, e->ty); free(s0.p); bprintf(b, "(mkT%d", e->ty);
         for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } bput(b, ")", 1); return 1; }
-    case K_FIELD: bprintf(b, "(fT%d_%d ", e->kid[0]->ty, e->ix); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
+    case K_FIELD: if (e->op == 1) { int t = e->kid[0]->ty, nv = defs[telem[t]]->nv, x = smt_tmp++; /* the tag as a number */
+            bprintf(b, "(let ((s%d ", x); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3);
+            for (int v = 0; v < nv - 1; v++) bprintf(b, "(ite ((_ is mkT%d_%d) s%d) #x%016llx ", t, v, x, (unsigned long long)v);
+            bprintf(b, "#x%016llx", (unsigned long long)(nv - 1)); for (int v = 0; v < nv; v++) bput(b, ")", 1); return 1; }
+        if (e->op == 2) { int t = e->kid[0]->ty, v = -1; Def *r = defs[telem[t]]; for (int j = 0; j < r->nv; j++) if (r->vname[j] == (int)e->v) v = j;
+            bprintf(b, "(fT%d_%d_%d ", t, v, e->aux); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1; }
+        bprintf(b, "(fT%d_%d ", e->kid[0]->ty, e->ix); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
     case K_LEN: bprintf(b, "(lenT%d ", e->kid[0]->ty); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1;
     case K_GET: case K_BGET: { int t = smt_tmp++, at = e->kid[0]->ty;
         bprintf(b, "(let ((g%d ", t); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (i%d ", t); if (!smt(b, e->kid[1])) return 0;
@@ -187,6 +287,12 @@ static void z3_model(char *out, int cap) { /* reads one balanced s-expression */
 static Buf cex_vars; static u64 smt_maxlen = 1ULL << 32; /* bounded mode lowers it */
 static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
     if (tkind[t] == 0) { bprintf(decl, "(declare-const %s (_ BitVec 64))\n", path); bprintf(val, "%s", path); bprintf(&cex_vars, " %s", path); return 1; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; /* a free tag in [0, nv) picks the variant */
+        bprintf(decl, "(declare-const %s_t (_ BitVec 64))\n(assert (bvult %s_t #x%016llx))\n", path, path, (unsigned long long)r->nv); bprintf(&cex_vars, " %s_t", path);
+        for (int v = 0; v < r->nv; v++) { if (v < r->nv - 1) bprintf(val, "(ite (= %s_t #x%016llx) ", path, (unsigned long long)v); bprintf(val, r->vnf[v] ? "(mkT%d_%d" : "mkT%d_%d", t, v);
+            for (int i = 0; i < r->vnf[v]; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_v%d_%d", path, v, i); bput(val, " ", 1); if (!smt_canon(decl, val, r->vfty[v][i], sub)) return 0; }
+            if (r->vnf[v]) bput(val, ")", 1); if (v < r->nv - 1) bput(val, " ", 1); }
+        for (int v = 0; v < r->nv - 1; v++) bput(val, ")", 1); return 1; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(val, "(mkT%d", t);
         for (int f = 0; f < r->nf; f++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, f); bput(val, " ", 1); if (!smt_canon(decl, val, r->fty[f], sub)) return 0; }
         bput(val, ")", 1); return 1; }
@@ -256,6 +362,10 @@ static MX *model_of(const char *var) { /* (get-value (var)) -> its term */
 static int build_val(int t, const char *path, i64 *out) {
     if (tkind[t] == 4) return 0; /* reading a database back from a model: not yet */
     if (tkind[t] == 0) { MX *m = model_of(path); u64 v; if (!m || !mx_bv(m, &v)) return 0; *out = (i64)v; return 1; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; char sub[256]; snprintf(sub, sizeof sub, "%s_t", path);
+        MX *m = model_of(sub); u64 v; if (!m || !mx_bv(m, &v) || v >= (u64)r->nv) return 0; i64 f[257]; f[0] = v;
+        for (int i = 0; i < r->vnf[v]; i++) { snprintf(sub, sizeof sub, "%s_v%d_%d", path, (int)v, i); if (!build_val(r->vfty[v][i], sub, &f[1 + i])) return 0; }
+        u64 *c = arena_ctl; i64 p = c[0]; int n = 1 + r->vnf[v]; c[0] += 8 + 8 * n; *(i64 *)p = n; memcpy((i64 *)p + 1, f, 8 * n); *out = p; return 1; }
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; i64 f[256];
         for (int i = 0; i < r->nf; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, i); if (!build_val(r->fty[i], sub, &f[i])) return 0; }
         u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * r->nf; *(i64 *)p = r->nf; memcpy((i64 *)p + 1, f, 8 * r->nf); *out = p; return 1; }
