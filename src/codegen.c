@@ -14,11 +14,14 @@ static int ARCH;
 #define SLOTS_P 0x1000000000UL
 #define SLOTS_T 0x1004000000UL
 #define TRACE   0x1008000000UL
+#define ARENA   0x100C000000UL
 #else
 #define SLOTS_P 0x10000000UL
 #define SLOTS_T 0x14000000UL
 #define TRACE   0x20000000UL
+#define ARENA   0x24000000UL /* [0] bump pointer, [8] limit; the arena itself is mapped anywhere */
 #endif
+#define MAXLEN  (1LL << 32)  /* longer arrays trap like arena exhaustion: a resource limit, not a value */
 static u8 cb[1 << 22]; static int cpos;
 static void e8(u8 b) { cb[cpos++] = b; }
 static void e32(u32 w) { memcpy(cb + cpos, &w, 4); cpos += 4; }
@@ -88,9 +91,9 @@ static void store(int vs, int r) {
 /* register holding operand o (ARM): its home register, or B after a load */
 static int a_reg(Op o, int scratch) { if (o.k == O_VS && vreg[o.v] >= 0) { use(o.v); return vreg[o.v]; } load(scratch, o); return scratch; }
 
-enum { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE };
-static const u8 X_CC[] = { 4, 5, 0xC, 0xE, 0xF, 0xD }, A_CC[] = { 0, 1, 11, 13, 12, 10 };
-static int inv(int c) { static const int I[] = { C_NE, C_EQ, C_GE, C_GT, C_LE, C_LT }; return I[c]; }
+enum { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE, C_B, C_AE, C_A, C_BE };
+static const u8 X_CC[] = { 4, 5, 0xC, 0xE, 0xF, 0xD, 2, 3, 7, 6 }, A_CC[] = { 0, 1, 11, 13, 12, 10, 3, 2, 8, 9 };
+static int inv(int c) { static const int I[] = { C_NE, C_EQ, C_GE, C_GT, C_LE, C_LT, C_AE, C_B, C_BE, C_A }; return I[c]; }
 
 /* A = A op b, for + - * band bor bxor */
 static void binop(int p, Op b) {
@@ -143,7 +146,9 @@ static void resolve_fixups(void) {
         int t = lab_pos[fix[i].lab], p = fix[i].pos; if (t < 0) die("unplaced label");
         if (fix[i].kind == 0) { int32_t rel = t - (p + 4); memcpy(cb + p, &rel, 4); }
         else { u32 w; memcpy(&w, cb + p, 4); int32_t off = (t - p) / 4;
-            if (fix[i].kind == 1) w |= ((u32)off & 0x7ffff) << 5; else w |= (u32)off & 0x3ffffff; memcpy(cb + p, &w, 4); }
+            if (fix[i].kind == 1) w |= ((u32)off & 0x7ffff) << 5;
+            else if (fix[i].kind == 3) { int32_t b = t - p; w |= ((u32)b & 3) << 29 | ((u32)(b >> 2) & 0x7ffff) << 5; } /* adr */
+            else w |= (u32)off & 0x3ffffff; memcpy(cb + p, &w, 4); }
     }
 }
 static void divmod(int ismod) { /* A = A / B or A % B, ARM64 semantics */
@@ -161,6 +166,36 @@ static void divmod(int ismod) { /* A = A / B or A % B, ARM64 semantics */
     if (ismod) { e8(0x31); e8(0xC0); } else { x_rex(0, XA); e8(0xF7); e8(0xD8); } /* xor eax,eax | neg rax */
     jmp(ld); place(lz); if (!ismod) { e8(0x31); e8(0xC0); } place(ld);
 }
+
+/* ---- memory: values are immutable blocks [len][elements]; A, B, C are scratch (rax rcx rdx | x9 x10 x11) */
+static int RC(void) { return ARCH == X64 ? 2 : AC; }
+/* x86 [base + idx*scale + disp] operand; idx < 0 for none */
+static void x_mem(const u8 *op, int nop, int reg, int base, int idx, int sc, int disp) {
+    e8(0x48 | ((reg >> 3) << 2) | (idx >= 0 ? (idx >> 3) << 1 : 0) | (base >> 3)); for (int i = 0; i < nop; i++) e8(op[i]);
+    int md = disp == 0 && (base & 7) != 5 ? 0 : disp >= -128 && disp < 128 ? 1 : 2;
+    if (idx >= 0 || (base & 7) == 4) { e8(md << 6 | (reg & 7) << 3 | 4); e8((idx >= 0 ? sc << 6 | (idx & 7) << 3 : 4 << 3) | (base & 7)); }
+    else e8(md << 6 | (reg & 7) << 3 | (base & 7));
+    if (md == 1) e8((u8)disp); else if (md == 2) e32(disp);
+}
+static void x_abs(u8 op, int reg, u32 addr) { x_rex(reg, 0); e8(op); e8(0x04 | (reg & 7) << 3); e8(0x25); e32(addr); }
+static void ld_abs(int r, u64 addr) { if (ARCH == X64) x_abs(0x8B, r, addr); else { a_movimm(16, addr); ei(0xF9400000 | 16 << 5 | r); } }
+static void st_abs(u64 addr, int r) { if (ARCH == X64) x_abs(0x89, r, addr); else { a_movimm(16, addr); ei(0xF9000000 | 16 << 5 | r); } }
+static void ld_word(int d, int base, int off) { if (ARCH == X64) x_mem((u8[]){ 0x8B }, 1, d, base, -1, 0, off); else ei(0xF9400000 | (u32)(off / 8) << 10 | base << 5 | d); }
+static void st_word(int base, int off, int r) { if (ARCH == X64) x_mem((u8[]){ 0x89 }, 1, r, base, -1, 0, off); else ei(0xF9000000 | (u32)(off / 8) << 10 | base << 5 | r); }
+/* d = element idx of block base (words or bytes, zero-extended) */
+static void ld_elem(int d, int base, int idx, int byte) {
+    if (ARCH == X64) { if (byte) x_mem((u8[]){ 0x0F, 0xB6 }, 2, d, base, idx, 0, 8); else x_mem((u8[]){ 0x8B }, 1, d, base, idx, 3, 8); return; }
+    ei(0x8B000000 | idx << 16 | (byte ? 0 : 3) << 10 | base << 5 | 16);
+    ei((byte ? 0x39400000 : 0xF9400000) | (byte ? 8 : 1) << 10 | 16 << 5 | d);
+}
+static void st_elem(int base, int idx, int r, int byte) {
+    if (ARCH == X64) { if (byte) x_mem((u8[]){ 0x88 }, 1, r, base, idx, 0, 8); else x_mem((u8[]){ 0x89 }, 1, r, base, idx, 3, 8); return; }
+    ei(0x8B000000 | idx << 16 | (byte ? 0 : 3) << 10 | base << 5 | 16);
+    ei((byte ? 0x39000000 : 0xF9000000) | (byte ? 8 : 1) << 10 | 16 << 5 | r);
+}
+static void r_cmp(int a, int b) { if (ARCH == X64) x_rr((u8[]){ 0x3B }, 1, a, b); else ei(0xEB00001F | b << 16 | a << 5); }
+static void r_add(int d, int s) { if (ARCH == X64) x_rr((u8[]){ 0x03 }, 1, d, s); else ei(0x8B000000 | s << 16 | d << 5 | d); }
+static void trap(void) { if (ARCH == X64) { e8(0x0F); e8(0x0B); } else ei(0xD4200000); } /* ud2 | brk #0 */
 
 /* ---- expressions */
 static Op gen(Node *e, int wantA);
@@ -258,6 +293,44 @@ static Op gen(Node *e, int wantA) {
             ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); a_mov(AA, 0);
         }
         tt = m; return finish(wantA);
+    }
+    case K_STR: { /* immutable, so the block lives in the code itself: jump over it, take its address */
+        int ldata = newlab(), lover = newlab(); jmp(lover);
+        if (ARCH == A64) while (cpos & 3) e8(0); else while (cpos & 7) e8(0x90);
+        place(ldata); memcpy(cb + cpos, &e->v, 8); cpos += 8; memcpy(cb + cpos, e->str, e->v); cpos += e->v;
+        if (ARCH == A64) while (cpos & 3) e8(0);
+        place(lover);
+        if (ARCH == X64) { e8(0x48); e8(0x8D); e8(0x05); jmp_fix(ldata, 0); e32(0); } else { jmp_fix(ldata, 3); ei(0x10000000 | AA); }
+        return finish(wantA);
+    }
+    case K_LEN: load(RA(), gen(e->kid[0], 1)); ld_word(RA(), RA(), 0); tt = m; return finish(wantA);
+    case K_GET: case K_BGET: { /* (get a i d): element i, or d when i is outside [0, len) (one unsigned compare) */
+        Op pa = gen(e->kid[0], 0), pi = gen(e->kid[1], 1); int ld = newlab(), lend = newlab(), r = wantA ? -1 : alloc_tmp(), base = tt;
+        load(RA(), pi); load(RB(), pa); ld_word(RC(), RB(), 0); r_cmp(RA(), RC()); jcc(C_AE, ld);
+        ld_elem(RA(), RB(), RA(), e->k == K_BGET); tt = base; jmp(lend);
+        place(ld); load(RA(), gen(e->kid[2], 1)); tt = base; place(lend);
+        if (r < 0) { tt = m; return (Op){ O_A, 0 }; }
+        store(r, RA()); return (Op){ O_VS, r };
+    }
+    case K_ARR: case K_BYTES: { /* bump-allocate [len][elems], then fill: element i = body */
+        int byte = e->k == K_BYTES, iv = e->a, ltrap = newlab(), lok = newlab(), lend = newlab(), ltop = newlab(), lbody = newlab();
+        load(RA(), gen(e->kid[0], 1)); tt = m;
+        int p = alloc_tmp(), h = alloc_tmp(), base = tt; /* p first: it outlives h as the result */
+        cmp((Op){ O_IMM, 0 }); jcc(C_GE, lok); load(RA(), (Op){ O_IMM, 0 }); place(lok);
+        load(RB(), (Op){ O_IMM, MAXLEN }); r_cmp(RA(), RB()); jcc(C_GT, ltrap);
+        store(h, RA());
+        if (byte) { binop(P_ADD, (Op){ O_IMM, 15 }); binop(P_BAND, (Op){ O_IMM, ~7LL }); }
+        else { load(RB(), (Op){ O_IMM, 3 }); if (ARCH == X64) { x_rex(0, XA); e8(0xD3); e8(0xE0 | XA); } else ei(0x9AC02000 | AB << 16 | AA << 5 | AA); binop(P_ADD, (Op){ O_IMM, 8 }); }
+        ld_abs(RC(), ARENA); r_add(RA(), RC()); ld_abs(RB(), ARENA + 8); r_cmp(RA(), RB()); jcc(C_A, ltrap); st_abs(ARENA, RA());
+        store(p, RC()); load(RA(), (Op){ O_VS, h }); st_word(RC(), 0, RA());
+        load(RA(), (Op){ O_IMM, 0 }); store(iv, RA()); jmp(ltop);
+        loopdepth++; place(lbody);
+        load(RA(), gen(e->kid[1], 1)); tt = base; load(RB(), (Op){ O_VS, p }); load(RC(), (Op){ O_VS, iv }); st_elem(RB(), RC(), RA(), byte);
+        load(RA(), (Op){ O_VS, iv }); binop(P_ADD, (Op){ O_IMM, 1 }); store(iv, RA());
+        place(ltop); load(RA(), (Op){ O_VS, iv }); cmp((Op){ O_VS, h }); jcc(C_LT, lbody); loopdepth--;
+        jmp(lend); place(ltrap); trap(); place(lend);
+        if (wantA) { load(RA(), (Op){ O_VS, p }); tt = m; return (Op){ O_A, 0 }; }
+        tt = p + 1; return (Op){ O_VS, p };
     }
     }
     die("bad node"); return (Op){ 0 };

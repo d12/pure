@@ -22,17 +22,18 @@ static int check_calls(Node *e) {
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
+static int check_def(Def *d) { if (!check_calls(d->body)) return 0; if (!typecheck(d)) { err = terr; return 0; } return 1; }
 static void invalidate_merkle(int s) { Def *d = defs[s]; if (!d || d->mk_state == 0) return; d->mk_state = 0; d->smt_state = 0; for (int i = 0; i < nrdeps[s]; i++) invalidate_merkle(rdeps[s][i]); }
 /* install d (replacing any previous version), atomically: returns 0 and leaves the store unchanged on error */
 static int put_def(Def *d, int check) {
     Def *old = defs[d->sym];
     if (check) {
         defs[d->sym] = d;
-        int ok = check_calls(d->body);
-        if (ok && old && d->kind == D_FN) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_calls(defs[rdeps[d->sym][i]]->body);
+        int ok = check_def(d);
+        if (ok && old && d->kind == D_FN) for (int i = 0; ok && i < nrdeps[d->sym]; i++) ok = check_def(defs[rdeps[d->sym][i]]);
         if (ok && d->kind == D_FN) { static u8 *seen; if (!seen) seen = xmalloc(MAXSYM);
             for (int i = 0; ok && i < d->ncallees; i++) { memset(seen, 0, nsym); if (reaches(d->callees[i], d->sym, seen)) { ok = 0; err = "recursion is not allowed"; } } }
-        if (!ok) { defs[d->sym] = old; return 0; }
+        if (!ok) { defs[d->sym] = old; if (old) for (int i = 0; i < nrdeps[d->sym]; i++) typecheck(defs[rdeps[d->sym][i]]); return 0; } /* restore callers' node types */
     }
     if (old) { for (int i = 0; i < old->ncallees; i++) del_rdep(old->callees[i], d->sym); invalidate_merkle(d->sym); d->prev = old; }
     else { if (nall == capall) { capall = capall ? capall * 2 : 1024; all_syms = realloc(all_syms, capall * sizeof(int)); } all_syms[nall++] = d->sym; }
@@ -43,7 +44,7 @@ static int put_def(Def *d, int check) {
 static void load_text(const char *text, size_t n) {
     rp = text; rend = text + n;
     for (;;) { skipws(); if (rp >= rend) break; put_def(parse_def(readx()), 0); }
-    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_calls(d->body)) die("%s: %s", sym_name[d->sym], err); }
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!check_def(d)) die("%s: %s", sym_name[d->sym], err); }
     for (int i = 0; i < nall; i++) merkle(defs[all_syms[i]]);
 }
 static char *read_file(const char *path, size_t *n) {

@@ -35,12 +35,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <signal.h>
 
 
 /* Unity build: each section is its own file so parallel work rarely collides; order matters. */
 #include "base.c"
 #include "blake3.c"
 #include "ast.c"
+#include "types.c"
 #include "codegen.c"
 #include "runtime.c"
 #include "store.c"
@@ -57,7 +59,7 @@ static void register_tests(void) {
     for (int i = 0; i < nall; i++) if (defs[all_syms[i]]->kind == D_TEST && !(test_of_sym && test_of_sym[all_syms[i]])) add_test(all_syms[i]);
 }
 static i64 call_fn(Def *d, i64 *a, int trc) {
-    void *f = d->code[trc];
+    void *f = d->code[trc]; /* the caller resets the arena, then builds any block arguments in it */
     switch (d->np) {
     case 0: return ((i64(*)(void))f)();
     case 1: return ((i64(*)(i64))f)(a[0]);
@@ -67,5 +69,20 @@ static i64 call_fn(Def *d, i64 *a, int trc) {
     case 5: return ((i64(*)(i64, i64, i64, i64, i64))f)(a[0], a[1], a[2], a[3], a[4]);
     default: return ((i64(*)(i64, i64, i64, i64, i64, i64))f)(a[0], a[1], a[2], a[3], a[4], a[5]);
     }
+}
+/* blocks built and printed by the drivers, in the same layout the generated code uses */
+static i64 arena_block(i64 len, int byte) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += byte ? (len + 15) & ~7 : 8 + 8 * len; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = len; return p; }
+static i64 parse_arg(const char *s, int ty) {
+    if (tkind[ty] == 0) return strtoll(s, 0, 10);
+    if (ty == T_BYTES) { i64 n = strlen(s), p = arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
+    if (tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
+    i64 n = *s ? 1 : 0; for (const char *q = s; *q; q++) n += *q == ','; i64 p = arena_block(n, 0); char *e = (char *)s;
+    for (i64 i = 0; i < n; i++) { ((i64 *)p)[1 + i] = strtoll(e, &e, 10); if (*e == ',') e++; } return p;
+}
+static void print_val(FILE *f, i64 v, int ty) {
+    if (tkind[ty] == 0) { fprintf(f, "%lld", (long long)v); return; }
+    i64 n = *(i64 *)v;
+    if (ty == T_BYTES) { fputc('"', f); for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f); return; }
+    fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }
 #include "drivers.c"
