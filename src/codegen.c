@@ -578,7 +578,7 @@ static int esize(Def *c);
 /* whether a call is inlined depends on the callee's expanded size and on whether the call sits in a loop of
  * the body it appears in (the caller's, or an inlined callee's own): both are facts of that body alone */
 static int esz_loop(Def *c) { esize(c); return c->esz & 1; }
-static int inlinable(int sym, int inloop) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && c->body && (esize(c) <= INL_MAX || (inloop && esize(c) <= INL_HOT && !esz_loop(c))); }
+static int inlinable(int sym, int inloop) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && !memo_mark[sym] && c->body && (esize(c) <= INL_MAX || (inloop && esize(c) <= INL_HOT && !esz_loop(c))); } /* a cached function keeps its slot (src/memo.c) */
 static int in_loop_kid(Node *e, int i) { return (e->k == K_FOR && i >= 3) || ((e->k == K_ARR || e->k == K_BYTES) && i == 1); }
 static int esz_node(Node *e, int lim, int inloop) {
     int s = e->k == K_CALL && inlinable(e->a, inloop) ? esize(defs[e->a]) : 1;

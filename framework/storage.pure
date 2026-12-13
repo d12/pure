@@ -103,7 +103,7 @@
 ; ---- creating
 (def storage.next-id ((d db)) (+ 1 (jobs.at64 (db-get d "~as#" (jobs.be64 0)) 0)))
 (def storage.new-key ((e bytes)) bytes (bytes.concat "blobs/" (bytes.hex (bytes.slice e 8 24)))) ; 128 random bits from the request's entropy
-(def storage.kind-upload () 1000001) ; app job kinds stay below mailer.kind (1000000)
+(def storage.kind-upload () 1000001) ; codec-derived kinds ((codec S): mailer.job, the app's) are >= 2^47, so these stay apart
 (def storage.kind-verify () 1000002)
 (def storage.kind-purge () 1000003)
 (def storage.kind ((j jobs.job)) (let k (. jobs.job kind j) (and (>= k (storage.kind-upload)) (<= k (storage.kind-purge)))))
@@ -286,5 +286,5 @@
 ; and a file that does not exist is never allowed
 (prove storage-missing-denied ((d db) viewer id) (or (storage.exists d id) (not (storage.allowed (storage.decide d viewer id)))))
 ; an upload outcome recorded after the job lost its lease changes nothing
-(prove bounded-storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
+(prove storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
   (or (jobs.owned d j) (bytes.eq (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))

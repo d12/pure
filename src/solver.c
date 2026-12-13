@@ -7,6 +7,7 @@
  * assertion with the concrete semantics below, so a bit-blasting bug cannot produce a wrong counterexample.
  * The concrete semantics (sv_ev) are the SMT-LIB ones, which smt.c already maps to ARM64's. */
 #include <setjmp.h>
+#include <pthread.h>
 /* runs inside a stdio cookie callback: exit() would re-enter it while flushing smt.c's stream, so leave with _exit */
 static void sv_die(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); fflush(stdout); _exit(1); }
 
@@ -75,7 +76,7 @@ static int sv_traw(int op, int w, int a, int b, int c, u64 v) {
     u64 i = sv_th(op, w, a, b, c, v) & (sv_thtcap - 1);
     for (; sv_tht[i]; i = (i + 1) & (sv_thtcap - 1)) { SvTm *t = &sv_tm[sv_tht[i] - 1]; if (t->op == op && t->w == w && t->a[0] == a && t->a[1] == b && t->a[2] == c && t->v == v) return sv_tht[i] - 1; }
     if (sv_ntm >= sv_tmlim) { sv_tmlim = 0x7fffffff; sv_fail("own solver: term limit"); }
-    if (sv_ntm == sv_captm) { sv_captm = sv_captm ? 2 * sv_captm : 1 << 14; sv_tm = realloc(sv_tm, sv_captm * sizeof(SvTm)); }
+    if (sv_ntm == sv_captm) { int nc = sv_captm ? 2 * sv_captm : 1 << 14; SvTm *n = realloc(sv_tm, nc * sizeof(SvTm)); if (!n) { sv_tmlim = 0x7fffffff; sv_fail("own solver: out of memory for terms"); } sv_tm = n; sv_captm = nc; }
     SvTm *t = &sv_tm[sv_ntm]; t->op = op; t->w = w; t->a[0] = a; t->a[1] = b; t->a[2] = c; t->v = v;
     t->par = op == O_PARAM || (op > O_PARAM && ((a >= 0 && sv_tm[a].par) || (b >= 0 && sv_tm[b].par) || (c >= 0 && sv_tm[c].par)));
     sv_tmeta(sv_ntm); sv_tht[i] = sv_ntm + 1; return sv_ntm++;
@@ -243,6 +244,20 @@ static int sv_sb_go(int t) {
     sb_stamp[t] = sb_gen; sb_memo[t] = r; return r;
 }
 static int sv_tsubst(int body, const int *args) { sb_args = args; sb_gen++; return sv_sb_go(body); }
+/* An application whose bit-vector argument is a small ite tree is pushed through it: f(ite(c, a, b)) = ite(c, f(a), f(b)).
+ * A loop's result (one leaf per unrolled exit) passed to a function the loop body also called then expands to the very
+ * terms the body built, so structural hashing equates them instead of the SAT core proving two copies equivalent. */
+#ifndef SV_PUSH_LEAVES
+#define SV_PUSH_LEAVES 64
+#endif
+static int sv_ite_nc; /* leaves that are not constants: each pushed copy of the body over one is new work for the SAT core */
+static int sv_ite_leaves(int t, int lim) { if (sv_tm[t].op != O_ITE || !sv_tm[t].w) { sv_ite_nc += sv_tm[t].op != O_CONST; return 1; } int n = sv_ite_leaves(sv_tm[t].a[1], lim); return n > lim ? n : n + sv_ite_leaves(sv_tm[t].a[2], lim - n); }
+static int sv_ite_push_ok(int t) { if (sv_tm[t].op != O_ITE || !sv_tm[t].w) return 0; sv_ite_nc = 0; return sv_ite_leaves(t, SV_PUSH_LEAVES) <= SV_PUSH_LEAVES && sv_ite_nc <= 4; }
+static int sv_apply_ite(int body, int *args, int i) { /* one argument only, so the expansion is at most 16 bodies */
+    int a = args[i]; if (sv_tm[a].op != O_ITE || !sv_tm[a].w) return sv_tsubst(body, args);
+    int r[2]; for (int k = 0; k < 2; k++) { args[i] = sv_tm[a].a[1 + k]; r[k] = sv_apply_ite(body, args, i); }
+    args[i] = a; return sv_tite(sv_tm[a].a[0], r[0], r[1]);
+}
 
 /* concrete evaluation under a model (memoised over the DAG) */
 static u64 *ev_val, *ev_model; static int *ev_stamp, ev_cap, ev_gen, ev_nmodel;
@@ -361,6 +376,7 @@ static int sv_term(SV *x) {
         SvSFun *f = &sv_sfun[-sv_sbind[h->sym] - 1]; int args[64]; if (f->bad) sv_fail("callee outside fragment");
         if (x->n - 1 != f->np) sv_fail("sv_arity");
         for (int i = 0; i < f->np; i++) args[i] = sv_w(sv_term(x->kid[i + 1]), f->pw[i]);
+        for (int i = 0; i < f->np; i++) if (sv_ite_push_ok(args[i])) return sv_apply_ite(f->body, args, i);
         return sv_tsubst(f->body, args);
     }
     sv_fail("unsupported operator"); return -1;
@@ -374,6 +390,7 @@ static void sv_ag_reset(void) {
     sv_ag_l[0] = sv_ag_r[0] = -1; if (!sv_ag_ht) { sv_ag_htcap = 1 << 17; sv_ag_ht = xmalloc(sv_ag_htcap * sizeof(int)); } memset(sv_ag_ht, 0, sv_ag_htcap * sizeof(int));
 }
 static int sv_ag_new(int l, int r) {
+    if (sv_ag_n >= 1 << 23) sv_fail("AIG limit (8M nodes)"); /* a query this size would take gigabytes in the SAT core; the next query rebuilds the AIG */
     if (sv_ag_n == sv_ag_cap) { sv_ag_cap *= 2; sv_ag_l = realloc(sv_ag_l, sv_ag_cap * sizeof(int)); sv_ag_r = realloc(sv_ag_r, sv_ag_cap * sizeof(int)); }
     sv_ag_l[sv_ag_n] = l; sv_ag_r[sv_ag_n] = r; return sv_ag_n++;
 }
@@ -445,10 +462,23 @@ static void sv_bb_shift(int op, const int *a, const int *s, int *r, int w) {
     int over = sv_bb_ult(s, cw, w) ^ 1; for (int i = 0; i < w; i++) r[i] = sv_g_mux(over, fill, r[i]);
 }
 static int *sv_bb_varbits; static int sv_bb_capvar; /* var id -> pool offset + 1 */
+/* bit-blasting is post-order over the term DAG with an explicit stack: whole-app terms are tens of thousands of
+ * nodes deep, and a recursive walk with 3 KB frames overflowed the default 8 MB stack */
+#define SV_BB_DONE(t) ((t) < sv_bb_cap && sv_bb_stamp[t] == sv_bb_gen)
+static int sv_bb_node(int t);
+static int *sv_bb_st, sv_bb_stcap;
 static int sv_bb_go(int t) {
-    if (t < sv_bb_cap && sv_bb_stamp[t] == sv_bb_gen) return sv_bb_off[t];
+    if (SV_BB_DONE(t)) return sv_bb_off[t];
+    int sp = 0; if (!sv_bb_stcap) { sv_bb_stcap = 1024; sv_bb_st = malloc(sv_bb_stcap * sizeof(int)); } sv_bb_st[sp++] = t;
+    while (sp) { int u = sv_bb_st[sp - 1]; if (SV_BB_DONE(u)) { sp--; continue; }
+        int n = sv_arity(sv_tm[u].op), pend = 0;
+        for (int i = n - 1; i >= 0; i--) { int c = sv_tm[u].a[i]; if (!SV_BB_DONE(c)) { if (sp == sv_bb_stcap) { sv_bb_stcap *= 2; sv_bb_st = realloc(sv_bb_st, sv_bb_stcap * sizeof(int)); } sv_bb_st[sp++] = c; pend = 1; } }
+        if (!pend) { sv_bb_node(u); sp--; } }
+    return sv_bb_off[t];
+}
+static int sv_bb_node(int t) {
     SvTm x = sv_tm[t]; int w = x.w ? x.w : 1, n = sv_arity(x.op), o[3] = { 0, 0, 0 }, r[64];
-    for (int i = 0; i < n; i++) o[i] = sv_bb_go(x.a[i]);
+    for (int i = 0; i < n; i++) o[i] = sv_bb_off[x.a[i]];
     int A[64], B[64], C[64], aw = n ? (sv_tm[x.a[0]].w ? sv_tm[x.a[0]].w : 1) : 0, bw = n > 1 ? (sv_tm[x.a[1]].w ? sv_tm[x.a[1]].w : 1) : 0;
     if (n > 0) memcpy(A, sv_bb_pool + o[0], aw * sizeof(int));
     if (n > 1) memcpy(B, sv_bb_pool + o[1], bw * sizeof(int));
@@ -606,6 +636,7 @@ static void sv_reduce_db(void) { /* delete the worse half of learnt clauses by L
     }
     sv_nlearnts = j;
 }
+static volatile int sv_cancel; /* set by another thread: the query in progress answers unknown at its next check (src/session.c) */
 static long sv_luby(int x) { int size, seq; for (size = 1, seq = 0; size < x + 1; seq++, size = 2 * size + 1); while (size - 1 != x) { size = (size - 1) >> 1; seq--; x = x % size; } return 1L << seq; }
 static long sat_conflicts, sat_decisions, sat_props;
 /* 10: unsat, 20: sat, 0: unknown (time budget exhausted, matching the 10 s Z3 timeout smt.c sets) */
@@ -618,7 +649,7 @@ static int sat_solve(double budget, int assume) { /* assume: a literal decided f
             int btl, lbd, n = sv_analyze(c, &btl, &lbd); sv_backtrack(btl);
             if (n == 1) sv_enq(sv_lrn[0], -1); else sv_enq(sv_lrn[0], sv_clause_new(sv_lrn, n, 1, lbd));
             sv_var_inc /= 0.95;
-            if ((cl & 63) == 0 && now() - t0 > budget) return 0;
+            if ((cl & 63) == 0 && (now() - t0 > budget || sv_cancel)) return 0;
             continue;
         }
         if (cl >= next_restart) { sv_backtrack(0); cl = 0; next_restart = 100 * sv_luby(++restarts); }
@@ -696,7 +727,7 @@ static const char *sv_check_sat_once(void) {
     for (int i = 0; i < sv_nbbside; i++) if (sv_bb_side[i] > 1) { int L = sv_bb_side[i]; sv_def_clause(&L, 1); } /* q, r are defined by it in every later query */
     double t1 = now(); sv_t_blast += t1 - t0;
     int res = 0;
-    if (t1 - t0 <= budget) {
+    if (t1 - t0 <= budget && !sv_cancel) {
         for (int i = 0; i < ncone; i++) if (!sv_lv[2 * sv_cone[i]]) sv_h_ins(sv_cone[i]); /* the decision candidates: this cone only */
         long c0 = sat_conflicts; res = rl > 1 ? sat_solve(budget - (t1 - t0), rl) : 20;
         if (sv_stats) fprintf(stderr, "own solver: %d terms, %d aig nodes (%d new), cone %d, %ld new clauses, %d learnt kept, %ld conflicts, blast %.2f ms, sat %.2f ms -> %s\n",
@@ -709,7 +740,7 @@ static const char *sv_check_sat_once(void) {
         sv_model[v] = x; }
     sv_backtrack(0);
     if (res == 10) return "unsat";
-    if (res == 0) { sv_late = budget < sv_budget; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
+    if (res == 0) { sv_late = budget < sv_budget || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     if (!sv_th_model_ok()) { sv_retry = 1; return "unknown"; }
@@ -851,8 +882,19 @@ static void sv_run(SV *x, const char *txt, size_t len) {
         memcpy(sv_model, sv_keep, (sv_nsvars + 1) * sizeof(u64)); free(sv_keep); free(zb.p);
     }
 }
+static void sv_write_go(void);
+/* The solver's walks (reading nested lets, bit-blasting, closure) recurse along term depth, and a JSON handler's terms
+ * nest hundreds of thousands deep: they run on a thread with a 1 GB stack, reserved once (pages are touched only as used). */
+static void *sv_write_th(void *a) { (void)a; sv_write_go(); return 0; }
 static ssize_t sv_write(void *ck, const char *p, size_t n) {
     (void)ck; bput(&sv_in, p, n);
+    static void *stk; static size_t ssz = (size_t)1 << 30;
+    if (!stk) { stk = mmap(0, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (stk == MAP_FAILED) stk = 0; }
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+    if (stk && !pthread_attr_setstack(&at, stk, ssz) && !pthread_create(&th, &at, sv_write_th, 0)) pthread_join(th, 0); else sv_write_go();
+    pthread_attr_destroy(&at); return n;
+}
+static void sv_write_go(void) {
     size_t i = 0, start = 0; int d = 0;
     while (i < sv_in.n) {
         char ch = sv_in.p[i];
@@ -864,7 +906,7 @@ static ssize_t sv_write(void *ck, const char *p, size_t n) {
         } else if (!d && isspace((u8)ch)) start = i + 1;
         i++;
     }
-    memmove(sv_in.p, sv_in.p + start, sv_in.n - start); sv_in.n -= start; return n;
+    memmove(sv_in.p, sv_in.p + start, sv_in.n - start); sv_in.n -= start;
 }
 static ssize_t sv_readf(void *ck, char *p, size_t n) {
     (void)ck; size_t k = sv_out.n - sv_outpos; if (k > n) k = n;

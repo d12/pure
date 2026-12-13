@@ -1,7 +1,7 @@
-; load: lib/bytes.pure lib/codec.pure lib/gmail.pure lib/jobs.pure
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/gmail.pure lib/jobs.pure
 ; Mailers (docs/jobs.md): mail delivered by a background job through the Gmail contract (lib/gmail.pure), so a
 ; request never waits on Gmail and a mail is enqueued in the same transaction as the change it reports.
-; Load with lib/bytes.pure lib/codec.pure lib/gmail.pure lib/jobs.pure.
+; Load with lib/bytes.pure lib/table.pure lib/codec.pure lib/gmail.pure lib/jobs.pure.
 ;
 ; Delivery is at most once.  Gmail has no idempotency key, so once a send may have reached Gmail (a timeout, a
 ; broken connection, a 5xx, an answer outside the contract, or a run whose lease ran out mid-call) the job goes
@@ -10,8 +10,8 @@
 ; mailer.max-attempts times.  Rails' deliver_later retries blindly; this cannot.
 ;
 ; Two ways to use it from an app's --tick entry:
-;   (mailer.deliver-later d now (new mail to subject text))  enqueue a ready message (job kind mailer.kind),
-;       and run kind mailer.kind jobs with (mailer.start d j);
+;   (mailer.deliver-later d now (new mail to subject text))  enqueue a ready message (a mailer.job, whose kind
+;       is derived by (codec mailer.job): no number to pick), and run jobs that (mailer.owns j) with (mailer.start d j);
 ;   or enqueue a job of the app's own kind holding ids, and build the message when it runs, from the
 ;   database and config as they are then (ActionMailer's deliver_later with a record), with (mailer.send d j m).
 ; Both answer a mailer.go: the Gmail call to return from the tick (the job is its state), or nothing to send.
@@ -20,23 +20,24 @@
 (rec mail (to bytes) (subject bytes) (text bytes))
 (sum mailer.go (send (call gmail.req) (db db)) (skip (db db)))
 
-(def mailer.kind () 1000000) ; the job kind of mailer.deliver-later; apps number their own kinds below it
+(sum mailer.job (deliver (to bytes) (subject bytes) (text bytes))) ; the job mailer.deliver-later queues
+(codec mailer.job) ; mailer.job.kind/args/dec: a stable kind per variant, docs/tables.md (Codecs)
 (def mailer.max-attempts () 8)
 (def mailer.lease () 120000) ; longer than gmail.send-req's 15 s timeout, so a live call never loses its lease
 
-(def mailer.enc ((m mail)) bytes
-  (bytes.concat (bytes.concat (bytes.concat (jobs.be64 (len (. mail to m))) (jobs.be64 (len (. mail subject m)))) (bytes.concat (. mail to m) (. mail subject m))) (. mail text m)))
-(def mailer.dec ((s bytes)) mail
-  (let a (min (max 0 (jobs.at64 s 0)) (len s)) (let b (min (max 0 (jobs.at64 s 8)) (len s))
-    (new mail (bytes.slice s 16 (+ 16 a)) (bytes.slice s (+ 16 a) (+ (+ 16 a) b)) (bytes.slice s (+ (+ 16 a) b) (len s))))))
-(def mailer.deliver-later ((d db) now (m mail)) db (jobs.enqueue d now (mailer.kind) (mailer.enc m)))
+(def mailer.deliver-later ((d db) now (m mail)) db
+  (let v (make mailer.job deliver (. mail to m) (. mail subject m) (. mail text m)) (jobs.enqueue d now (mailer.job.kind v) (mailer.job.args v))))
+(def mailer.decoded ((j jobs.job)) mailer.job.decoded (mailer.job.dec (. jobs.job kind j) (. jobs.job args j)))
+(def mailer.owns ((j jobs.job)) (case mailer.job.decoded (mailer.decoded j) (ok (v) 1) (unknown () 0)))
 
 ; a claimed job's message: sent unless a run before this one may already have sent it, or it has no recipient
 (def mailer.send ((d db) (j jobs.job) (m mail)) mailer.go
   (if (. jobs.job interrupted j) (make mailer.go skip (jobs.fail d j))
     (if (== (len (. mail to m)) 0) (make mailer.go skip (jobs.done d j))
       (make mailer.go send (gmail.send-req (. mail to m) (. mail subject m) (. mail text m)) d))))
-(def mailer.start ((d db) (j jobs.job)) mailer.go (mailer.send d j (mailer.dec (. jobs.job args j))))
+(def mailer.start ((d db) (j jobs.job)) mailer.go ; a job that is not a mailer.job (or does not decode) goes to the dead set
+  (case mailer.job.decoded (mailer.decoded j) (unknown () (make mailer.go skip (jobs.fail d j)))
+    (ok (v) (case mailer.job v (deliver (to s t) (mailer.send d j (new mail to s t)))))))
 
 (def mailer.after ((d db) (j jobs.job) (o gmail.send-out) now) db
   (case gmail.send-out o
@@ -54,8 +55,11 @@
 (def mailer.claimed ((d db) now) jobs.job (jobs.ran (jobs.pick d now (mailer.lease))))
 (def mailer.one () db (mailer.deliver-later (db-empty) 0 (new mail "ada@example.com" "Hi" "Hello\nthere")))
 (def mailer.sends ((g mailer.go)) (case mailer.go g (send (q d) 1) (skip (d) 0)))
-(test mailer-roundtrip (let m (mailer.dec (mailer.enc (new mail "a@b" "s" "t\n")))
-  (and (bytes.eq (. mail to m) "a@b") (and (bytes.eq (. mail subject m) "s") (bytes.eq (. mail text m) "t\n")))))
+(test mailer-roundtrip (let j (mailer.claimed (mailer.deliver-later (db-empty) 0 (new mail "a@b" "s" "t\n")) 10)
+  (and (mailer.owns j) (case mailer.job.decoded (mailer.decoded j) (unknown () 0)
+    (ok (v) (case mailer.job v (deliver (a b c) (and (bytes.eq a "a@b") (and (bytes.eq b "s") (bytes.eq c "t\n"))))))))))
+(test mailer-unknown-kind-dead (let p (jobs.pick (jobs.enqueue (db-empty) 0 7 "x") 10 (mailer.lease))
+  (and (not (mailer.owns (jobs.ran p))) (case mailer.go (mailer.start (jobs.after p) (jobs.ran p)) (send (q d) 0) (skip (d) (== (jobs.dead d) 1))))))
 (test mailer-start-sends (let p (jobs.pick (mailer.one) 10 (mailer.lease))
   (case mailer.go (mailer.start (jobs.after p) (jobs.ran p))
     (send (q d) (and (bytes.eq (. gmail.req path q) "/gmail/v1/users/me/messages/send") (bytes.contains (. gmail.req body q) (codec.b64url (gmail.message "ada@example.com" "Hi" "Hello\nthere")))))
