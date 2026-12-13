@@ -241,7 +241,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -287,10 +287,17 @@ static i64 flt_join(i64 l) { DB_MARK(DB_FJOIN); return fl_join(l); }
  * (test, run, prove's confirmations) uses a fixed public key derived from the name, so tests stay pure
  * functions of the code and a production key is never needed, or usable, outside the server. */
 static struct { char name[64]; u8 key[64]; int n; } mac_keys[16]; static int mac_nkeys, mac_serving;
+/* (sign name msg) and (public-key name): ES256 (P-256, RFC 6979, r || s) under a private key the runtime holds, and its
+ * public key (65 bytes, 04 X Y), for VAPID and Sign in with Apple.  A --key file in PEM (PKCS#8 or SEC1 EC P-256) is a
+ * signing key; any other is an HMAC key.  Outside pure serve the key is a fixed public one derived from the name, as for mac. */
+static struct { char name[64]; u8 d[32]; } sig_keys[16]; static int sig_nkeys;
 static void mac_add_key(const char *spec) {
-    const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || mac_nkeys >= 16) die("--key NAME=FILE (at most 16 keys, names under 64 bytes)");
+    const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || mac_nkeys >= 16 || sig_nkeys >= 16) die("--key NAME=FILE (at most 16 keys, names under 64 bytes)");
     FILE *f = fopen(eq + 1, "rb"); if (!f) die("--key: cannot open %s", eq + 1);
-    u8 b[4096]; size_t n = fread(b, 1, sizeof b, f); fclose(f); if (n < 32) die("--key %.*s: the key file must hold at least 32 bytes (head -c 64 /dev/urandom > FILE)", (int)(eq - spec), spec);
+    u8 b[4096]; size_t n = fread(b, 1, sizeof b, f); fclose(f);
+    if (memmem(b, n, "-----BEGIN ", 11)) { PKey k; if (!pkey_parse(b, n, &k) || k.kind != 2) die("--key %.*s: a PEM key must be an EC P-256 private key (PKCS#8 or SEC1)", (int)(eq - spec), spec);
+        memcpy(sig_keys[sig_nkeys].name, spec, eq - spec); memcpy(sig_keys[sig_nkeys++].d, k.ec, 32); memset(&k, 0, sizeof k); memset(b, 0, sizeof b); return; }
+    if (n < 32) die("--key %.*s: the key file must hold at least 32 bytes (head -c 64 /dev/urandom > FILE)", (int)(eq - spec), spec);
     memcpy(mac_keys[mac_nkeys].name, spec, eq - spec); if (n > 64) sha256(b, n, mac_keys[mac_nkeys].key), n = 32; else memcpy(mac_keys[mac_nkeys].key, b, n);
     mac_keys[mac_nkeys++].n = (int)n; memset(b, 0, sizeof b);
 }
@@ -302,6 +309,17 @@ static i64 mac_prim(i64 nm, i64 m) {
     hmac256(k, kn, (u8 *)m + 8, *(i64 *)m, (u8 *)p + 8); return p;
 }
 static i64 mact_prim(i64 nm, i64 m) { DB_MARK(DB_MAC); return mac_prim(nm, m); }
+static const u8 *sig_key(i64 nm, const char *who, u8 *tk) {
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8;
+    for (int i = 0; i < sig_nkeys; i++) if ((i64)strlen(sig_keys[i].name) == nn && !memcmp(sig_keys[i].name, ns, nn)) return sig_keys[i].d;
+    if (mac_serving) { fprintf(stderr, "pure serve: (%s \"%.*s\" ...) has no signing key: pass --key %.*s=FILE with an EC P-256 private key in PEM\n", who, (int)nn, ns, (int)nn, ns); __builtin_trap(); }
+    for (u8 c = 0;; c++) { Sha256 s; sha256_init(&s); sha256_up(&s, "pure test signing key ", 22); sha256_up(&s, ns, nn); sha256_up(&s, &c, 1); sha256_fin(&s, tk); if (p256_scalar_ok(tk)) return tk; }
+}
+static i64 bytes_new(const u8 *p, i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; memcpy((u8 *)r + 8, p, n); if (n & 7) memset((u8 *)r + 8 + n, 0, 8 - (n & 7)); return r; }
+static i64 sign_prim(i64 nm, i64 m) { u8 tk[32], sig[64]; p256_sign(sig_key(nm, "sign", tk), (u8 *)m + 8, *(i64 *)m, sig); return bytes_new(sig, 64); }
+static i64 signt_prim(i64 nm, i64 m) { DB_MARK(DB_SIGN); return sign_prim(nm, m); }
+static i64 pubkey_prim(i64 nm) { u8 tk[32], pub[65]; p256_pub(sig_key(nm, "public-key", tk), pub); return bytes_new(pub, 65); }
+static i64 pubkeyt_prim(i64 nm) { DB_MARK(DB_PUBKEY); return pubkey_prim(nm); }
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
@@ -358,6 +376,8 @@ static void db_init(void) {
         [DB_BLOB_FIND] = { "blob-find", blob_find_prim, blob_findt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_INT },
         [DB_PRESIGN] = { "presign", presign_prim, presignt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_BYTES },
         [DB_SAME] = { "bytes-same", same_prim, samet_prim, 2, { T_BYTES, T_BYTES }, T_INT },
+        [DB_SIGN] = { "sign", sign_prim, signt_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_PUBKEY] = { "public-key", pubkey_prim, pubkeyt_prim, 1, { T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -403,7 +423,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: return smt_ufcall(b, defs[e->a], e); /* hashes: functions of their inputs, 32 bytes long */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;
     case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */
