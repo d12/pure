@@ -1,5 +1,5 @@
 /* Command-line drivers (minimal; the session/bench drivers are the next step, see docs/design.md). */
-static void usage(void) { die("usage: kxc run FILE FN [ARGS...] | kxc test FILE | kxc prove FILE | kxc disasm FILE FN"); }
+static void usage(void) { die("usage: pure run FILE FN [ARGS...] | pure test FILE | pure prove FILE | pure disasm FILE FN"); }
 int main(int argc, char **argv) {
     if (argc < 3) usage();
     sym_init(); runtime_init();
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
         return bad != 0;
     } else if (!strcmp(argv[1], "disasm")) {
         if (argc < 4) usage(); Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d) die("no def");
-        for (int arch = 0; arch < 2; arch++) { char path[64]; snprintf(path, sizeof path, "/tmp/kx_%s.bin", arch ? "a64" : "x64");
+        for (int arch = 0; arch < 2; arch++) { char path[64]; snprintf(path, sizeof path, "/tmp/pure_%s.bin", arch ? "a64" : "x64");
             int len = codegen(d, arch, 0); FILE *f = fopen(path, "wb"); fwrite(cb, 1, len, f); fclose(f);
             printf("== %s, %d bytes: %s\n", arch ? "arm64" : "x86-64", len, path); }
     } else usage();

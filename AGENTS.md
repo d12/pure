@@ -12,7 +12,7 @@ These rules come from Nat and override anything below that conflicts with them, 
 
 ## What we are building
 
-A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the **kx** native prototype in `src/`, described in `docs/design.md`.
+A programming language, toolchain and eventually a web framework (the long-term target is replacing Rails), designed from the ground up for agents rather than humans. Read `docs/PROMPTS.md` before doing anything substantial; prompt 3 is the current brief. The current implementation is the native prototype in `src/` (the `pure` binary; source files use `.pure`). The language was called kx until 2026-12-13; the frozen material under `research/` still uses that name. It is described in `docs/design.md`.
 
 Optimise, in this order of concern:
 
@@ -36,9 +36,9 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 
 | Path | Contents |
 |---|---|
-| `src/kxc.c` | The native compiler/runtime in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge. Single translation unit. |
-| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`); `#include`d by `kxc.c`, not compiled separately. |
-| `examples/` | `.kx` programs with tests and proofs. Every file here is run by `make check`. |
+| `src/pure.c` | The native compiler/runtime in C: reader, content hashing, x86-64 and ARM64 code generators, code cache, test tracer, Z3 proof bridge. Single translation unit. |
+| `src/drivers.c` | CLI drivers (`run`, `test`, `prove`, `disasm`); `#include`d by `pure.c`, not compiled separately. |
+| `examples/` | `.pure` programs with tests and proofs. Every file here is run by `make check`. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `research/reports/` | Two research reports on precise test selection that led to this design. |
@@ -49,16 +49,16 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ## Build, test, prove
 
 ```bash
-make            # build/kxc
-make test       # run tests in every examples/*.kx
+make            # build/pure
+make test       # run tests in every examples/*.pure
 make prove      # run proofs; needs z3 on PATH
 make check      # test + prove over every example (not during rapid development)
-make arm64      # static ARM64 build at build/kxc-a64 (needs gcc-aarch64-linux-gnu)
+make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 ```
 
 `make prove` treats claims named `wrong-*` as deliberate counterexamples that must be refuted; every other claim must be proved.
 
-Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/kxc-a64 test examples/basics.kx`. Native macOS needs `MAP_JIT` support, which is not done yet (see the roadmap).
+Sandbox setup, if missing: `pip install z3-solver` puts `z3` on PATH. For ARM64 under emulation: `apt-get install qemu-user gcc-aarch64-linux-gnu`, then `make arm64 && qemu-aarch64 build/pure-a64 test examples/basics.pure`. Native macOS needs `MAP_JIT` support, which is not done yet (see the roadmap).
 
 ## Invariants that must hold
 

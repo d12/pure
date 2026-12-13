@@ -1,4 +1,4 @@
-/* kxc: a native prototype of a language built for exact test selection,
+/* pure: the native prototype of a language built for exact test selection,
  * per-definition incremental compilation and machine-checked proofs.
  *
  * Language (the surface syntax is an interchange format for agents; the
