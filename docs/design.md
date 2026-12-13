@@ -141,12 +141,89 @@ From the Python prototype (`research/python-prototype/`, report 2):
   - Running 6,000 tests (mean 6 definitions executed, static closure up to 31): 30–56 ms with closure-sized traces, against 120–158 ms when every test cleared and scanned the whole trace table.
   - `basics.pure` warm start: compile 0.007–0.02 ms from the pack, against 0.14–0.25 ms cold.
 
+## Benchmarks (`bench/`)
+
+Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.
+
+**Speed** (`bench/run.sh /opt/ruby-3.3.6-yjit/bin/ruby`). Every implementation in `bench/kernels.{pure,c,rb,py,js}` runs the same algorithm and must return the same result. Times are the kernel alone, in ms, timed inside the process, best of 3 (one run when it takes over 2 s); Ruby, Python and Node first call the kernel 40 times on n = 50, because YJIT only compiles a method after 30 calls and cannot replace a running loop. Pure's time excludes load and compile (0.3 ms for the whole file). "C -O2 noinline" marks every function `noinline`, as Pure never inlines.
+
+| kernel | Pure | C -O0 | C -O2 | C -O2 noinline | Ruby | Ruby YJIT | Python | Node |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| nested 10000 | 55.9 | 196.6 | 32.1 | 32.8 | 3,471 | 691 | 5,300 | 78.0 |
+| primes 1000000 | 178.0 | 178.1 | 176.2 | 176.9 | 1,934 | 203 | 3,156 | 107.5 |
+| chain 10000000 | 77.5 | 71.2 | 2.6 | 67.0 | 1,718 | 261 | 2,220 | 19.1 |
+| collatz 1000000 | 332.6 | 342.7 | 177.6 | 175.7 | 5,395 | 848 | 7,035 | 1,228 |
+| strings 100000000 | 498.0 | 514.5 | 256.1 | 243.4 | 5,341 | 4,292 | 3,208 | 422.4 |
+
+- nested: sum over i, j < n of `(i*j) xor (i+j)`, 10^8 inner iterations. primes: trial division up to √n, below 10^6. chain: a loop calling c1 → c2 → … → c8 (8 calls per iteration, 8×10^7 calls). collatz: total steps to reach 1 for every k < 10^6 (1.3×10^8 steps). strings: build a 100 MB string, upper-case it, count one byte. In Ruby and Python, the string build is a loop but `upcase`/`upper` and `count` are the C built-ins that real code would use.
+- **Pure takes 1.0–1.9× the time of C -O2** (1.16× of C -O2 noinline on chain; gcc's inlined chain is 30× faster), and is within 10% of C -O0 or faster on every kernel. It is 1.1–12× faster than YJIT (1.1× only on primes, where 64-bit division dominates) and 11–62× faster than CRuby, so the "Ruby is the upper bound" goal holds. Node beats Pure on primes (V8 divides in 32 bits once it sees small integers; 64-bit `idiv` dominates every 64-bit implementation, so C -O2 gains nothing here), on chain (V8 inlines the chain, as gcc -O2 does) and on strings (V8 keeps the loops tight with no bounds checks).
+- **Code size** (`bench/size.sh`): machine code for the 17 kernel functions against gcc's `.text` for the same functions (no `main`, no unwind tables, no CET padding; C's strings calls `malloc`/`free`, Pure's allocates inline from the arena).
+
+| compiler | x86-64 bytes | ARM64 bytes |
+|---|---:|---:|
+| Pure | 2,066 | 2,760 |
+| gcc -O0 | 1,066 | 1,348 |
+| gcc -O2 | 893 | 936 |
+| gcc -Os | 488 | 744 |
+| gcc -O2 noinline | 781 | 952 |
+| gcc -Os noinline | 462 | 792 |
+
+Pure's code is about 2× gcc -O0 and 2.3–3× gcc -O2.
+
+**Codegen weaknesses these kernels show** (reported here, not fixed; `build/pure disasm bench/kernels.pure FN`):
+
+1. Every operation goes through the accumulator: `mov rax, r13; imul rax, rbx; mov r12, rax` where gcc emits `imul r12, r13, rbx` or `lea`. This is most of the 2× size and much of the nested and collatz gap.
+2. Only callee-saved registers are allocated (5 on x86-64). In `nested`, the outer accumulator and both loop bounds live on the stack although rcx, rsi and r8–r11 are free in a leaf function. Leaf functions should use caller-saved registers and skip saving and restoring.
+3. Every function pushes all the callee-saved registers it uses, plus rbp, even trivial leaves (`c8`); prologue and epilogue are a large part of chain's cost per call.
+4. Constant shifts load the count into rcx (`mov ecx, 1; sar rax, cl`) instead of `sar rax, 1`; `band x 1 == 0` emits `and` then `cmp 0` instead of `test`.
+5. `while` loops are not rotated: two jumps per iteration (collatz), against one for `for`.
+6. Parameters are copied into their home register through rax on entry.
+7. Calls are `call [abs slot]`: the price of one-edit relinking, about 0.13 ns more per call than a direct call here (Pure 77.5 ms against C noinline 67.0 ms for 8×10^7 calls on chain). An inliner keyed on callee Merkle hashes, recompiling callers when a callee changes, could recover gcc's 2.6 ms for hot paths, at the cost of the one-definition recompile rule for those callers.
+
+**Scale** (`bench/scale.c`, which includes `src/pure.c` with its own `main`; `bench/gen_scale.py` makes the program). The generated program has 100,000 functions in 10 layers, each calling two functions of the layer below, and 6,000 tests calling a random function of a random layer (mean trace 197 definitions): 6.4 MB of source. 200 single-definition edits follow, one at a time; three in four change a constant, one in four also retargets a callee.
+
+```
+python3 bench/gen_scale.py build/bench/scale.pure build/bench/scale.edits
+gcc -O2 -w -o build/bench/scale bench/scale.c && build/bench/scale build/bench/scale.pure build/bench/scale.edits
+```
+
+Two runs of the same build varied by up to 1.7× (the sandbox is noisy); this is the faster one, with `PURE_CACHE=off`.
+
+| phase | time |
+|---|---:|
+| read 6.4 MB file | 2.7 ms |
+| parse + check + hash (BLAKE3), 106,000 definitions | 422 ms (4.0 µs/def) |
+| cold compile, production / traced | 200 / 204 ms (1.9 µs/def; 8.0 / 8.9 MB of code) |
+| warm compile from the in-process code cache, production / traced | 37 / 36 ms |
+| run all 6,000 tests with traces, first time | 322 ms (54 µs/test) |
+| rerun all 6,000 tests with traces / untraced production code | 244 / 53 ms |
+| re-read the whole program into the live store, then relink from cache | 473 + 69 ms |
+
+Per edit (200 edits; mean 10.9 tests selected and 201 definitions re-hashed per edit):
+
+| phase | median | mean | p90 | max |
+|---|---:|---:|---:|---:|
+| parse | 0.010 ms | 0.013 | 0.019 | 0.067 |
+| put_def (callee, arity and recursion checks) | 0.023 ms | 0.043 | 0.108 | 0.265 |
+| re-hash dependents (Merkle) | 0.025 ms | 0.238 | 0.819 | 3.11 |
+| codegen + slot patch, both modes | 0.007 ms | 0.009 | 0.014 | 0.044 |
+| select | 0.006 ms | 0.030 | 0.091 | 0.309 |
+| run selected tests | 0.090 ms | 1.56 | 4.49 | 22.5 |
+| **total** | **0.208 ms** | 1.90 | 5.37 | 25.8 |
+
+Soundness: on every 10th edit all 6,000 tests were rerun; no test outside the selection changed (0 missed in 20 checks).
+
+- **Compiling an edit is about 65 µs at the median at 100k definitions** (parse to slot patch); the median edit including its test runs is 0.21 ms, inside the 1 ms target. The tail is set by how many definitions and tests sit above the edited one: an edit to a leaf re-hashes up to a few thousand ancestors (3.1 ms) and reruns hundreds of tests (22 ms).
+- **Tracing costs 4.6× the tests' own work** (244 ms traced against 53 ms untraced). The per-call byte store is cheap; the cost is per-test bookkeeping in `exec_traced`: recomputing the test's static closure (here up to 1,023 definitions), clearing and scanning it, `qsort` and fresh allocations. Caching each test's closure until an edit touches it would remove most of it.
+- **Re-hashing dependents is the largest compile-side tail.** Merkle hashes of every transitive caller change on each edit (BLAKE3 since #4). Only shallow hashes drive selection and code keys, so Merkle hashes could be recomputed lazily, when a proof needs them.
+- `put_def`'s recursion check clears a `nsym`-byte visited array for each callee: 2 × 106 KB per edit, most of its 23 µs median. An epoch-stamped visited array, as `closure()` already uses, would make it proportional to the reachable callees.
+- Cold builds cost about 8 µs per definition end to end (parse, check, hash, both compiles), about 0.8 s for 100k definitions in one thread. Re-reading the whole file costs about 0.5 s, so the edit loop must keep the live store and apply edits rather than reload the file.
+
 ## Next steps (the plan when this was handed off)
 
 1. **Benchmarks and an edit-loop driver**:
    - *Session mode:* done (`pure session`, above). Still to do: multi-form edits applied atomically (so a signature change can update its callers in one step), deletions, re-proving the claims whose Merkle closure an edit touched, and a session that takes edits from stdin as a long-running agent server.
-   - *Scale mode:* generate about 100k definitions and 6k tests; measure cold build, warm build from cache, single-edit latency (target well under 1 ms), and the cost of re-reading the whole source file.
-   - *Speed:* the same kernels (nested arithmetic loops, primes, call-heavy chains, Collatz) in Pure, C at -O0 and -O2, Ruby 3.3 (also with `--yjit`), Python 3.13 and Node 22. Also code size against gcc's `.text`.
+   - *Scale mode* and *speed*: done, in `bench/` (see Benchmarks above). Next: fix the codegen weaknesses listed there and rerun on Graviton and the M2.
 2. **Proof-driven early cutoff**: done. Next: a cost model, so a proof is tried only when the selected tests' recorded run time exceeds the expected proof time (or proofs run in the background while tests run, and cancel the reruns they make redundant); and caching equivalence verdicts by the pair of Merkle hashes.
 3. **A persistent code cache on disk**: done (`src/pack.c`). Next: persist the parsed definition store too, so a warm start skips re-reading the source (now the dominant start-up cost), and compact the pack (it only grows).
 4. **A minimal ELF writer**: done (`pure build`, `src/elf.c`). Still to do: a Mach-O writer with an ad-hoc code signature for macOS executables, and running the ELF on real Graviton.
