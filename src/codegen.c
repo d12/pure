@@ -27,40 +27,99 @@ static void e8(u8 b) { cb[cpos++] = b; }
 static void e32(u32 w) { memcpy(cb + cpos, &w, 4); cpos += 4; }
 static void ei(u32 w) { e32(w); } /* one ARM64 instruction */
 
-#define MAXVS 4096
-static int vreg[MAXVS], vmem[MAXVS], nvs, nsaved, nmem, tt, tmax, counting, loopdepth, traced, cur_sym;
+/* Register allocation.  Every local and temporary is a virtual slot ("vs");
+ * temporaries are never reused.  A counting pass emits the body with every vs
+ * in memory and logs each read, write, label, jump and call, weighting uses by
+ * loop depth.  The log is the control-flow graph: backward liveness over its
+ * blocks gives, at every write, the slots live after it (they interfere with
+ * the written one) and, at every call, the slots live across it.  Slots then
+ * get registers by weight: one live across no call may take a caller-saved
+ * register (free in leaves), otherwise a callee-saved one; a slot copied to or
+ * from another prefers that one's register, so the copy disappears.  Every
+ * emitter reads all its operands before it writes its destination, which is
+ * what lets non-interfering slots share a register.  All of this reads only
+ * the definition's own body. */
+#define MAXVS (1 << 16)
+static int vreg[MAXVS], vmem[MAXVS], nread[MAXVS], vinit;
 static double weight[MAXVS];
-static const int X_SAVED[] = { 3, 12, 13, 14, 15 }, X_ARGS[] = { 7, 6, 2, 1, 8, 9 };
-static const int A_SAVED[] = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
+static int nmem, ntmp, counting, loopdepth, traced, cur_sym, leaf, nsaved, saved[16];
+static int ncalls, nmoves, mv_a[1 << 14], mv_b[1 << 14];
+enum { E_R, E_W, E_LAB, E_JMP, E_JCC, E_CALL };
+static u8 *evk; static int *eva, nev, evcap;
+static void ev(int k, int a) {
+    if (!counting) return;
+    if (nev == evcap) { evcap = evcap ? 2 * evcap : 4096; evk = realloc(evk, evcap); eva = realloc(eva, evcap * sizeof(int)); if (!evk || !eva) die("oom"); }
+    evk[nev] = k; eva[nev] = a; nev++;
+}
+static const int X_ARGS[] = { 7, 6, 2, 1, 8, 9 }, X_CALLER[] = { 7, 6, 8, 9, 10, 11 }, X_CALLEE[] = { 3, 12, 13, 14, 15, 5 };
+static const int A_CALLER[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15 }, A_CALLEE[] = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 #define XA 0
 #define XB 1
+#define XC 2
 #define AA 9
 #define AB 10
 #define AC 11
 static int RA(void) { return ARCH == X64 ? XA : AA; }
 static int RB(void) { return ARCH == X64 ? XB : AB; }
+static int RC(void) { return ARCH == X64 ? XC : AC; }
+#define RET 0 /* rax | x0 */
 
-static int lab_pos[1 << 16], nlab; static struct { int pos, lab, kind; } fix[1 << 16]; static int nfix;
-static int newlab(void) { lab_pos[nlab] = -1; return nlab++; }
-static void place(int l) { lab_pos[l] = cpos; }
+static int lab_pos[1 << 16], nlab; static struct { int pos, lab, kind, j; } fix[1 << 16]; static int nfix;
+/* x86 jumps start short (rel8); one that does not reach is made long and the body re-emitted */
+static u8 jlong[1 << 16]; static int njmp, relax;
+static int newlab(void) { if (nlab >= 1 << 16) die("too many labels"); lab_pos[nlab] = -1; return nlab++; }
+static int lastjmp_end = -1, lastjmp_start, lastjmp_lab;
+/* a jump to the very next instruction (an empty else, a coalesced copy) is dropped as the label lands on it */
+static void place(int l) {
+    if (!counting && cpos == lastjmp_end && lastjmp_lab == l) {
+        int old = cpos; cpos = lastjmp_start; nfix--;
+        for (int i = 0; i < nlab; i++) if (lab_pos[i] == old) lab_pos[i] = cpos;
+        lastjmp_end = -1;
+    }
+    lab_pos[l] = cpos; ev(E_LAB, l);
+}
 
-static void use(int vs) { if (counting) weight[vs] += loopdepth > 6 ? 1e6 : (double[]){ 1, 8, 64, 512, 4096, 32768, 262144 }[loopdepth]; }
-static int alloc_tmp(void) { int r = tt++; if (tt > tmax) tmax = tt; if (tt >= MAXVS) die("too many temps"); return r; }
+static void vs_init(int v) { vreg[v] = -1; vmem[v] = v; nread[v] = 0; weight[v] = 0; }
+static void use(int vs, int rd) {
+    if (!counting) return;
+    ev(rd ? E_R : E_W, vs); nread[vs] += rd;
+    weight[vs] += loopdepth > 6 ? 1e6 : (double[]){ 1, 8, 64, 512, 4096, 32768, 262144 }[loopdepth];
+}
+static int alloc_tmp(void) { int r = ntmp++; if (ntmp >= MAXVS) die("definition too large (temporaries)"); if (counting && r >= vinit) { vs_init(r); vinit = r + 1; } return r; }
+
+typedef struct { int k; i64 v; } Op; enum { O_IMM, O_VS, O_R };
+#define IMM(x) ((Op){ O_IMM, (x) })
+#define VS(x) ((Op){ O_VS, (x) })
+#define RG(x) ((Op){ O_R, (x) })
+/* destinations: a vs (>= 0), anywhere (a fresh temporary), or a physical register */
+#define ANY (-1)
+#define REGD(r) (-2 - (r))
+static int peek(Op o) { return o.k == O_R ? (int)o.v : o.k == O_VS ? vreg[o.v] : -1; }
+static int fits32(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
 /* ---- x86-64 helpers */
-static int xmem_disp(int vs) { return -8 * (nsaved + 1 + vmem[vs]); }
 static void x_rex(int reg, int rm) { e8(0x48 | ((reg >> 3) << 2) | (rm >> 3)); }
 static void x_rr(const u8 *op, int nop, int reg, int rm) { x_rex(reg, rm); for (int i = 0; i < nop; i++) e8(op[i]); e8(0xC0 | ((reg & 7) << 3) | (rm & 7)); }
-static void x_rvs(const u8 *op, int nop, int reg, int vs) {
-    use(vs);
-    if (vreg[vs] >= 0) { x_rr(op, nop, reg, vreg[vs]); return; }
-    x_rex(reg, 5); for (int i = 0; i < nop; i++) e8(op[i]);
-    int d = xmem_disp(vs);
-    if (d >= -128) { e8(0x45 | ((reg & 7) << 3)); e8((u8)d); } else { e8(0x85 | ((reg & 7) << 3)); e32(d); }
+/* x86 [base + idx*scale + disp] operand; idx < 0 for none */
+static void x_mem(const u8 *op, int nop, int reg, int base, int idx, int sc, int disp) {
+    e8(0x48 | ((reg >> 3) << 2) | (idx >= 0 ? (idx >> 3) << 1 : 0) | (base >> 3)); for (int i = 0; i < nop; i++) e8(op[i]);
+    int md = disp == 0 && (base & 7) != 5 ? 0 : disp >= -128 && disp < 128 ? 1 : 2;
+    if (idx >= 0 || (base & 7) == 4) { e8(md << 6 | (reg & 7) << 3 | 4); e8((idx >= 0 ? sc << 6 | (idx & 7) << 3 : 4 << 3) | (base & 7)); }
+    else e8(md << 6 | (reg & 7) << 3 | (base & 7));
+    if (md == 1) e8((u8)disp); else if (md == 2) e32(disp);
+}
+/* op reg, r/m where r/m is a vs (register or [rsp + slot]) or a physical register */
+static void x_rm(const u8 *op, int nop, int reg, Op o) {
+    int r = peek(o); if (o.k == O_VS) use(o.v, 1);
+    if (r >= 0) x_rr(op, nop, reg, r); else x_mem(op, nop, reg, 4, -1, 0, 8 * vmem[o.v]);
+}
+static void x_alu_i(int ext, int r, i64 v) { /* add/or/and/sub/xor/cmp r, imm */
+    x_rex(0, r); if (v >= -128 && v < 128) { e8(0x83); e8(0xC0 | ext << 3 | (r & 7)); e8((u8)v); } else { e8(0x81); e8(0xC0 | ext << 3 | (r & 7)); e32((u32)v); }
 }
 static void x_movimm(int r, i64 v) {
-    if (v >= 0 && v <= 0xffffffffLL) { if (r >= 8) e8(0x41); e8(0xB8 + (r & 7)); e32((u32)v); }
-    else if (v >= INT32_MIN && v <= INT32_MAX) { x_rex(0, r); e8(0xC7); e8(0xC0 | (r & 7)); e32((u32)v); }
+    if (v == 0) { if (r >= 8) e8(0x45); e8(0x31); e8(0xC0 | (r & 7) << 3 | (r & 7)); } /* xor r32, r32 (flags are dead wherever constants load) */
+    else if (v > 0 && v <= 0xffffffffLL) { if (r >= 8) e8(0x41); e8(0xB8 + (r & 7)); e32((u32)v); }
+    else if (fits32(v)) { x_rex(0, r); e8(0xC7); e8(0xC0 | (r & 7)); e32((u32)v); }
     else { x_rex(0, r); e8(0xB8 + (r & 7)); memcpy(cb + cpos, &v, 8); cpos += 8; }
 }
 /* ---- ARM64 helpers */
@@ -73,110 +132,234 @@ static void a_movimm(int d, i64 v) {
         ei((first ? 0xD2800000 : 0xF2800000) | hw << 21 | c << 5 | d); first = 0; }
 }
 static void a_mov(int d, int m) { if (d != m) ei(0xAA0003E0 | m << 16 | d); }
-static void a_ldst(int ld, int r, int vs) { use(vs); ei((ld ? 0xF9400000 : 0xF9000000) | (u32)vmem[vs] << 10 | 31 << 5 | r); }
+/* N:immr:imms of a logical (bitmask) immediate, or -1 if v has none */
+static int a_logimm(u64 v) {
+    if (v == 0 || v == ~0ULL) return -1;
+    int size = 64;
+    while (size > 2) { int h = size / 2; u64 m = (1ULL << h) - 1; if ((v & m) != ((v >> h) & m)) break; size = h; }
+    u64 mask = size == 64 ? ~0ULL : (1ULL << size) - 1, e = v & mask; int ones = __builtin_popcountll(e);
+    u64 run = ones == 64 ? ~0ULL : (1ULL << ones) - 1;
+    for (int r = 0; r < size; r++) {
+        u64 rot = r ? ((e >> r) | (e << (size - r))) & mask : e;
+        if (rot == run) { int immr = (size - r) % size, imms = ((~(size - 1) << 1) & 0x3f) | (ones - 1); return (size == 64) << 12 | immr << 6 | imms; }
+    }
+    return -1;
+}
+static void a_ldst(int ld, int r, int vs) { ei((ld ? 0xF9400000 : 0xF9000000) | (u32)vmem[vs] << 10 | 31 << 5 | r); }
 
-typedef struct { int k; i64 v; } Op; enum { O_IMM, O_VS, O_A };
-
+/* ---- moves */
+static void mov_rr(int d, int s) { if (d == s) return; if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, s, d); else a_mov(d, s); }
+static void mov_ri(int d, i64 v) { if (ARCH == X64) x_movimm(d, v); else a_movimm(d, v); }
 static void load(int r, Op o) {
-    if (o.k == O_A) { if (r != RA()) { if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, XA, r); else a_mov(r, AA); } return; }
-    if (o.k == O_IMM) { if (ARCH == X64) x_movimm(r, o.v); else a_movimm(r, o.v); return; }
-    int vs = o.v;
-    if (vreg[vs] >= 0) { use(vs); if (vreg[vs] != r) { if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, vreg[vs], r); else a_mov(r, vreg[vs]); } return; }
-    if (ARCH == X64) x_rvs((u8[]){ 0x8B }, 1, r, vs); else a_ldst(1, r, vs);
+    if (o.k == O_IMM) { mov_ri(r, o.v); return; }
+    if (o.k == O_R) { mov_rr(r, o.v); return; }
+    int vs = o.v; use(vs, 1);
+    if (vreg[vs] >= 0) { mov_rr(r, vreg[vs]); return; }
+    if (ARCH == X64) x_mem((u8[]){ 0x8B }, 1, r, 4, -1, 0, 8 * vmem[vs]); else a_ldst(1, r, vs);
 }
-static void store(int vs, int r) {
-    if (vreg[vs] >= 0) { use(vs); if (vreg[vs] != r) { if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, r, vreg[vs]); else a_mov(vreg[vs], r); } return; }
-    if (ARCH == X64) x_rvs((u8[]){ 0x89 }, 1, r, vs); else a_ldst(0, r, vs);
+static void store_r(int vs, int r) {
+    use(vs, 0);
+    if (vreg[vs] >= 0) mov_rr(vreg[vs], r);
+    else if (vmem[vs] >= 0) { if (ARCH == X64) x_mem((u8[]){ 0x89 }, 1, r, 4, -1, 0, 8 * vmem[vs]); else a_ldst(0, r, vs); }
 }
-/* register holding operand o (ARM): its home register, or B after a load */
-static int a_reg(Op o, int scratch) { if (o.k == O_VS && vreg[o.v] >= 0) { use(o.v); return vreg[o.v]; } load(scratch, o); return scratch; }
+/* register holding o: its home, or scratch after a load */
+static int opreg(Op o, int scratch) { int r = peek(o); if (r >= 0) { if (o.k == O_VS) use(o.v, 1); return r; } load(scratch, o); return scratch; }
+static int dst_reg(int D) { return D <= -2 ? -2 - D : vreg[D] >= 0 ? vreg[D] : RA(); }
+static Op done(int D, int d) { if (D <= -2) { mov_rr(-2 - D, d); return RG(-2 - D); } store_r(D, d); return VS(D); }
+/* D = o */
+static void put(int D, Op o) {
+    if (D <= -2) { load(-2 - D, o); return; }
+    if (o.k == O_VS && o.v == D) return;
+    if (counting && o.k == O_VS && nmoves < 1 << 14) { mv_a[nmoves] = D; mv_b[nmoves] = o.v; nmoves++; }
+    if (vreg[D] >= 0) { load(vreg[D], o); use(D, 0); return; }
+    if (!counting && vmem[D] < 0) return; /* never read */
+    store_r(D, opreg(o, RA()));
+}
 
 enum { C_EQ, C_NE, C_LT, C_LE, C_GT, C_GE, C_B, C_AE, C_A, C_BE };
 static const u8 X_CC[] = { 4, 5, 0xC, 0xE, 0xF, 0xD, 2, 3, 7, 6 }, A_CC[] = { 0, 1, 11, 13, 12, 10, 3, 2, 8, 9 };
 static int inv(int c) { static const int I[] = { C_NE, C_EQ, C_GE, C_GT, C_LE, C_LT, C_AE, C_B, C_BE, C_A }; return I[c]; }
+static int swapc(int c) { static const int S[] = { C_EQ, C_NE, C_GT, C_GE, C_LT, C_LE, C_A, C_BE, C_B, C_AE }; return S[c]; }
 
-/* A = A op b, for + - * band bor bxor */
-static void binop(int p, Op b) {
-    if (ARCH == X64) {
-        static const u8 ext[] = { [P_ADD] = 0, [P_SUB] = 5, [P_BAND] = 4, [P_BOR] = 1, [P_BXOR] = 6 };
-        static const u8 opc[] = { [P_ADD] = 0x03, [P_SUB] = 0x2B, [P_BAND] = 0x23, [P_BOR] = 0x0B, [P_BXOR] = 0x33 };
-        if (b.k == O_IMM && b.v >= INT32_MIN && b.v <= INT32_MAX) {
-            if (p == P_MUL) { x_rr((u8[]){ 0x69 }, 1, XA, XA); e32((u32)b.v); }
-            else { x_rex(0, XA); e8(0x81); e8(0xC0 | ext[p] << 3 | XA); e32((u32)b.v); }
+/* the semantics of every primitive on constants: identical to the emitted code (ARM64's) */
+static i64 fold(int p, i64 a, i64 b) {
+    u64 x = a, y = b;
+    switch (p) {
+    case P_ADD: return (i64)(x + y); case P_SUB: return (i64)(x - y); case P_MUL: return (i64)(x * y);
+    case P_DIV: return b == 0 ? 0 : (a == INT64_MIN && b == -1) ? a : a / b;
+    case P_MOD: return b == 0 ? a : b == -1 ? 0 : a % b;
+    case P_BAND: return a & b; case P_BOR: return a | b; case P_BXOR: return a ^ b;
+    case P_SHL: return (i64)(x << (b & 63)); case P_SHR: return a >> (b & 63);
+    case P_MIN: return a < b ? a : b; case P_MAX: return a > b ? a : b;
+    case P_EQ: return a == b; case P_NE: return a != b; case P_LT: return a < b; case P_LE: return a <= b; case P_GT: return a > b; case P_GE: return a >= b;
+    case P_NEG: return (i64)(0 - x); case P_NOT: return a == 0;
+    }
+    die("fold"); return 0;
+}
+
+static void shift(int p, int d, Op a, Op b);
+/* d = a op b for + - * band bor bxor; d may share a register with a or b */
+static void arith(int p, int d, Op a, Op b) {
+    if (a.k == O_IMM && b.k == O_IMM) { mov_ri(d, fold(p, a.v, b.v)); return; }
+    if (a.k == O_IMM && p != P_SUB) { Op t = a; a = b; b = t; }
+    if (p == P_MUL && b.k == O_IMM && b.v > 0) { /* x*2^k is a shift; x*3, x*5, x*9 one lea or add-shifted (all wrap identically) */
+        i64 v = b.v; int k = __builtin_ctzll(v);
+        if (v == 1LL << k) { shift(P_SHL, d, a, IMM(k)); return; }
+        if (v == 3 || v == 5 || v == 9) {
+            int sh = v == 3 ? 1 : v == 5 ? 2 : 3;
+            if (ARCH == X64) { int ra = peek(a); if (ra < 0) { load(d, a); ra = d; } else if (a.k == O_VS) use(a.v, 1); x_mem((u8[]){ 0x8D }, 1, d, ra, ra, sh, 0); }
+            else { int ra = opreg(a, AA); ei(0x8B000000 | ra << 16 | (u32)sh << 10 | ra << 5 | d); }
             return;
         }
-        if (b.k == O_IMM) { load(XB, b); b = (Op){ O_VS, -1 }; }
-        if (b.v == -1) { if (p == P_MUL) x_rr((u8[]){ 0x0F, 0xAF }, 2, XA, XB); else x_rr(&opc[p], 1, XA, XB); return; }
-        if (p == P_MUL) x_rvs((u8[]){ 0x0F, 0xAF }, 2, XA, b.v); else x_rvs(&opc[p], 1, XA, b.v);
+    }
+    if (ARCH == X64) {
+        static const u8 opc[] = { [P_ADD] = 0x03, [P_SUB] = 0x2B, [P_BAND] = 0x23, [P_BOR] = 0x0B, [P_BXOR] = 0x33 };
+        static const u8 ext[] = { [P_ADD] = 0, [P_SUB] = 5, [P_BAND] = 4, [P_BOR] = 1, [P_BXOR] = 6 };
+        const u8 *op = p == P_MUL ? (const u8[]){ 0x0F, 0xAF } : &opc[p]; int nop = p == P_MUL ? 2 : 1;
+        if (b.k == O_IMM && !fits32(b.v)) { mov_ri(XB, b.v); b = RG(XB); }
+        if (a.k == O_IMM) { /* imm - b */
+            if (peek(b) == d) { if (b.k == O_VS) use(b.v, 1); x_rex(0, d); e8(0xF7); e8(0xD8 | (d & 7)); if (!fits32(a.v)) { mov_ri(XB, a.v); x_rr(&opc[P_ADD], 1, d, XB); } else if (a.v) x_alu_i(0, d, a.v); }
+            else { mov_ri(d, a.v); x_rm(op, nop, d, b); }
+            return;
+        }
+        if (b.k == O_IMM) {
+            int ra = peek(a); i64 v = b.v;
+            if (p == P_MUL) { int small = v >= -128 && v < 128; if (a.k == O_R) x_rr((u8[]){ small ? 0x6B : 0x69 }, 1, d, ra); else x_rm((u8[]){ small ? 0x6B : 0x69 }, 1, d, a); if (small) e8((u8)v); else e32((u32)v); return; }
+            if (p == P_SUB && v != INT32_MIN) { p = P_ADD; v = -v; }
+            if (p == P_ADD && ra >= 0 && ra != d) { if (a.k == O_VS) use(a.v, 1); if (v) x_mem((u8[]){ 0x8D }, 1, d, ra, -1, 0, (int)v); else mov_rr(d, ra); return; }
+            load(d, a);
+            if (v || p == P_BAND) x_alu_i(ext[p], d, v);
+            return;
+        }
+        int ra = peek(a), rb = peek(b);
+        if (rb == d && ra != d) {
+            if (b.k == O_VS) use(b.v, 1);
+            if (p == P_SUB) { x_rex(0, d); e8(0xF7); e8(0xD8 | (d & 7)); x_rm(&opc[P_ADD], 1, d, a); } /* -b + a */
+            else x_rm(op, nop, d, a);
+            return;
+        }
+        if (p == P_ADD && ra >= 0 && rb >= 0 && ra != d) { if (a.k == O_VS) use(a.v, 1); if (b.k == O_VS) use(b.v, 1); x_mem((u8[]){ 0x8D }, 1, d, ra, rb, 0, 0); return; }
+        load(d, a); x_rm(op, nop, d, b);
         return;
     }
-    if (b.k == O_IMM && (p == P_ADD || p == P_SUB) && b.v > -4096 && b.v < 4096) {
-        int sub = (p == P_SUB) ^ (b.v < 0); u64 im = b.v < 0 ? -b.v : b.v;
-        ei((sub ? 0xD1000000 : 0x91000000) | (u32)im << 10 | AA << 5 | AA); return;
+    if (b.k == O_IMM) {
+        i64 v = b.v;
+        if ((p == P_ADD || p == P_SUB) && v > -4096 && v < 4096) {
+            int ra = opreg(a, AA), sub = (p == P_SUB) ^ (v < 0); u64 im = v < 0 ? -v : v;
+            if (!im) a_mov(d, ra); else ei((sub ? 0xD1000000 : 0x91000000) | (u32)im << 10 | ra << 5 | d);
+            return;
+        }
+        int li = (p == P_BAND || p == P_BOR || p == P_BXOR) ? a_logimm(v) : -1;
+        if (li >= 0) { int ra = opreg(a, AA); static const u32 lb[] = { [P_BAND] = 0x92000000, [P_BOR] = 0xB2000000, [P_BXOR] = 0xD2000000 }; ei(lb[p] | (u32)li << 10 | ra << 5 | d); return; }
     }
-    int m = a_reg(b, AB);
+    int ra = opreg(a, AA), rb = opreg(b, AB);
     static const u32 base[] = { [P_ADD] = 0x8B000000, [P_SUB] = 0xCB000000, [P_BAND] = 0x8A000000, [P_BOR] = 0xAA000000, [P_BXOR] = 0xCA000000 };
-    if (p == P_MUL) ei(0x9B007C00 | m << 16 | AA << 5 | AA); else ei(base[p] | m << 16 | AA << 5 | AA);
+    if (p == P_MUL) ei(0x9B007C00 | rb << 16 | ra << 5 | d); else ei(base[p] | rb << 16 | ra << 5 | d);
 }
-static void cmp(Op b) {
-    if (ARCH == X64) {
-        if (b.k == O_IMM && b.v >= INT32_MIN && b.v <= INT32_MAX) { x_rex(0, XA); e8(0x81); e8(0xF8 | XA); e32((u32)b.v); return; }
-        if (b.k == O_IMM) { load(XB, b); x_rr((u8[]){ 0x3B }, 1, XA, XB); return; }
-        x_rvs((u8[]){ 0x3B }, 1, XA, b.v); return;
+static void jcc(int c, int lab); static void jmp(int lab);
+static void x_neg(int d) { x_rex(0, d); e8(0xF7); e8(0xD8 | (d & 7)); }
+/* d = a shl/shr b: shift amounts mod 64, shr arithmetic */
+static void shift(int p, int d, Op a, Op b) {
+    if (a.k == O_IMM && b.k == O_IMM) { mov_ri(d, fold(p, a.v, b.v)); return; }
+    int ext = p == P_SHL ? 4 : 7;
+    if (b.k == O_IMM) {
+        int s = b.v & 63;
+        if (ARCH == X64) { load(d, a); if (s) { x_rex(0, d); e8(0xC1); e8(0xC0 | ext << 3 | (d & 7)); e8(s); } return; }
+        int ra = opreg(a, AA);
+        if (!s) a_mov(d, ra);
+        else if (p == P_SHL) ei(0xD3400000 | (u32)((64 - s) & 63) << 16 | (u32)(63 - s) << 10 | ra << 5 | d); /* lsl = ubfm */
+        else ei(0x93400000 | (u32)s << 16 | 63 << 10 | ra << 5 | d);                                        /* asr = sbfm */
+        return;
     }
-    if (b.k == O_IMM && b.v >= 0 && b.v < 4096) { ei(0xF100001F | (u32)b.v << 10 | AA << 5); return; }
-    int m = a_reg(b, AB); ei(0xEB00001F | m << 16 | AA << 5);
+    if (ARCH == X64) { load(XB, b); load(d, a); x_rex(0, d); e8(0xD3); e8(0xC0 | ext << 3 | (d & 7)); return; }
+    int ra = opreg(a, AA), rb = opreg(b, AB);
+    ei((p == P_SHL ? 0x9AC02000 : 0x9AC02800) | rb << 16 | ra << 5 | d);
 }
-static void setcc(int c) {
-    if (ARCH == X64) { e8(0x0F); e8(0x90 + X_CC[c]); e8(0xC0); e8(0x0F); e8(0xB6); e8(0xC0); }
-    else ei(0x9A9F07E0 | (u32)(A_CC[c] ^ 1) << 12 | AA);
+static void divmod(int ismod, int d, Op a, Op b) { /* ARM64 semantics: x/0 = 0, x%0 = x, MIN/-1 = MIN */
+    if (a.k == O_IMM && b.k == O_IMM) { mov_ri(d, fold(ismod ? P_MOD : P_DIV, a.v, b.v)); return; }
+    if (ARCH == A64) {
+        int ra = opreg(a, AA), rb = opreg(b, AB);
+        if (!ismod) ei(0x9AC00C00 | rb << 16 | ra << 5 | d);
+        else { ei(0x9AC00C00 | rb << 16 | ra << 5 | AC); ei(0x9B008000 | rb << 16 | ra << 10 | AC << 5 | d); }
+        return;
+    }
+    if (b.k == O_IMM && (b.v == 0 || b.v == -1)) { /* the two divisors idiv cannot take */
+        if (b.v == 0) { if (ismod) load(d, a); else mov_ri(d, 0); }
+        else if (ismod) mov_ri(d, 0); else { load(d, a); x_neg(d); }
+        return;
+    }
+    load(XA, a); load(XB, b);
+    if (b.k == O_IMM) { e8(0x48); e8(0x99); x_rex(0, XB); e8(0xF7); e8(0xF8 | XB); mov_rr(d, ismod ? XC : XA); return; }
+    int lz = newlab(), lm1 = newlab(), ld = newlab();
+    x_rr((u8[]){ 0x85 }, 1, XB, XB); jcc(C_EQ, lz);
+    x_rex(0, XB); e8(0x83); e8(0xF8 | XB); e8(0xFF); jcc(C_EQ, lm1);  /* cmp rcx, -1 */
+    e8(0x48); e8(0x99); x_rex(0, XB); e8(0xF7); e8(0xF8 | XB);          /* cqo; idiv rcx */
+    if (ismod) mov_rr(XA, XC);
+    jmp(ld); place(lm1);
+    if (ismod) mov_ri(XA, 0); else x_neg(XA);
+    jmp(ld); place(lz); if (!ismod) mov_ri(XA, 0); place(ld);
+    mov_rr(d, XA);
 }
-static void jmp_fix(int lab, int kind) { fix[nfix].pos = cpos; fix[nfix].lab = lab; fix[nfix].kind = kind; nfix++; }
+/* flags for a <c> b; returns the condition to test (swapped if the operands were) */
+static int emit_cmp(int c, Op a, Op b) {
+    if (a.k == O_IMM && b.k != O_IMM) { Op t = a; a = b; b = t; c = swapc(c); }
+    if (ARCH == X64) {
+        int ra = opreg(a, XA);
+        if (b.k == O_IMM) {
+            if (b.v == 0) x_rr((u8[]){ 0x85 }, 1, ra, ra);
+            else if (fits32(b.v)) x_alu_i(7, ra, b.v);
+            else { mov_ri(XB, b.v); x_rr((u8[]){ 0x3B }, 1, ra, XB); }
+        } else x_rm((u8[]){ 0x3B }, 1, ra, b);
+        return c;
+    }
+    int ra = opreg(a, AA);
+    if (b.k == O_IMM && b.v >= 0 && b.v < 4096) ei(0xF100001F | (u32)b.v << 10 | ra << 5);
+    else if (b.k == O_IMM && b.v < 0 && b.v > -4096) ei(0xB100001F | (u32)(-b.v) << 10 | ra << 5); /* cmn */
+    else { int rb = opreg(b, AB); ei(0xEB00001F | rb << 16 | ra << 5); }
+    return c;
+}
+static void emit_test(Op x, Op y) { /* flags of x & y */
+    if (x.k == O_IMM) { Op t = x; x = y; y = t; }
+    if (ARCH == X64) {
+        int rx = opreg(x, XA);
+        if (y.k == O_IMM && fits32(y.v)) { x_rex(0, rx); e8(0xF7); e8(0xC0 | (rx & 7)); e32((u32)y.v); }
+        else { int ry = opreg(y, XB); x_rr((u8[]){ 0x85 }, 1, ry, rx); }
+        return;
+    }
+    int rx = opreg(x, AA), li = y.k == O_IMM ? a_logimm(y.v) : -1;
+    if (li >= 0) ei(0xF200001F | (u32)li << 10 | rx << 5);
+    else { int ry = opreg(y, AB); ei(0xEA00001F | ry << 16 | rx << 5); }
+}
+static void setcc_to(int c, int d) {
+    if (ARCH == X64) { e8(0x0F); e8(0x90 + X_CC[c]); e8(0xC0); x_rr((u8[]){ 0x0F, 0xB6 }, 2, d, XA); }
+    else ei(0x9A9F07E0 | (u32)(A_CC[c] ^ 1) << 12 | d);
+}
+static void jmp_fix(int lab, int kind) { if (nfix >= 1 << 16) die("too many jumps"); fix[nfix].pos = cpos; fix[nfix].lab = lab; fix[nfix].kind = kind; fix[nfix].j = njmp - 1; nfix++; }
+static int x_short(void) { if (njmp >= 1 << 16) die("too many jumps"); int j = njmp++; return !counting && !jlong[j]; }
 static void jcc(int c, int lab) {
-    if (ARCH == X64) { e8(0x0F); e8(0x80 + X_CC[c]); jmp_fix(lab, 0); e32(0); }
+    ev(E_JCC, lab);
+    if (ARCH == X64) { if (x_short()) { e8(0x70 + X_CC[c]); jmp_fix(lab, 4); e8(0); } else { e8(0x0F); e8(0x80 + X_CC[c]); jmp_fix(lab, 0); e32(0); } }
     else { jmp_fix(lab, 1); ei(0x54000000 | A_CC[c]); }
 }
-static void jmp(int lab) { if (ARCH == X64) { e8(0xE9); jmp_fix(lab, 0); e32(0); } else { jmp_fix(lab, 2); ei(0x14000000); } }
-static void jz(int lab, int nz) { /* jump if A == 0 (nz: if A != 0) */
-    if (ARCH == X64) { x_rr((u8[]){ 0x85 }, 1, XA, XA); jcc(nz ? C_NE : C_EQ, lab); }
-    else { jmp_fix(lab, 1); ei((nz ? 0xB5000000 : 0xB4000000) | AA); }
+static void jmp(int lab) {
+    ev(E_JMP, lab); lastjmp_start = cpos;
+    if (ARCH == X64) { if (x_short()) { e8(0xEB); jmp_fix(lab, 4); e8(0); } else { e8(0xE9); jmp_fix(lab, 0); e32(0); } }
+    else { jmp_fix(lab, 2); ei(0x14000000); }
+    lastjmp_end = cpos; lastjmp_lab = lab;
 }
 static void resolve_fixups(void) {
     for (int i = 0; i < nfix; i++) {
         int t = lab_pos[fix[i].lab], p = fix[i].pos; if (t < 0) die("unplaced label");
         if (fix[i].kind == 0) { int32_t rel = t - (p + 4); memcpy(cb + p, &rel, 4); }
+        else if (fix[i].kind == 4) { int rel = t - (p + 1); if (rel < -128 || rel > 127) { jlong[fix[i].j] = 1; relax = 1; } cb[p] = (u8)rel; }
         else { u32 w; memcpy(&w, cb + p, 4); int32_t off = (t - p) / 4;
             if (fix[i].kind == 1) w |= ((u32)off & 0x7ffff) << 5;
             else if (fix[i].kind == 3) { int32_t b = t - p; w |= ((u32)b & 3) << 29 | ((u32)(b >> 2) & 0x7ffff) << 5; } /* adr */
             else w |= (u32)off & 0x3ffffff; memcpy(cb + p, &w, 4); }
     }
 }
-static void divmod(int ismod) { /* A = A / B or A % B, ARM64 semantics */
-    if (ARCH == A64) {
-        if (!ismod) ei(0x9AC00C00 | AB << 16 | AA << 5 | AA);
-        else { ei(0x9AC00C00 | AB << 16 | AA << 5 | AC); ei(0x9B008000 | AB << 16 | AA << 10 | AC << 5 | AA); }
-        return;
-    }
-    int lz = newlab(), lm1 = newlab(), ld = newlab();
-    x_rr((u8[]){ 0x85 }, 1, XB, XB); jcc(C_EQ, lz);
-    x_rex(0, XB); e8(0x83); e8(0xF8 | XB); e8(0xFF); jcc(C_EQ, lm1);    /* cmp rcx, -1 */
-    e8(0x48); e8(0x99); x_rex(0, XB); e8(0xF7); e8(0xF8 | XB);          /* cqo; idiv rcx */
-    if (ismod) x_rr((u8[]){ 0x89 }, 1, 2, XA);                         /* mov rax, rdx */
-    jmp(ld); place(lm1);
-    if (ismod) { e8(0x31); e8(0xC0); } else { x_rex(0, XA); e8(0xF7); e8(0xD8); } /* xor eax,eax | neg rax */
-    jmp(ld); place(lz); if (!ismod) { e8(0x31); e8(0xC0); } place(ld);
-}
 
 /* ---- memory: values are immutable blocks [len][elements]; A, B, C are scratch (rax rcx rdx | x9 x10 x11) */
-static int RC(void) { return ARCH == X64 ? 2 : AC; }
-/* x86 [base + idx*scale + disp] operand; idx < 0 for none */
-static void x_mem(const u8 *op, int nop, int reg, int base, int idx, int sc, int disp) {
-    e8(0x48 | ((reg >> 3) << 2) | (idx >= 0 ? (idx >> 3) << 1 : 0) | (base >> 3)); for (int i = 0; i < nop; i++) e8(op[i]);
-    int md = disp == 0 && (base & 7) != 5 ? 0 : disp >= -128 && disp < 128 ? 1 : 2;
-    if (idx >= 0 || (base & 7) == 4) { e8(md << 6 | (reg & 7) << 3 | 4); e8((idx >= 0 ? sc << 6 | (idx & 7) << 3 : 4 << 3) | (base & 7)); }
-    else e8(md << 6 | (reg & 7) << 3 | (base & 7));
-    if (md == 1) e8((u8)disp); else if (md == 2) e32(disp);
-}
 static void x_abs(u8 op, int reg, u32 addr) { x_rex(reg, 0); e8(op); e8(0x04 | (reg & 7) << 3); e8(0x25); e32(addr); }
 static void ld_abs(int r, u64 addr) { if (ARCH == X64) x_abs(0x8B, r, addr); else { a_movimm(16, addr); ei(0xF9400000 | 16 << 5 | r); } }
 static void st_abs(u64 addr, int r) { if (ARCH == X64) x_abs(0x89, r, addr); else { a_movimm(16, addr); ei(0xF9000000 | 16 << 5 | r); } }
@@ -197,158 +380,202 @@ static void r_cmp(int a, int b) { if (ARCH == X64) x_rr((u8[]){ 0x3B }, 1, a, b)
 static void r_add(int d, int s) { if (ARCH == X64) x_rr((u8[]){ 0x03 }, 1, d, s); else ei(0x8B000000 | s << 16 | d << 5 | d); }
 static void trap(void) { if (ARCH == X64) { e8(0x0F); e8(0x0B); } else ei(0xD4200000); } /* ud2 | brk #0 */
 
+/* Argument and parameter moves: every destination register receives its
+ * source's value as it was before any of the moves (cycles broken with xchg
+ * or x17).  Register sources first, then constants and memory, which read no
+ * register that a move writes. */
+static void par_move(int n, const int *dst, Op *src) {
+    int pd[8], ps[8], np = 0;
+    for (int i = 0; i < n; i++) { if (src[i].k == O_VS) use(src[i].v, 1); int s = peek(src[i]); if (s >= 0 && s != dst[i]) { pd[np] = dst[i]; ps[np] = s; np++; } }
+    while (np) {
+        int i, k;
+        for (i = 0; i < np; i++) { for (k = 0; k < np; k++) if (k != i && ps[k] == pd[i]) break; if (k == np) break; }
+        if (i < np) { mov_rr(pd[i], ps[i]); pd[i] = pd[np - 1]; ps[i] = ps[np - 1]; np--; continue; }
+        int d = pd[0], s = ps[0]; /* every destination is still a source: a cycle */
+        if (ARCH == X64) { x_rr((u8[]){ 0x87 }, 1, d, s); for (k = 1; k < np; k++) ps[k] = ps[k] == d ? s : ps[k] == s ? d : ps[k]; }
+        else { a_mov(17, d); for (k = 1; k < np; k++) if (ps[k] == d) ps[k] = 17; a_mov(d, s); }
+        pd[0] = pd[np - 1]; ps[0] = ps[np - 1]; np--;
+        for (k = 0; k < np; k++) if (pd[k] == ps[k]) { pd[k] = pd[np - 1]; ps[k] = ps[np - 1]; np--; k--; }
+    }
+    for (int i = 0; i < n; i++) if (peek(src[i]) < 0) { if (src[i].k == O_VS) { if (ARCH == X64) x_mem((u8[]){ 0x8B }, 1, dst[i], 4, -1, 0, 8 * vmem[src[i].v]); else a_ldst(1, dst[i], src[i].v); } else mov_ri(dst[i], src[i].v); }
+}
+
 /* ---- expressions */
-static Op gen(Node *e, int wantA);
-static Op finish(int wantA) { if (wantA) return (Op){ O_A, 0 }; int r = alloc_tmp(); store(r, RA()); return (Op){ O_VS, r }; }
+static Op gen(Node *e, int dst);
+static void gen_to(Node *e, int D) { put(D, gen(e, D)); }
 static int simple(Node *e) { return e->k == K_INT || e->k == K_LOC; }
-static Op opnd_of(Node *e) { if (e->k == K_INT) return (Op){ O_IMM, e->v }; return (Op){ O_VS, e->a }; }
+static Op opnd_of(Node *e) { if (e->k == K_INT) return IMM(e->v); return VS(e->a); }
 static int is_cmp(Node *e) { return e->k == K_PRIM && e->op >= P_EQ && e->op <= P_GE; }
-static void jump_false(Node *c, int lab);
-static void jump_true(Node *c, int lab) {
-    if (is_cmp(c)) { int m = tt; Op a = gen(c->kid[0], simple(c->kid[1])), b = gen(c->kid[1], 0); load(RA(), a); cmp(b); tt = m; jcc(c->op - P_EQ, lab); return; }
-    if (c->k == K_OR) { jump_true(c->kid[0], lab); jump_true(c->kid[1], lab); return; }
-    if (c->k == K_PRIM && c->op == P_NOT) { jump_false(c->kid[0], lab); return; }
-    int m = tt; load(RA(), gen(c, 1)); tt = m; jz(lab, 1);
+static int is_zero(Node *e) { return e->k == K_INT && e->v == 0; }
+static int is_band(Node *e) { return e->k == K_PRIM && e->op == P_BAND; }
+/* ops in e if it is total, cheap straight-line arithmetic on locals and constants, else a large number */
+static int cheap(Node *e) {
+    if (e->k == K_INT || e->k == K_LOC) return 0;
+    if (e->k != K_PRIM || e->op == P_DIV || e->op == P_MOD || is_cmp(e) || e->op == P_NOT || e->op == P_MIN || e->op == P_MAX) return 99;
+    int c = 1; for (int i = 0; i < e->n; i++) c += cheap(e->kid[i]); return c;
 }
-static void jump_false(Node *c, int lab) {
-    if (is_cmp(c)) { int m = tt; Op a = gen(c->kid[0], simple(c->kid[1])), b = gen(c->kid[1], 0); load(RA(), a); cmp(b); tt = m; jcc(inv(c->op - P_EQ), lab); return; }
-    if (c->k == K_AND) { jump_false(c->kid[0], lab); jump_false(c->kid[1], lab); return; }
-    if (c->k == K_PRIM && c->op == P_NOT) { jump_true(c->kid[0], lab); return; }
-    int m = tt; load(RA(), gen(c, 1)); tt = m; jz(lab, 0);
+/* flags for comparison node c; returns the condition that holds when c is true */
+static int emit_cond(Node *c) {
+    int cc = c->op - P_EQ; Node *l = c->kid[0], *r = c->kid[1];
+    if (cc == C_EQ || cc == C_NE) {
+        Node *bn = is_zero(r) && is_band(l) ? l : is_zero(l) && is_band(r) ? r : NULL;
+        if (bn) { Op x = gen(bn->kid[0], simple(bn->kid[1]) ? REGD(RA()) : ANY), y = gen(bn->kid[1], ANY); emit_test(x, y); return cc; }
+    }
+    Op a = gen(l, simple(r) ? REGD(RA()) : ANY), b = gen(r, ANY);
+    return emit_cmp(cc, a, b);
 }
-static Op gen(Node *e, int wantA) {
-    int m = tt;
+/* jump to lab when the truth of c is want */
+static void jump_if(Node *c, int lab, int want) {
+    if (is_cmp(c)) { int cc = emit_cond(c); jcc(want ? cc : inv(cc), lab); return; }
+    if (c->k == K_PRIM && c->op == P_NOT) { jump_if(c->kid[0], lab, !want); return; }
+    if (c->k == K_AND || c->k == K_OR) {
+        if ((c->k == K_AND) == want) { int skip = newlab(); jump_if(c->kid[0], skip, !want); jump_if(c->kid[1], lab, want); place(skip); }
+        else { jump_if(c->kid[0], lab, want); jump_if(c->kid[1], lab, want); }
+        return;
+    }
+    if (c->k == K_INT) { if ((c->v != 0) == want) jmp(lab); return; }
+    Op o = gen(c, REGD(RA()));
+    if (ARCH == X64) { int r = opreg(o, XA); x_rr((u8[]){ 0x85 }, 1, r, r); jcc(want ? C_NE : C_EQ, lab); }
+    else { int r = opreg(o, AA); ev(E_JCC, lab); jmp_fix(lab, 1); ei((want ? 0xB5000000 : 0xB4000000) | r); }
+}
+static Op gen(Node *e, int dst) {
     switch (e->k) {
     case K_INT: case K_LOC: return opnd_of(e);
     case K_PRIM: {
         int p = e->op;
         if (p == P_NEG || p == P_NOT) {
-            load(RA(), gen(e->kid[0], 1)); tt = m;
-            if (p == P_NEG) { if (ARCH == X64) { x_rex(0, XA); e8(0xF7); e8(0xD8); } else ei(0xCB0003E0 | AA << 16 | AA); }
-            else { cmp((Op){ O_IMM, 0 }); setcc(C_EQ); }
-            return finish(wantA);
+            Op a = gen(e->kid[0], REGD(RA())); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+            if (a.k == O_IMM) mov_ri(d, fold(p, a.v, 0));
+            else if (p == P_NEG) { if (ARCH == X64) { load(d, a); x_neg(d); } else { int ra = opreg(a, AA); ei(0xCB0003E0 | ra << 16 | d); } }
+            else setcc_to(emit_cmp(C_EQ, a, IMM(0)), d);
+            return done(D, d);
         }
-        Op a = gen(e->kid[0], simple(e->kid[1])), b = gen(e->kid[1], 0);
-        load(RA(), a);
-        if (p <= P_MUL || (p >= P_BAND && p <= P_BXOR)) binop(p, b);
-        else if (p >= P_EQ) { cmp(b); setcc(p - P_EQ); }
-        else {
-            load(RB(), b);
-            if (p == P_DIV || p == P_MOD) divmod(p == P_MOD);
-            else if (p == P_SHL || p == P_SHR) {
-                if (ARCH == X64) { x_rex(0, XA); e8(0xD3); e8(0xC0 | (p == P_SHL ? 4 : 7) << 3 | XA); }
-                else ei((p == P_SHL ? 0x9AC02000 : 0x9AC02800) | AB << 16 | AA << 5 | AA);
-            } else { /* min / max */
-                if (ARCH == X64) { x_rr((u8[]){ 0x3B }, 1, XA, XB); x_rr((u8[]){ 0x0F, (u8)(p == P_MIN ? 0x4F : 0x4C) }, 2, XA, XB); }
-                else { ei(0xEB00001F | AB << 16 | AA << 5); ei(0x9A800000 | AB << 16 | (u32)A_CC[p == P_MIN ? C_LT : C_GT] << 12 | AA << 5 | AA); }
-            }
+        if (is_cmp(e)) { int cc = emit_cond(e); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); setcc_to(cc, d); return done(D, d); }
+        Op a = gen(e->kid[0], simple(e->kid[1]) ? REGD(RA()) : ANY), b = gen(e->kid[1], ANY);
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+        if (p <= P_MOD || (p >= P_BAND && p <= P_BXOR)) { if (p == P_DIV || p == P_MOD) divmod(p == P_MOD, d, a, b); else arith(p, d, a, b); }
+        else if (p == P_SHL || p == P_SHR) shift(p, d, a, b);
+        else { /* min / max */
+            if (a.k == O_IMM && b.k == O_IMM) mov_ri(d, fold(p, a.v, b.v));
+            else if (ARCH == X64) {
+                load(XA, a); if (b.k == O_IMM) { mov_ri(XB, b.v); b = RG(XB); }
+                x_rm((u8[]){ 0x3B }, 1, XA, b); x_rm((u8[]){ 0x0F, (u8)(p == P_MIN ? 0x4F : 0x4C) }, 2, XA, b); mov_rr(d, XA);
+            } else { int ra = opreg(a, AA), rb = opreg(b, AB); ei(0xEB00001F | rb << 16 | ra << 5); ei(0x9A800000 | rb << 16 | (u32)A_CC[p == P_MIN ? C_LT : C_GT] << 12 | ra << 5 | d); }
         }
-        tt = m; return finish(wantA);
+        return done(D, d);
     }
     case K_IF: {
-        int r = wantA ? -1 : alloc_tmp(), le = newlab(), lend = newlab(), base = tt;
-        jump_false(e->kid[0], le);
-        load(RA(), gen(e->kid[1], 1)); tt = base; jmp(lend);
-        place(le); load(RA(), gen(e->kid[2], 1)); tt = base; place(lend);
-        if (r < 0) return (Op){ O_A, 0 };
-        store(r, RA()); return (Op){ O_VS, r };
+        if (is_cmp(e->kid[0]) && e->kid[1]->k == K_INT && e->kid[2]->k == K_INT && e->kid[1]->v + e->kid[2]->v == 1 && (e->kid[1]->v | e->kid[2]->v) == 1) { /* (if c 1 0) is c */
+            int cc = emit_cond(e->kid[0]); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); setcc_to(e->kid[1]->v ? cc : inv(cc), d); return done(D, d);
+        }
+        if (is_cmp(e->kid[0]) && cheap(e->kid[1]) <= 2 && cheap(e->kid[2]) <= 2) { /* both arms are a few total ops: compute both and select, no branch to mispredict */
+            Op t = gen(e->kid[1], ANY), f = gen(e->kid[2], ANY);
+            if (t.k == O_IMM) { int r = alloc_tmp(); put(r, t); t = VS(r); }
+            if (f.k == O_IMM) { int r = alloc_tmp(); put(r, f); f = VS(r); }
+            int cc = emit_cond(e->kid[0]); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+            if (ARCH == X64) {
+                if (peek(t) == d) { if (t.k == O_VS) use(t.v, 1); t = f; cc = inv(cc); } else load(d, f); /* mov leaves the flags alone */
+                x_rm((u8[]){ 0x0F, (u8)(0x40 + X_CC[cc]) }, 2, d, t);
+            } else { int rt = opreg(t, AA), rf = opreg(f, AB); ei(0x9A800000 | rf << 16 | (u32)A_CC[cc] << 12 | rt << 5 | d); }
+            return done(D, d);
+        }
+        int D = dst == ANY ? alloc_tmp() : dst, le = newlab(), lend = newlab();
+        jump_if(e->kid[0], le, 0);
+        gen_to(e->kid[1], D); jmp(lend);
+        place(le); gen_to(e->kid[2], D); place(lend);
+        return D <= -2 ? RG(-2 - D) : VS(D);
     }
     case K_AND: case K_OR: {
         int lf = newlab(), lend = newlab();
-        if (e->k == K_AND) jump_false(e, lf); else jump_true(e, lf);
-        load(RA(), (Op){ O_IMM, e->k == K_AND }); jmp(lend); place(lf); load(RA(), (Op){ O_IMM, e->k != K_AND }); place(lend);
-        tt = m; return finish(wantA);
+        jump_if(e, lf, 0);
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+        mov_ri(d, 1); jmp(lend); place(lf); mov_ri(d, 0); place(lend);
+        return done(D, d);
     }
-    case K_LET:
-        load(RA(), gen(e->kid[0], 1)); tt = m; store(e->a, RA());
-        return gen(e->kid[1], wantA);
-    case K_FOR: {
+    case K_LET: gen_to(e->kid[0], e->a); return gen(e->kid[1], dst);
+    case K_FOR: { /* rotated: one conditional branch per iteration */
         int iv = e->a, acc = (int)e->v;
-        load(RA(), gen(e->kid[0], 1)); tt = m; store(iv, RA());
-        Op hi = gen(e->kid[1], 1); int h;
-        if (hi.k == O_IMM) h = -1; else { load(RA(), hi); tt = m; h = alloc_tmp(); store(h, RA()); }
-        int base = tt; load(RA(), gen(e->kid[2], 1)); tt = base; store(acc, RA());
-        Op hop = h < 0 ? hi : (Op){ O_VS, h };
+        gen_to(e->kid[0], iv);
+        Op hop; if (simple(e->kid[1])) hop = opnd_of(e->kid[1]); else { int h = alloc_tmp(); gen_to(e->kid[1], h); hop = VS(h); }
+        gen_to(e->kid[2], acc);
         int ltop = newlab(), ldone = newlab(), lbody = newlab();
-        loopdepth++;
-        if (!e->kid[3]) jmp(ltop); else place(ltop);
-        if (e->kid[3]) { load(RA(), (Op){ O_VS, iv }); cmp(hop); jcc(C_GE, ldone); jump_false(e->kid[3], ldone); }
-        place(lbody);
-        load(RA(), gen(e->kid[4], 1)); tt = base; store(acc, RA());
-        load(RA(), (Op){ O_VS, iv }); binop(P_ADD, (Op){ O_IMM, 1 }); store(iv, RA());
-        if (e->kid[3]) jmp(ltop);
-        else { place(ltop); load(RA(), (Op){ O_VS, iv }); cmp(hop); jcc(C_LT, lbody); }
+        if (e->kid[3] || e->kid[0]->k != K_INT || hop.k != O_IMM || e->kid[0]->v >= hop.v) jmp(ltop);
+        loopdepth++; place(lbody);
+        gen_to(e->kid[4], acc);
+        { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
+        place(ltop);
+        int cc = emit_cmp(C_LT, VS(iv), hop);
+        if (e->kid[3]) { jcc(inv(cc), ldone); jump_if(e->kid[3], lbody, 1); } else jcc(cc, lbody);
         loopdepth--; place(ldone);
-        tt = m; return (Op){ O_VS, acc };
+        return VS(acc);
     }
     case K_CALL: {
-        Op args[6]; for (int i = 0; i < e->n; i++) args[i] = gen(e->kid[i], i == e->n - 1);
+        Op args[6]; for (int i = 0; i < e->n; i++) args[i] = gen(e->kid[i], ANY);
         u64 slot = (traced ? SLOTS_T : SLOTS_P) + 8ULL * e->a;
-        if (ARCH == X64) {
-            for (int i = 0; i < e->n; i++) load(X_ARGS[i], args[i]);
-            e8(0xFF); e8(0x14); e8(0x25); e32((u32)slot);
-        } else {
-            for (int i = 0; i < e->n; i++) load(i, args[i]);
-            a_movimm(16, slot);
-            ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); a_mov(AA, 0);
-        }
-        tt = m; return finish(wantA);
+        int dregs[6]; for (int i = 0; i < e->n; i++) dregs[i] = ARCH == X64 ? X_ARGS[i] : i;
+        par_move(e->n, dregs, args);
+        if (counting) { ncalls++; ev(E_CALL, 0); }
+        if (ARCH == X64) { e8(0xFF); e8(0x14); e8(0x25); e32((u32)slot); }
+        else { a_movimm(16, slot); ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); }
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); mov_rr(d, RET); return done(D, d);
     }
     case K_NEW: { /* [nfields][fields] */
         Op v[256]; if (e->n > 256) die("too many fields");
-        for (int i = 0; i < e->n; i++) { v[i] = gen(e->kid[i], 0); if (v[i].k == O_A) die("internal: field in A"); }
-        int ltrap = newlab(), lend = newlab();
-        load(RA(), (Op){ O_IMM, 8 + 8LL * e->n }); ld_abs(RC(), ARENA); r_add(RA(), RC()); ld_abs(RB(), ARENA + 8); r_cmp(RA(), RB()); jcc(C_A, ltrap); st_abs(ARENA, RA());
-        load(RA(), (Op){ O_IMM, e->n }); st_word(RC(), 0, RA());
-        for (int i = 0; i < e->n; i++) { load(RA(), v[i]); st_word(RC(), 8 + 8 * i, RA()); }
+        for (int i = 0; i < e->n; i++) v[i] = gen(e->kid[i], ANY);
+        int ltrap = newlab(), lend = newlab(), A = RA(), B = RB(), C = RC();
+        mov_ri(A, 8 + 8LL * e->n); ld_abs(C, ARENA); r_add(A, C); ld_abs(B, ARENA + 8); r_cmp(A, B); jcc(C_A, ltrap); st_abs(ARENA, A);
+        mov_ri(A, e->n); st_word(C, 0, A);
+        for (int i = 0; i < e->n; i++) st_word(C, 8 + 8 * i, opreg(v[i], A));
         jmp(lend); place(ltrap); trap(); place(lend);
-        if (ARCH == X64) x_rr((u8[]){ 0x89 }, 1, 2, XA); else a_mov(AA, AC);
-        tt = m; return finish(wantA);
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); mov_rr(d, C); return done(D, d);
     }
-    case K_FIELD: load(RA(), gen(e->kid[0], 1)); ld_word(RA(), RA(), 8 + 8 * e->ix); tt = m; return finish(wantA);
+    case K_FIELD: case K_LEN: {
+        Op a = gen(e->kid[0], REGD(RA())); int ra = opreg(a, RA());
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); ld_word(d, ra, e->k == K_LEN ? 0 : 8 + 8 * e->ix); return done(D, d);
+    }
     case K_STR: { /* immutable, so the block lives in the code itself: jump over it, take its address */
         int ldata = newlab(), lover = newlab(); jmp(lover);
         if (ARCH == A64) while (cpos & 3) e8(0); else while (cpos & 7) e8(0x90);
         place(ldata); memcpy(cb + cpos, &e->v, 8); cpos += 8; memcpy(cb + cpos, e->str, e->v); cpos += e->v;
         if (ARCH == A64) while (cpos & 3) e8(0);
         place(lover);
-        if (ARCH == X64) { e8(0x48); e8(0x8D); e8(0x05); jmp_fix(ldata, 0); e32(0); } else { jmp_fix(ldata, 3); ei(0x10000000 | AA); }
-        return finish(wantA);
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+        if (ARCH == X64) { e8(0x48 | (d >> 3) << 2); e8(0x8D); e8(0x05 | (d & 7) << 3); jmp_fix(ldata, 0); e32(0); } else { jmp_fix(ldata, 3); ei(0x10000000 | d); }
+        return done(D, d);
     }
-    case K_LEN: load(RA(), gen(e->kid[0], 1)); ld_word(RA(), RA(), 0); tt = m; return finish(wantA);
     case K_GET: case K_BGET: { /* (get a i d): element i, or d when i is outside [0, len) (one unsigned compare) */
-        Op pa = gen(e->kid[0], 0), pi = gen(e->kid[1], 1); int ld = newlab(), lend = newlab(), r = wantA ? -1 : alloc_tmp(), base = tt;
-        load(RA(), pi); load(RB(), pa); ld_word(RC(), RB(), 0); r_cmp(RA(), RC()); jcc(C_AE, ld);
-        ld_elem(RA(), RB(), RA(), e->k == K_BGET); tt = base; jmp(lend);
-        place(ld); load(RA(), gen(e->kid[2], 1)); tt = base; place(lend);
-        if (r < 0) { tt = m; return (Op){ O_A, 0 }; }
-        store(r, RA()); return (Op){ O_VS, r };
+        Op pa = gen(e->kid[0], ANY), pi = gen(e->kid[1], REGD(RA()));
+        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D), ld = newlab(), lend = newlab();
+        int ri = opreg(pi, RA()), rb = opreg(pa, RB());
+        ld_word(RC(), rb, 0); r_cmp(ri, RC()); jcc(C_AE, ld);
+        ld_elem(d, rb, ri, e->k == K_BGET); if (D >= 0) store_r(D, d); jmp(lend);
+        place(ld); gen_to(e->kid[2], D); place(lend);
+        return D <= -2 ? RG(-2 - D) : VS(D);
     }
     case K_ARR: case K_BYTES: { /* bump-allocate [len][elems], then fill: element i = body */
-        int byte = e->k == K_BYTES, iv = e->a, ltrap = newlab(), lok = newlab(), lend = newlab(), ltop = newlab(), lbody = newlab();
-        load(RA(), gen(e->kid[0], 1)); tt = m;
-        int p = alloc_tmp(), h = alloc_tmp(), base = tt; /* p first: it outlives h as the result */
-        cmp((Op){ O_IMM, 0 }); jcc(C_GE, lok); load(RA(), (Op){ O_IMM, 0 }); place(lok);
-        load(RB(), (Op){ O_IMM, MAXLEN }); r_cmp(RA(), RB()); jcc(C_GT, ltrap);
-        store(h, RA());
-        if (byte) { binop(P_ADD, (Op){ O_IMM, 15 }); binop(P_BAND, (Op){ O_IMM, ~7LL }); }
-        else { load(RB(), (Op){ O_IMM, 3 }); if (ARCH == X64) { x_rex(0, XA); e8(0xD3); e8(0xE0 | XA); } else ei(0x9AC02000 | AB << 16 | AA << 5 | AA); binop(P_ADD, (Op){ O_IMM, 8 }); }
-        ld_abs(RC(), ARENA); r_add(RA(), RC()); ld_abs(RB(), ARENA + 8); r_cmp(RA(), RB()); jcc(C_A, ltrap); st_abs(ARENA, RA());
-        store(p, RC()); load(RA(), (Op){ O_VS, h }); st_word(RC(), 0, RA());
-        load(RA(), (Op){ O_IMM, 0 }); store(iv, RA()); jmp(ltop);
+        int byte = e->k == K_BYTES, iv = e->a, ltrap = newlab(), lok = newlab(), lend = newlab(), ltop = newlab(), lbody = newlab(), A = RA(), B = RB(), C = RC();
+        load(A, gen(e->kid[0], REGD(A)));
+        int p = alloc_tmp(), h = alloc_tmp();
+        jcc(emit_cmp(C_GE, RG(A), IMM(0)), lok); mov_ri(A, 0); place(lok);
+        mov_ri(B, MAXLEN); r_cmp(A, B); jcc(C_GT, ltrap);
+        store_r(h, A);
+        if (byte) { arith(P_ADD, A, RG(A), IMM(15)); arith(P_BAND, A, RG(A), IMM(~7LL)); }
+        else { shift(P_SHL, A, RG(A), IMM(3)); arith(P_ADD, A, RG(A), IMM(8)); }
+        ld_abs(C, ARENA); r_add(A, C); ld_abs(B, ARENA + 8); r_cmp(A, B); jcc(C_A, ltrap); st_abs(ARENA, A);
+        store_r(p, C); st_word(C, 0, opreg(VS(h), A));
+        put(iv, IMM(0)); jmp(ltop);
         loopdepth++; place(lbody);
-        load(RA(), gen(e->kid[1], 1)); tt = base; load(RB(), (Op){ O_VS, p }); load(RC(), (Op){ O_VS, iv }); st_elem(RB(), RC(), RA(), byte);
-        load(RA(), (Op){ O_VS, iv }); binop(P_ADD, (Op){ O_IMM, 1 }); store(iv, RA());
-        place(ltop); load(RA(), (Op){ O_VS, iv }); cmp((Op){ O_VS, h }); jcc(C_LT, lbody); loopdepth--;
+        { Op v = gen(e->kid[1], REGD(A)); int rv = opreg(v, A), rp = opreg(VS(p), B), ri = opreg(VS(iv), C); st_elem(rp, ri, rv, byte); }
+        { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
+        place(ltop); jcc(emit_cmp(C_LT, VS(iv), VS(h)), lbody); loopdepth--;
         jmp(lend); place(ltrap); trap(); place(lend);
-        if (wantA) { load(RA(), (Op){ O_VS, p }); tt = m; return (Op){ O_A, 0 }; }
-        tt = p + 1; return (Op){ O_VS, p };
+        if (dst == ANY) return VS(p);
+        put(dst, VS(p)); return dst <= -2 ? RG(-2 - dst) : VS(dst);
     }
     }
     die("bad node"); return (Op){ 0 };
 }
 
-static int vs_cmp(const void *x, const void *y) { double a = weight[*(int *)x], b = weight[*(int *)y]; return a < b ? 1 : a > b ? -1 : *(int *)x - *(int *)y; }
 static void trace_mark(int sym) {
     if (ARCH == X64) { e8(0xC6); e8(0x04); e8(0x25); e32((u32)(TRACE + sym)); e8(1); }
     else { a_movimm(16, TRACE + sym); ei(0x52800031); ei(0x39000000 | 16 << 5 | 17); }
@@ -362,50 +589,131 @@ static void collect_recs(Node *e) {
  * or reads (field offsets), so executing it marks those records as executed
  * too: editing a record then selects exactly the tests that ran code using it. */
 static void trace_marks(Def *d) { trace_mark(d->sym); nrec_used = 0; collect_recs(d->body); for (int i = 0; i < nrec_used; i++) trace_mark(rec_used[i]); }
+/* Frames: x86-64 pushes only the callee-saved registers it uses and keeps
+ * spilled slots at [rsp + 8k], aligning rsp only when it calls; ARM64 stores
+ * x30 only when it calls.  A leaf whose values fit the caller-saved registers
+ * has no prologue at all. */
+static int frame_x(void) { int S = 8 * nmem; if (!leaf && !((nsaved + nmem) & 1)) S += 8; return S; }
+static int frame_a(void) { int F = (8 * (nmem + nsaved + !leaf) + 15) & ~15; if (F > 4095) die("frame too large"); return F; }
 static void emit_body(Def *d) {
-    cpos = 0; nlab = 0; nfix = 0; tt = d->nloc; tmax = tt; loopdepth = 0;
-    int nr = ARCH == X64 ? 5 : 10, k = nsaved;
+    cpos = 0; nlab = 0; nfix = 0; lastjmp_end = -1; loopdepth = 0; ntmp = d->nloc; nev = 0; njmp = 0; relax = 0;
     if (ARCH == X64) {
-        e8(0x55); e8(0x48); e8(0x89); e8(0xE5);
-        for (int i = 0; i < k; i++) { int r = X_SAVED[i]; if (r >= 8) e8(0x41); e8(0x50 + (r & 7)); }
-        int S = 8 * nmem + (((k + nmem) & 1) ? 8 : 0);
-        if (S) { x_rex(0, 4); e8(0x81); e8(0xEC); e32(S); }
-        if (traced) trace_marks(d);
-        for (int i = 0; i < d->np; i++) store(i, X_ARGS[i]);
+        for (int i = 0; i < nsaved; i++) { int r = saved[i]; if (r >= 8) e8(0x41); e8(0x50 + (r & 7)); }
+        int S = frame_x(); if (S) x_alu_i(5, 4, S);
     } else {
-        int F = (8 * nmem + 8 * k + 16 + 15) & ~15; if (F > 4095) die("frame too large");
-        ei(0xD10003FF | (u32)F << 10);
-        ei(0xF9000000 | (u32)((F - 16) / 8) << 10 | 31 << 5 | 29); ei(0xF9000000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
-        ei(0x91000000 | (u32)(F - 16) << 10 | 31 << 5 | 29);
-        for (int i = 0; i < k; i++) ei(0xF9000000 | (u32)(nmem + i) << 10 | 31 << 5 | A_SAVED[i]);
-        if (traced) trace_marks(d);
-        for (int i = 0; i < d->np; i++) store(i, i);
+        int F = frame_a();
+        if (F) ei(0xD10003FF | (u32)F << 10);
+        if (!leaf) ei(0xF9000000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
+        for (int i = 0; i < nsaved; i++) ei(0xF9000000 | (u32)(nmem + i) << 10 | 31 << 5 | saved[i]);
     }
-    (void)nr;
-    load(RA(), gen(d->body, 1));
+    if (traced) trace_marks(d);
+    { /* parameters to their homes */
+        int dr[6], n = 0; Op s[6];
+        for (int i = 0; i < d->np; i++) { int a = ARCH == X64 ? X_ARGS[i] : i; if (vreg[i] < 0) store_r(i, a); }
+        for (int i = 0; i < d->np; i++) if (vreg[i] >= 0) { dr[n] = vreg[i]; s[n] = RG(ARCH == X64 ? X_ARGS[i] : i); n++; }
+        par_move(n, dr, s);
+    }
+    load(RET, gen(d->body, REGD(RET)));
     if (ARCH == X64) {
-        if (k) { e8(0x48); e8(0x8D); e8(0x65); e8((u8)(-8 * k)); }
-        for (int i = k - 1; i >= 0; i--) { int r = X_SAVED[i]; if (r >= 8) e8(0x41); e8(0x58 + (r & 7)); }
-        e8(0x5D); e8(0xC3);
+        int S = frame_x(); if (S) x_alu_i(0, 4, S);
+        for (int i = nsaved - 1; i >= 0; i--) { int r = saved[i]; if (r >= 8) e8(0x41); e8(0x58 + (r & 7)); }
+        e8(0xC3);
     } else {
-        int F = (8 * nmem + 8 * k + 16 + 15) & ~15;
-        a_mov(0, AA);
-        for (int i = 0; i < k; i++) ei(0xF9400000 | (u32)(nmem + i) << 10 | 31 << 5 | A_SAVED[i]);
-        ei(0xF9400000 | (u32)((F - 16) / 8) << 10 | 31 << 5 | 29); ei(0xF9400000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
-        ei(0x910003FF | (u32)F << 10); ei(0xD65F03C0);
+        int F = frame_a();
+        for (int i = 0; i < nsaved; i++) ei(0xF9400000 | (u32)(nmem + i) << 10 | 31 << 5 | saved[i]);
+        if (!leaf) ei(0xF9400000 | (u32)((F - 8) / 8) << 10 | 31 << 5 | 30);
+        if (F) ei(0x910003FF | (u32)F << 10);
+        ei(0xD65F03C0);
     }
     resolve_fixups();
 }
-/* two passes: count weighted uses with everything in memory, then give the
- * heaviest slots registers and emit for real */
+static int vs_cmp(const void *x, const void *y) { double a = weight[*(int *)x], b = weight[*(int *)y]; return a < b ? 1 : a > b ? -1 : *(int *)x - *(int *)y; }
+static int order_buf[MAXVS], asg[MAXVS], lab_blk[1 << 16]; static u8 cross[MAXVS];
+static u64 *interf; static int iw; /* interference bit matrix, iw words per row; NULL: everything interferes */
+static int conflict(int a, int b) { return !interf || (interf[(size_t)a * iw + (b >> 6)] >> (b & 63) & 1); }
+/* backward liveness over the logged control-flow graph; fills interf and cross */
+static void liveness(int n) {
+    free(interf); interf = NULL; memset(cross, 0, n);
+    int W = (n + 63) / 64, nb = 0;
+    int *bs = xmalloc((nev + 2) * sizeof(int));
+    for (int i = 0; i < nev; i++) {
+        if (i == 0 || evk[i] == E_LAB || evk[i - 1] == E_JMP || evk[i - 1] == E_JCC) bs[nb++] = i;
+        if (evk[i] == E_LAB) lab_blk[eva[i]] = nb - 1;
+    }
+    bs[nb] = nev;
+    if ((double)nb * W * 4 + (double)n * W > 1 << 23) { /* too large to analyse: every slot conflicts and crosses any call */
+        memset(cross, ncalls > 0, n); free(bs); return;
+    }
+    u64 *gen = xcalloc((size_t)nb * W * 4, 8), *kill = gen + (size_t)nb * W, *lin = kill + (size_t)nb * W, *lout = lin + (size_t)nb * W;
+    for (int b = 0; b < nb; b++) for (int i = bs[b + 1] - 1; i >= bs[b]; i--) {
+        int v = eva[i]; u64 m = 1ULL << (v & 63);
+        if (evk[i] == E_R) gen[(size_t)b * W + (v >> 6)] |= m;
+        else if (evk[i] == E_W) { gen[(size_t)b * W + (v >> 6)] &= ~m; kill[(size_t)b * W + (v >> 6)] |= m; }
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int b = nb - 1; b >= 0; b--) {
+            u64 *o = lout + (size_t)b * W, *in = lin + (size_t)b * W; int last = bs[b + 1] - 1, s1 = -1, s2 = -1;
+            if (evk[last] == E_JMP) s1 = lab_blk[eva[last]];
+            else { if (evk[last] == E_JCC) s1 = lab_blk[eva[last]]; if (b + 1 < nb) s2 = b + 1; }
+            for (int w = 0; w < W; w++) {
+                u64 x = (s1 >= 0 ? lin[(size_t)s1 * W + w] : 0) | (s2 >= 0 ? lin[(size_t)s2 * W + w] : 0);
+                u64 y = gen[(size_t)b * W + w] | (x & ~kill[(size_t)b * W + w]);
+                o[w] = x; if (y != in[w]) { in[w] = y; changed = 1; }
+            }
+        }
+    }
+    iw = W; interf = xcalloc((size_t)n * W, 8);
+    u64 *live = xmalloc(W * 8);
+    for (int b = 0; b < nb; b++) {
+        memcpy(live, lout + (size_t)b * W, W * 8);
+        for (int i = bs[b + 1] - 1; i >= bs[b]; i--) {
+            int v = eva[i];
+            if (evk[i] == E_W) {
+                live[v >> 6] &= ~(1ULL << (v & 63));
+                for (int w = 0; w < W; w++) for (u64 x = live[w]; x; x &= x - 1) { int u = w * 64 + __builtin_ctzll(x);
+                    interf[(size_t)v * W + (u >> 6)] |= 1ULL << (u & 63); interf[(size_t)u * W + (v >> 6)] |= 1ULL << (v & 63); }
+            } else if (evk[i] == E_R) live[v >> 6] |= 1ULL << (v & 63);
+            else if (evk[i] == E_CALL) for (int w = 0; w < W; w++) for (u64 x = live[w]; x; x &= x - 1) cross[w * 64 + __builtin_ctzll(x)] = 1;
+        }
+    }
+    free(live); free(gen); free(bs);
+}
 static int codegen(Def *d, int arch, int trc) {
     ARCH = arch; traced = trc; cur_sym = d->sym;
-    counting = 1; nsaved = 0; nvs = MAXVS; for (int i = 0; i < MAXVS; i++) { vreg[i] = -1; vmem[i] = i; weight[i] = 0; }
-    emit_body(d); int total = tmax;
-    int order[MAXVS]; for (int i = 0; i < total; i++) order[i] = i; qsort(order, total, sizeof(int), vs_cmp);
-    int nr = arch == X64 ? 5 : 10; nsaved = 0; nmem = 0;
-    for (int i = 0; i < total; i++) { int vs = order[i];
-        if (nsaved < nr && weight[vs] > 0) vreg[vs] = (arch == X64 ? X_SAVED : A_SAVED)[nsaved++]; else { vreg[vs] = -1; vmem[vs] = nmem++; } }
-    counting = 0; emit_body(d); return cpos;
+    counting = 1; nsaved = 0; nmem = 0; leaf = 0; ncalls = 0; nmoves = 0;
+    for (int i = 0; i < d->nloc; i++) vs_init(i); vinit = d->nloc;
+    emit_body(d); int total = ntmp;
+    leaf = ncalls == 0;
+    liveness(total);
+    if (interf) for (int i = 0; i < d->np; i++) for (int j = 0; j < d->np; j++) if (i != j) interf[(size_t)i * iw + (j >> 6)] |= 1ULL << (j & 63); /* parameters arrive together */
+    int n = 0; for (int v = 0; v < total; v++) { vreg[v] = -1; vmem[v] = -1; if (nread[v]) order_buf[n++] = v; }
+    qsort(order_buf, n, sizeof(int), vs_cmp);
+    const int *caller = arch == X64 ? X_CALLER : A_CALLER, *callee = arch == X64 ? X_CALLEE : A_CALLEE;
+    int ncaller = arch == X64 ? 6 : 13, ncallee = arch == X64 ? 6 : 10, nasg = 0;
+    for (int i = 0; i < n; i++) {
+        int v = order_buf[i], got = -1, cand[96], nc = 0;
+        for (int m = 0; m < nmoves && nc < 16; m++) { int u = mv_a[m] == v ? mv_b[m] : mv_b[m] == v ? mv_a[m] : -1; if (u >= 0 && vreg[u] >= 0) cand[nc++] = vreg[u]; }
+        if (!cross[v]) {
+            if (v < d->np) { int a = arch == X64 ? X_ARGS[v] : v; for (int k = 0; k < ncaller; k++) if (caller[k] == a) cand[nc++] = a; }
+            for (int k = 0; k < ncaller; k++) cand[nc++] = caller[k];
+        }
+        for (int k = 0; k < nsaved; k++) cand[nc++] = saved[k];
+        for (int k = 0; k < ncallee; k++) cand[nc++] = callee[k];
+        for (int c = 0; c < nc && got < 0; c++) {
+            int r = cand[c], ok = 1;
+            if (cross[v]) { ok = 0; for (int k = 0; k < ncallee; k++) ok |= callee[k] == r; } /* a move partner's caller-saved register */
+            for (int j = 0; j < nasg && ok; j++) if (vreg[asg[j]] == r && conflict(v, asg[j])) ok = 0;
+            if (ok) got = r;
+        }
+        if (got >= 0) {
+            vreg[v] = got; int is_callee = 0; for (int k = 0; k < ncallee; k++) is_callee |= callee[k] == got;
+            if (is_callee) { int s = 0; for (int k = 0; k < nsaved; k++) s |= saved[k] == got; if (!s) saved[nsaved++] = got; }
+        } else {
+            int slot = 0; for (;; slot++) { int ok = 1; for (int j = 0; j < nasg && ok; j++) if (vreg[asg[j]] < 0 && vmem[asg[j]] == slot && conflict(v, asg[j])) ok = 0; if (ok) break; }
+            vmem[v] = slot; if (slot >= nmem) nmem = slot + 1;
+        }
+        asg[nasg++] = v;
+    }
+    counting = 0; memset(jlong, 0, njmp); do emit_body(d); while (relax); return cpos;
 }
-
