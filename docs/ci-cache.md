@@ -67,7 +67,15 @@ for 7 days and the oldest past the repository's cache quota, so nothing needs cl
 over artifacts or releases: it is the only store GitHub scopes by ref (the trust rule above, for free), it needs no
 token or permissions, and restore-by-prefix finds the newest entry without a listing API. Artifacts are per run and
 need the API to find the last one; releases need `contents: write`, which pull requests from forks do not get.
-`ci/github/example-workflow.yml` is a complete workflow to copy. d12/pure itself runs no workflow.
+Several jobs in one workflow each keep their own entry: the key names the job (input `scope`, default
+`github.job`), because jobs of one run would otherwise race for one key and only the first job's results would be
+saved. `ci/github/example-workflow.yml` is a complete workflow to copy.
+
+**This repository's CI** (`.github/workflows/ci.yml`) has three jobs: `core` (`make test`: every example, library
+and framework file), `feed` (`make app-feed`) and `draw` (`make app-draw`: Pure Draw's tests and claims). Each first
+runs `.github/actions/build`, which restores `build/pure` keyed by a hash of `src/`, the `Makefile` and the AWS-LC
+pin (and AWS-LC keyed by its pin alone), so only a change to the compiler's sources compiles anything; then this
+action. Measurements are in the next section.
 
 ## Other CI providers
 
