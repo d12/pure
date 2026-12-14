@@ -1,0 +1,112 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure
+; Views as data (docs/frontend-wasm.md, "Proofs about the page").  A front end's view is a tree of view.node records
+; in document order, each with its depth, instead of markup: a claim reads "the Add button's disabled" as a field of a
+; node found by its id, where claims about rendered bytes had to search text and came back unknown.  view.html turns
+; the tree into framework/html.pure's sealed html, so everything there still holds (escaping, no on* attributes, URL
+; filtering); framework/ui.js sees the same markup either way.  Pure has no recursive types, hence the flat array.
+;
+;   (view.n "button")                      an element; set its parts with view.id view.on view.on-arg view.key
+;                                          view.label (aria-label) view.value view.disabled view.text view.attr
+;   (view.t "words")                       a text node
+;   (view.el node kids) (view.leaf node)   a node over its children (kids one level deeper), or alone
+;   (view.cat a b) view.cat3 view.cat4 (view.flat (arr (arr view.node)))   siblings
+;   (view.html tree)                       the markup
+;   (view.at tree id) (view.find tree id)  the node with that id (or the zero node), its index (or -1)
+;   (view.a11y tree)                       "" or the first accessibility problem (a button or link with no name, an
+;                                          image with no alt, a field with no label)
+(rec view.node (depth int) (tag bytes) (text bytes) (id bytes) (ev bytes) (arg bytes) (key bytes) (label bytes) (value bytes)
+  (disabled int) (attrs (arr bytes)))
+(def view.n ((tag bytes)) view.node (with view.node (zero view.node) (tag tag)))
+(def view.t ((s bytes)) view.node (with view.node (zero view.node) (text s)))
+(def view.id ((n view.node) (x bytes)) view.node (with view.node n (id x)))
+(def view.on ((n view.node) (kind bytes)) view.node (with view.node n (ev kind))) ; data-ev: the event the shim sends
+(def view.on-arg ((n view.node) (kind bytes) (arg bytes)) view.node (with view.node n (ev kind) (arg arg)))
+(def view.key ((n view.node) (k bytes)) view.node (with view.node n (key k))) ; data-key: list items keep their node
+(def view.label ((n view.node) (s bytes)) view.node (with view.node n (label s))) ; aria-label
+(def view.value ((n view.node) (s bytes)) view.node (with view.node n (value s)))
+(def view.disabled ((n view.node) on) view.node (with view.node n (disabled (!= on 0))))
+(def view.text ((n view.node) (s bytes)) view.node (with view.node n (text s))) ; text before the children
+(def view.attr ((n view.node) (name bytes) (v bytes)) view.node ; any other attribute (html.attr's rules apply)
+  (let a (. view.node attrs n) (with view.node n (attrs (arr (+ (len a) 2) i (if (< i (len a)) (get a i "") (if (== i (len a)) name v)))))))
+
+; ---- trees
+(def view.none () (arr view.node) (arr 0 i (zero view.node)))
+(def view.leaf ((n view.node)) (arr view.node) (arr 1 i n))
+(def view.el ((n view.node) (kids (arr view.node))) (arr view.node)
+  (arr (+ (len kids) 1) i (if (== i 0) (with view.node n (depth 0))
+    (let c (get kids (- i 1) (zero view.node)) (with view.node c (depth (+ (. view.node depth c) 1)))))))
+(def view.cat ((a (arr view.node)) (b (arr view.node))) (arr view.node)
+  (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i (zero view.node)) (get b (- i (len a)) (zero view.node)))))
+(def view.cat3 ((a (arr view.node)) (b (arr view.node)) (c (arr view.node))) (arr view.node) (view.cat (view.cat a b) c))
+(def view.cat4 ((a (arr view.node)) (b (arr view.node)) (c (arr view.node)) (d (arr view.node))) (arr view.node) (view.cat (view.cat a b) (view.cat c d)))
+(def view.flat ((xs (arr (arr view.node)))) (arr view.node) ; the trees one after another (a list's rows)
+  (let n (for i 0 (len xs) n 0 (+ n (len (get xs i (view.none)))))
+    (let at (for i 0 (len xs) a (arr (+ (len xs) 1) j 0) (set a (+ i 1) (+ (get a i 0) (len (get xs i (view.none))))))
+      (arr n k (let r (- (while j 0 (len xs) r 0 (<= (get at (+ r 1) n) k) (+ r 1)) 0)
+        (get (get xs r (view.none)) (- k (get at r 0)) (zero view.node)))))))
+(def view.find ((t (arr view.node)) (id bytes)) (while k 0 (len t) r -1 (< r 0) (if (bytes-same (. view.node id (get t k (zero view.node))) id) k -1)))
+(def view.at ((t (arr view.node)) (id bytes)) view.node (get t (view.find t id) (zero view.node)))
+
+; ---- markup.  From the last node to the first, each depth keeps the html of the siblings gathered so far: a node takes
+; the level below it as its children, then joins its own level.  Nodes deeper than 63 levels are dropped.
+(def view.void ((tag bytes)) (or (or (bytes.eq tag "input") (bytes.eq tag "img")) (or (or (bytes.eq tag "br") (bytes.eq tag "hr")) (bytes.eq tag "meta"))))
+(def view.a ((name bytes) (v bytes)) html.attrs (if (== (len v) 0) (html.no-attrs) (html.attr name v)))
+(def view.attrs ((n view.node)) html.attrs
+  (let x (. view.node attrs n)
+    (html.attrs+ (html.attrs3 (view.a "id" (. view.node id n)) (html.attrs3 (view.a "data-ev" (. view.node ev n)) (view.a "data-arg" (. view.node arg n)) (view.a "data-key" (. view.node key n)))
+        (html.attrs3 (view.a "aria-label" (. view.node label n)) (if (bytes.eq (. view.node tag n) "input") (html.attr "value" (. view.node value n)) (view.a "value" (. view.node value n)))
+          (if (. view.node disabled n) (html.flag "disabled") (html.no-attrs))))
+      (for i 0 (/ (len x) 2) a (html.no-attrs) (html.attrs+ a (html.attr (get x (* 2 i) "") (get x (+ (* 2 i) 1) "")))))))
+(def view.one ((n view.node) (kids html)) html
+  (let tag (. view.node tag n)
+    (if (== (len tag) 0) (html.text (. view.node text n))
+      (if (view.void tag) (html.void tag (view.attrs n)) (html.el tag (view.attrs n) (html.cat (html.text (. view.node text n)) kids))))))
+(def view.html ((t (arr view.node))) html
+  (let n (len t)
+    (get (for k 0 n s (arr 65 i (html.empty))
+        (let nd (get t (- (- n 1) k) (zero view.node)) (let d (. view.node depth nd)
+          (if (or (< d 0) (> d 63)) s
+            (let me (view.one nd (get s (+ d 1) (html.empty)))
+              (set (set s (+ d 1) (html.empty)) d (html.cat me (get s d (html.empty)))))))))
+      0 (html.empty))))
+
+; ---- accessibility: what a screen reader needs, checked on the tree
+(def view.name ((t (arr view.node)) i) bytes ; a node's accessible name: aria-label, else its text and its descendants' text
+  (let nd (get t i (zero view.node)) (if (> (len (. view.node label nd)) 0) (. view.node label nd)
+    (let d (. view.node depth nd)
+      (bytes.trim (for k (+ i 1) (len t) s (. view.node text nd) (let c (get t k (zero view.node))
+        (if (<= (. view.node depth c) d) s (bytes.concat s (. view.node text c))))))))))
+(def view.ends ((t (arr view.node)) i) ; one past the last descendant of node i
+  (let d (. view.node depth (get t i (zero view.node))) (while k (+ i 1) (len t) e (+ i 1) (and (< e (len t)) (> (. view.node depth (get t e (zero view.node))) d)) (+ e 1))))
+(def view.attr-of ((n view.node) (name bytes)) bytes
+  (let x (. view.node attrs n) (for i 0 (/ (len x) 2) v "" (if (bytes.eq (get x (* 2 i) "") name) (get x (+ (* 2 i) 1) "") v))))
+(def view.labelled ((t (arr view.node)) i) ; a field is named by aria-label, a <label for=its id>, or an enclosing <label>
+  (let nd (get t i (zero view.node)) (or (> (len (. view.node label nd)) 0)
+    (for k 0 (len t) ok 0 (let c (get t k (zero view.node)) (or ok (and (bytes.eq (. view.node tag c) "label")
+      (or (and (> (len (. view.node id nd)) 0) (bytes.eq (view.attr-of c "for") (. view.node id nd))) (and (< k i) (< i (view.ends t k)))))))))))
+(def view.problem ((t (arr view.node)) i) bytes
+  (let nd (get t i (zero view.node)) (let tag (. view.node tag nd)
+    (if (and (or (bytes.eq tag "button") (bytes.eq tag "a")) (== (len (view.name t i)) 0)) (bytes.concat tag ": no accessible name (text or aria-label)")
+      (if (and (bytes.eq tag "img") (and (== (len (view.attr-of nd "alt")) 0) (not (bytes.eq (view.attr-of nd "role") "presentation")))) "img: no alt text"
+        (if (and (or (or (bytes.eq tag "input") (bytes.eq tag "select")) (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
+          (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") ""))))))
+(def view.a11y ((t (arr view.node))) bytes
+  (while k 0 (len t) p "" (== (len p) 0) (let q (view.problem t k) (if (> (len q) 0) (bytes.concat (bytes.concat (bytes.format-int k) ": ") q) ""))))
+
+(test view-html-nests (bytes.eq (html.bytes (view.html (view.cat (view.el (view.id (view.n "ul") "l") (view.flat (arr 2 i (view.leaf (view.text (view.key (view.n "li") (bytes.format-int i)) "<x>")))))
+    (view.leaf (view.t "end")))))
+  "<ul id=\"l\"><li data-key=\"0\">&lt;x&gt;</li><li data-key=\"1\">&lt;x&gt;</li></ul>end"))
+(test view-html-void-and-flags (bytes.eq (html.bytes (view.html (view.el (view.on (view.n "form") "add")
+    (view.cat (view.leaf (view.label (view.on (view.n "input") "typed") "New")) (view.leaf (view.text (view.disabled (view.id (view.n "button") "add") 1) "Add"))))))
+  "<form data-ev=\"add\"><input data-ev=\"typed\" aria-label=\"New\" value=\"\"><button id=\"add\" disabled>Add</button></form>"))
+(test view-html-attrs-are-filtered (bytes.eq (html.bytes (view.html (view.leaf (view.text (view.attr (view.attr (view.n "a") "href" "javascript:x") "onclick" "y") "go"))))
+  "<a href=\"#\" x-onclick=\"y\">go</a>"))
+(test view-deep-siblings (bytes.eq (html.bytes (view.html (view.cat (view.el (view.n "p") (view.el (view.n "b") (view.leaf (view.t "1")))) (view.leaf (view.text (view.n "i") "2")))))
+  "<p><b>1</b></p><i>2</i>"))
+(test view-at-finds (let t (view.cat (view.leaf (view.id (view.n "p") "a")) (view.el (view.n "div") (view.leaf (view.value (view.id (view.n "input") "b") "v"))))
+  (and (== (view.find t "b") 2) (and (bytes.eq (. view.node value (view.at t "b")) "v") (== (view.find t "zz") -1)))))
+(test view-a11y-finds-problems (and (bytes.eq (view.a11y (view.leaf (view.n "button"))) "0: button: no accessible name (text or aria-label)")
+  (and (bytes.eq (view.a11y (view.leaf (view.attr (view.n "img") "src" "/a.png"))) "0: img: no alt text")
+    (and (bytes.eq (view.a11y (view.el (view.n "label") (view.cat (view.leaf (view.t "Name")) (view.leaf (view.n "input"))))) "")
+      (and (bytes.eq (view.a11y (view.leaf (view.n "input"))) "0: input: no label (aria-label, <label for>, or an enclosing <label>)")
+        (bytes.eq (view.a11y (view.el (view.n "button") (view.leaf (view.text (view.n "span") " Save ")))) ""))))))

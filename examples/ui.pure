@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/assets.pure
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure
 ; A browser front end as Pure (docs/frontend-wasm.md): the Elm architecture, (model, event) -> (model', effects),
 ; and view : model -> html.  Nothing here knows about a browser: framework/ui.js turns DOM events into messages that
 ; todo.decode reads, performs the effect (a fetch) and morphs the page to todo.view.  Because update and view are
@@ -39,19 +39,21 @@
       (if (ui.is e "remove") (make todo.event remove (ui.arg e))
         (if (ui.is e "saved") (make todo.event saved (ui.ok e)) (make todo.event ignore))))))
 
-; ---- view: the same sealed html as server pages (escaping by construction, no on* attributes)
-(def todo.ev ((kind bytes)) html.attrs (ui.on kind))
-(def todo.row ((x bytes) i) html
-  (html.el "li" (html.no-attrs) (html.cat (html.text x)
-    (html.el "button" (html.attrs+ (ui.on-arg "remove" (bytes.format-int i)) (html.attr "aria-label" (bytes.concat "Remove " x))) (html.text "x")))))
-(def todo.view ((m todo.model)) html
-  (let xs (. todo.model items m)
-    (html.cat3
-      (html.el "form" (todo.ev "add") (html.cat
-        (html.void "input" (html.attrs3 (todo.ev "typed") (html.attr "aria-label" "New item") (html.attr "value" (. todo.model draft m))))
-        (html.el "button" (if (. todo.model saving m) (html.flag "disabled") (html.no-attrs)) (html.text "Add"))))
-      (html.el "ul" (html.no-attrs) (html.join (arr (len xs) i (todo.row (get xs i "") i))))
-      (html.el "p" (html.attr "role" "status") (html.text (. todo.model note m))))))
+; ---- view: a tree of nodes (framework/view.pure), rendered to the same sealed html as server pages (escaping by
+; construction, no on* attributes).  Claims read the tree: "while saving, the Add button is disabled" is a field.
+(def todo.row ((x bytes) i) (arr view.node)
+  (view.el (view.text (view.n "li") x)
+    (view.leaf (view.label (view.text (view.on-arg (view.n "button") "remove" (bytes.format-int i)) "x") (bytes.concat "Remove " x)))))
+; a screen is built from parts; a claim about one part reads that part alone (no search through the list)
+(def todo.form ((m todo.model)) (arr view.node)
+  (view.el (view.on (view.n "form") "add") (view.cat
+    (view.leaf (view.value (view.label (view.on (view.id (view.n "input") "draft") "typed") "New item") (. todo.model draft m)))
+    (view.leaf (view.text (view.disabled (view.id (view.n "button") "add") (. todo.model saving m)) "Add")))))
+(def todo.list ((m todo.model)) (arr view.node)
+  (let xs (. todo.model items m) (view.el (view.n "ul") (view.flat (arr (len xs) i (todo.row (get xs i "") i))))))
+(def todo.tree ((m todo.model)) (arr view.node)
+  (view.cat3 (todo.form m) (todo.list m) (view.leaf (view.text (view.attr (view.n "p") "role" "status") (. todo.model note m)))))
+(def todo.view ((m todo.model)) html (view.html (todo.tree m)))
 
 ; ---- the browser entry: the host keeps the model between events (state) and hands over one message (in)
 (rec todo.in (state todo.model) (in bytes))
@@ -81,7 +83,7 @@
   (and (bytes.contains (todo.page evs) "<li>milk<button") (todo.posts (todo.last-fx evs) "milk"))))
 (test todo-add-clears-the-field (bytes.eq (. todo.model draft (todo.run (arr 2 i (if (== i 0) (todo.typed "eggs") (make todo.event add))))) ""))
 (test todo-button-disabled-while-saving (let p (todo.page (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add))))
-  (bytes.contains p "<button disabled>Add</button>")))
+  (bytes.contains p "<button id=\"add\" disabled>Add</button>")))
 (test todo-second-add-waits (let m (todo.run (arr 4 i (if (== (% i 2) 0) (todo.typed "a") (make todo.event add))))
   (== (len (. todo.model items m)) 1)))
 (test todo-blank-add-ignored (let evs (arr 2 i (if (== i 0) (todo.typed "   ") (make todo.event add)))
@@ -123,6 +125,22 @@
   (let a (. todo.model items m) (let b (. todo.model items (. todo.step model (todo.update m (make todo.event remove i))))
     (or (or (< i 0) (>= i (len a))) (and (== (len b) (- (len a) 1))
       (or (or (< j 0) (>= j (len b))) (bytes-same (get b j "") (get a (if (< j i) j (+ j 1)) ""))))))))
+; ---- claims about the page itself: the view is a tree of nodes (framework/view.pure), so these read fields, not bytes.
+; while a save is in flight, the Add button is disabled, after any event
+(prove todo-saving-disables-add ((m todo.model) (e todo.event))
+  (let m2 (. todo.step model (todo.update m e))
+    (or (== (. todo.model saving m2) 0) (. view.node disabled (view.at (todo.form m2) "add")))))
+; the field shows exactly what was typed
+(prove todo-field-shows-draft ((m todo.model) (s bytes))
+  (let m2 (. todo.step model (todo.update m (todo.typed s)))
+    (bytes-same (. view.node value (view.at (todo.form m2) "draft")) s)))
+; when idle, Add is enabled
+(prove todo-idle-enables-add ((m todo.model))
+  (or (!= (. todo.model saving m) 0) (not (. view.node disabled (view.at (todo.form m) "add")))))
+(prove wrong-todo-add-never-disabled ((m todo.model))
+  (not (. view.node disabled (view.at (todo.form m) "add"))))
+(test todo-page-is-accessible (let m (todo.run (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add))))
+  (bytes.eq (view.a11y (todo.tree (with todo.model m (items (arr 2 i "x"))))) "")))
 (prove wrong-todo-add-always-posts ((m todo.model))
   (case todo.fx (. todo.step fx (todo.update m (make todo.event add))) (none () 0) (post (u b) 1)))
 

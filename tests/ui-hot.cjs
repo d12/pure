@@ -10,7 +10,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-hot-")), files = path.jo
 fs.mkdirSync(files);
 const orig = fs.readFileSync("examples/ui.pure", "utf8").replace('(ui.mount "/todo.wasm"', '(ui.mount-hot "/todo.wasm"');
 fs.writeFileSync(src, orig);
-const L = ["lib/bytes.pure", "lib/json.pure", "framework/http.pure", "framework/html.pure", "framework/ui.pure", "framework/assets.pure", src];
+const L = ["lib/bytes.pure", "lib/json.pure", "framework/http.pure", "framework/html.pure", "framework/ui.pure", "framework/view.pure", "framework/assets.pure", src];
 fs.copyFileSync("framework/ui.js", path.join(files, "ui.js")); fs.copyFileSync("src/wasm-host.js", path.join(files, "wasm-host.js"));
 const builds = [];
 const watcher = spawn("build/pure", ["wasm", ...L, "-o", path.join(files, "todo.wasm"), "--step", "todo.main", "--watch"], { stdio: ["ignore", "ignore", "pipe"] });
@@ -36,9 +36,9 @@ const save = s => { fs.writeFileSync(src + ".tmp", s); fs.renameSync(src + ".tmp
 
   // a new view and a new field in the model: the state is rebuilt by replaying the page's messages
   const t0 = Date.now();
-  save(orig.replace('(html.text "Add")', '(html.text "Add item")').replace("(html.cat (html.text x)", '(html.cat (html.text (bytes.concat "• " x))')
+  save(orig.replace('(. todo.model saving m)) "Add")', '(. todo.model saving m)) "Add item")').replace('(view.text (view.n "li") x)', '(view.text (view.n "li") (bytes.concat "• " x))')
     .replace("(rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes))", "(rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes) (edits int))")
-    .replace("(new todo.model (arr (min k 8) i x) d s n))", "(new todo.model (arr (min k 8) i x) d s n 0))"));
+  );
   await p.waitForFunction(() => document.querySelector("form button").textContent === "Add item", null, { timeout: 5000 });
   const ms = Date.now() - t0;
   check("a save reaches the open page: the new view", await p.textContent("form button") === "Add item", await p.textContent("form button"));
@@ -53,7 +53,7 @@ const save = s => { fs.writeFileSync(src + ".tmp", s); fs.renameSync(src + ".tmp
   const good = fs.readFileSync(src, "utf8");
   save(good + "\n(def todo.oops (\n"); await sleep(1200);
   check("a broken save: reported, the page unchanged", builds.some(b => b.includes("not built")) && await p.evaluate(() => window.pure.swaps) === 1, builds.slice(-2));
-  save(good.replace('(html.text "Add item")', '(html.text "Save")'));
+  save(good.replace('"Add item")', '"Save")'));
   await p.waitForFunction(() => document.querySelector("form button").textContent === "Save", null, { timeout: 5000 });
   check("the fix arrives, the items still there", await items() === after && await p.evaluate(() => window.pure.swaps) === 2, await items());
   await p.reload(); await p.waitForFunction(() => window.pure);
