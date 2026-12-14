@@ -1,0 +1,155 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure
+; The GitHub Pages demo: a todo list in Pure, compiled to WebAssembly, with no server.  The list is kept in the
+; browser's localStorage through the ui.fx store/recall effects: the first step asks for it (recall), and every change
+; writes it back (store).  Build with pages/build.sh, which writes index.html (the first step's view, rendered here
+; natively), todo.wasm, ui.js and wasm-host.js at the root of the pages branch.
+;
+; Saved form: one line per item, "0" or "1" (done) followed by the text.  Text comes from a one-line field (no newlines), so
+; a line is always one item.
+(rec td.model (items (arr bytes)) (done (arr int)) (ids (arr int)) (next int) (draft bytes) (filter int))
+(sum td.event (ignore) (loaded (saved bytes)) (typed (text bytes)) (add) (toggle (i int) (on int)) (remove (i int))
+  (show (f int)) (clear) (all))
+(rec td.step (model td.model) (save int)) ; save: the list changed, write it back
+
+(def td.stay ((m td.model)) td.step (new td.step m 0))
+(def td.changed ((m td.model)) td.step (new td.step m 1))
+(def td.count ((m td.model)) (len (. td.model items m)))
+(def td.left ((m td.model)) (let d (. td.model done m) (for i 0 (len d) n 0 (+ n (== (get d i 0) 0)))))
+; the items kept by keep (1 keeps item i): every array shortened the same way, so they stay in step
+(def td.keep ((m td.model) (keep (arr int))) td.model
+  (let n (for i 0 (len keep) n 0 (+ n (!= (get keep i 0) 0)))
+    (let pos (arr n k (while j 0 (len keep) r (- 0 (+ k 1)) (< r 0) (if (!= (get keep j 0) 0) (if (== r -1) j (+ r 1)) r)))
+      (with td.model m
+        (items (arr n k (get (. td.model items m) (get pos k 0) "")))
+        (done (arr n k (get (. td.model done m) (get pos k 0) 0)))
+        (ids (arr n k (get (. td.model ids m) (get pos k 0) 0)))))))
+(def td.push ((m td.model) (text bytes) on) td.model
+  (let n (td.count m)
+    (with td.model m
+      (items (arr (+ n 1) i (get (. td.model items m) i text)))
+      (done (arr (+ n 1) i (get (. td.model done m) i on)))
+      (ids (arr (+ n 1) i (get (. td.model ids m) i (. td.model next m))))
+      (next (+ (. td.model next m) 1)))))
+
+; ---- the saved list, both ways
+(def td.encode ((m td.model)) bytes
+  (let xs (. td.model items m) (let d (. td.model done m)
+    (bytes.join (arr (* 2 (len xs)) j (let i (shr j 1)
+      (if (== (band j 1) 0) (bytes.concat (if (get d i 0) "1" "0") (get xs i "")) (if (== i (- (len xs) 1)) "" "\n"))))))))
+(def td.decode-saved ((s bytes)) td.model
+  (if (== (len s) 0) (zero td.model)
+    (for i 0 (min (bytes.split-count s 10) 1000) m (zero td.model)
+      (let l (bytes.split-nth s 10 i)
+        (if (< (len l) 2) m (td.push m (bytes.slice l 1 (len l)) (== (bget l 0 48) 49)))))))
+
+; ---- update: every event, every model; storage is an effect the step asks for
+(def td.update ((m td.model) (e td.event)) td.step
+  (case td.event e
+    (ignore () (td.stay m))
+    (loaded (s) (td.stay (with td.model (td.decode-saved s) (draft (. td.model draft m)))))
+    (typed (t) (td.stay (with td.model m (draft t))))
+    (add () (let t (bytes.trim (. td.model draft m))
+      (if (or (== (len t) 0) (>= (td.count m) 1000)) (td.stay m) (td.changed (with td.model (td.push m t 0) (draft ""))))))
+    (toggle (i on) (if (or (< i 0) (>= i (td.count m))) (td.stay m)
+      (td.changed (with td.model m (done (set (. td.model done m) i (!= on 0)))))))
+    (remove (i) (td.changed (td.keep m (arr (td.count m) j (!= j i)))))
+    (show (f) (td.stay (with td.model m (filter (if (or (< f 0) (> f 2)) 0 f)))))
+    (clear () (td.changed (td.keep m (arr (td.count m) j (== (get (. td.model done m) j 0) 0)))))
+    (all () (let on (> (td.left m) 0) (td.changed (with td.model m (done (arr (td.count m) j on))))))))
+
+(def td.decode ((e ui.ev)) td.event
+  (let v (. ui.ev value e)
+    (if (ui.is e "loaded") (make td.event loaded v)
+      (if (ui.is e "typed") (make td.event typed v)
+        (if (ui.is e "add") (make td.event add)
+          (if (ui.is e "toggle") (make td.event toggle (ui.arg e) (> (len v) 0))
+            (if (ui.is e "remove") (make td.event remove (ui.arg e))
+              (if (ui.is e "show") (make td.event show (ui.arg e))
+                (if (ui.is e "clear") (make td.event clear)
+                  (if (ui.is e "all") (make td.event all) (make td.event ignore)))))))))))
+
+; ---- view
+(def td.shown ((m td.model) i) ; is item i in the current filter
+  (let f (. td.model filter m) (let d (get (. td.model done m) i 0) (or (== f 0) (if (== f 1) (== d 0) d)))))
+(def td.row ((m td.model) i) (arr view.node)
+  (let x (get (. td.model items m) i "") (let d (get (. td.model done m) i 0) (let a (bytes.format-int i)
+    (if (not (td.shown m i)) (view.none)
+      (view.el (view.attr (view.key (view.n "li") (bytes.concat "t" (bytes.format-int (get (. td.model ids m) i 0)))) "class" (if d "done" ""))
+        (view.cat3
+          (view.leaf (let c (view.label (view.on-arg (view.attr (view.n "input") "type" "checkbox") "toggle" a) (bytes.concat "Done: " x))
+            (if d (view.attr c "checked" "") c)))
+          (view.leaf (view.text (view.n "span") x))
+          (view.leaf (view.text (view.label (view.attr (view.on-arg (view.n "button") "remove" a) "class" "x") (bytes.concat "Remove " x)) "×")))))))))
+(def td.tab ((m td.model) f (name bytes)) (arr view.node)
+  (view.leaf (view.text (view.attr (view.on-arg (view.n "button") "show" (bytes.format-int f)) "aria-pressed" (if (== (. td.model filter m) f) "true" "false")) name)))
+(def td.footer ((m td.model)) (arr view.node)
+  (let n (td.left m) (let done (- (td.count m) n)
+    (if (== (td.count m) 0) (view.none)
+      (view.el (view.n "footer")
+        (view.cat3
+          (view.leaf (view.text (view.attr (view.id (view.n "span") "left") "role" "status") (bytes.concat (bytes.format-int n) (if (== n 1) " item left" " items left"))))
+          (view.el (view.attr (view.n "div") "class" "tabs") (view.cat3 (td.tab m 0 "All") (td.tab m 1 "Active") (td.tab m 2 "Done")))
+          (if (== done 0) (view.none) (view.leaf (view.text (view.id (view.on (view.n "button") "clear") "clear") "Clear done")))))))))
+(def td.tree ((m td.model)) (arr view.node)
+  (let n (td.count m)
+    (view.cat4
+      (view.leaf (view.text (view.n "h1") "todos"))
+      (view.el (view.attr (view.on (view.n "form") "add") "class" "new")
+        (view.cat3
+          (if (== n 0) (view.none) (view.leaf (view.text (view.label (view.attr (view.attr (view.id (view.on (view.n "button") "all") "all") "class" "all") "type" "button") (if (> (td.left m) 0) "Mark all done" "Mark all not done")) "✓")))
+          (view.leaf (view.value (view.attr (view.attr (view.label (view.on (view.id (view.n "input") "draft") "typed") "New item") "placeholder" "What needs doing?") "autocomplete" "off") (. td.model draft m)))
+          (view.leaf (view.text (view.id (view.n "button") "add") "Add"))))
+      (view.el (view.id (view.n "ul") "list") (view.flat (arr n i (td.row m i))))
+      (td.footer m))))
+
+; ---- the browser entry
+(rec td.in (state td.model) (in bytes))
+(rec td.out (state td.model) (out bytes))
+(def td.key () bytes "pure-todo")
+(def td.main ((x td.in)) td.out
+  (let e (ui.event (. td.in in x))
+    (if (ui.is e "init") (new td.out (zero td.model) (ui.out (view.html (td.tree (zero td.model))) (ui.one (make ui.fx recall (td.key) "loaded"))))
+      (let s (td.update (. td.in state x) (td.decode e)) (let m (. td.step model s)
+        (new td.out m (ui.out (view.html (td.tree m)) (if (. td.step save s) (ui.one (make ui.fx store (td.key) (td.encode m))) (ui.none)))))))))
+
+; ---- the static page: the first step's view, so the page shows before the module runs
+(def td.page () bytes
+  (html.bytes (ui.doc "Pure todos" (html.cat (ui.css "style.css") (html.void "meta" (html.attrs+ (html.attr "name" "description") (html.attr "content" "A todo list written in Pure and compiled to WebAssembly")))) "ui.js"
+      (html.cat (ui.mount "todo.wasm" "" 0 (view.html (td.tree (zero td.model))))
+        (html.el "p" (html.attr "class" "about") (html.cat3 (html.text "Written in ")
+          (html.el "a" (html.attr "href" "https://github.com/d12/pure") (html.text "Pure"))
+          (html.text ", compiled to WebAssembly, with no server: your list is kept in this browser.  Its update and view are ordinary Pure functions, checked by tests and proofs.")))))))
+
+; ---- tests and claims
+(def td.run ((msgs (arr bytes))) td.model
+  (for i 0 (len msgs) m (zero td.model) (. td.out state (td.main (new td.in m (get msgs i ""))))))
+(def td.add-msgs ((t bytes)) (arr bytes) (arr 2 i (if (== i 0) (ui.msg "typed" "" t) (ui.msg "add" "" ""))))
+(test td-add-then-toggle (let m (td.run (arr 4 i (if (< i 2) (get (td.add-msgs " milk ") i "") (if (== i 2) (ui.msg "toggle" "0" "1") (ui.msg "show" "1" "")))))
+  (and (bytes.eq (get (. td.model items m) 0 "") "milk") (and (== (td.left m) 0) (not (bytes.contains (html.bytes (view.html (td.tree m))) "<span>milk"))))))
+(test td-saves-and-loads (let m (td.update (zero td.model) (make td.event loaded "0a\n1b\n0c"))
+  (let m2 (. td.step model (td.update (. td.step model m) (make td.event remove 1)))
+    (and (== (td.left m2) 2) (bytes.eq (td.encode m2) "0a\n0c")))))
+(test td-blank-ignored (== (td.count (td.run (td.add-msgs "   "))) 0))
+(test td-main-stores (let o (td.main (new td.in (zero td.model) (ui.msg "typed" "" "x")))
+  (let o2 (td.main (new td.in (. td.out state o) (ui.msg "add" "" "")))
+    (bytes.contains (ui.fx-of (. td.out out o2)) "[\"store\",\"pure-todo\",\"0x\"]"))))
+(test td-page-accessible (bytes.eq (view.a11y (td.tree (td.update-all))) ""))
+(def td.update-all () td.model (. td.step model (td.update (zero td.model) (make td.event loaded "0a\n1b"))))
+(test td-text-escaped (bytes.contains (html.bytes (view.html (td.tree (td.run (td.add-msgs "<b>"))))) "&lt;b&gt;"))
+(test td-page-is-the-first-step (bytes.contains (td.page)
+  (ui.view-of (. td.out out (td.main (new td.in (zero td.model) (ui.init "")))))))
+
+; the three arrays stay the same length after any event: nothing gets out of step
+(def td.even ((m td.model)) (and (== (len (. td.model done m)) (len (. td.model items m))) (== (len (. td.model ids m)) (len (. td.model items m)))))
+(prove td-arrays-in-step ((m td.model) (e td.event))
+  (or (not (td.even m)) (case td.event e (loaded (s) 1) (ignore () (td.even m)) (typed (t) 1) (add () (td.even (. td.step model (td.update m e))))
+    (toggle (i on) (td.even (. td.step model (td.update m e)))) (remove (i) 1) (show (f) 1) (clear () 1) (all () (td.even (. td.step model (td.update m e)))))))
+; changing the filter never changes the list, so it never writes storage
+(prove td-filter-saves-nothing ((m td.model) f) (== (. td.step save (td.update m (make td.event show f))) 0))
+; ticking an item never adds or loses one
+(prove td-toggle-keeps-items ((m td.model) i on) (== (td.count (. td.step model (td.update m (make td.event toggle i on)))) (td.count m)))
+(prove wrong-td-add-always-grows ((m td.model)) (> (td.count (. td.step model (td.update m (make td.event add)))) (td.count m)))
+; pages/build.sh writes index.html with `pure run FILES td.emit`
+(rec td.cli-in (step int))
+(rec td.cli-out (out bytes))
+(def td.emit ((x td.cli-in)) td.cli-out (new td.cli-out (td.page)))

@@ -1,0 +1,27 @@
+:root{color-scheme:light dark;--bg:#f5f5f4;--card:#fff;--ink:#1c1917;--mute:#78716c;--line:#e7e5e4;--accent:#0f766e}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1917;--card:#292524;--ink:#f5f5f4;--mute:#a8a29e;--line:#44403c;--accent:#2dd4bf}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;align-items:center;padding:48px 16px}
+#pure-root{width:100%;max-width:520px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgb(0 0 0/.06);overflow:hidden}
+h1{margin:0;padding:20px 20px 8px;font-size:28px;font-weight:600;letter-spacing:-.02em;color:var(--accent)}
+form.new{display:flex;gap:8px;padding:12px 20px 16px;border-bottom:1px solid var(--line)}
+form.new input{flex:1;min-width:0;padding:10px 12px;font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px}
+form.new input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer}
+button:hover{border-color:var(--mute)}
+#add{background:var(--accent);border-color:var(--accent);color:var(--card);font-weight:600}
+button.all{padding:8px 11px;color:var(--mute)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:12px;padding:10px 20px;border-bottom:1px solid var(--line)}
+li input{width:20px;height:20px;accent-color:var(--accent);flex:none;margin:0}
+li span{flex:1;overflow-wrap:anywhere}
+li.done span{color:var(--mute);text-decoration:line-through}
+button.x{border:none;color:var(--mute);font-size:20px;line-height:1;padding:4px 8px;opacity:.5}
+li:hover button.x,button.x:focus{opacity:1}
+footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 20px;font-size:14px;color:var(--mute)}
+footer #left{flex:1}
+.tabs{display:flex;gap:4px}
+.tabs button,#clear{padding:4px 8px;font-size:14px;border-color:transparent}
+.tabs button[aria-pressed=true]{border-color:var(--accent);color:var(--ink)}
+p.about{max-width:520px;margin:20px 0 0;font-size:14px;color:var(--mute);text-align:center}
+p.about a{color:var(--accent)}
