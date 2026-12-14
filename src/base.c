@@ -50,7 +50,7 @@ static int heq(H x, H y) { return x.a == y.a && x.b == y.b; }
 static char *sym_name[MAXSYM]; static int nsym;
 static int *sym_ht; static int sym_htcap;
 static int intern(const char *s, int n) {
-    if (!sym_ht) { sym_htcap = 1 << 21; sym_ht = xcalloc(sym_htcap, sizeof(int)); }
+    if (!sym_ht) { if (!sym_htcap) sym_htcap = 1 << 21; sym_ht = xcalloc(sym_htcap, sizeof(int)); }
     u64 h = hfast(s, n).a;
     for (u64 i = h & (sym_htcap - 1);; i = (i + 1) & (sym_htcap - 1)) {
         int id = sym_ht[i];

@@ -492,3 +492,86 @@ static int bundle_main(int argc, char **argv) { /* -1: this executable is pure i
     Def *d = defs[intern(entry, strlen(entry))]; if (!d || d->kind != D_FN) die("bundle: no function %s", entry);
     return cli_main(d, argc - 1, argv + 1);
 }
+
+/* ---- pure build on a program entry, as a compiled image: the runtime alone (build/pure-rt, this source built with
+ * PURE_RT: no reader, type checker, code generator, prover or drivers, which the linker then drops) with the
+ * program's machine code appended.  The payload holds the symbol names in id order (interned first, as the code
+ * pack's syms file is, so every slot id the code names is the same), the type tables, the records, and each
+ * function of the entry's closure (and its worker's) as the production code this compiler generated: the code a
+ * test of production code runs.  Generated code is position-independent and names only the slot table, so the
+ * runtime copies it into its code region and stores its address in the slot; primitives are installed by db_init
+ * as everywhere.  The image targets the machine of the runtime beside this compiler. */
+static int image_needs_cx; static char image_rt_used[4400];
+static const char image_magic[8] = { 'P', 'U', 'R', 'E', 'I', 'M', 'G', '1' };
+static void iput(Buf *b, i64 v) { int32_t x = (int32_t)v; bput(b, &x, 4); }
+static void iputs(Buf *b, const int *a, int n) { for (int i = 0; i < n; i++) iput(b, a ? a[i] : 0); }
+static int image_crypto(const u8 *keep, Def *root) { /* the closure reaches crypto (AWS-LC) or a fetch (TLS) */
+    static const char *cx[] = { "mac", "presign", "sig-verify", "sign", "public-key", "hmac-sha256", "sha256", "md5", "hmac-md5", "sha1", "hmac-sha1", "p256-ecdh", "p256-public", "aes128gcm", "encrypt", "decrypt", "decrypt-hkdf384", 0 };
+    for (int i = 0; cx[i]; i++) { int y = intern(cx[i], strlen(cx[i])); if (keep[y]) return 1; }
+    Def *O = cli_rec(root->rty); for (int i = 0; O && i < O->nf; i++) if (!strcmp(sym_name[O->fname[i]], "fetch")) return 1;
+    return 0;
+}
+static int image_write(const char *entry, const char *out, const char *rt0) {
+    int root0 = intern(entry, strlen(entry)); char rt[4300]; snprintf(rt, sizeof rt, "%s", rt0);
+    { u8 *k = xcalloc(MAXSYM, 1); int *st = xmalloc(MAXSYM * sizeof(int)), sp = 0; k[root0] = 1; st[sp++] = root0;
+      char wn[512]; snprintf(wn, sizeof wn, "%s.work", entry); int w = intern(wn, strlen(wn)); if (defs[w] && !k[w]) { k[w] = 1; st[sp++] = w; }
+      while (sp) { Def *d = defs[st[--sp]]; if (!d) continue; for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (c >= 0 && !k[c]) { k[c] = 1; st[sp++] = c; } } }
+      /* no crypto and no TLS reachable: the runtime built without AWS-LC (its in-tree crypto is never reached, and it refuses an image that says otherwise) */
+      image_needs_cx = image_crypto(k, defs[root0]); char lite[4400]; snprintf(lite, sizeof lite, "%s-lite", rt0);
+      if (!image_needs_cx && !access(lite, R_OK)) snprintf(rt, sizeof rt, "%s", lite); free(k); free(st); }
+    size_t n; char *exe = read_file(rt, &n); if (!exe) die("build: no runtime at %s (make builds it: build/pure-rt)", rt);
+    if (n > 16 && !memcmp(exe + n - 8, image_magic, 8)) die("build: %s already holds a program", rt);
+    Buf b = { 0 }; bput(&b, exe, n); free(exe); size_t p0 = b.n;
+    u8 *keep = xcalloc(MAXSYM, 1); int *st = xmalloc(MAXSYM * sizeof(int)), sp = 0, root = intern(entry, strlen(entry));
+    char wn[512]; snprintf(wn, sizeof wn, "%s.work", entry); int w = intern(wn, strlen(wn));
+    keep[root] = 1; st[sp++] = root; if (defs[w] && defs[w]->kind == D_FN) { keep[w] = 1; st[sp++] = w; }
+    while (sp) { Def *d = defs[st[--sp]]; if (!d) continue; for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (c >= 0 && !keep[c]) { keep[c] = 1; st[sp++] = c; } } }
+    /* names of definitions the image leaves out only hold their ids: a placeholder that no source name can spell */
+    iput(&b, nsym); for (int i = 0; i < nsym; i++) { Def *d = defs[i]; char ph[16]; const char *nm = sym_name[i];
+        if (d && !keep[i] && !d->native && d->kind != D_REC) { snprintf(ph, sizeof ph, "\x01%x", i); nm = ph; }
+        int l = strlen(nm); iput(&b, l); bput(&b, nm, l); }
+    iput(&b, ntypes); iputs(&b, tkind, ntypes); iputs(&b, telem, ntypes);
+    int nd = 0, code = 0; for (int i = 0; i < nsym; i++) { Def *d = defs[i]; nd += d && (d->kind == D_REC || (keep[i] && d->kind == D_FN && !d->native)); }
+    iput(&b, nd);
+    for (int i = 0; i < nsym; i++) { Def *d = defs[i]; if (!d || !(d->kind == D_REC || (keep[i] && d->kind == D_FN && !d->native))) continue;
+        if (d->fix) die("build: %s is a fixture; a compiled image holds no fixtures", sym_name[i]);
+        iput(&b, i); iput(&b, d->kind); iput(&b, d->np); iputs(&b, d->pty, 6); iput(&b, d->rty);
+        iput(&b, d->nf); iputs(&b, d->fname, d->nf); iputs(&b, d->fty, d->nf);
+        iput(&b, d->nv); iputs(&b, d->vname, d->nv); iputs(&b, d->vnf, d->nv);
+        for (int v = 0; v < d->nv; v++) { iputs(&b, d->vfname[v], d->vnf[v]); iputs(&b, d->vfty[v], d->vnf[v]); }
+        if (d->kind == D_FN) { compile_def(d, 0); iput(&b, d->codelen[0]); bput(&b, d->code[0], d->codelen[0]); code += d->codelen[0]; } else iput(&b, 0); }
+    prod_sync(); iput(&b, root); iput(&b, image_needs_cx); snprintf(image_rt_used, sizeof image_rt_used, "%s", rt);
+    u64 pl = b.n - p0; bput(&b, &pl, 8); bput(&b, image_magic, 8);
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0755); if (fd < 0) die("build: cannot write %s", out);
+    for (size_t o = 0; o < b.n;) { ssize_t r = write(fd, b.p + o, b.n - o); if (r <= 0) die("build: write %s", out); o += r; } fchmod(fd, 0755); close(fd);
+    free(keep); free(st); int size = (int)b.n; free(b.p); (void)code; return size;
+}
+static int32_t iget(const char **q, const char *e) { int32_t v; if (e - *q < 4) die("image: truncated"); memcpy(&v, *q, 4); *q += 4; return v; }
+static int *igets(const char **q, const char *e, int n) { if (n < 0 || n > MAXT) die("image: malformed"); int *a = xmalloc((n + 1) * sizeof(int)); for (int i = 0; i < n; i++) a[i] = iget(q, e); return a; }
+static int image_main(int argc, char **argv) { /* -1: no image here */
+    char self[4096]; if (os_self_exe(self, sizeof self)) return -1;
+    int fd = open(self, O_RDONLY); if (fd < 0) return -1; struct stat st; char tr[16];
+    if (fstat(fd, &st) || st.st_size < 16 || pread(fd, tr, 16, st.st_size - 16) != 16 || memcmp(tr + 8, image_magic, 8)) { close(fd); return -1; }
+    u64 pl; memcpy(&pl, tr, 8); if (pl > (u64)st.st_size - 16) { close(fd); return -1; }
+    char *p = xmalloc(pl); if (pread(fd, p, pl, st.st_size - 16 - pl) != (ssize_t)pl) die("image: read"); close(fd);
+    const char *q = p, *e = p + pl; int ns = iget(&q, e); if (ns < 0 || ns > MAXSYM) die("image: malformed");
+    if (!sym_ht) { sym_htcap = 4096; while (sym_htcap < 4 * ns) sym_htcap *= 2; } /* sized to the image's names: an 8 MB table costs a page fault per name */
+    for (int i = 0; i < ns; i++) { int l = iget(&q, e); if (l < 0 || l > e - q) die("image: malformed"); if (intern(q, l) != i) die("image: symbol ids differ from this runtime's"); q += l; }
+    sym_init(); runtime_init(); db_init(); if (nsym != ns) die("image: symbol ids differ from this runtime's");
+    int nt = iget(&q, e); if (nt < 4 || nt > MAXT) die("image: malformed"); ntypes = nt; for (int i = 0; i < nt; i++) tkind[i] = iget(&q, e); for (int i = 0; i < nt; i++) telem[i] = iget(&q, e);
+    int nd = iget(&q, e);
+    for (int k = 0; k < nd; k++) { Def *d = xcalloc(1, sizeof *d); d->sym = iget(&q, e); if (d->sym < 0 || d->sym >= ns) die("image: malformed");
+        d->kind = iget(&q, e); d->np = iget(&q, e); for (int i = 0; i < 6; i++) d->pty[i] = iget(&q, e); d->rty = iget(&q, e);
+        d->nf = iget(&q, e); d->fname = igets(&q, e, d->nf); d->fty = igets(&q, e, d->nf);
+        d->nv = iget(&q, e); d->vname = igets(&q, e, d->nv); d->vnf = igets(&q, e, d->nv);
+        if (d->nv) { d->vfname = xmalloc(d->nv * sizeof(int *)); d->vfty = xmalloc(d->nv * sizeof(int *)); for (int v = 0; v < d->nv; v++) { d->vfname[v] = igets(&q, e, d->vnf[v]); d->vfty[v] = igets(&q, e, d->vnf[v]); } }
+        int cl = iget(&q, e); if (cl < 0 || cl > e - q) die("image: malformed");
+        if (cl) { d->code[0] = install((const u8 *)q, cl); d->codelen[0] = cl; slots[0][d->sym] = (u64)d->code[0]; q += cl; }
+        defs[d->sym] = d; }
+    int root = iget(&q, e), cx = iget(&q, e);
+#ifdef PURE_RT_LITE
+    if (cx) die("image: this program uses crypto or HTTPS, but its runtime was built without AWS-LC");
+#endif
+    (void)cx; Def *d = root >= 0 && root < ns ? defs[root] : NULL; if (!d || d->kind != D_FN) die("image: no entry");
+    return cli_main(d, argc - 1, argv + 1); /* p stays: nothing points into it, but the run is short-lived */
+}
