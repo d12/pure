@@ -29,6 +29,15 @@
 (def view.text ((n view.node) (s bytes)) view.node (with view.node n (text s))) ; text before the children
 (def view.attr ((n view.node) (name bytes) (v bytes)) view.node ; any other attribute (html.attr's rules apply)
   (let a (. view.node attrs n) (with view.node n (attrs (arr (+ (len a) 2) i (if (< i (len a)) (get a i "") (if (== i (len a)) name v)))))))
+; keys: space-separated key names ("Escape Enter ArrowDown ctrl+s"); pressed on the node or inside it, the shim sends
+; event kind with value = the key (and prevents the browser's own action for it).  Modifiers: ctrl+ alt+ meta+, and
+; shift+ before named keys ("shift+Tab"); a printed character comes as itself ("A", "?")
+(def view.keys ((n view.node) (kind bytes) (keys bytes)) view.node (view.attr (view.attr n "data-keydown" kind) "data-keys" keys))
+; a modal <dialog> (view.n "dialog"): the shim opens it with showModal() when it appears (focus moves in and stays in,
+; the rest of the page is inert, Escape and a click on the backdrop send event cancel) and returns focus to where it
+; was when the dialog leaves the view.  The app closes it by no longer rendering it.  labelled: the id of its heading
+(def view.modal ((n view.node) (cancel bytes) (labelled bytes)) view.node
+  (view.attr (view.attr (view.attr (view.attr n "data-modal" "") "data-cancel" cancel) "aria-labelledby" labelled) "aria-modal" "true"))
 
 ; ---- trees
 (def view.none () (arr view.node) (arr 0 i (view.z)))
@@ -92,9 +101,10 @@
 (def view.problem ((t (arr view.node)) i) bytes
   (let nd (get t i (view.z)) (let tag (. view.node tag nd)
     (if (and (or (bytes.eq tag "button") (bytes.eq tag "a")) (== (len (view.name t i)) 0)) (bytes.concat tag ": no accessible name (text or aria-label)")
+      (if (and (bytes.eq tag "dialog") (and (== (len (. view.node label nd)) 0) (== (len (view.attr-of nd "aria-labelledby")) 0))) "dialog: no accessible name (aria-labelledby or aria-label)"
       (if (and (bytes.eq tag "img") (and (== (len (view.attr-of nd "alt")) 0) (not (bytes.eq (view.attr-of nd "role") "presentation")))) "img: no alt text"
         (if (and (or (or (bytes.eq tag "input") (bytes.eq tag "select")) (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
-          (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") ""))))))
+          (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") "")))))))
 (def view.has-id ((t (arr view.node)) (id bytes)) (>= (view.find t id) 0))
 (def view.refs-ok ((t (arr view.node)) (ids bytes)) ; every space-separated id in ids is on some node
   (let n (bytes.split-count ids 32) (for k 0 n ok 1 (and ok (let x (bytes.split-nth ids 32 k) (or (== (len x) 0) (view.has-id t x)))))))
@@ -141,6 +151,10 @@
     (and (bytes.eq (view.a11y (view.el (view.n "label") (view.cat (view.leaf (view.t "Name")) (view.leaf (view.n "input"))))) "")
       (and (bytes.eq (view.a11y (view.leaf (view.n "input"))) "0: input: no label (aria-label, <label for>, or an enclosing <label>)")
         (bytes.eq (view.a11y (view.el (view.n "button") (view.leaf (view.text (view.n "span") " Save ")))) ""))))))
+(test view-a11y-dialog (and (bytes.eq (view.a11y (view.leaf (view.n "dialog"))) "0: dialog: no accessible name (aria-labelledby or aria-label)")
+  (bytes.eq (view.a11y (view.cat (view.leaf (view.text (view.n "h1") "A")) (view.el (view.modal (view.n "dialog") "x.cancel" "x-h") (view.leaf (view.text (view.id (view.n "h2") "x-h") "Sure?"))))) "")))
+(test view-keys-attrs (bytes.eq (html.bytes (view.html (view.leaf (view.keys (view.n "ul") "nav" "ArrowUp ArrowDown"))))
+  "<ul data-keydown=\"nav\" data-keys=\"ArrowUp ArrowDown\"></ul>"))
 (test view-a11y-page (and (bytes.eq (view.a11y (view.cat (view.leaf (view.id (view.n "p") "x")) (view.leaf (view.id (view.n "p") "x")))) "1: duplicate id x")
   (and (bytes.eq (view.a11y (view.leaf (view.attr (view.label (view.n "input") "A") "aria-describedby" "nope"))) "0: input: aria-describedby names a missing id")
     (and (bytes.eq (view.a11y (view.leaf (view.text (view.on (view.n "div") "open") "Open"))) "0: div: has an event but no keyboard access (use a button or a link)")
