@@ -168,7 +168,7 @@ keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the 
   (public-key name) that key's public point (65 bytes, 04 X Y)
   (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) or "E" 04 X Y (ES256); else 0 (lib/jwt.pure builds keys from JWKs)
 crypto primitives run in AWS-LC behind a contract the prover and the runtime both enforce (docs/foreign.md; PURE_CRYPTO=vetted|own|check)
-value-key crypto (pure functions; "" on a malformed key): (hmac-sha256 key msg) 32 bytes; (sha256 msg) 32 bytes; (md5 msg), (hmac-md5 key msg) 16 bytes and (sha1 msg), (hmac-sha1 key msg) 20 bytes (legacy: only for formats and services that name them, such as Patreon's webhook signature or Content-MD5); (p256-ecdh priv pub) 32-byte x or "";
+value-key crypto (pure functions; "" on a malformed key): (hmac-sha256 key msg) 32 bytes; (sha256 msg) 32 bytes; (md5 msg), (hmac-md5 key msg) 16 bytes and (sha1 msg), (hmac-sha1 key msg) 20 bytes (legacy: only for formats and services that name them, such as Patreon's webhook signature or Content-MD5); (scrypt password salt cost) 32 bytes of RFC 7914 scrypt, cost = ln | r << 8 | p << 16, "" outside the bounded range (password hashes: `lib/password.pure`, `docs/passwords.md`); (p256-ecdh priv pub) 32-byte x or "";
   (p256-public priv) 65 bytes or ""; (aes128gcm key16 nonce12 msg) ciphertext ++ tag or "" (lib/webpush.pure, lib/webhooks.pure)
   (presign name target now) a SigV4 presigned URL for an aws4 --endpoint (docs/storage.md)
 blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find ref pat from); a ref is sha256 ++ be64 off ++ be64 len;

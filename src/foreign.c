@@ -21,6 +21,7 @@ typedef OwnSha256 Sha256; typedef OwnGcm Gcm;
 #define hash_n own_hash_n
 #define hmac256 own_hmac256
 #define hkdf_n own_hkdf_n
+#define scrypt_kdf own_scrypt
 #define md_hash own_md
 #define hmac_md own_hmac_md
 #define gcm_init own_gcm_init
@@ -93,6 +94,13 @@ static void hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t sn, 
     u8 *o = 0; if (m == 2) { o = xmalloc(on); own_hkdf_n(hl, ikm, in, salt, sn, info, inn, o, on); }
     if (!fx_md(hl) || !HKDF(out, on, fx_md(hl), ikm, in, salt, sn, info, inn)) fx_broke("HKDF", "refused a length RFC 5869 allows");
     if (o) { if (memcmp(o, out, on)) fx_differ("HKDF"); free(o); }
+}
+
+static void scrypt_kdf(const u8 *pw, size_t pn, const u8 *salt, size_t sn, int ln, int r, int p, u8 *out, size_t on) { /* RFC 7914; parameters checked by scrypt_ok */
+    int m = fxm(); if (m == 1) { own_scrypt(pw, pn, salt, sn, ln, r, p, out, on); return; }
+    u8 o[64]; if (m == 2) own_scrypt(pw, pn, salt, sn, ln, r, p, o, on);
+    if (on > 64 || !EVP_PBE_scrypt((const char *)pw, pn, salt, sn, (u64)1 << ln, r, p, (size_t)1 << 30, out, on)) fx_broke("scrypt", "refused parameters RFC 7914 allows");
+    if (m == 2 && memcmp(o, out, on)) fx_differ("scrypt");
 }
 
 /* ---- AES-GCM: 12-byte nonces, 16-byte tags; out = ciphertext || tag */

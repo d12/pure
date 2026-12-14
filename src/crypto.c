@@ -140,6 +140,44 @@ static void own_hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t 
     u8 prk[64], t[64 + 256 + 1], blk[64]; size_t tn = 0; hmac_n(hl, salt, sn, ikm, in, prk);
     for (u8 c = 1; on; c++) { memcpy(t + tn, info, inn); t[tn + inn] = c; hmac_n(hl, prk, hl, t, tn + inn + 1, blk); size_t k = on < (size_t)hl ? on : (size_t)hl; memcpy(out, blk, k); out += k; on -= k; memcpy(t, blk, hl); tn = hl; }
 }
+/* ---- scrypt (RFC 7914): PBKDF2-HMAC-SHA256 with one iteration around ROMix over Salsa20/8.  The oracle for the
+ * library's EVP_PBE_scrypt; parameters are checked by the caller (scrypt_ok). */
+static void own_pbkdf2_1(const u8 *pw, size_t pn, const u8 *s, size_t sn, u8 *out, size_t on) {
+    u8 *t = xmalloc(sn + 4), b[32]; memcpy(t, s, sn);
+    for (u32 i = 1; on; i++) { t[sn] = i >> 24; t[sn + 1] = i >> 16; t[sn + 2] = i >> 8; t[sn + 3] = i; own_hmac256(pw, pn, t, sn + 4, b);
+        size_t k = on < 32 ? on : 32; memcpy(out, b, k); out += k; on -= k; }
+    free(t);
+}
+static void own_salsa8(u32 *B) {
+    u32 x[16]; memcpy(x, B, 64);
+#define SR(a, b) (((a) << (b)) | ((a) >> (32 - (b))))
+    for (int i = 0; i < 8; i += 2) {
+        x[4] ^= SR(x[0] + x[12], 7); x[8] ^= SR(x[4] + x[0], 9); x[12] ^= SR(x[8] + x[4], 13); x[0] ^= SR(x[12] + x[8], 18);
+        x[9] ^= SR(x[5] + x[1], 7); x[13] ^= SR(x[9] + x[5], 9); x[1] ^= SR(x[13] + x[9], 13); x[5] ^= SR(x[1] + x[13], 18);
+        x[14] ^= SR(x[10] + x[6], 7); x[2] ^= SR(x[14] + x[10], 9); x[6] ^= SR(x[2] + x[14], 13); x[10] ^= SR(x[6] + x[2], 18);
+        x[3] ^= SR(x[15] + x[11], 7); x[7] ^= SR(x[3] + x[15], 9); x[11] ^= SR(x[7] + x[3], 13); x[15] ^= SR(x[11] + x[7], 18);
+        x[1] ^= SR(x[0] + x[3], 7); x[2] ^= SR(x[1] + x[0], 9); x[3] ^= SR(x[2] + x[1], 13); x[0] ^= SR(x[3] + x[2], 18);
+        x[6] ^= SR(x[5] + x[4], 7); x[7] ^= SR(x[6] + x[5], 9); x[4] ^= SR(x[7] + x[6], 13); x[5] ^= SR(x[4] + x[7], 18);
+        x[11] ^= SR(x[10] + x[9], 7); x[8] ^= SR(x[11] + x[10], 9); x[9] ^= SR(x[8] + x[11], 13); x[10] ^= SR(x[9] + x[8], 18);
+        x[12] ^= SR(x[15] + x[14], 7); x[13] ^= SR(x[12] + x[15], 9); x[14] ^= SR(x[13] + x[12], 13); x[15] ^= SR(x[14] + x[13], 18); }
+#undef SR
+    for (int i = 0; i < 16; i++) B[i] += x[i];
+}
+static void own_blockmix(u32 *B, u32 *Y, int r) { /* B (2r 64-byte blocks) -> even outputs then odd ones */
+    u32 X[16]; memcpy(X, B + (2 * r - 1) * 16, 64);
+    for (int i = 0; i < 2 * r; i++) { for (int k = 0; k < 16; k++) X[k] ^= B[i * 16 + k]; own_salsa8(X); memcpy(Y + ((i & 1) * r + i / 2) * 16, X, 64); }
+    memcpy(B, Y, 128 * r);
+}
+static void own_scrypt(const u8 *pw, size_t pn, const u8 *salt, size_t sn, int ln, int r, int p, u8 *out, size_t on) {
+    size_t N = (size_t)1 << ln, w = 32 * r; u8 *b = xmalloc(128 * r * p); u32 *V = xmalloc(128 * r * N), *X = xmalloc(128 * r), *Y = xmalloc(128 * r);
+    own_pbkdf2_1(pw, pn, salt, sn, b, 128 * r * p); /* both targets are little-endian: the block is its words */
+    for (int q = 0; q < p; q++) { memcpy(X, b + 128 * r * q, 128 * r);
+        for (size_t i = 0; i < N; i++) { memcpy(V + i * w, X, 128 * r); own_blockmix(X, Y, r); }
+        for (size_t i = 0; i < N; i++) { size_t j = X[(2 * r - 1) * 16] & (N - 1); for (size_t k = 0; k < w; k++) X[k] ^= V[j * w + k]; own_blockmix(X, Y, r); }
+        memcpy(b + 128 * r * q, X, 128 * r); }
+    own_pbkdf2_1(pw, pn, b, 128 * r * p, out, on);
+    memset(V, 0, 128 * r * N); memset(b, 0, 128 * r * p); free(V); free(b); free(X); free(Y);
+}
 static void hkdf_extract(const u8 *salt, size_t sn, const u8 *ikm, size_t in, u8 *prk) { own_hmac256(salt, sn, ikm, in, prk); }
 static void hkdf_expand(const u8 *prk, const u8 *info, size_t inn, u8 *out, size_t on) {
     u8 t[32 + 256 + 1], prev[32]; size_t tn = 0;
