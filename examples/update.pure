@@ -79,6 +79,10 @@
 (test upd-db-result-shared (let d (upd.index (db-empty) (upd.words 1009)) (let e (db-put d "zz" "") (let f (db-del d "0")
   (and (== (db-count e) 1010) (and (== (db-count d) 1009) (and (== (db-count f) 1008) (db-has d "0"))))))))
 (test upd-db-grid (let g (upd.grid 60) (and (== (db-count g) 3600) (bytes-same (db-nth g 61 "") "10011001"))))
+(rec upd.dn (d db) (n int)) ; a db beside a count: in production code the db field is updated in place too
+(def upd.rec-owned (n) db (. upd.dn d (for i 0 n st (new upd.dn (db-empty) 0) (let k (upd.key i) (let c (db-count (. upd.dn d st))
+  (new upd.dn (if (== (% i 7) 3) (db-del (. upd.dn d st) (upd.key (- i 3))) (if (< c 0) (. upd.dn d st) (db-put (. upd.dn d st) k (bytes.format-int i)))) (+ (. upd.dn n st) 1)))))))
+(test upd-db-field-matches-copies (upd.same (upd.rec-owned 20000) (upd.mix-copied 20000)))
 (test upd-db-mixed-matches-copies (upd.same (upd.mix-owned 20000) (upd.mix-copied 20000)))
 (test upd-db-mixed-twice (let a (upd.mix-owned 3000) (let b (for i 0 3000 m a (db-put m (upd.key (+ i 5000)) "x")) (and (upd.same a (upd.mix-copied 3000)) (> (db-count b) (db-count a))))))
 (test upd-collect (let a (upd.collect 10) (and (== (len a) 4) (== (get a 3 0) 9))))
