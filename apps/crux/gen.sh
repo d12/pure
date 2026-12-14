@@ -13,6 +13,8 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climbs=(index by-list gym_id active climb_type)' \
   --clause 'climbs=(index by-wall-active gym_wall_id active)' \
   --clause 'climbs=(rollup sends-at (by gym_id) (sum sends_count))' \
-  --clause 'sends=(index by-user-climb user_id climb_id)'
+  --clause 'sends=(index by-user-climb user_id climb_id)' \
+  --clause 'climb_sessions=(index by-user user_id)' \
+  --clause 'climbs=(index by-poster poster_id climb_type)'
 python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure \
-  SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall
+  SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry
