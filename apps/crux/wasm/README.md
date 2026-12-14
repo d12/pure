@@ -16,12 +16,13 @@ Stage 5 of the Pure front end (`docs/frontend-wasm.md`): Crux's screens rewritte
 
 ```
 L="... apps/crux's files, as apps/crux/README.md ..."
-W="lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure apps/crux/wasm/serve.pure"
-C="lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure"
-mkdir -p files/w && build/pure wasm $C -o files/w/climbs.wasm --step cl.main
-build/pure wasm lib/time.pure $C apps/crux/wasm/climb.pure -o files/w/climb.wasm --step cp.main
-build/pure wasm $C apps/crux/wasm/gyms.pure -o files/w/gyms.wasm --step gs.main
-build/pure wasm $C apps/crux/wasm/gym.pure -o files/w/gym.wasm --step gp.main
+W="lib/list.pure lib/tzdata.pure lib/tz.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure apps/crux/wasm/serve.pure"
+C="lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure"
+mkdir -p files/w && for lg in en fr pt it nl es fi cs vi de; do c=$(echo "$C" | sed "s|strings.pure|strings.$lg.pure|")
+  build/pure wasm $c -o files/w/climbs.$lg.wasm --step cl.main
+  build/pure wasm $c apps/crux/wasm/climb.pure -o files/w/climb.$lg.wasm --step cp.main
+  build/pure wasm $c apps/crux/wasm/gyms.pure -o files/w/gyms.$lg.wasm --step gs.main
+  build/pure wasm $c apps/crux/wasm/gym.pure -o files/w/gym.$lg.wasm --step gp.main; done
 cp framework/ui.js src/wasm-host.js apps/crux/wasm/crux.css files/w/
 build/pure test $L $W apps/crux/wasm/test.pure
 build/pure serve $L $W cw.main --frame http.framer --trap http.trap --db DIR --config apps/crux/crux.conf --config apps/crux/dev.conf \
@@ -32,7 +33,9 @@ Then sign in at `/dev/sign_in/7` and open `/w/gyms`. `node tests/crux-wasm.cjs` 
 
 ## Where it stands
 
-Not yet, against the React list: the official/custom switch (this screen lists custom climbs, the demo's kind), angles, tags, circuits, beta-video and date filters, multi-select and staff tools, the fast-find drawer, translations (English only; `framework/i18n.pure` is the way), offline mode, long-press, infinite paging past 500. On the climb page: angles, ratings and suggested grades in the dialog, beta videos, photos and videos in comments, replies and fist bumps, lists, the climb's history, staff tools.
+Words: Crux's own, in its 10 languages (`strings.py` writes `strings.pure` and the one-language `strings.LANG.pure` from `../crux-app/app/javascript/locales/app/*.json`; rerun it when Crux's strings change, never edit the output). A screen's model carries `lang` from the flags; `update` sets message codes, the view says them.
+
+Not yet, against the React list: the official/custom switch (this screen lists custom climbs, the demo's kind), angles, tags, circuits, beta-video and date filters, multi-select and staff tools, the fast-find drawer, localized dates (ISO dates still), offline mode, long-press, infinite paging past 500. On the climb page: angles, ratings and suggested grades in the dialog, beta videos, photos and videos in comments, replies and fist bumps, lists, the climb's history, staff tools.
 
 ## Writing a screen
 
