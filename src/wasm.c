@@ -38,19 +38,58 @@ static void wget(int l) { wi(W_LGET, l); } static void wset(int l) { wi(W_LSET, 
 static void waddr(int l) { wget(l); wo(W_WRAP); } /* a block's address as the i32 every load and store takes */
 
 /* helper functions: fixed indices before the definitions; each takes and returns i64s */
-enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_N };
-static const char *wh_name[WH_N] = { "pure_alloc", "pure_reset", "bytes-same", "copy arr", "copy bytes", "set in place", "bset in place", "set", "bset", "flat nil", "flat link", "flat join", "order-ints", "order-bytes" };
-static const int wh_np[WH_N] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1 };
+/* The float primitives from f+ to bits->f (DB_FADD..DB_BITSF, in that order) are helpers WH_F0.. : a float is its
+ * IEEE bits in the i64, reinterpreted at each operation, as natively (src/db.c). */
+enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_F0,
+       WH_N = WH_F0 + DB_BITSF - DB_FADD + 1 };
+static const int wh_np0[WH_F0] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1 };
+static int wh_np(int h) { int p = DB_FADD + h - WH_F0; return h < WH_F0 ? wh_np0[h] : p <= DB_FMAX || (p >= DB_FLT && p <= DB_FEQ) ? 2 : 1; }
 static int wh_of_native(int p) {
     switch (p) { case DB_SAME: return WH_SAME; case DB_ACOPY: return WH_ACOPY; case DB_BCOPY: return WH_BCOPY; case DB_SETI: return WH_SETI; case DB_BSETI: return WH_BSETI;
     case DB_SET: return WH_SET; case DB_BSET: return WH_BSET; case DB_FNIL: return WH_FNIL; case DB_FLINK: return WH_FLINK; case DB_FJOIN: return WH_FJOIN;
     case DB_ORDI: return WH_ORDI; case DB_ORDB: return WH_ORDB; }
+    if (p >= DB_FADD && p <= DB_BITSF) return WH_F0 + p - DB_FADD;
     return -1;
 }
 /* globals: 0 the bump pointer, 1 the arena's base (pure_reset returns the bump there) */
 static void w_alloc_call(void) { wi(W_CALL, WH_ALLOC); }
 static void w_copy_bytes(int dst, int doff, int src, int soff, int n) { /* memory.copy(dst+doff, src+soff, n): all locals */
     waddr(dst); if (doff) { wc32(doff); wo(W_I32ADD); } waddr(src); if (soff) { wc32(soff); wo(W_I32ADD); } waddr(n); wfc(10);
+}
+/* f64 opcodes; floats travel as i64 bits */
+enum { WF_EQ = 0x61, WF_LT = 0x63, WF_LE = 0x65, WF_ABS = 0x99, WF_NEG = 0x9A, WF_CEIL = 0x9B, WF_FLOOR = 0x9C, WF_TRUNC = 0x9D, WF_SQRT = 0x9F,
+       WF_ADD = 0xA0, WF_SUB = 0xA1, WF_MUL = 0xA2, WF_DIV = 0xA3, WF_COPYSIGN = 0xA6, W_TRUNCF = 0xB0, WF_CONV = 0xB9, W_FBITS = 0xBD, WF_OFBITS = 0xBF };
+static void wf(int l) { wget(l); wo(WF_OFBITS); } /* local l as an f64 */
+static void w_float(int p) {
+    /* Every float result leaves as the canonical quiet NaN 0x7FF8000000000000 when it is a NaN, natively too (df in
+     * src/db.c): IEEE fixes a NaN's existence, not its sign or payload, and x86-64, ARM64 and Wasm engines choose
+     * differently (0/0 is 0xFFF8... on x86-64, 0x7FF8... on ARM64), so without this f->bits would tell the machines apart. */
+    int a = 0, b = 1, r = wtmp(), t = wtmp();
+    switch (p) {
+    case DB_FADD: case DB_FSUB: case DB_FMUL: case DB_FDIV: { static const u8 O[] = { WF_ADD, WF_SUB, WF_MUL, WF_DIV }; wf(a); wf(b); wo(O[p - DB_FADD]); break; }
+    case DB_FMIN: case DB_FMAX: /* IEEE minNum/maxNum: a NaN operand is ignored; else a < b ? a : b (so (fmin -0.0 0.0) is b), as flt_min */
+        wf(a); wf(a); wo(WF_EQ); wo(W_I32EQZ); wo(W_IF); wo(WT_I64); wget(b);
+        wo(W_ELSE); wf(b); wf(b); wo(WF_EQ); wo(W_I32EQZ); wo(W_IF); wo(WT_I64); wget(a);
+        wo(W_ELSE); wget(a); wget(b); if (p == DB_FMIN) { wf(a); wf(b); } else { wf(b); wf(a); } wo(WF_LT); wo(W_SELECT); wo(W_END); wo(W_END);
+        wo(WF_OFBITS); break;
+    case DB_FNEG: case DB_FABS: case DB_FSQRT: case DB_FFLOOR: case DB_FCEIL: case DB_FTRUNC: {
+        static const u8 O[] = { WF_NEG, WF_ABS, WF_SQRT, WF_FLOOR, WF_CEIL, WF_TRUNC }; wf(a); wo(O[p - DB_FNEG]); break; }
+    case DB_FROUND: /* C's round: half away from zero.  t = trunc a; a - t is exact, so |a - t| >= 0.5 decides (no a + 0.5 double rounding) */
+        wf(a); wo(WF_TRUNC); wo(W_FBITS); wset(t);
+        wf(t); wc(0x3FF0000000000000LL); wo(WF_OFBITS); wf(a); wo(WF_COPYSIGN); wo(WF_ADD); wf(t);
+        wc(0x3FE0000000000000LL); wo(WF_OFBITS); wf(a); wf(t); wo(WF_SUB); wo(WF_ABS); wo(WF_LE); wo(W_SELECT); break;
+    case DB_FLT: case DB_FLE: case DB_FEQ: { static const u8 O[] = { WF_LT, WF_LE, WF_EQ }; wf(a); wf(b); wo(O[p - DB_FLT]); wo(W_EXTU); return; }
+    case DB_FNAN: wf(a); wf(a); wo(WF_EQ); wo(W_I32EQZ); wo(W_EXTU); return;
+    case DB_ITOF: wget(a); wo(WF_CONV); break;
+    case DB_FTOI: /* toward zero, saturating, NaN 0 (MVP's i64.trunc_f64_s traps outside the range) */
+        wf(a); wf(a); wo(WF_EQ); wo(W_I32EQZ); wo(W_IF); wo(WT_I64); wc(0);
+        wo(W_ELSE); wf(a); wc(0x43E0000000000000LL); wo(WF_OFBITS); wo(0x66 /* f64.ge */); wo(W_IF); wo(WT_I64); wc(INT64_MAX);
+        wo(W_ELSE); wf(a); wc((i64)0xC3E0000000000000ULL); wo(WF_OFBITS); wo(WF_LE); wo(W_IF); wo(WT_I64); wc(INT64_MIN);
+        wo(W_ELSE); wf(a); wo(W_TRUNCF); wo(W_END); wo(W_END); wo(W_END); return;
+    case DB_FBITS: case DB_BITSF: wget(a); return; /* the bits as they are: no operation, so no canonical NaN */
+    }
+    wo(W_FBITS); wset(r); /* canonical NaN */
+    wc(0x7FF8000000000000LL); wget(r); wget(r); wc(INT64_MAX); wo(W_AND); wc(0x7FF0000000000000LL); wo(W_GTU); wo(W_SELECT);
 }
 static void wh_body(int h) {
     int a = 0, b = 1, c = 2;
@@ -147,7 +186,28 @@ static void wh_body(int h) {
           wget(r); wget(t); wset(r); wset(t); /* swap the buffers */
           wget(w); wc(1); wo(W_SHL); wset(w); wi(W_BR, 0);
         wo(W_END); wo(W_END); wget(r); break; }
+    default: w_float(DB_FADD + h - WH_F0); break;
     }
+}
+
+/* ---- the float primitives that are not one IEEE operation: in Wasm they are their Pure definitions in lib/fm.pure
+ * (bit-identical to src/float.c and src/db.c's decimal conversions, checked by that file's tests), loaded into the
+ * store the first time a module reaches one; the primitive's call becomes a call of the definition. */
+static const char *w_fm_name(int p) {
+    switch (p) { case DB_FSIN: return "fm.sin"; case DB_FCOS: return "fm.cos"; case DB_FTAN: return "fm.tan"; case DB_FATAN: return "fm.atan";
+    case DB_FEXP: return "fm.exp"; case DB_FLOG: return "fm.log"; case DB_FATAN2: return "fm.atan2"; case DB_FPOW: return "fm.pow";
+    case DB_FTOS: return "fm.fmt"; case DB_STOF: return "fm.parse"; }
+    return NULL;
+}
+static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, strlen(n)) : -1; }
+static int w_need_fm;
+static void w_load_fm(void) { /* lib/fm.pure beside the binary's build/ directory, or under $PURE_LIB */
+    char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
+    if (lib) snprintf(path, sizeof path, "%s/fm.pure", lib);
+    else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/fm.pure (set PURE_LIB)"); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
+        snprintf(path, sizeof path, "%s/../lib/fm.pure", exe); }
+    if (access(path, R_OK)) die("wasm: float functions need %s (set PURE_LIB to the directory holding fm.pure)", path);
+    size_t n; char *src = read_file(path, &n); load_text(src, n);
 }
 
 /* ---- definitions */
@@ -244,7 +304,8 @@ static void w_expr(Node *e) {
         wo(W_END); wo(W_END); wget(acc); return; }
     case K_CALL: {
         Def *c = defs[e->a]; int f = -1;
-        if (c && c->native) { int hh = wh_of_native(c->native - 1); if (hh < 0) { if (!w_bad) snprintf(w_why, sizeof w_why, "%s has no WebAssembly version", sym_name[e->a]); w_bad = 1; } f = hh; }
+        if (c && c->native && w_fm_name(c->native - 1) && defs[w_fm_sym(c->native - 1)]) f = w_fidx[w_fm_sym(c->native - 1)];
+        else if (c && c->native) { int hh = wh_of_native(c->native - 1); if (hh < 0) { if (!w_bad) snprintf(w_why, sizeof w_why, "%s has no WebAssembly version", sym_name[e->a]); w_bad = 1; } f = hh; }
         else if (c && c->fix) { if (!w_bad) snprintf(w_why, sizeof w_why, "fixture %s is not available in WebAssembly", sym_name[e->a]); w_bad = 1; }
         else f = w_fidx[e->a];
         for (int i = 0; i < e->n; i++) w_expr(e->kid[i]);
@@ -368,6 +429,7 @@ static void wsec(Buf *m, int id, Buf *s) { wbyte(m, id); wuleb(m, s->n); bput(m,
 static void wname(Buf *b, const char *s) { wuleb(b, strlen(s)); bput(b, s, strlen(s)); }
 static int w_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
+    if (d && d->native && w_fm_name(d->native - 1)) { int f = w_fm_sym(d->native - 1); if (!defs[f]) { w_need_fm = 1; return n; } return w_closure(f, order, n, seen); }
     if (!d || d->kind == D_REC || d->native || d->fix) return n;
     if (d->kind != D_FN && d->kind != D_TEST) die("%s: not a function", sym_name[s]);
     for (int i = 0; i < d->ncallees; i++) n = w_closure(d->callees[i], order, n, seen);
@@ -377,8 +439,12 @@ static int w_closure(int s, int *order, int n, u8 *seen) {
 typedef struct { int nfn, code, data; } WStat;
 static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
-    for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
-    if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
+    for (int pass = 0; pass < 2; pass++) { /* again after loading lib/fm.pure, when the first pass reached a primitive defined there */
+        n = 0; memset(seen, 0, MAXSYM); w_need_fm = 0;
+        for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
+        if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
+        if (!w_need_fm) break; w_load_fm();
+    }
     w_ntypes = 0; if (step) { w_collect(T_BYTES); w_collect(w_step_ty); }
     int nx = step ? w_ntypes + 2 : 0; w_copy0 = WH_N + n; /* copies, then pure_step and pure_in */
     if (!w_fidx) w_fidx = xmalloc(MAXSYM * sizeof(int));
@@ -389,21 +455,21 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
     wuleb(&code, WH_N + n + nx);
     for (int f = 0; f < WH_N + n + nx; f++) {
         free(wb.p); memset(&wb, 0, sizeof wb); w_ntmp = 0;
-        if (f < WH_N) { w_nloc = wh_np[f]; wh_body(f); }
+        if (f < WH_N) { w_nloc = wh_np(f); wh_body(f); }
         else if (f >= WH_N + n) { int k = f - WH_N - n; w_nloc = k < w_ntypes ? 1 : k == w_ntypes ? 2 : 1;
             if (k < w_ntypes) w_copy_body(w_types[k]); else if (k == w_ntypes) w_step_body(step);
             else { int pp = wtmp(); wget(0); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); w_alloc_call(); wset(pp); waddr(pp); wget(0); wmem(W_ST, 3, 0); wget(pp); } }
         else { Def *d = defs[order[f - WH_N]]; w_nloc = d->nloc > d->np ? d->nloc : d->np; w_bad = 0; w_expr(d->body);
             if (w_bad && !quiet) fprintf(stderr, "wasm: %s: %s (it traps there)\n", sym_name[d->sym], w_why); }
         wo(W_END);
-        int np = f < WH_N ? wh_np[f] : f >= WH_N + n ? (f - WH_N - n == w_ntypes ? 2 : 1) : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
+        int np = f < WH_N ? wh_np(f) : f >= WH_N + n ? (f - WH_N - n == w_ntypes ? 2 : 1) : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
         Buf fn = { 0 }; if (nl) { wuleb(&fn, 1); wuleb(&fn, nl); wbyte(&fn, WT_I64); } else wuleb(&fn, 0);
         bput(&fn, wb.p, wb.n); wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n; free(fn.p);
     }
     static const u8 magic[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 }; bput(&m, magic, 8);
     for (int k = 0; k <= 6; k++) { if (!k) wuleb(&s, 7); wbyte(&s, 0x60); wuleb(&s, k); for (int i = 0; i < k; i++) wbyte(&s, WT_I64); wuleb(&s, 1); wbyte(&s, WT_I64); }
     wsec(&m, 1, &s);
-    wuleb(&s, WH_N + n + nx); for (int f = 0; f < WH_N; f++) wuleb(&s, wh_np[f]); for (int i = 0; i < n; i++) wuleb(&s, defs[order[i]]->np);
+    wuleb(&s, WH_N + n + nx); for (int f = 0; f < WH_N; f++) wuleb(&s, wh_np(f)); for (int i = 0; i < n; i++) wuleb(&s, defs[order[i]]->np);
     for (int k = 0; k < nx; k++) wuleb(&s, k == w_ntypes ? 2 : 1); wsec(&m, 3, &s);
     u64 heap = (w_database + w_data.n + 15) & ~15ULL, pages = (heap + 65535) / 65536 + 1;
     wuleb(&s, 1); wbyte(&s, 1); wuleb(&s, pages); wuleb(&s, 65536); wsec(&m, 5, &s);

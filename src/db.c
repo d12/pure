@@ -424,7 +424,7 @@ static i64 bytes_new(const u8 *p, i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0
 #pragma GCC optimize("fp-contract=off")
 #endif
 static double fd(i64 v) { double d; memcpy(&d, &v, 8); return d; }
-static i64 df(double d) { i64 v; memcpy(&v, &d, 8); return v; }
+static i64 df(double d) { i64 v; memcpy(&v, &d, 8); return d != d ? 0x7FF8000000000000LL : v; } /* one NaN: x86-64 makes 0xFFF8..., ARM64 0x7FF8... (src/wasm.c, w_float) */
 static double flt_min(double a, double b) { return a != a ? b : b != b ? a : a < b ? a : b; }
 static double flt_max(double a, double b) { return a != a ? b : b != b ? a : a > b ? a : b; }
 static i64 flt_toi(double a) { return a != a ? 0 : a >= 9223372036854775807.0 ? INT64_MAX : a <= -9223372036854775808.0 ? INT64_MIN : (i64)a; } /* toward zero, saturating, NaN 0 */

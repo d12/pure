@@ -39,6 +39,7 @@ The same program gives the same bits on x86-64, ARM64 (Graviton, the M2) and und
 
   Trigonometric argument reduction is two-part Cody-Waite below 2^20 and Payne-Hanek above, with 1344 bits of 2/pi (computed by Machin's formula at 500 digits, checked against fdlibm's table), so accuracy holds up to 1e308. `fpow` carries `log x` and `y log x` in double-double; `(fpow x 0.5)` is `fsqrt`.
 
+- A NaN result is always the canonical quiet NaN `0x7FF8000000000000`. IEEE fixes when a result is NaN, but not its sign or payload: `(f/ 0.0 0.0)` is `0xFFF8...` on x86-64 and `0x7FF8...` on ARM64. `bits->f` keeps the bits it is given, and any operation on them gives the canonical NaN.
 - A hash of 2.7 million results (`exp`, `log`, `sin`, `cos`, `tan`, `atan`, `atan2`, `pow` on pseudo-random inputs) is identical under gcc on x86-64, clang on x86-64 and gcc on ARM64 (qemu).
 
 ## Proofs, tests, speed
@@ -46,7 +47,7 @@ The same program gives the same bits on x86-64, ARM64 (Graviton, the M2) and und
 - In proofs the float primitives are uninterpreted functions of their inputs' bits, which is sound because they are deterministic. Claims that need IEEE reasoning (commutativity of `f+`, say) answer `unknown`. Claims about the ints and structure around floats are unaffected.
 - Tests and selection treat them like any primitive.
 - Each float operation is a call into C (a few ns), not an inline instruction. Inlining `f+`, `f*` and the compares into the code generators is a possible next step.
-- Not in WebAssembly yet (`pure wasm` has no helpers for them).
+- In WebAssembly (`docs/frontend-wasm.md`) the exact operations are Wasm's `f64` instructions, with `fmin`, `fmax`, `fround` and `f->int` built to match. The elementary functions and the text conversions are their Pure versions in `lib/fm.pure`, which give the C's bits. `pure wasm` loads that file when needed (beside the binary, or from `$PURE_LIB`). `pure test lib/fm.pure` checks it against the primitives, and `pure wasm-check lib/bytes.pure lib/fm.pure` checks Wasm against native.
 
 ## lib/float.pure
 
