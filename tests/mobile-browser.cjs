@@ -22,6 +22,7 @@ const apps = [
     await sleep(200); return !(await p.locator("#bl-list").innerText()).includes("Route 1\n"); }],
   ["when", "wn", "when", async p => { await p.waitForFunction(() => !document.querySelector("#wn-zone").textContent.includes("UTC"), null, { timeout: 3000 }); return true; }],
   ["photo", "ph", "photo", async p => true],
+  ["find", "fd", "find", async p => { await p.tap("#city"); await p.keyboard.type("lis"); await p.waitForSelector("#city-o0", { state: "visible", timeout: 3000 }); await p.tap("#city-o0"); await sleep(50); return await p.inputValue("#city") === "Lisbon"; }],
   ["order", "od", "order", async p => { await p.tap("#od-h2"); await sleep(50); return (await p.locator("#od-list li").count()) === 5; }],
   ["jot", "jot", "jot", async p => { await p.tap("#jot-draft"); await p.keyboard.type("eggs"); await p.keyboard.press("Enter");
     await p.waitForFunction(() => document.querySelector("#jot-status").textContent === "All saved.", null, { timeout: 3000 }); return true; }],
