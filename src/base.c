@@ -14,6 +14,8 @@ static void die(const char *f, ...) { va_list a; va_start(a, f); char pre[300] =
     fputs(pre, stderr); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr);
     if (die_hint && rl_path && diag_line > 0) { void (*h)(const char *) = die_hint; die_hint = 0; h(rl_path); } exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static int name_in_prefixes(const char *n, const char *l) { /* l: prefixes separated by commas */
+    for (;;) { const char *e = strchr(l, ','); size_t k = e ? (size_t)(e - l) : strlen(l); if (k && !strncmp(n, l, k)) return 1; if (!e) return 0; l = e + 1; } }
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("oom"); return p; }
 static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s); if (!p) die("oom"); return p; }
 

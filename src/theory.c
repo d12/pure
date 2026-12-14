@@ -257,12 +257,17 @@ static int sv_veq(int a, int b) {
     if (SRT(s)->kind == 2 && sv_closed(a) && sv_closed(b)) {
         int key = sv_traw(O_AEQ, 0, a, b, -1, 0), e = sv_t2x_get(key); if (e) return e - 1;
         /* two built arrays that hold different constants at one of the first few indices differ: keys with distinct
-         * literal prefixes ("u/" ++ id against "e/" ++ id) are told apart here instead of by an extensionality witness */
+         * literal prefixes ("u/" ++ id against "e/" ++ id) are told apart here instead of by an extensionality witness.
+         * Past the first 4 indices the probe goes on while both hold the same constant: keys of one table share a long
+         * literal prefix ("climb_list_climbs" then a byte naming the index), and the index that tells them apart (18)
+         * is no read of the query, so extensionality left them equal in the model (unknown; Z3 answered in auto mode
+         * alone, and not after a long session, whose replay ran past Z3's 20 s) */
         int ia = SRT(s)->idx, oa = sv_tm[a].op, ob = sv_tm[b].op;
-        if (ia <= 64 && oa != O_AVAR && ob != O_AVAR) for (int j = 0; j < 4; j++) { int x = sv_asel(a, sv_tconst(ia, j)), y = sv_asel(b, sv_tconst(ia, j));
+        if (ia <= 64 && oa != O_AVAR && ob != O_AVAR) for (int j = 0; j < 64; j++) { int x = sv_asel(a, sv_tconst(ia, j)), y = sv_asel(b, sv_tconst(ia, j));
             u64 vx[8], vy[8]; int nx = sv_leaves(x, vx, 0), ny = nx > 0 ? sv_leaves(y, vy, 0) : -1, meet = 0;
             for (int p = 0; p < nx && !meet; p++) for (int q = 0; q < ny && !meet; q++) meet = vx[p] == vy[q];
-            if (nx > 0 && ny > 0 && !meet) return sv_tconst(0, 0); }
+            if (nx > 0 && ny > 0 && !meet) return sv_tconst(0, 0);
+            if (j >= 3 && !(nx == 1 && ny == 1)) break; }
         e = sv_newvar(0); SvVI *vi = sv_vinfo(e); vi->aa = a; vi->ab = b; sv_t2x_set(key, e + 1); return e; }
     return sv_traw(O_VEQ, 0, a, b, -1, 0);
 }
