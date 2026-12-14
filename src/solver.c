@@ -699,6 +699,51 @@ static void sv_def_clause(int *L, int n) {
     if (k == 1) sv_enq(L[0], -1); else sv_clause_new(L, k, 0, 0);
 }
 
+/* Unsat answers are memoised by the shape of the query (PURE_PROOF_CACHE, $PURE_CACHE/unsat).  The key is a 128-bit
+ * structural hash of the root after the theory closure and width reduction: a pure bit-vector term DAG, hashed by
+ * operator, width, constant and children, with variables numbered by first visit, so it names the formula up to
+ * renaming of variables, which keeps satisfiability.  The SAT core's answer is a function of that formula alone (the
+ * side constraints are derived from it), so an unsat recorded under the key is the answer any later query of the same
+ * shape gets, whatever claim, program or edit produced it.  This is what makes re-proving after an edit cheap when
+ * the edit does not reach the queries: a claim whose closure holds the edited function but whose queries never mention
+ * it (the function feeds a field the claim does not read) is encoded again and its queries are answered from here.
+ * Only unsat is kept (sat needs a model; unknown is tried again), and only the own solver's (a Z3 answer is about the
+ * whole text, which the closure may have weakened). */
+static int sv_uc_on = -1, sv_uc_skip, sv_lazy; static u64 sv_uc_hits; static u64 *sv_uck; static u32 sv_ucn, sv_uccap; static u64 *sv_uh; static u32 *sv_ug, sv_ugen; static int sv_uhcap;
+static int sv_uc_has(u64 a, u64 b) { if (!sv_uccap) return 0; for (u32 i = (u32)a & (sv_uccap - 1);; i = (i + 1) & (sv_uccap - 1)) { u64 *e = sv_uck + 2 * i; if (!e[0] && !e[1]) return 0; if (e[0] == a && e[1] == b) return 1; } }
+static void sv_uc_ins(u64 a, u64 b) {
+    if (sv_uc_has(a, b)) return;
+    if (2 * (sv_ucn + 1) > sv_uccap) { u32 oc = sv_uccap; u64 *ok = sv_uck; sv_uccap = oc ? 2 * oc : 1 << 12; sv_uck = xcalloc(sv_uccap, 16); sv_ucn = 0;
+        for (u32 i = 0; i < oc; i++) if (ok[2 * i] || ok[2 * i + 1]) sv_uc_ins(ok[2 * i], ok[2 * i + 1]); free(ok); }
+    for (u32 i = (u32)a & (sv_uccap - 1);; i = (i + 1) & (sv_uccap - 1)) { u64 *e = sv_uck + 2 * i; if (!e[0] && !e[1]) { e[0] = a; e[1] = b; sv_ucn++; return; } }
+}
+static void sv_uc_load(void) {
+    sv_uc_on = pack_on && !getenv("PURE_PROOF_CACHE"); if (!sv_uc_on) return;
+    char p[1100]; pack_path(p, "unsat"); int fd = open(p, O_RDONLY); if (fd < 0) return; struct stat st;
+    if (!fstat(fd, &st) && st.st_size > 0 && st.st_size < (1L << 30)) { u64 *b = xmalloc(st.st_size); flock(fd, LOCK_SH); ssize_t n = read(fd, b, st.st_size); flock(fd, LOCK_UN);
+        for (ssize_t i = 0; i + 16 <= n; i += 16) sv_uc_ins(b[i / 8], b[i / 8 + 1]); free(b); }
+    close(fd);
+}
+static void sv_uc_put(u64 a, u64 b) {
+    sv_uc_ins(a, b); char p[1100]; pack_path(p, "unsat"); int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) return; u64 e[2] = { a, b };
+    flock(fd, LOCK_EX); struct stat st; if (!fstat(fd, &st) && st.st_size > (64L << 20)) { if (ftruncate(fd, 0)) {} } if (write(fd, e, 16) != 16) {} flock(fd, LOCK_UN); close(fd);
+}
+static int sv_rkey(int root, u64 *ka, u64 *kb) { /* 0: the cone still holds a structured term */
+    if (sv_uhcap < sv_ntm) { sv_uhcap = 2 * sv_ntm; sv_uh = realloc(sv_uh, sv_uhcap * 16); sv_ug = realloc(sv_ug, sv_uhcap * 4); memset(sv_ug, 0, sv_uhcap * 4); sv_ugen = 0; }
+    if (++sv_ugen == 0) { memset(sv_ug, 0, sv_uhcap * 4); sv_ugen = 1; }
+    static int *st; static int stcap; int sp = 0; u64 nvar = 0;
+    if (stcap < 2 * sv_ntm + 2) { stcap = 2 * sv_ntm + 2; st = realloc(st, stcap * sizeof(int)); }
+    st[sp++] = root; st[sp++] = 0;
+    while (sp) { int t = st[sp - 2], k = st[sp - 1]; SvTm *x = &sv_tm[t]; if (x->op >= O_TUP || x->op == O_PARAM) return 0;
+        int ar = sv_arity(x->op);
+        if (k < ar) { st[sp - 1] = k + 1; int c = x->a[k]; if (c >= 0 && sv_ug[c] != sv_ugen) { st[sp++] = c; st[sp++] = 0; } continue; }
+        sp -= 2; if (sv_ug[t] == sv_ugen) continue;
+        u64 v = x->op == O_VAR ? nvar++ : x->v, h1 = fmix(((u64)x->op << 56 ^ (u64)x->w << 48) + 0x9E3779B97F4A7C15ULL ^ fmix(v)), h2 = fmix(((u64)x->op << 40 ^ (u64)x->w << 32) + 0xC2B2AE3D27D4EB4FULL ^ fmix(v ^ 0x165667B19E3779F9ULL));
+        for (int i = 0; i < ar; i++) { int c = x->a[i]; u64 c1 = c >= 0 ? sv_uh[2 * c] : 1, c2 = c >= 0 ? sv_uh[2 * c + 1] : 2;
+            h1 = fmix(h1 * 0x9E3779B97F4A7C15ULL ^ c1 ^ (u64)i << 61); h2 = fmix(h2 * 0xD6E8FEB86659FD93ULL ^ c2 ^ (u64)i << 59); }
+        sv_uh[2 * t] = h1; sv_uh[2 * t + 1] = h2; sv_ug[t] = sv_ugen; }
+    u64 bid = PURE_BUILD_ID; *ka = fmix(sv_uh[2 * root] ^ bid) ^ 0x5555; *kb = fmix(sv_uh[2 * root + 1] + bid); return 1;
+}
 static const char *sv_check_sat_once(void) {
     /* auto mode hands a query to Z3 after 1 s, but a closure retry (hidden reads, shifted instances) is a query only the
      * own solver's theory makes small: Z3 gets the same text without that and can run unbounded, so these get 10 s */
@@ -708,6 +753,15 @@ static const char *sv_check_sat_once(void) {
     if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
     root = sv_th_shrink(root); /* order-only values -> a few bits */
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
+    if (sv_uc_on < 0) sv_uc_load(); u64 uka = 0, ukb = 0; int uk = !TC(root) && sv_uc_on && sv_rkey(root, &uka, &ukb);
+    if (uk && sv_uc_skip) uk = 0;
+    if (uk && sv_uc_has(uka, ukb)) { sv_uc_hits++; if (sv_stats) fprintf(stderr, "own solver: %d terms, unsat from the cache\n", sv_ntm); return "unsat"; }
+    /* sat is kept only from a complete closure (then the root is equisatisfiable with the query) and used only by one:
+     * the query is sat, whatever model this run would find; a model asked for later is found then (sv_lazy) */
+    /* a model the structured terms refused (an incomplete closure, or an array equality the model cannot back): the
+     * root is all the SAT core sees, so the same root gets the same retry; unknown never proves anything */
+    if (uk && sv_uc_has(uka, ukb ^ 0xE77)) { sv_uc_hits++; sv_retry = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, retry from the cache\n", sv_ntm); return "unknown"; }
+    if (uk && !sv_th_incomplete && sv_uc_has(uka, ukb ^ 0x5A7)) { sv_uc_hits++; sv_lazy = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat from the cache\n", sv_ntm); return "sat"; }
     if (TC(root)) { if (sv_tm[root].v && sv_th_incomplete) { sv_retry = 1; return "unknown"; } return sv_tm[root].v ? "sat" : "unsat"; }
     if (sv_simulate(root) && (sv_th_model_fix(), sv_th_model_ok())) { /* a hit resting on an array equality goes to the SAT core */
         sv_sim_sat++; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat by simulation in %.3f ms\n", sv_ntm, (now() - t0) * 1e3); return "sat"; }
@@ -745,11 +799,12 @@ static const char *sv_check_sat_once(void) {
         for (int i = 0; i < w; i++) x |= (u64)sv_litval(sv_bb_pool[off + i]) << i;
         sv_model[v] = x; }
     sv_backtrack(0);
-    if (res == 10) return "unsat";
+    if (res == 10) { if (uk) sv_uc_put(uka, ukb); return "unsat"; }
     if (res == 0) { sv_late = budget < base || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
-    if (!sv_th_model_ok()) { sv_retry = 1; return "unknown"; }
+    if (!sv_th_model_ok()) { sv_retry = 1; if (uk) sv_uc_put(uka, ukb ^ 0xE77); return "unknown"; }
+    if (uk && !sv_th_incomplete) sv_uc_put(uka, ukb ^ 0x5A7);
     return "sat";
 }
 /* Extensionality is instantiated lazily: first with witnesses only (cheap, and enough for most unsat answers), then,
@@ -889,6 +944,8 @@ static void sv_run(SV *x, const char *txt, size_t len) {
     if (!query) { bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive) { sv_zw(txt, len); sv_zs("\n"); } }
     if (sv_mode == 3 && !strcmp(c, "get-value") && sv_from_z3) { /* the model is Z3's */
         Buf zb = { 0 }; sv_zw(txt, len); sv_zs("\n"); if (!sv_zlive) { bput(&sv_out, "()\n", 3); return; } sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
+    if (sv_lazy && !strcmp(c, "get-value")) { sv_uc_skip = 1; const char *r = sv_check_sat_go(); sv_uc_skip = 0; sv_last_sat = !strcmp(r, "sat"); } /* the cached sat's model */
+    if (!strcmp(c, "check-sat") || !strcmp(c, "get-value")) sv_lazy = 0;
     size_t before = sv_out.n; sv_cmd(x, &sv_out);
     if (!strcmp(c, "check-sat")) sv_from_z3 = 0;
     if (sv_mode == 3 && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
