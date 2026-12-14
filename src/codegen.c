@@ -625,9 +625,13 @@ static Node *inl(Node *e, IMap *m, int depth, int inloop) {
     for (int i = f->np - 1; i >= 0; i--) if (lets[i]) { lets[i]->kid[1] = r; r = lets[i]; }
     return r;
 }
+static Node *imk(int k, int n) { Node *c = ialloc(sizeof *c); c->k = k; c->n = n; c->kid = n ? ialloc(n * sizeof(Node *)) : NULL; return c; }
+/* After inlining, loops that own their accumulator are found again (own_loop in ast.c, own_post): an inlined callee
+ * can make an append visible (bytes.concat's body on the accumulator), which conversion could not see behind the call.
+ * The expansion is a fresh copy and a function of what code_key hashes, so this changes nothing traced or proved. */
 static void inl_expand(Def *d, int trc) {
     ifree(); cg_nloc = d->nloc; cg_body = d->body; inl_used = 0;
-    if (d->body && !trc && inl_on()) { IMap id = { 0 }; cg_body = inl(d->body, &id, 0, 0); }
+    if (d->body && !trc && inl_on()) { IMap id = { 0 }; cg_body = inl(d->body, &id, 0, 0); own_mkfn = imk; own_post = 1; own_walk(cg_body); own_post = 0; }
 }
 /* What the expansion reads, site by site in inl's order (arguments before the call): whether the
  * call is inlined and, if so, the callee's body hash, its callee ids, the layouts of its records
