@@ -4,7 +4,7 @@ Crux (`d12/crux-app`, https://www.cruxapp.ca) is Nat's production Rails app and 
 
 `d12/crux-app` is read-only for this work: nothing here proposes changes to it.
 
-Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status words: **yes** (Pure has it), **by another route** (Pure can deliver the same experience a different way, with only app or `lib/` code), **partial**, **missing**.
+Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71); the audit below ("Still missing, ranked") is from 2026-12-14, Pure at PR #144, after porting 112 of Crux's 844 routes. Status words: **yes** (Pure has it), **by another route** (Pure can deliver the same experience a different way, with only app or `lib/` code), **partial**, **missing**.
 
 ## Summary: the top gaps
 
@@ -15,7 +15,7 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 | 3 | ~~Outgoing calls to URLs chosen at run time~~ **done** | `--endpoint NAME=public`: the request's `origin`, an address policy after non-blocking resolution, pinned IPs, per-host pools; `lib/webhooks.pure` (`docs/effects.md`) | M |
 | 4 | ~~Push notifications (Web Push + FCM)~~ **done** | P-256 ECDH/ES256 and RS256 in `src/crypto.c`; `lib/webpush.pure` (RFC 8291/8292), `lib/fcm.pure` with `--sign NAME=gcp-sa:FILE` (`docs/effects.md`) | M |
 | 5 | ~~Payments: Stripe~~ **done** (`docs/payments.md`) | `lib/stripe.pure`: Checkout, subscriptions, payment links, prices, invoices, billing portal, Connect accounts/onboarding/charges/disputes/refunds/fees; verified webhooks, events fetched again and applied once | M |
-| 6 | Time zones and i18n | 10 languages, locale URLs, per-gym time zones for sessions and analytics; being built in a parallel thread, not on `main` yet | (in progress) |
+| 6 | ~~Time zones and i18n~~ **done** (`docs/time.md`, `docs/i18n.md`) | `lib/time.pure`, `lib/tz.pure` (pinned tz database), `framework/i18n.pure` (catalogs, plurals, locales); the Pure screens of Crux show its 10 languages from Crux's own translation files | M |
 | 7 | ~~Transactional email over Postmark, HTML and translated~~ **done** (`docs/mail.md`) | `lib/postmark.pure`, `framework/email.pure` (HTML + derived text, translated markup, unsubscribe, suppression); `tools/erb2pure.py` ports 98 of Crux's 99 HTML templates to Pure that type-checks | S–M |
 | 8 | ~~Search: accent- and case-insensitive fuzzy matching~~ **done** (`docs/search.md`) | `(search IX scope... fields...)` in tables: Postgres's unaccent rules + Unicode lowercase as a pinned table, trigram postings, Crux's five rank tiers, every-word search, pg_trgm similarity | M |
 | 9 | ~~Encrypted fields~~ **done** (`docs/encryption.md`) | `(encrypted KEY f...)` in tables: AES-256-GCM under a runtime-held key, bound to table, field and row; key rotation with `T.stale`/`T.reencrypt` | S |
@@ -133,8 +133,8 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 
 | Crux uses | Pure today | Status | Notes |
 |---|---|---|---|
-| 10 languages (en, fr, nl, es, pt, it, fi, cs, vi, de): locale URLs, `Accept-Language`, per-user and per-gym language, i18n-js for the SPA, pluralisation, translated emails | not on `main` | **in progress** (gap 6) | A parallel thread is building `lib/time.pure`, `lib/tz.pure` and `framework/i18n.pure`. SPA strings stay JSON files served as static assets (gap 1). |
-| Per-gym time zones: a session is the climber's day at the gym, analytics by local day/week, team events and reminders | `now` in ms | **in progress** → gap 6 | |
+| 10 languages (en, fr, nl, es, pt, it, fi, cs, vi, de): locale URLs, `Accept-Language`, per-user and per-gym language, i18n-js for the SPA, pluralisation, translated emails | `framework/i18n.pure`, `lib/time.pure` | **yes** (gap 6) | SPA strings stay JSON files served as static assets (gap 1). |
+| Per-gym time zones: a session is the climber's day at the gym, analytics by local day/week, team events and reminders | `lib/tz.pure` | **yes** | Grouping by local day or week (groupdate) is a rollup keyed by the local date the app computes. |
 | IP → country (db-ip/MaxMind MMDB) for language and pricing hints | none | **missing** (small) | An MMDB reader in `lib/` over a blob, or the country header Cloudflare already sends. |
 | User-agent parsing (`browser` gem) for install hints | bytes | **by another route** | A few prefix checks. |
 | Emoji validation, mentions, rich text (Lexical, rendered in the browser) | bytes, `bytes.utf8-ok` | **yes** | |
@@ -150,7 +150,35 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 | Back office integrations: Gmail outreach (sending and reading mailboxes), Google/Meta/Reddit/LinkedIn ads, Google Sheets, Instagram Graph, App Store Connect and Google Play (ES256/RS256 JWTs), PostGrid direct mail, Smarty, Hunter, Anthropic/OpenAI (translation tooling only) | `lib/gmail.pure`, contracts, OAuth refresh signer | **by another route** | Not user-facing. Each is a contract; the JWT-signed ones wait on the signing primitives from gaps 2 and 4. These can stay on a small Rails or script sidecar after the move. |
 | Deployment: one EC2 instance, Cloudflare in front, deploy on merge | `deploy/` systemd units, `pure serve --reload` | **yes** | TLS stays with Cloudflare/the load balancer. |
 
-## Missing pieces, ranked
+## Still missing, ranked (audit of 2026-12-14)
+
+The port is paused (Nat, 2026-12-14) at 112 of 844 routes ported and 79 answered by the SPA shell: the climber's core (sign-in, gyms, walls, climbs, sends, ratings, grade proposals, notes, comments, replies, fist bumps, activity feed, notifications, climb lists, leaderboards, setting climbs, walls, staff, gym details, settings, blocks, API keys, account deletion). What is not ported, by area of the 653 remaining routes: teams 273, site admin 45, marketing site and SEO 46, competitions 34, hold scans and wall photos 21, gym plans and billing 21, imports and exports 16, and 194 smaller climber and gym-staff endpoints. Nothing in those areas looked impossible; this list is what Pure itself (language, `lib/`, framework, db, host) does not support yet, or supports only partly, found by reading Crux's services, jobs, gems and controllers. Ranked by how much of the product each blocks, then by effort.
+
+1. **Request handlers that both write the db and call a service (core). M.** Request flows still cannot take a `db` (`docs/effects.md`); only `--tick` steps can. Crux does this in the request in several places a user waits on: Stripe Checkout and team dues "Pay now" (lock, create the session, answer its URL), Cloudflare Images upload URLs (a pool refilled by a job, but taken in the request), team message images (upload to Cloudflare, then save the row), link previews for team resources, gym claim and payment links. Today each must become a job plus a poll, which changes what the user sees (a spinner that polls) and doubles the endpoints.
+2. **Numbers with fractions and the maths on them (language + lib). M-L.** Pure has 64-bit integers and exact decimals (`lib/decimal.pure`), no floating point and no `sqrt`/trig/`log` on fractions. Crux computes in floats in about 117 files: average ratings and relative difficulty (printed as Ruby prints a Float, which `apps/crux` imitates by hand), image focus points and crops, hold outlines and nearest-centre matching (`PhotoHoldMatcher`, `ClimbRenderSpec`), distances on the globe (`GymRegionPlaces`, the gym directory), the generated gym art (SVG topography with trigonometry), analytics ratios. Fixed-point helpers in `lib/` (sqrt, sin/cos/atan2, log/exp over scaled integers, Ruby-compatible float printing) would cover parity; a real float type is a language decision (determinism across ARM64/x86/Wasm, SMT encoding).
+3. **Logging, request logs and error reporting (host hook + framework). M.** Handlers cannot log, and `pure serve` prints nothing per request (`docs/dogfood.md` rank 9). Crux writes one Lograge line per request (quiet for polled actions), records sign-in events, and reports errors and job failures to Sentry. Needs a log output field the host writes (structured, rate-limited) and a Sentry contract.
+4. **Client address, rate limits and CORS (host + framework). S-M.** The input record has no peer address, so there is no IP for Rack::Attack-style limits (per IP, per account, per API key, 429), sign-in events or IP-to-country; behind Cloudflare the address is a header, so a framework helper that trusts it from configured proxies may suffice. CORS and preflight for the public API are by hand.
+5. **Big tables: batched migrations and sweeps (core + lib). M.** A migration, and any one transaction, is bounded by the arena to about a million rows written (`docs/tables.md`). Crux's sends, attempts, sessions, notifications and activity tables, and its backfill and retention jobs (`backfill_*`, `team_records_retention`, `idempotency_key_cleanup`), need migrations that commit every N rows from a cursor, with the old layout readable until the switch.
+6. **References and cascades (tables). M.** No foreign keys or cascades. Account deletion (`AccountDeletion`), the team purges (`DeletedAccountPurge`, medical purge, records retention) and every `dependent: :destroy` must walk the related tables by hand; the port already does this for comments, replies, bumps, notices and list entries. A `(references T f)` clause generating the check, the cascade and a claim would remove a class of orphan bugs.
+7. **Compression and archives (lib). M.** No deflate or inflate. Crux writes ZIP data exports (deflated entries, Zip64 when large) for climbers and gyms, imports rosters from `.xlsx` (a ZIP of XML), and serves gzip. Needed: inflate and deflate in `lib/` (stored entries work today with `lib/hash.pure`'s CRC-32), a streaming ZIP writer and reader.
+8. **XML and HTML reading (lib). S-M.** `lib/codec.pure` reads one tag's text. Crux reads `.xlsx` sheets (shared strings, cells), Open Graph and `<title>` tags of pages coaches link (team resources), and gym websites for images. A small tolerant tokenizer for both is enough.
+9. **Admin surfaces and production queries (framework + tool). L.** ActiveAdmin (40 resources, filters, batch actions, dashboards), `bin/prod-admin` operations and the read-only SQL endpoint agents use (`ReadOnlyQuery`) have no Pure counterpart. An admin generator from table declarations, `pure console --db DIR` and a read-only query entry over a snapshot would cover them.
+10. **Cloudflare contracts (lib). S-M.** Images (direct-upload URL pool, signed URLs, private images for team messages, deletes), Stream (tus uploads, status polling, signed webhook), R2 (S3 contract works), Browser Rendering (PDF posters). Each is a contract like `lib/stripe.pure`; none needs the core.
+11. **Canonical JSON (lib). S.** Climb image URLs for the renderer Worker sign the render spec as canonical JSON (sorted keys); `lib/json.pure` has no canonical form, so the port cannot sign them yet.
+12. **Smaller pieces, about a day each (lib):** QR codes for posters (Reed-Solomon over GF(256)), HMAC-MD5 for Patreon's webhook signature (a primitive on the foreign boundary, like `sha256` added in PR #144), an MMDB reader for IP-to-country, ICS calendar feeds for teams, an image metadata stripper and dimension reader (JPEG/PNG/WebP segment walking: plain bytes work), a Turnstile contract, SVG builders for posters and gym art.
+
+What writing 112 routes found about the language itself, for the hardening track:
+
+| Found | Effect | Fix |
+|---|---|---|
+| Definition names are global across every loaded file | Collisions between app files (`chars`, `mine`, `abs`) caught only at load; libraries prefix by hand (`json.`, `bytes.`) | Per-file or declared namespaces |
+| Parenthesis mistakes in long nested forms | The commonest error while porting; a script that checks balance per top-level form found them faster than the compiler | A checker or formatter in `pure` itself that names the form and the line |
+| Dispatch is a chain of `if (route.get ...)` across files (`api` → `climb-extras` → ... → `profile-calls`) | Each new file edits the previous one's fallthrough; order matters silently | The route table form (`docs/dogfood.md` rank 8) |
+| Optional ints share a sentinel (`json.none`, `pg.none` = MIN) with real values | A nullable count or id can be confused with a value; easy to print `null` where Crux prints 0 | A typed optional in shapes and tables (`option<T>` exists in `lib/list.pure`, not used by generated code) |
+| `COUNT(DISTINCT ...)` (climbers at a gym, setters' distinct senders) | Needs a side table of distinct pairs kept by hand | A distinct-count rollup |
+| Tests answer only pass or fail | Debugging a failing `and` chain means a separate `pure run` | Show the failing conjunct and its values (`docs/dogfood.md` rank 6) |
+
+## Missing pieces, ranked (2026-12-13)
 
 Ranked by how much of the user-facing product each one blocks, then by effort. "Core" means `src/`, "lib" `lib/`, "framework" `framework/`; core changes keep to the language/framework line in `docs/architecture.md`.
 
@@ -159,7 +187,7 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 3. **Done:** outgoing calls to run-time URLs (core). M. A contract variant whose request names its host: resolution off the event loop, refusal of private and link-local addresses after resolution (Crux pins the resolved IP for the same reason), per-host connection pools with limits. Needed by Web Push, user webhooks and Patreon.
 4. **Done:** push notifications (core crypto + lib). M. P-256 ECDH, ECDSA signing (shared with 2), RSA PKCS#1 v1.5 signing for Google service accounts, then `lib/webpush.pure` (RFC 8291/8292) and an FCM contract.
 5. **Done:** Stripe (lib). M. `lib/stripe.pure`, `docs/payments.md`. Left: request flows that take a `db`, so a handler can create a Checkout Session and answer with its URL in one request (today: a job and a poll).
-6. **Time zones and i18n.** In progress elsewhere; Crux needs locale routing, plurals and per-gym time zones from it.
+6. **Done:** time zones and i18n (`docs/time.md`, `docs/i18n.md`).
 7. **Done:** Postmark and HTML mail (lib + framework). S–M. `lib/postmark.pure`, `framework/email.pure`, `tools/erb2pure.py`, `docs/mail.md`. Left: hand-porting the Ruby the tool turns into arguments (303 places in 84 templates), and open/click tracking reports.
 8. **Done:** search (lib + tables). M. `lib/search.pure`, `lib/folddata.pure` from `tools/foldgen.py`, the `(search ...)` table clause (`docs/search.md`).
 9. **Done:** encrypted fields (core primitive + tables). `encrypt`/`decrypt` (AES-256-GCM, synthetic nonce, runtime-held key, rotation), `(encrypted KEY f...)` (`docs/encryption.md`).
@@ -171,7 +199,7 @@ Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS he
 
 ## Porting: what the port itself found
 
-The port has started (`apps/crux/`, 2026-12-14): Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens (gym search, gym, walls, climbs list, climb, send, follow). `apps/crux/ROUTES.md` tracks every route. `apps/crux/ROUTES.md` tracks every route. Writing it found these gaps, smallest first:
+The port has started (`apps/crux/`, 2026-12-14): Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens (gym search, gym, walls, climbs list, climb, send, follow). `apps/crux/ROUTES.md` tracks every route. Writing it found these gaps, smallest first:
 
 | Gap | Status | Notes |
 |---|---|---|
