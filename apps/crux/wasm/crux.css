@@ -94,3 +94,6 @@ a.cw-plain { display: inline-flex; align-items: center; height: 40px; padding: 0
 .cw-feed li p { flex-basis: 100%; }
 .cw-feed a { color: var(--primary); font-weight: 500; text-decoration: none; }
 .cw-when { margin-left: auto; font-size: .75rem; }
+.cw-compose { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.cw-compose textarea { min-height: 72px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; font: inherit; resize: vertical; }
+.cw-compose button { align-self: flex-end; }
