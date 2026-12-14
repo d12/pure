@@ -40,10 +40,11 @@ static i64 dbg_de(int t, int depth) {
     return p;
 }
 static void dbg_tystr(char *b, int n, int t) { if (t == T_F64) snprintf(b, n, "float"); else ty_str(b, n, t); }
-/* one file per input: "pure-record 1", the entry, the argument's position and type, then the value */
-static void dbg_record(Def *e, int ix, i64 v) {
+/* one file per input: "pure-record 2", the entry, the argument's position and type, the database version the handler
+ * read ("none" if it took no database), then the value */
+static void dbg_record(Def *e, int ix, i64 v, u64 seq) {
     if (!dbg_rec) return; Buf b = { 0 }; char ty[256]; dbg_tystr(ty, sizeof ty, e->pty[ix]);
-    bprintf(&b, "pure-record 1\n%s\n%d\n%s\n", sym_name[e->sym], ix, ty); dbg_ser(&b, v, e->pty[ix], 0);
+    bprintf(&b, "pure-record 2\n%s\n%d\n%s\n", sym_name[e->sym], ix, ty); if (seq == ~0ULL) bprintf(&b, "none\n"); else bprintf(&b, "%llu\n", (unsigned long long)seq); dbg_ser(&b, v, e->pty[ix], 0);
     char path[4096]; snprintf(path, sizeof path, "%s/%d-%06d.in", dbg_rec, (int)getpid(), dbg_nrec++);
     char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
     if (f) { fwrite(b.p, 1, b.n, f); fclose(f); rename(tmp, path); } free(b.p);
@@ -155,23 +156,28 @@ static void dbg_run(const char *text) {
 }
 /* pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--max N] */
 static int dbg_main(int argc, char **argv) {
-    const char *expr = 0, *test = 0, *replay = 0;
+    const char *expr = 0, *test = 0, *replay = 0, *dbdir = 0;
     for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--depth") && i + 1 < argc) dbg_depth = atoi(argv[++i]); else if (!strcmp(argv[i], "--loops") && i + 1 < argc) dbg_loops = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--iter") && i + 1 < argc) dbg_iter = atoi(argv[++i]); else if (!strcmp(argv[i], "--max") && i + 1 < argc) dbg_max = atoi(argv[++i]); else if (!strcmp(argv[i], "--test") && i + 1 < argc) test = argv[++i]; else if (!strcmp(argv[i], "--replay") && i + 1 < argc) replay = argv[++i]; else expr = argv[i]; }
+        else if (!strcmp(argv[i], "--iter") && i + 1 < argc) dbg_iter = atoi(argv[++i]); else if (!strcmp(argv[i], "--max") && i + 1 < argc) dbg_max = atoi(argv[++i]); else if (!strcmp(argv[i], "--test") && i + 1 < argc) test = argv[++i]; else if (!strcmp(argv[i], "--replay") && i + 1 < argc) replay = argv[++i]; else if (!strcmp(argv[i], "--db") && i + 1 < argc) dbdir = argv[++i]; else expr = argv[i]; }
     if (!!expr + !!test + !!replay != 1) die("usage: pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--iter K] [--max N]");
     double tc; compile_all(1, &tc); arena_reset(); /* never reset again: values computed earlier stay valid */
     if (test) { int s = intern(test, strlen(test)); if (!defs[s] || defs[s]->kind != D_TEST || !test_src || !test_src[s]) die("debug: no test %s", test);
         dbg_run(test_src[s]); i64 v; int ty; Frame f = { { 0 }, 0 }; bput(&f.pre, "", 0); WN w = { test_src[s], (int)strlen(test_src[s]), 0, -1, 0 };
         if (dbg_eval_in(&f, &w, &v, &ty) && !v) { printf("test %s FAILS. Why:\n", test); why_ind = ""; test_why(s); } else printf("test %s passes\n", test); return 0; }
     if (replay) { size_t n; char *s = read_file(replay, &n); char ent[256], ty[256]; int ix, k = 0;
-        { int nl = 0; for (size_t q = 0; q < n && nl < 4; q++) if (s[q] == '\n') { nl++; k = q + 1; } if (nl < 4) k = 0; } /* not sscanf: a "\n" there would also eat value bytes that look like spaces */
-        if (sscanf(s, "pure-record 1\n%255[^\n]\n%d\n%255[^\n]", ent, &ix, ty) < 3 || !k) die("replay: %s is not a recording (pure serve/run --record DIR)", replay);
+        int ver = n > 13 && !memcmp(s, "pure-record 2", 13) ? 2 : 1; unsigned long long seq = 0;
+        { int nl = 0; for (size_t q = 0; q < n && nl < 3 + ver; q++) if (s[q] == '\n') { nl++; k = q + 1; } if (nl < 3 + ver) k = 0; } /* not sscanf: a "\n" there would also eat value bytes that look like spaces */
+        char sq[32] = "none"; int got = sscanf(s + 14, "%255[^\n]\n%d\n%255[^\n]\n%31[^\n]", ent, &ix, ty, sq); int hasdb = ver == 2 && strcmp(sq, "none"); seq = strtoull(sq, 0, 10);
+        if (got < 3 || !k || memcmp(s, "pure-record ", 12)) die("replay: %s is not a recording (pure serve/run --record DIR)", replay);
         Def *e = defs[intern(ent, strlen(ent))]; if (!e || e->kind != D_FN || ix >= e->np) die("replay: the program has no entry %s taking that input", ent);
         char now[256]; dbg_tystr(now, sizeof now, e->pty[ix]); if (strcmp(now, ty)) die("replay: %s's input was %s when recorded and is %s now", ent, ty, now);
+        int dbc = -1; if (dbdir && hasdb && !seq) dbc = dbg_const(0, T_DB); /* version 0: the empty database */ else if (dbdir && hasdb) { i64 root = dbstore_open(dbdir, 0, 0, seq, 1); if ((u64)dbs->seq != seq) die("replay: %s holds version %llu, not %llu (a version compaction dropped: restore a backup)", dbdir, (unsigned long long)dbs->seq, seq); dbc = dbg_const(root, T_DB); }
+        if (dbdir && !hasdb) die("replay: the recording read no database");
         dbg_p = (u8 *)s + k; dbg_e = (u8 *)s + n; i64 v = dbg_de(e->pty[ix], 0); int c = dbg_const(v, e->pty[ix]);
         Buf b = { 0 }; bprintf(&b, "(%s", ent); for (int i = 0; i < e->np; i++) { char t[256]; dbg_tystr(t, sizeof t, e->pty[i]);
-            if (i == ix) bprintf(&b, " (%s)", sym_name[c]); else if (e->pty[i] == T_DB) bprintf(&b, " (db-empty)"); else bprintf(&b, " (zero %s)", t); } bput(&b, ")", 1);
-        if (e->np > 1) printf("(replaying %s: the other arguments are empty: the database is not recorded)\n", ent);
+            if (i == ix) bprintf(&b, " (%s)", sym_name[c]); else if (e->pty[i] == T_DB && dbc >= 0) bprintf(&b, " (%s)", sym_name[dbc]); else if (e->pty[i] == T_DB) bprintf(&b, " (db-empty)"); else bprintf(&b, " (zero %s)", t); } bput(&b, ")", 1);
+        if (dbc >= 0) printf("(replaying %s on %s at version %llu, the version it read)\n", ent, dbdir, seq);
+        else if (e->np > 1) printf("(replaying %s: %s)\n", ent, hasdb ? "give --db DIR to replay on the database version it read; the database is empty here" : "the other arguments are empty");
         dbg_run(b.p); return 0; }
     dbg_run(expr); return 0;
 }
