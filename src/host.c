@@ -350,7 +350,7 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
     return rs;
 }
-static i64 guarded(i64 x) { return txn(hst_h->code[0], hst_o.db, x); }
+static i64 guarded(i64 x) { if (dbg_rec) dbg_record(hst_h, hst_h->np >= 2 && hst_h->pty[0] == T_DB, x); return txn(hst_h->code[0], hst_o.db, x); } /* PURE_RECORD: each input, for pure debug --replay */
 #include "hostlog.c"
 #include "limit.c"
 #include "live.c"

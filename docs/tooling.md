@@ -100,3 +100,69 @@ so a forked child cannot flush a copy of it.
 Measured in the sandbox (x86-64): `examples/app/feed.pure` with its 20 library files loads and runs its 330
 tests in 0.43 s from a cold test cache; references to `bytes.concat` across the repository's 167 files (490
 uses) take 95 ms the first time (every file read and resolved) and 3 ms after; hover and definition about 1 ms.
+
+## `pure debug`: replay with every step shown
+
+```
+pure debug FILES EXPR                 # e.g. '(far (new geo.pt 20 3))'
+pure debug FILES --test NAME          # a test's body, then why it fails
+pure debug FILES --replay FILE        # an input recorded by PURE_RECORD=DIR (pure serve / pure run)
+  [--depth N]  calls stepped into, default 3     [--loops N]  iterations listed per loop, default 3
+  [--iter K]   step into iteration K of each loop  [--max N]  lines, default 400
+```
+
+A Pure function is a function: its result depends on its arguments and the code, nothing else. So the debugger
+needs no breakpoints, no live process and no reverse execution: any point of any run can be recomputed on its
+own, with the same answer, as often as wanted. That is time travel for free, and it is what `pure debug` does.
+It walks the expression's source the way evaluation went and prints:
+
+- each call of a user function with its result, then (to `--depth`) the callee's parameters and its own steps;
+- the value of each `let`, `lets` and `chain` binding;
+- the branch each `if` took, and where an `and`/`or` stopped;
+- for each `for`/`while`, the bounds, the accumulator after the first `--loops` iterations and after the last,
+  and for a `while` the iteration whose condition stopped it; `--iter K` steps into iteration K with the loop
+  variable and the accumulator bound;
+- for a `case`, the variant taken and its fields.
+
+```
+$ pure debug examples/basics.pure '(is-prime 91)' --iter 5 --loops 6
+(is-prime 91) => 0
+  is-prime n=91
+  (while d 2 (+ n 1) found 0 (and (== found 0) (<= (* d d) n)) (if (== (% n d) 0) 1 0)) => 1  (while d from 2 below 92)
+    d=2: found = 0
+    ...
+    d=7: found = 1
+      step d=7 from found = 0
+      while (and (== found 0) (<= (* d d) n)): true
+      if (== (% n d) 0): then
+    d=8: (and (== found 0) (<= (* d d) n)) is false: the loop stops
+```
+
+Every value shown is computed by compiling the subexpression as a zero-parameter definition and running its
+machine code, the same compiler and code as the real run, never an interpreter that could disagree with it. A
+value already computed is bound by a definition whose code returns it, so a frame names its arguments by value
+rather than repeating its callers' text, and the arena is not reset during a session, so those values stay valid.
+
+**Record and replay.** With `PURE_RECORD=DIR`, `pure serve` writes the input record of every call of the entry,
+and `pure run` the input of every step of a program, one file each (`DIR/PID-N.in`: the entry, the argument's
+position and type, then the value). `pure debug FILES --replay DIR/PID-N.in` applies the entry to it again and
+walks it: a production request or a CLI step, reproduced exactly and inspected after the fact. A replay refuses a
+recording whose input type no longer matches the program. The database is not recorded: an entry that takes one
+is replayed with an empty database (use a fixture to reproduce state).
+
+```
+$ PURE_RECORD=/tmp/rec pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer ...
+$ curl localhost:8080/hello/nat
+$ pure debug lib/bytes.pure framework/http.pure framework/examples/web.pure --replay /tmp/rec/5447-000000.in --depth 1
+(main (%dbgc0)) => (http.out out="HTTP/1.1 200 OK\x0d\x0a...Hello, nat!\x0a" close=0 out-blob="")
+  main x=(http.in in="GET /hello/nat HTTP/1.1\x0d\x0aHost: ..." now=1797232841813 entropy="..." ...)
+  (http.parse x) => (http.request method="GET" path="/hello/nat" ...)
+  (handle (http.parse x)) => (http.response status=200 headers="content-type: text/plain\x0d\x0a" body="Hello, nat!\x0a" blob="")
+  ...
+```
+
+**Explaining a failing test.** `pure test` (and the language server) already prints the false subexpression of a
+failing test and its operands' values; `pure debug FILES --test NAME` adds the whole evaluation above it.
+
+Limits: an `arr`/`bytes`/`flat` element body is not stepped into (it needs its index); definitions made by
+expanding forms and ones with more than six parameters show their value, not their steps.
