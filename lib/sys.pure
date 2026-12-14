@@ -90,6 +90,11 @@
   (let p (bytes.concat name "=") (let r (while i 0 (len env) r -1 (< r 0) (if (bytes.starts-with (get env i "") p) i -1))
     (if (< r 0) d (let v (get env r "") (bytes.slice v (len p) (len v)))))))
 
+; Terminals: a program's input may have (tty int) (bit 1 stdin, 2 stdout, 4 stderr is a terminal) and (cols int)
+; (rows int) (the terminal's size, asked each step; 0 when there is none).  Colour follows the NO_COLOR convention.
+(def sys.color-ok (tty (env (arr bytes))) (and (band tty 2) (bytes.eq (sys.env-get env "NO_COLOR" "") "")))
+(def sys.paint ((sgr bytes) (s bytes) on) bytes ; s in an ANSI style ("1" bold, "31" red, "1;32" ...) when on
+  (if on (bytes.join (arr 5 i (if (== i 0) "\x1b[" (if (== i 1) sgr (if (== i 2) "m" (if (== i 3) s "\x1b[0m")))))) s))
 (test sys-split (let a (sys.split "a,,bc," 44) (and (== (len a) 4) (and (bytes.eq (get a 2 "") "bc") (== (len (get a 3 "x")) 0)))))
 (test sys-split-empty (== (len (sys.split "" 44)) 1))
 (test sys-lines (let a (sys.lines "one\r\ntwo\n\nfour\n") (and (== (len a) 4) (and (bytes.eq (get a 0 "") "one") (and (== (len (get a 2 "x")) 0) (bytes.eq (get a 3 "") "four"))))))
@@ -104,6 +109,8 @@
 (test sys-option (and (bytes.eq (sys.option (sys.sample-args) "--out" "") "o.txt") (and (== (sys.option-int (sys.sample-args) "--n" 0) 5) (bytes.eq (sys.option (sys.sample-args) "--raw" "d") "d"))))
 (test sys-positional (let p (sys.positional (sys.sample-args) (sys.split "--n" 44))
   (and (== (len p) 3) (and (bytes.eq (get p 0 "") "in1") (and (bytes.eq (get p 1 "") "-") (bytes.eq (get p 2 "") "--raw"))))))
+(test sys-paint (and (bytes.eq (sys.paint "31" "x" 1) "\x1b[31mx\x1b[0m") (and (bytes.eq (sys.paint "31" "x" 0) "x")
+  (and (sys.color-ok 3 (arr 0 i "")) (and (not (sys.color-ok 1 (arr 0 i ""))) (not (sys.color-ok 2 (arr 1 i "NO_COLOR=1"))))))))
 (test sys-env (let e (sys.split "HOME=/root,PATH=/bin:/usr/bin,X=" 44)
   (and (bytes.eq (sys.env-get e "PATH" "") "/bin:/usr/bin") (and (bytes.eq (sys.env-get e "X" "d") "") (bytes.eq (sys.env-get e "Y" "d") "d")))))
 (def sys.flatten ((a (arr (arr bytes)))) (arr bytes) ; all pieces in order

@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
