@@ -2,9 +2,15 @@ typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint16_
 
 /* die_jmp: pure serve --reload parses a saved file under it, so a syntax error rejects the reload instead of ending the server */
 static jmp_buf *die_jmp; static char die_msg[512];
-static void die(const char *f, ...) { va_list a; va_start(a, f);
-    if (die_jmp) { vsnprintf(die_msg, sizeof die_msg, f, a); va_end(a); jmp_buf *j = die_jmp; die_jmp = 0; longjmp(*j, 1); }
-    vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
+/* diagnostics: while files load, rl_path names the file and diag_line the line being read or checked, so every
+ * error says where it is (path:line: ...).  src_line counts newlines incrementally: reading moves forward. */
+static const char *rl_base, *rl_end, *rl_ptr, *rl_path; static int rl_line, rl_fixed, diag_line;
+static int src_line(const char *p) { if (rl_fixed) return rl_fixed; if (!rl_base || p < rl_base || p > rl_end) return 0;
+    if (p < rl_ptr) { rl_ptr = rl_base; rl_line = 1; } for (; rl_ptr < p; rl_ptr++) rl_line += *rl_ptr == '\n'; return rl_line; }
+static void die(const char *f, ...) { va_list a; va_start(a, f); char pre[300] = "";
+    if (rl_path && diag_line > 0) snprintf(pre, sizeof pre, "%s:%d: ", rl_path, diag_line);
+    if (die_jmp) { int k = snprintf(die_msg, sizeof die_msg, "%s", pre); vsnprintf(die_msg + k, sizeof die_msg - k, f, a); va_end(a); jmp_buf *j = die_jmp; die_jmp = 0; longjmp(*j, 1); }
+    fputs(pre, stderr); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("oom"); return p; }
 static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s); if (!p) die("oom"); return p; }
@@ -55,7 +61,7 @@ static int intern(const char *s, int n) {
 }
 
 /* ------------------------------------------------------------ reader */
-typedef struct SX { u8 k; int n; i64 v; int sym; struct SX **kid; const char *src; int srclen; u8 *str; } SX; /* k: 0 int, 1 sym, 2 list, 3 string (bytes in str, length in v) */
+typedef struct SX { u8 k; int n; i64 v; int sym; struct SX **kid; const char *src; int srclen, line; u8 *str; } SX; /* k: 0 int, 1 sym, 2 list, 3 string (bytes in str, length in v) */
 static const char *rp, *rend;
 /* SX trees live only until their form is converted (nothing keeps them), so they are bump-allocated and
  * the whole arena is dropped at the next top-level read: parsing does no malloc per node */
@@ -74,16 +80,16 @@ static void sx_reset(void) { while (sx_ar && *(char **)sx_ar) { char *nx = *(cha
 static u8 sx_delim[256];
 static void skipws(void) { for (;;) { while (rp < rend && (*rp == ' ' || *rp == '\n' || *rp == '\t' || *rp == '\r')) rp++; if (rp < rend && *rp == ';') { while (rp < rend && *rp != '\n') rp++; continue; } return; } }
 static SX *readx_go(void) {
-    skipws(); if (rp >= rend) die("unexpected end of input");
-    SX *x = sx_alloc(sizeof *x); memset(x, 0, sizeof *x); x->src = rp;
+    skipws(); if (rp >= rend) { diag_line = src_line(rp); die("unexpected end of input"); }
+    SX *x = sx_alloc(sizeof *x); memset(x, 0, sizeof *x); x->src = rp; x->line = src_line(rp);
     if (*rp == '(') {
         rp++; x->k = 2; int base = sx_nstk;
-        for (;;) { skipws(); if (rp >= rend) die("unclosed ("); if (*rp == ')') { rp++; break; }
+        for (;;) { skipws(); if (rp >= rend) { diag_line = x->line; die("unclosed ( (this one has no matching ))"); } if (*rp == ')') { rp++; break; }
             SX *k = readx_go(); if (sx_nstk == sx_capstk) { sx_capstk = sx_capstk ? 2 * sx_capstk : 1024; sx_stk = realloc(sx_stk, sx_capstk * sizeof(SX *)); } sx_stk[sx_nstk++] = k; }
         x->n = sx_nstk - base; x->kid = sx_alloc(x->n * sizeof(SX *) + 1); memcpy(x->kid, sx_stk + base, x->n * sizeof(SX *)); sx_nstk = base;
-    } else if (*rp == ')') die("unexpected )");
+    } else if (*rp == ')') { diag_line = x->line; die("unexpected ) (one too many closes the form above it)"); }
     else if (*rp == '"') { /* "..." with escapes \\ \" \n \t \r \0 \xHH; any byte is representable */
-        rp++; Buf b = { 0 };
+        rp++; Buf b = { 0 }; diag_line = x->line;
         for (;;) { if (rp >= rend) die("unclosed string"); u8 c = *rp++; if (c == '"') break;
             if (c == '\\') { if (rp >= rend) die("bad escape"); c = *rp++;
                 if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r'; else if (c == '0') c = 0;

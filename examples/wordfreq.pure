@@ -1,0 +1,20 @@
+; load: lib/bytes.pure lib/sys.pure lib/sort.pure
+; A command-line program: the N most frequent words of stdin (lower-cased), most frequent first, ties in word order.
+;   pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE
+; A map is a db value (docs/db.md): a persistent B+tree from bytes to bytes, so counting is a fold of db-put over the
+; words, O(n log n), and the distinct words come back in key order by rank (db-nth).  Sorting by count is
+; sort.order-ints-desc on the counts: a stable permutation, so equal counts keep the map's (alphabetical) order.
+(def wf.count ((words (arr bytes))) db
+  (for i 0 (len words) m (db-empty) (let w (get words i "")
+    (db-put m w (bytes.format-int (+ 1 (bytes.parse-int (db-get m w "0"))))))))
+(def wf.report ((text bytes) top) bytes
+  (let m (wf.count (sys.words (bytes.to-lower text))) (let n (db-count m)
+    (let ws (arr n i (db-nth m i "")) (let cs (arr n i (bytes.parse-int (db-get m (get ws i "") "0")))
+      (let p (sort.order-ints-desc cs)
+        (bytes.join (arr (min top n) k (let j (get p k 0) (bytes.cat3 (bytes.format-int (get cs j 0)) " " (bytes.concat (get ws j "") "\n")))))))))))
+(def wf.main ((x sys.in)) sys.out (sys.ok (wf.report (. sys.in stdin x) (sys.option-int (. sys.in args x) "--top" 10))))
+
+(test wf-counts (bytes.eq (wf.report "the cat and The dog and THE bird" 3) "3 the\n2 and\n1 bird\n"))
+(test wf-ties-alphabetical (bytes.eq (wf.report "b a c" 10) "1 a\n1 b\n1 c\n"))
+(test wf-empty (== (len (wf.report " \n" 5)) 0))
+(test wf-main (bytes.eq (. sys.out out (wf.main (new sys.in (sys.split "--top,1" 44) (arr 0 i "") "x y x"))) "2 x\n"))

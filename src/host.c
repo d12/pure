@@ -592,9 +592,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
-    if (getenv("PURE_PERFMAP")) { char pm[64]; snprintf(pm, sizeof pm, "/tmp/perf-%d.map", getpid()); FILE *f = fopen(pm, "w"); /* names for perf and other profilers; workers share the parent's code */
-        for (int i = 0; f && i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->code[0]) fprintf(f, "%llx %x %s\n", (unsigned long long)(uintptr_t)d->code[0], d->codelen[0], sym_name[d->sym]); }
-        if (f) fclose(f); }
+    /* PURE_PERFMAP=1: compile_def has named every function in /tmp/perf-PID.map (src/runtime.c) */
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (hst_o.db >= 0 && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_o.db >= 0) db_serve_logged();
