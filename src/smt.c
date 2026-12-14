@@ -88,7 +88,7 @@ static void smt_uf_fn(Def *c, char *N, int cap) {
     ufname(N, cap, c); char *ss[6]; for (int i = 0; i < c->np; i++) ss[i] = smt_ty(c->pty[i]); char *rs = smt_ty(c->rty);
     smt_uf_need(N, c->np, ss, rs); for (int i = 0; i < c->np; i++) free(ss[i]); free(rs);
 }
-static void smt_axiom(Def *s);
+static void smt_axiom(Def *s); static int sum_trivial(Def *s);
 /* An uninterpreted value of a block type is made canonical as a parameter is (length in [0, 2^32], or exactly fixed
  * when it is known; data zero outside it): every real value is, so nothing true is lost, and lengths cannot wrap. */
 /* open returns the wrapper's number + 1 (0: no wrapper) for close: the value between them may define callees, which take numbers too */
@@ -470,7 +470,7 @@ static int smt_define(Def *d) {
  * that uses one is still a claim about the real code. */
 static void smt_axiom(Def *s) {
     char A[96]; snprintf(A, sizeof A, "p%016llx%016llx_%d", (unsigned long long)s->mk.a, (unsigned long long)s->mk.b, s->sym);
-    if (smt_declared(A)) return;
+    if (smt_declared(A) || sum_trivial(s)) return;
     Def *f = defs[s->sumof - 1]; char N[96]; smt_uf_fn(f, N, sizeof N); Node *let = s->body; int r = let->a;
     Def *sc = smt_cur; int sl = smt_lambda, sabs = smt_abs_cur, sax = smt_in_axiom; smt_cur = s; smt_lambda = 0; smt_in_axiom = 1;
     int cb = ctx_base, cf = ctx_frame, so = smt_open, si = smt_inl; Def *cr = ctx_root; ctx_base = nctx; ctx_frame = ++ctx_frames; ctx_root = NULL; smt_open = 0; smt_inl = 0;
@@ -668,7 +668,11 @@ static void pcx_put(H k, int r, const char *cex) {
     flock(fd, LOCK_EX); struct stat st; if (!fstat(fd, &st) && st.st_size > (64L << 20)) { if (ftruncate(fd, 0)) {} }
     if (write(fd, b.p, b.n) != (ssize_t)b.n) {} flock(fd, LOCK_UN); close(fd); free(b.p);
 }
+static int sum_trivial(Def *s) { Node *post = s->body->kid[1]; return post->k == K_INT && post->op == 0 && post->v != 0; }
 static int prove(Def *p, char *cex, int cexcap) {
+    /* a summary whose post is a nonzero constant holds of every call (every call terminates): it only makes f opaque to
+     * other proofs, so its own obligation, which would encode f's whole body, is skipped, and it adds no axiom */
+    if (p->sumof && sum_trivial(p)) { p->sum_state = 2; if (cex) cex[0] = 0; return 1; }
     if (p->sumof) p->sum_state = 1; /* a summary does not assume itself */
     if (pcx_on < 0) pcx_load();
     H full, k = pcx_key(prove_deps(p, &full)), kf = pcx_key(full); int r = -2, hit = 0;

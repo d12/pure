@@ -21,6 +21,7 @@ int main(int argc, char **argv) {
         if (argc < 4) usage();
         double tc; int bytes = compile_all(0, &tc); pack_flush();
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
+        if (d->np == 1 && cli_rec(d->pty[0]) && tkind[d->rty] == 3) { fflush(stdout); return cli_main(d, argc - 4, argv + 4); } /* a program (src/cli.c) */
         arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]);
         double t1 = now(); i64 r = call_fn(d, a, 0); double tr = now() - t1;
         print_val(stdout, r, d->rty); putchar('\n');

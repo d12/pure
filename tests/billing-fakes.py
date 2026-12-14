@@ -16,7 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, APP, WHSEC = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 lock = threading.Lock()
-st = {"keys": {}, "sessions": {}, "events": {}, "made": 0, "checkout_calls": 0, "fetches": [], "mails": [], "hooks": [], "errors": []}
+st = {"keys": {}, "sessions": {}, "events": {}, "made": 0, "checkout_calls": 0, "fetches": [], "mails": [], "hooks": [], "errors": [], "requests": []}
+T0 = time.time()
 
 def err(kind, msg, status, code=None):
     e = {"type": kind, "message": msg}
@@ -74,6 +75,7 @@ class H(BaseHTTPRequestHandler):
         self.answer(404, {})
     def do_POST(self):
         n = int(self.headers.get("content-length", 0)); body = self.rfile.read(n)
+        with lock: st["requests"].append("%.2f POST %s" % (time.time() - T0, self.path))
         if self.path == "/v1/checkout/sessions":
             bad = self.stripe_ok()
             if bad: return self.answer(*bad)

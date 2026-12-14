@@ -1,0 +1,29 @@
+; load: lib/bytes.pure lib/table.pure lib/json.pure framework/http.pure
+; The JSON endpoint of the Pure-vs-Rails comparison (docs/vs-ruby.md): GET /users/ID reads one row of a typed
+; table and answers it as JSON; bench/vsruby/rails is the same endpoint in Rails 8 over SQLite.
+;   pure serve lib/bytes.pure lib/table.pure lib/json.pure framework/http.pure bench/vsruby/app.pure main \
+;     --frame http.framer --trap http.trap --port 8090 --db DIR
+; POST /seed/N loads users 1..N in one transaction; GET / is a constant hello world.
+(table user "u" (id int) (name bytes) (email bytes) (created int) (key id))
+
+(def user-json ((u user)) bytes
+  (json.bytes (json.obj (json.f+ (json.f+ (json.f "id" (json.int (. user id u))) (json.f "name" (json.str (. user name u))))
+    (json.f+ (json.f "email" (json.str (. user email u))) (json.f "created" (json.int (. user created u))))))))
+(def name-of (i) bytes (bytes.concat "user" (bytes.format-int i)))
+(def seed-one ((d db) i) db
+  (case user.saved (user.save d (new user i (name-of i) (bytes.concat (name-of i) "@example.com") (+ 1700000000 i))) (ok (d2) d2) (taken (x) d)))
+(def seed ((d db) n) db (for i 1 (+ n 1) dd d (seed-one dd i)))
+(def show ((d db) id) http.tx
+  (if (user.has d id) (new http.tx d (http.json 200 (user-json (user.get d id)))) (new http.tx d (http.json 404 "{\"error\":\"not found\"}"))))
+(def handle ((d db) (r http.request)) http.tx
+  (let p (. http.request path r) (let s1 (bytes.split-nth p 47 1) (let id (bytes.parse-int (bytes.split-nth p 47 2))
+    (if (bytes.eq p "/") (new http.tx d (http.respond 200 "Hello, world!"))
+    (if (bytes.eq s1 "users") (show d id)
+    (if (bytes.eq s1 "seed") (new http.tx (seed d id) (http.respond 200 "ok\n"))
+      (new http.tx d (http.respond 404 "")))))))))
+(def main ((d db) (x http.in)) http.dbout (http.send-tx (handle d (http.parse x))))
+
+(def world () db (seed (db-empty) 3))
+(test vsruby-user (let t (handle (world) (http.parse (http.input "GET /users/2 HTTP/1.1\r\n\r\n")))
+  (bytes.eq (. http.response body (. http.tx res t)) "{\"id\":2,\"name\":\"user2\",\"email\":\"user2@example.com\",\"created\":1700000002}")))
+(test vsruby-missing (== (. http.response status (. http.tx res (handle (world) (http.parse (http.input "GET /users/9 HTTP/1.1\r\n\r\n"))))) 404))

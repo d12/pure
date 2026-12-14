@@ -17,6 +17,8 @@ The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables
 - `(key f...)`: one to five `int` fields. A single key is an id; several make a composite key (a join table such as `(follows (from int) (to int) (key from to))`).
 - `(unique IX f...)` and `(index IX f...)`: up to 16 indexes of up to 4 fields each. A non-unique index is how has-many works: the posts of an author are the range of one `author` value.
 - `(check NAME RULE)`: up to 32 validations, enforced by every save (below).
+- `(rollup NAME (by f...) (sum g...) (order count|g))`: a row count and `int` sums per group of rows, kept in step by `save` and `del`, optionally ranked (Rollups, below).
+- `(search IX s... f...)`: a text search index: `int` scope fields, then the `bytes` fields searched; ranked substring search, every-word search and trigram similarity, kept in step by `save` and `del` (`docs/search.md`). Load `lib/search.pure` and what it loads.
 
 Fields are `int` or `bytes`; nested records, sums and arrays are not stored (encode them as bytes, or use another table).
 
@@ -115,6 +117,38 @@ ActiveRecord's validations are declared on the model, run on `save`, and fill `e
 **Guarantees.** `T.save-checks` (generated) proves that a save answering `ok` was given a row passing every check, for every database. With `T.codec-F` (the stored row decodes to the row saved) and `T.save-stays-inside` (nothing else writes the table's keys), every row written through `save` passes. Rows can still arrive another way: a migration (which saves through B's `save`, so a row its function maps to an invalid one refuses the whole migration, naming the row and the check), a raw `db-put`, a backup import, or a `fn-db` check whose other table changed later (a deleted user under a post that checked its author). `T.valid` checks every stored row against every check, so `pure migrate --check` (and the feed's `app-tables-valid`) finds all of them. Checks do not change the layout: adding one needs no migration, and `pure migrate --check` reports the rows that the new rule rejects.
 
 Loops in a check (`present`, `chars`, any loop in a `fn`) are abstracted per occurrence by the prover, so `T.save-checks` for such a table is claimed `bounded-` (every field up to 8 bytes); `len` and `range` alone give the full claim.
+
+## Rollups
+
+Crux's leaderboards, analytics and counter caches are SQL `GROUP BY`s and `counter_cache` columns. A rollup is the table keeping that aggregate itself, in the same database value as the rows, so it can never disagree with them:
+
+```
+(table send "s" (id int) (gym int) (user int) (climb int) (day int) (points int) (key id)
+  (rollup per-climb (by climb))                              ; counter cache: sends of a climb
+  (rollup board (by gym user) (sum points) (order count))    ; leaderboard per gym, most sends first, ties by user id
+  (rollup daily (by gym day user))                           ; what a window of days sums
+  (rollup per-day (by gym day) (sum points)))                ; analytics: sends and points per day
+```
+
+`(by f...)`: one to four `int` fields, the group. `(sum g...)`: up to eight `int` fields summed per group (the row count is always kept). `(order count)` or `(order g)`: the groups sharing all but the last `by` field are also kept sorted by that aggregate, largest first, ties by the last `by` field ascending. Each rollup generates:
+
+| Definition | Meaning |
+|---|---|
+| `T.R` (record: `key`, `count`, each sum) | one group; `key` is its last `by` value |
+| `(T.R.get d by...)` | the group (count 0 if no row is in it) |
+| `(T.R.range d prefix... lo hi)`, `(T.R.total d prefix... lo hi)` | the groups whose last `by` value is in `[lo, hi)`, in order (days of a chart), and their totals (`key` = number of groups) |
+| `(T.R.groups d prefix...)` | how many groups have rows |
+| with order: `(T.R.top d prefix... limit)`, `(T.R.place d by...)` | the leaderboard's first `limit` groups; a group's place (1 = first, 0 if it has no rows), in O(log n) |
+
+Keys, inside the table's index range: `P \1 x \0 by...` → `be64 count, be64 sums...` (a group with no rows has no key, so `groups` and `range` see only live groups), and with an order `P \1 x \1 prefix desc(value) last` → `""`, where `desc(v)` is the key encoding of `~v`, so larger values sort first without overflow at `MIN`. `save` takes the old row's contribution out of its group and adds the new row's, moving the order entry; `del` takes it out. These writes are a handful of puts per rollup (`lib/table.pure`, `table.roll`).
+
+**Rolling windows.** Crux's boards cover the last 7, 30 or 365 days. A window is not a group, so the app sums one: `(rollup daily (by gym day user))` has one group per (day, user) with sends, and `examples/rollup.pure`'s `window` reads the days of the window with `per-day.range`, the users of each day with `daily.range`, and each user's total with `daily.get`. The work is proportional to the (day, user) pairs in the window, not to the sends. All-time and calendar-period boards (`(by gym month user)`) need no app code: `top` and `place` answer them directly.
+
+**Guarantees.** `T.valid` rebuilds every rollup from the rows into an empty database and compares the two key ranges entry by entry, so a stray or stale group is found (`rollup-detects-drift` deletes one group key and checks that `T.valid` fails). The rollup upkeep is seen by proofs as an opaque database (`table-roll-opaque`, a summary with post `1`); `save` writes it before the row, its unique entries and the id sequence, so `T.save-has`, `T.save-finds-IX`, `T.del-removes`, the codec and check claims still prove; `T.save-stays-inside` and `T.del-stays-inside` are not generated for tables with a rollup or a search index.
+
+**Cost.** Sandbox Xeon, `pure run`, one arena transaction, 100,000 sends over 50 gyms and 5,000 users: saving a row with three rollups (counter, ordered board, daily) takes 20.8 µs against 4.0 µs for the same table without them (about 5.5 µs per rollup, mostly the order entry's delete and put); `top 10` plus one user's `place` takes 6.8 µs.
+
+**Not covered.** `COUNT DISTINCT` (Crux counts a climber's repeat sends of a climb once): keep a table keyed by the distinct pair and roll that up. Minimum and maximum are not maintainable by adding and subtracting; use an ordered index. Aggregates over fields of other tables (a setter's likes, through the climb) need the value copied onto the row, or a job.
 
 ## Migrations
 

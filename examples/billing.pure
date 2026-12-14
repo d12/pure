@@ -73,6 +73,11 @@
 (def unsubscribe-tx ((d db) (r http.request)) http.tx
   (let e (http.query r "e") (if (not (email.unsubscribe-ok e (http.query r "t"))) (new http.tx d (http.text 400 "This link is not valid.\n"))
     (new http.tx (db-put d (email.sup-key "broadcast" e) "unsubscribed") (http.text 200 "You are unsubscribed.\n")))))
+(rec acc (k bytes) (out bytes))
+(def notes ((d db)) bytes ; GET /jobs: queued and dead jobs, then the reason each failed job gave (at most 100)
+  (bytes.concat (bytes.cat3 "queued " (bytes.format-int (jobs.queued d)) (bytes.cat3 "\ndead " (bytes.format-int (jobs.dead d)) "\n"))
+    (. acc out (for i 0 100 st (new acc "r/" "") (let k (db-next d (. acc k st) "") (if (not (bytes.starts-with k "r/")) st
+      (new acc k (bytes.concat (. acc out st) (bytes.concat (db-get d k "") "\n")))))))))
 (def handle ((d db) (r http.request) (c config)) http.tx
   (let m (. http.request method r) (let p (. http.request path r) (let id (path-id p)
     (if (bytes.eq m "POST")
@@ -82,7 +87,7 @@
       (if (and (bytes.eq (seg p 3) "checkout") (db-has d (gk "g/" id))) (new http.tx (enqueue d (. http.request now r) (make job checkout id)) (http.text 202 "queued\n"))
         (new http.tx d (http.text 404 "no route\n"))))))
       (if (and (bytes.eq (seg p 1) "gyms") (db-has d (gk "g/" id))) (new http.tx d (http.text 200 (show d id)))
-        (if (bytes.eq p "/unsubscribe") (unsubscribe-tx d r) (new http.tx d (http.text 404 "no route\n")))))))))
+        (if (bytes.eq p "/unsubscribe") (unsubscribe-tx d r) (if (bytes.eq p "/jobs") (new http.tx d (http.text 200 (notes d))) (new http.tx d (http.text 404 "no route\n"))))))))))
 (def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
 
 ; ---- applying an event, once.  Its subscription state comes from Stripe's copy of the event, fetched by id.
@@ -199,6 +204,8 @@
 (test billing-event-replayed-once (let d (feed (queued-ev (subscribed) "evt_s1") (ev-sub "evt_s1" "customer.subscription.created" "trialing"))
   (== (jobs.queued d) 1))) ; still the one mail: the replay was a no-op
 (test billing-cancel (bytes.eq (show (feed (queued-ev (subscribed) "evt_s2") (ev-sub "evt_s2" "customer.subscription.deleted" "canceled")) 1) "plan canceled\ncheckout \n"))
+(test billing-jobs-listing (bytes.eq (. http.response body (. http.tx res (handle (note (world) (new jobs.job 7 0 0 1 0 "") "Stripe could not be reached") (rq "GET" "/jobs" "" "" 0) (cfg))))
+  "queued 0\ndead 0\nStripe could not be reached\n"))
 (test billing-unsubscribe (let u (email.unsubscribe-url "/unsubscribe" "ada@example.com")
   (let d (. http.tx db (handle (world) (new http.request "GET" "/unsubscribe" (bytes.slice u 13 (len u)) "" "" 0 "" "") (cfg))) (email.suppressed d "broadcast" "ada@example.com"))))
 (test billing-postmark-auth (and (== (. http.response status (. http.tx res (handle (world) (rq "POST" "/postmark/webhook" "authorization: Basic eDphLWxvbmctd2ViaG9vay1wYXNzd29yZA==\r\n" "{\"RecordType\":\"Open\"}" 0) (cfg)))) 200)
