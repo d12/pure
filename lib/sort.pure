@@ -14,7 +14,7 @@
              (let st (shl 1 (- q t)) (if (and (<= (+ lo st) (min kk m)) (sort.le-int p keys (+ s (- (+ lo st) 1)) (+ (+ s m) (- kk (+ lo st))))) (+ lo st) lo)))
       (let y (- kk x)
         (if (and (< x m) (or (>= y nb) (sort.le-int p keys (+ s x) (+ (+ s m) y)))) (get p (+ s x) 0) (get p (+ (+ s m) y) 0))))))))))
-(def sort.order-ints ((keys (arr int))) (arr int) ; the stable permutation sorting keys ascending
+(def sort.order-ints-ref ((keys (arr int))) (arr int) ; the specification of order-ints, in Pure
   (for q 0 33 p (arr (len keys) i i) (if (< (shl 1 q) (len p)) (arr (len p) k (sort.at-int p keys q k)) p)))
 (def sort.order-ints-desc ((keys (arr int))) (arr int) ; descending, still stable (bitwise not reverses the order without overflow)
   (sort.order-ints (arr (len keys) i (bxor (get keys i 0) -1))))
@@ -26,8 +26,13 @@
              (let st (shl 1 (- q t)) (if (and (<= (+ lo st) (min kk m)) (sort.le-bytes p keys (+ s (- (+ lo st) 1)) (+ (+ s m) (- kk (+ lo st))))) (+ lo st) lo)))
       (let y (- kk x)
         (if (and (< x m) (or (>= y nb) (sort.le-bytes p keys (+ s x) (+ (+ s m) y)))) (get p (+ s x) 0) (get p (+ (+ s m) y) 0))))))))))
-(def sort.order-bytes ((keys (arr bytes))) (arr int) ; the stable permutation sorting keys bytewise ascending
+(def sort.order-bytes-ref ((keys (arr bytes))) (arr int) ; the specification of order-bytes, in Pure
   (for q 0 33 p (arr (len keys) i i) (if (< (shl 1 q) (len p)) (arr (len p) k (sort.at-bytes p keys q k)) p)))
+
+; The primitives order-ints and order-bytes compute the same permutations natively (a radix sort and a merge sort in C,
+; src/db.c): the tests below check them against the merge sorts above.  In proofs they are uninterpreted functions.
+(def sort.order-ints ((keys (arr int))) (arr int) (order-ints keys))   ; the stable permutation sorting keys ascending
+(def sort.order-bytes ((keys (arr bytes))) (arr int) (order-bytes keys)) ; the stable permutation sorting keys bytewise ascending
 
 ; Applying a permutation, and the common cases.
 (def sort.permute-ints ((a (arr int)) (p (arr int))) (arr int) (arr (len p) i (get a (get p i 0) 0)))
@@ -69,5 +74,11 @@
   (let i (sort.lower-int a 500) (and (>= (get a i 0) 500) (or (== i 0) (< (get a (- i 1) 0) 500))))))))
 (test sort-has (let s (sort.bytes (sort.words)) (and (sort.has-bytes s "fig") (and (not (sort.has-bytes s "fi")) (sort.has-bytes s "")))))
 (test sort-unique (and (== (len (sort.unique-bytes (sort.words))) 6) (== (len (sort.unique-ints (arr 10 i (% i 4)))) 4)))
+(def sort.same ((a (arr int)) (b (arr int))) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (get a i 0) (get b i 0)))))))
+(test sort-native-agrees (== 0 (for n 0 60 bad 0 (bor bad (let k (arr n i (- (% (* (+ i n) 2654435761) 7) 3))
+  (not (and (sort.same (sort.order-ints k) (sort.order-ints-ref k))
+    (let kb (arr n i (bytes.slice "abcabd" 0 (% (get k i 0) 7))) (sort.same (sort.order-bytes kb) (sort.order-bytes-ref kb))))))))))
+(test sort-native-extremes (let k (arr 5 i (if (== i 0) 9223372036854775807 (if (== i 1) -9223372036854775808 (if (== i 2) 0 (if (== i 3) -1 1)))))
+  (sort.same (sort.order-ints k) (sort.order-ints-ref k))))
 (test sort-big (let a (sort.ints (sort.lcg 20000 1)) (and (sort.ints-ok a) (== (len a) 20000))))
 (prove sort-lower-in-range ((a (arr int)) x) (let i (sort.lower-int a x) (and (>= i 0) (<= i (len a)))))
