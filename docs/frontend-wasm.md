@@ -53,6 +53,18 @@ Stage 5, Crux screens, has started with the gym's climbs list (`apps/crux/wasm/`
 
 - **Accessibility checks.** `view.a11y` (the first problem) and `view.problems` (all, one per line) check a view tree. They catch a button or link with no accessible name, an image with no alt text, and a field with no label. They also catch a duplicate id, and an `aria-describedby`, `aria-labelledby` or `<label for>` that names a missing id. An element with an event that a keyboard cannot reach is caught too: a clickable `div` should be a button or a link. So are a link with an event but no `href`, a positive `tabindex`, a second `h1` on a screen, and a heading that skips a level. The todo, sign-up and notes examples have a test that their screens have no problems. The checks are tests, not claims: they loop over the whole tree, which the prover cannot follow after an update step (see the rendered-page row above).
 
+- **Bundle size.** `pure wasm ... --sizes` prints where a module's code bytes go: totals per name prefix, then the 20 largest functions. `--gzip` writes `OUT.gz` beside the module with the in-tree deflate: 11,139 bytes for the sign-up module, where zlib -9 gives 11,126. `framework/assets.pure` then serves it to any browser that accepts gzip, and `tests/nav-browser.cjs` checks that the module arrives with `content-encoding: gzip`. Without `--gzip`, a stale `OUT.gz` is removed, because assets would keep serving the old module. The view tree had made modules bigger, mostly by copying `view.node` records (11 fields) in every setter. Two fixes:
+  - The Wasm back end now compiles a `(with R r ...)` that keeps 3 or more fields as one `memory.copy` of the block plus stores of the replaced fields, instead of a load and a store per field. It is checked by `wasm-check` on the view, form, todo, sign-up and notes files (0 differ). `tools/wasmfuzz.py`'s record now has 4 fields, so the fuzzer reaches this path: 3,200 tests agree, and a mutation that drops one replaced field is caught.
+  - `framework/view.pure` builds the empty node in one function (`view.z`) instead of inline at 18 places.
+
+  | Module | Before (raw / gz) | After (raw / gz) |
+  |---|---|---|
+  | todo (`examples/ui.pure`) | 25,571 / 9,175 | 23,742 / 8,633 |
+  | sign-up (`examples/signup.pure`) | 31,562 / 11,799 | 27,829 / 10,487 |
+  | notes (`examples/screens.pure`) | 28,897 / 10,486 | 25,909 / 9,401 |
+
+  The todo module was 6.9 KB gzipped before the view tree. The tree, with its accessibility attributes, costs about 1.7 KB of that. Preact's todo is 5.8 KB and React's 69.1 KB.
+
 The Crux port is paused. The next front-end work is the framework and proofs for UIs.
 
 ## The short answer
