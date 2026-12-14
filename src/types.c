@@ -67,6 +67,7 @@ static int tc_go(Node *e) {
             for (int i = 1; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->vfty[v][i - 1]) { char w[200]; snprintf(w, sizeof w, "field %s of variant %s.%s", sym_name[r->vfname[v][i - 1]], sym_name[r->sym], sym_name[r->vname[v]]); return tc_mis(w, r->vfty[v][i - 1], a); } }
             t = rec_of(e->a); break; }
     { Def *r = defs[e->a]; if (r->nv) { terr = "new takes a record; sums use make"; return -1; }
+        if (e->aux && (e->aux > r->nf || r->fname[e->aux - 1] != (int)e->v)) { terr = "a loop updates a field of this record in place by position, and the record's fields moved: reload the definitions that build it"; return -1; }
         for (int i = 0; i < r->nf; i++) if (sym_name[r->fname[i]][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "build it");
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { char w[200]; const char *rn = sym_name[r->sym]; size_t L = strlen(rn);
                 if (L > 5 && !strcmp(rn + L - 5, "%args")) snprintf(w, sizeof w, "argument %d (%s) of %.*s", i + 6, sym_name[r->fname[i]], (int)(L - 5), rn);

@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/list.pure
 ; Array updates: (set a i v) and (bset s i v) are copies with one element replaced, and a loop that owns its
 ; accumulator does them in place (docs/design.md, "Loops that own their accumulator").  Each fold below is O(n);
 ; with copying updates the sieve of 20M would never finish.
@@ -14,6 +15,11 @@
   (for i 1 (len xs) a xs
     (let x (get a i 0) (let p (while k 0 i p i (and (> p 0) (> (get a (- p 1) 0) x)) (- p 1))
       (set (for k 0 (- i p) b a (set b (- i k) (get b (- (- i k) 1) 0))) p x)))))
+(rec upd.buf (a (arr int)) (n int))
+(def upd.evens ((xs (arr int))) (arr int) ; the even values in one pass: the loop owns the array inside its (array, count) record
+  (let b (for i 0 (len xs) acc (new upd.buf (arr (len xs) j 0) 0)
+           (let x (get xs i 0) (if (== (% x 2) 0) (new upd.buf (set (. upd.buf a acc) (. upd.buf n acc) x) (+ (. upd.buf n acc) 1)) acc)))
+    (list.take<int> (. upd.buf a b) (. upd.buf n b))))
 (def upd.primes-20m () int (upd.count-primes 20000000))
 (def upd.sort-20k () int (let a (upd.insertion-sort (arr 20000 i (% (* i 7919) 20011))) (get a 19999 0)))
 
@@ -23,6 +29,7 @@
 (test upd-primes (and (== (upd.count-primes 100) 25) (== (upd.count-primes 1000000) 78498)))
 (test upd-keeps-input (let xs (arr 3 i (- 3 i)) (let ys (upd.insertion-sort xs) (and (== (get xs 0 0) 3) (== (get ys 0 0) 1)))))
 (test upd-sorts (let a (upd.insertion-sort (arr 500 i (% (* i 37) 101))) (for i 1 500 ok 1 (and ok (<= (get a (- i 1) 0) (get a i 0))))))
+(test upd-evens (let e (upd.evens (arr 10 i (- 9 i))) (and (== (len e) 5) (and (== (get e 0 0) 8) (== (get e 4 0) 0)))))
 (test upd-out-of-range (let a (set (arr 2 i 7) 2 1) (and (== (len a) 2) (== (get a 1 0) 7))))
 (prove set-len ((xs (arr int)) i v) (== (len (set xs i v)) (len xs)))
 (prove set-reads-back ((xs (arr int)) i v) (if (and (>= i 0) (< i (len xs))) (== (get (set xs i v) i 0) v) 1))
