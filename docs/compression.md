@@ -28,9 +28,14 @@ Every reader returns `zip.got`: `(ok (data bytes) (end int))`, `(corrupt)`, `(to
 | `zip.zlib s level`, `zip.unzlib s max` | zlib streams (PNG, PDF, HTTP `deflate`). The Adler-32 is checked, and a preset dictionary is reported as corrupt. |
 | `zip.entries s`, `zip.find es name`, `zip.read s e max` | Reading a ZIP archive. Entries come in central directory order. An archive whose directory does not add up gives no entries. `zip.read` handles stored and deflated entries and checks the CRC-32. |
 | `zip.archive names files level` | Writes a ZIP archive. Each file is deflated when that saves space and stored otherwise. Names are flagged UTF-8, and every time is 1980-01-01, so the same input gives the same archive. |
+| `zip.add name data level at`, `zip.next-at p`, `zip.central es start` | Writes an archive in pieces, so it never has to be one value. `zip.add` gives a `zip.piece`: the bytes of one file (local header and data) whose header sits at offset `at`, and its `zip.entry`. A program writes each piece's `out` as soon as it is made, keeps only the entries, and ends with `zip.central`, the central directory and end records for those entries with the directory at `start`. The pieces and directory concatenated are exactly `zip.archive`'s bytes. |
 | `zip.crc32`, `zip.adler32` | The checksums. |
 
-Limits: no ZIP64 (archives under 4 GiB with at most 65,535 entries), no encryption, and only the stored and deflate methods. Archives are built and read whole, as values, so no streaming yet. gzip reading takes only the first member.
+ZIP64 is read and written. The writer adds a ZIP64 extra field to an entry whose size or offset passes 4 GiB, and ZIP64 end records (with their locator) when there are 65,535 or more entries or the directory starts or ends past 4 GiB; otherwise the archive is plain ZIP, as before. The reader takes the count and directory offset from the ZIP64 records when the end record says so, and the 64-bit sizes and offsets from each entry's extra field.
+
+Checked with Python's `zipfile`: a 70,000-entry archive written by Pure reads back whole (`testzip` clean); a central directory written for entries at offsets past 4 GiB with a 5 GB entry, placed at 9.4 GB in a sparse file, gives Python the right sizes, offsets and CRCs; and an archive Python wrote with `force_zip64=True` is a test in `lib/zip.pure`.
+
+Limits: no encryption, and only the stored and deflate methods. A file's data is still one value in memory (pieces stream across files, not within one), and reading takes the archive as one value. gzip reading takes only the first member.
 
 ## examples/ziptool.pure
 
