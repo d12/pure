@@ -203,6 +203,24 @@ pure migrate FILES --db DIR --check    # report what would run and T.valid every
 
 Measured on the sandbox: the three-row example migrates and validates in under 0.1 ms; `pure migrate` adds the program's compile time (about 2 ms for the feed app).
 
+### Batched migrations
+
+A migration runs in one arena and commits once, which bounds it to about a million rows written and holds the whole copy in memory. `(batch N)` as a migration's last clause makes `pure migrate` run it in steps instead:
+
+```
+(table user-v1 "u" (id int) (name bytes) (email bytes) (key id))
+(table user "U" (id int) (name bytes) (email bytes) (handle bytes) (key id) (unique by-email email))
+(migration users-v2 (from user-v1) (to user) (via user-1-2) (batch 5000))
+```
+
+1. **Copy.** Rows of A go through F into B, N rows per durable transaction, a cursor kept under A's prefix (`M.next d n`, `M.cursor`, `M.left`). A is not touched and stays stamped, so the old program still reads it; B's rows go under B's own prefix, which is why `(batch N)` needs A and B under different prefixes. The copy assumes A does not change meanwhile: stop the writers first, as for any migration.
+2. **Check and switch.** `B.valid` runs over the copy, then one small transaction (`M.switch`) carries the id sequence over, stamps B, and removes A's stamp and the cursor. From here the new program runs.
+3. **Sweep.** A's old keys are deleted N at a time (`M.sweep-from`), unless a live table has taken A's prefix back.
+
+A refusal (a unique clash or a failed check on some row, or `B.valid` failing) sweeps B's partial copy away (`M.sweep-to`, `M.forget`), so the database is as it was before the migration and the message names the row as before. Every step keeps its state in the database, so a killed `pure migrate` resumes where it stopped ("resuming"). `pure migrate --check` reports a batched migration as "would run in batches" without running it. The migration function `(M d)` is unchanged: tests still run the one-shot version (`examples/batched.pure`).
+
+Measured on the sandbox Xeon, 400,000 rows (`pure load` from a COPY file, then a new table with a unique email index and a check): one-shot, 20.9 s and 9.2 GB peak memory; `(batch 5000)`, copied in 80 transactions in 2.7 s, `user.valid` 0.3 s, old keys swept in 0.6 s, 453 MB peak. A refusal on the last row unwound the copy and left `user-v1` valid; a migrate killed after 1.2 s resumed and finished.
+
 ## Codecs for sums: `(codec S)`
 
 Tables store records. Some stored values are sums: a queued job is one of the app's job kinds (`lib/jobs.pure`), a column may hold one of several shapes. `(codec S)`, after `(sum S ...)` whose variant fields are `int` or `bytes`, generates:
@@ -221,7 +239,7 @@ Claims (sandbox, Z3 fallback): a variant with at most one `bytes` field is prove
 
 ## Limits and next steps
 
-- **One transaction.** A migration runs in the per-call arena and commits once. Each put copies about five 1.2 KB tree nodes, so the 16 GB arena bounds a migration to roughly a million rows written (rows plus index entries). Next: batched migrations that commit every N rows, keyed by the last migrated key, with the old table readable until the switch.
+- **One transaction, unless batched.** A migration without `(batch N)` runs in the per-call arena and commits once; each put copies about five 1.2 KB tree nodes, so the 16 GB arena bounds it to roughly a million rows written. `(batch N)` lifts that (Batched migrations).
 - **Keys are ints.** A natural bytes key (a token, a slug) is a `unique` index next to an int id, as the feed's `token` (session) table does with `by-hash`. This costs one extra lookup.
 - **References are checked at save, not at every write.** `C.write` (what `unset-all` and migrations use) skips checks; `C.valid` finds a dangling reference. Cascades run in the deleting transaction, so deleting a parent with a million dependent rows is bounded by the arena like a migration.
 - **Validations report one rule.** `save` answers the first failing check; a form that wants every error at once calls each `T.ok.NAME`. Messages live in the app (a `case` over `T.rule`), not in the table, so there is no i18n of them yet.

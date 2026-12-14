@@ -8,13 +8,15 @@
 static Def *mg_fn(const char *t, const char *suffix) { char b[256]; snprintf(b, sizeof b, "%s%s", t, suffix); Def *d = defs[intern(b, strlen(b))]; if (!d || d->kind != D_FN || !d->code[0]) die("migrate: %s is missing (load lib/table.pure)", b); return d; }
 static i64 mg_call1(Def *d, i64 a) { return ((i64(*)(i64))d->code[0])(a); }
 /* 0: nothing to do; 1: the db changed (*out); -1: refused (message printed).  apply = 0 only stamps empty tables. */
-static int verify_all;
+static int verify_all, mg_skip_batched;
 static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
     if (!ntbls) return 0;
     i64 cur = root; int ran[256] = { 0 }, any = 0;
     for (int progress = 1; progress;) { progress = 0;
         for (int i = 0; i < nmigrs; i++) { Migr *m = &migrs[i]; if (ran[i]) continue; const char *a = sym_name[m->from], *b = sym_name[m->to];
             if (!mg_call1(mg_fn(a, ".stamped"), cur) || mg_call1(mg_fn(b, ".stamped"), cur)) continue;
+            if (m->batch && mg_skip_batched) { if (!apply) { fprintf(stderr, "migrate: %s (%s -> %s) is pending: run pure migrate FILES --db DIR\n", sym_name[m->sym], a, b); return -1; }
+                fprintf(stderr, "migrate: %s (%s -> %s) would run in batches of %ld (%lld rows)\n", sym_name[m->sym], a, b, m->batch, (long long)mg_call1(mg_fn(a, ".count"), cur)); ran[i] = 1; continue; }
             if (!apply) { fprintf(stderr, "migrate: %s (%s -> %s) is pending: run pure migrate FILES --db DIR\n", sym_name[m->sym], a, b); return -1; }
             double t0 = now(); i64 r = mg_call1(defs[m->sym], cur); i64 *w = (i64 *)r;
             if (w[1] == 2) { Table *B = table_named(m->to); int c = (int)w[2] - 1; fprintf(stderr, "migrate: %s refused: row %lld (from 0, in key order) of %s maps to a row of %s that fails check %s; nothing was committed\n", sym_name[m->sym], (long long)w[3], a, b, B && c >= 0 && c < B->nc ? sym_name[B->csym[c]] : "?"); return -1; }
@@ -32,6 +34,45 @@ static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
         if (!quiet) fprintf(stderr, "migrate: %s.valid (%lld rows) in %.1f ms\n", b, (long long)mg_call1(mg_fn(b, ".count"), cur), (now() - t0) * 1e3); }
     *out = cur; return any;
 }
+/* (migration ... (batch N)): copy N rows per durable transaction, A untouched and still stamped until one small switch
+ * transaction stamps B; a refusal (unique clash, failed check, B.valid) sweeps B's partial copy away, so A is as it was;
+ * after the switch A's keys are swept N at a time.  Each step is resumable: the cursor and stamps are in the database. */
+static i64 mg_call2(Def *d, i64 a, i64 b) { return ((i64(*)(i64, i64))d->code[0])(a, b); }
+static i64 mg_commit(DbSnap v, i64 nd) { if (nd != v.root) { u64 c = dbs_commit(v.root, nd); if (c) dbs_sync(c); } return nd; }
+static void mg_unwind(Migr *m) { const char *M = sym_name[m->sym]; Table *B = table_named(m->to);
+    for (;;) { dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 cur = v.root;
+        if (mg_call1(mg_fn(sym_name[B->sym], ".empty"), cur)) { mg_commit(v, mg_call1(mg_fn(M, ".forget"), cur)); dbs_unlock(); break; }
+        mg_commit(v, mg_call2(mg_fn(M, ".sweep-to"), cur, m->batch)); dbs_unlock(); }
+    fprintf(stderr, "migrate: %s: the rows copied so far were removed; %s is as it was\n", M, sym_name[m->from]);
+}
+static int batched_migrations(int quiet) {
+    for (int progress = 1; progress;) { progress = 0;
+        for (int i = 0; i < nmigrs; i++) { Migr *m = &migrs[i]; if (!m->batch) continue; const char *M = sym_name[m->sym], *a = sym_name[m->from], *b = sym_name[m->to];
+            dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); int as = mg_call1(mg_fn(a, ".stamped"), v.root), bs = mg_call1(mg_fn(b, ".stamped"), v.root);
+            long long rows = mg_call1(mg_fn(a, ".count"), v.root), from = rows - mg_call1(mg_fn(M, ".left"), v.root); dbs_unlock();
+            if (as && !bs) { double t0 = now(); long long nb = 0;
+                if (!quiet) fprintf(stderr, "migrate: %s (%s -> %s): %lld rows in batches of %ld%s\n", M, a, b, rows, m->batch, from ? " (resuming)" : "");
+                for (;;) { dbs_lock(); v = dbs_cur(); arena_reset();
+                    if (mg_call1(mg_fn(M, ".left"), v.root) <= 0) { dbs_unlock(); break; }
+                    i64 *w = (i64 *)mg_call2(mg_fn(M, ".next"), v.root, m->batch);
+                    if (w[1] != 0) { Table *B = table_named(m->to); int c = (int)w[2] - 1;
+                        if (w[1] == 2) fprintf(stderr, "migrate: %s refused: row %lld (from 0, in key order) of %s maps to a row of %s that fails check %s\n", M, (long long)w[3], a, b, B && c >= 0 && c < B->nc ? sym_name[B->csym[c]] : "?");
+                        else fprintf(stderr, "migrate: %s refused: row %lld (from 0, in key order) of %s clashes on unique index %d of %s\n", M, (long long)w[3], a, (int)w[2], b);
+                        dbs_unlock(); mg_unwind(m); return -1; }
+                    mg_commit(v, w[2]); dbs_unlock(); nb++; }
+                dbs_lock(); v = dbs_cur(); arena_reset(); double t1 = now();
+                if (!mg_call1(mg_fn(b, ".valid"), v.root)) { dbs_unlock(); fprintf(stderr, "migrate: table %s fails %s.valid after %s\n", b, b, M); mg_unwind(m); return -1; }
+                double t2 = now(); mg_commit(v, mg_call1(mg_fn(M, ".switch"), v.root)); dbs_unlock();
+                if (!quiet) fprintf(stderr, "migrate: %s: copied in %lld transactions in %.1f ms, %s.valid in %.1f ms, switched to %s\n", M, nb, (t1 - t0) * 1e3, b, (t2 - t1) * 1e3, b);
+                progress = 1; continue; }
+            /* after the switch: A's keys go, unless a live table took A's prefix back */
+            Table *A = table_named(m->from); int shared = 0; for (int t = 0; t < ntbls; t++) if (!tbls[t].retired && !strcmp(tbls[t].pre, A->pre)) shared = 1;
+            if (!as && bs && !shared) { long long ns = 0; double t0 = now();
+                for (;;) { dbs_lock(); v = dbs_cur(); arena_reset(); if (mg_call1(mg_fn(M, ".swept"), v.root)) { dbs_unlock(); break; }
+                    mg_commit(v, mg_call2(mg_fn(M, ".sweep-from"), v.root, m->batch)); dbs_unlock(); ns++; }
+                if (ns && !quiet) fprintf(stderr, "migrate: %s: %s's old keys removed in %lld transactions in %.1f ms\n", M, a, ns, (now() - t0) * 1e3); } } }
+    return 0;
+}
 /* run on the committed database under the commit lock; one durable transaction */
 static int tables_commit(int apply, int commit, int quiet) {
     dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 nd = 0; int r = tables_sync(v.root, apply, quiet, &nd);
@@ -41,7 +82,8 @@ static int tables_commit(int apply, int commit, int quiet) {
 }
 static int migrate_main(const char *dbdir, int check) {
     if (!dbdir) die("usage: pure migrate FILES --db DIR [--check]");
-    double tc; compile_all(0, &tc); dbstore_open(dbdir, 0, 1, 0, 0); verify_all = check;
+    double tc; compile_all(0, &tc); dbstore_open(dbdir, 0, 1, 0, 0); verify_all = check; mg_skip_batched = 1;
+    if (!check && batched_migrations(0) < 0) { fprintf(stderr, "migrate: nothing else was committed\n"); return 1; }
     int r = tables_commit(1, !check, 0);
     if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n");
     return r < 0;
