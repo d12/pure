@@ -292,7 +292,7 @@
 (prove storage-missing-denied ((d db) viewer id) (or (storage.exists d id) (not (storage.allowed (storage.decide d viewer id)))))
 ; an upload outcome recorded after the job lost its lease changes nothing
 (prove storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
-  (or (jobs.owned d j) (bytes.eq (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))
+  (or (jobs.owned d j) (bytes-same (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))
 ; a direct upload is readable by its owner as soon as it is recorded: the owner and the key are read back from the
 ; record just written (a summary, so callers such as the feed's direct-upload need not expand the record's encoding)
 (summary storage-direct-readable storage.direct-create ((d db) now (e bytes) (u storage.upload) size) m
