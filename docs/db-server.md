@@ -1,6 +1,6 @@
 # The database over the network: a primary, replicas and application servers
 
-Status: built (`src/dbnet.c`). Stage 1: `pure db serve` runs a database as a network server (the primary), `pure db replica` keeps a copy of it, and `pure serve ... --primary HOST:PORT` runs an application on its own local copy, committing through the primary; connections are authenticated with a shared key, and every worker keeps one connection to the primary. Stage 2: the primary can run conflicting transactions itself (`--app`), and workers pipeline the commits of a loop turn. Measurements and what is not built yet are at the end.
+Status: built (`src/dbnet.c`). Stage 1: `pure db serve` runs a database as a network server (the primary), `pure db replica` keeps a copy of it, and `pure serve ... --primary HOST:PORT` runs an application on its own local copy, committing through the primary; connections are authenticated with a shared key, and every worker keeps one connection to the primary. Stage 2: the primary can run conflicting transactions itself (`--app`), and workers pipeline the commits of a loop turn. Stage 4: TLS 1.3 on every connection, `pure migrate` and `pure db deploy` against a live primary, and clusters with synchronous replicas and automatic failover. Measurements and what is not built yet are at the end.
 
 Until now the database lived inside the application process: `pure serve --db DIR` workers share one durable B+tree in memory and on disk (`docs/db.md`). That keeps every guarantee but ties the application to one machine. Nat (2026-12-14) asked for a database server that works over a network, with connections, connection pooling and read replicas, in a way that keeps the project's goals. This document is the design and the state of the build.
 
@@ -25,9 +25,7 @@ Three properties carry the project, and a networked database must not cost any o
 - **The primary** (`pure db serve --db DIR`) is the one place commits are decided and made durable. It is the same store as a single-node database (`src/dbstore.c`: hash-chained TXN records, group commit, checkpoints, segments, compaction), run by one process with an event loop instead of by application workers.
 - **A copy** is also the same store. It changes only by replaying the primary's TXN records in order through the ordinary commit path, so it holds exactly the primary's versions, under the same commit numbers, with byte-identical TXN payloads. A copy checkpoints, cleans and compacts its own file on its own schedule.
 - **An application server** (`pure serve FILES ENTRY --db DIR --primary HOST:PORT`) keeps a copy in `DIR`. Its workers run handlers on the copy's newest version, exactly as they run on a single-node database: reads are local memory reads, with no round trip and no change to the handler, the language or the generated code. A separate follower process applies the primary's log to the copy.
-- **A replica** (`pure db deploy  FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE]
-pure migrate FILES --db DIR --primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N] [--check]
-pure db replica --db DIR --follow HOST:PORT`) is a copy with no application: it serves the log and copies onwards (fan-out, so the primary ships the log once per replica rather than once per application server), and it is a standby and a source for backups (`pure backup` reads its directory as it reads a primary's).
+- **A replica** (`pure db replica --db DIR --follow HOST:PORT`) is a copy with no application: it serves the log and copies onwards (fan-out, so the primary ships the log once per replica rather than once per application server), and it is a standby and a source for backups (`pure backup` reads its directory as it reads a primary's).
 
 Every reader holds a copy because that is the only way to keep property 3 without giving up property 1: a handler gets a whole version at memory speed. The cost is disk and memory on each application server (the copy is the database's size; at 1M users in `bench/db` that is 2.1 GB after import, read in place through the page cache), and a replication delay, which the read rules below hide.
 
@@ -106,17 +104,40 @@ Checked on the sandbox: an application server (2 workers) on a table `pet` under
 - **The language/framework divide.** `pure db` speaks its own frames and no HTTP; it lives in the core next to the store (`docs/architecture.md`).
 - **Operations.** A copy's directory is an ordinary database directory: `pure backup` works on it, and so does `pure db serve` (that is a manual failover, below).
 
+## A cluster: synchronous replicas and automatic failover
+
+`pure db serve --db DIR --cluster A,B,C --self B [--sync N] [--failover-ms MS]` runs one member of a cluster; every member gets the same list, and the members elect the primary among themselves (the others follow it as replicas). Application servers, replicas outside the cluster, `pure migrate` and `pure db deploy` name the whole list as `--primary A,B,C` (or `--follow A,B,C`): a client dials each member and takes the one that says it is the primary at the newest term.
+
+**Commits.** The primary answers a commit once it and `N` other members hold it on disk (default `N` = half the cluster, rounded down: 1 of 3, 2 of 5). Each member applies the records it receives, `fdatasync`s, and acknowledges its durable commit; the highest commit `N` members acknowledged is the *commit point*. It also bounds everything a reader can see: application servers' copies and replicas outside the cluster receive records only up to the commit point, and the read version (`SEQ`) is the commit point. So no client ever sees a commit that a failover could take back.
+
+**Elections.** The primary sends a heartbeat every 50 ms. A member that hears nothing for `--failover-ms` (default 2000) plus a random part of half that asks the others for a vote, first as a *pre-vote* that changes nothing (so a member cut off on its own cannot push terms up and disturb a healthy cluster), then for real at the next term. A member votes at most once per term (the vote is on disk, in `DIR/cluster`, before it is given), never while it still hears from a primary, and only for a candidate whose history is not older than its own: a higher last term, or the same last term and at least as many commits. The candidate becomes the primary with `cluster size - N` votes (at least a majority), writes an empty record that starts its term (the term and that commit go into the timeline every member keeps), and its commit point starts moving once that record is acknowledged. Because every electing set of members shares a member with every set that acknowledged a commit, and votes go only to histories that are not older, the new primary holds every commit any client was answered for.
+
+**The old primary.** A primary answers read versions only while it holds a lease: the send time of a heartbeat that `N` members acknowledged, plus 0.9 x `--failover-ms`. A member that acknowledged that heartbeat does not vote until `--failover-ms` after it received it, so no new primary is elected while the old one can still answer a read. A primary whose lease has lapsed for `--failover-ms` steps down by itself; one that learns of a newer term (a vote request, a member's subscription) steps down at once. Its unanswered commits are lost to their clients like any commit whose connection breaks (the request traps), and when it rejoins, a history the new primary does not share (records it wrote but nobody acknowledged) is moved aside and the copy is made afresh; a history it does share (the usual case: it stopped or crashed) is simply continued.
+
+**Members' connections** to each other (looking for the primary, asking for votes) are non-blocking connections in the same event loop (TLS included), so two members that dial each other at once never wait on each other.
+
+Checked on the sandbox (3 members on one machine, `--failover-ms 1000`, an application server with 2 workers, 4 connections of inserts for 9 s):
+
+- `kill -9` of the primary 3 s in: 18,496 inserts acknowledged, 1 failed (its outcome unknown), 18,497 rows stored; a second run 20,054 acknowledged and 20,054 stored. The killed member, restarted, followed the new primary at term 2 without copying.
+- `SIGSTOP` of the primary for 3 s (a primary cut off, then back): the others elected a new one; the old one, resumed, stepped down ("no lease from the members") and followed at term 2. 15,994 acknowledged, 15,995 stored.
+- Writes come back 1.24, 1.44 and 1.26 s after a `kill -9` of the primary (three runs: one write a time, until one succeeds).
+- The same with TLS on every connection (members and application server).
+- Cost against a single primary (examples/db.pure, 4 workers, two interleaved pairs, req/s): write-1 3.7k vs 2.4k (p50 236 vs 379 µs: a second `fdatasync` and a hop), write-16 5.3k vs 3.1k, read-16 79-108k vs 78-88k. Three database processes, the application server and the load share 4 vCPUs here. Records go to members only after the primary's own `fdatasync`; sending them first and syncing in parallel would take one sync off the path (Not yet).
+
 ## Commands
 
 ```
 pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...]
+pure db serve   --db DIR --cluster A,B,C --self B [--sync N] [--failover-ms MS] [--key FILE] [--tls-cert F --tls-key F --tls-ca F]
 pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE] [--tls-ca FILE] [--tls-cert FILE --tls-key FILE]
+pure db deploy  FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE]
+pure migrate FILES --db DIR --primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N] [--check]
 pure serve FILES ENTRY --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads] [--workers N] ...
 ```
 
 `--bind` defaults to `0.0.0.0` with a key and `127.0.0.1` without. The `PURE_DB_*` settings of `docs/db.md` apply to every store, primary or copy.
 
-**Manual failover.** Stop the primary, then run `pure db serve --db DIR` on a replica's directory. Commits the old primary acknowledged but had not shipped are lost (replication is asynchronous), and a copy that had received more than the new primary holds is refused as "ahead of this database" and must be moved aside to copy afresh.
+**Failover without a cluster.** Stop the primary, then run `pure db serve --db DIR` on a replica's directory. Commits the old primary acknowledged but had not shipped are lost (replication is asynchronous), and a copy that had received more than the new primary holds is refused as "ahead of this database" and must be moved aside to copy afresh.
 
 ## Wire protocol
 
@@ -135,6 +156,12 @@ Frames are a 24-byte header `[len u32][type u8][3 pad][a u64][b u64]` and `len` 
 | `REC` | server | commit | the TXN payload |
 | `BEHIND` | server | the server's commit | |
 | `SNAP` / `KV` / `SNAPEND` | copy / server | `SNAPEND`: commit, key count | ops; `SNAPEND`: the state sum |
+| `CODE` | `pure db deploy` | | `n`, then each file as `[len][bytes]` |
+| `HB` | cluster primary | commit point; b: term | heartbeat number |
+| `ACK` | cluster member | its durable commit; b: the last heartbeat number it saw | |
+| `VOTE` / `VOTED` | candidate / member | term asked; b: candidate's commit / `VOTED`: the member's term; b: granted | last term, candidate index, pre-vote flag |
+
+In a cluster, `OK`'s b is `term << 1 | 1` on the primary (`term << 1` on a member), `SUB`'s b is `term << 1 | 1` from a member, and the primary's `OK` to it carries its timeline.
 
 ## Measurements
 
@@ -176,7 +203,7 @@ Correctness runs (all on the sandbox): three application servers, one behind a r
 In order of value:
 
 1. **Pipelining without `--app`**, which needs a worker to rerun a conflicting message mid-turn and splice its answer.
-2. **Failover**: synchronous replicas (`--sync-replicas N`: answer a commit once N replicas hold it), promotion that fences the old primary, copies that roll back to the new primary's history instead of copying afresh.
+2. **Faster synchronous commits**: ship records to members before the primary's own `fdatasync` and sync in parallel; members that join or leave a running cluster (the list is fixed at start); a member that rolls back to the new primary's history instead of copying afresh.
 3. **Streaming copies.** A new copy is built in memory (the whole database) before it is written; a streaming bottom-up build would bound that.
 4. **One read version per server**, not per worker (a worker reuses a read version another worker asked for after its own turn began), which takes most of the second round trip out of a write turn under load; and a futex wait on macOS (it sleeps 20 µs there).
 5. **A like-for-like comparison** with Postgres behind an application tier, and on separate machines (primary, application servers, load generator), which the 4-vCPU sandbox cannot give.

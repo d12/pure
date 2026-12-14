@@ -300,7 +300,7 @@ static void dbs_publish_gen(i64 root, u64 seq, u64 gen) {
     __atomic_store_n(&dbs->pubv, v + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE);
     dbs->root = root; dbs->seq = seq; dbs->gen = gen; dbs->epoch = e + 1;
     __atomic_store_n(&dbs->pubv, v + 2, __ATOMIC_RELEASE);
-    if (db_ours((void *)old)) { while (dbs->pt - dbs->ph >= DBS_NPEND) { dbs_reclaim(); if (dbs->pt - dbs->ph >= DBS_NPEND) sched_yield(); }
+    if (old != root && db_ours((void *)old)) { while (dbs->pt - dbs->ph >= DBS_NPEND) { dbs_reclaim(); if (dbs->pt - dbs->ph >= DBS_NPEND) sched_yield(); }
         dbs->pend[dbs->pt % DBS_NPEND].epoch = e; dbs->pend[dbs->pt % DBS_NPEND].root = old; dbs->pt++; }
     dbs_reclaim();
 }
@@ -613,6 +613,13 @@ static u64 dbs_commit_ws(i64 start, i64 nd, DbWs *w) { /* start: current; nd: st
             if (dbs->verbose) fprintf(stderr, "pure db: the compaction child %lld died; starting over\n", (long long)dbs->c_pid); dbs->c_pid = 0; dbs->cstate = 0; }
         if (!dbs->cstate && dbs->drop_gen == dbs->gen && (dbs->used > dbs_compact_ratio * dbs->live + dbs_compact_min || dbs->end > (dbs->fsh && dbs_nsegs(dbs->fsh) << dbs->fsh < dbs_slotn ? dbs_nsegs(dbs->fsh) << dbs->fsh : dbs_slotn) / 2)) dbs_compact_start(); }
     return seq;
+}
+/* an empty TXN record: the database as it was under the next sequence number (a new primary's first record in a
+ * cluster, src/dbnet.c, so that acknowledging it acknowledges everything before it) */
+static u64 dbs_commit_mark(void) {
+    u64 seq = dbs->seq + 1;
+    if (dbs_file) { Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, 0); dbs->since += b->n; dbs->nsince++; }
+    dbs_publish(dbs->root, seq); dbs->commits++; __atomic_store_n(&dbs->written, seq, __ATOMIC_RELEASE); return seq;
 }
 /* a clean stop (SIGTERM, SIGINT): checkpoint what the log holds after the newest checkpoint, so the next start
  * replays nothing.  Under the commit lock, from the event loop (never from the handler: the lock may be held). */
