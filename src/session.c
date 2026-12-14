@@ -128,6 +128,13 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
         SX *x = readx(); double b = now(); t[T_PARSE] = b - a;
         const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
         if (!strcmp(xh, "migration") || !strcmp(xh, "codec") || !strcmp(xh, "cached")) { nrej++; printf("#%d (%s ...): rejected (not editable in a session yet: reload the program); store unchanged\n", ne, xh); continue; }
+        if (!strcmp(xh, "generic")) { /* a new template; instances are made when an edit names them (src/generic.c) */
+            SX *b = x->n == 3 ? x->kid[2] : NULL; int nm = b && b->k == 2 && b->n >= 2 && b->kid[1]->k == 1 ? b->kid[1]->sym : -1;
+            if (nm < 0 || gen_find(sym_name[nm], strlen(sym_name[nm]))) { nrej++; printf("#%d (generic ...): rejected (%s); store unchanged\n", ne, nm < 0 ? "(generic (T ...) FORM)" : "editing a generic is not supported in a session yet: reload the program"); continue; }
+            gen_register(x); printf("#%d generic %s: registered\n", ne, sym_name[nm]); continue; }
+        { int a0 = nall; const char *s0 = x->src; /* instances the edit names are loaded, compiled and linked first */
+            if (gen_pending(x, edits)) { rp = s0; x = readx(); xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : ""; }
+            for (int i = a0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) { code_for(d, 0); code_for(d, 1); slots[0][d->sym] = (u64)d->code[0]; slots[1][d->sym] = (u64)d->code[1]; } } }
         if (!strcmp(xh, "table")) { /* one edit of every definition the table expands to (docs/tables.md), all or none */
             Buf g = { 0 }; tb_editing = 1; tb_pending = -1; expand_form(x, &g); tb_editing = 0; int tsym = tbls[tb_pending].sym; /* g.p stays: defs point into it */
             const char *srp = rp, *srend = rend; rp = g.p; rend = g.p + g.n; int nd = 0, cap = 64, nested = 0; Def **ds = xmalloc(cap * sizeof(Def *));

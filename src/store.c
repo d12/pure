@@ -98,6 +98,8 @@ static void load_forms(const char *text, size_t n, const char *path) {
     const char *o_base = rl_base, *o_end = rl_end, *o_ptr = rl_ptr, *o_path = rl_path; int o_line = rl_line;
     if (path && !ld_depth) { rl_base = rl_ptr = text; rl_end = text + n; rl_line = 1; rl_path = path; } /* a table's expansion keeps its form's line (rl_fixed) */
     for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
+        if (gen_is(x)) { gen_register(x); continue; } /* a template: instances load when a form names them (src/generic.c) */
+        if (gen_pending(x, path)) { rp = s0; x = readx(); } /* instances loaded first; their reading dropped this form's tree */
         { Buf g = { 0 }; int a = nall; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
             if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
             const char *srp = rp, *srend = rend; int ofix = rl_fixed; if (!rl_fixed) rl_fixed = x->line; ld_depth++; load_forms(g.p, g.n, path); ld_depth--; rl_fixed = ofix; rp = srp; rend = srend;
