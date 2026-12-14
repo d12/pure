@@ -6,6 +6,8 @@
 ; Every function is total: a missing option or variable gives the caller's default.
 
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
+(rec sys.kid (id int) (out bytes) (err bytes) (done int) (code int) (timedout int)) ; a long-lived child (start -> kids): what it wrote since the last step; done once it ended
+(rec sys.feed (id int) (data bytes) (close int))            ; bytes for child id's stdin (feed); close: then end its stdin
 (rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
 (rec sys.got (path bytes) (ok int) (at int) (data bytes) (size int)) ; what it read: data starts at byte at (clamped to the file), size = the file's size
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
