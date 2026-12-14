@@ -23,7 +23,7 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 | 11 | ~~Postgres → Pure data import~~ **done** (`docs/import.md`) | `tools/railsschema.py` writes tables and row functions for all 189 tables; `pure load` saves COPY output through them, decrypting Lockbox columns; `T.valid` at the end | M |
 | 12 | Admin surfaces | ActiveAdmin (40 resources + custom dashboards), `bin/prod-admin` operations; staff-facing, not climber-facing | L |
 
-Already on Pure's Rails-parity list (`docs/dogfood.md`) and needed by Crux at scale: a **route table form** (Crux has 849 routes; `framework/route.pure` now matches them, see "Porting"), **derived JSON encoders** (about 200 Blueprint serializers, with generated TypeScript types; the port generates its shapes from those types, see "Porting"), **logging and error reporting** (Sentry), **rate limiting and CORS** (Rack::Attack, the public API). Those are ranked there; this document does not repeat their design.
+Already on Pure's Rails-parity list (`docs/dogfood.md`) and needed by Crux at scale: a **route table form** (Crux has 849 routes; `framework/route.pure` now matches them, see "Porting"), **derived JSON encoders** (about 200 Blueprint serializers, with generated TypeScript types; `tools/tsshapes.py` generates shapes from those types, see "Porting"), **logging and error reporting** (Sentry), **rate limiting and CORS** (Rack::Attack, the public API). Those are ranked there; this document does not repeat their design.
 
 Effort: **S** about one PR, **M** two or three, **L** many.
 
@@ -169,21 +169,22 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 
 Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS helpers, HMAC-MD5 for Patreon, an MMDB reader, a Turnstile contract, Cloudflare Images/Stream contracts, CORS helper.
 
-## Porting: what the port itself found
+## Porting: what a first port found
 
-The port has started (`apps/crux/`, 2026-12-14): Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens (gym search, gym, walls, climbs list, climb, send, follow). `apps/crux/ROUTES.md` tracks every route. Writing it found these gaps, smallest first:
+A first port (2026-12-14; kept out of this repository, see below) covered Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens. Writing it found these gaps, smallest first:
 
 | Gap | Status | Notes |
 |---|---|---|
 | Updating one field of a wide record (`users` has 62 columns, `SerializedClimb` 55 fields) meant restating every field | **done**: `(with R e (field v)...)` (`examples/with.pure`) | Desugars to `let` + `new` at load, like `(zero R)`; nothing new for types, codegen or proofs. |
 | A new row's NULLs and column defaults (`(zero users)` gives 0 where Postgres gives NULL, `false` where Crux's default is `true`) | **done**: `T.blank` from `tools/railsschema.py` | Column defaults from `db/schema.rb`, `pg.none` for nullable ints, `""` for strings. |
 | JSON in the front end's shapes (about 190 serializer types) | **done**: `tools/tsshapes.py` → `S.T`, `S.T.default`, `S.T.fields`, `S.T.json` | Nullable ints use `json.none`, nullable strings `""`; optional fields are left out when null. Replaces "derived JSON encoders" for Crux: the shapes come from the types the front end already compiles against. |
-| Matching 850 routes with `:params` and `*globs` | **done**: `framework/route.pure` | `route.get q "/api/climbs/:id"`, `route.seg`, `route.id`, `route.rest`. Routes are tried in `routes.rb` order; `apps/crux/routes.py` reads them back for the checklist. |
+| Matching 850 routes with `:params` and `*globs` | **done**: `framework/route.pure` | `route.get q "/api/climbs/:id"`, `route.seg`, `route.id`, `route.rest`. Routes are tried in `routes.rb` order. |
 | Six parameters per function | open (language) | Handlers take one context record (`cx`: db, request, viewer, config). Workable, but every helper that needs four values plus a page cursor and a limit hits it (`T.IX.before` over a three-field index is exactly six). Raising the limit is a codegen change (stack-passed arguments on both back ends). |
 | Numbers with fractions in JSON (ratings, image focus points, relative difficulty) | open (lib) | Pure has no floats, and `tsshapes` maps `number` to `int`. `lib/decimal.pure` (exact decimals) can hold them; the shapes need a per-field option to make such a field a decimal written as a JSON number. |
 | Counting distinct climbers at a gym (`numberOfClimbers`: users who sent there or visited) | open (app) | A table keyed by (gym, user), kept by the send and visit handlers, rolled up per gym (`docs/tables.md`, "Not covered"). |
-| Climb images drawn by Crux's renderer Worker | open (lib + app) | The URL carries SHA-256 of the drawing code's version, the photo and the render spec as canonical JSON (keys sorted), signed with HMAC; `lib/json.pure` has no canonical form yet. Until then the port gives Cloudflare Images URLs and the app draws climbs from `render_spec` itself. |
-| Running the real React build against the port | next | Build Crux's packs once (`bin/shakapacker`), serve them with `--files`, and drive the main flows in a browser (Playwright is in the sandbox). |
+| Climb images drawn by Crux's renderer Worker | open (lib + app) | The URL carries SHA-256 of the drawing code's version, the photo and the render spec as canonical JSON (keys sorted), signed with HMAC; `lib/json.pure` has no canonical form yet. |
+
+Crux itself and any port of it are not part of Pure and do not belong in this public repository (Nat, 2026-12-14). Only the generic pieces above (`with`, `T.blank`, `--clause`, `tools/tsshapes.py`, `framework/route.pure`, the `json.n*` helpers) stay here.
 
 ## What does not need to change
 
