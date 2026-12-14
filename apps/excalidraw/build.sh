@@ -5,8 +5,8 @@
 #                --push xv.push --db DB --files ui=DIR --port 8080
 set -e
 cd "$(dirname "$0")/../.."
-SERVER_FILES="$(head -1 apps/excalidraw/server.pure | sed 's/; load: //') apps/excalidraw/server.pure"
-if [ "$1" = "--files" ]; then echo "$SERVER_FILES"; exit 0; fi
+# server.pure is read only here: a build that does not serve it does not depend on it (tools/verify.py traces reads)
+if [ "$1" = "--files" ]; then echo "$(head -1 apps/excalidraw/server.pure | sed 's/; load: //') apps/excalidraw/server.pure"; exit 0; fi
 STATIC=0; if [ "$1" = "--static" ]; then STATIC=1; shift; fi # front end only (GitHub Pages): index.html, no server
 DIR=${1:-build/draw}
 mkdir -p "$DIR"
