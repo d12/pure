@@ -13,14 +13,17 @@ build/pure map FILE.pure NAME...        # NAME's source, every use (file:line + 
 build/pure map FILE.pure REC.FIELD      # every read (. REC FIELD e) and every (with REC e (FIELD v)) of one field
 build/pure map FILE.pure PREFIX.        # index lines of every name starting with PREFIX. (e.g. bytes. json. post.)
 build/pure map FILE.pure WORD           # a name that does not exist lists the names containing WORD
+build/pure map FILE.pure '"WORD'        # every string literal holding WORD in the app's files (key tables, action words, labels)
 ```
+
+An app's `NOTES.md` (beside its files; `pure map` prints the path) says how it is wired and the recipe for each common change: read it before planning.
 
 - The index covers only the files you name. The files their `; load:` lines pull in are loaded but not listed.
 - Forms that expand to many definitions, such as tables and migrations, are listed on one line with the names they generate.
 - For a record, `pure map` shows its `(new R ...)` sites. `new` is positional, so adding a field means editing every one of those sites.
 - For a sum, it shows its `case` and `make` sites.
 - "Reaches" is static: it means every transitive caller. So the tests listed are every test whose result an edit could change.
-- Data inside strings is invisible to `map`, for example key names in `"ctrl+z undo|..."` tables. Use `grep -n` for those.
+- To find data inside strings, such as key names in `"ctrl+z undo|..."` tables, use the `'"WORD'` form.
 
 Library names: `build/pure map lib/bytes.pure bytes.` lists the byte-string API, and `json.`, `html.` and `http.` work the same way. These calls are used most in the apps: `bytes.eq` `bytes.concat` `bytes.cat3` `bytes.format-int` `bytes.parse-int` `bytes.slice` `bytes.find` `bytes.contains` `bytes.split-nth` `bytes.split-count` `bytes.join` `bytes.starts-with` `bytes.trim`; `json.obj` `json.f` `json.f+` `json.str` `json.int` `json.bytes` `json.get-str` `json.get-int`; `html.el` `html.text` `html.attr` `html.attrs+` `html.cat` `html.join` `html.empty` `html.bytes`.
 
