@@ -760,6 +760,9 @@ static int prove_once(Def *p, char *cex, int cexcap) {
     bput(&b, "(assert (= ", 11); if (p->np) bput(&b, "(", 1); fname(&b, p); for (int i = 0; i < p->np; i++) bprintf(&b, " a%d", i); bprintf(&b, "%s %s))\n(check-sat)\n", p->np ? ")" : "", ZERO);
     const char *r = z3_check(b.p); free(b.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "claim %s: solver says %s\n", sym_name[p->sym], r);
+    /* an ill-formed query is an encoding bug, never an open question: retrying it with callees inlined only grows it
+     * (an ill-sorted presign took app-no-5xx past ten minutes into a crash) */
+    if (!strncmp(r, "(error", 6)) { fprintf(stderr, "claim %s: the encoding is ill-formed: %s\n", sym_name[p->sym], r); fputs("(pop)\n", z3in); fflush(z3in); return -3; }
     if (res == 0 && cex) get_cex(p, cex, cexcap);
     if (res == 0) { int m = run_cex(p), abs = p->smt_abs; if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "claim %s: the model on the machine %s\n", sym_name[p->sym], m > 0 ? "refutes it" : m == 0 ? "does not refute it" : "could not be rebuilt");
         if (m == 0) res = abs ? -2 : -3;       /* spurious: from the abstraction, or an encoding bug */
