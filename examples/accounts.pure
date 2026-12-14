@@ -1,6 +1,6 @@
-; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/mailer.pure lib/password.pure framework/auth.pure
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/mailer.pure lib/text.pure lib/password.pure lib/totp.pure framework/auth.pure framework/mfa.pure
 ; Accounts with passwords (docs/passwords.md): sign up with a confirmation mail, confirm, sign in with lockout,
-; forgot password, reset.  Each flow is a function of the database and the request's values, answering the
+; forgot password, reset, and a second factor (an authenticator app, or a recovery code; framework/mfa.pure).  Each flow is a function of the database and the request's values, answering the
 ; database to commit and the message to show; mails are queued in the same transaction (framework/mailer.pure).
 ; An HTTP app calls these from its routes, with a session cookie after acct.signin (framework/session.pure) and a
 ; per-IP limit in front of signin and forgot (pure serve --limit, framework/ops.pure).
@@ -10,7 +10,7 @@
 ; toward the same lockout as a wrong password.
 
 (table user "u" (id int) (email bytes) (pw bytes) (confirmed int) (key id) (unique by-email email))
-(sum acct.out (done (db db) (msg bytes)) (refused (msg bytes)))
+(sum acct.out (done (db db) (msg bytes)) (refused (msg bytes)) (second (db db) (token bytes))) ; second: ask for a code, posting token back
 (def acct.base () bytes "https://app.example")
 (def acct.policy () auth.policy (auth.policy-default))
 (def acct.cost () (password.cost)) ; examples' tests use a cheap cost: acct.cost-for
@@ -41,7 +41,19 @@
       (wrong (e left) (make acct.out done e "Wrong email or password.")) ; commit the count, answer 401
       (ok (e rehash)
         (if (not (. user confirmed u)) (make acct.out refused "Confirm your email first.")
-          (make acct.out done (if rehash (acct.saved (user.save e (new user (. user id u) email (password.hash-with pw entropy cost) 1)) e) e) "Signed in.")))))))
+          (let f (if rehash (acct.saved (user.save e (new user (. user id u) email (password.hash-with pw entropy cost) 1)) e) e)
+            (if (mfa.on f (. user id u)) (make acct.out second f (mfa.pending-token (. user id u) (. user pw (user.get f (. user id u))) now))
+              (make acct.out done f "Signed in.")))))))))
+; the code form: t is the pending token signin gave, code what the app shows or a recovery code
+(def acct.second ((d db) (t bytes) (code bytes) now) acct.out
+  (let u (user.get d (auth.token-uid t))
+    (case auth.found (mfa.check-pending t now (. user pw u))
+      (bad () (make acct.out refused "Sign in again."))
+      (expired (id) (make acct.out refused "Sign in again."))
+      (valid (w) (case mfa.verdict (mfa.check d (auth.uid w) code now (acct.policy))
+        (ok (e recovery) (make acct.out done e (if recovery "Signed in with a recovery code: make new ones." "Signed in.")))
+        (wrong (e left) (make acct.out done e "Wrong code."))
+        (locked (ms) (make acct.out refused "Too many attempts: try again later.")))))))
 (def acct.signin ((d db) (email bytes) (pw bytes) (entropy bytes) now) acct.out (acct.signin-with d email pw entropy now (acct.cost)))
 
 (def acct.forgot ((d db) (email bytes) now) acct.out
@@ -61,9 +73,10 @@
 
 ; ---- tests, at a cheap cost
 (def c () (password.cheap))
-(def out-db ((o acct.out)) db (case acct.out o (done (d m) d) (refused (m) (db-empty))))
-(def out-msg ((o acct.out)) bytes (case acct.out o (done (d m) m) (refused (m) m)))
-(def ok ((o acct.out)) (case acct.out o (done (d m) 1) (refused (m) 0)))
+(def out-db ((o acct.out)) db (case acct.out o (done (d m) d) (refused (m) (db-empty)) (second (d t) d)))
+(def out-msg ((o acct.out)) bytes (case acct.out o (done (d m) m) (refused (m) m) (second (d t) "second")))
+(def out-token ((o acct.out)) bytes (case acct.out o (done (d m) "") (refused (m) "") (second (d t) t)))
+(def ok ((o acct.out)) (case acct.out o (done (d m) 1) (refused (m) 0) (second (d t) 1)))
 (def mails ((d db)) (for i 0 10 n 0 (+ n (db-has d (jobs.qkey 1000 (+ i 1)))))) ; queued at now = 1000
 (def ada () db (out-db (acct.signup-with (db-empty) "ada@x" "correct horse" "e1" 1000 (c))))
 (def ada-pw () bytes (. user pw (user.by-email (ada) "ada@x")))
@@ -90,6 +103,21 @@
 (test accounts-reset-expired (not (ok (acct.reset-with (ada) (auth.reset-token 1 (ada-pw) 5000) "brand new pw" "e3" 905000 (c)))))
 (test accounts-reset-clears-lockout (let d (for i 0 10 e (confirmed) (out-db (signin e "nope" 3000)))
   (bytes.eq (out-msg (signin (out-db (acct.reset-with d (auth.reset-token 1 (ada-pw) 5000) "brand new pw" "e3" 6000 (c))) "brand new pw" 7000)) "Signed in.")))
+
+; two-factor: enrol (the secret shown as a QR code), confirm with a first code, then every sign-in asks for one
+(def two-fa () mfa.codes (let e (mfa.begin (confirmed) 1 "ent") (let s (. mfa.enrol secret e)
+  (mfa.recovery-new (case mfa.confirmed (mfa.confirm (. mfa.enrol db e) 1 (totp.code s 60000) 60000) (ok (d) d) (wrong () (db-empty))) 1 "rc"))))
+(def ada-secret () bytes (mfa.secret (. mfa.codes db (two-fa)) 1))
+(test accounts-2fa-asks (let o (signin (. mfa.codes db (two-fa)) "correct horse" 90000) (and (bytes.eq (out-msg o) "second") (== (len (out-token o)) 96))))
+(test accounts-2fa-code (let o (signin (. mfa.codes db (two-fa)) "correct horse" 90000)
+  (and (bytes.eq (out-msg (acct.second (out-db o) (out-token o) (totp.code (ada-secret) 90000) 95000)) "Signed in.")
+    (bytes.eq (out-msg (acct.second (out-db o) (out-token o) "123456" 95000)) "Wrong code."))))
+(test accounts-2fa-recovery (let o (signin (. mfa.codes db (two-fa)) "correct horse" 90000) (let c (get (. mfa.codes codes (two-fa)) 0 "")
+  (let r (acct.second (out-db o) (out-token o) c 95000)
+    (and (bytes.eq (out-msg r) "Signed in with a recovery code: make new ones.") (bytes.eq (out-msg (acct.second (out-db r) (out-token o) c 96000)) "Wrong code."))))))
+(test accounts-2fa-token-expires (let o (signin (. mfa.codes db (two-fa)) "correct horse" 90000)
+  (bytes.eq (out-msg (acct.second (out-db o) (out-token o) (totp.code (ada-secret) 400000) 400000)) "Sign in again.")))
+(test accounts-2fa-uri (bytes.starts-with (totp.uri "App" "ada@x" (ada-secret)) "otpauth://totp/App:ada%40x?secret="))
 
 ; ---- proofs
 (prove accounts-reset-needs-token ((d db) (t bytes) (pw bytes) (entropy bytes) now cost)
