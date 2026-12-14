@@ -86,7 +86,7 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   await page.click("button[data-ev=open]");
   check("press Mark as sent: the dialog, dated today", await page.locator("[role=dialog]").count() === 1 && /^\d{4}-\d{2}-\d{2}$/.test(await page.inputValue("input[name=date]")), await page.inputValue("input[name=date]"));
   await page.fill("input[name=tries]", "0"); await page.click("[role=dialog] button[type=submit]");
-  check("no attempts: refused, says why", await page.textContent("[role=alert]") === "How many attempts did it take?", await page.textContent("[role=alert]"));
+  check("no attempts: refused, says why", await page.textContent("[role=dialog] [role=alert]") === "How many attempts did it take?", await page.textContent("[role=dialog] [role=alert]"));
   await page.fill("input[name=tries]", "3"); await page.click("[role=dialog] button[type=submit]");
   await page.waitForFunction(() => !document.querySelector("[role=dialog]") && document.querySelectorAll(".cw-list li").length > 0, null, { timeout: 3000 });
   check("send logged: the dialog closes, it says so, Ada is in the sends", await page.locator(".cw-yours").count() === 1 && (await page.locator(".cw-card li strong").allTextContents()).includes("Ada"), await page.content());
@@ -94,6 +94,15 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   check("after a reload: still sent, Log repeat offered", await page.locator(".cw-yours").count() === 1 && await page.textContent("button[data-ev=open]") === "Log repeat", "");
   await page.click("button[data-ev=undo]"); await page.waitForFunction(() => !document.querySelector(".cw-yours"), null, { timeout: 3000 });
   check("press Undo last send: back to Mark as sent", await page.textContent("button[data-ev=open]") === "Mark as sent", await page.textContent("button[data-ev=open]"));
+  // comments: an empty one is refused; one with words is posted, shown, and still there after a reload
+  const said = async () => (await page.locator("section:has(h2:text-is('Comments')) li p").allTextContents());
+  await page.fill("textarea[name=body]", "   "); await page.click(".cw-compose button[type=submit]");
+  check("empty comment: refused, says why", await page.textContent(".cw-compose [role=alert]") === "Must specify a body or attachment.", await page.textContent(".cw-compose [role=alert]"));
+  await page.fill("textarea[name=body]", "Heel hook <the> arete & go"); await page.click(".cw-compose button[type=submit]");
+  await page.waitForFunction(() => [...document.querySelectorAll(".cw-list li p")].some(p => p.textContent.startsWith("Heel hook")), null, { timeout: 3000 });
+  check("post a comment: shown, the box cleared", (await said()).includes("Heel hook <the> arete & go") && await page.inputValue("textarea[name=body]") === "", await said());
+  await page.reload(); await page.waitForFunction(() => window.pure);
+  check("after a reload: the comment is still there", (await said()).includes("Heel hook <the> arete & go"), await said());
   if (process.env.SHOT2) { await page.click("button[data-ev=open]"); await page.screenshot({ path: process.env.SHOT2 }); }
   console.log(`page load to resumed: ${boot} ms; step + patch: ${t.toFixed(3)} ms per event (3 climbs, Chromium ${browser.version()})`);
   if (process.env.SHOT) { await page.goto(list); await page.waitForFunction(() => window.pure); await page.screenshot({ path: process.env.SHOT }); }
