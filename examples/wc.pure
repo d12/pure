@@ -11,7 +11,7 @@
 (def wc.pad ((s bytes) w) bytes (bytes.concat (bytes (max 0 (- w (len s))) i 32) s))
 (def wc.line ((c (arr int)) lines-only (name bytes)) bytes
   (bytes.join (arr 4 i (if (== i 3) (if (== (len name) 0) "\n" (bytes.cat3 " " name "\n"))
-    (if (and lines-only (> i 0)) "" (wc.pad (bytes.format-int (get c i 0)) (if (== i 0) 7 8)))))))
+    (if (and lines-only (> i 0)) "" (bytes.concat (if (== i 0) "" " ") (wc.pad (bytes.format-int (get c i 0)) 7)))))))
 (def wc.main ((x wc.in)) wc.out
   (let names (sys.positional (. wc.in args x) (arr 0 i "")) (let l (sys.flag (. wc.in args x) "-l")
     (if (== (len names) 0) (new wc.out (wc.line (wc.count (. wc.in stdin x)) l "") "" 0 0 (arr 0 i ""))

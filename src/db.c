@@ -297,7 +297,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_ENC, DB_DEC, DB_DECH, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -414,6 +414,21 @@ static const u8 *sig_key(i64 nm, const char *who, u8 *tk) {
     for (u8 c = 0;; c++) { Sha256 s; sha256_init(&s); sha256_up(&s, "pure test signing key ", 22); sha256_up(&s, ns, nn); sha256_up(&s, &c, 1); sha256_fin(&s, tk); if (p256_scalar_ok(tk)) return tk; }
 }
 static i64 bytes_new(const u8 *p, i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; memcpy((u8 *)r + 8, p, n); if (n & 7) memset((u8 *)r + 8 + n, 0, 8 - (n & 7)); return r; }
+/* (set a i v), (bset s i v): a copy with element i (byte i: v's low byte) replaced, or an unchanged copy when i is
+ * out of range.  The in-place forms and the copies are what a loop owning its accumulator compiles to (ast.c, own_loop):
+ * same meaning, O(1) a write.  In proofs both are a store under the range guard. */
+static i64 acopy_prim(i64 a) { i64 n = *(i64 *)a, r = ord_out(n); memcpy((i64 *)r + 1, (i64 *)a + 1, 8 * n); return r; }
+static i64 bcopy_prim(i64 s) { return bytes_new((u8 *)s + 8, *(i64 *)s); }
+static i64 seti_prim(i64 a, i64 i, i64 v) { if ((u64)i < (u64)*(i64 *)a) ((i64 *)a)[1 + i] = v; return a; }
+static i64 bseti_prim(i64 s, i64 i, i64 v) { if ((u64)i < (u64)*(i64 *)s) ((u8 *)s)[8 + i] = (u8)v; return s; }
+static i64 set_prim(i64 a, i64 i, i64 v) { return seti_prim(acopy_prim(a), i, v); }
+static i64 bset_prim(i64 s, i64 i, i64 v) { return bseti_prim(bcopy_prim(s), i, v); }
+static i64 sett_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SET); return set_prim(a, i, v); }
+static i64 bsett_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSET); return bset_prim(s, i, v); }
+static i64 setit_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SETI); return seti_prim(a, i, v); }
+static i64 bsetit_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSETI); return bseti_prim(s, i, v); }
+static i64 acopyt_prim(i64 a) { DB_MARK(DB_ACOPY); return acopy_prim(a); }
+static i64 bcopyt_prim(i64 s) { DB_MARK(DB_BCOPY); return bcopy_prim(s); }
 static i64 sign_prim(i64 nm, i64 m) { u8 tk[32], sig[64]; p256_sign(sig_key(nm, "sign", tk), (u8 *)m + 8, *(i64 *)m, sig); return bytes_new(sig, 64); }
 static i64 signt_prim(i64 nm, i64 m) { DB_MARK(DB_SIGN); return sign_prim(nm, m); }
 static i64 pubkey_prim(i64 nm) { u8 tk[32], pub[65]; p256_pub(sig_key(nm, "public-key", tk), pub); return bytes_new(pub, 65); }
@@ -555,6 +570,12 @@ static void db_init(void) {
         [DB_DECH] = { "decrypt-hkdf384", dech_prim, decht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_ORDI] = { "order-ints", ordi_prim, ordit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
         [DB_ORDB] = { "order-bytes", ordb_prim, ordbt_prim, 1, { T_INT }, T_INT },
+        [DB_SET] = { "set", set_prim, sett_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* (arr T) int T -> (arr T): types.c */
+        [DB_BSET] = { "bset", bset_prim, bsett_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
+        [DB_SETI] = { "set in place", seti_prim, setit_prim, 3, { T_INT, T_INT, T_INT }, T_INT },
+        [DB_BSETI] = { "bset in place", bseti_prim, bsetit_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
+        [DB_ACOPY] = { "copy arr", acopy_prim, acopyt_prim, 1, { T_INT }, T_INT },
+        [DB_BCOPY] = { "copy bytes", bcopy_prim, bcopyt_prim, 1, { T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -622,6 +643,12 @@ static int db_smt_call(Buf *b, Node *e) {
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
     case DB_ORDI: case DB_ORDB: return smt_ufcall(b, defs[e->a], e);
+    case DB_ACOPY: case DB_BCOPY: K(0); return 1;
+    case DB_SET: case DB_BSET: case DB_SETI: case DB_BSETI: { int T = e->kid[0]->ty, by = p == DB_BSET || p == DB_BSETI;
+        bprintf(b, "(let ((sa%d ", t); K(0); bprintf(b, ") (si%d ", t); K(1); bprintf(b, ") (sv%d ", t); K(2);
+        bprintf(b, ")) (ite (bvult si%d (lenT%d sa%d)) (mkT%d (lenT%d sa%d) (store (datT%d sa%d) si%d %ssv%d%s)) sa%d))",
+            t, T, t, T, T, t, T, t, t, by ? "((_ extract 7 0) " : "", t, by ? ")" : "", t);
+        return 1; }
     }
 #undef K
     return 0;
