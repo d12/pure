@@ -16,7 +16,8 @@ cd out && DATABASE_URL=... PURE_HOME=~/pure PURE_DB=/var/lib/pure.new LOCKBOX_KE
 1. **Export.** One `\copy (SELECT cols... FROM T ORDER BY pk) TO 'T.copy'` per table in text format, with `DateStyle ISO`, `TimeZone UTC` and hex `bytea`. Take it from a replica or with the app stopped.
 2. **Load.** `pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]` reads each file a line at a time (`-` is standard input), calls the row function, and commits every N rows (default 20000) durably. Before the first row it stamps empty tables (a pending migration refuses the load); after the last it runs `T.valid` over every table. A refused line is printed with its number and reason and skipped; any refusal makes the exit status 1. Each file's line ends with the SHA-256 of what was read, to compare with the export.
 3. **Check.** Compare each table's saved count with `SELECT count(*)` and the input hash with `sha256sum T.copy`. `pure migrate FILES --db DIR --check --key ...` reruns `T.valid` at any time.
-4. **Serve** the new directory (`pure serve --db`); keep the Postgres dump until the app has run on Pure for a while.
+4. **Round trip.** Each table also gets `dump.T` (a row as a COPY line again, written by the `pg.w-*` writers in `lib/pgcopy.pure`) and `dump.all`. Dumping the loaded database and diffing it with the export names every column the mapping changes; `tools/replay.py` does this for every trace (`docs/porting-equivalence.md`).
+5. **Serve** the new directory (`pure serve --db`); keep the Postgres dump until the app has run on Pure for a while.
 
 Load into a new directory: batches before a refusal are committed, so start over from an empty one after fixing a mapping.
 

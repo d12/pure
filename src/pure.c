@@ -88,6 +88,7 @@
 #include "smt.c"
 #include "float.c"
 #include "deflate.c"
+#include "brotli.c"
 #include "db.c"
 #include "dbfile.c"
 #include "dbstore.c"

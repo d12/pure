@@ -1,0 +1,14 @@
+; load: lib/bytes.pure framework/http.pure
+; Web framework: one recorded request replayed through an app's handler, for tools/replay.py (docs/porting-equivalence.md).
+; A trace from the old app (tools/railsrecord.rb) gives the request as that app received it, the clock and the signed-in
+; user; the app's adapter turns the user into whatever its own sign-in reads (a session cookie), calls its handler and
+; answers replay.out: the response and every table after the request as COPY lines (dump.all, tools/railsschema.py).
+(rec replay.req (method bytes) (path bytes) (query bytes) (headers bytes) (body bytes) (now int) (viewer int))
+(def replay.request ((r replay.req) (headers bytes)) http.request
+  (new http.request (. replay.req method r) (. replay.req path r) (. replay.req query r) headers (. replay.req body r) (. replay.req now r)
+    "0123456789abcdef0123456789abcdef" ""))
+; the frame tools/replay.py reads (printed as hex by pure query): status, headers and body in hex, then the tables
+(def replay.out ((t http.tx) (tables bytes)) bytes
+  (let r (. http.tx res t) (bytes.join (arr 6 i (if (== i 0) (bytes.format-int (http.status r)) (if (== i 2) (bytes.hex (. http.response headers r))
+    (if (== i 4) (bytes.hex (http.body r)) (if (== i 5) (bytes.concat "\n" tables) "\n"))))))))
+(test replay-frame (bytes.eq (replay.out (new http.tx (db-empty) (http.text 201 "hi")) "== t\n") "201\n636f6e74656e742d747970653a20746578742f706c61696e0d0a\n6869\n== t\n"))

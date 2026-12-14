@@ -7,8 +7,9 @@
 ;   - content types by extension, and x-content-type-options: nosniff;
 ;   - precompressed variants: PATH.br and PATH.gz beside PATH (the JS build writes them) are chosen by
 ;     accept-encoding (br, then gzip), with content-encoding and vary: accept-encoding; a compressible file (text, JSON,
-;     JS, SVG, Wasm; 1 KB to 16 MB) with neither is gzipped at level 9 on its first request, once per worker, and kept
-;     in the (cached ...) table (docs/caching.md); its ETag is the file's with "-gz", and it has no byte ranges;
+;     JS, SVG, Wasm; 1 KB to 16 MB) with neither is compressed on its first request, once per worker (Brotli quality
+;     11, 5 past 1 MB, when the client accepts br; else gzip level 9), and kept in a (cached ...) table
+;     (docs/caching.md); its ETag is the file's with "-br" or "-gz", and it has no byte ranges;
 ;   - ETags: the chosen file's content hash, so a file has a new tag exactly when its bytes change; if-none-match -> 304;
 ;   - caching: a fingerprinted name (a run of at least 8 hex digits after '-' or '.', before a '.', as rspack and
 ;     Vite write them) is public for a year and immutable; HTML, JSON, the web manifest and unfingerprinted JS
@@ -86,18 +87,21 @@
 (def assets.coding ((f assets.file) (ae bytes)) ; 2 br, 1 gzip, 0 identity
   (if (and (assets.ref? (. assets.file br f)) (assets.accepts ae "br")) 2
     (if (and (assets.ref? (. assets.file gz f)) (assets.accepts ae "gzip")) 1 0)))
-(def assets.squeezable ((f assets.file)) ; no prebuilt variant, and worth gzipping at run time
+(def assets.squeezable ((f assets.file)) ; no prebuilt variant, and worth compressing at run time
   (let n (http.blob-len (. assets.file ref f))
     (and (and (not (assets.ref? (. assets.file br f))) (not (assets.ref? (. assets.file gz f))))
       (and (and (>= n 1024) (<= n 16777216)) (http.compressible (assets.type (. assets.file path f)))))))
 (def assets.gz-of ((ref bytes)) bytes (http.gzip (blob-read ref 0 (http.blob-len ref)) 9))
 (cached assets.gz assets.gz-of) ; under pure serve: once per worker and file (the reference names the content)
-(def assets.serve-gz ((q http.request) (f assets.file) (cache bytes)) http.response
-  (let tag (bytes.concat (bytes.slice (assets.etag (. assets.file ref f)) 0 33) "-gz\"")
+; quality 11 to 1 MB (293 KB of HTML: 72 KB in 47 ms, against 79 KB for gzip 9), 5 above (16 MB in under a second)
+(def assets.br-of ((ref bytes)) bytes (let n (http.blob-len ref) (brotli (blob-read ref 0 n) (if (<= n 1048576) 11 5))))
+(cached assets.br assets.br-of)
+(def assets.serve-z ((q http.request) (f assets.file) (cache bytes) coding) http.response ; coding 2 br, 1 gzip
+  (let tag (bytes.concat (bytes.slice (assets.etag (. assets.file ref f)) 0 33) (if (== coding 2) "-br\"" "-gz\""))
     (let h (http.with-header (http.with-header (http.with-header (http.with-header (http.with-header (http.respond 200 "")
-      "content-type" (assets.type (. assets.file path f))) "cache-control" cache) "etag" tag) "vary" "accept-encoding") "content-encoding" "gzip")
+      "content-type" (assets.type (. assets.file path f))) "cache-control" cache) "etag" tag) "vary" "accept-encoding") "content-encoding" (if (== coding 2) "br" "gzip"))
       (if (bytes.contains (http.header q "if-none-match") tag) (assets.with h 304 "" "" "")
-        (let z (assets.gz (. assets.file ref f))
+        (let z (if (== coding 2) (assets.br (. assets.file ref f)) (assets.gz (. assets.file ref f)))
           (if (bytes.eq (. http.request method q) "HEAD") (http.with-header (assets.with h 200 "" "" "") "content-length" (bytes.format-int (len z)))
             (http.with-header (new http.response 200 (. http.response headers h) z "") "x-content-type-options" "nosniff")))))))
 (def assets.variant ((f assets.file) coding) bytes (if (== coding 2) (. assets.file br f) (if (== coding 1) (. assets.file gz f) (. assets.file ref f))))
@@ -132,7 +136,7 @@
 (def assets.size ((ref bytes)) (http.blob-len ref))
 ; serve a found file with the given cache-control
 (def assets.serve-as ((q http.request) (f assets.file) (cache bytes)) http.response
-  (if (and (assets.squeezable f) (assets.accepts (bytes.to-lower (http.header q "accept-encoding")) "gzip")) (assets.serve-gz q f cache)
+  (if (and (assets.squeezable f) (> (http.coding q) 0)) (assets.serve-z q f cache (http.coding q))
   (let ae (bytes.to-lower (http.header q "accept-encoding")) (let coding (assets.coding f ae) (let ref (assets.variant f coding)
     (let h (assets.head f ref coding cache) (let size (assets.size ref)
       (if (bytes.contains (http.header q "if-none-match") (assets.etag ref)) (assets.with h 304 "" "" "")
@@ -198,6 +202,11 @@
   (let r (assets.serve (assets.req "GET" "/app.js" "accept-encoding: gzip\r\n") f) (let o (assets.out r)
     (and (and (bytes.contains o "content-encoding: gzip\r\n") (bytes.contains o "-gz\"\r\n"))
       (and (< (len (. http.response body r)) 200) (bytes.contains (assets.out (assets.serve (assets.req "GET" "/app.js" "") f)) "vary: accept-encoding\r\n"))))))))
+(test assets-brotli-at-run-time (let body (bytes 5000 i (+ 97 (% i 5))) (let f (assets.f3 "app.css" body 0 0)
+  (let r (assets.serve (assets.req "GET" "/app.css" "accept-encoding: gzip, deflate, br\r\n") f) (let o (assets.out r)
+    (and (and (bytes.contains o "content-encoding: br\r\n") (bytes.contains o "-br\"\r\n"))
+      (and (bytes.eq (. http.response body r) (brotli body 11))
+        (== (http.status (assets.serve (assets.req "GET" "/app.css" (bytes.cat3 "accept-encoding: br\r\nif-none-match: " (http.header-in (. http.response headers r) "etag") "\r\n")) f)) 304))))))))
 (test assets-brotli-chosen (let o (assets.out (assets.serve (assets.req "GET" "/packs/js/app-0123abcdef.js" "accept-encoding: gzip, br\r\n") (assets.f3 "packs/js/app-0123abcdef.js" "var a=1;" 1 1)))
   (and (and (bytes.contains o "content-encoding: br\r\n") (bytes.contains o "vary: accept-encoding\r\n"))
     (and (bytes.contains o "cache-control: public, max-age=31536000, immutable\r\n") (and (bytes.contains o "content-length: 11\r\n") (bytes.contains o "content-type: text/javascript"))))))

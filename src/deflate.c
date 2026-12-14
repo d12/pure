@@ -80,7 +80,7 @@ static i64 inflate_prim(i64 s, i64 off, i64 max) {
 typedef struct { u8 *o; size_t n; u64 b; int k; } Zo;
 static inline void zo_put(Zo *z, u32 v, int nb) { z->b |= (u64)v << z->k; z->k += nb; while (z->k >= 8) { z->o[z->n++] = (u8)z->b; z->b >>= 8; z->k -= 8; } }
 static void hf_lens(const u32 *f, int n, int lim, u8 *len) { /* length-limited Huffman code lengths; ties broken by symbol */
-    static int idx[320], par[640]; static u64 wt[640]; static int dep[640]; int m = 0;
+    static int idx[704], par[1408]; static u64 wt[1408]; static int dep[1408]; /* up to Brotli's 704 commands */ int m = 0;
     for (int i = 0; i < n; i++) { len[i] = 0; if (f[i]) idx[m++] = i; }
     if (!m) return; if (m == 1) { len[idx[0]] = 1; return; }
     for (int i = 1; i < m; i++) { int x = idx[i], j = i; while (j > 0 && (f[idx[j - 1]] > f[x] || (f[idx[j - 1]] == f[x] && idx[j - 1] > x))) { idx[j] = idx[j - 1]; j--; } idx[j] = x; }

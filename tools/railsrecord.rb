@@ -1,0 +1,88 @@
+# Records a Rails app's request specs as traces for tools/replay.py (docs/porting-equivalence.md).
+#
+#   RECORD_DIR=traces RECORD_SQL=path/to/schema.sh bundle exec rspec -r /path/to/pure/tools/railsrecord.rb spec/requests/...
+#
+# Every request a spec makes through ActionDispatch::Integration (get/post/... in request specs) becomes one JSON file:
+# the rows of the tables RECORD_SQL exports (the \copy lines tools/railsschema.py writes, so the columns are in the
+# order the Pure row functions read them) before and after the request, the request as the app received it, the
+# signed-in user, the clock, and the response.  Nothing in the app changes: the spec's own transaction is read through
+# its own connection.  Two things are pinned so the Pure side can reproduce them:
+#   - the clock: the request runs at a whole millisecond, frozen (unless the spec froze it already);
+#   - ids: each table's sequence is set to its highest id, so a new row gets max+1, as T.next-id does.
+require "json"
+require "fileutils"
+require "active_support/testing/time_helpers"
+
+module PureRecord
+  DIR = ENV.fetch("RECORD_DIR", "traces")
+  COPIES = File.read(ENV.fetch("RECORD_SQL")).scan(/^\\copy \((SELECT .*? FROM "([^"]+)" ORDER BY [^)]*)\) TO/).map { |sql, t| [t, sql] }
+  HEADERS = %w[CONTENT_TYPE HTTP_ORIGIN HTTP_SEC_FETCH_SITE HTTP_ACCEPT HTTP_ACCEPT_LANGUAGE HTTP_X_CRUX_CLIENT HTTP_IDEMPOTENCY_KEY HTTP_COOKIE]
+  KEEP = %w[content-type location cache-control set-cookie]
+  @n = 0
+  class << self
+    attr_accessor :n
+    include ActiveSupport::Testing::TimeHelpers
+
+    def conn = ActiveRecord::Base.connection
+
+    def snapshot
+      raw = conn.raw_connection
+      raw.exec("SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_float_digits TO 1")
+      COPIES.to_h do |t, sql|
+        out = +""
+        raw.copy_data("COPY (#{sql}) TO STDOUT") { while (row = raw.get_copy_data) do out << row.force_encoding("UTF-8") end }
+        [t, out]
+      end
+    end
+
+    def pin_sequences
+      COPIES.each do |t, sql|
+        next unless sql.start_with?('SELECT "id"')
+        seq = conn.select_value("SELECT pg_get_serial_sequence(#{conn.quote(t)}, 'id')")
+        next unless seq
+        max = conn.select_value("SELECT max(id) FROM #{conn.quote_table_name(t)}").to_i
+        conn.execute(max.zero? ? "SELECT setval(#{conn.quote(seq)}, 1, false)" : "SELECT setval(#{conn.quote(seq)}, #{max})")
+      end
+    end
+
+    # a spec that froze or moved the clock itself keeps it (travel_to does not nest)
+    def stubbed? = Time.singleton_methods.any? { |m| m.to_s.start_with?("__simple_stub__now") }
+
+    def record(session, spec)
+      pin_sequences
+      pre = snapshot
+      if stubbed?
+        now_ms = (Time.now.to_r * 1000).floor
+        status = yield
+      else
+        now = Time.at(Rational((Time.now.to_r * 1000).floor, 1000))
+        now_ms = (now.to_r * 1000).to_i
+        status = travel_to(now, with_usec: true) { yield }
+      end
+      req, res = session.request, session.response
+      warden = req.env["warden"]
+      viewer = warden&.user(scope: :user, run_callbacks: false)&.id
+      body = req.env["RAW_POST_DATA"] || (req.body.rewind; req.body.read) rescue ""
+      FileUtils.mkdir_p(DIR)
+      self.n += 1
+      File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate(
+        spec: spec, now_ms: now_ms, viewer: viewer,
+        request: { method: req.request_method, path: req.path, query: req.query_string,
+                   headers: HEADERS.filter_map { |h| v = req.env[h]; [h.sub(/^HTTP_/, "").downcase.tr("_", "-"), v] if v }.to_h,
+                   body: body.to_s.dup.force_encoding("UTF-8") },
+        response: { status: res.status, headers: res.headers.to_h.select { |k, _| KEEP.include?(k.downcase) }.transform_keys(&:downcase),
+                    body: res.body.to_s.dup.force_encoding("UTF-8") },
+        pre: pre, post: snapshot))
+      status
+    end
+  end
+
+  module Session
+    def process(method, path, **kw)
+      spec = RSpec.current_example&.then { |e| "#{e.metadata[:location]} #{e.full_description}" }
+      PureRecord.record(self, spec) { super }
+    end
+  end
+end
+
+ActionDispatch::Integration::Session.prepend(PureRecord::Session)

@@ -103,7 +103,7 @@
     (can_scan_photos 0) (climb_appearance (json.raw-ok (. gyms climb_appearance g))) (description (. gyms description g))
     (disabled_setting_on_photos (. gyms disabled_setting_on_photos g)) (enable_unset_banners (. gyms enable_unset_banners g))
     (followed (gym_follows.has-by-user_id-gym_id d uid (. gyms id g))) (grade_scale_confirmed (. gyms grade_scale_confirmed g))
-    (has_custom_icon (not (bytes.eq (gym-icon g) "/gym-icons/default.png"))) (hold_colors (json.raw-ok (or-default (. gyms hold_colors g) "[]")))
+    (has_custom_icon (not (bytes.eq (gym-icon g) "/gym-icons/default.png"))) (hold_colors (json.strs (pg.array (. gyms hold_colors g))))
     (homewall_gym (bytes.eq (. gyms gym_type g) "homewall")) (icon_url (gym-icon g)) (large_walls (. gyms large_walls g))
     (led_features_enabled (. gyms led_features_enabled g)) (location (. gyms location g)) (maximum_scanned_walls (. gyms maximum_scanned_walls g))
     (name (. gyms name g)) (no_matching_by_default (. gyms no_matching_by_default g)) (numberOfClimbers 0)

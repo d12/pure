@@ -142,7 +142,7 @@ The surface syntax is an interchange format for agents. The canonical program is
 (cached NAME F)             NAME is F; pure serve caches it by the bytes of its int/bytes arguments, never invalidating (docs/caching.md)
 (contract C REQ OUT MOLD)   an outgoing call: request record, outcome sum (with a nonconforming variant), mold RAW -> OUT (docs/effects.md)
 T: int | float | bytes | db | (arr T) | R | S   (float: IEEE doubles, literals 1.5 / 2e-3, f+ f- f* f/ fsqrt fsin ... primitives; docs/float.md)
-      (deflate s level) (inflate s off max) (crc32 crc s): compression primitives (docs/compression.md)
+      (deflate s level) (inflate s off max) (crc32 crc s) (brotli s quality): compression primitives (docs/compression.md)
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (lets a e1 b e2 ... body)            flat lets: (let a e1 (let b e2 ... body))
       (chain x e0 e1 ... en)               (let x e0 (let x e1 ... en)): each step sees the previous value as x (examples/chain.pure)
