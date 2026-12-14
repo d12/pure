@@ -117,6 +117,13 @@
         (if (and (or (or (bytes.eq tag "input") (bytes.eq tag "select")) (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
           (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") "")))))))
 (def view.has-id ((t (arr view.node)) (id bytes)) (>= (view.find t id) 0))
+; an option (role option) on a page with a keyboard-driven combobox or listbox (role combobox/listbox with
+; data-keydown): the keyboard reaches options through that widget's aria-activedescendant while focus stays on it, so
+; the options need no tabindex (the ARIA combobox and listbox patterns)
+(def view.active-option ((t (arr view.node)) (nd view.node))
+  (and (bytes.eq (view.attr-of nd "role") "option")
+    (for k 0 (len t) f 0 (or f (let w (get t k (view.z)) (let r (view.attr-of w "role")
+      (and (or (bytes.eq r "combobox") (bytes.eq r "listbox")) (> (len (view.attr-of w "data-keydown")) 0))))))))
 (def view.refs-ok ((t (arr view.node)) (ids bytes)) ; every space-separated id in ids is on some node
   (let n (bytes.split-count ids 32) (for k 0 n ok 1 (and ok (let x (bytes.split-nth ids 32 k) (or (== (len x) 0) (view.has-id t x)))))))
 (def view.level ((tag bytes)) (if (and (== (len tag) 2) (and (== (bget tag 0 0) 104) (and (>= (bget tag 1 0) 49) (<= (bget tag 1 0) 54)))) (- (bget tag 1 0) 48) 0))
@@ -129,7 +136,7 @@
       (if (not (view.refs-ok t (view.attr-of nd "aria-describedby"))) (bytes.concat tag ": aria-describedby names a missing id")
         (if (not (view.refs-ok t (view.attr-of nd "aria-labelledby"))) (bytes.concat tag ": aria-labelledby names a missing id")
           (if (and (bytes.eq tag "label") (not (view.refs-ok t (view.attr-of nd "for")))) "label: for names a missing id"
-            (if (and (> (len (. view.node ev nd)) 0) (and (not (view.acts tag)) (== (len (view.attr-of nd "tabindex")) 0)))
+            (if (and (and (> (len (. view.node ev nd)) 0) (not (view.active-option t nd))) (and (not (view.acts tag)) (== (len (view.attr-of nd "tabindex")) 0)))
               (bytes.concat tag ": has an event but no keyboard access (use a button or a link)")
               (if (and (bytes.eq tag "a") (and (== (len (view.attr-of nd "href")) 0) (> (len (. view.node ev nd)) 0))) "a: an event but no href (use a button)"
                 (if (> (bytes.parse-int (view.attr-of nd "tabindex")) 0) (bytes.concat tag ": positive tabindex (changes the tab order)")
