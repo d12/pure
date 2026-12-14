@@ -194,6 +194,7 @@ static int sv_smk_go(int op, int w, int a, int b, int c, u64 v);
 static int *sv_red, sv_capred;
 static int sv_smk(int op, int w, int a, int b, int c, u64 v) {
     if (op != O_ASEL && op != O_FSEL && op != O_ISC) return sv_smk_go(op, w, a, b, c, v);
+    if (sv_cx_tmp || sv_cx_depth) return sv_smk_go(op, w, a, b, c, v); /* a reduction under a temporary range or fact holds only there */
     int key = sv_traw(op, w, a, b, c, v); if (key < sv_capred && sv_red[key]) return sv_red[key] - 1;
     int r = sv_smk_go(op, w, a, b, c, v);
     if (key >= sv_capred) { int nc = 2 * key + 1024; sv_red = realloc(sv_red, nc * sizeof(int)); memset(sv_red + sv_capred, 0, (nc - sv_capred) * sizeof(int)); sv_capred = nc; }

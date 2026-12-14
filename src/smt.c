@@ -1,10 +1,10 @@
 /* ------------------------------------------------------------ proofs (SMT-LIB over 64-bit bit-vectors; own solver or Z3) */
-static FILE *z3in, *z3out; static double z3_time; static int z3_queries;
+static FILE *z3in, *z3out; static double z3_time; static int z3_queries, smt_own;
 #include <sys/resource.h>
 static void z3_start(void) {
     /* the own solver walks terms recursively, and whole-app queries are deep: let the main stack grow to 1 GB (it is only touched as it is used) */
     struct rlimit rl; if (!getrlimit(RLIMIT_STACK, &rl) && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (1UL << 30)) { rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > (1UL << 30) ? 1UL << 30 : rl.rlim_max; setrlimit(RLIMIT_STACK, &rl); }
-    if (solver_open(&z3in, &z3out)) return; /* PURE_SOLVER=auto (default) | own | check; z3 falls through */
+    if (solver_open(&z3in, &z3out)) { smt_own = 1; return; } /* PURE_SOLVER=auto (default) | own | check; z3 falls through */
     int a[2], b[2]; if (pipe(a) || pipe(b)) die("pipe");
     pid_t pid = fork(); if (pid < 0) die("fork");
     if (!pid) { dup2(a[0], 0); dup2(b[1], 1); close(a[1]); close(b[0]); execlp("z3", "z3", "-in", "-smt2", NULL); _exit(127); }
@@ -670,7 +670,7 @@ static int run_cex(Def *p) {
     return WEXITSTATUS(st) == 10 ? 1 : WEXITSTATUS(st) == 11 ? 0 : -1;
 }
 /* proves (prove name (x...) e): e != 0 for all inputs.  -> 1 proved, 0 refuted, -1 outside, -2 unknown */
-static int prove_once(Def *p, char *cex, int cexcap);
+static int prove_once(Def *p, char *cex, int cexcap); static int smt_nofb;
 static int prove_go(Def *p, char *cex, int cexcap);
 static int prove(Def *p, char *cex, int cexcap);
 /* Before a claim: the summaries it may assume, each proved first (a proved one becomes an axiom), and its proof
@@ -746,7 +746,18 @@ static int has_blocks(Def *p) { for (int i = 0; i < p->np; i++) if (tkind[p->pty
 /* 1 proved for every input, 2 proved for every input whose blocks are at most smt_unroll_sym long
  * (no loop over a length is abstracted there, so short counterexamples are exact), 0 refuted (and
  * confirmed by running the code), -1 outside the fragment, -2 unknown, -3 encoding mismatch */
+static int prove_go2(Def *p, char *cex, int cexcap);
+/* A claim named bounded-* says its author expects the proof for short blocks only (it needs induction past them):
+ * its full attempts ask the own solver alone, which answers or gives up within its budget, and only the bounded
+ * attempt may fall back to Z3 (ui-event-kind-has-no-tab spent 20-80 s in Z3 on attempts that could not succeed) */
 static int prove_go(Def *p, char *cex, int cexcap) {
+    int b = smt_own && !strncmp(sym_name[p->sym], "bounded-", 8) && !getenv("PURE_SMT_BOUNDED_Z3");
+    if (b) { fputs("(set-option :pure-fallback false)\n", z3in); fflush(z3in); smt_nofb = 1; }
+    int r = prove_go2(p, cex, cexcap);
+    if (b) { fputs("(set-option :pure-fallback true)\n", z3in); fflush(z3in); smt_nofb = 0; }
+    return r;
+}
+static int prove_go2(Def *p, char *cex, int cexcap) {
     int r = prove_once(p, cex, cexcap);
     if (r == -2) { /* again with callees inlined where the claim's arguments give their loops more invariants */
         int st = p->smt_state; p->smt_state = 0; smt_inline_ok = 1; smt_inlined = 0;
@@ -759,6 +770,7 @@ static int prove_go(Def *p, char *cex, int cexcap) {
         for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d) d->smt_state = st[i]; } free(st);
         if (r1 == 1) return 1; if (r1 == 0) { if (cex) snprintf(cex, cexcap, "%s", c1); return 0; } }
     if (r != -2 || !has_blocks(p)) return r;
+    if (smt_nofb) { fputs("(set-option :pure-fallback true)\n", z3in); fflush(z3in); }
     smt_maxlen = smt_unroll_sym; char c2[4096] = ""; int b = prove_once(p, c2, sizeof c2); smt_maxlen = 1ULL << 32;
     if (b == 1) return 2;
     if (b == 0 || b == -3) { if (cex) snprintf(cex, cexcap, "%s", c2); return b; }
