@@ -564,6 +564,11 @@ The 1-worker rows are from December 2026, after the host stopped making three sy
 
 ## Tooling
 
+Admin screens (`docs/admin.md`): `tools/admingen.py` writes list, show, edit and delete screens for every table over
+`framework/admin.pure`; each write goes through the table's `save`/`del` and commits with an audit entry in the format
+of `pure query --write --commit`.
+
+
 `pure fmt` (canonical layout, the misplaced-paren hint after load errors), `pure lsp` (language server: diagnostics,
 tests and claims on save, definition, hover with types, completion, exact references, module-aware rename;
 `editors/vscode/`) and `pure debug` (replay of an expression, a test or a recorded input with every call, binding,
