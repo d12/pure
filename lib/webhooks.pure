@@ -80,3 +80,18 @@
 (prove webhooks-delivered-final ((d db) (j jobs.job) now s) (not (jobs.owned (webhooks.after d j (make webhooks.out delivered s) now) j)))
 (prove wrong-webhooks-3xx-delivered (s) (or (or (< s 300) (> s 399))
   (case webhooks.out (webhooks.mold (new webhooks.raw 0 s)) (delivered (x) 1) (failed (x) 0) (refused () 0) (unreachable (t) 0) (nonconforming (x b) 0))))
+
+; Receiving webhooks signed with HMAC-MD5 or HMAC-SHA1 (older schemes services still use).  Patreon: the header
+; X-Patreon-Signature is the hex HMAC-MD5 of the raw body under the webhook's secret.  Compared in constant time.
+(def webhooks.hex-ok ((tag bytes) (sig bytes)) (bytes.ct-eq (bytes.hex tag) (bytes.to-lower sig)))
+(def webhooks.patreon-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-md5 secret body) sig))
+(def webhooks.sha1-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-sha1 secret body) sig))
+(test webhooks-legacy-rfc1321-2202 (and (and (bytes.eq (bytes.hex (md5 "abc")) "900150983cd24fb0d6963f7d28e17f72")
+    (bytes.eq (bytes.hex (sha1 "abc")) "a9993e364706816aba3e25717850c26c9cd0d89d"))
+  (and (bytes.eq (bytes.hex (hmac-md5 "Jefe" "what do ya want for nothing?")) "750c783e6ab0b503eaa86e310a5db738")
+       (bytes.eq (bytes.hex (hmac-sha1 "Jefe" "what do ya want for nothing?")) "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"))))
+(test webhooks-patreon (let body "{\"data\":{\"id\":\"1\"}}" (let sig (bytes.hex (hmac-md5 "s3cret" body))
+  (and (and (webhooks.patreon-ok "s3cret" body sig) (webhooks.patreon-ok "s3cret" body (bytes.to-upper sig)))
+       (and (not (webhooks.patreon-ok "other" body sig)) (not (webhooks.patreon-ok "s3cret" (bytes.concat body " ") sig)))))))
+(prove webhooks-legacy-lengths ((k bytes) (m bytes)) (and (and (== (len (md5 m)) 16) (== (len (hmac-md5 k m)) 16)) (and (== (len (sha1 m)) 20) (== (len (hmac-sha1 k m)) 20))))
+(prove wrong-webhooks-md5-zero ((k bytes) (m bytes)) (bytes.eq (hmac-md5 k m) "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))

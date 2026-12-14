@@ -84,6 +84,45 @@ static void sha512_fin(OwnSha512 *s, u8 *out) {
 /* one hash by output length: 32 SHA-256, 48 SHA-384, 64 SHA-512 */
 static void own_hash_n(int hl, const void *p, size_t n, u8 *out) { if (hl == 32) { own_sha256(p, n, out); return; } OwnSha512 s; sha512_init(&s, hl); sha512_up(&s, p, n); sha512_fin(&s, out); }
 
+/* ---- MD5 and SHA-1 (RFC 1321, FIPS 180-4).  Broken as hashes; here only for the MACs services still sign with
+ * (Patreon's webhooks: HMAC-MD5; HMAC-SHA1) and for checksums formats name (Content-MD5).  alg = output length: 16 or 20. */
+typedef struct { u32 h[5]; u8 buf[64]; u64 n; int alg; } OwnMd;
+static u32 md_rol(u32 x, int k) { return x << k | x >> (32 - k); }
+static void md5_block(u32 *h, const u8 *p) {
+    static const u32 K[64] = { 0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+    static const u8 R[16] = { 7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21 };
+    u32 w[16], a = h[0], b = h[1], c = h[2], d = h[3]; for (int i = 0; i < 16; i++) w[i] = p[4 * i] | p[4 * i + 1] << 8 | p[4 * i + 2] << 16 | (u32)p[4 * i + 3] << 24;
+    for (int i = 0; i < 64; i++) { u32 f; int g, r = i >> 4;
+        if (r == 0) f = (b & c) | (~b & d), g = i; else if (r == 1) f = (d & b) | (~d & c), g = (5 * i + 1) & 15; else if (r == 2) f = b ^ c ^ d, g = (3 * i + 5) & 15; else f = c ^ (b | ~d), g = (7 * i) & 15;
+        u32 t = d; d = c; c = b; b = b + md_rol(a + f + K[i] + w[g], R[r * 4 + (i & 3)]); a = t; }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+static void sha1_block(u32 *h, const u8 *p) {
+    u32 w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4]; for (int i = 0; i < 16; i++) w[i] = (u32)p[4 * i] << 24 | p[4 * i + 1] << 16 | p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 80; i++) w[i] = md_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    for (int i = 0; i < 80; i++) { u32 f, k;
+        if (i < 20) f = (b & c) | (~b & d), k = 0x5a827999; else if (i < 40) f = b ^ c ^ d, k = 0x6ed9eba1; else if (i < 60) f = (b & c) | (b & d) | (c & d), k = 0x8f1bbcdc; else f = b ^ c ^ d, k = 0xca62c1d6;
+        u32 t = md_rol(a, 5) + f + e + k + w[i]; e = d; d = c; c = md_rol(b, 30); b = a; a = t; }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+static void own_md_init(OwnMd *s, int alg) { static const u32 I[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }; memcpy(s->h, I, 20); s->n = 0; s->alg = alg; }
+static void own_md_up(OwnMd *s, const void *v, size_t n) {
+    const u8 *p = v; while (n) { size_t o = s->n & 63, k = 64 - o < n ? 64 - o : n; memcpy(s->buf + o, p, k); s->n += k; p += k; n -= k;
+        if ((s->n & 63) == 0) { if (s->alg == 16) md5_block(s->h, s->buf); else sha1_block(s->h, s->buf); } }
+}
+static void own_md_fin(OwnMd *s, u8 *out) {
+    u64 bits = s->n * 8; u8 pad[72] = { 0x80 }; size_t k = (s->n & 63) < 56 ? 56 - (s->n & 63) : 120 - (s->n & 63);
+    for (int i = 0; i < 8; i++) pad[k + i] = s->alg == 16 ? (u8)(bits >> (8 * i)) : (u8)(bits >> (56 - 8 * i));
+    own_md_up(s, pad, k + 8);
+    for (int i = 0; i < s->alg; i++) out[i] = s->alg == 16 ? (u8)(s->h[i >> 2] >> (8 * (i & 3))) : (u8)(s->h[i >> 2] >> (24 - 8 * (i & 3)));
+}
+static void own_md(int alg, const void *p, size_t n, u8 *out) { OwnMd s; own_md_init(&s, alg); own_md_up(&s, p, n); own_md_fin(&s, out); }
+static void own_hmac_md(int alg, const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) { /* RFC 2104 */
+    u8 k[64] = { 0 }, pad[64], ih[20]; if (kn > 64) own_md(alg, key, kn, k); else memcpy(k, key, kn);
+    OwnMd s; for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36; own_md_init(&s, alg); own_md_up(&s, pad, 64); own_md_up(&s, m, mn); own_md_fin(&s, ih);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c; own_md_init(&s, alg); own_md_up(&s, pad, 64); own_md_up(&s, ih, alg); own_md_fin(&s, out);
+}
+
 /* ---- HMAC-SHA256 and HKDF (RFC 2104, RFC 5869) */
 static void own_hmac256(const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) {
     u8 k[64] = { 0 }, pad[64], ih[32]; if (kn > 64) own_sha256(key, kn, k); else memcpy(k, key, kn);
