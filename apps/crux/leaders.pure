@@ -1,0 +1,64 @@
+; Crux on Pure: the gym's community leaderboards (Api::CommunityLeaderboardController): climbers by sends, setters by
+; likes and by climbers who sent their climbs, over the last 7, 30 or 365 days; the top 10, then the viewer if not in it.
+; Counted in memory from the gym's climbs (their sends and list entries), as the SQL groups them.
+
+(def shown ((d db) u uid) (or (== u uid) (and (users.has d u) (not (. users hidden_from_community_leaderboards (users.get d u)))))) ; shown_on_leaderboard
+(def gym-public ((c climbs)) (and (not (bytes.eq (. climbs climb_type c) "competition")) (<= (. climbs team_id c) 0)))
+(def set-climb ((c climbs)) (and (gym-public c) (and (bytes.eq (. climbs climb_type c) "custom") (not (. climbs draft c)))))
+(def gym-climb-ids ((d db) gid (set int)) (arr int) ; gym_public climbs, or the set ones (custom, not drafts)
+  (let n (min (climbs.by-gym.count d gid) 50000) (let all (arr n i (climbs.by-gym.nth d gid i))
+    (let k (search.compact (arr n i i) (arr n i (let c (get all i (zero climbs)) (if (if set (set-climb c) (gym-public c)) 1 0))))
+      (arr (len k) i (. climbs id (get all (get k i 0) (zero climbs))))))))
+(def offsets ((sizes (arr int))) (arr int) (bytes.scan-sum sizes))
+(def total ((pre (arr int))) (get pre (- (len pre) 1) 0))
+(def owner-of ((pre (arr int)) k) (bytes.locate pre (bytes.lg (+ (len pre) 1)) k)) ; which climb event k belongs to
+(def within ((pre (arr int)) j k) (- k (if (== j 0) 0 (get pre (- j 1) 0))))
+(def gym-sends ((d db) (cs (arr int))) (arr sends) ; every send of these climbs
+  (let pre (offsets (arr (len cs) i (min 100000 (sends.by-climb_id.count d (get cs i 0)))))
+    (arr (total pre) k (let j (owner-of pre k) (sends.by-climb_id.nth d (get cs j 0) (within pre j k))))))
+(def gym-entries ((d db) (cs (arr int))) (arr climb_list_climbs) ; every list entry of these climbs
+  (let pre (offsets (arr (len cs) i (min 100000 (climb_list_climbs.by-climb_id.count d (get cs i 0)))))
+    (arr (total pre) k (let j (owner-of pre k) (climb_list_climbs.by-climb_id.nth d (get cs j 0) (within pre j k))))))
+(def poster ((d db) cid) (. climbs poster_id (climbs.get d cid)))
+
+(def senders ((d db) gid since uid) (arr int) ; one entry per send: its climber
+  (let ss (gym-sends d (gym-climb-ids d gid 0))
+    (let k (search.compact (arr (len ss) i i) (arr (len ss) i (let s (get ss i (zero sends)) (if (and (> (. sends created_at s) since) (shown d (. sends user_id s) uid)) 1 0))))
+      (arr (len k) i (. sends user_id (get ss (get k i 0) (zero sends)))))))
+(def setter-likes ((d db) gid since uid) (arr int) ; one entry per like of a set climb by someone else: its setter
+  (let es (gym-entries d (gym-climb-ids d gid 1))
+    (let k (search.compact (arr (len es) i i) (arr (len es) i (let e (get es i (zero climb_list_climbs)) (let l (climb_lists.get d (. climb_list_climbs climb_list_id e)) (let p (poster d (. climb_list_climbs climb_id e))
+             (if (and (bytes.eq (. climb_lists name l) (likes-name)) (and (> (. climb_list_climbs created_at e) since) (and (!= (. climb_lists user_id l) p) (shown d p uid)))) 1 0))))))
+      (arr (len k) i (poster d (. climb_list_climbs climb_id (get es (get k i 0) (zero climb_list_climbs))))))))
+(def setter-sends ((d db) gid since uid) (arr int) ; one entry per climber who sent a set climb (DISTINCT user, climb): its setter
+  (let ss (gym-sends d (gym-climb-ids d gid 1))
+    (let k (search.compact (arr (len ss) i i) (arr (len ss) i (let s (get ss i (zero sends)) (let p (poster d (. sends climb_id s))
+             (if (and (> (. sends created_at s) since) (and (!= (. sends user_id s) p) (shown d p uid))) 1 0)))))
+      (let pairs (sort.unique-ints (arr (len k) i (let s (get ss (get k i 0) (zero sends)) (bor (shl (. sends user_id s) 32) (. sends climb_id s)))))
+        (arr (len pairs) i (poster d (band (get pairs i 0) 4294967295)))))))
+
+(def entry-json ((u users) points (im bytes)) json ; LeaderboardEntryBlueprint :internal
+  (json.obj (json.f+ (json.f+ (json.f "points" (json.int points)) (json.f "userId" (json.int (. users id u))))
+    (json.f+ (json.f "userName" (json.str (. users name u))) (json.f "userProfilePicUrl" (json.nstr (profile-image u im)))))))
+(def board ((d db) (ev (arr int)) uid (im bytes)) json ; the top 10 by count, then user id; the viewer last if not among them
+  (let s (sort.ints ev) (let us (sort.unique-ints ev)
+    (let cnt (arr (len us) i (- (sort.lower-int s (+ (get us i 0) 1)) (sort.lower-int s (get us i 0))))
+      (let o (sort.order-ints-desc cnt) ; stable on ascending user ids
+        (let top (search.compact (arr (min 10 (len us)) i (get us (get o i 0) 0)) (arr (min 10 (len us)) i (if (users.has d (get us (get o i 0) 0)) 1 0)))
+          (let mine (in-ints top uid) (let vu (user-row d uid)
+            (json.list (arr (+ (len top) (if mine 0 1)) i
+              (if (< i (len top)) (let u (get top i 0) (entry-json (users.get d u) (- (sort.lower-int s (+ u 1)) (sort.lower-int s u)) im))
+                (entry-json (with users vu (id uid)) (- (sort.lower-int s (+ uid 1)) (sort.lower-int s uid)) im))))))))))))
+(def api-leaderboard ((x cx)) http.tx ; GET /api/gyms/:gym_slug/leaderboard?days=7|30|365 (and leaderboard_last_30_days)
+  (let d (. cx db x) (let q (. cx q x) (let raw (http.query q "days") (let days (if (== (len raw) 0) 30 (if (bytes.is-int raw) (bytes.parse-int raw) 0))
+    (if (not (or (== days 7) (or (== days 30) (== days 365)))) (fail d 422 "days must be one of 7, 30, 365")
+      (let gid (find-gym d (route.seg q 3)) (let uid (. cx uid x) (let since (- (. http.request now q) (* days 86400000)) (let im (imgs x)
+        (if (== gid 0) (fail d 404 "Couldn't find that gym")
+          (ok-json d (json.list (arr 3 i (if (== i 0) (board d (senders d gid since uid) uid im)
+            (if (== i 1) (board d (setter-likes d gid since uid) uid im) (board d (setter-sends d gid since uid) uid im)))))))))))))))))
+
+(def leader-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (route.get q "/api/gyms/:gym_slug/leaderboard") (api-leaderboard x)
+    (if (route.get q "/api/gyms/:gym_slug/leaderboard_last_30_days") (api-leaderboard x)
+      (profile-calls x)))))

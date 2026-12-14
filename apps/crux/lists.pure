@@ -195,4 +195,4 @@
     (if (route.get q "/api/climbs/:id/get_badge_list_that_climb_is_in") (api-badge-list x)
     (if (route.get q "/api/gyms/:gym_slug/badged_climbs") (api-badged-climbs x)
     (if (route.post q "/api/like_climb/:id") (api-like x)
-      (profile-calls x))))))))))))))))))
+      (leader-calls x))))))))))))))))))

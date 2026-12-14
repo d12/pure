@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -176,3 +176,12 @@
 (test crux-badges (let d (. http.tx db (post-as (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/climb_lists/create_public" "{\"name\":\"Classics\",\"icon\":\"⭐\",\"list_is_owned_by_gym\":true,\"list_gives_climbs_badges\":true}" 8))
     "/api/climb_lists/5/add_climb/1" "" 8))
   (and (has (get-as d "/api/gyms/granite-hall/badged_climbs" "" 0) "[{\"badge\":\"⭐\",\"climb_id\":1}]") (has (get-as d "/api/climbs/1/get_badge_list_that_climb_is_in" "" 0) "\"name\":\"Classics\""))))
+; ---- community leaderboards
+(def t-board () db (. http.tx db (post-as (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 8)) "/api/like_climb/1" "{\"liked\":true}" 8)))
+(test crux-board-senders (has (get-as (t-board) "/api/gyms/granite-hall/leaderboard" "" 7)
+  "[[{\"points\":1,\"userId\":8,\"userName\":\"Bo\",\"userProfilePicUrl\":null},{\"points\":0,\"userId\":7,\"userName\":\"Ada\",\"userProfilePicUrl\":null}],"))
+(test crux-board-setters (has (get-as (t-board) "/api/gyms/granite-hall/leaderboard" "days=7" 7)
+  "[{\"points\":1,\"userId\":7,\"userName\":\"Ada\",\"userProfilePicUrl\":null}],[{\"points\":1,\"userId\":7,\"userName\":\"Ada\",\"userProfilePicUrl\":null}]]"))
+(test crux-board-own-send (let d (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 7))
+  (has (get-as d "/api/gyms/granite-hall/leaderboard_last_30_days" "" 7) "],[{\"points\":0,\"userId\":7,\"userName\":\"Ada\",\"userProfilePicUrl\":null}]]")))
+(test crux-board-days (== (http.status (get-as (world) "/api/gyms/granite-hall/leaderboard" "days=9" 7)) 422))
