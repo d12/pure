@@ -1,0 +1,63 @@
+; load: lib/bytes.pure
+; Pure standard library: rate limits kept in the database (docs/logging.md).  Load it beside a program:
+;   pure test lib/bytes.pure lib/ratelimit.pure my.pure
+; A fixed-window counter per key, as Rack::Attack's throttle keeps one: at most `limit` hits are admitted in each
+; window of `period` ms (windows start at multiples of period).  The counter is a key in the database, so it is
+; shared by every worker and server, and a hit is part of the request's transaction: two racing hits are
+; serialized by the commit, never both counted against one stale value.  A refused hit writes nothing, so a
+; flood of refused requests costs no commits.  The key names what is limited: "ip:203.0.113.7", "user:42",
+; "key:" ++ an API key's id; several limits are several calls.
+;
+; Keys: ~rl/ NAME -> be64 window start ++ be64 hits in it.  One key per name whatever the traffic; rate.sweep
+; deletes the names whose window has passed (run it from a --tick job).
+;
+; Guarantee (proved below for every database, key, time, limit and period): an admitted hit adds exactly one to
+; the window's count and leaves it at most `limit`; a refused hit changes nothing; no other key changes.  So
+; however hits interleave, a window admits at most `limit` of them.  A fixed window lets 2 x limit through
+; across a window boundary (the end of one and the start of the next); halve the period for a tighter bound.
+
+(rec rate.verdict (ok int) (count int) (retry-ms int) (db db)) ; ok: admitted; count: hits in the window, this one included if ok
+(def rate.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def rate.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def rate.key ((name bytes)) bytes (bytes.concat "~rl/" name))
+(def rate.period (p) (if (< p 1) 1 p))
+(def rate.window (now p) (- now (% now (rate.period p)))) ; the start of now's window (now >= 0)
+(def rate.count ((d db) (name bytes) now p) ; hits admitted in now's window so far
+  (let v (db-get d (rate.key name) "") (if (and (== (len v) 16) (== (rate.at64 v 0) (rate.window now p))) (rate.at64 v 8) 0)))
+(def rate.hit ((d db) (name bytes) now limit p) rate.verdict
+  (let w (rate.window now p) (let c (rate.count d name now p)
+    (if (< c limit) (new rate.verdict 1 (+ c 1) 0 (db-put d (rate.key name) (bytes.concat (rate.be64 w) (rate.be64 (+ c 1)))))
+      (new rate.verdict 0 c (- (+ w (rate.period p)) now) d)))))
+(def rate.left ((d db) (name bytes) now limit p) (max 0 (- limit (rate.count d name now p)))) ; for RateLimit-Remaining
+(rec rate.swept (db db) (after bytes) (n int))
+(def rate.sweep ((d db) now p max) db ; delete up to max names whose window ended before now's (a recurring job)
+  (let w (rate.window now p)
+    (. rate.swept db (for i 0 max s (new rate.swept d "~rl/" 0)
+      (let k (db-next (. rate.swept db s) (. rate.swept after s) "")
+        (if (not (bytes.starts-with k "~rl/")) s
+          (new rate.swept (if (< (rate.at64 (db-get (. rate.swept db s) k "") 0) w) (db-del (. rate.swept db s) k) (. rate.swept db s)) k (+ (. rate.swept n s) 1))))))))
+
+; ---- tests
+(def rate.hits ((d db) n now) db (for i 0 n e d (. rate.verdict db (rate.hit e "ip:1" now 3 60000))))
+(test rate-admits-limit (let d (rate.hits (db-empty) 3 1000) (and (== (rate.count d "ip:1" 1000 60000) 3)
+  (let v (rate.hit d "ip:1" 1500 3 60000) (and (and (not (. rate.verdict ok v)) (== (. rate.verdict retry-ms v) 58500)) (== (. rate.verdict count v) 3))))))
+(test rate-new-window (let v (rate.hit (rate.hits (db-empty) 3 1000) "ip:1" 60000 3 60000) (and (. rate.verdict ok v) (== (. rate.verdict count v) 1))))
+(test rate-keys-apart (let d (rate.hits (db-empty) 3 1000) (and (. rate.verdict ok (rate.hit d "ip:2" 1000 3 60000)) (== (rate.left d "ip:2" 1000 3 60000) 3))))
+(test rate-refused-writes-nothing (let d (rate.hits (db-empty) 3 1000) (let e (. rate.verdict db (rate.hit d "ip:1" 1000 3 60000)) (and (== (db-count e) 1) (bytes.eq (db-get e (rate.key "ip:1") "") (db-get d (rate.key "ip:1") ""))))))
+(test rate-sweep (let d (. rate.verdict db (rate.hit (rate.hits (db-empty) 2 1000) "ip:9" 61000 3 60000))
+  (let s (rate.sweep d 61000 60000 10) (and (== (rate.count s "ip:9" 61000 60000) 1) (not (db-has s (rate.key "ip:1")))))))
+
+; ---- proofs, for every database, name, time, limit and period
+(prove rate-admit-counts-one ((d db) (name bytes) now limit p)
+  (let v (rate.hit d name now limit p)
+    (or (not (. rate.verdict ok v)) (== (rate.count (. rate.verdict db v) name now p) (+ (rate.count d name now p) 1)))))
+(prove rate-never-over-limit ((d db) (name bytes) now limit p)
+  (let v (rate.hit d name now limit p)
+    (or (not (. rate.verdict ok v)) (<= (rate.count (. rate.verdict db v) name now p) limit))))
+(prove rate-refused-unchanged ((d db) (name bytes) now limit p (k bytes))
+  (let v (rate.hit d name now limit p)
+    (or (. rate.verdict ok v) (bytes.eq (db-get (. rate.verdict db v) k "?") (db-get d k "?")))))
+(prove rate-other-keys-unchanged ((d db) (name bytes) now limit p (k bytes))
+  (or (bytes.eq k (rate.key name)) (bytes.eq (db-get (. rate.verdict db (rate.hit d name now limit p)) k "?") (db-get d k "?"))))
+(prove rate-retry-in-window ((d db) (name bytes) now limit p)
+  (let v (rate.hit d name now limit p) (or (or (. rate.verdict ok v) (< now 0)) (and (> (. rate.verdict retry-ms v) 0) (<= (. rate.verdict retry-ms v) (rate.period p))))))

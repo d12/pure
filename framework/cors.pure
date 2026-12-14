@@ -1,0 +1,51 @@
+; load: lib/bytes.pure framework/http.pure
+; Cross-origin requests (CORS, https://fetch.spec.whatwg.org/#http-cors-protocol), as rack-cors answers them, for a
+; public API or a front end on another origin.  Load with lib/bytes.pure framework/http.pure.
+;   (def cors.api () cors.policy (new cors.policy "https://app.example.com https://admin.example.com" "GET, POST, DELETE" "content-type, authorization" 7200 1 "x-request-id"))
+;   (if (cors.preflight r) (cors.answer (cors.api) r) (cors.apply (cors.api) r (handle r)))
+; origins: exact origins separated by spaces, or "*" for any (never with credentials: such a policy allows nothing,
+; since browsers refuse "*" with credentials and echoing every origin would hand any site the user's cookies).
+; A disallowed origin gets no CORS headers at all, so the browser keeps the response from the page; the request
+; itself still runs, so CORS is never a substitute for CSRF protection (framework/session.pure).
+
+(rec cors.policy (origins bytes) (methods bytes) (headers bytes) (max-age int) (credentials int) (expose bytes))
+(def cors.listed ((list bytes) (o bytes)) ; o is one of the space-separated entries (exactly)
+  (let n (bytes.split-count list 32) (for i 0 n hit 0 (or hit (let e (bytes.split-nth list 32 i) (and (> (len e) 0) (bytes.eq e o)))))))
+(def cors.mode ((star int) (listed int) (credentials int) (has-origin int)) ; 0: no CORS headers; 1: "*"; 2: echo the origin
+  (if (not has-origin) 0 (if (and star (not credentials)) 1 (if listed 2 0))))
+(def cors.mode-of ((p cors.policy) (o bytes))
+  (cors.mode (bytes.eq (. cors.policy origins p) "*") (cors.listed (. cors.policy origins p) o) (. cors.policy credentials p) (> (len o) 0)))
+(def cors.origin-value ((p cors.policy) (o bytes)) bytes (let m (cors.mode-of p o) (if (== m 1) "*" (if (== m 2) o ""))))
+(def cors.preflight ((r http.request)) ; OPTIONS with Origin and Access-Control-Request-Method
+  (and (bytes.eq (. http.request method r) "OPTIONS") (and (> (len (http.header r "origin")) 0) (> (len (http.header r "access-control-request-method")) 0))))
+(def cors.with-origin ((p cors.policy) (r http.request) (res http.response)) http.response
+  (let o (http.header r "origin") (let v (cors.origin-value p o)
+    (if (== (len v) 0) (if (> (len o) 0) (http.with-header res "vary" "origin") res)
+      (http.with-header (http.with-header (http.with-header res "access-control-allow-origin" v) "vary" "origin")
+        "access-control-allow-credentials" (if (. cors.policy credentials p) "true" ""))))))
+(def cors.answer ((p cors.policy) (r http.request)) http.response ; the preflight's answer: 204, with the policy if the origin is allowed
+  (let res (cors.with-origin p r (http.respond 204 ""))
+    (if (== (cors.mode-of p (http.header r "origin")) 0) res
+      (http.with-header (http.with-header (http.with-header res "access-control-allow-methods" (. cors.policy methods p))
+        "access-control-allow-headers" (. cors.policy headers p)) "access-control-max-age" (if (> (. cors.policy max-age p) 0) (bytes.format-int (. cors.policy max-age p)) "")))))
+(def cors.apply ((p cors.policy) (r http.request) (res http.response)) http.response ; an actual request's response
+  (let c (cors.with-origin p r res) (if (== (cors.mode-of p (http.header r "origin")) 0) c (http.with-header c "access-control-expose-headers" (. cors.policy expose p)))))
+
+; ---- tests
+(def cors.p () cors.policy (new cors.policy "https://app.example.com https://admin.example.com" "GET, POST" "content-type" 600 1 ""))
+(def cors.rq ((m bytes) (h bytes)) http.request (new http.request m "/api/x" "" h "" 0 "" ""))
+(test cors-preflight-allowed (let r (cors.rq "OPTIONS" "origin: https://app.example.com\r\naccess-control-request-method: POST\r\n") (let o (http.render (cors.answer (cors.p) r) 0)
+  (and (cors.preflight r) (and (bytes.starts-with o "HTTP/1.1 204 ") (and (bytes.contains o "access-control-allow-origin: https://app.example.com\r\n")
+    (and (bytes.contains o "access-control-allow-credentials: true\r\n") (and (bytes.contains o "access-control-allow-methods: GET, POST\r\n") (bytes.contains o "access-control-max-age: 600\r\n")))))))))
+(test cors-other-origin (let r (cors.rq "OPTIONS" "origin: https://evil.example\r\naccess-control-request-method: POST\r\n") (let o (http.render (cors.answer (cors.p) r) 0)
+  (and (not (bytes.contains o "access-control-")) (bytes.contains o "vary: origin\r\n")))))
+(test cors-prefix-is-not-a-match (== (cors.mode-of (cors.p) "https://app.example.co") 0))
+(test cors-star (let p (new cors.policy "*" "GET" "" 0 0 "") (bytes.eq (cors.origin-value p "https://x.example") "*")))
+(test cors-star-with-credentials-allows-nothing (== (cors.mode-of (new cors.policy "*" "GET" "" 0 1 "") "https://x.example") 0))
+(test cors-apply (let o (http.render (cors.apply (cors.p) (cors.rq "GET" "origin: https://admin.example.com\r\n") (http.text 200 "ok")) 0)
+  (and (bytes.contains o "access-control-allow-origin: https://admin.example.com\r\n") (not (cors.preflight (cors.rq "GET" "origin: https://admin.example.com\r\n"))))))
+
+; ---- proofs over the decision, for every combination
+(prove cors-never-star-with-credentials (s l c o) (or (not c) (!= (cors.mode s l c o) 1)))
+(prove cors-echo-only-listed (s l c o) (or (!= (cors.mode s l c o) 2) l))
+(prove cors-no-origin-no-headers (s l c) (== (cors.mode s l c 0) 0))
