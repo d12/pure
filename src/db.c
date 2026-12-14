@@ -297,7 +297,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ENC, DB_DEC, DB_DECH, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_ENC, DB_DEC, DB_DECH, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -320,6 +320,34 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * equality because block values are canonical; a loop (bytes.eq's old body) made every claim about it need induction */
 static i64 same_prim(i64 a, i64 b) { i64 n = *(i64 *)a; return n == *(i64 *)b && !memcmp((u8 *)a + 8, (u8 *)b + 8, n); }
 static i64 samet_prim(i64 a, i64 b) { DB_MARK(DB_SAME); return same_prim(a, b); }
+/* (order-ints keys), (order-bytes keys): the stable permutation that sorts the keys (ints signed; bytes unsigned bytewise,
+ * then shorter first, as bytes.compare).  The same answer as lib/sort.pure's merge sort, in O(n) passes of a radix sort
+ * (ints) or an O(n log n) merge sort in C (bytes), because a fold in Pure cannot update in place.  For proofs it is an
+ * uninterpreted function of the keys. */
+static i64 ord_out(i64 n) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * n; if (c[0] > c[1] || n > (1LL << 32)) __builtin_trap(); *(i64 *)p = n; return p; }
+static i64 ordi_prim(i64 k) {
+    i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n); if (!n) return r;
+    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); u64 *kk = xmalloc(n * 8); for (i64 i = 0; i < n; i++) { a[i] = i; kk[i] = (u64)key[i] ^ (1ULL << 63); }
+    for (int sh = 0; sh < 64; sh += 16) { /* LSD radix, 16 bits a pass, skipped when every key has the same digit */
+        static i64 cnt[65537]; memset(cnt, 0, sizeof cnt); for (i64 i = 0; i < n; i++) cnt[1 + ((kk[i] >> sh) & 0xffff)]++;
+        int same = 0; for (int d = 1; d <= 65536; d++) if (cnt[d] == n) same = 1; if (same) continue;
+        for (int d = 1; d <= 65536; d++) cnt[d] += cnt[d - 1];
+        for (i64 i = 0; i < n; i++) { u32 x = a[i]; b[cnt[(kk[x] >> sh) & 0xffff]++] = x; } u32 *t = a; a = b; b = t; }
+    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); free(kk); return r;
+}
+static int ordb_le(i64 x, i64 y) { i64 m = *(i64 *)x, n = *(i64 *)y; int c = memcmp((u8 *)x + 8, (u8 *)y + 8, m < n ? m : n); return c ? c < 0 : m <= n; }
+static i64 ordb_prim(i64 k) {
+    i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n); if (!n) return r;
+    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); for (i64 i = 0; i < n; i++) a[i] = i;
+    for (i64 w = 1; w < n; w *= 2) { /* bottom-up merge sort, stable: ties take the left run */
+        for (i64 s = 0; s < n; s += 2 * w) { i64 m = s + w < n ? s + w : n, e = s + 2 * w < n ? s + 2 * w : n, i = s, j = m, o = s;
+            while (i < m && j < e) b[o++] = ordb_le(key[a[i]], key[a[j]]) ? a[i++] : a[j++];
+            while (i < m) b[o++] = a[i++]; while (j < e) b[o++] = a[j++]; }
+        u32 *t = a; a = b; b = t; }
+    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); return r;
+}
+static i64 ordit_prim(i64 k) { DB_MARK(DB_ORDI); return ordi_prim(k); }
+static i64 ordbt_prim(i64 k) { DB_MARK(DB_ORDB); return ordb_prim(k); }
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
 /* (flat n i piece): the pieces for i in [0, n) concatenated, built in one pass.  Conversion (ast.c) makes it
@@ -525,10 +553,13 @@ static void db_init(void) {
         [DB_ENC] = { "encrypt", enc_prim, enct_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_DEC] = { "decrypt", dec_prim, dect_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_DECH] = { "decrypt-hkdf384", dech_prim, decht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ORDI] = { "order-ints", ordi_prim, ordit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
+        [DB_ORDB] = { "order-bytes", ordb_prim, ordbt_prim, 1, { T_INT }, T_INT },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
         d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
+        if (p == DB_ORDI || p == DB_ORDB) { d->pty[0] = arr_of(p == DB_ORDI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
@@ -590,6 +621,7 @@ static int db_smt_call(Buf *b, Node *e) {
         if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
+    case DB_ORDI: case DB_ORDB: return smt_ufcall(b, defs[e->a], e);
     }
 #undef K
     return 0;

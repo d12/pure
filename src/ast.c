@@ -29,18 +29,18 @@ static const char *prim_names[NPRIM] = { "+", "-", "*", "/", "%", "band", "bor",
                                          "==", "!=", "<", "<=", ">", ">=", "neg", "not" };
 static int prim_sym[NPRIM];
 static int S_def, S_test, S_prove, S_if, S_let, S_for, S_while, S_and, S_or;
-typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix, aux; u8 *str; int *arms; } Node; /* ty, ix (field index): set by the type check */
+typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix, aux, line; u8 *str; int *arms; } Node; /* ty, ix (field index): set by the type check */
 /* Sum types reuse records' nodes: K_NEW op 1 builds a variant (kid 0 is its tag), K_FIELD op 1 reads
  * the tag, op 2 reads field aux of variant v; K_INT op 1 is the tag of variant ix.  The type check
  * fills in tags and offsets from the sum's definition, which is a dependency like a record's. */
 /* nodes are never freed (an edit keeps the old version as prev), so they come from a slab: no malloc per node */
 static char *nd_slab; static size_t nd_left;
 static void *nd_alloc(size_t n) { n = (n + 7) & ~(size_t)7; if (n > nd_left) { nd_left = n > (1 << 20) ? n : (1 << 20); nd_slab = xcalloc(1, nd_left); } void *r = nd_slab; nd_slab += n; nd_left -= n; return r; }
-static Node *mk(u8 k, int n) { Node *e = nd_alloc(sizeof *e); e->k = k; e->n = n; if (n) e->kid = nd_alloc(n * sizeof(Node *)); return e; }
+static Node *mk(u8 k, int n) { Node *e = nd_alloc(sizeof *e); e->k = k; e->n = n; e->line = diag_line; if (n) e->kid = nd_alloc(n * sizeof(Node *)); return e; }
 
 enum { D_FN, D_TEST, D_PROVE, D_REC, D_CONTRACT }; /* a contract's callees are [request record, outcome sum, mold] (docs/effects.md) */
 typedef struct Def {
-    int sym; u8 kind; int np, nloc; Node *body;
+    int sym; u8 kind; int np, nloc, line; Node *body; /* line: where the form starts in its file (diagnostics only, never hashed) */
     int pty[6], rty; int *lty;   /* parameter, result and local types */
     int nf, *fname, *fty;        /* records: field names and types */
     int nv, *vname, *vnf, **vfname, **vfty; /* sums (kind D_REC, nv > 0): variants and their fields */
@@ -70,12 +70,13 @@ static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* stati
 
 static int env_sym[4096], env_idx[4096], env_n, cur_nloc;
 static int *cl_buf; static int cl_n, cl_cap;
-static Node *conv(SX *x);
+static Node *conv(SX *x); static Node *zero_node(int t, int depth);
 static Node *conv_bind(SX *name, SX *rest, int *idx) {
     if (name->k != 1) die("binder must be a name");
     *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_n++; (void)rest; return NULL;
 }
 static Node *conv(SX *x) {
+    if (x->line) diag_line = x->line;
     if (x->k == 0) { Node *e = mk(K_INT, 0); e->v = x->v; return e; }
     if (x->k == 3) { Node *e = mk(K_STR, 0); e->v = x->v; e->str = x->str; return e; }
     if (x->k == 1) {
@@ -86,13 +87,14 @@ static Node *conv(SX *x) {
     }
     if (!x->n || x->kid[0]->k != 1) die("bad form");
     int h = x->kid[0]->sym;
-    if (h == S_if) { if (x->n != 4) die("if takes 3"); Node *e = mk(K_IF, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
-    if (h == S_and || h == S_or) { if (x->n != 3) die("and/or take 2"); Node *e = mk(h == S_and ? K_AND : K_OR, 2); e->kid[0] = conv(x->kid[1]); e->kid[1] = conv(x->kid[2]); return e; }
+    if (h == S_if) { if (x->n != 4) die("(if cond then else): if takes 3, given %d", x->n - 1); Node *e = mk(K_IF, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
+    if (h == S_and || h == S_or) { if (x->n != 3) die("(%s a b) takes 2, given %d", sym_name[h], x->n - 1); Node *e = mk(h == S_and ? K_AND : K_OR, 2); e->kid[0] = conv(x->kid[1]); e->kid[1] = conv(x->kid[2]); return e; }
     if (h == S_let) {
-        if (x->n != 4) die("let takes 3"); Node *e = mk(K_LET, 2); e->kid[0] = conv(x->kid[2]);
+        if (x->n != 4) die("(let x value body): let takes 3, given %d", x->n - 1); Node *e = mk(K_LET, 2); e->kid[0] = conv(x->kid[2]);
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e;
     }
     if (h == S_len) { if (x->n != 2) die("(len a)"); Node *e = mk(K_LEN, 1); e->kid[0] = conv(x->kid[1]); return e; }
+    if (!strcmp(sym_name[h], "zero")) { if (x->n != 2) die("(zero T): the zero value of type T"); return zero_node(parse_type(x->kid[1]), 0); }
     if (h == S_get || h == S_bget) { if (x->n != 4) die("(get a i default)"); Node *e = mk(h == S_get ? K_GET : K_BGET, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
     if (h == S_arr || h == S_bytes) { /* (arr n i body): element i is body, for i in [0, max(n,0)) */
         if (x->n != 4) die("(arr n i body)"); Node *e = mk(h == S_arr ? K_ARR : K_BYTES, 2); e->kid[0] = conv(x->kid[1]);
@@ -114,7 +116,7 @@ static Node *conv(SX *x) {
         Node *ln = mk(K_CALL, 2); ln->a = Sl; add_dep(Sl); ln->kid[0] = mk(K_LOC, 0); ln->kid[0]->a = a; ln->kid[1] = conv(x->kid[3]); f->kid[4] = ln; env_n = save;
         Node *j = mk(K_CALL, 1); j->a = Sj; add_dep(Sj); j->kid[0] = f; return j; }
     for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) {
-        int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("%s takes %d", prim_names[p], ar);
+        int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d", prim_names[p], ar, x->n - 1);
         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
     }
     if (h == S_new) { /* (new R field-values...) */
@@ -188,8 +190,9 @@ static void merkle(Def *d) {
     d->mk = def_hash(d, 1); d->mk_state = 2;
 }
 static Def *parse_def(SX *f) {
-    if (f->k != 2 || f->n < 3 || f->kid[0]->k != 1) die("top-level form expected");
-    int h = f->kid[0]->sym; Def *d = xcalloc(1, sizeof *d);
+    if (f->line) diag_line = f->line;
+    if (f->k != 2 || f->n < 3 || f->kid[0]->k != 1) die("top-level form expected: (def ...), (rec ...), (sum ...), (test ...), (prove ...), ...");
+    int h = f->kid[0]->sym; Def *d = xcalloc(1, sizeof *d); d->line = f->line;
     if (f->kid[1]->k != 1) die("name expected"); d->sym = f->kid[1]->sym;
     env_n = 0; cur_nloc = 0; cl_n = 0; SX *body;
     if (!strcmp(sym_name[h], "summary")) { /* (summary NAME f params r post) = the claim (prove NAME params (let r (f params...) post)) */
