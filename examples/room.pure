@@ -1,0 +1,91 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure
+; Live updates in a front end (docs/frontend-wasm.md, "Live updates"): a chat room on the ui.fx socket effect.  The
+; first step opens the socket; on every "open" (the first, and each after a drop) the app subscribes again with the
+; cursor it has, so a reconnect resumes where it stopped, as framework/live.pure's channels expect.  Messages arrive
+; as {"id":N,"text":...}; one at or below the cursor is a repeat and is dropped, so a resume that overlaps shows
+; nothing twice.  Nothing is said while the socket is down; the page says it is reconnecting.  In the browser:
+;   pure wasm FILES -o room.wasm --step rm.main;  pure serve FILES rm.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/room-browser.cjs runs it in Chromium against a stand-in WebSocket server.
+(rec rm.model (texts (arr bytes)) (ids (arr int)) (cursor int) (online int) (draft bytes))
+(sum rm.event (none) (open) (got (id int) (text bytes)) (closed) (input (v bytes)) (send))
+(sum rm.fx (none) (connect) (subscribe (after int)) (say (text bytes)))
+(rec rm.step (model rm.model) (fx rm.fx))
+(def rm.init () rm.model (new rm.model (arr 0 i "") (arr 0 i 0) 0 0 ""))
+; decode parses the socket's JSON; update decides on the parsed values only (so claims never meet the parser)
+(def rm.decode ((e ui.ev)) rm.event
+  (case ui.sock (ui.sock-of "rm.live" e)
+    (open () (make rm.event open))
+    (closed (c) (make rm.event closed))
+    (message (t) (if (not (json.valid t)) (make rm.event none)
+      (let id (json.int-at t (json.field t 0 "id") -1) (if (< id 1) (make rm.event none) (make rm.event got id (json.str-at t (json.field t 0 "text")))))))
+    (none () (if (ui.is e "rm.input") (make rm.event input (. ui.ev value e)) (if (ui.is e "rm.send") (make rm.event send) (make rm.event none))))))
+(def rm.stay ((m rm.model)) rm.step (new rm.step m (make rm.fx none)))
+(def rm.update ((m rm.model) (e rm.event)) rm.step
+  (case rm.event e
+    (none () (rm.stay m))
+    (open () (new rm.step (with rm.model m (online 1)) (make rm.fx subscribe (. rm.model cursor m))))
+    (got (id t) (if (<= id (. rm.model cursor m)) (rm.stay m) ; a repeat (a resume overlaps what was seen)
+      (let n (len (. rm.model ids m))
+        (rm.stay (with rm.model m (texts (arr (+ n 1) i (if (< i n) (get (. rm.model texts m) i "") t))) (ids (arr (+ n 1) i (if (< i n) (get (. rm.model ids m) i 0) id))) (cursor id))))))
+    (closed () (rm.stay (with rm.model m (online 0))))
+    (input (v) (rm.stay (with rm.model m (draft v))))
+    (send () (let t (bytes.trim (. rm.model draft m)) (if (or (not (. rm.model online m)) (== (len t) 0)) (rm.stay m)
+      (new rm.step (with rm.model m (draft "")) (make rm.fx say t)))))))
+
+(def rm.tree ((m rm.model)) (arr view.node)
+  (let ids (. rm.model ids m) (let on (. rm.model online m)
+    (view.cat4
+      (view.leaf (view.text (view.n "h1") "Room"))
+      (view.leaf (view.text (view.attr (view.id (view.n "p") "rm-status") "role" "status") (if on "Live" "Reconnecting…")))
+      (view.el (view.attr (view.id (view.n "ol") "rm-log") "aria-live" "polite")
+        (view.flat (arr (len ids) i (view.leaf (view.text (view.key (view.n "li") (bytes.format-int (get ids i 0))) (get (. rm.model texts m) i ""))))))
+      (view.el (view.on (view.id (view.n "form") "rm-form") "rm.send")
+        (view.cat3
+          (view.leaf (view.text (view.attr (view.n "label") "for" "rm-draft") "Message"))
+          (view.leaf (view.value (view.attr (view.on (view.id (view.n "input") "rm-draft") "rm.input") "autocomplete" "off") (. rm.model draft m)))
+          (view.leaf (view.text (view.disabled (view.attr (view.id (view.n "button") "rm-send") "type" "submit") (not on)) "Send"))))))))
+
+(rec rm.in (state rm.model) (in bytes))
+(rec rm.out (state rm.model) (out bytes))
+(def rm.wire ((f rm.fx)) (arr ui.fx)
+  (case rm.fx f
+    (none () (ui.none))
+    (connect () (ui.one (make ui.fx socket "rm.live" "/live")))
+    (subscribe (a) (ui.one (make ui.fx say "rm.live" (json.bytes (json.obj (json.f+ (json.f "subscribe" (json.str "room")) (json.f "after" (json.int a))))))))
+    (say (t) (ui.one (make ui.fx say "rm.live" (json.bytes (json.obj (json.f "say" (json.str t)))))))))
+(def rm.go ((m rm.model) (msg bytes)) rm.step
+  (let e (ui.event msg) (if (ui.is e "init") (new rm.step (rm.init) (make rm.fx connect)) (rm.update m (rm.decode e)))))
+(def rm.main ((x rm.in)) rm.out
+  (let s (rm.go (. rm.in state x) (. rm.in in x)) (new rm.out (. rm.step model s) (ui.out (view.html (rm.tree (. rm.step model s))) (rm.wire (. rm.step fx s))))))
+
+(def rm.run ((msgs (arr bytes))) rm.model (for i 0 (len msgs) m (rm.init) (. rm.step model (rm.go m (get msgs i "")))))
+(def rm.got (id (t bytes)) bytes (ui.msg "rm.live" "message" (json.bytes (json.obj (json.f+ (json.f "id" (json.int id)) (json.f "text" (json.str t)))))))
+(test rm-init-connects (bytes.eq (ui.fx-of (. rm.out out (rm.main (new rm.in (rm.init) (ui.init ""))))) "[[\"socket\",\"rm.live\",\"/live\"]]"))
+(test rm-open-subscribes-with-cursor (let m (rm.run (arr 3 i (if (== i 0) (ui.msg "rm.live" "open" "") (if (== i 1) (rm.got 4 "hi") (ui.msg "rm.live" "closed" "1006")))))
+  (bytes.eq (ui.fx-of (. rm.out out (rm.main (new rm.in m (ui.msg "rm.live" "open" ""))))) "[[\"say\",\"rm.live\",\"{\\\"subscribe\\\":\\\"room\\\",\\\"after\\\":4}\"]]")))
+(test rm-repeats-dropped (let m (rm.run (arr 4 i (if (== i 0) (ui.msg "rm.live" "open" "") (if (== i 3) (rm.got 1 "a") (rm.got i (if (== i 1) "a" "b"))))))
+  (and (== (len (. rm.model texts m)) 2) (bytes.contains (html.bytes (view.html (rm.tree m))) "<li data-key=\"1\">a</li><li data-key=\"2\">b</li></ol>"))))
+(test rm-send-says-and-clears (let m (rm.run (arr 2 i (if (== i 0) (ui.msg "rm.live" "open" "") (ui.msg "rm.input" "" " hello ")))) (let o (rm.main (new rm.in m (ui.msg "rm.send" "" "")))
+  (and (bytes.eq (ui.fx-of (. rm.out out o)) "[[\"say\",\"rm.live\",\"{\\\"say\\\":\\\"hello\\\"}\"]]") (bytes.eq (. rm.model draft (. rm.out state o)) "")))))
+(test rm-offline-keeps-draft (let m (rm.run (arr 2 i (if (== i 0) (ui.msg "rm.input" "" "hi") (ui.msg "rm.send" "" "")))) (and (bytes.eq (. rm.model draft m) "hi")
+  (bytes.contains (html.bytes (view.html (rm.tree m))) "Reconnecting…"))))
+(test rm-bad-message-ignored (== (len (. rm.model ids (rm.run (arr 2 i (if (== i 0) (ui.msg "rm.live" "open" "") (ui.msg "rm.live" "message" "{oops")))))) 0))
+(test rm-accessible (bytes.eq (view.a11y (rm.tree (rm.run (arr 2 i (if (== i 0) (ui.msg "rm.live" "open" "") (rm.got 1 "a")))))) ""))
+; the cursor never goes back, so a resume asks only for what is new
+(prove rm-cursor-never-decreases ((m rm.model) (e rm.event)) (>= (. rm.model cursor (. rm.step model (rm.update m e))) (. rm.model cursor m)))
+; a message at or below the cursor changes nothing on the page (no duplicates after a resume)
+(prove rm-repeat-changes-nothing ((m rm.model) id (t bytes))
+  (or (> id (. rm.model cursor m)) (== (len (. rm.model ids (. rm.step model (rm.update m (make rm.event got id t))))) (len (. rm.model ids m)))))
+; nothing is said while the socket is down
+(prove rm-silent-offline ((m rm.model) (e rm.event))
+  (or (. rm.model online m) (case rm.fx (. rm.step fx (rm.update m e)) (say (t) 0) (none () 1) (connect () 1) (subscribe (a) 1))))
+(prove wrong-rm-always-accepts ((m rm.model) id (t bytes))
+  (== (len (. rm.model ids (. rm.step model (rm.update m (make rm.event got id t))))) (+ (len (. rm.model ids m)) 1)))
+
+(def rm.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (html.page 200 (ui.doc "Room" (html.empty) "/ui.js" (ui.mount "/room.wasm" "" (. http.request now q) (view.html (rm.tree (rm.init))))))
+      (http.respond 404 "not found\n")))))
+(def rm.serve ((x http.in)) http.out (http.send (rm.handle (http.parse x))))

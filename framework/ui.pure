@@ -33,7 +33,14 @@
   ; file's), or as the multipart part FIELD (framework/multipart.pure reads it).  The reply comes back as event TAG,
   ; and, when progress is not "", event PROGRESS with arg = bytes sent and value = the total, at each whole percent
   (upload (tag bytes) (progress bytes) (method bytes) (url bytes) (file bytes) (field bytes))
-  (abort (tag bytes))) ; stop the upload whose reply is TAG: its reply comes back with status 0
+  (abort (tag bytes)) ; stop the upload whose reply is TAG: its reply comes back with status 0
+  ; a WebSocket named TAG to url (a path is made ws:// or wss:// on the page's host); a second socket effect with the
+  ; same TAG and url keeps the open one.  Events come back as TAG with arg "open", "message" (value: the text) or
+  ; "closed" (value: the close code).  A socket that drops is opened again after 1, 2, 4 ... 30 s, and "open" comes
+  ; again: the app sends what resumes it (its subscriptions, the cursor it has), as framework/live.pure expects
+  (socket (tag bytes) (url bytes))
+  (say (tag bytes) (text bytes)) ; send text on socket TAG; dropped unless it is open (the app knows: it saw "open")
+  (hangup (tag bytes))) ; close socket TAG for good: no reconnect, no "closed" event
 (def ui.event ((in bytes)) ui.ev
   (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
     (let b (bytes.index-of-byte rest 9)
@@ -43,6 +50,12 @@
 (def ui.ok ((e ui.ev)) (let s (ui.arg e) (and (>= s 200) (< s 300)))) ; a fetch reply with a 2xx status
 (def ui.msg ((kind bytes) (arg bytes) (value bytes)) bytes (bytes.join (arr 5 i (if (== i 0) kind (if (== i 1) "\t" (if (== i 2) arg (if (== i 3) "\t" value))))))) ; what the shim sends: for tests
 
+; ---- sockets: what an event says about socket tag
+(sum ui.sock (none) (open) (message (text bytes)) (closed (code int)))
+(def ui.sock-of ((tag bytes) (e ui.ev)) ui.sock
+  (if (not (ui.is e tag)) (make ui.sock none)
+    (let a (. ui.ev arg e) (if (bytes.eq a "open") (make ui.sock open) (if (bytes.eq a "message") (make ui.sock message (. ui.ev value e))
+      (if (bytes.eq a "closed") (make ui.sock closed (bytes.parse-int (. ui.ev value e))) (make ui.sock none)))))))
 ; ---- files the page holds.  preview is a blob: URL for a raster image (png, jpeg, gif, webp, avif), else "": an
 ; <img src> may show it before anything is uploaded (framework/html.pure lets blob: through in src only)
 (rec ui.file (id bytes) (name bytes) (size int) (type bytes) (preview bytes))
@@ -67,7 +80,10 @@
     (title (s) (arr 2 i (if (== i 0) "title" s)))
     (store (k v) (arr 3 i (if (== i 0) "store" (if (== i 1) k v))))
     (upload (t p m u f fl) (arr 7 i (if (== i 0) "upload" (if (== i 1) t (if (== i 2) p (if (== i 3) m (if (== i 4) u (if (== i 5) f fl))))))))
-    (abort (t) (arr 2 i (if (== i 0) "abort" t)))))
+    (abort (t) (arr 2 i (if (== i 0) "abort" t)))
+    (socket (t u) (arr 3 i (if (== i 0) "socket" (if (== i 1) t u))))
+    (say (t x) (arr 3 i (if (== i 0) "say" (if (== i 1) t x))))
+    (hangup (t) (arr 2 i (if (== i 0) "hangup" t)))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes
@@ -131,6 +147,9 @@
 (test ui-files-lines (let fs (ui.files (bytes.cat3 (ui.file-line "f1" "a.png" 2048 "image/png") "\tblob:x\n" (ui.file-line "f2" "b c.pdf" 9 "application/pdf")))
   (and (== (len fs) 2) (and (bytes.eq (. ui.file preview (get fs 0 (zero ui.file))) "blob:x")
     (let b (get fs 1 (zero ui.file)) (and (bytes.eq (. ui.file name b) "b c.pdf") (and (== (. ui.file size b) 9) (bytes.eq (. ui.file preview b) ""))))))))
+(test ui-sock-events (and (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "chat" "message" "{\"a\":1}"))) (message (t) (bytes.eq t "{\"a\":1}")) (none () 0) (open () 0) (closed (c) 0))
+  (and (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "chat" "closed" "1006"))) (closed (c) (== c 1006)) (none () 0) (open () 0) (message (t) 0))
+    (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "other" "open" ""))) (none () 1) (open () 0) (message (t) 0) (closed (c) 0)))))
 (test ui-files-none (== (len (ui.files "")) 0))
 (test ui-upload-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx upload "p.sent" "p.progress" "POST" "/photos" "f1" "photo"))))
   "[[\"upload\",\"p.sent\",\"p.progress\",\"POST\",\"/photos\",\"f1\",\"photo\"]]"))
