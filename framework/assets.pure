@@ -6,7 +6,9 @@
 ; from the mapping after the head (src/blob.c, src/host.c).  Everything about HTTP is here:
 ;   - content types by extension, and x-content-type-options: nosniff;
 ;   - precompressed variants: PATH.br and PATH.gz beside PATH (the JS build writes them) are chosen by
-;     accept-encoding (br, then gzip), with content-encoding and vary: accept-encoding; nothing compresses at run time;
+;     accept-encoding (br, then gzip), with content-encoding and vary: accept-encoding; a compressible file (text, JSON,
+;     JS, SVG, Wasm; 1 KB to 16 MB) with neither is gzipped at level 9 on its first request, once per worker, and kept
+;     in the (cached ...) table (docs/caching.md); its ETag is the file's with "-gz", and it has no byte ranges;
 ;   - ETags: the chosen file's content hash, so a file has a new tag exactly when its bytes change; if-none-match -> 304;
 ;   - caching: a fingerprinted name (a run of at least 8 hex digits after '-' or '.', before a '.', as rspack and
 ;     Vite write them) is public for a year and immutable; HTML, JSON, the web manifest and unfingerprinted JS
@@ -80,16 +82,24 @@
         (assets.no-cache) "public, max-age=3600")))) ; wasm: a page's server render and its module must be the same build
 
 ; ---- content negotiation: does accept-encoding (lower case) name tok, other than with q=0?
-(def assets.tok-end (c) (or (or (== c 0) (== c 44)) (or (== c 59) (== c 32))))
-(def assets.accepts ((ae bytes) (tok bytes))
-  (let i (bytes.find ae tok)
-    (and (and (>= i 0) (or (== i 0) (let c (bget ae (- i 1) 0) (or (== c 32) (== c 44)))))
-      (and (assets.tok-end (bget ae (+ i (len tok)) 0))
-        (let q (bytes.trim (bytes.slice ae (+ i (len tok)) (+ (+ i (len tok)) 8)))
-          (not (or (bytes.starts-with q ";q=0,") (or (bytes.eq q ";q=0") (bytes.starts-with q ";q=0.0")))))))))
+(def assets.accepts ((ae bytes) (tok bytes)) (http.accepts ae tok))
 (def assets.coding ((f assets.file) (ae bytes)) ; 2 br, 1 gzip, 0 identity
   (if (and (assets.ref? (. assets.file br f)) (assets.accepts ae "br")) 2
     (if (and (assets.ref? (. assets.file gz f)) (assets.accepts ae "gzip")) 1 0)))
+(def assets.squeezable ((f assets.file)) ; no prebuilt variant, and worth gzipping at run time
+  (let n (http.blob-len (. assets.file ref f))
+    (and (and (not (assets.ref? (. assets.file br f))) (not (assets.ref? (. assets.file gz f))))
+      (and (and (>= n 1024) (<= n 16777216)) (http.compressible (assets.type (. assets.file path f)))))))
+(def assets.gz-of ((ref bytes)) bytes (http.gzip (blob-read ref 0 (http.blob-len ref)) 9))
+(cached assets.gz assets.gz-of) ; under pure serve: once per worker and file (the reference names the content)
+(def assets.serve-gz ((q http.request) (f assets.file) (cache bytes)) http.response
+  (let tag (bytes.concat (bytes.slice (assets.etag (. assets.file ref f)) 0 33) "-gz\"")
+    (let h (http.with-header (http.with-header (http.with-header (http.with-header (http.with-header (http.respond 200 "")
+      "content-type" (assets.type (. assets.file path f))) "cache-control" cache) "etag" tag) "vary" "accept-encoding") "content-encoding" "gzip")
+      (if (bytes.contains (http.header q "if-none-match") tag) (assets.with h 304 "" "" "")
+        (let z (assets.gz (. assets.file ref f))
+          (if (bytes.eq (. http.request method q) "HEAD") (http.with-header (assets.with h 200 "" "" "") "content-length" (bytes.format-int (len z)))
+            (http.with-header (new http.response 200 (. http.response headers h) z "") "x-content-type-options" "nosniff")))))))
 (def assets.variant ((f assets.file) coding) bytes (if (== coding 2) (. assets.file br f) (if (== coding 1) (. assets.file gz f) (. assets.file ref f))))
 (def assets.etag ((ref bytes)) bytes (bytes.cat3 "\"" (bytes.hex (bytes.slice ref 0 16)) "\"")) ; the content hash: strong
 
@@ -115,13 +125,14 @@
 (def assets.head ((f assets.file) (ref bytes) coding (cache bytes)) http.response
   (http.with-header (http.with-header (http.with-header (http.with-header (http.with-header (http.respond 200 "")
     "content-type" (assets.type (. assets.file path f))) "cache-control" cache) "etag" (assets.etag ref))
-    "vary" (if (or (assets.ref? (. assets.file br f)) (assets.ref? (. assets.file gz f))) "accept-encoding" ""))
+    "vary" (if (or (or (assets.ref? (. assets.file br f)) (assets.ref? (. assets.file gz f))) (assets.squeezable f)) "accept-encoding" ""))
     "content-encoding" (if (== coding 2) "br" (if (== coding 1) "gzip" ""))))
 (def assets.with ((r http.response) status (blob bytes) (extra bytes) (extra-v bytes)) http.response
   (http.with-header (http.with-header (new http.response status (. http.response headers r) "" blob) "x-content-type-options" "nosniff") extra extra-v))
 (def assets.size ((ref bytes)) (http.blob-len ref))
 ; serve a found file with the given cache-control
 (def assets.serve-as ((q http.request) (f assets.file) (cache bytes)) http.response
+  (if (and (assets.squeezable f) (assets.accepts (bytes.to-lower (http.header q "accept-encoding")) "gzip")) (assets.serve-gz q f cache)
   (let ae (bytes.to-lower (http.header q "accept-encoding")) (let coding (assets.coding f ae) (let ref (assets.variant f coding)
     (let h (assets.head f ref coding cache) (let size (assets.size ref)
       (if (bytes.contains (http.header q "if-none-match") (assets.etag ref)) (assets.with h 304 "" "" "")
@@ -133,7 +144,7 @@
                   (let r (assets.with h (if ranged 206 200) blob "content-range"
                            (if ranged (bytes.concat (bytes.cat3 "bytes " (bytes.format-int from) "-") (bytes.cat3 (bytes.format-int (. assets.span to sp)) "/" (bytes.format-int size))) ""))
                     (let r2 (if (== coding 0) (http.with-header r "accept-ranges" "bytes") r)
-                      (if (bytes.eq (. http.request method q) "HEAD") (http.with-header (new http.response (http.status r2) (. http.response headers r2) "" "") "content-length" (bytes.format-int n)) r2)))))))))))))))))
+                      (if (bytes.eq (. http.request method q) "HEAD") (http.with-header (new http.response (http.status r2) (. http.response headers r2) "" "") "content-length" (bytes.format-int n)) r2))))))))))))))))))
 (def assets.serve ((q http.request) (f assets.file)) http.response (assets.serve-as q f (assets.cache (. assets.file path f))))
 (def assets.readable ((q http.request)) (let m (. http.request method q) (or (bytes.eq m "GET") (bytes.eq m "HEAD"))))
 ; GET or HEAD of a file in dir at the request's path
@@ -183,6 +194,10 @@
   (and (bytes.eq (assets.cache "index.html") "no-cache") (bytes.eq (assets.cache "favicon.png") "public, max-age=3600"))))
 (test assets-accepts (and (and (assets.accepts "gzip, deflate, br, zstd" "br") (assets.accepts "br" "br"))
   (and (and (not (assets.accepts "gzip" "br")) (not (assets.accepts "br;q=0, gzip" "br"))) (and (not (assets.accepts "x-brotli" "br")) (assets.accepts "br;q=0.5" "br")))))
+(test assets-gzip-at-run-time (let body (bytes 5000 i (+ 97 (% i 5))) (let f (assets.f3 "app.js" body 0 0)
+  (let r (assets.serve (assets.req "GET" "/app.js" "accept-encoding: gzip\r\n") f) (let o (assets.out r)
+    (and (and (bytes.contains o "content-encoding: gzip\r\n") (bytes.contains o "-gz\"\r\n"))
+      (and (< (len (. http.response body r)) 200) (bytes.contains (assets.out (assets.serve (assets.req "GET" "/app.js" "") f)) "vary: accept-encoding\r\n"))))))))
 (test assets-brotli-chosen (let o (assets.out (assets.serve (assets.req "GET" "/packs/js/app-0123abcdef.js" "accept-encoding: gzip, br\r\n") (assets.f3 "packs/js/app-0123abcdef.js" "var a=1;" 1 1)))
   (and (and (bytes.contains o "content-encoding: br\r\n") (bytes.contains o "vary: accept-encoding\r\n"))
     (and (bytes.contains o "cache-control: public, max-age=31536000, immutable\r\n") (and (bytes.contains o "content-length: 11\r\n") (bytes.contains o "content-type: text/javascript"))))))

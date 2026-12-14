@@ -129,7 +129,7 @@ The surface syntax is an interchange format for agents. The canonical program is
 (def f (a (b T)) [T] expr)  function; a bare param is an int, the result type defaults to int; no recursion
 (rec R (field T) ...)       record type: a fixed-layout immutable block; records may nest but not cycle
                             a field named _x is sealed: only definitions named M.* (M = R up to its first ".")
-                            may build R with new or read _x, so a module controls every value of its type
+                            in R's own file may build R with new or read _x, so a module controls every value of its type
 (sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
 (generic (T ...) FORM)      a def, rec or sum template; NAME<A,...> names an instance anywhere a name goes (docs/generics.md)
 (test name expr)            closed int expression; passes iff it evaluates to nonzero

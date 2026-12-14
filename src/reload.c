@@ -66,7 +66,7 @@ static void rl_setup(void) {
 }
 static const char *rl_head(const char *s, size_t n, char *o) { size_t i = 0, k = 0; while (i < n && (s[i] == '(' || s[i] == ' ')) i++; while (i < n && k < 31 && s[i] != ' ' && s[i] != '\n' && s[i] != ')') o[k++] = s[i++]; o[k] = 0; return o; }
 /* one reload: every file whose content differs from what is loaded, applied as one edit; 1 if it was installed */
-static u16 *rl_own; static u8 *rl_chg; static int *rl_marks, rl_nmarks; static Def **rl_ds; static int rl_nd, rl_cd;
+static u8 *rl_chg; /* rl_own: types.c */ static int *rl_marks, rl_nmarks; static Def **rl_ds; static int rl_nd, rl_cd;
 static Table rl_tb[16]; static int rl_ntb; static int rl_pf[256]; static const char *rl_pfs[256]; static size_t rl_pfn[256]; static int rl_pffi[256], *rl_pfsym[256], rl_pfns[256], rl_npf;
 static Generic rl_gs[16]; static int rl_ngs, rl_gn0; /* templates a save replaced, and how many there were: put back if it is refused */
 static jmp_buf rl_jb; static char rl_why[480];
