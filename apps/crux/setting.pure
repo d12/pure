@@ -151,4 +151,4 @@
     (if (route.post q "/api/climbs/:id/save_as_draft") (api-climb-state x "draft" 1 "Only the setter can save this climb as a draft")
     (if (route.post q "/api/climbs/:id/destroy") (api-destroy-climb x)
     (if (route.post q "/api/generate_image_upload_url") (api-upload-url x)
-      (profile-calls x)))))))))))
+      (wall-calls x)))))))))))

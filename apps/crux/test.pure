@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -203,3 +203,14 @@
 (test crux-draft-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/climbs/5/save_as_draft" "" 8)) (== (http.status (get-as d "/api/climbs/5" "" 7)) 404)))
 (test crux-destroy-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/climbs/5/destroy" "" 8)) (== (http.status (get-as d "/api/climbs/5" "" 8)) 404)))
 (test crux-upload-url-prod (== (http.status (. http.tx res (post-as (world) "/api/generate_image_upload_url" "" 7))) 501))
+; ---- walls
+(def t-wall-body () bytes "{\"name\":\"Slab\",\"type\":\"wall\",\"adjustable_wall\":false}")
+(test crux-wall-add-not-staff (== (http.status (. http.tx res (post-as (world) "/api/gyms/granite-hall/create_gym_wall" (t-wall-body) 7))) 403))
+(test crux-wall-add (let t (post-as (t-staff) "/api/gyms/granite-hall/create_gym_wall" (t-wall-body) 8)
+  (and (has (. http.tx res t) "\"name\":\"Slab\"") (has (get-as (. http.tx db t) "/api/gyms/granite-hall/gym_walls" "" 0) "\"name\":\"Slab\""))))
+(test crux-wall-unique (has (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/create_gym_wall" "{\"name\":\"Cave\"}" 8)) "\"code\":\"name.must_be_unique\""))
+(test crux-wall-angles (has (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/create_gym_wall" "{\"name\":\"Board\",\"adjustable_wall\":true,\"min_angle\":20,\"max_angle\":42}" 8))
+  "\"angles\":[20,25,30,35,40,42]"))
+(test crux-wall-edit (has (. http.tx res (post-as (t-staff) "/api/gym_walls/1/edit_gym_wall" "{\"name\":\"Big cave\"}" 8)) "\"name\":\"Big cave\""))
+(test crux-wall-remove (let d (. http.tx db (post-as (t-staff) "/api/gym_walls/1/destroy_gym_wall" "" 8))
+  (not (has (get-as d "/api/gyms/granite-hall/gym_walls" "" 0) "\"name\":\"Cave\""))))
