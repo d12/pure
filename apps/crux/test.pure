@@ -2,7 +2,7 @@
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
-(def t-cfg () config (new config "https://www.cruxapp.ca" "public" "g-client" "com.example.web" ""))
+(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" ""))
 (def put-gym ((d db) (g gyms)) db (case gyms.saved (gyms.save d g) (ok (x) x) (taken (i) d)))
 (def put-user ((d db) (u users)) db (case users.saved (users.save d u) (ok (x) x) (taken (i) d)))
 (def put-climb ((d db) (c climbs)) db (case climbs.saved (climbs.save d c) (ok (x) x) (taken (i) d)))
@@ -65,7 +65,7 @@
 (test crux-send-future (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2030-01-01\"}" 7))) 400))
 (test crux-cross-site-refused (let t (call (world) "POST" "/api/send_climb/2" "" (bytes.concat (cookie-for 7) "origin: https://evil.example\r\n") "{\"send_date\":\"2025-12-06\"}")
   (and (== (http.status (. http.tx res t)) 403) (== (sends.count (. http.tx db t)) 0))))
-(test crux-same-origin-ok (== (http.status (. http.tx res (call (world) "POST" "/api/send_climb/2" "" (bytes.concat (cookie-for 7) "origin: https://www.cruxapp.ca\r\n") "{\"send_date\":\"2025-12-06\"}"))) 200))
+(test crux-same-origin-ok (== (http.status (. http.tx res (call (world) "POST" "/api/send_climb/2" "" (bytes.concat (cookie-for 7) "origin: https://crux.example\r\n") "{\"send_date\":\"2025-12-06\"}"))) 200))
 (test crux-unsend (let d (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7))
   (let t (post-as d "/api/destroy_send/1" "" 7)
     (and (has (. http.tx res t) "\"number_of_sends\":0") (and (== (sends.count (. http.tx db t)) 0)

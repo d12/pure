@@ -7,6 +7,7 @@ CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications \
+  ${CRUX_DROP:-} \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
   --clause 'climbs=(index by-list gym_id active climb_type)' \

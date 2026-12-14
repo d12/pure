@@ -34,7 +34,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 - Surfaces, by who sees them:
   - **Climbers** (the React SPA at `/app`, also wrapped as iOS and Android apps): gyms, walls, climbs (official, custom on photo walls, drafts), sends and attempts, sessions, comments and replies with photos and beta videos, fist bumps, climb lists, tags, foot rules, notifications, settings, offline mode, progress stats, community leaderboards, competitions (registration, scorecards, live leaderboards), Patreon supporter perks, data export, account deletion.
   - **Teams** (youth climbing teams, inside the SPA): rosters, guardians and child profiles, invitations, registration with questions and fees, waivers with signatures, events and RSVPs with slots, attendance, assignments and training logs, announcements with acknowledgements, chat and conversations with images, resources and files, medical info, dues with online payment (Stripe Connect), reminders, calendar feeds (ICS), CSV/ZIP exports, roster import.
-  - **Gym staff**: gym settings and info page, walls and wall changes (setting/unsetting), hold scanning (photo → hold masks by the ML hold server), grades and grade schemes, admins and roles, posters and social media images, analytics, climb imports from other apps, webhooks and API keys, plan upgrades and payment.
+  - **Gym staff**: gym settings and info page, walls and wall changes (setting/unsetting), hold scanning (photo → hold masks by the ML hold server), grades and grade schemes, admins and roles, posters and social media images, analytics, climb imports from other climbing apps, webhooks and API keys, plan upgrades and payment.
   - **Visitors**: a server-rendered marketing site (36 ERB pages: gyms, climbers, home walls, competitions, teams, articles, press, gym directory by country and city, contact form with a bot check), sitemaps, SEO meta for app URLs.
   - **Developers**: a public REST API (`/api/v1`, bearer API keys, CORS) and signed outgoing webhooks.
   - **Nat and site staff**: ActiveAdmin at `/site_admin`, custom dashboards (north star, MRR, social, beta videos), `bin/prod-admin` operations, gym claim and gym request queues, sales/outreach email, ads.
@@ -171,7 +171,7 @@ Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS he
 
 ## Porting: what the port itself found
 
-The port has started (`apps/crux/`, 2026-12-14): Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens (gym search, gym, walls, climbs list, climb, send, follow). `apps/crux/ROUTES.md` tracks every route. Writing it found these gaps, smallest first:
+The port has started (`apps/crux/`, 2026-12-14): Crux's tables and serializer shapes generated from its repository, sign-in, the SPA shell and the climber's first screens (gym search, gym, walls, climbs list, climb, send, follow). `apps/crux/ROUTES.md` tracks every route. `apps/crux/ROUTES.md` tracks every route. Writing it found these gaps, smallest first:
 
 | Gap | Status | Notes |
 |---|---|---|
