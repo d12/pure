@@ -1,0 +1,44 @@
+; load: lib/bytes.pure lib/text.pure lib/utf8.pure lib/binary.pure lib/csv.pure lib/sys.pure lib/zip.pure lib/xml.pure
+; Reading a spreadsheet: an .xlsx file is a ZIP of XML (docs/xml.md).  Prints the first sheet as CSV:
+;   pure run lib/bytes.pure lib/text.pure lib/utf8.pure lib/binary.pure lib/csv.pure lib/sys.pure lib/zip.pure lib/xml.pure examples/xlsx.pure xl.main BOOK.xlsx
+; Shared strings, inline strings, formula results and numbers as Excel stored them; empty cells stay empty, so
+; columns line up whatever the writer left out.
+(rec xl.in (args (arr bytes)) (step int) (files (arr sys.file)))
+(rec xl.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)))
+
+(def xl.max () (shl 1 28)) ; no part of a book may inflate past 256 MiB
+(def xl.part ((z bytes) (name bytes)) bytes ; a part of the package, "" if absent or damaged
+  (let es (zip.entries z) (let k (zip.find es name) (if (< k 0) "" (zip.data (zip.read z (get es k (zip.cd-entry "" 0)) (xl.max)))))))
+(def xl.strings ((x bytes)) (arr bytes) ; sharedStrings.xml: each <si> is its text runs joined (rich text has several <t>)
+  (let d (xml.parse x) (let si (xml.all d -1 "si")
+    (arr (len si) k (let ts (xml.all d (get si k 0) "t") (bytes.join (arr (len ts) j (xml.text d (get ts j 0)))))))))
+(def xl.col ((ref bytes)) ; "C7" -> 2: the letters of a cell reference, base 26
+  (- (for i 0 (len ref) c 0 (let b (bget ref i 0) (if (and (>= b 65) (<= b 90)) (+ (* c 26) (- b 64)) c))) 1))
+(def xl.value ((d xml.doc) c (ss (arr bytes))) bytes
+  (let t (xml.attr d c "t") (let v (xml.first d c "v")
+    (if (bytes.eq t "inlineStr") (xml.text d (xml.first d c "is"))
+      (if (< v 0) "" (let s (xml.text d v) (if (bytes.eq t "s") (get ss (bytes.parse-int s) "") s)))))))
+(def xl.rows ((sheet bytes) (ss (arr bytes))) (arr (arr bytes))
+  (let d (xml.parse sheet) (let rows (xml.all d -1 "row") ; a row's r attribute places it: writers leave empty rows out
+    (let num (arr (len rows) k (let n (bytes.parse-int (xml.attr d (get rows k 0) "r")) (if (> n 0) (- n 1) k)))
+    (let at-row (for k 0 (len rows) a (arr (+ 1 (for k 0 (len rows) m -1 (max m (get num k 0)))) i -1) (set a (get num k 0) k))
+    (arr (len at-row) r (if (< (get at-row r -1) 0) (arr 0 i "") (let cs (xml.all d (get rows (get at-row r 0) 0) "c")
+      (let w (+ 1 (for j 0 (len cs) m -1 (max m (xl.col (xml.attr d (get cs j 0) "r")))))
+        (let at (arr w i (while j 0 (len cs) h -1 (< h 0) (if (== (xl.col (xml.attr d (get cs j 0) "r")) i) j -1)))
+          (arr w i (let j (get at i -1) (if (< j 0) "" (xl.value d (get cs j 0) ss))))))))))))))
+(def xl.csv ((book bytes)) bytes
+  (csv.format (xl.rows (xl.part book "xl/worksheets/sheet1.xml") (xl.strings (xl.part book "xl/sharedStrings.xml")))))
+(def xl.main ((x xl.in)) xl.out
+  (let f (get (. xl.in files x) 0 (new sys.file "" 0 ""))
+    (if (== (len (. xl.in args x)) 0) (new xl.out "" "usage: xl.main BOOK.xlsx\n" 2 0 (arr 0 i ""))
+    (if (== (. xl.in step x) 0) (new xl.out "" "" 0 1 (arr 1 i (get (. xl.in args x) 0 "")))
+    (if (not (. sys.file ok f)) (new xl.out "" "xlsx: cannot read the file\n" 1 0 (arr 0 i ""))
+    (if (< (zip.eocd (. sys.file data f)) 0) (new xl.out "" "xlsx: not an .xlsx (ZIP) file\n" 1 0 (arr 0 i ""))
+      (new xl.out (xl.csv (. sys.file data f)) "" 0 0 (arr 0 i ""))))))))
+
+; ---- tests: a two-sheet book built here (what Excel writes, minus the parts this reader does not need)
+(def xl.book () bytes (zip.archive (arr 2 i (if (== i 0) "xl/sharedStrings.xml" "xl/worksheets/sheet1.xml"))
+  (arr 2 i (if (== i 0) "<sst><si><t>Name</t></si><si><t>Grade</t></si><si><r><t>Al</t></r><r><t>ex</t></r></si></sst>"
+    "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"C2\"><v>6.5</v></c></row><row r=\"3\"><c r=\"B3\" t=\"inlineStr\"><is><t>a, b</t></is></c></row></sheetData></worksheet>")) 6))
+(test xl-reads-a-book (bytes.eq (xl.csv (xl.book)) "Name,Grade\r\nAlex,,6.5\r\n,\"a, b\"\r\n"))
+(test xl-col (and (== (xl.col "A1") 0) (and (== (xl.col "AB12") 27) (== (xl.col "") -1))))
