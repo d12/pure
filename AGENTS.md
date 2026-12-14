@@ -17,7 +17,7 @@ Instructions for AI agents developing Pure. Agents write essentially all of the 
 
 These rules come from Nat and override anything below that conflicts with them, until Nat says the phase is over.
 
-- **CI: one workflow (Nat, 2026-12-14).** d12/pure is public, so Actions minutes are free. `.github/workflows/ci.yml` runs Pure's tests (`make test`) and the example apps' suites (`make app-feed`, `make app-draw`) on every pull request and push to main, with the compiler and AWS-LC cached (`.github/actions/compiler`) and the warm result cache (`ci/github`, `docs/ci-cache.md`). Keep the app jobs at a few seconds of work warm. Do not add other automatic workflows unless Nat asks.
+- **CI: one workflow (Nat, 2026-12-14).** d12/pure is public, so Actions minutes are free. `.github/workflows/ci.yml` runs Pure's tests and the example apps' suites (`make app-feed`; Pure Draw's tests, claims and browser checks; the core and Draw jobs through `tools/verify.py`, so only what a change reaches runs) on every pull request and push to main, with the compiler and AWS-LC cached (`.github/actions/compiler`) and the warm result cache (`ci/github`, `docs/ci-cache.md`). Keep the app jobs at a few seconds of work warm. Do not add other automatic workflows unless Nat asks.
 - **Minimal testing.** Do not write or run tests during development, except to validate behaviour relevant to what you just wrote. Never run the full suite (`make check`, `make test` or `make prove` across all examples); run only the specific test or proof that covers your change.
 - **Open a PR for all work and merge it immediately.** Resolve merge conflicts if they arise. Never ask Nat for permission to merge.
 
