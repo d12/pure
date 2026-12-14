@@ -1,11 +1,11 @@
-; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure
+; load: lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure
 ; Crux's gym page as a Pure front end (apps/crux/wasm/README.md): banner, icon, name, location and description; the
 ; climber and send counts; Follow (POST /api/gyms/:slug/follow or /unfollow, shown at once and put back if Crux
 ; refuses); the way to the climbs; the gym's recent activity (GET /api/gyms/:slug/activity_feed: sends, comments,
 ; milestones, new climbs, the gym's messages).  The feed's JSON is kept as it came and read by the view, so update
 ; holds no parser.  Browser entry: gp.main.
 (rec gp.model (slug bytes) (name bytes) (place bytes) (about bytes) (banner bytes) (icon bytes) (climbers int) (sends int)
-  (me int) (followed int) (busy int) (note bytes) (feed bytes))
+  (me int) (followed int) (busy int) (note int) (feed bytes) (lang int)) ; note: 0 none, 1 a follow failed, 2 an unfollow failed
 (sum gp.event (ignore) (follow) (done (ok int)))
 (sum gp.req (none) (follow (slug bytes) (on int)))
 (rec gp.step (model gp.model) (req gp.req))
@@ -16,42 +16,47 @@
     (ignore () (gp.stay m))
     (follow () (if (or (. gp.model busy m) (<= (. gp.model me m) 0)) (gp.stay m)
       (let on (not (. gp.model followed m)) ; shown at once, as Crux does
-        (new gp.step (with gp.model m (followed on) (busy 1) (note "")) (make gp.req follow (. gp.model slug m) on)))))
+        (new gp.step (with gp.model m (followed on) (busy 1) (note 0)) (make gp.req follow (. gp.model slug m) on)))))
     (done (ok) (if (not (. gp.model busy m)) (gp.stay m)
-      (gp.stay (if ok (with gp.model m (busy 0)) (with gp.model m (busy 0) (followed (not (. gp.model followed m))) (note "Couldn't update. Try again."))))))))
+      (gp.stay (if ok (with gp.model m (busy 0)) (with gp.model m (busy 0) (followed (not (. gp.model followed m))) (note (if (. gp.model followed m) 1 2)))))))))
 (def gp.decode ((e ui.ev)) gp.event
   (if (ui.is e "follow") (make gp.event follow) (if (ui.is e "done") (make gp.event done (ui.ok e)) (make gp.event ignore))))
 (def gp.wire ((r gp.req)) (arr ui.fx)
   (case gp.req r (none () (ui.none))
     (follow (s on) (ui.one (ui.post-json "done" (bytes.cat3 "/api/gyms/" (http.pct-encode s) (if on "/follow" "/unfollow")) "{}")))))
 
+(def gp.say ((m gp.model) (k gp.t)) bytes (i18n.fill (gp.tpl (. gp.model lang m) k) (arr 0 i ""))) ; Crux's words (strings.pure)
+(def gp.s ((m gp.model) (k gp.t)) html (html.text (gp.say m k)))
+(def gp.line ((m gp.model) (k gp.t) (a html) (b html)) html (i18n.html (gp.tpl (. gp.model lang m) k) (arr 2 i (if (== i 0) a b))))
 ; ---- the feed (SerializedActivityFeedItem), read where it is shown
 (def gp.climb-link ((m gp.model) (s bytes) (c int)) html ; the item's climb, linked to its page
-  (let id (cl.int s c "id") (let n (cl.str s c "name") (let t (if (> (len n) 0) n "a climb")
+  (let id (cl.int s c "id") (let n (cl.str s c "name") (let t (if (> (len n) 0) n (gp.say m (make gp.t a-climb)))
     (if (<= id 0) (html.text t) (html.el "a" (html.attr "href" (bytes.join (arr 4 i (if (== i 0) "/w/gyms/" (if (== i 1) (http.pct-encode (. gp.model slug m)) (if (== i 2) "/climbs/" (bytes.format-int id))))))) (html.text t)))))))
 (def gp.item ((m gp.model) (s bytes) (at int)) html
   (let ty (cl.str s at "activity_feed_item_type") (let who (cl.str s (json.field s at "user") "name") (let c (json.field s at "climb")
-    (let line (if (bytes.eq ty "climb_sent") (html.cat3 (html.el "strong" (html.no-attrs) (html.text who)) (html.text " sent ") (gp.climb-link m s c))
-      (if (bytes.eq ty "climb_comment") (html.cat4 (html.el "strong" (html.no-attrs) (html.text who)) (html.text " commented on ") (gp.climb-link m s c)
+    (let line (if (bytes.eq ty "climb_sent") (gp.line m (make gp.t sent) (html.el "strong" (html.no-attrs) (html.text who)) (gp.climb-link m s c))
+      (if (bytes.eq ty "climb_comment") (html.cat (gp.line m (make gp.t commented) (html.el "strong" (html.no-attrs) (html.text who)) (gp.climb-link m s c))
           (html.el "p" (html.no-attrs) (html.text (cl.str s (json.field s at "climb_comment") "body"))))
-        (if (bytes.eq ty "send_milestone") (html.cat3 (gp.climb-link m s c) (html.text " reached ") (html.text (cl.plural (cl.int s at "milestone_count") "send" "sends")))
-          (if (bytes.eq ty "like_milestone") (html.cat3 (gp.climb-link m s c) (html.text " reached ") (html.text (cl.plural (cl.int s at "milestone_count") "like" "likes")))
-            (if (bytes.eq ty "new_climb_posted") (html.cat (html.text "New climb: ") (gp.climb-link m s c))
+        (if (bytes.eq ty "send_milestone") (gp.line m (make gp.t send-milestone) (gp.climb-link m s c) (html.int (cl.int s at "milestone_count")))
+          (if (bytes.eq ty "like_milestone") (gp.line m (make gp.t like-milestone) (gp.climb-link m s c) (html.int (cl.int s at "milestone_count")))
+            (if (bytes.eq ty "new_climb_posted") (gp.line m (make gp.t new-climb) (gp.climb-link m s c) (html.empty))
               (html.text (cl.str s at "body")))))))
       (html.el "li" (ui.key (bytes.format-int (cl.int s at "id"))) (html.cat line
         (html.el "span" (html.attr "class" "cw-muted cw-when") (html.text (bytes.slice (cl.str s at "created_at") 0 10))))))))))
 (def gp.feed ((m gp.model)) html
   (let s (. gp.model feed m) (let st (cl.starts s (json.field s 0 "items"))
-    (if (== (len st) 0) (html.el "p" (html.attr "class" "cw-muted") (html.text "Nothing here yet. Sends and comments at this gym show up here."))
+    (if (== (len st) 0) (html.el "p" (html.attr "class" "cw-muted") (gp.s m (make gp.t empty)))
       (html.el "ul" (html.attr "class" "cw-list cw-feed") (html.join (arr (len st) i (gp.item m s (get st i -1)))))))))
 
 ; ---- view
-(def gp.stat (n (label bytes)) html (html.el "div" (html.no-attrs) (html.cat (html.el "strong" (html.no-attrs) (html.int n)) (html.el "span" (html.no-attrs) (html.text label)))))
+(def gp.stat ((m gp.model) n (k gp.t)) html ; the count, then Crux's plural words for it without the number ("climbers")
+  (let loc (. gp.model lang m) (html.el "div" (html.no-attrs) (html.cat (html.el "strong" (html.no-attrs) (html.int n))
+    (html.el "span" (html.no-attrs) (html.text (bytes.trim (i18n.fill (i18n.choose loc (gp.tpl loc k) n) (arr 1 i "")))))))))
 (def gp.follow ((m gp.model)) html
-  (if (<= (. gp.model me m) 0) (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" "/login")) (html.text "Sign in to follow"))
+  (if (<= (. gp.model me m) 0) (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" "/login")) (gp.s m (make gp.t sign-in)))
     (html.el "button" (html.attrs3 (html.attr "type" "button") (html.attr "class" (if (. gp.model followed m) "cw-following" "cw-primary"))
         (html.attrs+ (ui.on "follow") (html.attr "aria-pressed" (if (. gp.model followed m) "true" "false"))))
-      (html.text (if (. gp.model followed m) "Following" "Follow")))))
+      (gp.s m (if (. gp.model followed m) (make gp.t following) (make gp.t follow))))))
 (def gp.view ((m gp.model)) html
   (let slug (http.pct-encode (. gp.model slug m))
     (html.el "div" (html.attr "class" "cw-app") (html.cat6
@@ -61,13 +66,13 @@
         (html.void "img" (html.attrs3 (html.attr "class" "cw-icon") (html.attr "src" (if (> (len (. gp.model icon m)) 0) (. gp.model icon m) "/gym-icons/default.png")) (html.attr "alt" "")))
         (html.el "div" (html.no-attrs) (html.cat (html.el "h1" (html.no-attrs) (html.text (. gp.model name m))) (html.el "p" (html.attr "class" "cw-muted") (html.text (. gp.model place m)))))
         (gp.follow m)))
-      (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (html.text (. gp.model note m)))
-      (html.el "div" (html.attr "class" "cw-stats") (html.cat3 (gp.stat (. gp.model climbers m) "climbers") (gp.stat (. gp.model sends m) "sends")
+      (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (if (== (. gp.model note m) 1) (gp.s m (make gp.t failed-follow)) (if (== (. gp.model note m) 2) (gp.s m (make gp.t failed-unfollow)) (html.empty))))
+      (html.el "div" (html.attr "class" "cw-stats") (html.cat3 (gp.stat m (. gp.model climbers m) (make gp.t climbers)) (gp.stat m (. gp.model sends m) (make gp.t sends))
         (html.el "div" (html.attr "class" "cw-actions") (html.cat
-          (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" (bytes.cat3 "/w/gyms/" slug "/climbs"))) (html.text "Climbs"))
-          (html.el "a" (html.attrs+ (html.attr "class" "cw-plain") (html.attr "href" "/w/gyms")) (html.text "Find another gym"))))))
+          (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" (bytes.cat3 "/w/gyms/" slug "/climbs"))) (gp.s m (make gp.t climbs)))
+          (html.el "a" (html.attrs+ (html.attr "class" "cw-plain") (html.attr "href" "/w/gyms")) (gp.s m (make gp.t switch)))))))
       (if (> (len (. gp.model about m)) 0) (html.el "p" (html.attr "class" "cw-about") (html.text (. gp.model about m))) (html.empty))
-      (html.el "section" (html.attr "class" "cw-card") (html.cat (html.el "h2" (html.no-attrs) (html.text "Activity")) (gp.feed m)))))))
+      (html.el "section" (html.attr "class" "cw-card") (html.cat (html.el "h2" (html.no-attrs) (gp.s m (make gp.t activity))) (gp.feed m)))))))
 
 ; ---- the browser entry; flags: {"gym": SerializedCurrentGym, "feed": the activity feed's reply, "me": id}
 (rec gp.in (state gp.model) (in bytes))
@@ -76,9 +81,9 @@
   (let g (json.field s 0 "gym") (let f (json.field s 0 "feed") (let b (cl.str s g "banner_url")
     (new gp.model (cl.str s g "url_slug") (cl.str s g "name") (cl.str s g "location") (cl.str s g "description")
       (if (> (len b) 0) b (cl.str s g "default_banner_url")) (cl.str s g "icon_url") (cl.int s g "numberOfClimbers") (cl.int s g "numberOfSends")
-      (cl.int s 0 "me") (json.bool-at s (json.field s g "followed") 0) 0 "" (if (< f 0) "" (bytes.slice s f (json.end s f))))))))
+      (cl.int s 0 "me") (json.bool-at s (json.field s g "followed") 0) 0 0 (if (< f 0) "" (bytes.slice s f (json.end s f))) (cl.lang s))))))
 (def gp.lean ((m gp.model)) bytes ; what gp.boot reads, in the same shape
-  (bytes.join (arr 5 i (if (== i 0) "{\"gym\":" (if (== i 1)
+  (bytes.join (arr 5 i (if (== i 0) (bytes.cat3 "{\"lang\":" (json.bytes (json.str (i18n.tag (. gp.model lang m)))) ",\"gym\":") (if (== i 1)
       (json.bytes (json.obj (json.f+ (json.f+ (json.f+ (json.f "url_slug" (json.str (. gp.model slug m))) (json.f "name" (json.str (. gp.model name m))))
           (json.f+ (json.f "location" (json.str (. gp.model place m))) (json.f "description" (json.str (. gp.model about m)))))
         (json.f+ (json.f+ (json.f "banner_url" (json.str (. gp.model banner m))) (json.f "icon_url" (json.str (. gp.model icon m))))
@@ -96,24 +101,26 @@
 (def gp.m0 () gp.model (gp.boot (gp.flags)))
 (def gp.run ((m gp.model) (msg bytes)) gp.model (. gp.step model (gp.go m msg)))
 (def gp.page ((m gp.model)) bytes (html.bytes (gp.view m)))
+(test gp-speaks-german (let m (gp.boot (bytes.concat "{\"lang\":\"de\"," (bytes.slice (gp.flags) 1 (len (gp.flags))))) (let p (gp.page m)
+  (and (and (bytes.contains p "Folgen") (bytes.contains p "Crux</a> hat 10 Begehungen erreicht.")) (bytes.eq (gp.lean (gp.boot (gp.lean m))) (gp.lean m))))))
 (test gp-shows-the-gym (let p (gp.page (gp.m0))
   (and (and (bytes.contains p "<h1>Granite Hall</h1>") (bytes.contains p "<strong>340</strong><span>sends</span>"))
     (and (bytes.contains p "Bouldering &lt;only&gt;") (bytes.contains p "src=\"/b.jpg\"")))))
 (test gp-feed-lines (let p (gp.page (gp.m0))
   (and (and (bytes.contains p "<strong>Bo</strong> sent <a href=\"/w/gyms/granite-hall/climbs/3\">Roof</a>") (bytes.contains p "<p>Heel &lt;hook&gt;</p>"))
-    (bytes.contains p "Crux</a> reached 10 sends"))))
+    (bytes.contains p "Crux</a> has been sent 10 times."))))
 (test gp-press-follow (let o (gp.main (new gp.in (gp.m0) (ui.msg "follow" "" "")))
   (and (. gp.model followed (. gp.out state o)) (and (bytes.contains (ui.view-of (. gp.out out o)) ">Following</button>")
     (bytes.eq (ui.fx-of (. gp.out out o)) "[[\"fetch\",\"done\",\"POST\",\"/api/gyms/granite-hall/follow\",\"{}\",\"application/json\"]]")))))
 (test gp-refused-follow-is-put-back (let m (gp.run (gp.run (gp.m0) (ui.msg "follow" "" "")) (ui.msg "done" "403" "{}"))
-  (and (not (. gp.model followed m)) (bytes.contains (gp.page m) "Couldn&#39;t update."))))
+  (and (not (. gp.model followed m)) (bytes.contains (gp.page m) "Failed to follow gym, please try again later."))))
 (test gp-second-press-waits (let m (gp.run (gp.run (gp.m0) (ui.msg "follow" "" "")) (ui.msg "follow" "" "")) (and (. gp.model followed m) (. gp.model busy m))))
 (test gp-guest-signs-in (let m (gp.boot (bytes.concat (bytes.slice (gp.flags) 0 (bytes.find (gp.flags) ",\"me\":7")) (bytes.slice (gp.flags) (+ (bytes.find (gp.flags) ",\"me\":7") 7) (len (gp.flags)))))
-  (and (bytes.contains (gp.page m) "Sign in to follow") (== (. gp.model followed (gp.run m (ui.msg "follow" "" ""))) 0))))
+  (and (bytes.contains (gp.page m) ">Sign in</a>") (== (. gp.model followed (gp.run m (ui.msg "follow" "" ""))) 0))))
 (test gp-lean-boots-the-same (let m (gp.m0) (let l (gp.lean m) (and (bytes.eq (gp.lean (gp.boot l)) l) (bytes.eq (gp.page (gp.boot l)) (gp.page m))))))
 
 ; ---- claims over every model and event
-(def gp.m (me f b) gp.model (new gp.model "g" "G" "" "" "" "" 0 0 me f b "" ""))
+(def gp.m (me f b) gp.model (new gp.model "g" "G" "" "" "" "" 0 0 me f b 0 "" (i18n.en)))
 ; one write at a time, and only for someone signed in
 (prove gp-one-write-signed-in (me f b (e gp.event))
   (or (and (== b 0) (> me 0)) (case gp.req (. gp.step req (gp.update (gp.m me f b) e)) (none () 1) (follow (s on) 0))))
