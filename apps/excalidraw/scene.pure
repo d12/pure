@@ -16,8 +16,18 @@
 ;   rough   0 architect, 1 artist, 2 cartoonist;  op opacity 0..100;  text, size (font px) for text
 ;   seed    the jitter's seed;  ver nonce  the version and its random tie-break (the merge rule);  del 1 if deleted
 ;   z       stacking order (higher is in front; equal z: by id)
+;   ss      stroke style 0 solid, 1 dashed, 2 dotted;  rnd  edges 0 sharp, 1 round (lines and arrows: curved), 2 elbow (arrows)
+;   sa ea   arrowheads at the start and the end: 0 none, 1 arrow, 2 bar, 3 dot, 4 triangle
+;   font    0 hand-drawn, 1 normal, 2 code;  align  text 0 left, 1 center, 2 right;  ang  rotation, degrees clockwise 0..359
+;   grp     the group it belongs to ("" none);  lock  1: not selectable on the canvas;  link  a URL ("" none)
+;   sb eb   the shapes an arrow's start and end are bound to;  cont  the shape a text sits in;  frame  the frame it is in
+;   file    an image's file (xs.file: its data is kept beside the scene, once per file)
+; kinds 7 image (x y w h, file) and 8 frame (x y w h, text its name)
 (rec xs.el (id bytes) (kind int) (x int) (y int) (w int) (h int) (pts (arr int)) (stroke bytes) (bg bytes) (fill int)
-  (sw int) (rough int) (op int) (text bytes) (size int) (seed int) (ver int) (nonce int) (del int) (z int))
+  (sw int) (rough int) (op int) (text bytes) (size int) (seed int) (ver int) (nonce int) (del int) (z int)
+  (ss int) (rnd int) (sa int) (ea int) (font int) (align int) (ang int) (grp bytes) (lock int) (link bytes)
+  (sb bytes) (eb bytes) (cont bytes) (frame bytes) (file bytes))
+(rec xs.file (id bytes) (data bytes)) ; an image's data URL (data:image/png;base64,...)
 
 ; ---- the merge rule (Excalidraw's reconciliation): of two copies of an element, the higher version wins, and of two
 ; equal versions the lower nonce.  The page and the server apply the same rule to every element they receive, so
@@ -47,16 +57,23 @@
 (def xs.big () 10000000)
 (def xs.fix ((e xs.el)) xs.el ; every field in range (decode's output and anything the page builds)
   (let p (. xs.el pts e) (let n (* 2 (/ (min (len p) (xs.max-pts)) 2))
-    (with xs.el e (kind (xs.clamp (. xs.el kind e) 0 6)) (x (xs.clamp (. xs.el x e) (neg (xs.big)) (xs.big))) (y (xs.clamp (. xs.el y e) (neg (xs.big)) (xs.big)))
+    (with xs.el e (kind (xs.clamp (. xs.el kind e) 0 8)) (x (xs.clamp (. xs.el x e) (neg (xs.big)) (xs.big))) (y (xs.clamp (. xs.el y e) (neg (xs.big)) (xs.big)))
       (w (xs.clamp (. xs.el w e) 0 (xs.big))) (h (xs.clamp (. xs.el h e) 0 (xs.big)))
       (pts (arr n i (xs.clamp (get p i 0) (neg (xs.big)) (xs.big))))
       (stroke (xs.color (. xs.el stroke e) "#1e1e1e")) (bg (xs.color (. xs.el bg e) "transparent")) (fill (xs.clamp (. xs.el fill e) 0 2))
       (sw (xs.clamp (. xs.el sw e) 1 16)) (rough (xs.clamp (. xs.el rough e) 0 2)) (op (xs.clamp (. xs.el op e) 0 100))
-      (text (bytes.slice (. xs.el text e) 0 (xs.max-text))) (size (xs.clamp (. xs.el size e) 8 200)) (del (!= (. xs.el del e) 0))))))
+      (text (bytes.slice (. xs.el text e) 0 (xs.max-text))) (size (xs.clamp (. xs.el size e) 8 200)) (del (!= (. xs.el del e) 0))
+      (ss (xs.clamp (. xs.el ss e) 0 2)) (rnd (xs.clamp (. xs.el rnd e) 0 2)) (sa (xs.clamp (. xs.el sa e) 0 4)) (ea (xs.clamp (. xs.el ea e) 0 4))
+      (font (xs.clamp (. xs.el font e) 0 2)) (align (xs.clamp (. xs.el align e) 0 2)) (ang (xs.deg (. xs.el ang e))) (grp (xs.ref (. xs.el grp e)))
+      (lock (!= (. xs.el lock e) 0)) (link (bytes.slice (. xs.el link e) 0 2000)) (sb (xs.ref (. xs.el sb e))) (eb (xs.ref (. xs.el eb e)))
+      (cont (xs.ref (. xs.el cont e))) (frame (xs.ref (. xs.el frame e))) (file (xs.ref (. xs.el file e)))))))
+(def xs.deg (a) (% (+ (% a 360) 360) 360))
+(def xs.ref ((s bytes)) bytes (if (and (xs.id-ok s) (!= (bget s 0 0) 126)) s "")) ; an element or file id, or ""
 
 ; ---- the encoding: one line of tab-separated fields (the page's saved copy, the socket, the database)
-;   id kind x y w h stroke bg fill sw rough op size seed ver nonce del z text pts
-; text with \ tab and newline escaped as \\ \t \n; pts comma-separated.  decode refuses (id "") anything malformed.
+;   id kind x y w h stroke bg fill sw rough op size seed ver nonce del z text pts ss rnd sa ea font align ang grp lock link sb eb cont frame file
+; text and link with \ tab and newline escaped as \\ \t \n; pts comma-separated.  decode refuses (id "") anything malformed;
+; it reads the older 20-field lines too (saved before the last 15 fields existed: their arrows had an end arrowhead).
 (def xs.esc-w (c) (if (or (or (== c 92) (== c 9)) (or (== c 10) (== c 13))) 2 1))
 (def xs.esc ((s bytes)) bytes
   (let n (for i 0 (len s) n 0 (+ n (xs.esc-w (bget s i 0))))
@@ -90,21 +107,28 @@
       (if (== i 8) (bytes.format-int (. xs.el fill e)) (if (== i 9) (bytes.format-int (. xs.el sw e)) (if (== i 10) (bytes.format-int (. xs.el rough e)) (if (== i 11) (bytes.format-int (. xs.el op e))
       (if (== i 12) (bytes.format-int (. xs.el size e)) (if (== i 13) (bytes.format-int (. xs.el seed e)) (if (== i 14) (bytes.format-int (. xs.el ver e)) (if (== i 15) (bytes.format-int (. xs.el nonce e))
       (if (== i 16) (bytes.format-int (. xs.el del e)) (if (== i 17) (bytes.format-int (. xs.el z e)) (if (== i 18) (xs.esc (. xs.el text e)) (xs.ints (. xs.el pts e))))))))))))))))))))))
-    (flat 20 i (if (== i 0) (get f 0 "") (bytes.concat "\t" (get f i ""))))))
+    (bytes.concat (flat 20 i (if (== i 0) (get f 0 "") (bytes.concat "\t" (get f i "")))) (flat 15 i (bytes.concat "\t" (xs.ext e i))))))
+(def xs.ext ((e xs.el) i) bytes ; field 20 + i
+  (if (== i 7) (. xs.el grp e) (if (== i 9) (xs.esc (. xs.el link e)) (if (== i 10) (. xs.el sb e) (if (== i 11) (. xs.el eb e)
+    (if (== i 12) (. xs.el cont e) (if (== i 13) (. xs.el frame e) (if (== i 14) (. xs.el file e)
+      (bytes.format-int (if (== i 0) (. xs.el ss e) (if (== i 1) (. xs.el rnd e) (if (== i 2) (. xs.el sa e) (if (== i 3) (. xs.el ea e)
+        (if (== i 4) (. xs.el font e) (if (== i 5) (. xs.el align e) (if (== i 6) (. xs.el ang e) (. xs.el lock e)))))))))))))))))
 (def xs.decode ((l bytes)) xs.el ; (zero xs.el), id "", when the line is not an element
-  (let f (arr 20 i (bytes.split-nth l 9 i))
-    (if (or (!= (bytes.split-count l 9) 20) (not (xs.id-ok (get f 0 "")))) (zero xs.el)
-        (xs.fix (new xs.el (get f 0 "") (bytes.parse-int (get f 1 "")) (bytes.parse-int (get f 2 "")) (bytes.parse-int (get f 3 "")) (bytes.parse-int (get f 4 "")) (bytes.parse-int (get f 5 ""))
-          (xs.parse-ints (get f 19 "")) (get f 6 "") (get f 7 "") (bytes.parse-int (get f 8 "")) (bytes.parse-int (get f 9 "")) (bytes.parse-int (get f 10 "")) (bytes.parse-int (get f 11 ""))
-          (xs.unesc (get f 18 "")) (bytes.parse-int (get f 12 "")) (bytes.parse-int (get f 13 "")) (bytes.parse-int (get f 14 "")) (bytes.parse-int (get f 15 "")) (bytes.parse-int (get f 16 ""))
-          (bytes.parse-int (get f 17 "")))))))
+  (let n (bytes.split-count l 9) (let f (arr 35 i (bytes.split-nth l 9 i)) (let fi (arr 35 i (bytes.parse-int (get f i "")))
+    (if (or (and (!= n 20) (!= n 35)) (not (xs.id-ok (get f 0 "")))) (zero xs.el)
+      (let e (with xs.el (zero xs.el) (id (get f 0 "")) (kind (get fi 1 0)) (x (get fi 2 0)) (y (get fi 3 0)) (w (get fi 4 0)) (h (get fi 5 0))
+          (pts (xs.parse-ints (get f 19 ""))) (stroke (get f 6 "")) (bg (get f 7 "")) (fill (get fi 8 0)) (sw (get fi 9 0)) (rough (get fi 10 0)) (op (get fi 11 0))
+          (text (xs.unesc (get f 18 ""))) (size (get fi 12 0)) (seed (get fi 13 0)) (ver (get fi 14 0)) (nonce (get fi 15 0)) (del (get fi 16 0)) (z (get fi 17 0)))
+        (xs.fix (if (== n 20) (with xs.el e (ea (== (. xs.el kind e) 3)))
+          (with xs.el e (ss (get fi 20 0)) (rnd (get fi 21 0)) (sa (get fi 22 0)) (ea (get fi 23 0)) (font (get fi 24 0)) (align (get fi 25 0)) (ang (get fi 26 0))
+            (grp (get f 27 "")) (lock (get fi 28 0)) (link (xs.unesc (get f 29 ""))) (sb (get f 30 "")) (eb (get f 31 "")) (cont (get f 32 "")) (frame (get f 33 "")) (file (get f 34 "")))))))))))
 (def xs.lines ((s bytes)) (arr xs.el) ; every well-formed element of a text of encoded lines
   (let ls (if (== (len s) 0) (arr 0 i "") (arr (min 100000 (bytes.split-count s 10)) i (bytes.split-nth s 10 i)))
     (let es (arr (len ls) i (xs.decode (get ls i "")))
       (let ok (sort.starts (arr (len es) i (> (len (. xs.el id (get es i (zero xs.el)))) 0))) (arr (len ok) i (get es (get ok i 0) (zero xs.el)))))))
 (def xs.unlines ((es (arr xs.el))) bytes (flat (len es) i (bytes.concat (xs.encode (get es i (zero xs.el))) "\n")))
 
-(def xs.t-el () xs.el (new xs.el "a1" 0 10 -20 30 40 (arr 0 i 0) "#e03131" "transparent" 0 2 1 100 "" 20 77 3 -5 0 1))
+(def xs.t-el () xs.el (with xs.el (zero xs.el) (id "a1") (x 10) (y -20) (w 30) (h 40) (stroke "#e03131") (bg "transparent") (sw 2) (rough 1) (op 100) (size 20) (seed 77) (ver 3) (nonce -5) (z 1)))
 (test xs-encode-decode (let e (with xs.el (xs.t-el) (kind 5) (pts (arr 4 i (- (* i 7) 3))) (text "a\tb\\c\nd"))
   (let l (xs.encode e) (let d (xs.decode l) (and (bytes.eq (xs.encode d) l) (and (== (get (. xs.el pts d) 0 9) -3) (bytes.eq (. xs.el text d) "a\tb\\c\nd")))))))
 (test xs-decode-refuses (and (== (len (. xs.el id (xs.decode "a\t1"))) 0) (== (len (. xs.el id (xs.decode (text.replace (xs.encode (xs.t-el)) "a1" "a<1")))) 0)))
@@ -130,17 +154,49 @@
 (def xs.inside ((b xs.bx) x y t) (and (and (>= x (- (. xs.bx x0 b) t)) (<= x (+ (. xs.bx x1 b) t))) (and (>= y (- (. xs.bx y0 b) t)) (<= y (+ (. xs.bx y1 b) t)))))
 (def xs.overlaps ((a xs.bx) (b xs.bx)) (and (and (<= (. xs.bx x0 a) (. xs.bx x1 b)) (<= (. xs.bx x0 b) (. xs.bx x1 a))) (and (<= (. xs.bx y0 a) (. xs.bx y1 b)) (<= (. xs.bx y0 b) (. xs.bx y1 a)))))
 (def xs.contains ((a xs.bx) (b xs.bx)) (and (and (<= (. xs.bx x0 a) (. xs.bx x0 b)) (>= (. xs.bx x1 a) (. xs.bx x1 b))) (and (<= (. xs.bx y0 a) (. xs.bx y0 b)) (>= (. xs.bx y1 a) (. xs.bx y1 b)))))
+; rotation: degrees clockwise about the box's center (SVG's rotate), cosines in ten-thousandths (Bhaskara's
+; approximation per quadrant: exact at 0, 30, 60 and 90 degrees, within 0.2% elsewhere)
+(def xs.cos0 (a) (/ (* 10000 (- 32400 (* 4 (* a a)))) (+ 32400 (* a a))))
+(def xs.cosd (d) (let a (xs.deg d) (if (<= a 90) (xs.cos0 a) (if (<= a 180) (- 0 (xs.cos0 (- 180 a))) (if (<= a 270) (- 0 (xs.cos0 (- a 180))) (xs.cos0 (- 360 a)))))))
+(def xs.sind (d) (xs.cosd (- d 90)))
+(def xs.rotx (px py cx cy d) (+ cx (/ (- (* (- px cx) (xs.cosd d)) (* (- py cy) (xs.sind d))) 10000)))
+(def xs.roty (px py cx cy d) (+ cy (/ (+ (* (- px cx) (xs.sind d)) (* (- py cy) (xs.cosd d))) 10000)))
+(def xs.cx ((e xs.el)) (let b (xs.box e) (/ (+ (. xs.bx x0 b) (. xs.bx x1 b)) 2)))
+(def xs.cy ((e xs.el)) (let b (xs.box e) (/ (+ (. xs.bx y0 b) (. xs.bx y1 b)) 2)))
+(def xs.atan (dx dy) ; the angle of (dx, dy) in whole degrees, clockwise from +x (screen y points down)
+  (for d 0 360 best 0 (if (> (+ (* dx (xs.cosd d)) (* dy (xs.sind d))) (+ (* dx (xs.cosd best)) (* dy (xs.sind best)))) d best)))
+(def xs.rbox ((e xs.el)) xs.bx ; the box around the element as drawn, rotation included
+  (let b (xs.box e) (let a (. xs.el ang e) (if (== a 0) b
+    (let cx (/ (+ (. xs.bx x0 b) (. xs.bx x1 b)) 2) (let cy (/ (+ (. xs.bx y0 b) (. xs.bx y1 b)) 2)
+      (for i 0 4 r (new xs.bx (xs.big) (xs.big) (neg (xs.big)) (neg (xs.big)))
+        (let px (if (or (== i 0) (== i 3)) (. xs.bx x0 b) (. xs.bx x1 b)) (let py (if (<= i 1) (. xs.bx y0 b) (. xs.bx y1 b))
+          (let qx (xs.rotx px py cx cy a) (let qy (xs.roty px py cx cy a)
+            (new xs.bx (min (. xs.bx x0 r) qx) (min (. xs.bx y0 r) qy) (max (. xs.bx x1 r) qx) (max (. xs.bx y1 r) qy)))))))))))))
+(def xs.edge ((e xs.el) tx ty gap) (arr int) ; where the line from e's center toward (tx, ty) leaves e's outline, gap px further out
+  (let cx (xs.cx e) (let cy (xs.cy e) (let a (. xs.el ang e)
+    (let dx (- (xs.rotx tx ty cx cy (- 0 a)) cx) (let dy (- (xs.roty tx ty cx cy (- 0 a)) cy)
+      (let hw (max 1 (+ (/ (. xs.el w e) 2) gap)) (let hh (max 1 (+ (/ (. xs.el h e) 2) gap)) (let k (. xs.el kind e) (let ax (math.abs dx) (let ay (math.abs dy)
+        (let sn (if (or (== k 1) (== k 2)) (* hw hh) (if (>= (* ax hh) (* ay hw)) hw hh))
+          (let sd (max 1 (if (== k 2) (math.isqrt (+ (* (* dx hh) (* dx hh)) (* (* dy hw) (* dy hw)))) (if (== k 1) (+ (* ax hh) (* ay hw)) (if (>= (* ax hh) (* ay hw)) ax ay))))
+            (let px (+ cx (/ (* dx sn) sd)) (let py (+ cy (/ (* dy sn) sd))
+              (if (and (== dx 0) (== dy 0)) (arr 2 i (if (== i 0) cx cy))
+                (arr 2 i (if (== i 0) (xs.rotx px py cx cy a) (xs.roty px py cx cy a)))))))))))))))))))
 (def xs.seg2 (px py ax ay bx by) ; squared distance from p to the segment ab
   (let dx (- bx ax) (let dy (- by ay) (let l2 (+ (* dx dx) (* dy dy))
     (if (== l2 0) (+ (* (- px ax) (- px ax)) (* (- py ay) (- py ay)))
       (let t (max 0 (min l2 (+ (* (- px ax) dx) (* (- py ay) dy))))
         (let qx (- px (+ ax (/ (* dx t) l2))) (let qy (- py (+ ay (/ (* dy t) l2))) (+ (* qx qx) (* qy qy))))))))))
 (def xs.filled ((e xs.el)) (not (bytes.eq (. xs.el bg e) "transparent")))
-(def xs.hit ((e xs.el) x y t) ; is scene point (x, y) on the element, within t px?
+(def xs.hit ((e xs.el) x y t) ; is scene point (x, y) on the element, within t px?  (turned back first when it is rotated)
+  (let a (. xs.el ang e) (if (== a 0) (xs.hit0 e x y t)
+    (let cx (xs.cx e) (let cy (xs.cy e) (xs.hit0 e (xs.rotx x y cx cy (- 0 a)) (xs.roty x y cx cy (- 0 a)) t))))))
+(def xs.hit0 ((e xs.el) x y t)
   (let b (xs.box e) (let k (. xs.el kind e) (let t2 (* (+ t (/ (. xs.el sw e) 2)) (+ t (/ (. xs.el sw e) 2)))
     (if (or (. xs.el del e) (not (xs.inside b x y (+ t (. xs.el sw e))))) 0
-      (if (== k 6) 1
-        (if (xs.lined e) (let n (xs.npts e) (if (== n 1) 1 (< (while i 1 n d (+ t2 1) (> d t2) (xs.seg2 x y (xs.px e (- i 1)) (xs.py e (- i 1)) (xs.px e i) (xs.py e i))) (+ t2 1))))
+      (if (== k 8) (not (xs.inside (new xs.bx (+ (. xs.bx x0 b) t) (+ (. xs.bx y0 b) t) (- (. xs.bx x1 b) t) (- (. xs.bx y1 b) t)) x y 0)) ; a frame: by its edge
+      (if (>= k 6) 1
+        (if (xs.lined e) (let p (xs.route e) (let n (/ (len p) 2) (if (== n 1) 1
+            (< (while i 1 n d (+ t2 1) (> d t2) (xs.seg2 x y (/ (get p (* 2 (- i 1)) 0) 100) (/ (get p (- (* 2 i) 1) 0) 100) (/ (get p (* 2 i) 0) 100) (/ (get p (+ (* 2 i) 1) 0) 100))) (+ t2 1)))))
           (let x0 (. xs.bx x0 b) (let y0 (. xs.bx y0 b) (let x1 (. xs.bx x1 b) (let y1 (. xs.bx y1 b)
             (if (== k 0) (or (and (xs.filled e) (xs.inside b x y 0))
                 (or (or (<= (xs.seg2 x y x0 y0 x1 y0) t2) (<= (xs.seg2 x y x1 y0 x1 y1) t2)) (or (<= (xs.seg2 x y x1 y1 x0 y1) t2) (<= (xs.seg2 x y x0 y1 x0 y0) t2))))
@@ -150,7 +206,7 @@
                       (or (or (<= (xs.seg2 x y cx y0 x1 cy) t2) (<= (xs.seg2 x y x1 cy cx y1) t2)) (or (<= (xs.seg2 x y cx y1 x0 cy) t2) (<= (xs.seg2 x y x0 cy cx y0) t2)))))))
                   (let rx (max 1 (/ (- x1 x0) 2)) (let ry (max 1 (/ (- y1 y0) 2))
                     (let v (math.isqrt (+ (* (* (- x cx) ry) (* (- x cx) ry)) (* (* (- y cy) rx) (* (- y cy) rx)))) (let rr (* rx ry)
-                      (or (and (xs.filled e) (<= v rr)) (<= (* (math.abs (- v rr)) 1) (* (+ t (/ (. xs.el sw e) 2)) (max rx ry)))))))))))))))))))))))
+                      (or (and (xs.filled e) (<= v rr)) (<= (* (math.abs (- v rr)) 1) (* (+ t (/ (. xs.el sw e) 2)) (max rx ry))))))))))))))))))))))))
 
 ; ---- rendering: hundredths of a pixel
 (def xs.n (v) bytes ; hundredths as the shortest decimal: 1250 -> "12.5", -5 -> "-0.05"
@@ -202,14 +258,66 @@
           (bytes.concat "L" (xs.pt (* 100 (xs.px e (- n 1))) (* 100 (xs.py e (- n 1))))))))))
 (def xs.head (bx by ux uy hl side) bytes ; one side of an arrow head: from the tip, back along u turned 25 degrees
   (let s (* side 423) (xs.pt (+ bx (/ (* hl (- (* ux 906) (* uy s))) 1000000)) (+ by (/ (* hl (+ (* ux s) (* uy 906))) 1000000)))))
-(def xs.polyline ((e xs.el)) bytes ; arrow and line: a rough line per segment, and for an arrow its head
-  (let n (xs.npts e) (let r (. xs.el rough e) (let sd (. xs.el seed e)
-    (bytes.concat (flat (- n 1) i (xs.rline (* 100 (xs.px e i)) (* 100 (xs.py e i)) (* 100 (xs.px e (+ i 1))) (* 100 (xs.py e (+ i 1))) r sd i))
-      (if (or (!= (. xs.el kind e) 3) (< n 2)) ""
-        (let ax (* 100 (xs.px e (- n 2))) (let ay (* 100 (xs.py e (- n 2))) (let bx (* 100 (xs.px e (- n 1))) (let by (* 100 (xs.py e (- n 1)))
+(def xs.route ((e xs.el)) (arr int) ; the points a line or arrow goes through, absolute, hundredths; an elbow arrow turns
+  (let n (xs.npts e) ; at right angles: across to halfway, then along, then across (whichever axis is longer first)
+    (if (or (!= (. xs.el rnd e) 2) (or (!= (. xs.el kind e) 3) (< n 2))) (arr (* 2 n) i (* 100 (if (== (band i 1) 0) (xs.px e (/ i 2)) (xs.py e (/ i 2)))))
+      (arr (* 2 (+ 1 (* 3 (- n 1)))) j (let q (/ j 2) (let k (/ q 3) (let s (% q 3) (let c (band j 1)
+        (if (or (== s 0) (>= k (- n 1))) (* 100 (if (== c 0) (xs.px e (min k (- n 1))) (xs.py e (min k (- n 1)))))
+          (let ax (xs.px e k) (let ay (xs.py e k) (let bx (xs.px e (+ k 1)) (let by (xs.py e (+ k 1))
+            (let horiz (>= (math.abs (- bx ax)) (math.abs (- by ay)))
+              (* 100 (if horiz (if (== c 0) (/ (+ ax bx) 2) (if (== s 1) ay by)) (if (== c 1) (/ (+ ay by) 2) (if (== s 1) ax bx))))))))))))))))))
+(def xs.oc ((p (arr int)) n i c) (get p (+ (* 2 (max 0 (min (- n 1) i))) c) 0)) ; point i of an open list, ends repeated
+(def xs.ocr ((p (arr int)) n i) bytes ; Catmull-Rom from point i to i+1 of an open list, as a cubic
+  (bytes.concat "C" (bytes.cat3
+    (xs.pt (+ (xs.oc p n i 0) (/ (- (xs.oc p n (+ i 1) 0) (xs.oc p n (- i 1) 0)) 6)) (+ (xs.oc p n i 1) (/ (- (xs.oc p n (+ i 1) 1) (xs.oc p n (- i 1) 1)) 6)))
+    (bytes.concat " " (xs.pt (- (xs.oc p n (+ i 1) 0) (/ (- (xs.oc p n (+ i 2) 0) (xs.oc p n i 0)) 6)) (- (xs.oc p n (+ i 1) 1) (/ (- (xs.oc p n (+ i 2) 1) (xs.oc p n i 1)) 6))))
+    (bytes.concat " " (xs.pt (xs.oc p n (+ i 1) 0) (xs.oc p n (+ i 1) 1))))))
+(def xs.curve ((p (arr int)) r seed pass) bytes ; a smooth curve through the points, each jittered a little (rough)
+  (let n (/ (len p) 2) (let q (arr (len p) i (+ (get p i 0) (xs.off r 1000 120 seed (+ 1200 (+ (* pass 4001) i)))))
+    (bytes.concat (bytes.concat "M" (xs.pt (get q 0 0) (get q 1 0))) (flat (max 0 (- n 1)) i (xs.ocr q n i))))))
+(rec xs.hd (line bytes) (solid bytes)) ; an arrowhead's stroked part and its filled part
+(def xs.cat-hd ((a xs.hd) (b xs.hd)) xs.hd (new xs.hd (bytes.concat (. xs.hd line a) (. xs.hd line b)) (bytes.concat (. xs.hd solid a) (. xs.hd solid b))))
+(def xs.head1 (kind bx by ux uy hl) xs.hd ; arrowhead kind at tip (bx, by), u (thousandths) pointing back along the line
+  (if (== kind 1) (new xs.hd (bytes.cat3 (bytes.cat3 "M" (xs.head bx by ux uy hl 1) "L") (xs.pt bx by) (bytes.concat "L" (xs.head bx by ux uy hl -1))) "")
+    (if (== kind 2) (let h (/ hl 2) (new xs.hd (bytes.cat3 (bytes.concat "M" (xs.pt (- bx (/ (* uy h) 1000)) (+ by (/ (* ux h) 1000)))) "L" (xs.pt (+ bx (/ (* uy h) 1000)) (- by (/ (* ux h) 1000)))) ""))
+      (if (== kind 3) (let r (max 150 (/ hl 4)) (let cx (+ bx (/ (* ux r) 1000)) (let cy (+ by (/ (* uy r) 1000))
+          (new xs.hd "" (bytes.cat3 (bytes.cat3 "M" (xs.pt (- cx r) cy) "a") (bytes.cat3 (xs.pt r r) " 0 1 0 " (xs.pt (* 2 r) 0)) (bytes.cat3 "a" (xs.pt r r) (bytes.concat " 0 1 0 " (xs.pt (- 0 (* 2 r)) 0))))))))
+        (if (== kind 4) (let t (bytes.cat3 (bytes.cat3 "M" (xs.head bx by ux uy hl 1) "L") (xs.pt bx by) (bytes.cat3 "L" (xs.head bx by ux uy hl -1) "Z")) (new xs.hd t t))
+          (new xs.hd "" ""))))))
+(def xs.end-head ((e xs.el) (p (arr int)) kind at) xs.hd ; the head at point at (0 or the last) of route p, pointing away from its neighbour
+  (let n (/ (len p) 2) (let step (if (== at 0) 1 -1) (let bx (get p (* 2 at) 0) (let by (get p (+ (* 2 at) 1) 0)
+    (let k (while j 1 n k -1 (< k 0) (let q (+ at (* step j)) (if (or (!= (get p (* 2 q) 0) bx) (!= (get p (+ (* 2 q) 1) 0) by)) q -1)))
+      (if (or (== kind 0) (< k 0)) (new xs.hd "" "")
+        (let ax (get p (* 2 k) 0) (let ay (get p (+ (* 2 k) 1) 0)
           (let l (max 1 (math.isqrt (+ (* (- ax bx) (- ax bx)) (* (- ay by) (- ay by)))))
-            (let hl (min (+ 1800 (* 300 (. xs.el sw e))) (/ (* l 2) 5)) (let ux (/ (* (- ax bx) 1000) l) (let uy (/ (* (- ay by) 1000) l)
-              (bytes.cat3 (bytes.cat3 "M" (xs.head bx by ux uy hl 1) "L") (xs.pt bx by) (bytes.cat3 "L" (xs.head bx by ux uy hl -1) ""))))))))))))))))
+            (let hl (min (+ 1800 (* 300 (. xs.el sw e))) (/ (* l 2) 5))
+              (xs.head1 kind bx by (/ (* (- ax bx) 1000) l) (/ (* (- ay by) 1000) l) hl))))))))))))
+(def xs.heads ((e xs.el) (p (arr int))) xs.hd
+  (if (< (len p) 4) (new xs.hd "" "") (xs.cat-hd (xs.end-head e p (. xs.el sa e) 0) (xs.end-head e p (. xs.el ea e) (- (/ (len p) 2) 1)))))
+(def xs.polyline ((e xs.el)) bytes ; arrow and line: rough segments (or, rounded, a curve through the points), and the heads' lines
+  (let p (xs.route e) (let n (/ (len p) 2) (let r (. xs.el rough e) (let sd (. xs.el seed e)
+    (bytes.concat
+      (if (and (== (. xs.el rnd e) 1) (>= n 3)) (bytes.concat (xs.curve p r sd 0) (if (== r 0) "" (xs.curve p r sd 1)))
+        (flat (max 0 (- n 1)) i (xs.rline (get p (* 2 i) 0) (get p (+ (* 2 i) 1) 0) (get p (* 2 (+ i 1)) 0) (get p (+ (* 2 (+ i 1)) 1) 0) r sd i)))
+      (. xs.hd line (xs.heads e p))))))))
+; rounded corners: each side a rough line cut short by d at both ends, each corner a curve around the vertex
+(def xs.elen ((xy (arr int)) n i) (let dx (- (xs.at xy n (+ i 1) 0) (xs.at xy n i 0)) (let dy (- (xs.at xy n (+ i 1) 1) (xs.at xy n i 1)) (max 1 (math.isqrt (+ (* dx dx) (* dy dy)))))))
+(def xs.rd ((xy (arr int)) cap) (let n (/ (len xy) 2) (min cap (/ (for i 0 n m 4000000000 (min m (xs.elen xy n i))) 4))))
+(def xs.ru ((xy (arr int)) d i c) (let n (/ (len xy) 2) (/ (* (- (xs.at xy n (+ i 1) c) (xs.at xy n i c)) d) (xs.elen xy n i))))
+(def xs.rs ((xy (arr int)) d i c) (+ (xs.at xy (/ (len xy) 2) i c) (xs.ru xy d i c))) ; side i starts here
+(def xs.rt ((xy (arr int)) d i c) (- (xs.at xy (/ (len xy) 2) (+ i 1) c) (xs.ru xy d i c))) ; and ends here
+(def xs.rcorner ((xy (arr int)) d i r seed pass) bytes ; the corner after side i
+  (let n (/ (len xy) 2) (let j (+ 960 (+ (* 8 i) (* 2 pass)))
+    (bytes.cat3 (bytes.concat "M" (xs.pt (xs.rt xy d i 0) (xs.rt xy d i 1)))
+      (bytes.concat "Q" (xs.pt (+ (xs.at xy n (+ i 1) 0) (xs.off r 1000 100 seed j)) (+ (xs.at xy n (+ i 1) 1) (xs.off r 1000 100 seed (+ j 1)))))
+      (bytes.concat " " (xs.pt (xs.rs xy d (+ i 1) 0) (xs.rs xy d (+ i 1) 1)))))))
+(def xs.rpoly ((xy (arr int)) d r seed) bytes
+  (flat (/ (len xy) 2) i (bytes.cat3 (xs.rline (xs.rs xy d i 0) (xs.rs xy d i 1) (xs.rt xy d i 0) (xs.rt xy d i 1) r seed i)
+    (xs.rcorner xy d i r seed 0) (if (== r 0) "" (xs.rcorner xy d i r seed 1)))))
+(def xs.rpoly-fill ((xy (arr int)) d) bytes
+  (let n (/ (len xy) 2) (bytes.concat (flat n i (bytes.concat (bytes.cat3 (if (== i 0) "M" "L") (xs.pt (xs.rs xy d i 0) (xs.rs xy d i 1)) "L")
+    (bytes.cat3 (xs.pt (xs.rt xy d i 0) (xs.rt xy d i 1)) "Q" (bytes.cat3 (xs.pt (xs.at xy n (+ i 1) 0) (xs.at xy n (+ i 1) 1)) " " (xs.pt (xs.rs xy d (+ i 1) 0) (xs.rs xy d (+ i 1) 1)))))) "Z")))
+(def xs.cap ((e xs.el)) (if (== (. xs.el kind e) 0) 3200 1000000000)) ; rectangles: at most 32 px; diamonds: a quarter of a side
 (def xs.corners ((e xs.el)) (arr int) ; rectangle and diamond corners, hundredths
   (let x (* 100 (. xs.el x e)) (let y (* 100 (. xs.el y e)) (let w (* 100 (. xs.el w e)) (let h (* 100 (. xs.el h e))
     (if (== (. xs.el kind e) 1)
@@ -218,15 +326,19 @@
 (def xs.ell ((e xs.el) p) (arr int) (xs.ell-pts (* 50 (+ (* 2 (. xs.el x e)) (. xs.el w e))) (* 50 (+ (* 2 (. xs.el y e)) (. xs.el h e))) (* 50 (. xs.el w e)) (* 50 (. xs.el h e)) (. xs.el rough e) (. xs.el seed e) p))
 (def xs.outline ((e xs.el)) bytes ; the stroke's path data
   (let k (. xs.el kind e)
-    (if (<= k 1) (xs.poly (xs.corners e) (. xs.el rough e) (. xs.el seed e))
+    (if (<= k 1) (if (== (. xs.el rnd e) 1) (let c (xs.corners e) (xs.rpoly c (xs.rd c (xs.cap e)) (. xs.el rough e) (. xs.el seed e)))
+        (xs.poly (xs.corners e) (. xs.el rough e) (. xs.el seed e)))
       (if (== k 2) (bytes.concat (xs.closed (xs.ell e 0) 17) (xs.closed (xs.ell e 1) 16))
         (if (== k 5) (xs.smooth e) (xs.polyline e))))))
 (def xs.area ((e xs.el)) bytes ; the fill's path data (rectangle, diamond, ellipse)
-  (if (== (. xs.el kind e) 2) (bytes.concat (xs.closed (xs.ell e 0) 16) "Z") (xs.poly-fill (xs.corners e) (. xs.el rough e) (. xs.el seed e))))
-(def xs.font () bytes "Virgil, Excalifont, 'Segoe Print', 'Bradley Hand', 'Chalkboard SE', 'Comic Sans MS', cursive")
+  (if (== (. xs.el kind e) 2) (bytes.concat (xs.closed (xs.ell e 0) 16) "Z")
+    (if (== (. xs.el rnd e) 1) (let c (xs.corners e) (xs.rpoly-fill c (xs.rd c (xs.cap e)))) (xs.poly-fill (xs.corners e) (. xs.el rough e) (. xs.el seed e)))))
+(def xs.font (f) bytes
+  (if (== f 1) "Nunito, 'Segoe UI', Helvetica, Arial, sans-serif" (if (== f 2) "'Cascadia Code', 'Cascadia Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
+    "Virgil, Excalifont, 'Segoe Print', 'Bradley Hand', 'Chalkboard SE', 'Comic Sans MS', cursive")))
 (def xs.text-lines ((s bytes)) (arr bytes) (arr (bytes.split-count s 10) i (bytes.split-nth s 10 i)))
 (def xs.chars ((s bytes)) (for i 0 (len s) n 0 (if (== (band (bget s i 0) 192) 128) n (+ n 1)))) ; UTF-8 characters
-(def xs.text-w ((s bytes) size) (let ls (xs.text-lines s) (/ (* (for i 0 (len ls) m 1 (max m (xs.chars (get ls i "")))) (* size 56)) 100)))
+(def xs.text-w ((s bytes) size f) (let ls (xs.text-lines s) (/ (* (for i 0 (len ls) m 1 (max m (xs.chars (get ls i "")))) (* size (if (== f 2) 60 (if (== f 1) 52 56)))) 100)))
 (def xs.text-h ((s bytes) size) (/ (* (bytes.split-count s 10) (* size 125)) 100))
 (def xs.a ((k bytes) (v bytes)) html.attrs (html.attr k v))
 (def xs.path ((d bytes) (a html.attrs)) html (html.el "path" (html.attrs+ (html.attr "d" d) a) (html.empty)))
@@ -243,37 +355,75 @@
               (xs.path lines (html.attrs+ (xs.a "stroke" (. xs.el bg e)) (xs.a "stroke-width" (xs.n (max 50 (* 50 (. xs.el sw e))))))))
             (xs.path (xs.area e) (html.attrs+ (xs.a "fill" (bytes.cat3 "url(#" pid ")")) (xs.a "stroke" "none"))))))))))))
 (def xs.text-html ((e xs.el)) html
-  (let ls (xs.text-lines (. xs.el text e)) (let sz (. xs.el size e) (let x (xs.n (* 100 (. xs.el x e)))
-    (html.el "text" (html.attrs+ (html.attrs3 (xs.a "x" x) (xs.a "y" (xs.n (+ (* 100 (. xs.el y e)) (* sz 92)))) (xs.a "font-family" (xs.font)))
-        (html.attrs3 (xs.a "font-size" (bytes.format-int sz)) (xs.a "fill" (. xs.el stroke e)) (xs.a "style" "white-space:pre")))
-      (html.join (arr (len ls) i (html.el "tspan" (html.attrs+ (xs.a "x" x) (xs.a "dy" (if (== i 0) "0" (xs.n (* sz 125))))) (html.text (get ls i ""))))))))))
-(def xs.draw ((e xs.el)) html ; the element as an SVG group keyed by its id (the shim keeps the node when it changes)
+  (let ls (xs.text-lines (. xs.el text e)) (let sz (. xs.el size e) (let al (. xs.el align e) (let x (xs.n (* 100 (+ (. xs.el x e) (/ (* al (. xs.el w e)) 2))))
+    (html.el "text" (html.attrs+ (html.attrs3 (xs.a "x" x) (xs.a "y" (xs.n (+ (* 100 (. xs.el y e)) (* sz 92)))) (xs.a "font-family" (xs.font (. xs.el font e))))
+        (html.attrs+ (html.attrs3 (xs.a "font-size" (bytes.format-int sz)) (xs.a "fill" (. xs.el stroke e)) (xs.a "style" "white-space:pre"))
+          (if (== al 0) (html.no-attrs) (xs.a "text-anchor" (if (== al 1) "middle" "end")))))
+      (html.join (arr (len ls) i (html.el "tspan" (html.attrs+ (xs.a "x" x) (xs.a "dy" (if (== i 0) "0" (xs.n (* sz 125))))) (html.text (get ls i "")))))))))))
+(def xs.dash ((e xs.el)) html.attrs ; dashed and dotted strokes (free draw is always solid)
+  (if (or (== (. xs.el ss e) 0) (== (. xs.el kind e) 5)) (html.no-attrs)
+    (xs.a "stroke-dasharray" (if (== (. xs.el ss e) 1) (bytes.cat3 "8 " (bytes.format-int (+ 8 (. xs.el sw e))) "")
+      (bytes.cat3 "1.5 " (bytes.format-int (+ 6 (. xs.el sw e))) "")))))
+(def xs.image-html ((e xs.el) (data bytes)) html ; an image: its data, or while it is missing a grey box
+  (if (== (len data) 0)
+    (html.el "rect" (html.attrs+ (html.attrs3 (xs.a "x" (bytes.format-int (. xs.el x e))) (xs.a "y" (bytes.format-int (. xs.el y e))) (xs.a "width" (bytes.format-int (. xs.el w e))))
+      (html.attrs+ (html.attrs3 (xs.a "height" (bytes.format-int (. xs.el h e))) (xs.a "fill" "#e9ecef") (xs.a "stroke" "#adb5bd")) (xs.a "stroke-dasharray" "6 6"))) (html.empty))
+    (html.el "image" (html.attrs+ (html.attrs3 (xs.a "x" (bytes.format-int (. xs.el x e))) (xs.a "y" (bytes.format-int (. xs.el y e))) (xs.a "width" (bytes.format-int (. xs.el w e))))
+      (html.attrs3 (xs.a "height" (bytes.format-int (. xs.el h e))) (xs.a "preserveAspectRatio" "none") (html.data-image "href" data))) (html.empty))))
+(def xs.frame-html ((e xs.el)) html ; a frame: a plain box with its name above it
+  (html.cat (html.el "rect" (html.attrs+ (html.attrs3 (xs.a "x" (bytes.format-int (. xs.el x e))) (xs.a "y" (bytes.format-int (. xs.el y e))) (xs.a "width" (bytes.format-int (. xs.el w e))))
+      (html.attrs+ (html.attrs3 (xs.a "height" (bytes.format-int (. xs.el h e))) (xs.a "rx" "8") (xs.a "fill" "none")) (html.attrs+ (xs.a "stroke" "#bbb") (xs.a "stroke-width" "1")))) (html.empty))
+    (html.el "text" (html.attrs+ (html.attrs3 (xs.a "x" (bytes.format-int (. xs.el x e))) (xs.a "y" (bytes.format-int (- (. xs.el y e) 6))) (xs.a "font-size" "14"))
+        (html.attrs+ (xs.a "fill" "#868e96") (xs.a "font-family" (xs.font 1))))
+      (html.text (if (== (len (. xs.el text e)) 0) "Frame" (. xs.el text e))))))
+(def xs.draw ((e xs.el) (data bytes)) html ; the element as an SVG group keyed by its id (the shim keeps the node when it changes); data: an image's
   (if (. xs.el del e) (html.empty)
-    (html.el "g" (html.attrs+ (xs.a "data-key" (. xs.el id e)) (if (< (. xs.el op e) 100) (xs.a "opacity" (xs.n (. xs.el op e))) (html.no-attrs)))
-      (if (== (. xs.el kind e) 6) (xs.text-html e)
-        (html.cat (xs.fill-html e)
-          (xs.path (xs.outline e) (xs.stroke-attrs (. xs.el stroke e) (if (== (. xs.el kind e) 5) (+ 100 (* 125 (. xs.el sw e))) (* 100 (. xs.el sw e))))))))))
+    (html.el "g" (html.attrs3 (xs.a "data-key" (. xs.el id e)) (if (< (. xs.el op e) 100) (xs.a "opacity" (xs.n (. xs.el op e))) (html.no-attrs))
+        (if (== (. xs.el ang e) 0) (html.no-attrs) (xs.a "transform" (bytes.cat3 (bytes.cat3 "rotate(" (bytes.format-int (. xs.el ang e)) " ") (bytes.cat3 (bytes.format-int (xs.cx e)) " " (bytes.format-int (xs.cy e))) ")"))))
+      (let k (. xs.el kind e)
+        (if (== k 6) (xs.text-html e) (if (== k 7) (xs.image-html e data) (if (== k 8) (xs.frame-html e)
+          (html.cat3 (xs.fill-html e)
+            (xs.path (xs.outline e) (html.attrs+ (xs.stroke-attrs (. xs.el stroke e) (if (== k 5) (+ 100 (* 125 (. xs.el sw e))) (* 100 (. xs.el sw e)))) (xs.dash e)))
+            (if (or (== k 3) (== k 4)) (let s (. xs.hd solid (xs.heads e (xs.route e))) (if (== (len s) 0) (html.empty)
+                (xs.path s (html.attrs+ (html.attrs3 (xs.a "fill" (. xs.el stroke e)) (xs.a "stroke" (. xs.el stroke e)) (xs.a "stroke-width" (xs.n (* 100 (. xs.el sw e))))) (xs.a "stroke-linejoin" "round")))))
+              (html.empty))))))))))
+(def xs.data ((fs (arr xs.file)) (id bytes)) bytes ; an image file's data ("" if it is not here)
+  (if (== (len id) 0) "" (. xs.file data (get fs (while k 0 (len fs) r -1 (< r 0) (if (bytes-same (. xs.file id (get fs k (zero xs.file))) id) k -1)) (zero xs.file)))))
 (def xs.scene-box ((es (arr xs.el))) xs.bx ; the box around every element that is not deleted (zero if none)
   (for i 0 (len es) b (new xs.bx 0 0 -1 -1)
-    (let e (get es i (zero xs.el)) (if (. xs.el del e) b (let c (xs.box e) (if (< (. xs.bx x1 b) (. xs.bx x0 b)) c (xs.union b c)))))))
+    (let e (get es i (zero xs.el)) (if (. xs.el del e) b (let c (xs.rbox e) (if (< (. xs.bx x1 b) (. xs.bx x0 b)) c (xs.union b c)))))))
 ; a standalone SVG document of the scene (export): margin px around the drawing, on bg ("" none).  The page's markup
 ; is HTML, whose parser fixes the case of SVG names; a file is XML, so the three camel-case names are written back
 (def xs.bg-rect (x y w h (bg bytes)) html
   (if (== (len bg) 0) (html.empty)
     (html.el "rect" (html.attrs+ (html.attrs3 (xs.a "x" (bytes.format-int x)) (xs.a "y" (bytes.format-int y)) (xs.a "fill" bg)) (html.attrs+ (xs.a "width" (bytes.format-int w)) (xs.a "height" (bytes.format-int h)))) (html.empty))))
-(def xs.svg-doc ((es (arr xs.el)) margin (bg bytes)) bytes
+(def xs.svg-doc ((es (arr xs.el)) (fs (arr xs.file)) margin (bg bytes)) bytes
   (let b (xs.scene-box es) (let x0 (- (. xs.bx x0 b) margin) (let y0 (- (. xs.bx y0 b) margin) (let w (+ (- (. xs.bx x1 b) (. xs.bx x0 b)) (* 2 margin)) (let h (+ (- (. xs.bx y1 b) (. xs.bx y0 b)) (* 2 margin))
-    (let body (html.bytes (html.cat (xs.bg-rect x0 y0 w h bg) (html.join (arr (len es) i (xs.draw (get es i (zero xs.el)))))))
+    (let body (html.bytes (html.cat (xs.bg-rect x0 y0 w h bg) (html.join (arr (len es) i (let e (get es i (zero xs.el)) (xs.draw e (xs.data fs (. xs.el file e))))))))
       (bytes.cat3 (bytes.cat3 "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"" (bytes.join (arr 7 i (if (== i 0) (bytes.format-int x0) (if (== i 2) (bytes.format-int y0) (if (== i 4) (bytes.format-int w) (if (== i 6) (bytes.format-int h) " "))))))
           (bytes.cat3 "\" width=\"" (bytes.format-int w) (bytes.cat3 "\" height=\"" (bytes.format-int h) "\">")))
-        (text.replace (text.replace (text.replace body "patternunits=" "patternUnits=") "patterntransform=" "patternTransform=") " data-key=" " data-id=")
+        (text.replace (text.replace (text.replace (text.replace body "patternunits=" "patternUnits=") "patterntransform=" "patternTransform=") "preserveaspectratio=" "preserveAspectRatio=") " data-key=" " data-id=")
         "</svg>"))))))))
 
 (test xs-hit-rect-edge (let e (xs.t-el) (and (xs.hit e 10 0 4) (and (not (xs.hit e 25 0 4)) (xs.hit (with xs.el e (bg "#ffc9c9")) 25 0 4)))))
 (test xs-hit-line (let e (with xs.el (xs.t-el) (kind 4) (pts (arr 4 i (if (== i 2) 100 (if (== i 3) 100 0))))) (and (xs.hit e 60 30 4) (not (xs.hit e 60 0 4)))))
 (test xs-hit-ellipse (let e (with xs.el (xs.t-el) (kind 2) (x 0) (y 0) (w 100) (h 50)) (and (xs.hit e 0 25 4) (and (not (xs.hit e 50 25 4)) (xs.hit (with xs.el e (bg "#000000")) 50 25 4)))))
-(test xs-draw-is-stable (let e (with xs.el (xs.t-el) (bg "#ffc9c9")) (and (bytes.eq (html.bytes (xs.draw e)) (html.bytes (xs.draw e)))
-  (and (bytes.contains (html.bytes (xs.draw e)) "<g data-key=\"a1\"><pattern id=\"xp-a1\"") (bytes.contains (html.bytes (xs.draw e)) "stroke=\"#e03131\"")))))
-(test xs-text-escaped (bytes.contains (html.bytes (xs.draw (with xs.el (xs.t-el) (kind 6) (text "<b>\nx")))) "<tspan x=\"10\" dy=\"0\">&lt;b&gt;</tspan>"))
-(test xs-svg-doc (let d (xs.svg-doc (arr 1 i (with xs.el (xs.t-el) (bg "#ffc9c9"))) 10 "#ffffff")
+(def xs.d ((e xs.el)) bytes (html.bytes (xs.draw e "")))
+(test xs-draw-is-stable (let e (with xs.el (xs.t-el) (bg "#ffc9c9")) (and (bytes.eq (xs.d e) (xs.d e))
+  (and (bytes.contains (xs.d e) "<g data-key=\"a1\"><pattern id=\"xp-a1\"") (bytes.contains (xs.d e) "stroke=\"#e03131\"")))))
+(test xs-text-escaped (bytes.contains (xs.d (with xs.el (xs.t-el) (kind 6) (text "<b>\nx"))) "<tspan x=\"10\" dy=\"0\">&lt;b&gt;</tspan>"))
+(test xs-svg-doc (let d (xs.svg-doc (arr 1 i (with xs.el (xs.t-el) (bg "#ffc9c9"))) (arr 0 i (zero xs.file)) 10 "#ffffff")
   (and (bytes.starts-with d "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 -30 50 60\"") (and (bytes.contains d "patternUnits=") (bytes.contains d "</svg>")))))
+(test xs-old-lines-read (let e (xs.decode "a\t3\t0\t0\t0\t0\t#000000\ttransparent\t0\t2\t1\t100\t20\t5\t1\t0\t0\t1\t\t0,0,10,10")
+  (and (== (. xs.el kind e) 3) (and (== (. xs.el ea e) 1) (== (xs.npts e) 2)))))
+(test xs-new-fields-round-trip (let e (with xs.el (xs.t-el) (kind 3) (pts (arr 4 i (* i 9))) (ss 1) (rnd 2) (sa 3) (ea 4) (font 2) (align 1) (ang 400) (grp "g1") (lock 1) (link "https://a.b/c\td") (sb "s") (eb "~no") (file "f9"))
+  (let d (xs.decode (xs.encode e)) (and (bytes.eq (xs.encode d) (xs.encode (xs.fix e)))
+    (and (and (== (. xs.el ang d) 40) (bytes.eq (. xs.el link d) "https://a.b/c\td")) (and (== (len (. xs.el eb d)) 0) (== (. xs.el sa d) 3)))))))
+(test xs-trig (and (and (== (xs.cosd 0) 10000) (== (xs.cosd 60) 5000)) (and (== (xs.sind 90) 10000) (and (== (xs.sind 210) -5000) (== (xs.atan 0 10) 90)))))
+(test xs-hit-rotated (let e (with xs.el (xs.t-el) (x 0) (y 0) (w 100) (h 10) (bg "#000000") (ang 90)) (and (xs.hit e 50 40 0) (not (xs.hit e 90 5 0)))))
+(test xs-elbow-route (let e (with xs.el (xs.t-el) (kind 3) (rnd 2) (x 0) (y 0) (pts (arr 4 i (if (== i 2) 100 (if (== i 3) 40 0)))))
+  (bytes.eq (xs.ints (xs.route e)) "0,0,5000,0,5000,4000,10000,4000")))
+(test xs-heads-and-dash (let d (xs.d (with xs.el (xs.t-el) (kind 3) (ss 1) (sa 3) (ea 4) (pts (arr 4 i (* i 30)))))
+  (and (bytes.contains d "stroke-dasharray=\"8 10\"") (bytes.contains d "fill=\"#e03131\""))))
+(test xs-edge-points (let r (with xs.el (xs.t-el) (x 0) (y 0) (w 100) (h 50)) (and (bytes.eq (xs.ints (xs.edge r 500 25 0)) "100,25")
+  (and (bytes.eq (xs.ints (xs.edge (with xs.el r (kind 2)) 50 -300 5)) "50,-5") (bytes.eq (xs.ints (xs.edge (with xs.el r (kind 1)) 50 300 0)) "50,50")))))

@@ -50,7 +50,8 @@
   (download (name bytes) (type bytes) (data bytes)) ; offer data as a file download named name, of media type type
   (png (name bytes) (svg bytes) (scale int) (bg bytes)) ; draw the SVG document svg at scale percent over bg ("" none) and download it as a PNG
   (copy (text bytes)) ; put text on the clipboard
-  (read (tag bytes) (file bytes))) ; the text of a file the page holds (ui.file id) as event TAG (arg 200, or 0 if it cannot be read)
+  (read (tag bytes) (file bytes)) ; the text of a file the page holds (ui.file id) as event TAG (arg 200, or 0 if it cannot be read)
+  (dataurl (tag bytes) (file bytes) (max int))) ; a held PNG, JPEG, GIF or WebP as a data URL, as event TAG with arg "WIDTH HEIGHT" (0: unreadable); larger than max px (0: no limit) it is scaled down
 (def ui.event ((in bytes)) ui.ev
   (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
     (let b (bytes.index-of-byte rest 9)
@@ -111,7 +112,8 @@
     (download (n t d) (arr 4 i (if (== i 0) "download" (if (== i 1) n (if (== i 2) t d)))))
     (png (n v k b) (arr 5 i (if (== i 0) "png" (if (== i 1) n (if (== i 2) v (if (== i 3) (bytes.format-int k) b))))))
     (copy (t) (arr 2 i (if (== i 0) "copy" t)))
-    (read (t f) (arr 3 i (if (== i 0) "read" (if (== i 1) t f))))))
+    (read (t f) (arr 3 i (if (== i 0) "read" (if (== i 1) t f))))
+    (dataurl (t f k) (arr 4 i (if (== i 0) "dataurl" (if (== i 1) t (if (== i 2) f (bytes.format-int k))))))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes
