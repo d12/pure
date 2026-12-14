@@ -109,6 +109,7 @@
   (index by-list gym_id active climb_type)
   (index by-wall-active gym_wall_id active)
   (rollup sends-at (by gym_id) (sum sends_count))
+  (index by-gym gym_id)
   (index by-poster poster_id climb_type))
 (def climbs.blank () climbs (new climbs 0 0 0 1 "" "" "" 0 0 (pg.none) "" "" 0 (pg.none) (pg.none) (pg.none) 0 "" 0 "" 0 "" "" "" "" "" "" 0 "" "" (pg.none) (pg.none) (pg.none) (pg.none) (pg.none) (pg.none) "" "" (pg.none) 0 (pg.none) 0 "" 0 0 0 0))
 (def load.climbs ((d db) (l bytes)) pg.row

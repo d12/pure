@@ -3,7 +3,7 @@
 
   python3 apps/crux/routes.py [../crux-app/config/routes.rb]
 
-A route is "ported" when the app (crux.pure, social.pure, notices.pure, lists.pure) matches its method and path with route.get / route.post / route.is
+A route is "ported" when the app (crux.pure, social.pure, notices.pure, lists.pure, leaders.pure) matches its method and path with route.get / route.post / route.is
 (parameter names may differ), and "shell" when it is a GET under /app/ that the SPA shell answers through the
 /app/* fallback (the React app works out the screen from the URL; app#* actions that also set SEO tags or redirect
 are marked in NOTES).  Everything else is "todo".  The parse follows scopes, namespaces and module blocks by their
@@ -86,7 +86,7 @@ def norm(p):
     p = re.sub(r'\*\w+', '*', p)
     return p.rstrip("/") or "/"
 
-APP_FILES = ["crux.pure", "social.pure", "notices.pure", "lists.pure"]  # the app's files (schema, shapes, demo and tests match no routes)
+APP_FILES = ["crux.pure", "social.pure", "notices.pure", "lists.pure", "leaders.pure"]  # the app's files (schema, shapes, demo and tests match no routes)
 
 def ported():
     src = "".join(open(os.path.join(HERE, f)).read() for f in APP_FILES)
