@@ -1,0 +1,24 @@
+{
+  "name": "pure-lang",
+  "displayName": "Pure",
+  "description": "Pure language support: diagnostics (parse, types, tests, claims), go to definition, hover with types, completion, references, rename, formatting",
+  "version": "0.1.0",
+  "publisher": "pure",
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages", "Formatters", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:pure"],
+  "contributes": {
+    "languages": [{ "id": "pure", "extensions": [".pure"], "aliases": ["Pure"], "configuration": "./language-configuration.json" }],
+    "grammars": [{ "language": "pure", "scopeName": "source.pure", "path": "./syntaxes/pure.tmLanguage.json" }],
+    "configuration": {
+      "title": "Pure",
+      "properties": {
+        "pure.path": { "type": "string", "default": "pure", "description": "The pure binary (e.g. /path/to/repo/build/pure)." }
+      }
+    },
+    "configurationDefaults": { "[pure]": { "editor.formatOnSave": true, "editor.bracketPairColorization.enabled": true, "editor.guides.bracketPairs": "active" } }
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}

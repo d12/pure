@@ -60,6 +60,7 @@ typedef struct Def {
     int fix; i64 froot;   /* a fixture (src/dbfile.c): 1 + its stub slot, and its database */
     struct Def *prev;     /* version this one replaced */
     char *src;
+    int *lname, *lline;   /* local names and the lines that bind them, kept only for the language server (lsp_locals) */
 } Def;
 static Def *defs[MAXSYM];
 /* summaries by the function they describe; smt_epoch changes whenever that relation does, since it decides which calls the solver sees through */
@@ -73,8 +74,10 @@ static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* stati
 static int env_sym[4096], env_idx[4096], env_n, cur_nloc;
 static int *cl_buf; static int cl_n, cl_cap;
 static Node *conv(SX *x); static Node *zero_node(int t, int depth);
+static int lsp_locals, lsp_lname[4096], lsp_lline[4096]; /* src/lsp.c: hover shows a local's type */
 static Node *conv_bind(SX *name, SX *rest, int *idx) {
     if (name->k != 1) die("binder must be a name");
+    if (lsp_locals && cur_nloc < 4096) { lsp_lname[cur_nloc] = name->sym; lsp_lline[cur_nloc] = name->line; }
     *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_n++; (void)rest; return NULL;
 }
 /* A loop that owns its accumulator updates it in place.  (set a i v) and (bset s i v) are functional (a copy with
@@ -371,6 +374,7 @@ static Def *parse_def(SX *f) {
         d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0; return d; }
     else die("unknown top-level form %s", sym_name[h]);
     d->body = body ? conv(body) : NULL; d->nloc = cur_nloc;
+    if (lsp_locals && cur_nloc) { int n = cur_nloc < 4096 ? cur_nloc : 4096; d->lname = xmalloc(n * sizeof(int)); d->lline = xmalloc(n * sizeof(int)); memcpy(d->lname, lsp_lname, n * sizeof(int)); memcpy(d->lline, lsp_lline, n * sizeof(int)); }
     d->ncallees = cl_n; d->callees = xmalloc(cl_n * sizeof(int) + 1); if (cl_n) memcpy(d->callees, cl_buf, cl_n * sizeof(int));
     d->sh = def_hash(d, 0);
     d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0;

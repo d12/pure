@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .DS_Store
 .pure-cache/
+editors/vscode/node_modules/

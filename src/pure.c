@@ -38,6 +38,11 @@
 #include <ctype.h>
 #include <signal.h>
 #include <setjmp.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <strings.h>
 #ifndef PURE_OWN_CRYPTO /* the vetted library behind src/foreign.c (docs/foreign.md); its headers before any of ours */
 #include <openssl/aead.h>
 #include <openssl/bn.h>
@@ -138,4 +143,7 @@ static void usage(void);
 #include "query.c"
 #include "wasm.c"
 #include "fmt.c"
+static int is_pure(const char *s);
+static void test_why(int sym);
+#include "lsp.c"
 #include "drivers.c"

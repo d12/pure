@@ -9,7 +9,7 @@
  * goes on its own line two columns in; closing parens close the last line.  Nothing nested starts in column 0,
  * the rule the reader uses to find a missing close paren (src/base.c).  The result is checked token for token
  * against the input before it is written, so formatting can never change a program. */
-typedef struct FN { u8 k, trail, blank; const char *t; int n, line, nk, w; struct FN **kid; } FN; /* k: 0 atom/string, 1 list, 2 comment */
+typedef struct FN { u8 k, trail, blank; const char *t, *e; int n, line, nk, w; struct FN **kid; } FN; /* e: just past the item */ /* k: 0 atom/string, 1 list, 2 comment */
 #define FMT_INF (1 << 28)
 static int fmt_width = 100;
 static const char *fmt_p, *fmt_e, *fmt_base; static int fmt_line; static char fmt_err[300]; static int fmt_eline;
@@ -22,18 +22,19 @@ static void fmt_seq(FN *l, int depth) { /* items up to ) or the end; depth 0: th
     int first = 1;
     for (;;) { int blank, nl = fmt_ws(&blank); if (fmt_p >= fmt_e) { if (depth) { fmt_eline = l->line; snprintf(fmt_err, sizeof fmt_err, "unclosed ( (this one has no matching ))"); } return; }
         if (*fmt_p == ')') { if (!depth) { fmt_eline = fmt_line; snprintf(fmt_err, sizeof fmt_err, "unexpected ) (one too many closes the form above it)"); return; } fmt_p++; return; }
-        FN *c; if (*fmt_p == ';') { c = fmt_new(2); c->t = fmt_p; while (fmt_p < fmt_e && *fmt_p != '\n') fmt_p++; c->n = fmt_p - c->t; while (c->n && (c->t[c->n - 1] == ' ' || c->t[c->n - 1] == '\r' || c->t[c->n - 1] == '\t')) c->n--;
+        FN *c; if (*fmt_p == ';') { c = fmt_new(2); c->t = fmt_p; while (fmt_p < fmt_e && *fmt_p != '\n') fmt_p++; c->n = fmt_p - c->t; while (c->n && (c->t[c->n - 1] == ' ' || c->t[c->n - 1] == '\r' || c->t[c->n - 1] == '\t')) c->n--; c->e = c->t + c->n;
             c->trail = !nl && !first; }
         else { c = fmt_item(depth); if (!c) return; }
         c->blank = blank && !first; first = 0; fmt_push(l, c); if (*fmt_err) return; }
 }
 static FN *fmt_item(int depth) {
-    if (*fmt_p == '(') { FN *l = fmt_new(1); l->t = fmt_p; fmt_p++; fmt_seq(l, depth + 1); return l; } /* kept on an error: the partial tree locates the slip */
+    if (*fmt_p == '(') { FN *l = fmt_new(1); l->t = fmt_p; fmt_p++; fmt_seq(l, depth + 1); l->e = fmt_p; return l; } /* kept on an error: the partial tree locates the slip */
     FN *a = fmt_new(0); a->t = fmt_p;
     if (*fmt_p == '"') { fmt_p++; for (;;) { if (fmt_p >= fmt_e) { fmt_eline = a->line; snprintf(fmt_err, sizeof fmt_err, "unclosed string"); return 0; } char c = *fmt_p++; if (c == '\n') fmt_line++; if (c == '\\' && fmt_p < fmt_e) { if (*fmt_p == '\n') fmt_line++; fmt_p++; } else if (c == '"') break; } }
     else while (fmt_p < fmt_e && !strchr(" \n\t\r();", *fmt_p)) fmt_p++;
-    a->n = fmt_p - a->t; return a;
+    a->n = fmt_p - a->t; a->e = fmt_p; return a;
 }
+static void fmt_free(FN *n) { if (!n) return; for (int i = 0; i < n->nk; i++) fmt_free(n->kid[i]); free(n->kid); free(n); }
 static int fmt_flatw(FN *n) {
     if (n->k == 2) return n->w = FMT_INF;
     if (n->k == 0) { n->w = n->n; for (int i = 0; i < n->n; i++) if (n->t[i] == '\n') n->w = FMT_INF; return n->w; }
