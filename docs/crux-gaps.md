@@ -143,7 +143,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 
 | Crux uses | Pure today | Status | Notes |
 |---|---|---|---|
-| ActiveAdmin: 40 resources (index/filter/show/edit), batch actions, custom dashboards with charts (north star, MRR, funnel, social, beta videos) | `tools/admingen.py` + `framework/admin.pure` | **partial** | Generated from table declarations (`docs/admin.md`): list with filters by index, show with references both ways, new/edit/delete through the table's checks, every write audited. Still open: batch actions, search box, dashboards (ordinary pages). |
+| ActiveAdmin: 40 resources (index/filter/show/edit), batch actions, custom dashboards with charts (north star, MRR, funnel, social, beta videos) | `tools/admingen.py` + `framework/admin.pure` | **partial** | Generated from table declarations (`docs/admin.md`): list with filters by index, show with references both ways, new/edit/delete through the table's checks, every write audited; encrypted fields masked with an audited reveal, search boxes over `(search ...)` indexes, batch actions (all or nothing), a dashboard of the app's figures. Still open: charts on the dashboard. |
 | Gym admin portal (`/admin/:gym`, its own React pack) | static assets + JSON handlers | **yes** after gap 1 | |
 | `bin/prod-admin` operations and `rails console` against production | `pure run` on fixtures | **partial** | Read-only: `pure query FILES --db DIR` (`docs/query.md`). Still open: operations as audited Pure entries run in one transaction. |
 | Error reporting (Sentry), request logs (lograge → CloudWatch) | none | **missing** | `docs/dogfood.md` rank 9. |
@@ -193,7 +193,7 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 9. **Done:** encrypted fields (core primitive + tables). `encrypt`/`decrypt` (AES-256-GCM, synthetic nonce, runtime-held key, rotation), `(encrypted KEY f...)` (`docs/encryption.md`).
 10. **Done:** rollups for aggregates (tables). `(rollup ...)` with counts, sums and ordered leaderboards, checked against the rows by `T.valid` (`docs/tables.md`, Rollups).
 11. **Done:** Postgres import (tool + lib). `tools/railsschema.py`, `pure load`, Lockbox decryption at load (`docs/import.md`).
-12. **Admin generator (framework). Done** (`docs/admin.md`): screens from table declarations with audited writes; batch actions and dashboards remain.
+12. **Admin generator (framework). Done** (`docs/admin.md`): screens from table declarations with audited writes, masked encrypted fields with audited reveals, search boxes, batch actions and a dashboard; charts remain.
 
 Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS helpers, HMAC-MD5 for Patreon, an MMDB reader, a Turnstile contract, Cloudflare Images/Stream contracts, CORS helper.
 

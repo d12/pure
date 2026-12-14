@@ -566,7 +566,9 @@ The 1-worker rows are from December 2026, after the host stopped making three sy
 
 Admin screens (`docs/admin.md`): `tools/admingen.py` writes list, show, edit and delete screens for every table over
 `framework/admin.pure`; each write goes through the table's `save`/`del` and commits with an audit entry in the format
-of `pure query --write --commit`.
+of `pure query --write --commit`. Encrypted fields are masked everywhere and shown only by an audited reveal; tables
+with a `(search ...)` index get a search box; batch actions (delete, or app-defined row functions) apply to ticked rows
+all or nothing; the first page is a dashboard of the app's figures, row counts and the latest audit entries.
 
 
 `pure fmt` (canonical layout, the misplaced-paren hint after load errors), `pure lsp` (language server: diagnostics,
