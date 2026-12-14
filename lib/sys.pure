@@ -6,6 +6,13 @@
 ; Every function is total: a missing option or variable gives the caller's default.
 
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
+(rec sys.kid (id int) (out bytes) (err bytes) (done int) (code int) (timedout int)) ; a long-lived child (start -> kids): what it wrote since the last step; done once it ended
+(rec sys.feed (id int) (data bytes) (close int))            ; bytes for child id's stdin (feed); close: then end its stdin
+(rec sys.listen (host bytes) (port int))                     ; a TCP listener for the whole run (listen -> listening: the bound port, 0 if it failed); host "" = 127.0.0.1, port 0 = any free one
+(rec sys.conn (id int) (port int) (peer bytes) (data bytes) (closed int)) ; a connection new, with bytes, or closed since the last step (conns)
+(rec sys.reply (id int) (data bytes) (close int))           ; bytes back on connection id (reply); close: then close it
+(rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
+(rec sys.got (path bytes) (ok int) (at int) (data bytes) (size int)) ; what it read: data starts at byte at (clamped to the file), size = the file's size
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
 (rec sys.dir (path bytes) (ok int) (names (arr bytes)) (kinds (arr int))) ; one listing: names sorted bytewise, no . or ..; kind 1 = directory (symlinks are 0)
 (rec sys.stat (path bytes) (ok int) (kind int) (size int) (mtime int)) ; lstat: kind 0 file, 1 directory, 2 symlink, 3 other; mtime in ms
@@ -25,22 +32,28 @@
 (def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
 (def sys.fail ((err bytes) code) sys.out (new sys.out "" err code))
 
-; Indices i with keep[i] != 0, in order: running counts, then one pass placing each kept index (both loops own
-; their arrays, so every set is in place: O(n)).
-(def sys.where ((keep (arr int))) (arr int)
-  (let n (len keep) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
-    (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) i) o)))))
+; Indices i with keep[i] != 0, in order: a count, then one pass placing each kept index (the loop owns its record's
+; array, so every set is in place: O(n)).
+(rec sys.cuts (at (arr int)) (k int)) ; positions found so far, written in place (an owned record accumulator)
+(def sys.where ((keep (arr int))) (arr int) ; one count, then one pass writing each position: memory for the result only
+  (. sys.cuts at (for i 0 (len keep) st (new sys.cuts (arr (for i 0 (len keep) c 0 (+ c (!= (get keep i 0) 0))) j 0) 0)
+    (if (!= (get keep i 0) 0) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
+(def sys.seps ((s bytes) c) (arr int) ; the positions of byte c in s (no array as long as s, as sys.where would need)
+  (. sys.cuts at (for i 0 (len s) st (new sys.cuts (arr (bytes.count-byte s c) j 0) 0)
+    (if (== (bget s i 0) c) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
 (def sys.pick ((a (arr bytes)) (ix (arr int))) (arr bytes) (arr (len ix) k (get a (get ix k 0) "")))
 
-; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n log n).
+; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n).
 (def sys.split ((s bytes) c) (arr bytes)
-  (let pos (sys.where (arr (len s) i (== (bget s i 0) c))) (let m (len pos)
+  (let pos (sys.seps s c) (let m (len pos)
     (arr (+ m 1) k (bytes.slice s (if (== k 0) 0 (+ 1 (get pos (- k 1) 0))) (if (== k m) (len s) (get pos k 0)))))))
 (def sys.lines ((s bytes)) (arr bytes) ; lines without their \n (or \r\n); a final \n ends the last line, so "" has none
   (let a (sys.split s 10) (let n (- (len a) (== (len (get a (- (len a) 1) "")) 0))
     (arr n k (let l (get a k "") (if (== (bget l (- (len l) 1) 0) 13) (bytes.slice l 0 (- (len l) 1)) l))))))
+(def sys.word-at ((s bytes) i) (and (not (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))) ; a word starts at i
 (def sys.words ((s bytes)) (arr bytes) ; maximal runs of non-space bytes
-  (let st (sys.where (arr (len s) i (and (not (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))))
+  (let st (. sys.cuts at (for i 0 (len s) w (new sys.cuts (arr (for i 0 (len s) c 0 (+ c (sys.word-at s i))) j 0) 0)
+      (if (sys.word-at s i) (new sys.cuts (set (. sys.cuts at w) (. sys.cuts k w) i) (+ (. sys.cuts k w) 1)) w)))
     (arr (len st) k (let b (get st k 0)
       (bytes.slice s b (while i b (len s) e (len s) (== e (len s)) (if (bytes.is-space (bget s i 0)) i (len s))))))))
 (def sys.unlines ((a (arr bytes))) bytes ; each line followed by \n
@@ -93,8 +106,9 @@
 (test sys-env (let e (sys.split "HOME=/root,PATH=/bin:/usr/bin,X=" 44)
   (and (bytes.eq (sys.env-get e "PATH" "") "/bin:/usr/bin") (and (bytes.eq (sys.env-get e "X" "d") "") (bytes.eq (sys.env-get e "Y" "d") "d")))))
 (def sys.flatten ((a (arr (arr bytes)))) (arr bytes) ; all pieces in order
-  (let n (len a) (let pre (bytes.scan-sum (arr n i (len (get a i (arr 0 j ""))))) (let st (bytes.lg (+ n 1))
-    (arr (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (get (get a i (arr 0 j "")) (- k (get pre (- i 1) 0)) "")))))))
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (len (get a i (arr 0 j "")))))) ; ends of the pieces, then each piece copied in place: O(total)
+    (for i 0 n o (arr (get pre (- n 1) 0) j "") (let x (get a i (arr 0 j "")) (let at (- (get pre i 0) (len x))
+      (for j 0 (len x) o2 o (set o2 (+ at j) (get x j "")))))))))
 (def sys.path ((dir bytes) (name bytes)) bytes ; dir/name, without doubling a trailing /
   (if (== (bget dir (- (len dir) 1) 0) 47) (bytes.concat dir name) (bytes.cat3 dir "/" name)))
 (test sys-flatten (let f (sys.flatten (arr 3 i (sys.split (if (== i 0) "a,b" (if (== i 1) "" "c")) 44)))

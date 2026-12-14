@@ -1,0 +1,32 @@
+; load: lib/bytes.pure lib/sys.pure
+; stamp: runs a command and prints each line it writes as the line arrives, prefixed with the milliseconds since the
+; start (stderr lines marked "!"), then the exit status.  A long-lived child (start -> kids): each step waits until
+; the child writes or ends (wait -1), so lines appear as they are written, not when the command finishes.
+;   pure run lib/bytes.pure lib/sys.pure examples/stamp.pure stamp.main CMD ARGS...
+(rec stamp.st (t0 int) (out bytes) (err bytes)) ; the start time, and each stream's unfinished last line
+(rec stamp.in (args (arr bytes)) (now int) (step int) (state stamp.st) (kids (arr sys.kid)))
+(rec stamp.out (out bytes) (err bytes) (code int) (again int) (state stamp.st) (start (arr sys.cmd)) (wait int))
+(def stamp.lines ((pending bytes) (more bytes) ms (mark bytes) done) bytes ; the complete lines of pending + more, stamped
+  (let t (bytes.concat pending more) (let ls (sys.split t 10) (let n (if done (- (len ls) (== (len (get ls (- (len ls) 1) "")) 0)) (- (len ls) 1))
+    (bytes.join (arr n i (bytes.cat4 (bytes.format-int ms) mark (get ls i "") "\n")))))))
+(def stamp.rest ((pending bytes) (more bytes)) bytes ; the unfinished last line
+  (let t (bytes.concat pending more) (let ls (sys.split t 10) (get ls (- (len ls) 1) ""))))
+(def stamp.none () (arr sys.cmd) (arr 0 i (new sys.cmd (arr 0 j "") "")))
+(def stamp.main ((x stamp.in)) stamp.out
+  (let st (. stamp.in state x) (let a (. stamp.in args x)
+    (if (== (. stamp.in step x) 0)
+      (if (== (len a) 0) (new stamp.out "" "usage: stamp CMD ARGS...\n" 2 0 st (stamp.none) 0)
+        (new stamp.out "" "" 0 1 (new stamp.st (. stamp.in now x) "" "") (arr 1 i (new sys.cmd a "")) -1))
+      (let k (get (. stamp.in kids x) 0 (new sys.kid 0 "" "" 1 -1 0)) (let ms (- (. stamp.in now x) (. stamp.st t0 st)) (let d (. sys.kid done k)
+        (let text (bytes.concat (stamp.lines (. stamp.st out st) (. sys.kid out k) ms " " d) (stamp.lines (. stamp.st err st) (. sys.kid err k) ms " ! " d))
+          (if d (new stamp.out (bytes.concat text (bytes.cat3 (bytes.format-int ms) " exit " (bytes.concat (bytes.format-int (. sys.kid code k)) "\n"))) "" (. sys.kid code k) 0 st (stamp.none) 0)
+            (new stamp.out text "" 0 1 (new stamp.st (. stamp.st t0 st) (stamp.rest (. stamp.st out st) (. sys.kid out k)) (stamp.rest (. stamp.st err st) (. sys.kid err k))) (stamp.none) -1))))))))))
+
+(def stamp.at ((st stamp.st) now (out bytes) (err bytes) done code) stamp.out
+  (stamp.main (new stamp.in (sys.split "sh -c x" 32) now 1 st (arr 1 i (new sys.kid 1 out err done code 0)))))
+(test stamp-starts (let o (stamp.main (new stamp.in (sys.split "make all" 32) 500 0 (new stamp.st 0 "" "") (arr 0 i (new sys.kid 0 "" "" 0 0 0))))
+  (and (== (. stamp.out wait o) -1) (bytes-same (get (. sys.cmd argv (get (. stamp.out start o) 0 (new sys.cmd (arr 0 j "") ""))) 1 "") "all"))))
+(test stamp-whole-lines (let o (stamp.at (new stamp.st 100 "par" "") 350 "tial\nnext\nhal" "" 0 0)
+  (and (bytes-same (. stamp.out out o) "250 partial\n250 next\n") (bytes-same (. stamp.st out (. stamp.out state o)) "hal"))))
+(test stamp-ends (let o (stamp.at (new stamp.st 0 "last" "") 90 "" "oops\n" 1 3)
+  (and (bytes-same (. stamp.out out o) "90 last\n90 ! oops\n90 exit 3\n") (and (== (. stamp.out code o) 3) (== (. stamp.out again o) 0)))))

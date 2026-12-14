@@ -40,8 +40,10 @@
 (def json.quote ((s bytes)) bytes ; "s" with escapes; one scan finds the common case, nothing to escape
   (let ok (bytes.utf8-ok s) (let n (len s)
     (if (== 0 (while i 0 n e 0 (== e 0) (!= (json.w (bget s i 0) ok) 1))) (bytes.cat3 "\"" s "\"")
-      (let pre (bytes.scan-sum (arr n i (json.w (bget s i 0) ok))) (let st (bytes.lg (+ n 1))
-        (bytes.cat3 "\"" (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.eb (bget s i 0) ok (- k (get pre (- i 1) 0))))) "\"")))))))
+      (let m (for i 0 n t 2 (+ t (json.w (bget s i 0) ok))) ; quotes around the escapes, written byte by byte in place: O(n)
+        (. bytes.out b (for i 0 n st (new bytes.out (bytes m k 34) 1)
+          (let c (bget s i 0) (let w (json.w c ok) (let o (. bytes.out o st)
+            (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (json.eb c ok k))) (+ o w))))))))))))
 (def json.str ((s bytes)) json (new json (json.quote s)))
 (def json.f ((name bytes) (v json)) json.fields (new json.fields (bytes.cat3 (json.quote name) ":" (. json _b v))))
 (def json.nofields () json.fields (new json.fields ""))
@@ -213,34 +215,33 @@
   (if (< i 0) "" (let j (json.skip-ws s i) (let t (bytes.slice s j (json.scalar-end s j)) (if (json.is-num t) t "")))))
 (def json.get-num ((s bytes) (name bytes)) bytes (json.num-at s (json.field s 0 name)))
 
-; ---- unescaping a string's contents, linear: widths, prefix sums, a binary search per output byte.  A
-; backslash starts an escape iff an even run of backslashes precedes it (nb: the last non-backslash so far).
-(def json.esc-at ((r bytes) (nb (arr int)) i)
-  (and (and (>= i 0) (== (bget r i 0) 92)) (== 0 (band (- (- i 1) (get nb (- i 1) -1)) 1))))
-(def json.u-at ((r bytes) (nb (arr int)) i) (and (json.esc-at r nb i) (== (bget r (+ i 1) 0) 117)))
+; ---- unescaping a string's contents in one walk: each unit (a raw byte, an escape \x, a \uXXXX or a surrogate pair
+; \uD8xx\uDCxx) is read where the last one ended, so a backslash always starts an escape.  One pass sums the output
+; widths, a second writes the bytes in place (an owned record: the output, where the next byte goes, where the next
+; unit starts).  A lone surrogate is U+FFFD; a final lone backslash gives a NUL byte.
 (def json.hex4 ((r bytes) i) (for t 0 4 v 0 (bor (shl v 4) (max 0 (bytes.hex-val (bget r (+ i t) 0))))))
-(def json.cp-at ((r bytes) (nb (arr int)) i) ; the code point of the \u escape at i; -1: the low half of a pair (emits nothing)
-  (let h (json.hex4 r (+ i 2))
-    (if (and (>= h 55296) (<= h 56319))
-      (let lo (json.hex4 r (+ i 8)) (if (and (json.u-at r nb (+ i 6)) (and (>= lo 56320) (<= lo 57343))) (+ 65536 (+ (shl (- h 55296) 10) (- lo 56320))) 65533))
-    (if (and (>= h 56320) (<= h 57343))
-      (let hi (json.hex4 r (- i 4)) (if (and (json.u-at r nb (- i 6)) (and (>= hi 55296) (<= hi 56319))) -1 65533))
-      h))))
+(def json.unit ((r bytes) p) ; the unit at p as cp * 32 + its length * 2 + 1 if it is a \u escape (its output UTF-8)
+  (if (!= (bget r p 0) 92) (+ (* 32 (bget r p 0)) 2)
+    (let c (bget r (+ p 1) 0)
+      (if (!= c 117) (+ (* 32 (if (== c 98) 8 (if (== c 102) 12 (if (== c 110) 10 (if (== c 114) 13 (if (== c 116) 9 c)))))) (* 2 (min 2 (- (len r) p))))
+        (let h (json.hex4 r (+ p 2))
+          (if (and (>= h 55296) (<= h 56319))
+            (let lo (json.hex4 r (+ p 8)) (if (and (and (== (bget r (+ p 6) 0) 92) (== (bget r (+ p 7) 0) 117)) (and (>= lo 56320) (<= lo 57343)))
+              (+ (* 32 (+ 65536 (+ (shl (- h 55296) 10) (- lo 56320)))) 25) (+ (* 32 65533) 13)))
+            (+ (* 32 (if (and (>= h 56320) (<= h 57343)) 65533 h)) 13)))))))
+(def json.unit-w (u) (if (band u 1) (json.u8-len (shr u 5)) 1)) ; output bytes of a unit
+(def json.unit-n (u) (max 1 (band (shr u 1) 15)))               ; input bytes it takes
 (def json.u8-len (cp) (if (< cp 0) 0 (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4)))))
 (def json.u8-byte (cp o)
   (let n (json.u8-len cp) (let sh (* 6 (- (- n 1) o)) (let lead (if (== n 2) 192 (if (== n 3) 224 240))
     (if (== n 1) cp (if (== o 0) (bor lead (shr cp sh)) (bor 128 (band (shr cp sh) 63))))))))
-(def json.uw ((r bytes) (nb (arr int)) i)
-  (if (or (json.esc-at r nb (- i 1)) (or (or (json.u-at r nb (- i 2)) (json.u-at r nb (- i 3))) (or (json.u-at r nb (- i 4)) (json.u-at r nb (- i 5))))) 0
-    (if (json.u-at r nb i) (json.u8-len (json.cp-at r nb i)) 1)))
-(def json.ub ((r bytes) (nb (arr int)) i o)
-  (if (json.u-at r nb i) (json.u8-byte (json.cp-at r nb i) o)
-    (if (json.esc-at r nb i) (let c (bget r (+ i 1) 0) (if (== c 98) 8 (if (== c 102) 12 (if (== c 110) 10 (if (== c 114) 13 (if (== c 116) 9 c))))))
-      (bget r i 0))))
+(rec json.dec (b bytes) (o int) (p int))
 (def json.unescape ((r bytes)) bytes
-  (let n (len r) (let nb (bytes.scan-max (arr n i (if (== (bget r i 0) 92) -1 i)))
-    (let pre (bytes.scan-sum (arr n i (json.uw r nb i))) (let st (bytes.lg (+ n 1))
-      (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.ub r nb i (- k (get pre (- i 1) 0))))))))))
+  (let n (len r) (let m (shr (for i 0 n st 0 (let p (band st 4294967295) (if (>= p n) st (let u (json.unit r p) ; output length << 32 | next unit
+      (+ (+ st (shl (json.unit-w u) 32)) (json.unit-n u)))))) 32)
+    (. json.dec b (for i 0 n st (new json.dec (bytes m k 0) 0 0)
+      (let p (. json.dec p st) (if (>= p n) st (let u (json.unit r p) (let w (json.unit-w u) (let o (. json.dec o st)
+        (new json.dec (for k 0 w b (. json.dec b st) (bset b (+ o k) (if (band u 1) (json.u8-byte (shr u 5) k) (shr u 5)))) (+ o w) (+ p (json.unit-n u)))))))))))))
 
 ; ---- tests
 
@@ -251,15 +252,15 @@
 ; Duplicate names keep their order.  "" if s is not valid JSON.  No recursion: every token gets a sort key built from
 ; the ranks of the members that enclose it (parents come first in the text), and one sort puts them in order.
 (def json.jcs-w (c) (if (or (== c 34) (== c 92)) 2 (if (or (or (== c 8) (== c 9)) (or (or (== c 10) (== c 12)) (== c 13))) 2 (if (< c 32) 6 1))))
+(def json.jcs-eb (c o) ; byte o of c's escape as JSON.stringify writes it
+  (if (== (json.jcs-w c) 1) c (if (== o 0) 92
+    (if (== (json.jcs-w c) 2) (if (== c 34) 34 (if (== c 92) 92 (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 114))))))
+      (if (== o 1) 117 (if (< o 4) 48 (bget "0123456789abcdef" (if (== o 4) (shr c 4) (band c 15)) 48)))))))
 (def json.jcs-quote ((s bytes)) bytes ; JSON.stringify's escaping
-  (let w (arr (len s) i (json.jcs-w (bget s i 0)))
-    (let off (for i 0 (len s) o (arr (+ (len s) 1) j 0) (set o (+ i 1) (+ (get o i 0) (get w i 0))))
-      (let n (get off (len s) 0) (let h "0123456789abcdef"
-        (bytes (+ n 2) k (if (or (== k 0) (== k (+ n 1))) 34
-          (let i (- (while j 0 (len s) r -1 (< r 0) (if (> (get off (+ j 1) 0) (- k 1)) j -1)) 0) (let c (bget s i 0) (let o (- (- k 1) (get off i 0))
-            (if (== (get w i 0) 1) c (if (== o 0) 92
-              (if (== (get w i 0) 2) (if (== c 34) 34 (if (== c 92) 92 (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 114))))))
-                (if (== o 1) 117 (if (< o 4) 48 (bget h (if (== o 4) (shr c 4) (band c 15)) 48))))))))))))))))
+  (let m (for i 0 (len s) t 2 (+ t (json.jcs-w (bget s i 0))))
+    (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes m k 34) 1)
+      (let c (bget s i 0) (let w (json.jcs-w c) (let o (. bytes.out o st)
+        (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (json.jcs-eb c k))) (+ o w)))))))))
 (def json.es-num ((t bytes)) bytes ; a JSON number as ECMAScript's Number.prototype.toString writes it
   (let r (f->bytes (bytes->f t 0.0)) (let neg (== (bget r 0 0) 45) (let m0 (if neg 1 0)
     (let ep (bytes.index-of-byte r 101) (let me (if (< ep 0) (len r) ep) (let ex (if (< ep 0) 0 (bytes.parse-int (bytes.slice r (+ ep 1) (len r))))

@@ -1,0 +1,32 @@
+; load: lib/bytes.pure lib/sys.pure
+; converse: one shell, many commands.  Starts sh as a long-lived child and sends it each argument as a command
+; (feed), waiting for that command's answer before sending the next, so state carries over (cd, variables) as
+; in a terminal.  Prints "$ CMD" and its output for each, then the shell's exit status.
+;   pure run lib/bytes.pure lib/sys.pure examples/converse.pure cv.main 'cd /tmp' 'pwd' 'x=4' 'echo $((x*x))'
+; The end of an answer is a marker line the shell prints after the command; a step waits (wait -1) until output arrives.
+(rec cv.st (k int) (buf bytes))
+(rec cv.in (args (arr bytes)) (step int) (state cv.st) (kids (arr sys.kid)))
+(rec cv.out (out bytes) (code int) (again int) (state cv.st) (start (arr sys.cmd)) (feed (arr sys.feed)) (wait int))
+(def cv.mark () bytes "--pure-converse-done--")
+(def cv.send ((cmd bytes)) sys.feed (new sys.feed 1 (bytes.cat4 cmd "\necho " (cv.mark) "\n") 0))
+(def cv.none () (arr sys.cmd) (arr 0 i (new sys.cmd (arr 0 j "") "")))
+(def cv.main ((x cv.in)) cv.out
+  (let a (. cv.in args x) (let st (. cv.in state x)
+    (if (== (. cv.in step x) 0)
+      (new cv.out (if (> (len a) 0) (bytes.cat3 "$ " (get a 0 "") "\n") "") 0 1 (new cv.st 0 "")
+        (arr 1 i (new sys.cmd (sys.split "sh" 32) "")) (if (> (len a) 0) (arr 1 i (cv.send (get a 0 ""))) (arr 1 i (new sys.feed 1 "" 1))) -1)
+      (let k (get (. cv.in kids x) 0 (new sys.kid 1 "" "" 1 -1 0)) (let buf (bytes.concat (. cv.st buf st) (bytes.concat (. sys.kid out k) (. sys.kid err k)))
+        (if (. sys.kid done k) (new cv.out (bytes.cat3 buf "exit " (bytes.concat (bytes.format-int (. sys.kid code k)) "\n")) (. sys.kid code k) 0 st (cv.none) (arr 0 i (cv.send "")) 0)
+          (let m (bytes.find buf (bytes.concat (cv.mark) "\n"))
+            (if (< m 0) (new cv.out "" 0 1 (new cv.st (. cv.st k st) buf) (cv.none) (arr 0 i (cv.send "")) -1) ; the answer is not complete yet
+              (let n (+ (. cv.st k st) 1) (let rest (bytes.slice buf (+ m (+ (len (cv.mark)) 1)) (len buf))
+                (if (< n (len a)) (new cv.out (bytes.cat3 (bytes.slice buf 0 m) "$ " (bytes.concat (get a n "") "\n")) 0 1 (new cv.st n rest) (cv.none) (arr 1 i (cv.send (get a n ""))) -1)
+                  (new cv.out (bytes.slice buf 0 m) 0 1 (new cv.st n rest) (cv.none) (arr 1 i (new sys.feed 1 "" 1)) -1))))))))))))) ; all sent: end the shell's input
+
+(def cv.at ((args bytes) (st cv.st) (out bytes) done) cv.out (cv.main (new cv.in (sys.split args 124) 1 st (arr 1 i (new sys.kid 1 out "" done 0 0)))))
+(test cv-starts-shell (let o (cv.main (new cv.in (sys.split "pwd" 124) 0 (new cv.st 0 "") (arr 0 i (new sys.kid 0 "" "" 0 0 0))))
+  (and (bytes-same (. sys.feed data (get (. cv.out feed o) 0 (new sys.feed 0 "" 0))) "pwd\necho --pure-converse-done--\n") (bytes-same (. cv.out out o) "$ pwd\n"))))
+(test cv-waits-for-marker (let o (cv.at "a|b" (new cv.st 0 "") "partial" 0) (and (== (len (. cv.out feed o)) 0) (bytes-same (. cv.st buf (. cv.out state o)) "partial"))))
+(test cv-next-command (let o (cv.at "a|b" (new cv.st 0 "x") "y\n--pure-converse-done--\n" 0)
+  (and (bytes-same (. cv.out out o) "xy\n$ b\n") (== (. cv.st k (. cv.out state o)) 1))))
+(test cv-last-closes (let o (cv.at "a" (new cv.st 0 "") "z\n--pure-converse-done--\n" 0) (. sys.feed close (get (. cv.out feed o) 0 (new sys.feed 0 "" 0)))))

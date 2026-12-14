@@ -18,9 +18,10 @@
     (if (== k 0) 92 (if (== c 10) 110 (if (== c 13) 114 (if (== c 9) 116 c))))))
 (def log.all-plain ((s bytes)) (and (> (len s) 0) (== 0 (while i 0 (len s) bad 0 (== bad 0) (not (log.plain (bget s i 0)))))))
 (def log.quote ((s bytes)) bytes ; "..." with \" \\ \n \r \t escaped
-  (let w (bytes.scan-sum (arr (len s) i (log.esc-len (bget s i 0)))) (let n (get w (- (len s) 1) 0) (let st (bytes.lg (+ (len s) 1))
-    (bytes (+ n 2) k (if (or (== k 0) (== k (+ n 1))) 34
-      (let j (bytes.locate w st (- k 1)) (log.esc-byte (bget s j 0) (- (- k 1) (get w (- j 1) 0))))))))))
+  (let m (for i 0 (len s) t 2 (+ t (log.esc-len (bget s i 0))))
+    (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes m k 34) 1)
+      (let c (bget s i 0) (let w (log.esc-len c) (let o (. bytes.out o st)
+        (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (log.esc-byte c k))) (+ o w)))))))))
 (def log.val ((s bytes)) bytes (if (log.all-plain s) s (log.quote s)))
 (def log.kv ((k bytes) (v bytes)) bytes (bytes.cat3 k "=" (log.val v)))
 (def log.kvi ((k bytes) n) bytes (bytes.cat3 k "=" (bytes.format-int n)))
