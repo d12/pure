@@ -35,6 +35,11 @@
 (def upd.numbers (n) bytes ; "0,1,...,n-1,": in production code bytes.concat is inlined and the loop appends in place
   (for i 0 n o "" (bytes.concat o (bytes.concat (bytes.format-int i) ","))))
 (def upd.numbers-100k () int (len (upd.numbers 100000)))
+(def upd.lines (n) bytes ; "0\n1\n...": two appends a step, the inner one's result bound by the inliner: both in place
+  (for i 0 n o "" (bytes.concat (bytes.concat o (bytes.format-int i)) "\n")))
+(def upd.lines-200k () int (len (upd.lines 200000)))
+(def upd.stale (n) bytes ; reads the accumulator after an append to it: copies (one "a" a step), never in place (two)
+  (for i 0 n o "" (let t (bytes.concat o "ab") (bytes.concat o (bytes.slice t (len o) (+ (len o) 1))))))
 (def upd.collect (n) (arr int) ; the multiples of 3 below n: list.push and list.concat in an owning loop push in place too
   (for i 0 n a (arr 0 j 0) (if (== (% i 3) 0) (list.push<int> a i) (if (== i 1) (list.concat<int> a (arr 0 j 0)) a))))
 (def upd.collect-200k () int (len (upd.collect 600000)))
@@ -71,6 +76,8 @@
 (test upd-collect (let a (upd.collect 10) (and (== (len a) 4) (== (get a 3 0) 9))))
 (test upd-mark-lt (let r (upd.mark-lt "a<b<") (and (bytes-same (. upd.scan out r) "a&lt;b&lt;") (== (get (. upd.scan at r) 1 0) 3))))
 (test upd-escape (bytes-same (upd.escape-lt "a<b<") "a&lt;b&lt;"))
+(test upd-lines (and (bytes-same (upd.lines 3) "0\n1\n2\n") (== (len (upd.lines 1000)) 3890)))
+(test upd-stale (bytes-same (upd.stale 5) "aaaaa"))
 (test upd-numbers (and (bytes-same (upd.numbers 4) "0,1,2,3,") (== (len (upd.numbers 1000)) 3890)))
 (prove upd-db-index-put ((d db) (w bytes)) (if (db-has d w) 1 (db-has (upd.index d (arr 1 i w)) w)))
 (prove set-len ((xs (arr int)) i v) (== (len (set xs i v)) (len xs)))

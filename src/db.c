@@ -68,7 +68,10 @@ static int kcmp(i64 a, i64 b) {
 static u32 db_epoch = 1; static int db_inpl, db_spent; /* db_spent: the epochs wrapped, so a tag may be stale: no more in-place updates in this process */
 #define DN_TAG (db_inpl ? db_epoch : 0)
 /* a node from entries whose keys may live anywhere; the keys are copied in */
-static u64 slice(const u8 *d, i64 l, i64 cp) { u64 v = 0; if (cp + 8 <= l) { memcpy(&v, d + cp, 8); return __builtin_bswap64(v); } for (int j = 0; j < 8; j++) v = v << 8 | (cp + j < l ? d[cp + j] : 0); return v; }
+/* d is a block's data: its length word sits before it, so the 8 bytes ending at d + l are always readable; a key's
+ * tail shorter than 8 bytes is read that way and shifted up, zero-filled, with no byte loop */
+static u64 slice(const u8 *d, i64 l, i64 cp) { u64 v; if (cp + 8 <= l) { memcpy(&v, d + cp, 8); return __builtin_bswap64(v); } if (cp >= l) return 0;
+    memcpy(&v, d + l - 8, 8); return __builtin_bswap64(v) << (8 * (8 - (l - cp))); }
 static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the children (they may be cold) */
     size_t ka = 0; for (int i = 0; i < n; i++) ka += 16 + ((*(i64 *)e[2 * i] + 7) & ~7);
     /* a leaf made by an in-place update gets room to grow in place (dn_room): entries for DB_B, keys for as many */
@@ -169,7 +172,8 @@ static DN *dn_copy(DN *x, size_t sz) {
         y->rc = DN_TAG; y->pad2 = 0; y->size = x->size - g; for (int j = 0; j < x->n; j++) { y->e[3 * j + 1] -= g; dv_set(y, j, DV(x, j)); } return y; }
     DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = DN_TAG; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 /* room in a leaf of this loop's (dn_mine) for one more entry before its first key and for k's block after its last */
-static size_t dn_kstart(DN *x) { size_t ks = x->size; for (int j = 0; j < x->n; j++) if ((size_t)x->e[3 * j + 1] - 8 < ks) ks = x->e[3 * j + 1] - 8; return ks; }
+static size_t dn_kstart(DN *x) { if (!x->pad && x->pad2) return sizeof(DN) + 24 * DB_B; /* a leaf with room keeps entries for DB_B before its keys (dn_new, dn_grow) */
+    size_t ks = x->size; for (int j = 0; j < x->n; j++) if ((size_t)x->e[3 * j + 1] - 8 < ks) ks = x->e[3 * j + 1] - 8; return ks; }
 static int dn_samecp(DN *x, i64 k) { i64 l = *(i64 *)k; return x->n && l >= x->cp && !memcmp((u8 *)k + 8, (u8 *)DK(x, 0) + 8, x->cp); }
 static int dn_room(DN *x, i64 k) {
     i64 l = *(i64 *)k; if (!x->pad2 || x->pad || x->n >= DB_B || !dn_mine(x) || x->size + 16 + ((l + 7) & ~7) > (size_t)x->pad2 * 8) return 0;
