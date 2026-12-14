@@ -86,6 +86,8 @@ export async function start(root, url, flags = "", now, hot = false) {
   root.addEventListener("input", field);
   root.addEventListener("change", e => { const t = e.target; if (t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT") field(e); });
   root.addEventListener("compositionend", e => field({ type: "compositionend", target: e.target }));
+  // data-blur: the event a field sends when focus leaves it (forms show a field's errors from then on)
+  root.addEventListener("focusout", e => { const t = e.target; if (t.dataset && t.dataset.blur && root.contains(t)) send(t.dataset.blur, t.dataset.arg || "", t.value); });
   addEventListener("popstate", () => send("url", 0, location.pathname + location.search));
   // A server-rendered page was usable before the module ran: keep what was typed meanwhile.  The first step shows
   // the server's view again (its patch changes nothing), then each changed field is replayed as its input event.
