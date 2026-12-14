@@ -65,8 +65,9 @@ def parse(path):
         if m:
             ty, col, rest = m.groups()
             sc = re.search(r"scale: (\d+)", rest)
+            dm = re.search(r'default: ("(?:[^"\\]|\\.)*"|-?\d+|true|false|\[\])', rest)
             cur["cols"].append({"name": col, "type": ty, "null": "null: false" not in rest, "array": "array: true" in rest,
-                                "scale": int(sc.group(1)) if sc else None})
+                                "scale": int(sc.group(1)) if sc else None, "default": dm.group(1) if dm else None})
     return tables
 
 
@@ -129,13 +130,17 @@ def gen(tables, a):
             nm = c["name"]
             lock = nm.endswith("_ciphertext") and c["type"] == "text"
             fname = ident(nm[: -len("_ciphertext")] if lock else nm)
-            fields.append({"col": nm, "f": fname, "ty": ty, "rd": rd, "scale": c["scale"], "lock": lock, "null": c["null"]})
+            fields.append({"col": nm, "f": fname, "ty": ty, "rd": rd, "scale": c["scale"], "lock": lock, "null": c["null"], "default": c.get("default")})
             if lock:
                 enc.append(fname)
         if len(fields) > 96:
             skipped.append(f"{T} ({len(fields)} columns: tables hold at most 96)")
             continue
         fnames = {f["col"]: f for f in fields}
+        extra = {}
+        for c in a.clause:
+            t2, _, cl = c.partition("=")
+            extra.setdefault(t2, []).append(cl)
         keyf = [fnames[k]["f"] for k in key]
         idx, names = [], set()
         for ix in t["idx"]:
@@ -155,7 +160,25 @@ def gen(tables, a):
         out.append("")
         out.append(f"(table {T} \"{p}\" " + " ".join(f"({f['f']} {f['ty']})" for f in fields))
         out.append(f"  (key {' '.join(keyf)})" + "".join("\n  " + x for x in idx)
-                   + (f"\n  (encrypted \"{a.key}\" {' '.join(enc)})" if enc else "") + ")")
+                   + (f"\n  (encrypted \"{a.key}\" {' '.join(enc)})" if enc else "")
+                   + "".join("\n  " + x for x in extra.get(T, [])) + ")")
+        # T.blank: a new row as Postgres would make it: column defaults, NULL where there is none (pg.none, "")
+        def blank(f):
+            dv = f["default"]
+            if f["ty"] == "bytes":
+                if dv and dv.startswith('"') and not f["lock"]:
+                    return '"' + dv[1:-1].replace('\\"', '\\"') + '"'
+                if dv == "[]":
+                    return '"{}"'
+                return '""'
+            if dv in ("true", "false"):
+                return "1" if dv == "true" else "0"
+            if dv and re.fullmatch(r"-?\d+", dv) and f["rd"] in ("int", "id"):
+                return dv
+            if f["rd"] == "bool" or f["rd"] == "id":
+                return "0"
+            return "(pg.none)" if f["null"] else "0"
+        out.append(f"(def {T}.blank () {T} (new {T} " + " ".join(blank(f) for f in fields) + "))")
         # the row function: Lockbox columns are decrypted first; any that does not open refuses the line
         lets, closes, args = [], 0, []
         for i, f in enumerate(fields):
@@ -186,6 +209,7 @@ def main():
     ap.add_argument("--lockbox", default="lockbox", help="the key name holding LOCKBOX_MASTER_KEY at load")
     ap.add_argument("--pad", action="append", default=[], help="TABLE.ATTRIBUTE=SIZE for a Lockbox attribute with padding")
     ap.add_argument("--only", help="comma-separated tables")
+    ap.add_argument("--clause", action="append", default=[], help="TABLE=(CLAUSE): add an app's clause to a table, e.g. 'gyms=(search by-name name location)'")
     a = ap.parse_args()
     pure, sh, loads, skipped = gen(parse(a.schema), a)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

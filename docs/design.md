@@ -133,6 +133,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (get a i d)       element i of an (arr T), or d if i is out of range
       (bget s i d)      byte i of bytes, zero-extended, or d if out of range
       (new R v...)      build a record
+      (with R e (f v)...)  e with the fields named replaced, the rest copied: (let t e (new R ... (. R f t) ...)) at load (examples/with.pure)
       (. R field e)     read a field (R is named so the offset depends on this body and R only)
       (make S variant v...)                 build a variant
       (zero T)          the zero value of T: 0, "", [], a record of zeros, a sum's first variant
