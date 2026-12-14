@@ -1,0 +1,21 @@
+; load: lib/bytes.pure lib/sys.pure
+; A streaming filter: prints the lines of stdin that contain PATTERN, reading 64 KB at a time (pull -> chunk), so
+; memory stays one chunk plus the carried partial line however large the input is.  Exit status 1 if nothing matched.
+;   pure run lib/bytes.pure lib/sys.pure examples/grep.pure grep.main PATTERN < FILE
+(rec grep.st (rest bytes) (hits int))
+(rec grep.in (args (arr bytes)) (step int) (state grep.st) (chunk bytes) (eof int))
+(rec grep.out (out bytes) (code int) (again int) (state grep.st) (pull int))
+(def grep.matching ((lines (arr bytes)) (p bytes)) (arr bytes) (sys.pick lines (sys.where (arr (len lines) i (bytes.contains (get lines i "") p)))))
+(def grep.main ((x grep.in)) grep.out
+  (let p (get (. grep.in args x) 0 "") (let st (. grep.in state x)
+    (if (== (. grep.in step x) 0) (new grep.out "" 0 1 st 65536)
+      (let text (bytes.concat (. grep.st rest st) (. grep.in chunk x)) (let done (. grep.in eof x)
+        (let cut (if done (len text) (+ 1 (while i 0 (len text) r -1 (< r 0) (if (== (bget text (- (- (len text) 1) i) 0) 10) (- (- (len text) 1) i) -1))))
+          (let m (grep.matching (sys.lines (bytes.slice text 0 cut)) p) (let hits (+ (. grep.st hits st) (len m))
+            (new grep.out (sys.unlines m) (if (and done (== hits 0)) 1 0) (not done) (new grep.st (bytes.slice text cut (len text)) hits) 65536))))))))))
+(def grep.feed ((st grep.st) (chunk bytes) eof) grep.out (grep.main (new grep.in (sys.split "ab" 44) 1 st chunk eof)))
+(test grep-first-pulls (== (. grep.out pull (grep.main (new grep.in (sys.split "x" 44) 0 (new grep.st "" 0) "" 0))) 65536))
+(test grep-carries (let o (grep.feed (new grep.st "" 0) "xab\nno\nfoo a" 0) ; "foo a" is incomplete: carried
+  (and (bytes-same (. grep.out out o) "xab\n") (bytes-same (. grep.st rest (. grep.out state o)) "foo a"))))
+(test grep-joins (let o (grep.feed (new grep.st "foo a" 1) "b\n" 1) (and (bytes-same (. grep.out out o) "foo ab\n") (and (== (. grep.out again o) 0) (== (. grep.out code o) 0)))))
+(test grep-none (== (. grep.out code (grep.feed (new grep.st "" 0) "zz\n" 1)) 1))
