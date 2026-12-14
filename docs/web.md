@@ -72,6 +72,6 @@ The token is `(mac "session" ("csrf " ++ sid))`, masked with a fresh pad on ever
 ## Not yet
 
 - Key rotation: verifying with a second key (`--key session.old=FILE`) while signing with the new one.
-- Encrypted cookies (AES-GCM is in `src/crypto.c`; it would be one more keyed primitive).
+- Encrypted cookies: the `encrypt`/`decrypt` primitives exist now (`docs/encryption.md`); the cookie format does not use them yet.
 - Whole-string claims for `html.esc` and `json.quote`, and claims about handlers that call `mac`, wait for function summaries and uninterpreted primitives in the prover.
 - Per-form tokens, and a nonce-based Content-Security-Policy header with the `html.doc` it pairs with.

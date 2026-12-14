@@ -1,0 +1,27 @@
+; load: lib/bytes.pure lib/sys.pure lib/decimal.pure
+; A command-line program over exact decimals: lines of "item,quantity,unit price" on stdin; prints each line total,
+; the subtotal, tax at --rate (default 0.13) rounded half-even to cents, and the total.
+;   printf 'widget,3,19.99\ngadget,1,0.10\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825
+(def inv.amount ((l bytes)) dec (dec.mul (dec.parse (bytes.trim (bytes.split-nth l 44 1))) (dec.parse (bytes.trim (bytes.split-nth l 44 2))) 2 0))
+(def inv.row ((label bytes) (d dec)) bytes (bytes.cat3 label " " (bytes.concat (dec.format d) "\n")))
+(def inv.bad ((ls (arr bytes))) (arr int) ; lines whose quantity or price is not a decimal
+  (sys.where (arr (len ls) i (let l (get ls i "") (not (and (dec.valid (bytes.trim (bytes.split-nth l 44 1))) (dec.valid (bytes.trim (bytes.split-nth l 44 2)))))))))
+(def inv.report ((text bytes) (rate dec)) sys.out
+  (let ls (sys.lines text) (let bad (inv.bad ls)
+    (if (> (len bad) 0) (sys.fail (bytes.cat3 "invoice: line " (bytes.format-int (+ 1 (get bad 0 0))) ": expected item,quantity,price\n") 1)
+      (let am (arr (len ls) i (inv.amount (get ls i "")))
+        (let sub (for i 0 (len am) s (dec.of-int 0) (dec.add s (get am i (dec.zero))))
+          (let tax (dec.mul sub rate 2 0)
+            (sys.ok (bytes.join (arr (+ (len ls) 3) i
+              (if (< i (len ls)) (inv.row (bytes.trim (bytes.split-nth (get ls i "") 44 0)) (get am i (dec.zero)))
+                (if (== i (len ls)) (inv.row "subtotal" (dec.round sub 2 0)) (if (== i (+ (len ls) 1)) (inv.row "tax" tax) (inv.row "total" (dec.add sub tax)))))))))))))))
+(def inv.main ((x sys.in)) sys.out
+  (let r (sys.option (. sys.in args x) "--rate" "0.13")
+    (if (dec.valid r) (inv.report (. sys.in stdin x) (dec.parse r)) (sys.fail "invoice: --rate must be a decimal\n" 2))))
+
+(def inv.run ((args bytes) (stdin bytes)) sys.out (inv.main (new sys.in (if (== (len args) 0) (arr 0 i "") (sys.split args 32)) (arr 0 i "") stdin)))
+(test inv-total (bytes-same (. sys.out out (inv.run "--rate 0.0825" "widget,3,19.99\ngadget,1,0.10\n"))
+  "widget 59.97\ngadget 0.10\nsubtotal 60.07\ntax 4.96\ntotal 65.03\n"))
+(test inv-default-rate (bytes-same (. sys.out out (inv.run "" "a,1,0.05\n")) "a 0.05\nsubtotal 0.05\ntax 0.01\ntotal 0.06\n"))
+(test inv-bad-line (== (. sys.out code (inv.run "" "a,1,0.05\nb,x,1\n")) 1))
+(test inv-bad-rate (== (. sys.out code (inv.run "--rate=abc" "")) 2))

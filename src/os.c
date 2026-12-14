@@ -28,6 +28,8 @@ kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t *, mach_vm_size_t, in
  * mmap without MAP_FIXED treats the address as a hint, with it replaces what is there */
 static int os_map_fixed(u64 a, u64 n) { mach_vm_address_t x = a; return mach_vm_allocate(mach_task_self(), &x, n, VM_FLAGS_FIXED) == KERN_SUCCESS && x == a; }
 static int os_datasync(int fd) { return fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0; }
+#include <mach-o/dyld.h>
+static int os_self_exe(char *b, u32 n) { return _NSGetExecutablePath(b, &n) ? -1 : 0; } /* this executable's path (pure build bundles) */
 static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
 static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
 static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
@@ -50,6 +52,7 @@ static int ev_bits(OsEvent *e) { return (e->filter == EVFILT_READ ? EV_IN : e->f
 static void *ev_ptr(OsEvent *e) { return e->udata; }
 static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 #else
+static int os_self_exe(char *b, u32 n) { ssize_t k = readlink("/proc/self/exe", b, n - 1); if (k < 0) return -1; b[k] = 0; return 0; }
 #include <sys/epoll.h>
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000

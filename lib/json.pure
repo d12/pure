@@ -35,11 +35,11 @@
     (if (== o 0) 92
     (if (== w 2) (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 (if (== c 13) 114 c)))))
     (if (== o 1) 117 (bytes.hex-digit (band (shr (if (>= c 128) 65533 c) (* 4 (- 5 o))) 15))))))))
-(def json.quote ((s bytes)) bytes ; "s" with escapes
-  (let ok (bytes.utf8-ok s) (let n (len s) (let ws (arr n i (json.w (bget s i 0) ok)) (let pre (bytes.scan-sum ws)
-    (if (== (get pre (- n 1) 0) n) (bytes.cat3 "\"" s "\"")
-      (let st (bytes.lg (+ n 1))
-        (bytes.cat3 "\"" (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.eb (bget s i 0) ok (- k (get pre (- i 1) 0))))) "\""))))))))
+(def json.quote ((s bytes)) bytes ; "s" with escapes; one scan finds the common case, nothing to escape
+  (let ok (bytes.utf8-ok s) (let n (len s)
+    (if (== 0 (while i 0 n e 0 (== e 0) (!= (json.w (bget s i 0) ok) 1))) (bytes.cat3 "\"" s "\"")
+      (let pre (bytes.scan-sum (arr n i (json.w (bget s i 0) ok))) (let st (bytes.lg (+ n 1))
+        (bytes.cat3 "\"" (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.eb (bget s i 0) ok (- k (get pre (- i 1) 0))))) "\"")))))))
 (def json.str ((s bytes)) json (new json (json.quote s)))
 (def json.f ((name bytes) (v json)) json.fields (new json.fields (bytes.cat3 (json.quote name) ":" (. json _b v))))
 (def json.nofields () json.fields (new json.fields ""))
@@ -54,6 +54,21 @@
   (let n (len xs)
     (new json (if (== n 0) "[]" (bytes.join (arr (+ (* 2 n) 1) i
       (if (== i 0) "[" (if (== i (* 2 n)) "]" (if (band i 1) (. json _b (get xs (shr i 1) (new json "null"))) ",")))))))))
+
+; Nullable values, for shapes whose fields may be null (tools/tsshapes.py): an int field holds json.none (the most
+; negative int, pg.none of lib/pgcopy.pure, so a NULL column read from Postgres stays null) for null, and a
+; nullable string writes "" as null.
+(def json.none () -9223372036854775808)
+(def json.nint (n) json (if (== n (json.none)) (json.null) (json.int n)))
+(def json.nbool (b) json (if (== b (json.none)) (json.null) (json.bool b)))
+(def json.nstr ((s bytes)) json (if (== (len s) 0) (json.null) (json.str s)))
+(def json.is-null ((v json)) (bytes-same (. json _b v) "null"))
+(def json.ints ((a (arr int))) json (json.list (arr (len a) i (json.int (get a i 0)))))
+(def json.strs ((a (arr bytes))) json (json.list (arr (len a) i (json.str (get a i "")))))
+(def json.empty-arr () json (new json "[]"))
+(def json.empty-obj () json (new json "{}"))
+(def json.raw-ok ((s bytes)) json ; a document json.valid accepts, as it is; anything else is null
+  (new json (if (json.valid s) s "null")))
 
 ; ---- validating
 ; State: -1 invalid, else mode (6 bits) | depth << 6 | aux << 12 | stack << 20 (bit k: level k is an object).
@@ -204,6 +219,10 @@
     (json.f+ (json.f "name" (json.str "a\"b\\c\n<\x01")) (json.f "xs" (json.arr (json.e+ (json.e (json.bool 1)) (json.e+ (json.noitems) (json.e (json.null))))))))))
   "{\"id\":-7,\"name\":\"a\\\"b\\\\c\\n\\u003c\\u0001\",\"xs\":[true,null]}"))
 (test json-list (and (bytes.eq (json.bytes (json.list (arr 3 i (json.int i)))) "[0,1,2]") (bytes.eq (json.bytes (json.list (arr 0 i (json.null)))) "[]")))
+(test json-nullable (and (and (bytes.eq (json.bytes (json.nint (json.none))) "null") (bytes.eq (json.bytes (json.nint -3)) "-3"))
+  (and (and (bytes.eq (json.bytes (json.nstr "")) "null") (bytes.eq (json.bytes (json.nbool 1)) "true")) (json.is-null (json.nbool (json.none))))))
+(test json-arrays-and-raw (and (bytes.eq (json.bytes (json.strs (arr 2 i (if (== i 0) "a" "b")))) "[\"a\",\"b\"]")
+  (and (bytes.eq (json.bytes (json.raw-ok "{\"x\":[1,2]}")) "{\"x\":[1,2]}") (bytes.eq (json.bytes (json.raw-ok "{nope")) "null"))))
 (test json-utf8 (and (bytes.eq (json.quote "caf\xc3\xa9") "\"caf\xc3\xa9\"") (bytes.eq (json.quote "a\xffb") "\"a\\ufffdb\"")))
 (test json-valid-yes (and (and (and (json.valid "{}") (json.valid " [1, -0.5e+3, \"x\\u00e9\\n\", true, false, null, {\"a\": []}] "))
   (and (json.valid "0") (json.valid "\"\""))) (and (json.valid "{\"a\":{\"b\":[[[]]]}}") (json.valid "-12.25E-1"))))

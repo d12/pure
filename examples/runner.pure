@@ -1,0 +1,41 @@
+; load: lib/bytes.pure lib/sys.pure
+; A command-line program that runs another one: CMD ARGS... runs with stdin passed through, its stdout and stderr are
+; logged to DIR/run.log (written to a temporary file, then renamed into place), and the summary reports the exit
+; status and the log's size.  Exercises exec, mkdir, remove, write, rename and stat, every one a value a step returns.
+;   pure run lib/bytes.pure lib/sys.pure examples/runner.pure run.main [--dir=DIR] CMD ARGS...
+(rec run.st (phase int) (code int))
+(rec run.in (args (arr bytes)) (stdin bytes) (state run.st) (made (arr int)) (removed (arr int)) (ran (arr sys.ran)) (wrote (arr int)) (renamed (arr int)) (stats (arr sys.stat)))
+(rec run.out (out bytes) (err bytes) (code int) (again int) (state run.st)
+  (mkdir (arr bytes)) (remove (arr bytes)) (exec (arr sys.cmd)) (write (arr sys.write)) (rename (arr sys.move)) (stat (arr bytes)))
+(def run.dir ((x run.in)) bytes (sys.option (. run.in args x) "--dir" "logs"))
+(def run.cmd ((x run.in)) (arr bytes) (let a (. run.in args x) (let k (while i 0 (len a) r -1 (< r 0) (if (bytes.starts-with (get a i "") "--dir") -1 i)) (sys.slice a (if (< k 0) (len a) k)))))
+(def sys.slice ((a (arr bytes)) k) (arr bytes) (arr (max 0 (- (len a) k)) i (get a (+ i k) "")))
+(def run.nob () (arr bytes) (arr 0 i ""))
+(def run.none-cmd () (arr sys.cmd) (arr 0 i (new sys.cmd (arr 0 j "") "")))
+(def run.none-wr () (arr sys.write) (arr 0 i (new sys.write "" "" 0)))
+(def run.none-mv () (arr sys.move) (arr 0 i (new sys.move "" "")))
+(def run.log ((x run.in)) bytes (sys.path (run.dir x) "run.log"))
+(def run.tmp ((x run.in)) bytes (sys.path (run.dir x) "run.log.tmp"))
+(def run.main ((x run.in)) run.out
+  (let st (. run.in state x) (let ph (. run.st phase st)
+    (if (== ph 0) (if (== (len (run.cmd x)) 0) (new run.out "" "usage: run [--dir=DIR] CMD ARGS...\n" 2 0 st (run.nob) (run.nob) (run.none-cmd) (run.none-wr) (run.none-mv) (run.nob))
+        (new run.out "" "" 0 1 (new run.st 1 0) (arr 1 i (run.dir x)) (arr 1 i (run.log x)) (arr 1 i (new sys.cmd (run.cmd x) (. run.in stdin x))) (run.none-wr) (run.none-mv) (run.nob)))
+    (if (== ph 1) (let r (get (. run.in ran x) 0 (new sys.ran -1 "" ""))
+        (if (not (get (. run.in made x) 0 0)) (new run.out "" (bytes.cat3 "run: cannot create " (run.dir x) "\n") 1 0 st (run.nob) (run.nob) (run.none-cmd) (run.none-wr) (run.none-mv) (run.nob))
+          (new run.out (. sys.ran out r) (. sys.ran err r) 0 1 (new run.st 2 (. sys.ran code r)) (run.nob) (run.nob) (run.none-cmd)
+            (arr 1 i (new sys.write (run.tmp x) (bytes.concat (. sys.ran out r) (. sys.ran err r)) 0)) (arr 1 i (new sys.move (run.tmp x) (run.log x))) (arr 1 i (run.log x)))))
+    (let s (get (. run.in stats x) 0 (new sys.stat "" 0 0 0 0)) (let c (. run.st code st)
+      (new run.out "" (bytes.join (arr 5 i (if (== i 0) "run: exit " (if (== i 1) (bytes.format-int c) (if (== i 2) ", logged " (if (== i 3) (bytes.format-int (. sys.stat size s)) " bytes\n"))))))
+        (if (and (get (. run.in wrote x) 0 0) (and (get (. run.in renamed x) 0 0) (. sys.stat ok s))) c 1) 0 st (run.nob) (run.nob) (run.none-cmd) (run.none-wr) (run.none-mv) (run.nob)))))))))
+
+(def run.at ((args bytes) (st run.st) (made (arr int)) (ran (arr sys.ran)) (ok (arr int)) (stats (arr sys.stat))) run.out
+  (run.main (new run.in (sys.split args 32) "" st made (arr 0 i 0) ran ok ok stats)))
+(def run.no-ran () (arr sys.ran) (arr 0 i (new sys.ran 0 "" "")))
+(def run.no-stat () (arr sys.stat) (arr 0 i (new sys.stat "" 0 0 0 0)))
+(test run-starts (let o (run.at "--dir=out echo hi" (new run.st 0 0) (arr 0 i 0) (run.no-ran) (arr 0 i 0) (run.no-stat))
+  (and (bytes-same (get (. run.out mkdir o) 0 "") "out") (and (bytes-same (get (. sys.cmd argv (get (. run.out exec o) 0 (new sys.cmd (arr 0 j "") ""))) 1 "") "hi") (bytes-same (get (. run.out remove o) 0 "") "out/run.log")))))
+(test run-logs (let o (run.at "echo hi" (new run.st 1 0) (arr 1 i 1) (arr 1 i (new sys.ran 3 "hi\n" "warn\n")) (arr 0 i 0) (run.no-stat))
+  (and (bytes-same (. run.out out o) "hi\n") (and (== (. run.st code (. run.out state o)) 3) (bytes-same (. sys.write data (get (. run.out write o) 0 (new sys.write "" "" 0))) "hi\nwarn\n")))))
+(test run-summary (let o (run.at "echo hi" (new run.st 2 3) (arr 0 i 0) (run.no-ran) (arr 1 i 1) (arr 1 i (new sys.stat "logs/run.log" 1 0 8 0)))
+  (and (bytes-same (. run.out err o) "run: exit 3, logged 8 bytes\n") (== (. run.out code o) 3))))
+(test run-usage (== (. run.out code (run.at "--dir=x" (new run.st 0 0) (arr 0 i 0) (run.no-ran) (arr 0 i 0) (run.no-stat))) 2))

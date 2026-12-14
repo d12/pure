@@ -297,7 +297,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -320,6 +320,34 @@ static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 
  * equality because block values are canonical; a loop (bytes.eq's old body) made every claim about it need induction */
 static i64 same_prim(i64 a, i64 b) { i64 n = *(i64 *)a; return n == *(i64 *)b && !memcmp((u8 *)a + 8, (u8 *)b + 8, n); }
 static i64 samet_prim(i64 a, i64 b) { DB_MARK(DB_SAME); return same_prim(a, b); }
+/* (order-ints keys), (order-bytes keys): the stable permutation that sorts the keys (ints signed; bytes unsigned bytewise,
+ * then shorter first, as bytes.compare).  The same answer as lib/sort.pure's merge sort, in O(n) passes of a radix sort
+ * (ints) or an O(n log n) merge sort in C (bytes), because a fold in Pure cannot update in place.  For proofs it is an
+ * uninterpreted function of the keys. */
+static i64 ord_out(i64 n) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * n; if (c[0] > c[1] || n > (1LL << 32)) __builtin_trap(); *(i64 *)p = n; return p; }
+static i64 ordi_prim(i64 k) {
+    i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n); if (!n) return r;
+    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); u64 *kk = xmalloc(n * 8); for (i64 i = 0; i < n; i++) { a[i] = i; kk[i] = (u64)key[i] ^ (1ULL << 63); }
+    for (int sh = 0; sh < 64; sh += 16) { /* LSD radix, 16 bits a pass, skipped when every key has the same digit */
+        static i64 cnt[65537]; memset(cnt, 0, sizeof cnt); for (i64 i = 0; i < n; i++) cnt[1 + ((kk[i] >> sh) & 0xffff)]++;
+        int same = 0; for (int d = 1; d <= 65536; d++) if (cnt[d] == n) same = 1; if (same) continue;
+        for (int d = 1; d <= 65536; d++) cnt[d] += cnt[d - 1];
+        for (i64 i = 0; i < n; i++) { u32 x = a[i]; b[cnt[(kk[x] >> sh) & 0xffff]++] = x; } u32 *t = a; a = b; b = t; }
+    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); free(kk); return r;
+}
+static int ordb_le(i64 x, i64 y) { i64 m = *(i64 *)x, n = *(i64 *)y; int c = memcmp((u8 *)x + 8, (u8 *)y + 8, m < n ? m : n); return c ? c < 0 : m <= n; }
+static i64 ordb_prim(i64 k) {
+    i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n); if (!n) return r;
+    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); for (i64 i = 0; i < n; i++) a[i] = i;
+    for (i64 w = 1; w < n; w *= 2) { /* bottom-up merge sort, stable: ties take the left run */
+        for (i64 s = 0; s < n; s += 2 * w) { i64 m = s + w < n ? s + w : n, e = s + 2 * w < n ? s + 2 * w : n, i = s, j = m, o = s;
+            while (i < m && j < e) b[o++] = ordb_le(key[a[i]], key[a[j]]) ? a[i++] : a[j++];
+            while (i < m) b[o++] = a[i++]; while (j < e) b[o++] = a[j++]; }
+        u32 *t = a; a = b; b = t; }
+    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); return r;
+}
+static i64 ordit_prim(i64 k) { DB_MARK(DB_ORDI); return ordi_prim(k); }
+static i64 ordbt_prim(i64 k) { DB_MARK(DB_ORDB); return ordb_prim(k); }
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
 static i64 b3t_prim(i64 s) { DB_MARK(DB_B3); return b3_prim(s); }
 /* (flat n i piece): the pieces for i in [0, n) concatenated, built in one pass.  Conversion (ast.c) makes it
@@ -342,7 +370,7 @@ static i64 flt_join(i64 l) { DB_MARK(DB_FJOIN); return fl_join(l); }
  * pure serve loads keys with --key NAME=FILE and traps on a name it has no key for; every other command
  * (test, run, prove's confirmations) uses a fixed public key derived from the name, so tests stay pure
  * functions of the code and a production key is never needed, or usable, outside the server. */
-static struct { char name[64]; u8 key[64]; int n; } mac_keys[16]; static int mac_nkeys, mac_serving;
+static struct { char name[64]; u8 key[64]; int n; u8 raw[64]; int rawn; } mac_keys[16]; static int mac_nkeys, mac_serving; /* raw: the file's bytes without trailing whitespace, when at most 64 */
 /* (sign name msg) and (public-key name): ES256 (P-256, RFC 6979, r || s) under a private key the runtime holds, and its
  * public key (65 bytes, 04 X Y), for VAPID and Sign in with Apple.  A --key file in PEM (PKCS#8 or SEC1 EC P-256) is a
  * signing key; any other is an HMAC key.  Outside pure serve the key is a fixed public one derived from the name, as for mac. */
@@ -354,6 +382,7 @@ static void mac_add_key(const char *spec) {
     if (memmem(b, n, "-----BEGIN ", 11)) { PKey k; if (!pkey_parse(b, n, &k) || k.kind != 2) die("--key %.*s: a PEM key must be an EC P-256 private key (PKCS#8 or SEC1)", (int)(eq - spec), spec);
         memcpy(sig_keys[sig_nkeys].name, spec, eq - spec); memcpy(sig_keys[sig_nkeys++].d, k.ec, 32); memset(&k, 0, sizeof k); memset(b, 0, sizeof b); return; }
     if (n < 32) die("--key %.*s: the key file must hold at least 32 bytes (head -c 64 /dev/urandom > FILE)", (int)(eq - spec), spec);
+    { size_t t = n; while (t && (b[t - 1] == '\n' || b[t - 1] == '\r' || b[t - 1] == ' ' || b[t - 1] == '\t')) t--; if (t <= 64) { memcpy(mac_keys[mac_nkeys].raw, b, t); mac_keys[mac_nkeys].rawn = (int)t; } }
     memcpy(mac_keys[mac_nkeys].name, spec, eq - spec); if (n > 64) sha256(b, n, mac_keys[mac_nkeys].key), n = 32; else memcpy(mac_keys[mac_nkeys].key, b, n);
     mac_keys[mac_nkeys++].n = (int)n; memset(b, 0, sizeof b);
 }
@@ -385,6 +414,21 @@ static const u8 *sig_key(i64 nm, const char *who, u8 *tk) {
     for (u8 c = 0;; c++) { Sha256 s; sha256_init(&s); sha256_up(&s, "pure test signing key ", 22); sha256_up(&s, ns, nn); sha256_up(&s, &c, 1); sha256_fin(&s, tk); if (p256_scalar_ok(tk)) return tk; }
 }
 static i64 bytes_new(const u8 *p, i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; memcpy((u8 *)r + 8, p, n); if (n & 7) memset((u8 *)r + 8 + n, 0, 8 - (n & 7)); return r; }
+/* (set a i v), (bset s i v): a copy with element i (byte i: v's low byte) replaced, or an unchanged copy when i is
+ * out of range.  The in-place forms and the copies are what a loop owning its accumulator compiles to (ast.c, own_loop):
+ * same meaning, O(1) a write.  In proofs both are a store under the range guard. */
+static i64 acopy_prim(i64 a) { i64 n = *(i64 *)a, r = ord_out(n); memcpy((i64 *)r + 1, (i64 *)a + 1, 8 * n); return r; }
+static i64 bcopy_prim(i64 s) { return bytes_new((u8 *)s + 8, *(i64 *)s); }
+static i64 seti_prim(i64 a, i64 i, i64 v) { if ((u64)i < (u64)*(i64 *)a) ((i64 *)a)[1 + i] = v; return a; }
+static i64 bseti_prim(i64 s, i64 i, i64 v) { if ((u64)i < (u64)*(i64 *)s) ((u8 *)s)[8 + i] = (u8)v; return s; }
+static i64 set_prim(i64 a, i64 i, i64 v) { return seti_prim(acopy_prim(a), i, v); }
+static i64 bset_prim(i64 s, i64 i, i64 v) { return bseti_prim(bcopy_prim(s), i, v); }
+static i64 sett_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SET); return set_prim(a, i, v); }
+static i64 bsett_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSET); return bset_prim(s, i, v); }
+static i64 setit_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SETI); return seti_prim(a, i, v); }
+static i64 bsetit_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSETI); return bseti_prim(s, i, v); }
+static i64 acopyt_prim(i64 a) { DB_MARK(DB_ACOPY); return acopy_prim(a); }
+static i64 bcopyt_prim(i64 s) { DB_MARK(DB_BCOPY); return bcopy_prim(s); }
 static i64 sign_prim(i64 nm, i64 m) { u8 tk[32], sig[64]; p256_sign(sig_key(nm, "sign", tk), (u8 *)m + 8, *(i64 *)m, sig); return bytes_new(sig, 64); }
 static i64 signt_prim(i64 nm, i64 m) { DB_MARK(DB_SIGN); return sign_prim(nm, m); }
 static i64 pubkey_prim(i64 nm) { u8 tk[32], pub[65]; p256_pub(sig_key(nm, "public-key", tk), pub); return bytes_new(pub, 65); }
@@ -403,6 +447,60 @@ static i64 gcm_prim(i64 k, i64 iv, i64 m) { /* AES-128-GCM, no associated data: 
     *(i64 *)r = n + 16; Gcm g; gcm_init(&g, (u8 *)k + 8); gcm_seal(&g, (u8 *)iv + 8, 0, 0, (u8 *)m + 8, n, (u8 *)r + 8); if ((n + 16) & 7) memset((u8 *)r + 8 + n + 16, 0, 8 - ((n + 16) & 7)); return r;
 }
 static i64 gcmt_prim(i64 k, i64 iv, i64 m) { DB_MARK(DB_GCM); return gcm_prim(k, iv, m); }
+/* ---- encrypted fields (docs/encryption.md).  (encrypt name ctx plain): AES-256-GCM under a key the runtime holds,
+ * like mac's, so the key never becomes a value.  Output: 01 kid(4) nonce(12) ciphertext tag(16), 33 bytes over the
+ * plaintext; the associated data is 01 kid ctx, so a value only decrypts under the ctx it was made for (a table
+ * binds each field to its table, field and row: a ciphertext copied to another row or column does not open).
+ * The nonce is HMAC(nonce key, ctx, plain), a synthetic IV: the function is deterministic, so tests stay pure
+ * functions of the code and no entropy is threaded through, and nonces repeat only where (ctx, plain) does, which
+ * gives the same ciphertext and reveals only that equality (with a constant ctx that is deterministic encryption,
+ * usable as a lookup key).  (decrypt name ctx c): "" if c does not open under any key held for name, else 01 plain
+ * when it opened under the current key (the last --key given for the name) and 02 plain under an older one, so a
+ * sweep can re-encrypt stale values: key rotation is --key N=NEW after --key N=OLD, then a re-save of each row. */
+static i64 bytes_alloc(i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; if (n & 7) memset((u8 *)r + 8 + (n & ~7), 0, 8); return r; }
+static void fk_derive(const u8 *k, int kn, u8 *ek, u8 *nk, u8 *kid) { u8 t[32]; hmac256(k, kn, "pure encrypt key", 16, ek); hmac256(k, kn, "pure encrypt nonce", 18, nk); hmac256(k, kn, "pure encrypt id", 15, t); memcpy(kid, t, 4); }
+/* the keys held for name, oldest first; outside pure serve the one fixed public key derived from the name (as mac's) */
+static int keys_for(i64 nm, const char *who, const u8 **k, int *kn, u8 *tk) {
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; int c = 0;
+    for (int i = 0; i < mac_nkeys; i++) if ((i64)strlen(mac_keys[i].name) == nn && !memcmp(mac_keys[i].name, ns, nn)) { k[c] = mac_keys[i].key; kn[c++] = mac_keys[i].n; }
+    if (c) return c;
+    if (mac_serving) { fprintf(stderr, "pure: (%s \"%.*s\" ...) has no key: pass --key %.*s=FILE\n", who, (int)nn, ns, (int)nn, ns); __builtin_trap(); }
+    Sha256 s; sha256_init(&s); sha256_up(&s, "pure test key ", 14); sha256_up(&s, ns, nn); sha256_fin(&s, tk); k[0] = tk; kn[0] = 32; return 1;
+}
+static i64 enc_prim(i64 nm, i64 cx, i64 m) {
+    const u8 *k[16]; int kn[16]; u8 tk[32], ek[32], nk[32], kid[4], iv[32]; int c = keys_for(nm, "encrypt", k, kn, tk); fk_derive(k[c - 1], kn[c - 1], ek, nk, kid);
+    i64 n = *(i64 *)m, cn = *(i64 *)cx; u8 *t = xmalloc(16 + cn + n); wbe64(t, (u64)cn); memcpy(t + 8, (u8 *)cx + 8, cn); memcpy(t + 8 + cn, (u8 *)m + 8, n); hmac256(nk, 32, t, 8 + cn + n, iv);
+    i64 r = bytes_alloc(33 + n); u8 *o = (u8 *)r + 8; o[0] = 1; memcpy(o + 1, kid, 4); memcpy(o + 5, iv, 12);
+    memcpy(t, o, 5); memcpy(t + 5, (u8 *)cx + 8, cn); Gcm g; gcm_init256(&g, ek); gcm_seal(&g, iv, t, 5 + cn, (u8 *)m + 8, n, o + 17);
+    free(t); memset(ek, 0, 32); memset(&g, 0, sizeof g); return r;
+}
+static i64 dec_prim(i64 nm, i64 cx, i64 cv) {
+    const u8 *k[16]; int kn[16]; u8 tk[32], ek[32], nk[32], kid[4]; int c = keys_for(nm, "decrypt", k, kn, tk); i64 n = *(i64 *)cv, cn = *(i64 *)cx; const u8 *p = (u8 *)cv + 8;
+    if (n < 33 || p[0] != 1) return bytes_alloc(0);
+    u8 *t = xmalloc(8 + cn + n); memcpy(t, p, 5); memcpy(t + 5, (u8 *)cx + 8, cn); i64 r = 0;
+    for (int i = c - 1; i >= 0 && !r; i--) { fk_derive(k[i], kn[i], ek, nk, kid); if (memcmp(kid, p + 1, 4)) continue;
+        Gcm g; gcm_init256(&g, ek); u8 *o = t + 5 + cn; if (gcm_open(&g, p + 5, t, 5 + cn, p + 17, n - 17, o + 1)) { o[0] = i == c - 1 ? 1 : 2; r = bytes_new(o, n - 32); } memset(&g, 0, sizeof g); }
+    memset(ek, 0, 32); free(t); return r ? r : bytes_alloc(0);
+}
+/* (decrypt-hkdf384 name salt info c): c = nonce(12) ciphertext tag(16), AES-256-GCM without associated data, under
+ * the key HKDF-SHA384(the key held for name, salt, info, 32 bytes): 01 plain, or "".  That is Lockbox's column
+ * encryption (key per table and column from one master key), so data encrypted by a Rails app can be read once at
+ * import and encrypted again with encrypt (lib/lockbox.pure).  A key file of 64 hex digits is decoded, as Lockbox
+ * reads its master key. */
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static i64 dech_prim(i64 nm, i64 sa, i64 in, i64 cv) {
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; u8 ikm[64], tk[32]; int ikn = 0; i64 n = *(i64 *)cv, inn = *(i64 *)in;
+    for (int i = 0; i < mac_nkeys; i++) if ((i64)strlen(mac_keys[i].name) == nn && !memcmp(mac_keys[i].name, ns, nn)) { int ok = mac_keys[i].rawn == 64; for (int j = 0; ok && j < 64; j++) ok = hexv(mac_keys[i].raw[j]) >= 0;
+        if (ok) { for (int j = 0; j < 32; j++) ikm[j] = hexv(mac_keys[i].raw[2 * j]) << 4 | hexv(mac_keys[i].raw[2 * j + 1]); ikn = 32; } else { memcpy(ikm, mac_keys[i].raw, mac_keys[i].rawn); ikn = mac_keys[i].rawn; } }
+    if (!ikn) { const u8 *k[16]; int kn[16]; keys_for(nm, "decrypt-hkdf384", k, kn, tk); memcpy(ikm, k[0], 32); ikn = 32; }
+    if (n < 28 || inn > 256) return bytes_alloc(0);
+    u8 key[32]; hkdf_n(48, ikm, ikn, (u8 *)sa + 8, *(i64 *)sa, (u8 *)in + 8, inn, key, 32); memset(ikm, 0, sizeof ikm);
+    u8 *o = xmalloc(n); Gcm g; gcm_init256(&g, key); i64 r = gcm_open(&g, (u8 *)cv + 8, 0, 0, (u8 *)cv + 8 + 12, n - 12, o + 1) ? (o[0] = 1, bytes_new(o, n - 27)) : bytes_alloc(0);
+    memset(key, 0, 32); memset(&g, 0, sizeof g); free(o); return r;
+}
+static i64 enct_prim(i64 nm, i64 cx, i64 m) { DB_MARK(DB_ENC); return enc_prim(nm, cx, m); }
+static i64 dect_prim(i64 nm, i64 cx, i64 cv) { DB_MARK(DB_DEC); return dec_prim(nm, cx, cv); }
+static i64 decht_prim(i64 nm, i64 sa, i64 in, i64 cv) { DB_MARK(DB_DECH); return dech_prim(nm, sa, in, cv); }
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
@@ -437,7 +535,7 @@ static int db_wlog_meets(i64 k) {
 static i64 blob_of_prim(i64 b); static i64 blob_oft_prim(i64 b); static i64 blob_read_prim(i64 r, i64 o, i64 n); static i64 blob_readt_prim(i64 r, i64 o, i64 n);
 static i64 blob_find_prim(i64 r, i64 p, i64 f); static i64 file_ref_prim(i64 n, i64 p); static i64 file_reft_prim(i64 n, i64 p); static i64 blob_findt_prim(i64 r, i64 p, i64 f); static i64 presign_prim(i64 n, i64 t, i64 a); static i64 presignt_prim(i64 n, i64 t, i64 a);
 static void db_init(void) {
-    static const struct { const char *name; void *p, *t; int np, pty[3], rty; } P[DB_NPRIM] = {
+    static const struct { const char *name; void *p, *t; int np, pty[4], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
         [DB_PUT] = { "db-put", db_put, dbt_put, 3, { T_DB, T_BYTES, T_BYTES }, T_DB },
         [DB_DEL] = { "db-del", db_del, dbt_del, 2, { T_DB, T_BYTES }, T_DB },
@@ -467,10 +565,22 @@ static void db_init(void) {
         [DB_ECDH] = { "p256-ecdh", ecdh_prim, ecdht_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
         [DB_ECPUB] = { "p256-public", ecpub_prim, ecpubt_prim, 1, { T_BYTES }, T_BYTES },
         [DB_GCM] = { "aes128gcm", gcm_prim, gcmt_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ENC] = { "encrypt", enc_prim, enct_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_DEC] = { "decrypt", dec_prim, dect_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_DECH] = { "decrypt-hkdf384", dech_prim, decht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ORDI] = { "order-ints", ordi_prim, ordit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
+        [DB_ORDB] = { "order-bytes", ordb_prim, ordbt_prim, 1, { T_INT }, T_INT },
+        [DB_SET] = { "set", set_prim, sett_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* (arr T) int T -> (arr T): types.c */
+        [DB_BSET] = { "bset", bset_prim, bsett_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
+        [DB_SETI] = { "set in place", seti_prim, setit_prim, 3, { T_INT, T_INT, T_INT }, T_INT },
+        [DB_BSETI] = { "bset in place", bseti_prim, bsetit_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
+        [DB_ACOPY] = { "copy arr", acopy_prim, acopyt_prim, 1, { T_INT }, T_INT },
+        [DB_BCOPY] = { "copy bytes", bcopy_prim, bcopyt_prim, 1, { T_BYTES }, T_BYTES },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
         d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
+        if (p == DB_ORDI || p == DB_ORDB) { d->pty[0] = arr_of(p == DB_ORDI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
@@ -512,7 +622,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_FILE_REF: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_FILE_REF: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_ENC: case DB_DEC: case DB_DECH: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;
     case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */
@@ -531,6 +641,13 @@ static int db_smt_call(Buf *b, Node *e) {
         smt_uf_open(b, nm[p], na); bprintf(b, " (lambda ((kq%d T%d)) (ite ((_ is dbsome) (select ", t, T_BYTES); K(0); bprintf(b, " kq%d)) #b1 #b0))", t);
         if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
+        return 1; }
+    case DB_ORDI: case DB_ORDB: return smt_ufcall(b, defs[e->a], e);
+    case DB_ACOPY: case DB_BCOPY: K(0); return 1;
+    case DB_SET: case DB_BSET: case DB_SETI: case DB_BSETI: { int T = e->kid[0]->ty, by = p == DB_BSET || p == DB_BSETI;
+        bprintf(b, "(let ((sa%d ", t); K(0); bprintf(b, ") (si%d ", t); K(1); bprintf(b, ") (sv%d ", t); K(2);
+        bprintf(b, ")) (ite (bvult si%d (lenT%d sa%d)) (mkT%d (lenT%d sa%d) (store (datT%d sa%d) si%d %ssv%d%s)) sa%d))",
+            t, T, t, T, T, t, T, t, t, by ? "((_ extract 7 0) " : "", t, by ? ")" : "", t);
         return 1; }
     }
 #undef K

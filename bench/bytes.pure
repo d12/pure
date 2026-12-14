@@ -1,0 +1,19 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure
+; Byte-heavy workload kernels: the library and framework code a web request runs (JSON, HTML escaping,
+; concatenation, integer formatting, HTTP parsing and rendering).  Each kernel repeats one operation n times
+; and returns a checksum.  bench/bytes.sh times them; results are in docs/design.md ("Bytes workloads").
+(def bw.plain () bytes "hello world, this is a reasonably long post body with no characters that need escaping")
+(def bw.esc () bytes "hello <world> & \"friends\", this is a reasonably long post body to exercise escaping")
+(def quote-plain (n) (for i 0 n s 0 (+ s (len (json.quote (bw.plain))))))
+(def quote-esc (n) (for i 0 n s 0 (+ s (len (json.quote (bw.esc))))))
+(def html-esc (n) (for i 0 n s 0 (+ s (len (html.esc (bw.esc))))))
+(def join20 (n) (for i 0 n s 0 (+ s (len (bytes.join (arr 20 k (bw.plain)))))))
+(def cat3 (n) (for i 0 n s 0 (+ s (len (bytes.cat3 (bw.plain) (bw.esc) (bw.plain))))))
+(def slice (n) (for i 0 n s 0 (+ s (bget (bytes.slice (bw.plain) (band i 15) 70) 3 0))))
+(def fmt (n) (for i 0 n s 0 (+ s (len (bytes.format-int (* i 7919))))))
+(def eq (n) (for i 0 n s 0 (+ s (bytes.eq (bw.plain) (bytes.slice (bw.plain) 0 (len (bw.plain)))))))
+(def find (n) (for i 0 n s 0 (+ s (bytes.find (bw.plain) "escaping"))))
+(def bw.req () bytes "GET /users/ada/posts?limit=20 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench\r\nAccept: */*\r\ncontent-length: 0\r\n\r\n")
+(def parse (n) (for i 0 n s 0 (+ s (len (. http.request path (http.parse (http.input (bw.req))))))))
+(def render (n) (for i 0 n s 0 (+ s (len (http.render (http.respond 200 (bw.plain)) 0)))))
+(test bw-sane (and (== (quote-plain 1) 88) (== (eq 2) 2)))
