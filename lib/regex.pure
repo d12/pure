@@ -196,7 +196,7 @@
             (let cc (get cm (bget s q 0) 0) (let old (regex.step fol (band cur -2) cc) (let nw (if (band cur 1) (band f0 cc) 0)
             (let nx (bor (bor old nw) rs) (let q1 (+ q 1) (let hit (and (!= 0 (band nx acc)) (or (not eol) (== q1 n)))
               (new regex.sc nx (if (!= old 0) (. regex.sc z st) (if (!= nw 0) q q1)) (if hit q1 -1) q1
-                (and (or (== old 0) (and (. regex.sc one st) (== 0 (band nw (bxor old -1))))) ; a hit by the fresh start alone (an empty match) is z's only if nothing else lives
+                (and (or (== old 0) (and (. regex.sc one st) (or (== 0 (band nw (bxor old -1))) (and hit (!= 0 (band old (band acc -2))))))) ; a later start beside z's states is harmless on the byte where z's states accept; a hit by the fresh start alone (an empty match) is z's only if nothing else lives
                   (or (not hit) (or (== 0 (bor old nw)) (!= 0 (band (bor old nw) (band acc -2))))))))))))))))))))))))))
 (def regex.next ((re regex.re) (s bytes) at) regex.m
   (let sc (regex.first-end re s at) (let z (. regex.sc z sc)
@@ -327,11 +327,11 @@
 (def regex.low-pred ((fol (arr int)) m q) ; the lowest position x >= 1 in m with q in follow[x]
   (while x 1 64 r -1 (< r 0) (if (and (band (shr m x) 1) (band (shr (get fol x 0) q) 1)) x -1)))
 (def regex.path ((re regex.re) (s bytes) a e) (arr int) ; the position that read each byte of s[a, e)
-  (let fol (. regex.re fol re) (let cm (. regex.re cm re) (let L (- e a)
+  (let fol (. regex.re fol re) (let rf (. regex.re rfol re) (let cm (. regex.re cm re) (let L (- e a)
     (let st (for i 0 L st (arr (+ L 1) j (== j 0)) (set st (+ i 1) (regex.step fol (get st i 0) (get cm (bget s (+ a i) 0) 0))))
       (let ql (math.ctz (band (get st L 0) (band (. regex.re acc re) -2)))
         (for k 0 L pth (arr L j 0) (let i (- (- L 1) k)
-          (set pth i (if (== k 0) ql (regex.low-pred fol (get st (+ i 1) 0) (get pth (+ i 1) 0))))))))))))
+          (set pth i (if (== k 0) ql (let w (band (get st (+ i 1) 0) (band (get rf (get pth (+ i 1) 0) 0) -2)) (if (== w 0) -1 (math.ctz w)))))))))))))) ; rfol[q]: the positions whose follow holds q, so the lowest predecessor is one ctz (regex.low-pred)
 (def regex.group-span ((re regex.re) (pth (arr int)) a k) regex.fw ; cur = start, last = end of group k's last iteration
   (let gm (get (. regex.re gm re) k 0)
     (for i 0 (len pth) st (new regex.fw -1 -1)
