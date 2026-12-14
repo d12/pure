@@ -102,12 +102,13 @@ function patch(x, y) {
   if (x.nodeType === 3 || x.nodeType === 8) { if (x.data !== y.data) x.data = y.data; return; }
   for (const { name, value } of y.attributes) if (x.getAttribute(name) !== value) x.setAttribute(name, value);
   for (const { name } of [...x.attributes]) if (!y.hasAttribute(name)) x.removeAttribute(name);
+  if (x.tagName === "SELECT") kids(x, y); // its options first: the value below picks one of them
   if (x.tagName === "INPUT" || x.tagName === "TEXTAREA" || x.tagName === "SELECT") {
     // every keystroke is a step, so the model already holds what the field shows: a difference is the app's own
     // change (clearing a field after a submit) and is applied.  Mid-composition (IME) the field is left alone.
-    if (!composing.has(x) && "value" in x) { const v = x.tagName === "TEXTAREA" ? y.textContent : y.getAttribute("value") || ""; if (x.value !== v) x.value = v; }
+    if (!composing.has(x) && "value" in x) { const v = x.tagName === "TEXTAREA" ? y.textContent : x.tagName === "SELECT" ? ((y.querySelector("option[selected]") || y.querySelector("option") || {}).value ?? "") : y.getAttribute("value") || ""; if (x.value !== v) x.value = v; }
     if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
   }
   if ("disabled" in x) x.disabled = y.hasAttribute("disabled");
-  if (x.tagName !== "TEXTAREA") kids(x, y);
+  if (x.tagName !== "TEXTAREA" && x.tagName !== "SELECT") kids(x, y);
 }

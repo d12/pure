@@ -72,9 +72,10 @@
 (def ui.mount ((wasm bytes) (flags bytes) now (view html)) html
   (html.el "div" (html.attrs+ (html.attrs3 (html.attr "id" "pure-root") (html.attr "data-wasm" wasm) (html.attr "data-flags" flags))
     (html.attr "data-now" (bytes.format-int now))) view))
-(def ui.doc ((title bytes) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
-  (html.doc title (html.cat (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
-    (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
+(def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
+  (html.doc title (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
+    head (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
+(def ui.css ((href bytes)) html (html.void "link" (html.attrs+ (html.attr "rel" "stylesheet") (html.attr "href" href)))) ; for ui.doc's head
 
 (test ui-event-splits (let e (ui.event "remove\t2\thello\tworld") (and (ui.is e "remove") (and (== (ui.arg e) 2) (bytes.eq (. ui.ev value e) "hello\tworld")))))
 (test ui-event-bare-kind (let e (ui.event "init") (and (ui.is e "init") (bytes.eq (. ui.ev value e) ""))))
@@ -86,4 +87,4 @@
 (prove bounded-ui-event-kind-has-no-tab ((in bytes)) (< (bytes.index-of-byte (. ui.ev kind (ui.event in)) 9) 0))
 (test ui-mount-carries-the-boot (bytes.eq (html.bytes (ui.mount "/a.wasm" "[\"x\"]" 7 (html.text "<b>")))
   "<div id=\"pure-root\" data-wasm=\"/a.wasm\" data-flags=\"[&quot;x&quot;]\" data-now=\"7\">&lt;b&gt;</div>"))
-(test ui-doc-loads-the-shim (bytes.contains (html.bytes (ui.doc "T" "/ui.js" (html.empty))) "<script type=\"module\" src=\"/ui.js\"></script></head>"))
+(test ui-doc-loads-the-shim (bytes.contains (html.bytes (ui.doc "T" (html.empty) "/ui.js" (html.empty))) "<script type=\"module\" src=\"/ui.js\"></script></head>"))

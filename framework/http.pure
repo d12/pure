@@ -197,6 +197,13 @@
   (let n (len s) (let pre (bytes.scan-sum (arr n i (http.pct-w s i))) (let st (bytes.lg (+ n 1))
     (bytes (get pre (- n 1) 0) k (http.pct-byte s (bytes.locate pre st k)))))))
 (def http.form ((body bytes) (name bytes)) bytes (http.pct-decode (http.form-raw body name)))
+(def http.unreserved (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))) (or (and (>= c 48) (<= c 57)) (or (or (== c 45) (== c 46)) (or (== c 95) (== c 126))))))
+(def http.pct-encode ((s bytes)) bytes ; for a query value or a path segment: every byte but A-Z a-z 0-9 - . _ ~ as %XX
+  (bytes.join (arr (len s) i (let c (bget s i 0) (if (http.unreserved c) (bytes 1 k c)
+    (bytes 3 k (if (== k 0) 37 (let v (band (shr c (* 4 (- 2 k))) 15) (if (< v 10) (+ 48 v) (+ 55 v))))))))))
+(def http.qparam ((name bytes) (value bytes)) bytes (if (== (len value) 0) "" (bytes.cat3 name "=" (http.pct-encode value)))) ; "" leaves it out
+(def http.qjoin ((ps (arr bytes))) bytes ; "?a=1&b=2" from the parameters that are not "", "" if none is
+  (for i 0 (len ps) q "" (let p (get ps i "") (if (== (len p) 0) q (bytes.cat3 q (if (== (len q) 0) "?" "&") p)))))
 (def http.query ((r http.request) (name bytes)) bytes (http.form (. http.request query r) name))
 (def http.is-form ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/x-www-form-urlencoded"))
 (def http.is-json ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/json"))
@@ -277,3 +284,5 @@ content-length: 0
 (prove http-stale-is-409 ((st bytes)) (or (== (len st) 0) (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" st))) "HTTP/1.1 409 ")))
 (prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))
+(test http-pct-encode-roundtrips (let s "a b&c=d/é~" (and (bytes.eq (http.pct-encode s) "a%20b%26c%3Dd%2F%C3%A9~") (bytes.eq (http.pct-decode (http.pct-encode s)) s))))
+(test http-qjoin-skips-empty (bytes.eq (http.qjoin (arr 3 i (if (== i 0) (http.qparam "a" "") (if (== i 1) (http.qparam "b" "x y") (http.qparam "c" "1"))))) "?b=x%20y&c=1"))
