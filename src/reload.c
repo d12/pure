@@ -120,7 +120,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
             const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0; nn++;
             const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
             if (!strcmp(xh, "generic")) { rl_ix(fi, s0 - s, sn, -1); continue; } /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
-            if (strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
+            if (!wide_def(x) && strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
             int m2 = -1; for (int k = 0; k < ld_nforms && m2 < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m2 = k;
             if (m2 >= 0) { rl_keep(-2 - m2, s0, sn, fi); rl_ix(fi, s0 - s, sn, -2 - m2); continue; } /* unchanged: its definitions stay as they are, wherever it moved */
             if (strcmp(xh, "table")) RL_FAIL("a (%s ...) form changed: it is loaded once, so restart pure serve", xh);

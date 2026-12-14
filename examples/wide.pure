@@ -1,0 +1,14 @@
+; load: lib/bytes.pure
+; Functions with more than 6 parameters.  Parameters 6 on travel in a record NAME%args that each call builds and
+; the body unpacks (src/table.c wide_def, src/ast.c conv), so calls stay six registers wide.
+(rec wide.box (w int) (h int))
+(def wide.layout ((title bytes) x y w h pad (box wide.box) gap (label bytes)) bytes
+  (if (> (+ (+ x w) pad) (. wide.box w box)) "overflow"
+    (if (> (+ (+ y h) gap) (. wide.box h box)) "overflow" (bytes.concat title label))))
+(def wide.sum8 (a b c d e f g h) int (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ g h))))
+(def wide.fits () bytes (wide.layout "card" 10 10 100 50 4 (new wide.box 200 100) 8 ":ok"))
+(test wide-fits (bytes-same (wide.fits) "card:ok"))
+(test wide-overflow (bytes-same (wide.layout "c" 150 0 100 10 0 (new wide.box 200 100) 0 "") "overflow"))
+(test wide-sum8 (== (wide.sum8 1 2 3 4 5 6 7 8) 36))
+(prove wide-sum8-swap (a b c d e f g h) (== (wide.sum8 a b c d e f g h) (wide.sum8 h g f e d c b a)))
+(prove wrong-wide-sum8-last (a b c d e f g h) (== (wide.sum8 a b c d e f g h) (wide.sum8 a b c d e f g 0)))
