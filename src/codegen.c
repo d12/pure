@@ -915,6 +915,11 @@ static Op gen(Node *e, int dst) {
     }
     case K_NEW: { /* [nfields][fields] */
         Op v[256]; if (e->n > 256) die("too many fields");
+        if (e->op == 9) { /* an owned record accumulator (own_rtail in ast.c): every value first, then the stores into its block */
+            for (int i = 0; i < e->n; i++) v[i] = gen(e->kid[i], ANY);
+            int A = RA(), C = RC(), rb = opreg(v[0], C); if (rb != C) mov_rr(C, rb);
+            for (int i = 0, j = 1; i < 64; i++) if ((u64)e->v >> i & 1) st_word(C, 8 + 8 * i, opreg(v[j++], A));
+            int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); mov_rr(d, C); return done(D, d); }
         for (int i = 0; i < e->n; i++) v[i] = gen(e->kid[i], ANY);
         int ltrap = newlab(), lend = newlab(), A = RA(), B = RB(), C = RC();
         mov_ri(A, 8 + 8LL * e->n); ld_abs(C, ARENA); r_add(A, C); ld_abs(B, ARENA + 8); r_cmp(A, B); jcc(C_A, ltrap); st_abs(ARENA, A);

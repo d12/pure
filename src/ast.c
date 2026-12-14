@@ -210,6 +210,30 @@ static Node *(*own_mkfn)(int k, int n); /* in production code, nodes come from t
 static Node *own_mk(int k, int n) { return own_mkfn(k, n); }
 static void own_loop(Node *f);
 static void own_walk(Node *e) { for (int i = 0; i < e->n; i++) if (e->kid[i]) own_walk(e->kid[i]); if (e->k == K_FOR) own_loop(e); }
+/* Production code: the record accumulator itself, rewritten in place.  When the accumulator appears only as the base
+ * of field reads, and every step ends (through if/let) in it or in (new R ...), nothing but the accumulator holds the
+ * record: no value made by a step can contain it, so the next step sees only the result.  Then a step's (new R ...)
+ * stores its changed fields into the accumulator's block (K_NEW op 9: kid 0 the block, then the values of the
+ * positions in the mask v, all evaluated before any store), and the start value, a fresh (new R ...), is the block.
+ * A step that rebuilds a parser's state record so allocates nothing for it. */
+static int own_rwhole(Node *e, int R) {
+    if (own_isacc(e)) return 0; if (e->k == K_FIELD && !e->op && e->a == R && own_isacc(e->kid[0])) return 1;
+    for (int i = 0; i < e->n; i++) if (e->kid[i] && !own_rwhole(e->kid[i], R)) return 0; return 1;
+}
+static int own_rtail(Node *e, Def *r, int fix) {
+    if (own_isacc(e)) return 1;
+    switch (e->k) {
+    case K_IF: return (fix || own_rwhole(e->kid[0], r->sym)) && own_rtail(e->kid[1], r, fix) && own_rtail(e->kid[2], r, fix);
+    case K_LET: return (fix || own_rwhole(e->kid[0], r->sym)) && own_rtail(e->kid[1], r, fix);
+    case K_NEW: { if (e->op || e->a != r->sym || e->n != r->nf || e->n > 63) return 0;
+        if (!fix) { for (int i = 0; i < e->n; i++) if (!own_rwhole(e->kid[i], r->sym)) return 0; return 1; }
+        u64 m = 0; int k = 0; for (int i = 0; i < e->n; i++) { Node *x = e->kid[i]; if (!(x->k == K_FIELD && !x->op && x->a == r->sym && (int)x->v == r->fname[i] && own_isacc(x->kid[0]))) { m |= 1ULL << i; k++; } }
+        Node *c = own_mk(K_NEW, k + 1), *a = own_mk(K_LOC, 0); a->a = own_acc; a->ty = e->ty; c->kid[0] = a; c->a = e->a; c->op = 9; c->v = (i64)m; c->ty = e->ty; c->line = e->line;
+        for (int i = 0, j = 1; i < e->n; i++) if (m >> i & 1) c->kid[j++] = e->kid[i];
+        *e = *c; return 1; }
+    default: return 0;
+    }
+}
 static void own_loop(Node *f) {
     if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); S_dput = intern("db-put", 6); S_ddel = intern("db-del", 6); }
     own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0; own_app = 0; own_nal = 0; own_gone = 0;
@@ -228,7 +252,9 @@ static void own_loop(Node *f) {
             own_rspine(f->kid[4], 1);
             if (own_app) { const char *cn = own_copy[4 - own_byte]; Node *c = own_mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); c->kid[0] = in->kid[i]; in->kid[i] = c; }
             } /* every field that passes is owned: each one's analysis forbids the other fields from reading it */
-        own_R = 0; own_nal = 0; return; }
+        own_R = 0; own_nal = 0;
+        if (in->n == r->nf && own_rwhole(f->kid[0], r->sym) && own_rwhole(f->kid[1], r->sym) && (!f->kid[3] || own_rwhole(f->kid[3], r->sym)) && own_rtail(f->kid[4], r, 0)) own_rtail(f->kid[4], r, 1);
+        return; }
     /* a record accumulator: R must be known here (its field order), its start value a (new R ...) with a fresh block in the owned field */
     own_byte = -1; own_sets = 0; if (!own_find(f->kid[4])) { own_R = 0; return; }
     Def *r = own_R < MAXSYM ? defs[own_R] : NULL; Node *in = f->kid[2]; own_pos = -1;
