@@ -26,8 +26,9 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PURE = os.path.join(ROOT, os.environ.get("PURE", "build/pure"))
 TRACER = os.path.join(ROOT, "build/deptrace.so")
-STATE = os.path.join(ROOT, "build/verify/state.json")
-IGNORE = [os.path.join(ROOT, d) + "/" for d in (".git", ".pure-cache", "build/verify")]
+STATE = os.path.abspath(os.environ.get("PURE_VERIFY_STATE") or os.path.join(ROOT, "build/verify/state.json"))  # CI keeps it beside $PURE_CACHE
+IGNORE = [os.path.join(ROOT, d) + "/" for d in (".git", ".pure-cache", "build/verify")] + \
+    [os.path.abspath(d) + "/" for d in (os.environ.get("PURE_CACHE"), os.path.dirname(STATE)) if d and d != "off"]
 lock = threading.Lock()
 verbose = False
 
