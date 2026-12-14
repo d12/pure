@@ -26,6 +26,7 @@
 (def json.null () json (new json "null"))
 (def json.bool (b) json (new json (if b "true" "false")))
 (def json.int (n) json (new json (bytes.format-int n)))
+(def json.num ((t bytes)) json (new json (if (json.is-num t) t "null"))) ; number text written as is (a decimal: (json.num (dec.format x))), null if it is not one
 (def json.w (c ok) ; escaped width of byte c; ok: the whole string is valid UTF-8
   (if (or (== c 34) (== c 92)) 2 (if (or (or (== c 8) (== c 9)) (or (or (== c 10) (== c 12)) (== c 13))) 2
   (if (< c 32) 6 (if (or (or (== c 60) (== c 62)) (== c 38)) 6 (if (and (>= c 128) (not ok)) 6 1))))))
@@ -184,6 +185,10 @@
       (let raw (bytes.slice s (+ j 1) (- (json.str-end s j) 1)) (if (< (bytes.index-of-byte raw 92) 0) raw (json.unescape raw))))))
 (def json.get-str ((s bytes) (name bytes)) bytes (json.str-at s (json.field s 0 name)))       ; member of the top-level object
 (def json.get-int ((s bytes) (name bytes) dflt) (json.int-at s (json.field s 0 name) dflt))
+(def json.is-num ((t bytes)) (and (json.valid t) (let c (bget t 0 0) (or (== c 45) (and (>= c 48) (<= c 57)))))) ; a JSON number, alone
+(def json.num-at ((s bytes) i) bytes ; the number at i as written ("12.50", "-3e-2"), "" if there is none: fractions go to lib/decimal.pure's dec.parse-num
+  (if (< i 0) "" (let j (json.skip-ws s i) (let t (bytes.slice s j (json.scalar-end s j)) (if (json.is-num t) t "")))))
+(def json.get-num ((s bytes) (name bytes)) bytes (json.num-at s (json.field s 0 name)))
 
 ; ---- unescaping a string's contents, linear: widths, prefix sums, a binary search per output byte.  A
 ; backslash starts an escape iff an even run of backslashes precedes it (nb: the last non-backslash so far).
@@ -255,3 +260,6 @@
 (prove json-escape-quote-escaped (c ok o) (or (or (< o 0) (>= o (json.w c ok))) (or (!= (json.eb c ok o) 34) (== o 1))))
 (prove json-close-pops (d k) (or (or (or (< d 1) (> d 40)) (or (< k 0) (>= k (shl 1 40)))) (let s (json.close d (bor k (shl 1 (- d 1))) 125) (and (>= s 0) (== (band (shr s 6) 63) (- d 1))))))
 (prove wrong-json-escape-keeps-high (c) (or (< c 128) (== (json.w c 0) 1)))
+(test json-num-fractions (let d "{\"rating\": 4.25, \"focus\": [-0.5, 1e-3], \"n\": \"7\"}"
+  (and (and (bytes-same (json.get-num d "rating") "4.25") (bytes-same (json.get-num d "n") ""))
+    (and (bytes-same (json.bytes (json.num "-0.5")) "-0.5") (bytes-same (json.bytes (json.num "1.")) "null")))))

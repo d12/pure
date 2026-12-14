@@ -86,6 +86,30 @@
     (let dot (bytes.index-of-byte t 46)
       (if (< dot 0) (new dec (bytes.parse-int t) 0)
         (new dec (bytes.parse-int (bytes.concat (bytes.slice t 0 dot) (bytes.slice t (+ dot 1) (len t)))) (- (- (len t) dot) 1))))))
+;; Numbers with exponents, as JSON and JavaScript write them (-?D(.D)?([eE][+-]?D)?): exact whenever the value fits a
+;; dec, that is at most 18 significant digits and a scale in [0, 18] once the exponent is applied ("1.5e3" is 1500,
+;; "2.50E-2" is 0.025, trailing fraction zeros dropped first).  dec.num-ok says whether it did; dec.parse-num is
+;; (dec 0 0) otherwise.  With lib/json.pure: (dec.parse-num (json.num-at doc i)).
+(rec dec.numr (ok int) (v dec))
+(def dec.exp-at ((t bytes)) (max (bytes.index-of-byte t 101) (bytes.index-of-byte t 69))) ; e or E, -1 if neither
+(def dec.trim ((m bytes)) bytes ; a mantissa without trailing fraction zeros (or a bare trailing dot)
+  (if (< (bytes.index-of-byte m 46) 0) m
+    (let k (while i 0 (len m) k (len m) (and (> k 0) (== (bget m (- k 1) 0) 48)) (- k 1))
+      (bytes.slice m 0 (if (== (bget m (- k 1) 0) 46) (- k 1) k)))))
+(def dec.num ((t bytes)) dec.numr
+  (let e (dec.exp-at t) (let m (dec.trim (if (< e 0) t (bytes.slice t 0 e))) (let es (if (< e 0) "0" (bytes.slice t (+ e 1) (len t)))
+    (if (or (not (dec.valid m)) (or (not (bytes.is-int es)) (> (- (len es) (bytes.sign-len es)) 4))) (new dec.numr 0 (dec.zero))
+      (let d (dec.parse m) (let s (- (. dec s d) (bytes.parse-int es)) (let u (. dec u d)
+        (if (> s 18) (new dec.numr 0 (dec.zero))
+          (if (>= s 0) (new dec.numr 1 (new dec u s))
+            (let k (neg s) (let lim (/ 999999999999999999 (dec.pow10 (min k 18)))
+              (if (or (> k 18) (> (dec.abs u) lim)) (new dec.numr 0 (dec.zero)) (new dec.numr 1 (new dec (* u (dec.pow10 k)) 0)))))))))))))))
+(def dec.num-ok ((t bytes)) (. dec.numr ok (dec.num t)))
+(def dec.parse-num ((t bytes)) dec (. dec.numr v (dec.num t)))
+(test dec-num-forms (and (and (bytes-same (dec.format (dec.parse-num "1.5e3")) "1500") (bytes-same (dec.format (dec.parse-num "2.50E-2")) "0.025"))
+  (and (and (bytes-same (dec.format (dec.parse-num "-0.30000000000000004")) "-0.30000000000000004") (bytes-same (dec.format (dec.parse-num "4.2500")) "4.25"))
+    (and (bytes-same (dec.format (dec.parse-num "7")) "7") (bytes-same (dec.format (dec.parse-num "1E+2")) "100")))))
+(test dec-num-refused (and (and (not (dec.num-ok "1e18")) (not (dec.num-ok "1e-19"))) (and (and (not (dec.num-ok "abc")) (not (dec.num-ok "1e"))) (and (dec.num-ok "1e17") (dec.num-ok "123456789012345678e-18")))))
 (def dec.format ((x dec)) bytes
   (let s (. dec s x) (let u (. dec u x) (let mag (bytes.format-int u) ; "-123" for negatives
     (let neg (< u 0) (let ds (if neg (bytes.slice mag 1 (len mag)) mag)
