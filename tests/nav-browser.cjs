@@ -7,7 +7,7 @@ const { chromium } = require("playwright");
 const fs = require("fs"), path = require("path"), os = require("os"), { execFileSync, spawn } = require("child_process");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-nav-"));
 const L = fs.readFileSync("examples/screens.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/screens.pure"]);
-execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "screens.wasm"), "--step", "sc.main"], { stdio: "inherit" });
+execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "screens.wasm"), "--step", "sc.main", "--gzip"], { stdio: "inherit" });
 fs.copyFileSync("framework/ui.js", path.join(dir, "ui.js")); fs.copyFileSync("src/wasm-host.js", path.join(dir, "wasm-host.js"));
 const port = 20000 + Math.floor(Math.random() * 20000);
 const srv = spawn("build/pure", ["serve", ...L, "sc.serve", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
@@ -24,6 +24,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
     check("unknown note: 404 and the not-found screen", r2.status() === 404 && await p.textContent("h1") === "Not found", r2.status());
     await ctx.close(); }
   const ctx = await browser.newContext(), page = await ctx.newPage(); page.on("pageerror", e => errors.push(String(e)));
+  const enc = []; page.on("response", r => { if (r.url().endsWith(".wasm")) enc.push(r.headers()["content-encoding"]); });
   await page.goto(base + "/"); await page.waitForFunction(() => window.pure); await page.evaluate(() => (window.marker = 1));
   await page.getByLabel("Filter notes").fill("plan");
   check("the filter filters", (await page.locator("main li").allTextContents()).join("|") === "Climbing plan", await page.locator("main li").allTextContents());
@@ -40,6 +41,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   const [tab] = await Promise.all([ctx.waitForEvent("page"), page.getByRole("link", { name: "Notes" }).first().click({ modifiers: ["Control"] })]);
   await tab.waitForLoadState();
   check("ctrl-click: a new tab on the link, this page unchanged", new URL(tab.url()).pathname === "/" && await page.textContent("h1") === "About", [tab.url(), await page.textContent("h1")]);
+  check("the module came gzipped (pure wasm --gzip)", enc[0] === "gzip", enc);
   check("no page errors", errors.length === 0, errors);
   await browser.close(); srv.kill(); fs.rmSync(dir, { recursive: true, force: true });
   console.log(failed ? `${failed} failed` : "all passed"); process.exit(failed ? 1 : 0);
