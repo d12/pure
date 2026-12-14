@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "version")) { /* the app version pure serve reports: a hash of the files' contents (src/reload.c) */
         H *fh = xmalloc(nf * sizeof(H)); for (int i = 0; i < nf; i++) { size_t n; char *s = read_file(files[i], &n); fh[i] = hbytes(s, n); free(s); }
         char hx[33]; hex_h(files_version(fh, nf), hx); printf("%s\n", hx); return 0; }
-    if (!strcmp(argv[1], "wasm")) for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--watch")) { wasm_watch(files, nf); break; } /* src/wasm.c: returns in each build's child */
+    if (!strcmp(argv[1], "wasm")) for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--watch")) { wasm_watch(files, nf, argc > 4 ? argv[4] : "out.wasm"); break; } /* src/wasm.c: returns in each build's child */
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "watch")) { int proofs = 1; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); } return watch_main(proofs); } /* src/watch.c */
     if (!strcmp(argv[1], "wasm")) return wasm_main(argc, argv); /* src/wasm.c */

@@ -472,6 +472,7 @@ static int w_closure(int s, int *order, int n, u8 *seen) {
 /* the module for roots: returns its size; *bad lists definitions that cannot run in Wasm (they trap there) */
 typedef struct { int nfn, code, data; } WStat;
 static int *w_fsz, *w_fsym, w_nfsz; /* --sizes: each function's code bytes, and its definition (-1: a helper or a copy) */
+static int w_names; /* --names (and --watch): a name section, so a trap's stack in the browser names Pure functions */
 static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
     for (int pass = 0; pass < 3; pass++) { /* again after loading lib/fm.pure or lib/zl.pure, when a pass reached a primitive defined there */
@@ -526,6 +527,9 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
     wsec(&m, 7, &s);
     wbyte(&m, 10); wuleb(&m, code.n); bput(&m, code.p, code.n); free(code.p);
     wuleb(&s, 1); wbyte(&s, 0); wbyte(&s, W_I32C); wsleb(&s, (int32_t)w_database); wbyte(&s, W_END); wuleb(&s, w_data.n); bput(&s, w_data.p, w_data.n); wsec(&m, 11, &s);
+    if (w_names) { Buf ns = { 0 }; int cnt = 0; for (int f = 0; f < w_nfsz; f++) cnt += w_fsym[f] >= 0;
+        wuleb(&ns, cnt); for (int f = 0; f < w_nfsz; f++) if (w_fsym[f] >= 0) { wuleb(&ns, f); wname(&ns, sym_name[w_fsym[f]]); } /* no imports: code index = function index */
+        wname(&s, "name"); wbyte(&s, 1); wuleb(&s, ns.n); bput(&s, ns.p, ns.n); free(ns.p); wsec(&m, 0, &s); }
     if (st) { st->nfn = n; st->code = codebytes; st->data = (int)w_data.n; }
     free(order); free(seen); return m;
 }
@@ -545,7 +549,8 @@ static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... 
     if (argc < 6 || strcmp(argv[3], "-o")) usage(); /* pure wasm FILES -o OUT [--step ENTRY] [FN...] */
     int nr = 0, *roots = xmalloc(argc * sizeof(int)); Def *step = NULL;
     for (int i = 5; i < argc; i++) { if (!strcmp(argv[i], "--step") && i + 1 < argc) { int s = intern(argv[i + 1], strlen(argv[i + 1])); step = defs[s]; if (!step) die("no function %s", argv[i + 1]); i++; continue; }
-        if (!strcmp(argv[i], "--watch") || !strcmp(argv[i], "--sizes") || !strcmp(argv[i], "--gzip")) continue;
+        if (!strcmp(argv[i], "--watch") || !strcmp(argv[i], "--names")) { w_names = 1; continue; }
+        if (!strcmp(argv[i], "--sizes") || !strcmp(argv[i], "--gzip")) continue;
         int s = intern(argv[i], strlen(argv[i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[i]); roots[nr++] = s; }
     double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0, step);
     /* written beside and renamed over: pure serve --files maps the old file, which must not change under it (src/blob.c) */
@@ -567,13 +572,22 @@ static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... 
 }
 /* pure wasm FILES -o OUT ... --watch: build, then again on every save of FILES, each build in a fresh child (a build
  * takes milliseconds; a save that does not load reports its error and the last good module stays).  With pure serve
- * --reload --files serving OUT's directory and ui.js's hot reload, a saved .pure reaches the open page. */
-static void wasm_watch(char **files, int nf) {
-    struct stat *seen = xmalloc(nf * sizeof *seen);
+ * --reload --files serving OUT's directory and ui.js's hot reload, a saved .pure reaches the open page.  A failed
+ * build's messages also go to OUT.err (emptied by the next good build), which ui.js shows over the page. */
+static void wasm_watch(char **files, int nf, const char *out) {
+    struct stat *seen = xmalloc(nf * sizeof *seen); char ep[4200], tp[4300]; snprintf(ep, sizeof ep, "%s.err", out);
     for (;;) {
         for (int i = 0; i < nf; i++) if (stat(files[i], &seen[i])) memset(&seen[i], 0, sizeof seen[i]);
-        fflush(stderr); pid_t p = fork(); if (p < 0) die("fork"); if (!p) return; /* the child builds */
-        int ws; waitpid(p, &ws, 0); if (!WIFEXITED(ws) || WEXITSTATUS(ws)) fprintf(stderr, "pure wasm: not built; waiting for the next save\n");
+        fflush(stderr); int fd[2]; if (pipe(fd)) die("pipe"); pid_t p = fork(); if (p < 0) die("fork");
+        if (!p) { close(fd[0]); dup2(fd[1], 2); close(fd[1]); return; } /* the child builds, its stderr into the pipe */
+        close(fd[1]); Buf e = { 0 }; char b[4096]; ssize_t r; while ((r = read(fd[0], b, sizeof b)) > 0) { bput(&e, b, r); if (write(2, b, r) < 0) {} } close(fd[0]);
+        int ws; waitpid(p, &ws, 0);
+        int bad = !WIFEXITED(ws) || WEXITSTATUS(ws); if (bad) fprintf(stderr, "pure wasm: not built; waiting for the next save\n");
+        /* OUT.err always exists while watching, empty after a good build (a page polling it gets 200, never a 404 in its
+         * console); written by rename, as the module: pure serve maps what it serves */
+        snprintf(tp, sizeof tp, "%s.%d.tmp", ep, (int)getpid()); FILE *f = fopen(tp, "wb");
+        if (f) { if (bad && !e.n) bput(&e, "the build stopped (no message)\n", 31); if (bad) fwrite(e.p, 1, e.n, f); if (fclose(f) || rename(tp, ep)) unlink(tp); }
+        free(e.p);
         for (int ch = 0; !ch;) { usleep(30000); struct stat st;
             for (int i = 0; i < nf && !ch; i++) if (stat(files[i], &st) ? seen[i].st_ino != 0 : !os_file_same(&st, &seen[i])) ch = 1; }
         usleep(20000); /* let an editor finish its save */
