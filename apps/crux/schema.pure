@@ -11,6 +11,24 @@
 (def load.climb_attempts ((d db) (l bytes)) pg.row
   (case climb_attempts.saved (climb_attempts.save d (new climb_attempts (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.int l 3) (pg.time l 4) (pg.time l 5) (pg.id l 6) (pg.id l 7) (pg.int l 8))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climb_attempts: a unique index is taken"))))
 
+(table climb_grade_proposals "climb_grade_proposals" (id int) (grade bytes) (climb_id int) (user_id int) (created_at int) (updated_at int) (angle int)
+  (key id)
+  (index by-climb_id-user_id-angle climb_id user_id angle)
+  (index by-climb_id climb_id)
+  (index by-user_id user_id))
+(def climb_grade_proposals.blank () climb_grade_proposals (new climb_grade_proposals 0 "" 0 0 0 0 (pg.none)))
+(def load.climb_grade_proposals ((d db) (l bytes)) pg.row
+  (case climb_grade_proposals.saved (climb_grade_proposals.save d (new climb_grade_proposals (pg.id l 0) (pg.text l 1) (pg.id l 2) (pg.id l 3) (pg.time l 4) (pg.time l 5) (pg.int l 6))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climb_grade_proposals: a unique index is taken"))))
+
+(table climb_ratings "climb_ratings" (id int) (rating int) (climb_id int) (user_id int) (created_at int) (updated_at int)
+  (key id)
+  (unique by-climb_id-user_id climb_id user_id)
+  (index by-climb_id climb_id)
+  (index by-user_id user_id))
+(def climb_ratings.blank () climb_ratings (new climb_ratings 0 0 0 0 0 0))
+(def load.climb_ratings ((d db) (l bytes)) pg.row
+  (case climb_ratings.saved (climb_ratings.save d (new climb_ratings (pg.id l 0) (pg.int l 1) (pg.id l 2) (pg.id l 3) (pg.time l 4) (pg.time l 5))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climb_ratings: a unique index is taken"))))
+
 (table climb_sessions "climb_sessions" (id int) (user_id int) (gym_id int) (local_date bytes) (created_at int) (updated_at int) (private_comments_count int) (date int)
   (key id)
   (index by-date date)
@@ -117,6 +135,15 @@
 (def notifications.blank () notifications (new notifications 0 "" 0 (pg.none) 0 0 0 0 (pg.none) "" "" 0 ""))
 (def load.notifications ((d db) (l bytes)) pg.row
   (case notifications.saved (notifications.save d (new notifications (pg.id l 0) (pg.text l 1) (pg.id l 2) (pg.time l 3) (pg.id l 4) (pg.id l 5) (pg.time l 6) (pg.time l 7) (pg.time l 8) (pg.text l 9) (pg.text l 10) (pg.id l 11) (pg.text l 12))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "notifications: a unique index is taken"))))
+
+(table private_comments "private_comments" (id int) (user_id int) (body bytes) (cloudflare_attachment_id bytes) (cloudflare_attachment_type bytes) (processed int) (subject_type bytes) (subject_id int) (created_at int) (updated_at int)
+  (key id)
+  (index by-subject_type-subject_id subject_type subject_id)
+  (index by-subject-user subject_type subject_id user_id)
+  (index by-user-attachment user_id cloudflare_attachment_type))
+(def private_comments.blank () private_comments (new private_comments 0 0 "" "" "" 0 "" 0 0 0))
+(def load.private_comments ((d db) (l bytes)) pg.row
+  (case private_comments.saved (private_comments.save d (new private_comments (pg.id l 0) (pg.id l 1) (pg.text l 2) (pg.text l 3) (pg.text l 4) (pg.bool l 5) (pg.text l 6) (pg.id l 7) (pg.time l 8) (pg.time l 9))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "private_comments: a unique index is taken"))))
 
 (table sends "sends" (id int) (user_id int) (climb_id int) (created_at int) (updated_at int) (climb_session_id int) (repeat int) (fist_bumps_count int) (comment_replies_count int) (angle int)
   (key id)

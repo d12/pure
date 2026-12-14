@@ -6,6 +6,8 @@ set -e
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_float_digits TO 1;
 \copy (SELECT "id", "climb_id", "user_id", "attempt_count", "created_at", "updated_at", "send_id", "climb_session_id", "angle" FROM "climb_attempts" ORDER BY "id") TO 'climb_attempts.copy'
+\copy (SELECT "id", "grade", "climb_id", "user_id", "created_at", "updated_at", "angle" FROM "climb_grade_proposals" ORDER BY "id") TO 'climb_grade_proposals.copy'
+\copy (SELECT "id", "rating", "climb_id", "user_id", "created_at", "updated_at" FROM "climb_ratings" ORDER BY "id") TO 'climb_ratings.copy'
 \copy (SELECT "id", "user_id", "gym_id", "local_date", "created_at", "updated_at", "private_comments_count", "date" FROM "climb_sessions" ORDER BY "id") TO 'climb_sessions.copy'
 \copy (SELECT "id", "name", "created_at", "updated_at", "color", "gym_id" FROM "climb_tags" ORDER BY "id") TO 'climb_tags.copy'
 \copy (SELECT "climb_id", "climb_tag_id" FROM "climb_tags_climbs" ORDER BY "climb_id", "climb_tag_id") TO 'climb_tags_climbs.copy'
@@ -17,6 +19,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "name", "scanned_photo_wall", "cloudflare_image_id", "predicted_holds_json", "image_height", "image_width", "angle_adjustable", "minimum_angle", "maximum_angle", "deleted_at", "gym_id", "created_at", "updated_at", "default_wall", "active_climb_id", "current_photo_id", "active_climb_activated_at", "angles", "active_climb_angle" FROM "gym_walls" ORDER BY "id") TO 'gym_walls.copy'
 \copy (SELECT "id", "name", "areas", "created_at", "updated_at", "url_slug", "icon_url", "banner_url", "description", "short_name", "location", "public", "enable_unset_banners", "climb_report_email", "private_contact_email", "hold_colors", "gym_type", "public_contact_email", "official_climbs_enabled", "users_who_viewed_not_supported_page", "auto_adjust_grades", "homewall_approved", "free_tier_contacted_at", "internal_notes", "maximum_scanned_walls", "disabled_setting_on_photos", "public_homewall_sets_enabled", "large_walls", "opted_in_activity_feed_items", "led_features_enabled", "pending_payment_session_id", "pending_payment_plan", "pending_payment_spray_wall_count", "free_tier_canned_email_sent_at", "pending_admin_claim_code", "disabled_foot_rules", "demo_state", "merged_into_gym_id", "country_code", "country_source", "region_code", "climb_appearance", "no_matching_by_default", "teams_preview", "time_zone", "disabled_climb_tag_ids", "kind", "status", "lat", "lng", "address_line1", "address_line2", "city", "postal_code", "website", "phone", "chain_id", "grade_scale_confirmed" FROM "gyms" ORDER BY "id") TO 'gyms.copy'
 \copy (SELECT "id", "type", "user_id", "read_at", "climb_comment_id", "fist_bumper_id", "created_at", "updated_at", "dismissed_at", "generic_description", "generic_notification_url", "post_id", "post_type" FROM "notifications" ORDER BY "id") TO 'notifications.copy'
+\copy (SELECT "id", "user_id", "body", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "subject_type", "subject_id", "created_at", "updated_at" FROM "private_comments" ORDER BY "id") TO 'private_comments.copy'
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
 \copy (SELECT "id", "email", "name", "created_at", "updated_at", "provider", "uid", "expires_at", "expires", "token_ciphertext", "refresh_token_ciphertext", "admin", "google_profile_image_url", "have_declined_onboarding", "mentionable", "profile_hidden", "posts_hidden_from_social_feed", "custom_profile_picture_cloudflare_id", "remember_created_at", "remember_token", "unsubscribed_from_email", "hidden_from_community_leaderboards", "notification_settings_new_sets", "notification_settings_climb_comment_mentions", "notification_settings_new_beta_on_followed_climb", "followed_their_first_gym", "private_gym_allowlist", "cm_climbed", "patreon", "notification_settings_new_replies_on_comments", "notification_settings_comments_on_custom_climbs", "notification_settings_sends_on_custom_climbs", "notification_settings_gym_announcements", "dark_mode", "patreon_tier", "display_patreon_badge", "free_tier_gym_1_week_trial_start_date", "denied_notifications_permissions_popup", "last_pestered_about_patreon_at", "swipe_animations_enabled", "send_animations_enabled", "notified_about_sticker_giveaway_at", "import_id", "compact_mode", "notification_settings_fistbumps_on_sends", "notification_settings_new_replies_on_sends", "excluded_from_api_rate_limit", "official_climbs_layout", "custom_climbs_layout", "patreon_user_id", "patreon_grace_ends_at", "supporters_page_name", "theme", "supporters_page_announced_at", "locale", "climb_appearance", "notification_settings_competitions", "notification_settings_teams", "instagram_share_prompt_opted_out_at", "instagram_handle", "instagram_share_always_allowed_at" FROM "users" ORDER BY "id") TO 'users.copy'
@@ -24,6 +27,8 @@ SQL
 pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/lib/time.pure "$PURE_HOME"/lib/table.pure "$PURE_HOME"/lib/pgcopy.pure "$PURE_HOME"/lib/lockbox.pure schema.pure \
   --db "$PURE_DB" --key lockbox="$LOCKBOX_KEY_FILE" --key fields="$FIELDS_KEY_FILE" \
   --rows load.climb_attempts=climb_attempts.copy \
+  --rows load.climb_grade_proposals=climb_grade_proposals.copy \
+  --rows load.climb_ratings=climb_ratings.copy \
   --rows load.climb_sessions=climb_sessions.copy \
   --rows load.climb_tags=climb_tags.copy \
   --rows load.climb_tags_climbs=climb_tags_climbs.copy \
@@ -35,6 +40,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/l
   --rows load.gym_walls=gym_walls.copy \
   --rows load.gyms=gyms.copy \
   --rows load.notifications=notifications.copy \
+  --rows load.private_comments=private_comments.copy \
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
   --rows load.users=users.copy
