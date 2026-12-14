@@ -49,6 +49,11 @@ static int tc_go(Node *e) {
         if (e->kid[3]) WANT(3, T_INT, "while condition must be an int");
         if (SUB(4) < 0) return -1; if (a != b) return tc_mis("the loop body must have the accumulator's type", b, a); t = b; break;
     case K_CALL: { Def *c = defs[e->a];
+        static int Sp[3]; if (!Sp[0]) { Sp[0] = intern("set", 3); Sp[1] = intern("set in place", 12); Sp[2] = intern("copy arr", 8); }
+        if (c->native && (c->sym == Sp[0] || c->sym == Sp[1] || c->sym == Sp[2])) { /* polymorphic over (arr T) */
+            if (SUB(0) < 0) return -1; int at = a; if (tkind[at] != 2) { terr = "set takes an (arr T); use bset for bytes"; return -1; }
+            if (e->n == 3) { WANT(1, T_INT, "set index must be an int"); WANT(2, telem[at], "set value must have the element type"); }
+            t = at; break; }
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { char x[128], y[128]; ty_str(x, sizeof x, c->pty[i]); ty_str(y, sizeof y, a);
             snprintf(terr_buf, sizeof terr_buf, "argument %d of %s: expected %s, got %s", i + 1, sym_name[c->sym], x, y); terr = terr_buf; return -1; } }
         t = c->rty; break; }
