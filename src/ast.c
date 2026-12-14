@@ -89,7 +89,9 @@ static Node *conv_bind(SX *name, SX *rest, int *idx) {
  * arr/bytes), which is the only reference.  Both primitives mean the same in proofs, so nothing else changes. */
 static int own_acc, own_byte, own_sets, S_set, S_bset, S_dput, S_ddel, own_R, own_f, own_pos; /* own_R: the accumulator is a record R whose field own_f (position own_pos) is owned */
 static int own_isacc(Node *e) { return e->k == K_LOC && e->a == own_acc; }
-static int own_base(Node *e) { return own_R ? e->k == K_FIELD && !e->op && e->a == own_R && (int)e->v == own_f && own_isacc(e->kid[0]) : own_isacc(e); } /* the owned block */
+static int own_al[8], own_nal; /* production code: locals bound by a let to the owned block itself (an inlined callee's parameter) */
+static int own_isal(Node *e) { if (e->k != K_LOC) return 0; for (int i = 0; i < own_nal; i++) if (own_al[i] == e->a) return 1; return 0; }
+static int own_base(Node *e) { return (own_R ? e->k == K_FIELD && !e->op && e->a == own_R && (int)e->v == own_f && own_isacc(e->kid[0]) : own_isacc(e)) || own_isal(e); } /* the owned block */
 static int own_other(Node *e) { return own_R && e->k == K_FIELD && own_isacc(e->kid[0]) && !own_base(e); } /* another field of the record: never written */
 static int own_free(Node *e) { if (!e || own_other(e)) return 1; if (own_isacc(e) || own_base(e)) return 0; for (int i = 0; i < e->n; i++) if (!own_free(e->kid[i])) return 0; return 1; }
 /* a db accumulator (own_byte 2) is read by the db queries that take it first: they return keys and values, which
@@ -132,11 +134,14 @@ static int own_reads(Node *e) {
     int from = (e->k == K_LEN || e->k == K_GET || e->k == K_BGET || own_dbread(e)) && own_base(e->kid[0]);
     for (int i = from; i < e->n; i++) if (!own_reads(e->kid[i])) return 0; return 1;
 }
+/* (let L block body): L is the block too, under the same rules (only production code, where the inliner binds a
+ * callee's parameter that way; conversion keeps its own rules) */
+static int own_alias(Node *e) { if (!own_post || !own_base(e->kid[0])) return 0; if (!own_isal(e) && own_nal < 8) { Node l = { .k = K_LOC, .a = e->a }; if (!own_isal(&l)) own_al[own_nal++] = e->a; } return 1; }
 static int own_spine(Node *e, int fix) { /* the owned block's spine; fix: rewrite the sets on a spine already checked */
     if (own_base(e)) return 1;
     switch (e->k) {
     case K_IF: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix) && own_spine(e->kid[2], fix);
-    case K_LET: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix);
+    case K_LET: if (own_alias(e)) return own_spine(e->kid[1], fix); return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix);
     case K_CALL: { int kind = e->n == 3 && e->a == S_set ? 0 : e->n == 3 && e->a == S_bset ? 1 : (e->n == 3 && e->a == S_dput) || (e->n == 2 && e->a == S_ddel) ? 2 : -1;
         if (kind < 0) return 0;
         if (fix) { const char *nm = e->a == S_ddel ? "db-del in place" : own_inpl[kind]; e->a = intern(nm, strlen(nm)); if (!own_post) add_dep(e->a); return own_spine(e->kid[0], 1); }
@@ -145,7 +150,7 @@ static int own_spine(Node *e, int fix) { /* the owned block's spine; fix: rewrit
         for (int i = 1; i < e->n; i++) if (!(bare ? own_reads(e->kid[i]) : own_free(e->kid[i]))) return 0;
         return bare || own_spine(x, 0); }
     case K_BYTES: case K_ARR: { Node *A, *B; int kind = e->k == K_BYTES, push = 0; /* an append, in production code: the concatenation of the accumulator and a local, or a push */
-        if (!own_post || own_R) return 0;
+        if (!own_post) return 0;
         if (!own_concat(e, &A, &B)) { if (kind || !own_push(e, &A, &B)) return 0; push = 1; }
         if (!own_base(A)) return 0;
         if (fix) { const char *nm = push ? "push in place" : kind ? "append in place" : "arr append in place";
@@ -168,7 +173,7 @@ static int own_rspine(Node *e, int fix) {
     if (own_isacc(e)) return 1;
     switch (e->k) {
     case K_IF: return (fix || own_reads(e->kid[0])) && own_rspine(e->kid[1], fix) && own_rspine(e->kid[2], fix);
-    case K_LET: return (fix || own_reads(e->kid[0])) && own_rspine(e->kid[1], fix);
+    case K_LET: if (own_alias(e)) return own_rspine(e->kid[1], fix); return (fix || own_reads(e->kid[0])) && own_rspine(e->kid[1], fix);
     case K_NEW: if (e->op || e->a != own_R || e->n <= own_pos) return 0;
         if (fix) { e->aux = 1 + own_pos; e->v = own_f; return own_spine(e->kid[own_pos], 1); } /* the type check confirms the field is still at own_pos */
         for (int i = 0; i < e->n; i++) if (i != own_pos && !own_free(e->kid[i])) return 0;
@@ -190,13 +195,23 @@ static void own_loop(Node *f);
 static void own_walk(Node *e) { for (int i = 0; i < e->n; i++) if (e->kid[i]) own_walk(e->kid[i]); if (e->k == K_FOR) own_loop(e); }
 static void own_loop(Node *f) {
     if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); S_dput = intern("db-put", 6); S_ddel = intern("db-del", 6); }
-    own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0; own_app = 0;
+    own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0; own_app = 0; own_nal = 0;
     if (!own_free(f->kid[0]) || !own_free(f->kid[1]) || !own_free(f->kid[2])) return;
     if (own_reads(f->kid[3]) && own_spine(f->kid[4], 0) && own_sets) {
         own_spine(f->kid[4], 1);
         if (own_byte < 2 && !own_app && f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return; /* a db always gets "copy db": it starts the epoch; appends need the room */
         const char *cn = own_copy[own_app ? 4 - own_byte : own_byte]; Node *c = own_post ? own_mk(K_CALL, 1) : mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); if (!own_post) add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c; return; }
-    if (own_post) return;
+    if (own_post) { /* a record accumulator in production code: each field of the start (new R ...) in turn */
+        Node *in = f->kid[2]; Def *r = in->k == K_NEW && !in->op && in->a < MAXSYM ? defs[in->a] : NULL;
+        if (!r || r->kind != D_REC || r->nv) return;
+        for (int i = 0; i < r->nf && i < in->n; i++) {
+            own_R = in->a; own_f = r->fname[i]; own_pos = i; own_byte = -1; own_sets = 0; own_app = 0; own_nal = 0;
+            if (!own_rspine(f->kid[4], 0) || !own_sets || own_byte > 1 || !own_reads(f->kid[3])) continue;
+            if (!own_app && in->kid[i]->k != (own_byte ? K_BYTES : K_ARR)) continue; /* sets alone need a fresh block, as in conversion */
+            own_rspine(f->kid[4], 1);
+            if (own_app) { const char *cn = own_copy[4 - own_byte]; Node *c = own_mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); c->kid[0] = in->kid[i]; in->kid[i] = c; }
+            break; }
+        own_R = 0; own_nal = 0; return; }
     /* a record accumulator: R must be known here (its field order), its start value a (new R ...) with a fresh block in the owned field */
     own_byte = -1; own_sets = 0; if (!own_find(f->kid[4])) { own_R = 0; return; }
     Def *r = own_R < MAXSYM ? defs[own_R] : NULL; Node *in = f->kid[2]; own_pos = -1;
