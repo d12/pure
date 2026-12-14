@@ -103,6 +103,8 @@ pure watch: rejected 571d527d084a (feed.pure:285: unclosed ( (this one has no ma
 
 A refused save is refused for the same reasons, with the same message, as in `pure serve --reload`, so the watcher says why a save did not go live. Claims are proved in a forked child, a copy-on-write snapshot of the store as of that save: tests answer in milliseconds while proofs take seconds, so proofs never hold up the next save, and a later save stops the proofs of an earlier one (a verdict reaches `$PURE_CACHE/proofs` in one write or not at all). `wrong-` claims must be refuted, as in `make prove`. Results are recorded as `pure test` records them, so the next `pure test` or `pure session` restores them.
 
+The proofs reuse the solver's query cache (`docs/design.md`, "Solver answers persist by the shape of the query"), so an edit to a framework function used across the feed app re-proves its 29 affected claims in 3–6 s rather than 30 s.
+
 On the 100k-definition program in 1,001 files: startup 0.21 s with recorded results (0.79 s without), and per save a reload of 0.5–1.6 ms plus 0.1–20 ms of reruns (0 to 74 of 6,000 tests), one definition changed per save.
 
 
