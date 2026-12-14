@@ -137,6 +137,11 @@ memory BIOs. Compared with the in-tree client:
 
 Handshakes against local OpenSSL servers take 1.8 to 4.1 ms, against 2.0 to 6.3 ms for the in-tree client.
 
+The database's own connections (`docs/db-server.md`, Security) use the same library on file descriptors directly
+(`dbtls_*` at the end of `src/foreign_tls.c`): the only place Pure is a TLS *server*. TLS 1.3 only, no tickets,
+the same chain and name checks. A build with `-DPURE_OWN_CRYPTO` refuses the TLS flags rather than falling back
+to the in-tree client, which has no server side.
+
 ## What stays in-tree, and why
 
 - **BLAKE3** (`src/blake3.c`): the content hash behind Merkle hashing, the code cache and `blake3`. AWS-LC has no

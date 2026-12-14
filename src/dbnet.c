@@ -47,8 +47,15 @@ static pid_t *dn_pids; /* the server's workers, which a follower that fell behin
 static void dn_stop_all(void) { for (int i = 0; dn_pids && i < DBS_MAXW; i++) if (dn_pids[i] > 0) kill(dn_pids[i], SIGTERM); }
 static void dn_load_key(const char *path) { size_t n; char *s = read_file(path, &n); while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) n--;
     if (!n || n > sizeof dn_key) die("db: --key %s must hold 1 to 256 bytes", path); memcpy(dn_key, s, n); dn_keyn = (int)n; dn_haskey = 1; free(s); }
-static int dn_wall(int fd, const void *p, size_t n) { const u8 *q = p; while (n) { ssize_t w = write(fd, q, n); if (w < 0 && errno == EINTR) continue; if (w <= 0) return -1; q += w; n -= w; } return 0; }
-static int dn_rall(int fd, void *p, size_t n) { u8 *q = p; while (n) { ssize_t r = read(fd, q, n); if (r < 0 && errno == EINTR && !dn_stop) continue; if (r <= 0) return -1; q += r; n -= r; } return 0; }
+/* every database socket goes through these: TLS (src/foreign_tls.c, AWS-LC) when --tls-cert/--tls-ca turned it on */
+#define DN_MAXFD 65536
+static void *dn_ssl[DN_MAXFD]; static int dn_wantrd;
+static ssize_t dn_io(int fd, void *p, size_t n, int wr) { if (fd < DN_MAXFD && dn_ssl[fd]) { dn_wantrd = 0; return dbtls_io(dn_ssl[fd], p, n > (1u << 30) ? 1 << 30 : (int)n, wr, &dn_wantrd); } return wr ? write(fd, p, n) : read(fd, p, n); }
+static void dn_close(int fd) { if (fd < 0) return; if (fd < DN_MAXFD && dn_ssl[fd]) { dbtls_free(dn_ssl[fd]); dn_ssl[fd] = 0; } close(fd); } /* no close_notify: a forked copy-writer may own the session */
+static int dn_pending(int fd) { return fd >= 0 && fd < DN_MAXFD && dn_ssl[fd] && dbtls_pending(dn_ssl[fd]); }
+static int dn_gone(int fd) { char b; ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT); return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR); } /* closed by the peer while idle */
+static int dn_wall(int fd, const void *p, size_t n) { const u8 *q = p; while (n) { ssize_t w = dn_io(fd, (void *)q, n, 1); if (w < 0 && errno == EINTR) continue; if (w <= 0) return -1; q += w; n -= w; } return 0; }
+static int dn_rall(int fd, void *p, size_t n) { u8 *q = p; while (n) { ssize_t r = dn_io(fd, q, n, 0); if (r < 0 && errno == EINTR && !dn_stop) continue; if (r <= 0) return -1; q += r; n -= r; } return 0; }
 static void dn_hdr(Buf *b, int type, u64 a, u64 c, u32 n) { DnHdr h = { n, (u8)type, { 0 }, a, c }; bput(b, &h, sizeof h); }
 static void dn_pad(Buf *b) { while (b->n & 7) bput(b, "", 1); }
 static int dn_send(int fd, int type, u64 a, u64 c, const void *p, u32 n) { static Buf b; b.n = 0; dn_hdr(&b, type, a, c, n); if (n) bput(&b, p, n); return dn_wall(fd, b.p, b.n); }
@@ -143,14 +150,18 @@ static int dn_dial(const char *addr, char *err, size_t en) {
     int fd = -1, e = 0; for (struct addrinfo *p = ai; p && fd < 0; p = p->ai_next) { fd = socket(p->ai_family, p->ai_socktype, 0); if (fd >= 0 && connect(fd, p->ai_addr, p->ai_addrlen)) { e = errno; close(fd); fd = -1; } }
     freeaddrinfo(ai); if (fd < 0) { snprintf(err, en, "%s: %s", addr, strerror(e)); return -1; }
     int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
+    struct timeval tv = { 10, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); /* a peer speaking the other mode (TLS or not) waits forever otherwise */
+    if (fd >= DN_MAXFD) { close(fd); snprintf(err, en, "%s: too many descriptors", addr); return -1; }
+    if (dbtls_on_client() && !(dn_ssl[fd] = dbtls_connect(fd, host, err, en))) { char t[300]; snprintf(t, sizeof t, "%s", err); snprintf(err, en, "%s: %s", addr, t); close(fd); return -1; }
     DnHdr h; Buf b = { 0 }; u8 mac[32];
-    if (dn_recv(fd, &h, &b) || h.type != DN_CHAL || b.n != 32) { snprintf(err, en, "%s: not a pure database server", addr); goto bad; }
+    if (dn_recv(fd, &h, &b) || h.type != DN_CHAL || b.n != 32) { snprintf(err, en, "%s: not a pure database server%s", addr, dbtls_on_client() ? "" : " (one with --tls-cert wants --db-ca / --tls-ca here)"); goto bad; }
     hmac256(dn_key, dn_keyn, b.p, 32, mac);
     if (dn_send(fd, DN_AUTH, DN_VER, 0, mac, 32) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost in the handshake", addr); goto bad; }
     if (h.type != DN_OK) { snprintf(err, en, "%s: %.*s", addr, h.type == DN_ERR ? (int)strnlen(b.p, b.n) : 7, h.type == DN_ERR ? b.p : "refused"); goto bad; }
+    tv.tv_sec = 0; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     if (b.n == 16) memcpy(&dn_fp_srv, b.p, 16); else dn_fp_srv = (H){ 0, 0 };
     free(b.p); return fd;
-bad: free(b.p); close(fd); return -1;
+bad: free(b.p); dn_close(fd); return -1;
 }
 /* ---- a replica's start: a copy of the whole database (SNAP), then the log from its sequence number (SUB) */
 static void dn_bootstrap(const char *addr, const char *dir) {
@@ -165,7 +176,7 @@ static void dn_bootstrap(const char *addr, const char *dir) {
         for (const u8 *o = (u8 *)b->p, *e = o + b->n; o < e;) { i64 k, v; o = dn_op(o, &k, &v); if (!v) die("db: %s: a deletion in a copy", addr);
             if (n == cap) { cap = cap ? 2 * cap : 1 << 16; kv = realloc(kv, 16 * cap); } kv[2 * n] = k; kv[2 * n + 1] = v; n++; bk_stb(&st, k, v, 1); } }
     if (h.len != sizeof st || h.b != n || st.count != n || !heq(st.sum, ((BkState *)fr[nfr - 1].p)->sum)) die("db: %s: the copy does not match its state sum", addr);
-    close(fd); arena_reset(); snprintf(p, sizeof p, "%s/boot", dir); snprintf(q, sizeof q, "%s/boot/data", dir); mkdir(dir, 0755); unlink(q); rmdir(p);
+    dn_close(fd); arena_reset(); snprintf(p, sizeof p, "%s/boot", dir); snprintf(q, sizeof q, "%s/boot/data", dir); mkdir(dir, 0755); unlink(q); rmdir(p);
     dbs_build(p, h.a, kv, n); arena_reset(); char d[4200]; snprintf(d, sizeof d, "%s/data", dir); if (rename(q, d)) die("db: cannot move %s to %s", q, d); rmdir(p);
     { int dfd = open(dir, O_RDONLY); if (dfd >= 0) { fsync(dfd); close(dfd); } }
     fprintf(stderr, "pure db: copied %llu keys (%.1f MB) at commit %llu from %s in %.2f s\n", (unsigned long long)n, bytes / 1048576.0, (unsigned long long)h.a, addr, now() - t0);
@@ -175,11 +186,11 @@ static void dn_bootstrap(const char *addr, const char *dir) {
 static int dn_subscribe(const char *addr, char *err, size_t en) {
     int fd = dn_dial(addr, err, en); if (fd < 0) return -1;
     DbRec *r = dbs->seq ? dn_find(dbs->seq) : NULL; H x = r ? dn_rec_hash(r) : (H){ 0, 0 }; DnHdr h; Buf b = { 0 };
-    if (dn_send(fd, DN_SUB, dbs->seq, 0, &x, r ? 16 : 0) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost", addr); close(fd); free(b.p); return -1; }
+    if (dn_send(fd, DN_SUB, dbs->seq, 0, &x, r ? 16 : 0) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost", addr); dn_close(fd); free(b.p); return -1; }
     if (h.type == DN_OK) { free(b.p); return fd; }
     if (h.type == DN_BEHIND) { snprintf(err, en, "%s keeps commits from %llu on; this copy is at %llu", addr, (unsigned long long)h.a, (unsigned long long)dbs->seq); }
     else snprintf(err, en, "%s: %.*s", addr, h.type == DN_ERR ? (int)strnlen(b.p, b.n) : 7, h.type == DN_ERR ? b.p : "refused");
-    close(fd); free(b.p); return h.type == DN_BEHIND ? -2 : -1;
+    dn_close(fd); free(b.p); return h.type == DN_BEHIND ? -2 : -1;
 }
 /* the local copy is too old to follow: keep it aside and start again, which copies the database afresh */
 static void dn_resync(const char *dir, const char *why) {
@@ -211,22 +222,22 @@ static void dn_follower(int fd, const char *dir) {
             if (fd == -2) { fprintf(stderr, "pure db: %s; stopping so that a restart copies the database again\n", err); dn_stop_all(); _exit(75); }
             if (fd < 0) { if (!quiet++) fprintf(stderr, "pure db: %s; retrying\n", err); usleep(200000); continue; }
             if (quiet) fprintf(stderr, "pure db: following %s again from commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); quiet = 0; }
-        { struct pollfd pf = { fd, POLLIN, 0 }; if (poll(&pf, 1, 1000) == 0) continue; } /* idle: look at the parent again */
-        if (dn_recv(fd, &h, &b)) { close(fd); fd = -1; if (!dn_stop) fprintf(stderr, "pure db: lost %s at commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); continue; }
+        if (!dn_pending(fd)) { struct pollfd pf = { fd, POLLIN, 0 }; if (poll(&pf, 1, 1000) == 0) continue; } /* idle: look at the parent again */
+        if (dn_recv(fd, &h, &b)) { dn_close(fd); fd = -1; if (!dn_stop) fprintf(stderr, "pure db: lost %s at commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); continue; }
         if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n); }
         else if (h.type == DN_BEHIND) { fprintf(stderr, "pure db: fell behind %s's log; stopping so that a restart copies the database again\n", dn_faddr); dn_stop_all(); _exit(75); }
-        else if (h.type == DN_ERR) { fprintf(stderr, "pure db: %s: %.*s\n", dn_faddr, (int)strnlen(b.p, b.n), b.p); close(fd); fd = -1; usleep(200000); } }
+        else if (h.type == DN_ERR) { fprintf(stderr, "pure db: %s: %.*s\n", dn_faddr, (int)strnlen(b.p, b.n), b.p); dn_close(fd); fd = -1; usleep(200000); } }
     (void)dir;
 }
 /* ---- an application worker's side: a connection to the primary (one per worker: the pool), commits, read versions */
 static int dn_fd = -1; static Buf dn_cb, dn_rb;
 static int dn_rpc(int type, u64 a, u64 b, const void *p, u32 n, DnHdr *h) { /* 0, or -1: not sent, -2: the outcome is unknown */
-    if (dn_fd >= 0) { struct pollfd pf = { dn_fd, POLLIN, 0 }; if (poll(&pf, 1, 0) > 0) { close(dn_fd); dn_fd = -1; } } /* the primary went away while idle: nothing is in flight, so dial again */
+    if (dn_fd >= 0 && dn_gone(dn_fd)) { dn_close(dn_fd); dn_fd = -1; } /* the primary went away while idle: nothing is in flight, so dial again */
     for (int i = 0; dn_fd < 0; i++) { char err[600]; dn_fd = dn_dial(dn_paddr, err, sizeof err); if (dn_fd >= 0) break;
         if (i == 25) { fprintf(stderr, "pure db: %s\n", err); return -1; } usleep(200000); }
-    if (dn_send(dn_fd, type, a, b, p, n) || dn_recv(dn_fd, h, &dn_rb)) { close(dn_fd); dn_fd = -1; fprintf(stderr, "pure db: lost the primary %s\n", dn_paddr);
+    if (dn_send(dn_fd, type, a, b, p, n) || dn_recv(dn_fd, h, &dn_rb)) { dn_close(dn_fd); dn_fd = -1; fprintf(stderr, "pure db: lost the primary %s\n", dn_paddr);
         return type == DN_SEQ && !dn_stop ? dn_rpc(type, a, b, p, n, h) : -2; } /* a read version may be asked again; a commit's outcome is unknown */
-    if (h->type == DN_ERR) { fprintf(stderr, "pure db: %s: %.*s\n", dn_paddr, (int)strnlen(dn_rb.p, dn_rb.n), dn_rb.p); close(dn_fd); dn_fd = -1; return -2; }
+    if (h->type == DN_ERR) { fprintf(stderr, "pure db: %s: %.*s\n", dn_paddr, (int)strnlen(dn_rb.p, dn_rb.n), dn_rb.p); dn_close(dn_fd); dn_fd = -1; return -2; }
     return 0;
 }
 static int dn_wait(u64 s) { /* until the local copy holds commit s: the follower wakes the futex on the low word of seq */
@@ -267,7 +278,7 @@ static int dn_send_commit(u64 snap, Def *ent, i64 x, i64 a, i64 b) {
     if (dn_fd < 0) { DnHdr h0; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return 0; }
     if (!dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = heq(dn_fp, dn_fp_srv); if (!dn_fp_ok) return 0;
     static DbWs w; dbs_ws_keys(&w, a, b); int rr = dn_body(&dn_cb, &w, ent, x); if (!rr) return 0;
-    if (dn_send(dn_fd, DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n)) { close(dn_fd); dn_fd = -1; return 0; } /* nothing was sent whole: the blocking path dials again */
+    if (dn_send(dn_fd, DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n)) { dn_close(dn_fd); dn_fd = -1; return 0; } /* nothing was sent whole: the blocking path dials again */
     return 1;
 }
 /* once per loop turn: every commit acknowledged before the turn's requests arrived.  With linearizable reads a worker
@@ -287,7 +298,7 @@ static void dn_open(const char *dir) {
     dn_pids = mmap(NULL, DBS_MAXW * sizeof(pid_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dn_pids == MAP_FAILED) die("db: mmap"); dn_pids[0] = getpid();
     int fd = dn_subscribe(dn_faddr, err, sizeof err); if (fd == -2) dn_resync(dir, err); if (fd < 0) die("db: %s", err);
     pid_t pid = fork(); if (pid < 0) die("db: fork"); if (!pid) { dbs_w = DBS_MAXW - 1; dn_follower(fd, dir); _exit(0); }
-    close(fd);
+    dn_close(fd);
 }
 /* the tables' layout stamps, written through the primary like any transaction (pure serve checks them at start) */
 static void dn_tables(void) {
@@ -305,7 +316,8 @@ static u64 dn_top(void) { return dn_rep ? dbs->seq : __atomic_load_n(&dbs->durab
 static void dn_answer(DnC *c, int type, u64 a, u64 b, const void *p, u32 n) { dn_hdr(&c->out, type, a, b, (n + 7) & ~7u); if (n) bput(&c->out, p, n); dn_pad(&c->out); }
 static void dn_err(DnC *c, const char *m) { dn_answer(c, DN_ERR, 0, 0, m, (u32)strlen(m) + 1); c->dead = 2; } /* 2: close once the answer is out */
 static int dn_flush(DnC *c) {
-    while (c->sent < c->out.n) { ssize_t w = write(c->fd, c->out.p + c->sent, c->out.n - c->sent); if (w < 0 && errno == EINTR) continue;
+    while (c->sent < c->out.n) { ssize_t w = dn_io(c->fd, c->out.p + c->sent, c->out.n - c->sent, 1); if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && errno == EAGAIN && dn_wantrd) return 1; /* TLS waits for the peer (a handshake): the turn's flush tries again */
         if (w < 0 && errno == EAGAIN) { if (!c->wout) { ev_mod(dn_ep, c->fd, OS_IN | OS_OUT, c); c->wout = 1; } return 1; } if (w <= 0) return -1; c->sent += w; }
     c->out.n = c->sent = 0; if (c->wout) { ev_mod(dn_ep, c->fd, OS_IN, c); c->wout = 0; } return 0;
 }
@@ -397,7 +409,7 @@ static void dn_feed(DnC *c) { /* records up to what may be shipped, about 1 MB a
 }
 static int dn_read(DnC *c) { /* -1: closed */
     for (;;) { if (c->cap - c->nin < 65536) { c->cap = c->cap ? 2 * c->cap : 1 << 17; c->in = realloc(c->in, c->cap); }
-        ssize_t r = read(c->fd, c->in + c->nin, c->cap - c->nin); if (r > 0) { c->nin += r; continue; }
+        ssize_t r = dn_io(c->fd, c->in + c->nin, c->cap - c->nin, 0); if (r > 0) { c->nin += r; continue; }
         if (r == 0) return -1; if (errno == EINTR) continue; return errno == EAGAIN ? 0 : -1; }
 }
 static void dn_frames(DnC *c) {
@@ -413,7 +425,7 @@ static void dn_frames(DnC *c) {
     if (o) { memmove(c->in, c->in + o, c->nin - o); c->nin -= o; }
 }
 static DnC *dn_add(int fd) { DnC *c = xcalloc(1, sizeof *c); c->fd = fd; dn_cs = realloc(dn_cs, (dn_nc + 1) * sizeof *dn_cs); dn_cs[dn_nc++] = c; ev_add(dn_ep, fd, OS_IN, c); return c; }
-static void dn_free(DnC *c) { dn_release(c); ev_del(dn_ep, c->fd); close(c->fd); free(c->in); free(c->out.p); free(c); }
+static void dn_free(DnC *c) { dn_release(c); ev_del(dn_ep, c->fd); dn_close(c->fd); free(c->in); free(c->out.p); free(c); }
 static void dn_upstream(void) { /* (re)connect a replica to what it follows */
     char err[600]; for (int i = 0;; i++) { if (dn_stop) return; int fd = dn_subscribe(dn_faddr, err, sizeof err); if (fd == -2) dn_resync(dbs_dir, err);
         if (fd >= 0) { os_nonblock(fd); dn_upc = dn_add(fd); dn_upc->up = dn_upc->auth = 1; if (i) fprintf(stderr, "pure db: following %s again from commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); return; }
@@ -428,18 +440,24 @@ static void *dn_sync_main(void *a) { (void)a;
         dbs_sync_bg(t); pthread_mutex_lock(&dn_sm); dn_sdone = t; pthread_mutex_unlock(&dn_sm); char one = 1; if (write(dn_spipe[1], &one, 1)) {} }
     return 0;
 }
-static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
+static const char *dn_tcert, *dn_tkey;
+static void dn_tls_ca(const char *path) { const char *e = dbtls_client(path); if (e) die("db: TLS: %s: %s", path, e); }
+static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--tls-ca FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
 static int dbnet_main(int argc, char **argv) {
     if (argc < 3) dn_usage(); int rep = !strcmp(argv[2], "replica"); if (!rep && strcmp(argv[2], "serve")) dn_usage();
     const char *dir = 0, *bind_a = 0; int port = 5433; char *app[64]; int napp = 0;
     { int k = 3; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--app")) { while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) && napp < 64) app[napp++] = argv[++i]; } else argv[k++] = argv[i]; } argc = k; }
     for (int i = 3; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--config")) { if (cf_n == 16) die("at most 16 --config files"); cf_files[cf_n++] = argv[i + 1]; continue; }
-        if (!strcmp(argv[i], "--app-key")) { mac_add_key(argv[i + 1]); continue; } if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+        if (!strcmp(argv[i], "--app-key")) { mac_add_key(argv[i + 1]); continue; }
+        if (!strcmp(argv[i], "--tls-cert")) { dn_tcert = argv[i + 1]; continue; } if (!strcmp(argv[i], "--tls-key")) { dn_tkey = argv[i + 1]; continue; }
+        if (!strcmp(argv[i], "--tls-ca")) { dn_tls_ca(argv[i + 1]); continue; } if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--bind")) bind_a = argv[i + 1]; else if (!strcmp(argv[i], "--key")) dn_load_key(argv[i + 1]); else if (!strcmp(argv[i], "--follow")) dn_faddr = argv[i + 1]; else dn_usage(); }
     if (!dir || (rep && !dn_faddr) || (rep && napp)) dn_usage(); dn_rep = rep;
     if (napp) { load_files(app, napp); double tc; compile_all(0, &tc); pack_flush(); mac_serving = 1; dn_app = 1; dn_fp = dn_fingerprint(files_version(ld_fh, ld_n));
         struct sigaction sa = { 0 }; sa.sa_handler = dn_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
         fprintf(stderr, "pure db: runs conflicting transactions of %d files itself (%d defs compiled in %.1f ms)\n", napp, nall, tc * 1e3); }
+    if (!dn_tcert != !dn_tkey) die("db: --tls-cert and --tls-key go together");
+    if (dn_tcert) { const char *e = dbtls_server(dn_tcert, dn_tkey); if (e) die("db: TLS: %s", e); }
     if (!bind_a) bind_a = dn_haskey ? "0.0.0.0" : "127.0.0.1";
     struct in_addr ba; if (inet_pton(AF_INET, bind_a, &ba) != 1) die("db: --bind %s: an IPv4 address", bind_a);
     if (!dn_haskey && (ntohl(ba.s_addr) >> 24) != 127) die("db: listening beyond loopback needs --key FILE (a shared secret every client presents)");
@@ -453,13 +471,14 @@ static int dbnet_main(int argc, char **argv) {
     if (rep) dn_upstream();
     static DnC dn_sc; if (!rep) { if (pipe(dn_spipe)) die("db: pipe"); os_nonblock(dn_spipe[0]); ev_add(dn_ep, dn_spipe[0], OS_IN, &dn_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); pthread_t t; if (pthread_create(&t, 0, dn_sync_main, 0)) die("db: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
-    fprintf(stderr, "pure db: %s %s on %s:%d at commit %llu%s\n", rep ? "replica of" : "primary", rep ? dn_faddr : dir, bind_a, port, (unsigned long long)dbs->seq, dn_haskey ? ", clients authenticate with --key" : "");
+    fprintf(stderr, "pure db: %s %s on %s:%d at commit %llu%s%s\n", rep ? "replica of" : "primary", rep ? dn_faddr : dir, bind_a, port, (unsigned long long)dbs->seq, dn_haskey ? ", clients authenticate with --key" : "", dbtls_on_server() ? ", TLS 1.3" : "");
     OsEvent evs[256];
     for (;;) { if (dn_stop) { dbs_shutdown(); fprintf(stderr, "pure db: stopped at commit %llu (%llu commits, %llu conflicts, %llu rerun here)\n", (unsigned long long)dbs->seq, (unsigned long long)dn_ncommit, (unsigned long long)dn_nconflict, (unsigned long long)dn_nrerun); return 0; }
         int k = ev_wait_ms(dn_ep, evs, 256, dn_holder ? 10 : -1); if (k < 0) { if (errno == EINTR) continue; die("db: waiting for events"); }
         for (int i = 0; i < k; i++) { DnC *c = ev_ptr(&evs[i]);
             if (c == &dn_sc) { char b[256]; while (read(dn_spipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: its answers go below */
             if (!c) { for (;;) { int fd = os_accept(dn_ls); if (fd < 0) break; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
+                    if (fd >= DN_MAXFD) { close(fd); continue; } if (dbtls_on_server()) dn_ssl[fd] = dbtls_accept(fd);
                     DnC *n = dn_add(fd); rand_bytes(n->chal, 32); dn_answer(n, DN_CHAL, DN_VER, 0, n->chal, 32); } continue; }
             if (c->dead) continue;
             if (ev_out(&evs[i]) && dn_flush(c) < 0) { c->dead = 1; continue; }
