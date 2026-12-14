@@ -79,19 +79,19 @@ action. Measurements are in the next section.
 
 ## Measured on GitHub Actions
 
-`ubuntu-latest` (4 vCPU x86-64), PR 309, 2026-12-14. "Runner work" is the job's log from its first line to its last
+`ubuntu-latest` (4 vCPU x86-64), PRs 309-310 and runs on main, 2026-12-14. "Runner work" is the job's log from its first line to its last
 (set-up, checkout, caches, the suite, saving); GitHub adds a few seconds of queueing before and reporting after.
 
 | Job | Tests (claims) | Cold: build / suite / job | Warm: suite / runner work | Pure's own time warm |
 |---|---|---|---|---|
-| core (`make test`, 183 files) | 12,741 | 62 s / 10 s / 78 s | 2-3 s / 11-12 s | 183 processes, 12,733 results reused (8 tests run a fixture) |
-| feed (`make app-feed`) | 378 (90 the app's) | 68 s / 4 s / 82 s | 0.1 s / 5-7 s | 378 results reused, 0.11 s |
-| draw (`make app-draw`) | 327 (101 the app's; 4 claims of its own, 79 with libraries) | 72 s / 13 s / 91 s | 0.7 s / 5-6 s | 327 results and 79 verdicts reused |
+| core (`make test`, 183 files) | 12,741 | 62 s / 10 s / 78 s | 1.7-2 s / 7-19 s | 183 processes, 12,733 results reused (8 tests run a fixture) |
+| feed (`make app-feed`) | 378 (90 the app's) | 68 s / 4 s / 82 s | 0.1 s / 3.5-5.5 s | 378 results reused, 0.11 s |
+| draw (`make app-draw`) | 327 (101 the app's; 4 claims of its own, 79 with libraries) | 72 s / 13 s / 91 s | 0.6 s / 4.3-5.4 s | 327 results and 79 verdicts reused |
 
 Cold is a runner with nothing cached: AWS-LC and the compiler are built (the build step), every test runs and every
 claim is proved. A change to `src/` rebuilds only the compiler (about 40 s; AWS-LC stays cached); a change to an app
 reruns only the tests and claims it reaches. Warm, the runner's time is checkout and cache transfers: each cache is
-restored in 0.4-0.8 s and the results entry saved in about 0.5 s.
+restored in 0.4-2 s and the results entry saved in about 0.5 s; the compiler and the AWS-LC it links are one entry, so a warm job downloads two (compiler, results). Whole jobs, queueing and reporting included, took 6-8 s (apps) and 10-19 s (core) warm and 79-91 s cold.
 
 ## Other CI providers
 
