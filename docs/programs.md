@@ -74,6 +74,6 @@ pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.mai
 
 ## Limits and next steps
 
-- `pure build` still makes executables that take int arguments and print an int. A native executable of a program entry needs the step loop and the effects in the ELF's `_start` (system calls, no libc).
+- `pure build` of a program entry writes a **bundle**: this `pure` binary with the program's source files and entry appended (`src/cli.c`). Started, it finds its payload, loads and compiles the source in memory (no code cache on disk) and runs the entry with `argv[1..]` as `args`, exactly as `pure run` does: `pure build lib/bytes.pure lib/sys.pure examples/wc.pure wc.main -o wc && ./wc FILES`. The file is 793 KB, and a run of `wc` on `AGENTS.md` takes 9 ms from exec to exit (20 runs in 0.18 s, sandbox Xeon), most of it runtime start (code and arena mappings) and compiling 90 definitions. A bundle targets the machine it was built on. Still to do: a true static executable of a program entry, with the step loop and effects in the ELF's `_start` (system calls, no libc), as `pure build` already does for int functions.
 - stdin is read whole before the first step, and there is no streaming output between steps other than `out` per step. Reading stdin in chunks (an input field per step) would make filters over unbounded input possible.
 - No processes, sockets, file metadata (sizes, times, permissions), removal or renames yet. Each would be one more output field and input field pair.
