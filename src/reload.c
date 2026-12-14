@@ -1,6 +1,8 @@
 /* ------------------------------------------------------------ pure serve --reload: hot reload for development (docs/reload.md)
- * Every worker watches the files it loaded (a stat every --reload-ms, default 20) and, when their content changes,
- * applies the change the way `pure session` applies an edit: the saved files are parsed again, only definitions
+ * Every worker watches the files it loaded (kernel file events where there are any, os_watch_*, with a look at every
+ * file once a second; otherwise a stat every --reload-ms, default 20) and, when their content changes, applies the
+ * change the way `pure session` applies an edit: only the forms in the bytes that differ from the loaded text are
+ * parsed (store.c keeps where each form sits, LdFile), only definitions
  * whose shallow hash changed are installed (one put_group: all or none, checked with every user), only those are
  * compiled, inlining callers are rebuilt, and each slot is one pointer store.  A worker is one thread and reloads
  * between calls, so every request, tick and push after the reload runs the new code and none runs a mixture.
@@ -22,6 +24,22 @@ typedef struct { char hex[33]; int st; char err[480]; } RlEnt; /* st: 1 was live
 typedef struct { u32 n; RlEnt e[256]; } RlHist; static RlHist *rl_hist; /* shared by the workers: one may see a version another missed */
 static u8 *rl_bnd; /* 1: a record the host binds by field name; 2: a function the host calls */
 static Conn **rl_park; static int rl_npark, rl_cpark;
+/* kernel file events (os_watch_*): only files named by an event are looked at; every file is still looked at once
+ * a second, which covers what events cannot see (a file reached through a symlink, a network file system) */
+static int rl_wfd = -1, *rl_wd, rl_ndirty; static u8 *rl_dirty; static const char **rl_bname; static double rl_full; static Conn rl_wc;
+static void rl_event(int wd, const char *name) {
+    for (int i = 0; i < ld_n; i++) if (!rl_dirty[i] && (wd < 0 || (rl_wd[i] == wd && !strcmp(rl_bname[i], name)))) { rl_dirty[i] = 1; rl_ndirty++; }
+}
+static void rl_watch(int ep) { /* in each worker (after the fork: an inotify queue is drained by one reader) */
+    if (!rl_on) return; rl_wfd = os_watch_open(); if (rl_wfd < 0) return;
+    rl_wd = xmalloc(ld_n * sizeof(int)); rl_dirty = xcalloc(ld_n, 1); rl_bname = xmalloc(ld_n * sizeof(char *));
+    for (int i = 0; i < ld_n; i++) { const char *p = ld_paths[i], *sl = strrchr(p, '/'); char d[4096];
+        if (sl) snprintf(d, sizeof d, "%.*s", (int)(sl - p) ? (int)(sl - p) : 1, p); else snprintf(d, sizeof d, ".");
+        rl_bname[i] = sl ? sl + 1 : p; rl_wd[i] = os_watch_dir(rl_wfd, d);
+        if (rl_wd[i] < 0) { close(rl_wfd); rl_wfd = -1; return; } } /* cannot watch: poll as before */
+    rl_event(-1, 0); /* a save between the load and the watch: look at everything once */
+    if (ep >= 0) ev_add(ep, rl_wfd, OS_IN, &rl_wc);
+}
 static RlEnt *rl_find(const char *w, size_t n) {
     if (!rl_hist) return 0; u32 m = __atomic_load_n(&rl_hist->n, __ATOMIC_ACQUIRE); if (m > 256) m = 256;
     for (u32 i = 0; i < m; i++) { RlEnt *e = &rl_hist->e[i]; if (__atomic_load_n(&e->st, __ATOMIC_ACQUIRE) && !strncmp(e->hex, w, n)) return e; }
@@ -48,7 +66,7 @@ static void rl_setup(void) {
 }
 static const char *rl_head(const char *s, size_t n, char *o) { size_t i = 0, k = 0; while (i < n && (s[i] == '(' || s[i] == ' ')) i++; while (i < n && k < 31 && s[i] != ' ' && s[i] != '\n' && s[i] != ')') o[k++] = s[i++]; o[k] = 0; return o; }
 /* one reload: every file whose content differs from what is loaded, applied as one edit; 1 if it was installed */
-static u8 *rl_own, *rl_chg; static int *rl_marks, rl_nmarks; static Def **rl_ds; static int rl_nd, rl_cd;
+static u16 *rl_own; static u8 *rl_chg; static int *rl_marks, rl_nmarks; static Def **rl_ds; static int rl_nd, rl_cd;
 static Table rl_tb[16]; static int rl_ntb; static int rl_pf[256]; static const char *rl_pfs[256]; static size_t rl_pfn[256]; static int rl_pffi[256], *rl_pfsym[256], rl_pfns[256], rl_npf;
 static jmp_buf rl_jb; static char rl_why[480];
 #define RL_FAIL(...) do { snprintf(rl_why, sizeof rl_why, __VA_ARGS__); longjmp(rl_jb, 2); } while (0)
@@ -58,47 +76,76 @@ static void rl_add(Def *d, int fi, const u8 *isch) {
     rl_own[d->sym] = fi + 1; rl_marks[rl_nmarks++] = d->sym;
     if (rl_nd == rl_cd) { rl_cd = rl_cd ? 2 * rl_cd : 256; rl_ds = realloc(rl_ds, rl_cd * sizeof(Def *)); } rl_ds[rl_nd++] = d;
 }
+/* a form whose text is as loaded: its definition (or an expanding form's) stays, now owned by file fi at its new place */
+static void rl_keep(int sym, const char *s0, size_t sn, int fi) {
+    if (sym == -1) return;
+    if (sym >= 0) { if (!defs[sym]) return; if (rl_own[sym]) RL_FAIL("%s is defined twice", sym_name[sym]); rl_own[sym] = fi + 1; rl_marks[rl_nmarks++] = sym; return; }
+    int m = -2 - sym; LdForm *f = &ld_forms[m]; if (f->seen) RL_FAIL("a (%s ...) form appears twice", "table");
+    if (rl_npf == 256) RL_FAIL("more than 256 table, codec, migration or cached forms changed at once"); f->seen = 1;
+    for (int i = 0; i < f->nsyms; i++) if (defs[f->syms[i]]) { if (rl_own[f->syms[i]]) RL_FAIL("%s is defined twice", sym_name[f->syms[i]]); rl_own[f->syms[i]] = fi + 1; rl_marks[rl_nmarks++] = f->syms[i]; }
+    rl_pf[rl_npf] = m; rl_pfs[rl_npf] = s0; rl_pfn[rl_npf] = sn; rl_pffi[rl_npf] = fi; rl_pfsym[rl_npf] = 0; rl_npf++;
+}
+/* the new index of each changed file, installed with the reload */
+static LdFile *rl_nix; static u64 rl_parsed; static int *rl_dln, *rl_tail; static void (*rl_after)(int nc); static const char *rl_who = "pure serve";
+static void rl_ix(int fi, u64 off, size_t n, int sym) { ldf_add(&rl_nix[fi], (u32)off, (u32)n, sym); }
 static int *rl_rm; static Def **rl_rmd; static int rl_nrm;
 static void rl_detach(int s) { Def *d = defs[s]; for (int i = 0; i < d->ncallees; i++) del_rdep(d->callees[i], s);
     for (int i = 0; i < nall; i++) if (all_syms[i] == s) { all_syms[i] = all_syms[--nall]; break; } defs[s] = 0; }
 static void rl_attach(int s, Def *d) { defs[s] = d; all_syms[nall++] = s; for (int i = 0; i < d->ncallees; i++) add_rdep(d->callees[i], s); }
 static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
-    if (!rl_own) { rl_own = xcalloc(MAXSYM, 1); rl_chg = xcalloc(MAXSYM, 1); rl_marks = xmalloc(MAXSYM * sizeof(int)); rl_rm = xmalloc(MAXSYM * sizeof(int)); rl_rmd = xmalloc(MAXSYM * sizeof(Def *)); }
-    u8 isch[256] = { 0 }; for (int i = 0; i < ld_n; i++) isch[i] = !heq(rl_dfh[i], ld_fh[i]);
-    rl_nmarks = rl_nd = rl_ntb = rl_npf = rl_nrm = 0; for (int k = 0; k < ld_nforms; k++) ld_forms[k].seen = 0;
+    if (!rl_own) { rl_own = xcalloc(MAXSYM, sizeof *rl_own); rl_chg = xcalloc(MAXSYM, 1); rl_nix = xcalloc(ld_n, sizeof *rl_nix); rl_dln = xcalloc(ld_n, sizeof(int)); rl_tail = xcalloc(ld_n, sizeof(int)); rl_marks = xmalloc(MAXSYM * sizeof(int)); rl_rm = xmalloc(MAXSYM * sizeof(int)); rl_rmd = xmalloc(MAXSYM * sizeof(Def *)); }
+    static u8 *isch; if (!isch) isch = xcalloc(ld_n, 1); for (int i = 0; i < ld_n; i++) { isch[i] = !heq(rl_dfh[i], ld_fh[i]); rl_nix[i].nf = 0; rl_dln[i] = 0; }
+    rl_nmarks = rl_nd = rl_ntb = rl_npf = rl_nrm = 0; rl_parsed = 0; for (int k = 0; k < ld_nforms; k++) ld_forms[k].seen = 0;
     const char *srp = rp, *srend = rend; jmp_buf dj; volatile int ok = 0, nc = 0, attached = 1;
     int why = setjmp(rl_jb); /* 2: RL_FAIL */
     if (!why) why = setjmp(dj) ? 1 : 0; /* 1: die() while parsing */
-    if (why) { die_jmp = 0; tb_editing = 0; tb_pending = -1; rp = srp; rend = srend; if (why == 1) snprintf(rl_err, sizeof rl_err, "%s", die_msg); else snprintf(rl_err, sizeof rl_err, "%s", rl_why); goto done; }
+    if (why) { die_jmp = 0; rl_base = rl_ptr = rl_end = 0; rl_path = 0; tb_editing = 0; tb_pending = -1; rp = srp; rend = srend; if (why == 1) snprintf(rl_err, sizeof rl_err, "%s", die_msg); else snprintf(rl_err, sizeof rl_err, "%s", rl_why); goto done; }
     die_jmp = &dj;
-    /* parse what the changed files hold now */
-    for (int fi = 0; fi < ld_n; fi++) { if (!isch[fi]) continue; set_fix_dir(ld_paths[fi]); rp = rl_dtxt[fi]; rend = rp + rl_dlen[fi];
-        for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
+    /* parse what the changed files hold now: only the forms in the bytes that differ from the loaded text.  A form
+     * before the first changed byte, or after the last one (shifted), has the text it had, so it makes the definition
+     * it made: it is kept as it is, as a full parse would find (same shallow hash, nothing to install). */
+    for (int fi = 0; fi < ld_n; fi++) { if (!isch[fi]) continue; set_fix_dir(ld_paths[fi]); const char *s = rl_dtxt[fi]; size_t m = rl_dlen[fi];
+        LdFile *L = &ld_file[fi]; size_t n = L->n, lim = n < m ? n : m, p = 0, q = 0;
+        while (p < lim && L->t[p] == s[p]) p++;
+        while (q < lim - p && L->t[n - 1 - q] == s[m - 1 - q]) q++;
+        int i0 = 0; while (i0 < L->nf && L->f[i0].off + L->f[i0].n <= p && L->t[L->f[i0].off + L->f[i0].n - 1] == ')') i0++;
+        int j0 = i0; while (j0 < L->nf && L->f[j0].off < n - q) j0++; /* j0..: entirely in the unchanged tail */
+        i64 dl = (i64)m - (i64)n; int nn = 0;
+        for (int k = 0; k < i0; k++) { rl_keep(L->f[k].sym, s + L->f[k].off, L->f[k].n, fi); rl_ix(fi, L->f[k].off, L->f[k].n, L->f[k].sym); }
+        size_t st0 = i0 ? L->f[i0 - 1].off + L->f[i0 - 1].n : 0; rp = s + st0; rend = s + m; int j = j0;
+        rl_base = rl_ptr = s; rl_end = s + m; rl_line = 1; rl_path = ld_paths[fi]; /* diagnostics name the file and line */
+        for (;;) { skipws(); if (rp >= rend) break; i64 pos = rp - s;
+            while (j < L->nf && (i64)L->f[j].off + dl < pos) j++;
+            if (j < L->nf && (i64)L->f[j].off + dl == pos) break; /* the rest of the file is as loaded */
+            const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0; nn++;
             const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
-            if (!strcmp(xh, "generic")) continue; /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
-            if (strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { rl_add(parse_def(x), fi, isch); continue; }
-            if (rl_npf == 256) RL_FAIL("more than 256 table, codec, migration or cached forms changed at once");
-            int m = -1; for (int k = 0; k < ld_nforms && m < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m = k;
-            if (m >= 0) { LdForm *f = &ld_forms[m]; f->seen = 1; /* unchanged: its definitions stay as they are, wherever it moved */
-                for (int i = 0; i < f->nsyms; i++) if (defs[f->syms[i]]) { if (rl_own[f->syms[i]]) RL_FAIL("%s is defined twice", sym_name[f->syms[i]]); rl_own[f->syms[i]] = fi + 1; rl_marks[rl_nmarks++] = f->syms[i]; }
-                rl_pf[rl_npf] = m; rl_pfs[rl_npf] = s0; rl_pfn[rl_npf] = sn; rl_pffi[rl_npf] = fi; rl_pfsym[rl_npf] = 0; rl_npf++; continue; }
+            if (!strcmp(xh, "generic")) { rl_ix(fi, s0 - s, sn, -1); continue; } /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
+            if (strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
+            int m2 = -1; for (int k = 0; k < ld_nforms && m2 < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m2 = k;
+            if (m2 >= 0) { rl_keep(-2 - m2, s0, sn, fi); rl_ix(fi, s0 - s, sn, -2 - m2); continue; } /* unchanged: its definitions stay as they are, wherever it moved */
             if (strcmp(xh, "table")) RL_FAIL("a (%s ...) form changed: it is loaded once, so restart pure serve", xh);
+            if (rl_npf == 256) RL_FAIL("more than 256 table, codec, migration or cached forms changed at once");
             /* a changed table: its definitions are reinstalled if the rows it stores keep their layout (validations, say) */
             tb_editing = 1; tb_pending = -1; Buf g = { 0 }; expand_form(x, &g); tb_editing = 0; Table t = tbls[tb_pending]; tb_pending = -1; /* g.p stays: defs point into it */
             Table *o = table_named(t.sym);
             if (!o) RL_FAIL("table %s is new: run pure migrate, then restart pure serve (docs/tables.md)", sym_name[t.sym]);
             if (!heq(o->layout, t.layout)) RL_FAIL("table %s changed its layout (fields, key or indexes): run pure migrate, then restart pure serve (docs/tables.md)", sym_name[t.sym]);
             if (rl_ntb == 16) RL_FAIL("more than 16 tables changed at once"); rl_tb[rl_ntb++] = t;
-            m = -1; for (int k = 0; k < ld_nforms && m < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi]) for (int i = 0; i < ld_forms[k].nsyms; i++) if (ld_forms[k].syms[i] == t.sym) { m = k; break; }
-            if (m < 0) RL_FAIL("table %s moved between files and changed in one save: restart pure serve", sym_name[t.sym]);
-            ld_forms[m].seen = 1; const char *r2 = rp, *e2 = rend; rp = g.p; rend = g.p + g.n; int a = rl_nd;
+            int mt = -1; for (int k = 0; k < ld_nforms && mt < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi]) for (int i = 0; i < ld_forms[k].nsyms; i++) if (ld_forms[k].syms[i] == t.sym) { mt = k; break; }
+            if (mt < 0) RL_FAIL("table %s moved between files and changed in one save: restart pure serve", sym_name[t.sym]);
+            ld_forms[mt].seen = 1; const char *r2 = rp, *e2 = rend; rp = g.p; rend = g.p + g.n; int a = rl_nd;
             for (;;) { skipws(); if (rp >= rend) break; SX *y = readx(); const char *yh = y->k == 2 && y->n >= 1 && y->kid[0]->k == 1 ? sym_name[y->kid[0]->sym] : "";
                 if (!strcmp(yh, "codec") || !strcmp(yh, "table")) RL_FAIL("table %s expands to a (%s ...) form, which loads once: restart pure serve", sym_name[t.sym], yh);
                 rl_add(parse_def(y), fi, isch); }
             rp = r2; rend = e2;
             int *ss = xmalloc((rl_nd - a + 1) * sizeof(int)); for (int i = a; i < rl_nd; i++) ss[i - a] = rl_ds[i]->sym;
-            rl_pf[rl_npf] = m; rl_pfs[rl_npf] = s0; rl_pfn[rl_npf] = sn; rl_pffi[rl_npf] = fi; rl_pfsym[rl_npf] = ss; rl_pfns[rl_npf] = rl_nd - a; rl_npf++;
-        } }
+            rl_pf[rl_npf] = mt; rl_pfs[rl_npf] = s0; rl_pfn[rl_npf] = sn; rl_pffi[rl_npf] = fi; rl_pfsym[rl_npf] = ss; rl_pfns[rl_npf] = rl_nd - a; rl_npf++;
+            rl_ix(fi, s0 - s, sn, -2 - mt); }
+        { size_t oe = j < L->nf ? L->f[j].off : n, ne = j < L->nf ? (size_t)(L->f[j].off + dl) : m; int lo = 0, ln = 0; /* lines the kept tail moved by */
+            for (size_t k = st0; k < oe; k++) lo += L->t[k] == '\n'; for (size_t k = st0; k < ne; k++) ln += s[k] == '\n'; rl_dln[fi] = ln - lo; rl_tail[fi] = j; }
+        for (int k = j; k < L->nf; k++) { rl_keep(L->f[k].sym, s + L->f[k].off + dl, L->f[k].n, fi); rl_ix(fi, L->f[k].off + dl, L->f[k].n, L->f[k].sym); }
+        rl_base = rl_ptr = rl_end = 0; rl_path = 0;
+        rl_parsed += nn; }
     die_jmp = 0; rp = srp; rend = srend;
     for (int k = 0; k < ld_nforms; k++) if (isch[ld_forms[k].fi] && !ld_forms[k].seen) { char h[32]; RL_FAIL("a (%s ...) form was removed: it was loaded once, so restart pure serve", rl_head(ld_forms[k].s, ld_forms[k].n, h)); }
     /* what changed: definitions whose shallow hash differs (or that are new) */
@@ -116,7 +163,8 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     for (int i = 0; i < rl_nrm; i++) { rl_rmd[i] = defs[rl_rm[i]]; rl_detach(rl_rm[i]); } attached = 0;
     err_sym = -1;
     if (nc && !put_group(rl_ds, nc)) { for (int i = 0; i < rl_nrm; i++) rl_attach(rl_rm[i], rl_rmd[i]); attached = 1;
-        if (err_sym >= 0) snprintf(rl_err, sizeof rl_err, "%s: %s", sym_name[err_sym], err); else snprintf(rl_err, sizeof rl_err, "%s", err); goto done; }
+        if (err_sym >= 0) { int f = rl_own[err_sym] ? rl_own[err_sym] : def_file[err_sym], ln = err_line; if (!ln) for (int i = 0; i < nc; i++) if (rl_ds[i]->sym == err_sym) ln = rl_ds[i]->line; if (!ln && defs[err_sym]) ln = defs[err_sym]->line;
+            if (f && ln) snprintf(rl_err, sizeof rl_err, "%s:%d: %s: %s", ld_paths[f - 1], ln, sym_name[err_sym], err); else snprintf(rl_err, sizeof rl_err, "%s: %s", sym_name[err_sym], err); } else snprintf(rl_err, sizeof rl_err, "%s", err); goto done; }
     /* compile what changed, rebuild what inlined it, point the slots at the new code */
     int nd0 = ndirty, rb0 = reinlined;
     for (int i = 0; i < nc; i++) { Def *d = rl_ds[i];
@@ -128,6 +176,10 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     (void)nd0; prod_sync(); *nrebuilt = reinlined - rb0;
     for (int i = 0; i < rl_ntb; i++) *table_named(rl_tb[i].sym) = rl_tb[i];
     for (int i = 0; i < rl_npf; i++) { LdForm *f = &ld_forms[rl_pf[i]]; f->fi = rl_pffi[i]; f->s = rl_pfs[i]; f->n = rl_pfn[i]; if (rl_pfsym[i]) { free(f->syms); f->syms = rl_pfsym[i]; f->nsyms = rl_pfns[i]; } }
+    for (int i = 0; i < ld_n; i++) if (isch[i] && rl_dln[i]) for (int k = rl_tail[i]; k < ld_file[i].nf; k++) { int y = ld_file[i].f[k].sym; /* kept forms below an edit: their lines moved */
+        if (y >= 0) { if (defs[y]) defs[y]->line += rl_dln[i]; } else if (y <= -2) { LdForm *f = &ld_forms[-2 - y]; for (int q = 0; q < f->nsyms; q++) if (defs[f->syms[q]] && !rl_chg[f->syms[q]]) defs[f->syms[q]]->line += rl_dln[i]; } }
+    for (int i = 0; i < ld_n; i++) if (isch[i]) { LdFile *L = &ld_file[i], *N = &rl_nix[i]; LdIx *f = L->f; int c = L->cap;
+        L->t = rl_dtxt[i]; L->n = rl_dlen[i]; L->f = N->f; L->nf = N->nf; L->cap = N->cap; N->f = f; N->cap = c; N->nf = 0; } /* the texts stay: definitions point into them */
     for (int i = 0; i < rl_nrm; i++) def_file[rl_rm[i]] = 0;
     for (int i = 0; i < rl_nmarks; i++) def_file[rl_marks[i]] = rl_own[rl_marks[i]];
     memo_reset(); /* a cached function's results were F's before the edit */
@@ -140,9 +192,12 @@ done:
 }
 /* look at the files (force: now; else at most every --reload-ms) and apply what changed */
 static void rl_check(int force) {
-    if (!rl_on) return; double t0 = now(); if (!force && (t0 - rl_last) * 1e3 < rl_poll) return; rl_last = t0;
-    struct stat st; int any = 0;
-    for (int i = 0; i < ld_n; i++) { if (stat(ld_paths[i], &st) || os_file_same(&st, &rl_seen[i])) continue; /* missing: mid-save, look again later */
+    if (!rl_on) return; double t0 = now(); int full = 1;
+    if (rl_wfd >= 0) { os_watch_read(rl_wfd, rl_event); full = (t0 - rl_full) >= 1.0; if (!full && !rl_ndirty) return; if (full) rl_full = t0; }
+    else { if (!force && (t0 - rl_last) * 1e3 < rl_poll) return; }
+    rl_last = t0; struct stat st; int any = 0;
+    for (int i = 0; i < ld_n; i++) { if (!full && !rl_dirty[i]) continue; if (rl_dirty && rl_dirty[i]) { rl_dirty[i] = 0; rl_ndirty--; }
+        if (stat(ld_paths[i], &st) || os_file_same(&st, &rl_seen[i])) continue; /* missing: mid-save; its next event (or the next full look) finds it */
         FILE *f = fopen(ld_paths[i], "rb"); if (!f) continue; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         char *s = xmalloc(n + 1); if (n < 0 || fread(s, 1, n, f) != (size_t)n) { fclose(f); free(s); continue; } fclose(f); s[n] = 0;
         rl_seen[i] = st; H h = hbytes(s, n); if (heq(h, rl_dfh[i])) { free(s); continue; }
@@ -155,9 +210,10 @@ static void rl_check(int force) {
     rl_tried = v; int nc = 0, nr = 0, nb = 0;
     int ok = rl_apply(&nc, &nr, &nb); double ms = (now() - t0) * 1e3; rl_last_ms = ms;
     if (ok) { for (int i = 0; i < ld_n; i++) ld_fh[i] = rl_dfh[i]; rl_live = v; memcpy(rl_hex, rl_dhex, 33); rl_bad = 0; rl_reloads++; rl_note(rl_hex, 1, "");
-        if (!dbs_w) fprintf(stderr, "pure serve: reloaded %.12s: %d definitions changed, %d removed, %d inlining callers rebuilt, in %.3f ms\n", rl_hex, nc, nr, nb, ms); }
+        if (rl_after) rl_after(nc);
+        else if (!dbs_w) fprintf(stderr, "pure serve: reloaded %.12s: %llu forms parsed, %d definitions changed, %d removed, %d inlining callers rebuilt, in %.3f ms\n", rl_hex, (unsigned long long)rl_parsed, nc, nr, nb, ms); }
     else { rl_bad = 1; rl_rejects++; rl_note(rl_dhex, 2, rl_err);
-        if (!dbs_w) fprintf(stderr, "pure serve: rejected %.12s (%s); still serving %.12s\n", rl_dhex, rl_err, rl_hex); }
+        if (!dbs_w) fprintf(stderr, "%s: rejected %.12s (%s); still %s %.12s\n", rl_who, rl_dhex, rl_err, rl_after ? "at" : "serving", rl_hex); }
 }
 /* the framer asked for version w: 1 run the message, 0 park it, -1 answer it with --trap (why) */
 static int rl_want(const char *w, size_t n, Conn *c, char *why, size_t wn) {
@@ -182,10 +238,14 @@ static void rl_park_add(Conn *c) { if (c->parked) return; c->parked = 1;
 static void rl_park_del(Conn *c) { if (!c->parked) return; c->parked = 0; for (int i = 0; i < rl_npark; i++) if (rl_park[i] == c) { rl_park[i] = rl_park[--rl_npark]; return; } }
 static void ready_add(Conn *c, int dead); static void run_conn(Conn *c);
 static void rl_turn(void) { /* once per loop turn: look at the files; parked messages try again at every look */
-    if (!rl_on) return; double t = now(); if ((t - rl_last) * 1e3 < rl_poll) return; rl_check(0);
+    if (!rl_on) return; double t = now();
+    if (rl_wfd >= 0) { H v = rl_live; rl_check(0); if (!rl_npark || (heq(v, rl_live) && (t - rl_last) * 1e3 < rl_poll)) return; rl_last = t; }
+    else { if ((t - rl_last) * 1e3 < rl_poll) return; rl_check(0); }
     if (!rl_npark) return; int n = rl_npark; Conn **p = xmalloc(n * sizeof *p); memcpy(p, rl_park, n * sizeof *p);
     for (int i = 0; i < n; i++) p[i]->parked = 0; rl_npark = 0;
     for (int i = 0; i < n; i++) { run_conn(p[i]); ready_add(p[i], 0); }
     free(p);
 }
-static int rl_wait_ms(void) { if (!rl_on) return -1; int w = rl_poll - (int)((now() - rl_last) * 1e3); return w < 0 ? 0 : w; }
+static int rl_wait_ms(void) { if (!rl_on) return -1; double t = now();
+    if (rl_wfd >= 0) { int w = 1000 - (int)((t - rl_full) * 1e3); if (rl_npark) { int p = rl_poll - (int)((t - rl_last) * 1e3); if (p < w) w = p; } return w < 0 ? 0 : w; } /* events wake the loop; parked messages still time out */
+    int w = rl_poll - (int)((t - rl_last) * 1e3); return w < 0 ? 0 : w; }

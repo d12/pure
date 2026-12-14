@@ -258,7 +258,7 @@ static int bundle_main(int argc, char **argv) { /* -1: this executable is pure i
     const char *q = p; u32 nf; memcpy(&nf, q, 4); q += 4; char **paths = xmalloc(nf * sizeof(char *)); char **texts = xmalloc(nf * sizeof(char *)); u64 *lens = xmalloc(nf * 8);
     for (u32 i = 0; i < nf; i++) { u32 k; memcpy(&k, q, 4); q += 4; paths[i] = strndup(q, k); q += k; memcpy(&lens[i], q, 8); q += 8; texts[i] = (char *)q; q += lens[i]; }
     u32 k; memcpy(&k, q, 4); q += 4; char *entry = strndup(q, k);
-    ld_paths = paths; ld_n = nf; ld_fh = xcalloc(nf, sizeof(H)); ld_st = xcalloc(nf, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, 1);
+    ld_paths = paths; ld_n = nf; ld_fh = xcalloc(nf, sizeof(H)); ld_st = xcalloc(nf, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, sizeof *def_file);
     for (u32 i = 0; i < nf; i++) { ld_fi = i; load_forms(texts[i], lens[i], paths[i]); ld_fi = -1; } /* texts stay: definitions point into them */
     load_finish(); compile_all(0, NULL);
     Def *d = defs[intern(entry, strlen(entry))]; if (!d || d->kind != D_FN) die("bundle: no function %s", entry);

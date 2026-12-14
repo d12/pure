@@ -109,6 +109,7 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "migrate.c"
 #include "memo.c"
 #include "host.c"
+#include "watch.c"
 #include "blob.c"
 #include "cli.c"
 #include "drivers.c"

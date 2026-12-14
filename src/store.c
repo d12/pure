@@ -87,7 +87,12 @@ static void set_fix_dir(const char *path) { static char b[4096]; const char *s =
 /* What pure serve --reload (src/reload.c) needs to tell what a saved file changed: the file that defined each
  * definition, and the text of each top-level form that expands (table, codec, migration, cached) with the
  * definitions it expanded to, since those forms register state outside the store and load only once. */
-static int ld_fi = -1, ld_depth; static u8 *def_file; /* file index + 1; 0: not from a file */
+static int ld_fi = -1, ld_depth; static u16 *def_file; /* file index + 1; 0: not from a file */
+/* Where each top-level form of each file sits in the text that is loaded, and what it made: a definition (its symbol),
+ * a template (-1), or an expanding form (-2 - its ld_forms index).  A reload diffs the saved text against this one and
+ * parses only the forms in the bytes that changed (src/reload.c): a form with the same text makes the same definition. */
+typedef struct { u32 off, n; int sym; } LdIx; typedef struct { const char *t; size_t n; LdIx *f; int nf, cap; } LdFile; static LdFile *ld_file;
+static void ldf_add(LdFile *L, u32 off, u32 n, int sym) { if (L->nf == L->cap) { L->cap = L->cap ? 2 * L->cap : 64; L->f = realloc(L->f, L->cap * sizeof *L->f); if (!L->f) die("oom"); } L->f[L->nf++] = (LdIx){ off, n, sym }; }
 typedef struct { int fi; const char *s; size_t n; int *syms, nsyms, seen; } LdForm; static LdForm *ld_forms; static int ld_nforms, ld_capforms;
 static void ld_note(int fi, const char *s, size_t n, const int *syms, int ns) {
     if (ld_nforms == ld_capforms) { ld_capforms = ld_capforms ? 2 * ld_capforms : 16; ld_forms = realloc(ld_forms, ld_capforms * sizeof *ld_forms); }
@@ -98,18 +103,19 @@ static void load_forms(const char *text, size_t n, const char *path) {
     const char *o_base = rl_base, *o_end = rl_end, *o_ptr = rl_ptr, *o_path = rl_path; int o_line = rl_line;
     if (path && !ld_depth) { rl_base = rl_ptr = text; rl_end = text + n; rl_line = 1; rl_path = path; } /* a table's expansion keeps its form's line (rl_fixed) */
     for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
-        if (gen_is(x)) { gen_register(x); continue; } /* a template: instances load when a form names them (src/generic.c) */
+        if (gen_is(x)) { gen_register(x); if (!ld_depth && ld_fi >= 0 && ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, -1); continue; } /* a template: instances load when a form names them (src/generic.c) */
         if (gen_pending(x, path)) { rp = s0; x = readx(); } /* instances loaded first; their reading dropped this form's tree */
         { Buf g = { 0 }; int a = nall; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
             if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
             const char *srp = rp, *srend = rend; int ofix = rl_fixed; if (!rl_fixed) rl_fixed = x->line; ld_depth++; load_forms(g.p, g.n, path); ld_depth--; rl_fixed = ofix; rp = srp; rend = srend;
-            if (!ld_depth && ld_fi >= 0) ld_note(ld_fi, s0, sn, all_syms + a, nall - a);
+            if (!ld_depth && ld_fi >= 0) { ld_note(ld_fi, s0, sn, all_syms + a, nall - a); if (ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, -2 - (ld_nforms - 1)); }
             continue; } } /* g.p stays: defs point into it */
         Def *d = parse_def(x);
         if (path && defs[d->sym]) { diag_line = d->line; die("%s is already defined%s%s (names are global across the files loaded)", sym_name[d->sym],
             def_file && def_file[d->sym] && ld_paths ? " in " : "", def_file && def_file[d->sym] && ld_paths ? ld_paths[def_file[d->sym] - 1] : ""); }
         if (!put_def(d, 0)) { diag_line = err_line; die("%s: %s", sym_name[d->sym], err); }
-        if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1; }
+        if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1;
+        if (!ld_depth && ld_fi >= 0 && ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, d->sym); }
     if (path && !ld_depth) { rl_base = o_base; rl_end = o_end; rl_ptr = o_ptr; rl_line = o_line; rl_path = o_path; }
 }
 /* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
@@ -148,10 +154,10 @@ static char *read_file(const char *path, size_t *n) {
 static H files_version(const H *fh, int n) { return hbytes(fh, (size_t)n * sizeof(H)); }
 static void hex_h(H h, char *o) { snprintf(o, 33, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
 static void load_files(char **paths, int nfiles) {
-    ld_paths = paths; ld_n = nfiles; ld_fh = xcalloc(nfiles, sizeof(H)); ld_st = xcalloc(nfiles, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, 1);
-    if (nfiles > 254) die("at most 254 files");
+    ld_paths = paths; ld_n = nfiles; ld_fh = xcalloc(nfiles, sizeof(H)); ld_st = xcalloc(nfiles, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, sizeof *def_file);
+    if (nfiles > 65534) die("at most 65534 files"); ld_file = xcalloc(nfiles, sizeof *ld_file);
     for (int i = 0; i < nfiles; i++) { size_t n; stat(paths[i], &ld_st[i]); /* before the read: a save after it shows as a later change */
-        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; load_forms(src, n, paths[i]); ld_fi = -1; }
+        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; ld_file[i].t = src; ld_file[i].n = n; load_forms(src, n, paths[i]); ld_fi = -1; }
     load_finish();
 }
 
