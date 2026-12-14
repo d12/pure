@@ -11,7 +11,7 @@ fs.mkdirSync(files);
 const orig = fs.readFileSync("examples/ui.pure", "utf8").replace('(ui.mount "/todo.wasm"', '(ui.mount-hot "/todo.wasm"');
 fs.writeFileSync(src, orig);
 const L = ["lib/bytes.pure", "lib/json.pure", "framework/http.pure", "framework/html.pure", "framework/ui.pure", "framework/view.pure", "framework/assets.pure", src];
-fs.copyFileSync("framework/ui.js", path.join(files, "ui.js")); fs.copyFileSync("src/wasm-host.js", path.join(files, "wasm-host.js"));
+fs.copyFileSync("framework/ui.js", path.join(files, "ui.js")); fs.copyFileSync("framework/ui-x.js", path.join(files, "ui-x.js")); fs.copyFileSync("src/wasm-host.js", path.join(files, "wasm-host.js"));
 const builds = [];
 const watcher = spawn("build/pure", ["wasm", ...L, "-o", path.join(files, "todo.wasm"), "--step", "todo.main", "--watch"], { stdio: ["ignore", "ignore", "pipe"] });
 watcher.stderr.on("data", d => builds.push(String(d)));

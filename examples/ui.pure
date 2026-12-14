@@ -7,7 +7,7 @@
 ;   pure wasm lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure \
 ;     framework/assets.pure examples/ui.pure -o todo.wasm --step todo.main
 ; and served, rendered first on the server by the same view, by `todo.serve` (the end of this file):
-;   pure serve FILES todo.serve --frame http.framer --trap http.trap --files ui=DIR   (DIR: todo.wasm, ui.js and wasm-host.js: framework/ui.min.js and framework/wasm-host.min.js)
+;   pure serve FILES todo.serve --frame http.framer --trap http.trap --files ui=DIR   (DIR: todo.wasm, ui.js and ui-x.js: framework/ui.min.js (host folded in) and framework/ui-x.min.js)
 ; tests/ui-browser.cjs runs that in Chromium.
 (rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes))
 (sum todo.event (ignore) (typed (text bytes)) (add) (remove (i int)) (saved (ok int)))

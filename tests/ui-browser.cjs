@@ -9,9 +9,9 @@ const fs = require("fs"), path = require("path"), os = require("os"), { execFile
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-ui-"));
 const L = "lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure examples/ui.pure".split(" ");
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "todo.wasm"), "--step", "todo.main"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js")); // as served: minified (tools/jsmin.py)
-for (const [src, min] of [["framework/ui.js", "framework/ui.min.js"], ["src/wasm-host.js", "framework/wasm-host.min.js"]]) // the minified copies are current
-  if (execFileSync("python3", ["tools/jsmin.py", src]).toString() !== fs.readFileSync(min, "utf8")) { console.log("FAIL " + min + " is stale: python3 tools/jsmin.py " + src + " > " + min); process.exit(1); }
+fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(dir, "ui-x.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js")); // as served: minified (tools/jsmin.py)
+for (const [min, ...args] of [["framework/ui.min.js", "framework/ui.js", "./wasm-host.js=src/wasm-host.js"], ["framework/ui-x.min.js", "framework/ui-x.js"], ["framework/wasm-host.min.js", "src/wasm-host.js"]]) // the minified copies are current
+  if (execFileSync("python3", ["tools/jsmin.py", ...args]).toString() !== fs.readFileSync(min, "utf8")) { console.log("FAIL " + min + " is stale: python3 tools/jsmin.py " + args.join(" ") + " > " + min); process.exit(1); }
 const port = 20000 + Math.floor(Math.random() * 20000);
 const srv = spawn("build/pure", ["serve", ...L, "todo.serve", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
 const sleep = ms => new Promise(r => setTimeout(r, ms));

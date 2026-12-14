@@ -8,7 +8,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-jot-")), files = path.jo
 fs.mkdirSync(files);
 const L = fs.readFileSync("examples/jot.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/jot.pure"]);
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(files, "jot.wasm"), "--step", "jot.main", "--gzip"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(files, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(files, "wasm-host.js"));
+fs.copyFileSync("framework/ui.min.js", path.join(files, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(files, "ui-x.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(files, "wasm-host.js"));
 const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}/`;
 const srv = spawn("build/pure", ["serve", ...L, "jot.serve", "--db", db, "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + files], { stdio: ["ignore", "ignore", "inherit"] });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
