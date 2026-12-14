@@ -1,0 +1,97 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/outbox.pure framework/assets.pure
+; Notes that save while offline, on framework/outbox.pure (docs/frontend-wasm.md, "Offline").  Adding a note always
+; works: it shows at once, waiting, and goes into the outbox, which is kept in localStorage and sent in order when the
+; page is online, with retries after failures.  The server remembers each write's key, so a note whose answer was lost
+; and is sent again is stored once.  Pending notes survive a reload.  In the browser:
+;   pure wasm FILES -o jot.wasm --step jot.main;  pure serve FILES jot.serve --db DIR --frame http.framer --trap http.trap --files ui=DIR
+; tests/jot-browser.cjs runs it in Chromium, offline and with a server whose answers are lost.
+(rec jot.model (saved (arr bytes)) (box outbox.state) (draft bytes) (refused int))
+(def jot.boot ((flags bytes)) jot.model ; flags: {"device":"...","notes":[...]} from the server's first render
+  (let ok (json.valid flags) (let at (if ok (json.field flags 0 "notes") -1)
+    (new jot.model (arr (min (max 0 (json.length flags at)) 1000) i (json.str-at flags (json.at flags at i)))
+      (outbox.new (if ok (json.get-str flags "device") "")) "" 0))))
+(sum jot.event (none) (input (v bytes)) (add) (box (e outbox.event)))
+(def jot.decode ((e ui.ev)) jot.event
+  (if (ui.is e "jot.input") (make jot.event input (. ui.ev value e)) (if (ui.is e "jot.add") (make jot.event add)
+    (make jot.event box (outbox.decode "jot" e)))))
+(rec jot.step (model jot.model) (box outbox.step))
+(def jot.with-box ((m jot.model) (s outbox.step)) jot.step ; an answered note: saved (2xx) or counted as refused
+  (let ok (and (. outbox.step done s) (and (>= (. outbox.step status s) 200) (< (. outbox.step status s) 300))) (let xs (. jot.model saved m) (let n (len xs)
+    (new jot.step (with jot.model m (box (. outbox.step state s))
+        (saved (if ok (arr (+ n 1) i (if (< i n) (get xs i "") (. outbox.item note (. outbox.step item s)))) xs))
+        (refused (+ (. jot.model refused m) (and (. outbox.step done s) (not ok)))))
+      s)))))
+(def jot.update ((m jot.model) (e jot.event)) jot.step
+  (case jot.event e
+    (none () (jot.with-box m (outbox.update (. jot.model box m) (make outbox.event none))))
+    (input (v) (new jot.step (with jot.model m (draft v)) (outbox.stay (. jot.model box m))))
+    (add () (let t (bytes.trim (. jot.model draft m)) (if (== (len t) 0) (new jot.step m (outbox.stay (. jot.model box m)))
+      (jot.with-box (with jot.model m (draft "")) (outbox.update (outbox.add (. jot.model box m) "/api/notes" t (json.f "text" (json.str t))) (make outbox.event none))))))
+    (box (b) (jot.with-box m (outbox.update (. jot.model box m) b)))))
+
+(def jot.status ((m jot.model)) bytes
+  (let b (. jot.model box m) (let n (outbox.count b) (let w (if (== n 1) "1 note" (bytes.concat (bytes.format-int n) " notes"))
+    (if (not (. outbox.state online b)) (if (== n 0) "Offline. New notes will be saved when you're back." (bytes.concat "Offline. " (bytes.concat w " will be saved when you're back.")))
+      (if (> n 0) (bytes.cat3 "Saving " w "…") "All saved."))))))
+(def jot.tree ((m jot.model)) (arr view.node)
+  (let xs (. jot.model saved m) (let ps (. outbox.state items (. jot.model box m))
+    (view.cat4
+      (view.leaf (view.text (view.n "h1") "Notes"))
+      (view.leaf (view.text (view.attr (view.id (view.n "p") "jot-status") "role" "status") (jot.status m)))
+      (view.el (view.id (view.n "ul") "jot-list")
+        (view.cat (view.flat (arr (len xs) i (view.leaf (view.text (view.key (view.n "li") (bytes.concat "s" (bytes.format-int i))) (get xs i "")))))
+          (view.flat (arr (len ps) i (let p (get ps i (zero outbox.item))
+            (view.leaf (view.text (view.attr (view.key (view.n "li") (. outbox.item key p)) "class" "pending") (bytes.concat (. outbox.item note p) " (waiting)"))))))))
+      (view.el (view.on (view.id (view.n "form") "jot-form") "jot.add")
+        (view.cat3 (view.leaf (view.text (view.attr (view.n "label") "for" "jot-draft") "New note"))
+          (view.leaf (view.value (view.attr (view.on (view.id (view.n "input") "jot-draft") "jot.input") "autocomplete" "off") (. jot.model draft m)))
+          (view.leaf (view.text (view.attr (view.n "button") "type" "submit") "Add"))))))))
+
+(rec jot.in (state jot.model) (in bytes))
+(rec jot.out (state jot.model) (out bytes))
+(def jot.main ((x jot.in)) jot.out
+  (let m (. jot.in state x) (let e (ui.event (. jot.in in x))
+    (if (ui.is e "init") (let b (jot.boot (. ui.ev value e)) (new jot.out b (ui.out (view.html (jot.tree b)) (ui.one (outbox.restore "jot")))))
+      (let s (jot.update m (jot.decode e)) (new jot.out (. jot.step model s) (ui.out (view.html (jot.tree (. jot.step model s))) (outbox.fx "jot" (. jot.model box m) (. jot.step box s)))))))))
+(def jot.next ((m jot.model) (msg bytes)) jot.model (. jot.out state (jot.main (new jot.in m msg))))
+
+(def jot.run ((msgs (arr bytes))) jot.model (for i 0 (len msgs) m (jot.boot "") (jot.next m (get msgs i ""))))
+(def jot.page ((m jot.model)) bytes (html.bytes (view.html (jot.tree m))))
+(def jot.add-msgs ((t bytes)) (arr bytes) (arr 2 i (if (== i 0) (ui.msg "jot.input" "" t) (ui.msg "jot.add" "" ""))))
+(test jot-boot-from-flags (let m (jot.boot "{\"device\":\"d7\",\"notes\":[\"one\",\"two\"]}") (and (== (len (. jot.model saved m)) 2) (bytes.eq (. outbox.state device (. jot.model box m)) "d7"))))
+(test jot-add-shows-waiting-and-posts (let m (jot.run (arr 1 i (ui.msg "jot.input" "" "milk"))) (let o (jot.main (new jot.in m (ui.msg "jot.add" "" "")))
+  (and (bytes.contains (ui.view-of (. jot.out out o)) "<li data-key=\":1\" class=\"pending\">milk (waiting)</li>")
+    (bytes.starts-with (ui.fx-of (. jot.out out o)) "[[\"fetch\",\"jot.sent\",\"POST\",\"/api/notes\",\"{\\\"key\\\":\\\":1\\\",\\\"text\\\":\\\"milk\\\"}\"")))))
+(test jot-offline-queues (let m (jot.run (arr 5 i (if (== i 0) (ui.msg "net" "0" "") (let k (- i 1) (get (jot.add-msgs (if (< k 2) "a" "b")) (% k 2) "")))))
+  (and (== (outbox.count (. jot.model box m)) 2) (bytes.contains (jot.page m) "Offline. 2 notes will be saved when you&#39;re back."))))
+(test jot-answer-saves (let m (jot.run (arr 3 i (if (< i 2) (get (jot.add-msgs "milk") i "") (ui.msg "jot.sent" "201" "{\"id\":1}"))))
+  (and (bytes.eq (get (. jot.model saved m) 0 "") "milk") (bytes.contains (jot.page m) "All saved."))))
+(test jot-accessible (bytes.eq (view.a11y (jot.tree (jot.run (jot.add-msgs "x")))) ""))
+; a note leaves the waiting list only as the server's answer to it: no other outbox event (a network change, a timer,
+; notes restored after a reload) drops one, whatever the model (the outbox's own claims cover add and the answers)
+(prove jot-box-never-loses ((m jot.model) (b outbox.event))
+  (or (>= (outbox.count (. jot.model box (. jot.step model (jot.update m (make jot.event box b))))) (outbox.count (. jot.model box m)))
+    (case outbox.event b (reply (s x) 1) (none () 0) (retry () 0) (net (u) 0) (restored (r) 0))))
+
+; ---- the server: notes "jn/" be64 id, "jn#" the last id; each write's key remembered with its answer (outbox.mark)
+(def jot.be64 (n) bytes (bytes 8 i (shr n (* 8 (- 7 i)))))
+(def jot.last ((d db)) (for i 0 8 n 0 (bor (shl n 8) (bget (db-get d "jn#" "") i 0))))
+(def jot.notes ((d db)) (arr bytes) (let n (min (jot.last d) 1000) (arr n i (db-get d (bytes.concat "jn/" (jot.be64 (+ i 1))) ""))))
+(def jot.save ((d db) (body bytes)) http.tx
+  (let key (json.get-str body "key") (let t (bytes.trim (bytes.slice (json.get-str body "text") 0 2000)) (let seen (outbox.seen d key)
+    (if (> (len seen) 0) (new http.tx d (http.json 200 seen)) ; sent again: the same answer, nothing stored twice
+      (if (or (== (len key) 0) (== (len t) 0)) (new http.tx d (http.json 422 "{\"errors\":[1]}"))
+        (let id (+ (jot.last d) 1) (let a (json.bytes (json.obj (json.f "id" (json.int id))))
+          (new http.tx (outbox.mark (db-put (db-put d (bytes.concat "jn/" (jot.be64 id)) t) "jn#" (jot.be64 id)) key a) (http.json 201 a))))))))))
+(def jot.handle ((d db) (q http.request)) http.tx
+  (case assets.hit (assets.try q "ui")
+    (hit (r) (new http.tx d r))
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (let flags (json.bytes (json.obj (json.f+ (json.f "device" (json.str (bytes.hex (bytes.slice (. http.request entropy q) 0 8)))) (json.f "notes" (json.strs (jot.notes d))))))
+        (new http.tx d (html.page 200 (ui.doc "Notes" (html.empty) "/ui.js" (ui.mount "/jot.wasm" flags (. http.request now q) (view.html (jot.tree (jot.boot flags))))))))
+      (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/api/notes")) (jot.save d (. http.request body q))
+        (new http.tx d (http.respond 404 "not found\n")))))))
+(def jot.serve ((d db) (x http.in)) http.dbout (http.send-tx (jot.handle d (http.parse x))))
+(test jot-server-stores-once (let a (jot.save (db-empty) "{\"key\":\"d:1\",\"text\":\"milk\"}") (let b (jot.save (. http.tx db a) "{\"key\":\"d:1\",\"text\":\"milk\"}")
+  (and (and (== (. http.response status (. http.tx res a)) 201) (== (. http.response status (. http.tx res b)) 200))
+    (and (== (len (jot.notes (. http.tx db b))) 1) (bytes.eq (. http.response body (. http.tx res b)) "{\"id\":1}"))))))
