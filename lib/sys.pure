@@ -8,6 +8,10 @@
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
 (rec sys.dir (path bytes) (ok int) (names (arr bytes)) (kinds (arr int))) ; one listing: names sorted bytewise, no . or ..; kind 1 = directory (symlinks are 0)
+(rec sys.stat (path bytes) (ok int) (kind int) (size int) (mtime int)) ; lstat: kind 0 file, 1 directory, 2 symlink, 3 other; mtime in ms
+(rec sys.move (from bytes) (to bytes))                       ; one rename
+(rec sys.cmd (argv (arr bytes)) (stdin bytes))               ; one process to run (argv[0] searched in PATH)
+(rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
 (rec sys.out (out bytes) (err bytes) (code int))
 (def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
