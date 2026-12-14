@@ -45,6 +45,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
 | `src/types.c` | Local type check (int, bytes, (arr T), records, sums); codegen only uses the field indices and tags it resolves. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
+| `src/wasm.c` | WebAssembly back end for browser front ends (`docs/frontend-wasm.md`): `pure wasm FILES -o OUT.wasm FN...` writes one module (no imports, MVP + bulk memory) with the same block layout and ARM64 arithmetic as natively; `pure wasm-check FILES` runs every test natively and in Wasm under node and compares results. |
 | `src/runtime.c` | Code region, code cache, slot tables. |
 | `src/pack.c` | On-disk code cache (`$PURE_CACHE`): persisted symbol ids, code pack executed in place. |
 | `src/store.c` | Definition store: atomic `put_def`, reverse deps, file loading. |
@@ -119,6 +120,7 @@ make test       # run tests in every examples/*.pure
 make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
+make wasm-check # every example's tests natively and as WebAssembly under node, results compared (needs node)
 make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
 make tls-check     # crypto/TLS/SigV4 vectors, then TLS 1.3 interop against OpenSSL (tests/tls-interop.sh)
