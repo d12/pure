@@ -164,29 +164,46 @@
 ; wire, and (cached ...) is what saves the work (docs/caching.md).
 (def http-gz-req ((ae bytes)) http.request (new http.request "GET" "/" "" (bytes.cat3 "accept-encoding: " ae "\r\n") "" 0 "" ""))
 (def http-gz-page () http.response (http.with-header (http.respond 200 (bytes 3000 i (+ 97 (% i 7)))) "content-type" "text/html; charset=utf-8"))
-(test http-compress-gzips (let r (http.compress (http-gz-req "gzip, deflate, br") (http-gz-page))
+(test http-compress-gzips (let r (http.compress (http-gz-req "gzip, deflate") (http-gz-page))
   (and (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "gzip") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding"))
     (and (< (len (. http.response body r)) 100) (bytes.eq (bytes.slice (. http.response body r) 0 3) "\x1f\x8b\x08")))))
-(test http-compress-declines (and (and (bytes.eq (. http.response body (http.compress (http-gz-req "br;q=1, gzip;q=0") (http-gz-page))) (. http.response body (http-gz-page)))
+(test http-compress-declines (and (and (bytes.eq (. http.response body (http.compress (http-gz-req "br;q=0, gzip;q=0") (http-gz-page))) (. http.response body (http-gz-page)))
     (bytes.eq (. http.response body (http.compress (http-gz-req "") (http-gz-page))) (. http.response body (http-gz-page))))
   (and (bytes.eq (. http.response body (http.compress (http-gz-req "gzip") (http.respond 200 "short"))) "short")
     (bytes.eq (http.header-in (. http.response headers (http.compress (http-gz-req "gzip") (http.with-header (http.respond 200 (bytes 3000 i 0)) "content-type" "image/png"))) "content-encoding") ""))))
+(test http-compress-brotli (let r (http.compress (http-gz-req "gzip;q=0, deflate, br, zstd") (http-gz-page))
+  (and (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "br") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding"))
+    (and (< (len (. http.response body r)) 100) (bytes.eq (. http.response body r) (brotli (. http.response body (http-gz-page)) 3))))))
+(test http-compress-retags (let p (http.fresh "" (http-gz-page)) (let e (http.etag (. http.response body (http-gz-page)))
+  (let br (http.compress (http-gz-req "br") p) (let gz (http.compress (http-gz-req "gzip") p)
+    (and (and (bytes.eq (http.header-in (. http.response headers br) "etag") (http.tagged e "-br")) (bytes.eq (http.header-in (. http.response headers gz) "etag") (http.tagged e "-gz")))
+      (and (bytes.eq (http.header-in (. http.response headers (http.compress (http-gz-req "") p)) "etag") e)
+        (let n (http.fresh (http.tagged e "-br") (http-gz-page))
+          (and (== (http.status n) 304) (bytes.eq (http.header-in (. http.response headers n) "etag") (http.tagged e "-br")))))))))))
 (test http-fresh (let r (http.text 200 "hi") (let e (http.etag "hi")
   (and (bytes.contains (http.render (http.fresh "" r) 0) e) (bytes.starts-with (http.render (http.fresh (bytes.concat "W/" e) r) 0) "HTTP/1.1 304 Not Modified\r\ncontent-type")))))
 (def http.etag ((body bytes)) bytes (http.cat3 "\"" (bytes.hex (bytes.slice (blake3 body) 0 16)) "\""))
 (def http.fresh ((inm bytes) (r http.response)) http.response
   (if (!= (. http.response status r) 200) r
-    (let e (http.etag (. http.response body r))
-      (if (bytes.contains inm e) (http.with-header (new http.response 304 (. http.response headers r) "" "") "etag" e) (http.with-header r "etag" e)))))
+    (let e (http.etag (. http.response body r)) (let m (http.held inm e)
+      (if (> (len m) 0) (http.with-header (new http.response 304 (. http.response headers r) "" "") "etag" m) (http.with-header r "etag" e))))))
+; the tag of e's representation that inm names, "" if none: e itself, or e as http.compress sent it ("-br"/"-gz"
+; inside the quotes); a 304 carries the tag the client holds
+(def http.tagged ((e bytes) (sfx bytes)) bytes (bytes.cat3 (bytes.slice e 0 (- (len e) 1)) sfx "\""))
+(def http.held ((inm bytes) (e bytes)) bytes
+  (if (bytes.contains inm e) e (let b (http.tagged e "-br") (if (bytes.contains inm b) b (let g (http.tagged e "-gz") (if (bytes.contains inm g) g ""))))))
 ; the length of a blob reference's slice (lib/blob.pure: be64 at byte 40), 0 for anything that is not a reference
 (def http.blob-len ((ref bytes)) (if (== (len ref) 48) (max 0 (for i 0 8 n 0 (bor (shl n 8) (bget ref (+ 40 i) 0)))) 0))
 ; With a blob the body is the blob's slice, which the host sends after these bytes (http.send).  A response with no body
 ; that names its own content-length (an answer to HEAD) keeps it.
 ;
-; ---- compression of a response's body at run time (gzip: the deflate and crc32 primitives, docs/compression.md)
-; (http.compress q r) gzips r's body when the request accepts gzip, the body is 1 KB or more of a compressible type,
-; and r has no content-encoding, no blob body and a status with a body.  Level 1, as dynamic pages want (89 KB of HTML:
-; 0.9 ms to 24 KB; level 6 2.9 ms to 21 KB); a page that is the same for everyone can compress at 9 once under (cached ...).
+; ---- compression of a response's body at run time: Brotli (the brotli primitive, src/brotli.c) when the request
+; accepts br, else gzip (the deflate and crc32 primitives), docs/compression.md.
+; (http.compress q r) compresses r's body when the body is 1 KB or more of a compressible type and r has no
+; content-encoding, no blob body and a status with a body.  Brotli quality 3 and gzip level 1, as dynamic pages want
+; (293 KB of HTML: br 3 is 77 KB in 4.9 ms, gzip 1 92 KB in 3.1 ms; br 5 74 KB in 11 ms; docs/compression.md); a page
+; that is the same for everyone can compress harder once under (cached ...).  An etag r carries gets "-br" or "-gz"
+; inside its quotes: the compressed body is another representation, and http.fresh accepts the tag back.
 (def http.le4 (v) bytes (bytes 4 i (band (shr v (* 8 i)) 255)))
 (def http.gzip ((s bytes) level) bytes ; one gzip member, no name, time 0: the same bytes give the same file
   (bytes.cat3 "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" (deflate s level) (bytes.concat (http.le4 (crc32 0 s)) (http.le4 (len s)))))
@@ -197,18 +214,26 @@
       (and (http.tok-end (bget ae (+ i (len tok)) 0))
         (let q (bytes.trim (bytes.slice ae (+ i (len tok)) (+ (+ i (len tok)) 8)))
           (not (or (bytes.starts-with q ";q=0,") (or (bytes.eq q ";q=0") (bytes.starts-with q ";q=0.0")))))))))
+(def http.coding ((q http.request)) ; what the request accepts: 2 br, 1 gzip, 0 neither (br first, as every browser that sends it decodes it)
+  (let ae (bytes.to-lower (http.header q "accept-encoding")) (if (http.accepts ae "br") 2 (if (http.accepts ae "gzip") 1 0))))
 (def http.compressible ((ct bytes)) ; a content type whose bytes shrink: text, JSON, JavaScript, XML, SVG, Wasm
   (let t (bytes.to-lower ct) (or (or (bytes.starts-with t "text/") (bytes.contains t "json"))
     (or (or (bytes.contains t "javascript") (bytes.contains t "xml")) (or (bytes.contains t "manifest") (bytes.starts-with t "application/wasm"))))))
-(def http.compress-at ((q http.request) (r http.response) level) http.response
+(def http.retag ((h bytes) (sfx bytes)) bytes ; the etag header's value with sfx inside its closing quote
+  (let at (while i 0 (len h) r -1 (< r 0) (if (http.name-at h i "etag") i -1))
+    (if (< at 0) h
+      (let e (let nl (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 13) i -1)) (if (< nl 0) (len h) nl))
+        (if (!= (bget h (- e 1) 0) 34) h (bytes.cat3 (bytes.slice h 0 (- e 1)) sfx (bytes.slice h (- e 1) (len h))))))))
+(def http.compress-at ((q http.request) (r http.response) level quality) http.response
   (let h (. http.response headers r) (let b (. http.response body r) (let st (http.status-code (. http.response status r))
     (if (or (or (< (len b) 1024) (> (len (. http.response blob r)) 0)) (or (or (== st 204) (== st 304)) (or (== st 206) (> (len (http.header-in h "content-encoding")) 0)))) r
-      (if (not (and (http.compressible (http.header-in h "content-type")) (http.accepts (bytes.to-lower (http.header q "accept-encoding")) "gzip"))) r
-        (let z (http.gzip b level)
-          (if (>= (len z) (len b)) r
-            (http.with-header (http.with-header (new http.response (. http.response status r) h z "") "content-encoding" "gzip")
-              "vary" (if (> (len (http.header-in h "vary")) 0) "" "accept-encoding"))))))))))
-(def http.compress ((q http.request) (r http.response)) http.response (http.compress-at q r 1))
+      (let c (if (http.compressible (http.header-in h "content-type")) (http.coding q) 0)
+        (if (== c 0) r
+          (let z (if (== c 2) (brotli b quality) (http.gzip b level))
+            (if (>= (len z) (len b)) r
+              (http.with-header (http.with-header (new http.response (. http.response status r) (http.retag h (if (== c 2) "-br" "-gz")) z "") "content-encoding" (if (== c 2) "br" "gzip"))
+                "vary" (if (> (len (http.header-in h "vary")) 0) "" "accept-encoding")))))))))))
+(def http.compress ((q http.request) (r http.response)) http.response (http.compress-at q r 1 3))
 (def http.render ((r http.response) close) bytes
   (let s (http.status-code (. http.response status r)) (let b (. http.response body r) (let bl (if (== (len (. http.response blob r)) 48) (http.blob-len (. http.response blob r)) (len b))
     (http.cat3 (http.cat3 "HTTP/1.1 " (bytes.format-int s) (http.cat3 " " (http.reason s) "\r\n"))
