@@ -25,9 +25,9 @@ static int parse_type(SX *x) {
     die("bad type: expected int, float, bytes, (arr T) or a record name"); return 0;
 }
 enum { P_ADD, P_SUB, P_MUL, P_DIV, P_MOD, P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_MIN, P_MAX,
-       P_EQ, P_NE, P_LT, P_LE, P_GT, P_GE, P_NEG, P_NOT, NPRIM };
+       P_EQ, P_NE, P_LT, P_LE, P_GT, P_GE, P_NEG, P_NOT, P_CLZ, P_CTZ, P_POPC, NPRIM };
 static const char *prim_names[NPRIM] = { "+", "-", "*", "/", "%", "band", "bor", "bxor", "shl", "shr", "min", "max",
-                                         "==", "!=", "<", "<=", ">", ">=", "neg", "not" };
+                                         "==", "!=", "<", "<=", ">", ">=", "neg", "not", "clz", "ctz", "popcount" };
 static int prim_sym[NPRIM];
 static int S_def, S_test, S_prove, S_if, S_let, S_for, S_while, S_and, S_or;
 typedef struct Node { u8 k, op; u16 n; int a; i64 v; struct Node **kid; int ty, ix, aux, line; u8 *str; int *arms; } Node; /* ty, ix (field index): set by the type check */
@@ -352,7 +352,7 @@ static Node *conv(SX *x) {
         Node *ln = mk(K_CALL, 2); ln->a = Sl; add_dep(Sl); ln->kid[0] = mk(K_LOC, 0); ln->kid[0]->a = a; ln->kid[1] = conv(x->kid[3]); f->kid[4] = ln; env_n = save;
         Node *j = mk(K_CALL, 1); j->a = Sj; add_dep(Sj); j->kid[0] = f; return j; }
     for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) {
-        int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d%s%s", prim_names[p], ar, x->n - 1, word_hint(prim_names[p]) ? ": " : "", word_hint(prim_names[p]) ? word_hint(prim_names[p]) : "");
+        int ar = (p == P_NEG || p == P_NOT || p >= P_CLZ) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d%s%s", prim_names[p], ar, x->n - 1, word_hint(prim_names[p]) ? ": " : "", word_hint(prim_names[p]) ? word_hint(prim_names[p]) : "");
         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
     }
     if (h == S_new) { /* (new R field-values...) */
