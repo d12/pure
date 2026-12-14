@@ -5,9 +5,9 @@
 # Run after changing src/smt.c, src/solver.c, src/theory.c or a lib/framework function many apps call (json, bytes,
 # http).  `make proof-budget`; exits 1 on any miss.  No CI (rapid development phase): run it by hand.
 PURE=${PURE:-build/pure}; bad=0
-row() { # FILE CLAIM-PREFIX BUDGET-S
+row() { # FILE CLAIM-PREFIX BUDGET-S [SOLVER]
   f=$1; L=$(sed -n '1s/^; load: //p' $f); c=$(mktemp -d); s=$(date +%s.%N)
-  out=$(PURE_CACHE=$c PURE_PROVE_ONLY=$2 timeout $3 $PURE prove $L $f 2>&1); r=$?; t=$(echo "$(date +%s.%N) - $s" | bc); rm -rf $c
+  out=$(PURE_SOLVER=${4:-auto} PURE_CACHE=$c PURE_PROVE_ONLY=$2 timeout $3 $PURE prove $L $f 2>&1); r=$?; t=$(echo "$(date +%s.%N) - $s" | bc); rm -rf $c
   if [ $r = 124 ]; then echo "SLOW  $2: over the ${3} s budget ($f)"; bad=1
   elif echo "$out" | grep "^$2" | grep -qv ' proved \| bounded '; then echo "FAIL  $2: $(echo "$out" | grep "^$2" | grep -v ' proved ' | head -1)"; bad=1
   else printf 'ok    %-32s %6.1f s (budget %s s)\n' $2 $t $3; fi; }
@@ -21,6 +21,8 @@ row lib/gmail.pure gmail-5xx-maybe-sent 20                 # decided by the guar
 row lib/jobs.pure jobs-lost-lease-noop 40                  # not owned fixes the branch (25-32 s, in every app with jobs)
 row framework/ui.pure bounded-ui-event-kind-has-no-tab 20  # bounded-*: no Z3 on the full attempts (20-80 s)
 row lib/math.pure math-popcount-complement 10              # unknown before the negated-bit rewrite
+# keys of one table told apart past their shared literal prefix; Z3 proved it only early in a run (own: unknown)
+row apps/crux/test.pure climb_list_climbs.save-finds 30 own
 # the Crux edit loop with proofs on: 3 edits (an error message, an equivalent rewrite, the message restored)
 f=apps/crux/test.pure; L=$(sed -n '1s/^; load: //p' $f); c=$(mktemp -d); e=$(mktemp); s=$(date +%s.%N)
 python3 - apps/crux/crux.pure $e <<'PY'
