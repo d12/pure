@@ -47,6 +47,7 @@
 #include "crypto.c"
 #include "ast.c"
 #include "types.c"
+#include "generic.c"
 #include "table.c"
 #include "codegen.c"
 #include "runtime.c"

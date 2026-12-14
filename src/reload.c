@@ -75,6 +75,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     for (int fi = 0; fi < ld_n; fi++) { if (!isch[fi]) continue; set_fix_dir(ld_paths[fi]); rp = rl_dtxt[fi]; rend = rp + rl_dlen[fi];
         for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
             const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
+            if (!strcmp(xh, "generic")) continue; /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
             if (strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { rl_add(parse_def(x), fi, isch); continue; }
             if (rl_npf == 256) RL_FAIL("more than 256 table, codec, migration or cached forms changed at once");
             int m = -1; for (int k = 0; k < ld_nforms && m < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m = k;
