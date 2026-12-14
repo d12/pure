@@ -1,0 +1,182 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure
+; Forms for front ends (docs/frontend-wasm.md, "Forms").  A form is an array of field specs (static: what each field
+; is and accepts) and a form.state in the app's model (what was typed, which fields were left, whether a submit was
+; tried or is in flight).  Validation gives error codes, not text, so an app's update decides on ints and its claims
+; never touch words; the view turns codes into messages (English by default, or the app's own translations).
+;
+;   (form.text name label) form.email form.password form.area (form.int name label lo hi) (form.box name label)
+;   (form.required s) (form.length s lo hi) (form.hint s text)        spec modifiers (lengths count code points)
+;   (form.new specs)                                                   the empty state
+;   (form.decode fid e)                                                a ui.ev from the page -> form.event
+;   (form.update fid specs st e)                                       -> form.step: the state, send (1: the app posts
+;                                                                      now; nothing invalid is ever sent), focus
+;   (form.post fid specs st url)                                       the ui.fx that posts the values as JSON; the
+;                                                                      reply comes back as event "fid.sent"
+;   (form.view fid specs st submit msgs)                               the form as view nodes: labels tied to fields,
+;                                                                      errors tied by aria-describedby and aria-invalid,
+;                                                                      the button disabled while sending
+; Errors show once a field was left or a submit was tried, never while someone types into a fresh field.  A failed
+; submit focuses the first invalid field.  The form element has novalidate: the browser's own bubbles would show other
+; words, in another place, than the app's.
+(rec form.spec (name bytes) (label bytes) (kind int) (required int) (lo int) (hi int) (hint bytes))
+(def form.kind ((name bytes) (label bytes) k) form.spec (new form.spec name label k 0 0 0 ""))
+(def form.text ((name bytes) (label bytes)) form.spec (form.kind name label 0))
+(def form.email ((name bytes) (label bytes)) form.spec (form.kind name label 1))
+(def form.int ((name bytes) (label bytes) lo hi) form.spec (with form.spec (form.kind name label 2) (lo lo) (hi hi)))
+(def form.password ((name bytes) (label bytes)) form.spec (form.kind name label 3))
+(def form.area ((name bytes) (label bytes)) form.spec (form.kind name label 4))
+(def form.box ((name bytes) (label bytes)) form.spec (form.kind name label 5)) ; a checkbox: "1" or ""; required = must be ticked
+(def form.required ((s form.spec)) form.spec (with form.spec s (required 1)))
+(def form.length ((s form.spec) lo hi) form.spec (with form.spec s (lo lo) (hi hi))) ; text: at least lo, at most hi (0: no limit)
+(def form.hint ((s form.spec) (h bytes)) form.spec (with form.spec s (hint h)))
+
+; ---- validation: 0 ok, 1 required, 2 too short, 3 too long, 4 not an email, 5 not a whole number, 6 too small, 7 too big
+(def form.chars ((s bytes)) (for i 0 (len s) n 0 (+ n (!= (band (bget s i 0) 192) 128)))) ; UTF-8 code points
+(def form.email-ok ((s bytes)) ; one @, something before it, a dot inside the part after it, no spaces or controls
+  (let at (bytes.index-of-byte s 64) (let d (bytes.slice s (+ at 1) (len s)) (let dot (bytes.index-of-byte d 46)
+    (and (and (> at 0) (== (bytes.count-byte s 64) 1))
+      (and (and (> dot 0) (!= (bget d (- (len d) 1) 46) 46))
+        (== 0 (for i 0 (len s) bad 0 (or bad (<= (bget s i 0) 32))))))))))
+(def form.error ((s form.spec) (v bytes)) ; the error code of value v
+  (let k (. form.spec kind s) (let t (bytes.trim v) (let lo (. form.spec lo s) (let hi (. form.spec hi s)
+    (if (== (len t) 0) (if (. form.spec required s) 1 0)
+      (if (== k 2) (if (not (bytes.is-int t)) 5 (let x (bytes.parse-int t) (if (< x lo) 6 (if (> x hi) 7 0))))
+        (if (== k 5) 0
+          (let n (form.chars v) (if (and (> lo 0) (< n lo)) 2 (if (and (> hi 0) (> n hi)) 3
+            (if (and (== k 1) (not (form.email-ok t))) 4 0))))))))))))
+
+(rec form.state (values (arr bytes)) (left (arr int)) (tried int) (sending int) (note int)) ; note: 0, 1 sent, 2 failed
+(def form.new ((specs (arr form.spec))) form.state (new form.state (arr (len specs) i "") (arr (len specs) i 0) 0 0 0))
+(def form.spec-at ((specs (arr form.spec)) i) form.spec (get specs i (form.text "" "")))
+(def form.value ((st form.state) i) bytes (get (. form.state values st) i ""))
+(def form.fill ((st form.state) i (v bytes)) form.state ; set a field's value (an app filling in what it loaded)
+  (let a (. form.state values st) (if (or (< i 0) (>= i (len a))) st (with form.state st (values (set a i v))))))
+(def form.err ((specs (arr form.spec)) (st form.state) i) (form.error (form.spec-at specs i) (form.value st i)))
+; over the values alone (not the whole state), so a claim sees that a step which keeps the values keeps the verdict
+(def form.bad ((specs (arr form.spec)) (vs (arr bytes))) ; the first invalid field, or -1
+  (while i 0 (len specs) r -1 (< r 0) (if (!= (form.error (form.spec-at specs i) (get vs i "")) 0) i -1)))
+; opaque to claims (a summary with post 1): a claim about steps sees one verdict per values array, not the parsers inside
+(summary form-bad-opaque form.bad ((specs (arr form.spec)) (vs (arr bytes))) r 1)
+(def form.valid ((specs (arr form.spec)) (st form.state)) (< (form.bad specs (. form.state values st)) 0))
+(def form.shown ((specs (arr form.spec)) (st form.state) i) ; the error on the page: only once the field was left or a submit tried
+  (if (or (. form.state tried st) (get (. form.state left st) i 0)) (form.err specs st i) 0))
+
+; ---- events
+(sum form.event (none) (input (i int) (v bytes)) (leave (i int)) (submit) (reply (ok int)))
+(def form.decode ((fid bytes) (e ui.ev)) form.event
+  (let k (. ui.ev kind e) (let n (len fid)
+    (if (not (and (bytes.starts-with k fid) (== (bget k n 0) 46))) (make form.event none)
+      (let w (bytes.slice k (+ n 1) (len k))
+        (if (bytes.eq w "input") (make form.event input (ui.arg e) (. ui.ev value e))
+          (if (bytes.eq w "blur") (make form.event leave (ui.arg e))
+            (if (bytes.eq w "submit") (make form.event submit)
+              (if (bytes.eq w "sent") (make form.event reply (ui.ok e)) (make form.event none))))))))))
+(rec form.step (state form.state) (send int) (focus bytes))
+(def form.stay ((st form.state)) form.step (new form.step st 0 ""))
+(def form.id ((fid bytes) (s form.spec)) bytes (bytes.cat3 fid "-" (. form.spec name s)))
+(def form.update ((fid bytes) (specs (arr form.spec)) (st form.state) (e form.event)) form.step
+  (case form.event e
+    (none () (form.stay st))
+    (input (i v) (form.stay (with form.state (form.fill st i v) (note 0))))
+    (leave (i) (let l (. form.state left st) (form.stay (if (or (< i 0) (>= i (len l))) st (with form.state st (left (set l i 1)))))))
+    (submit () (if (. form.state sending st) (form.stay st)
+      (let b (form.bad specs (. form.state values st)) (if (< b 0) (new form.step (with form.state st (tried 1) (sending 1) (note 0)) 1 "")
+        (new form.step (with form.state st (tried 1) (note 0)) 0 (bytes.concat "#" (form.id fid (form.spec-at specs b))))))))
+    (reply (ok) (form.stay (with form.state st (sending 0) (note (if ok 1 2)))))))
+(def form.reset ((st form.state)) form.state ; after a successful save: empty fields, nothing left or tried, the note kept
+  (with form.state st (values (arr (len (. form.state values st)) i "")) (left (arr (len (. form.state left st)) i 0)) (tried 0)))
+
+; ---- the request: values as a JSON object (whole numbers as numbers, boxes as booleans, the rest as strings)
+(def form.json ((specs (arr form.spec)) (st form.state)) bytes
+  (json.bytes (json.obj (for i 0 (len specs) f (json.nofields)
+    (let s (form.spec-at specs i) (let v (form.value st i) (let k (. form.spec kind s)
+      (json.f+ f (json.f (. form.spec name s)
+        (if (== k 2) (if (bytes.is-int (bytes.trim v)) (json.int (bytes.parse-int (bytes.trim v))) (json.num "")) ; null when left empty
+          (if (== k 5) (json.bool (> (len v) 0)) (json.str (if (or (== k 3) (== k 4)) v (bytes.trim v))))))))))))))
+(def form.post ((fid bytes) (specs (arr form.spec)) (st form.state) (url bytes)) ui.fx
+  (ui.post-json (bytes.concat fid ".sent") url (form.json specs st)))
+
+; ---- the view.  msgs: the message for each code 1..7 (index 0 unused); %1 and %2 become the spec's lo and hi
+(def form.en () (arr bytes)
+  (arr 8 i (if (== i 1) "Required." (if (== i 2) "Too short: at least %1 characters." (if (== i 3) "Too long: at most %2 characters."
+    (if (== i 4) "Enter an email address, like name@example.com." (if (== i 5) "Enter a whole number."
+      (if (== i 6) "Must be at least %1." (if (== i 7) "Must be at most %2." "")))))))))
+(def form.sub ((s bytes) (p bytes) (v bytes)) bytes
+  (let at (bytes.find s p) (if (< at 0) s (bytes.cat3 (bytes.slice s 0 at) v (bytes.slice s (+ at (len p)) (len s))))))
+(def form.message ((msgs (arr bytes)) (s form.spec) code) bytes
+  (form.sub (form.sub (get msgs code "") "%1" (bytes.format-int (. form.spec lo s))) "%2" (bytes.format-int (. form.spec hi s))))
+(def form.type ((k int)) bytes (if (== k 1) "email" (if (== k 3) "password" (if (== k 5) "checkbox" "text"))))
+(def form.control ((fid bytes) (s form.spec) (st form.state) i code) view.node
+  (let id (form.id fid s) (let k (. form.spec kind s) (let v (form.value st i)
+    (let hint (if (> (len (. form.spec hint s)) 0) (bytes.concat id "-hint") "") (let err (if code (bytes.concat id "-err") "")
+      (let desc (bytes.trim (bytes.cat3 hint " " err))
+        (let n (view.attr (view.on-arg (view.id (view.n (if (== k 4) "textarea" "input")) id) (bytes.concat fid ".input") (bytes.format-int i))
+                 "data-blur" (bytes.concat fid ".blur"))
+          (let n (if (== k 4) (view.text n v) (view.value (view.attr (view.attr n "name" (. form.spec name s)) "type" (form.type k)) (if (== k 5) "1" v)))
+            (let n (if (and (== k 5) (> (len v) 0)) (view.attr n "checked" "") n)
+              (let n (if (== k 2) (view.attr n "inputmode" "numeric") (if (== k 1) (view.attr n "autocomplete" "email") n))
+                (let n (if (. form.spec required s) (view.attr n "aria-required" "true") n)
+                  (let n (if code (view.attr n "aria-invalid" "true") n)
+                    (if (> (len desc) 0) (view.attr n "aria-describedby" desc) n))))))))))))))
+(def form.field ((fid bytes) (specs (arr form.spec)) (st form.state) i (msgs (arr bytes))) (arr view.node)
+  (let s (form.spec-at specs i) (let id (form.id fid s) (let code (form.shown specs st i)
+    (view.el (view.attr (view.key (view.n "div") (. form.spec name s)) "class" (if code "field invalid" "field"))
+      (view.cat4
+        (view.leaf (view.text (view.attr (view.n "label") "for" id) (. form.spec label s)))
+        (view.leaf (form.control fid s st i code))
+        (if (> (len (. form.spec hint s)) 0) (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat id "-hint")) "class" "hint") (. form.spec hint s))) (view.none))
+        (if code (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat id "-err")) "class" "error") (form.message msgs s code))) (view.none))))))))
+(def form.fields ((fid bytes) (specs (arr form.spec)) (st form.state) (msgs (arr bytes))) (arr view.node)
+  (view.flat (arr (len specs) i (form.field fid specs st i msgs))))
+(def form.button ((fid bytes) (st form.state) (label bytes)) (arr view.node) ; the submit button: disabled while sending
+  (view.leaf (view.text (view.disabled (view.attr (view.id (view.n "button") (bytes.concat fid "-submit")) "type" "submit") (. form.state sending st)) label)))
+(def form.view ((fid bytes) (specs (arr form.spec)) (st form.state) (submit bytes) (msgs (arr bytes))) (arr view.node)
+  (view.el (view.attr (view.on (view.id (view.n "form") fid) (bytes.concat fid ".submit")) "novalidate" "")
+    (view.cat (form.fields fid specs st msgs) (form.button fid st submit))))
+
+(def form.t-specs () (arr form.spec)
+  (arr 3 i (if (== i 0) (form.length (form.required (form.text "name" "Name")) 2 5) (if (== i 1) (form.required (form.email "email" "Email")) (form.int "age" "Age" 13 120)))))
+(def form.t-run ((evs (arr bytes))) form.step
+  (for i 0 (len evs) st (form.stay (form.new (form.t-specs))) (form.update "f" (form.t-specs) (. form.step state st) (form.decode "f" (ui.event (get evs i ""))))))
+(def form.t-page ((st form.state)) bytes (html.bytes (view.html (form.view "f" (form.t-specs) st "Save" (form.en)))))
+(test form-errors (let s (form.t-specs)
+  (and (and (== (form.error (form.spec-at s 0) "") 1) (== (form.error (form.spec-at s 0) "a") 2))
+    (and (and (== (form.error (form.spec-at s 0) "éééééé") 3) (== (form.error (form.spec-at s 0) "ééééé") 0))
+      (and (and (== (form.error (form.spec-at s 1) "a@b") 4) (== (form.error (form.spec-at s 1) " a@b.co ") 0))
+        (and (and (== (form.error (form.spec-at s 1) "a b@c.d") 4) (== (form.error (form.spec-at s 1) "a@b.") 4))
+          (and (and (== (form.error (form.spec-at s 2) "") 0) (== (form.error (form.spec-at s 2) "x") 5))
+            (and (== (form.error (form.spec-at s 2) "12") 6) (== (form.error (form.spec-at s 2) "40") 0)))))))))
+(test form-quiet-until-left (let st (. form.step state (form.t-run (arr 1 i (ui.msg "f.input" "0" "a")))) (let p (form.t-page st)
+  (and (not (bytes.contains p "class=\"error\"")) (not (bytes.contains p "aria-invalid"))))))
+(test form-error-after-leaving (let p (form.t-page (. form.step state (form.t-run (arr 2 i (if (== i 0) (ui.msg "f.input" "0" "a") (ui.msg "f.blur" "0" ""))))))
+  (and (bytes.contains p "aria-invalid=\"true\" aria-describedby=\"f-name-err\"")
+    (bytes.contains p "<p id=\"f-name-err\" class=\"error\">Too short: at least 2 characters.</p>"))))
+(test form-bad-submit-focuses-first (let st (form.t-run (arr 2 i (if (== i 0) (ui.msg "f.input" "0" "Ann") (ui.msg "f.submit" "" ""))))
+  (and (and (== (. form.step send st) 0) (bytes.eq (. form.step focus st) "#f-email"))
+    (bytes.contains (form.t-page (. form.step state st)) "Required."))))
+(test form-good-submit-sends-json (let st (form.t-run (arr 4 i (if (== i 0) (ui.msg "f.input" "0" " Ann ") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (if (== i 2) (ui.msg "f.input" "2" "40") (ui.msg "f.submit" "" ""))))))
+  (and (== (. form.step send st) 1)
+    (and (bytes.eq (form.json (form.t-specs) (. form.step state st)) "{\"name\":\"Ann\",\"email\":\"a@b.co\",\"age\":40}")
+      (bytes.contains (form.t-page (. form.step state st)) "<button id=\"f-submit\" disabled type=\"submit\">Save</button>")))))
+(test form-second-submit-waits (let st (form.t-run (arr 5 i (if (== i 0) (ui.msg "f.input" "0" "Ann") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (ui.msg "f.submit" "" "")))))
+  (== (. form.step send st) 0)))
+(test form-reply-unlocks (let st (form.t-run (arr 4 i (if (== i 0) (ui.msg "f.input" "0" "Ann") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (if (== i 2) (ui.msg "f.submit" "" "") (ui.msg "f.sent" "500" ""))))))
+  (and (== (. form.state sending (. form.step state st)) 0) (== (. form.state note (. form.step state st)) 2))))
+(test form-is-accessible (bytes.eq (view.a11y (form.view "f" (form.t-specs) (form.new (form.t-specs)) "Save" (form.en))) ""))
+(test form-other-forms-ignored (case form.event (form.decode "f" (ui.event "fx.submit\t\t")) (none () 1) (input (i v) 0) (leave (i) 0) (submit () 0) (reply (ok) 0)))
+
+; nothing invalid is ever sent: a step that says send has a state in which every field is valid
+(prove form-sends-only-valid ((st form.state) (e form.event))
+  (let r (form.update "f" (form.t-specs) st e) (or (not (. form.step send r)) (form.valid (form.t-specs) (. form.step state r)))))
+; while a submit is in flight, no event sends another
+(prove form-one-send-at-a-time ((st form.state) (e form.event))
+  (or (not (. form.state sending st)) (not (. form.step send (form.update "f" (form.t-specs) st e)))))
+; while sending, the button is disabled
+(prove form-sending-disables-submit ((st form.state))
+  (or (not (. form.state sending st)) (. view.node disabled (view.at (form.button "f" st "Save") "f-submit"))))
+(prove wrong-form-always-sends ((st form.state))
+  (. form.step send (form.update "f" (form.t-specs) st (make form.event submit))))
+; typing never shows an error in a field not yet left (before any submit): no red text under a half-typed address
+(prove form-quiet-while-typing ((st form.state) i (v bytes))
+  (let s2 (. form.step state (form.update "f" (form.t-specs) st (make form.event input i v)))
+    (or (or (. form.state tried st) (get (. form.state left st) i 0)) (== (form.shown (form.t-specs) s2 i) 0))))

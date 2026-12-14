@@ -1,0 +1,72 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/form.pure framework/assets.pure
+; A sign-up screen on framework/form.pure (docs/frontend-wasm.md, "Forms"): typed fields, the app's own messages, errors
+; tied to their fields, the first invalid field focused on submit, nothing invalid ever posted.  The app adds what a
+; form cannot know: a server that says the address is taken (422) and a thank-you once saved.  In the browser:
+;   pure wasm FILES -o signup.wasm --step su.main;  pure serve FILES su.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/form-browser.cjs runs it in Chromium.
+(def su.fields () (arr form.spec)
+  (arr 4 i (if (== i 0) (form.length (form.required (form.text "name" "Name")) 2 40)
+    (if (== i 1) (form.hint (form.required (form.email "email" "Email")) "We only use it to sign you in.")
+      (if (== i 2) (form.int "age" "Age (optional)" 13 120) (form.required (form.box "terms" "I accept the terms")))))))
+(rec su.model (form form.state) (done int) (taken int))
+(sum su.fx (none) (post) (focus (sel bytes)))
+(rec su.step (model su.model) (fx su.fx))
+(def su.init () su.model (new su.model (form.new (su.fields)) 0 0))
+(def su.update ((m su.model) (e form.event)) su.step
+  (let r (form.update "su" (su.fields) (. su.model form m) e) (let st (. form.step state r)
+    (let taken (case form.event e (reply (ok) 0) (input (i v) (if (== i 1) 0 (. su.model taken m))) (none () (. su.model taken m)) (leave (i) (. su.model taken m)) (submit () (. su.model taken m)))
+      (let m2 (new su.model st (or (. su.model done m) (and (== (. form.state note st) 1) (not (. form.state sending st)))) taken)
+        (new su.step m2 (if (. form.step send r) (make su.fx post) (if (> (len (. form.step focus r)) 0) (make su.fx focus (. form.step focus r)) (make su.fx none)))))))))
+; the server's 422 (the address is taken) is a reply too: form.update records it as failed; the app says why
+(def su.reply ((m su.model) (e ui.ev)) su.step
+  (let s (su.update m (make form.event reply (ui.ok e))) (if (== (ui.arg e) 422) (new su.step (with su.model (. su.step model s) (taken 1)) (make su.fx focus "#su-email")) s)))
+
+(def su.msgs () (arr bytes) (let en (form.en) (arr 8 i (if (== i 4) "That doesn't look like an email address." (get en i ""))))) ; the app's own words for code 4
+(def su.tree ((m su.model)) (arr view.node)
+  (let st (. su.model form m)
+    (if (. su.model done m) (view.leaf (view.text (view.attr (view.n "p") "role" "status") "Thanks! Check your email."))
+      (view.cat3 (view.leaf (view.text (view.n "h1") "Create your account"))
+        (form.view "su" (su.fields) st "Sign up" (su.msgs))
+        (view.leaf (view.text (view.attr (view.n "p") "role" "status")
+          (if (. su.model taken m) "That email already has an account." (if (== (. form.state note st) 2) "Could not sign up. Try again." ""))))))))
+
+(rec su.in (state su.model) (in bytes))
+(rec su.out (state su.model) (out bytes))
+(def su.wire ((m su.model) (f su.fx)) (arr ui.fx)
+  (case su.fx f (none () (ui.none)) (post () (ui.one (form.post "su" (su.fields) (. su.model form m) "/signup"))) (focus (s) (ui.one (make ui.fx focus s)))))
+(def su.go ((m su.model) (msg bytes)) su.step
+  (let e (ui.event msg) (if (ui.is e "init") (new su.step (su.init) (make su.fx none)) (if (ui.is e "su.sent") (su.reply m e) (su.update m (form.decode "su" e))))))
+(def su.main ((x su.in)) su.out
+  (let s (su.go (. su.in state x) (. su.in in x)) (let m (. su.step model s)
+    (new su.out m (ui.out (view.html (su.tree m)) (su.wire m (. su.step fx s)))))))
+
+(def su.run ((msgs (arr bytes))) su.model (for i 0 (len msgs) m (su.init) (. su.step model (su.go m (get msgs i "")))))
+(def su.page ((m su.model)) bytes (html.bytes (view.html (su.tree m))))
+(def su.filled () (arr bytes) (arr 4 i (ui.msg "su.input" (bytes.format-int i) (if (== i 0) "Ann" (if (== i 1) "ann@example.com" (if (== i 2) "" "1"))))))
+(test su-submit-empty-shows-errors (let s (su.go (su.init) (ui.msg "su.submit" "" ""))
+  (and (case su.fx (. su.step fx s) (focus (x) (bytes.eq x "#su-name")) (none () 0) (post () 0))
+    (let p (su.page (. su.step model s)) (and (bytes.contains p "<p id=\"su-name-err\" class=\"error\">Required.</p>") (bytes.contains p "<p id=\"su-terms-err\" class=\"error\">Required.</p>"))))))
+(test su-own-message (let p (su.page (su.run (arr 2 i (if (== i 0) (ui.msg "su.input" "1" "ann") (ui.msg "su.blur" "1" "ann")))))
+  (bytes.contains p "class=\"error\">That doesn&#39;t look like an email address.</p>")))
+(test su-posts-json (let m (su.run (su.filled)) (let o (su.main (new su.in m (ui.msg "su.submit" "" "")))
+  (bytes.eq (ui.fx-of (. su.out out o)) "[[\"fetch\",\"su.sent\",\"POST\",\"/signup\",\"{\\\"name\\\":\\\"Ann\\\",\\\"email\\\":\\\"ann@example.com\\\",\\\"age\\\":null,\\\"terms\\\":true}\",\"application/json\"]]"))))
+(test su-taken (let m (. su.step model (su.go (. su.step model (su.go (su.run (su.filled)) (ui.msg "su.submit" "" ""))) (ui.msg "su.sent" "422" "{}")))
+  (and (bytes.contains (su.page m) "That email already has an account.") (not (. su.model done m)))))
+(test su-thanks (let m (. su.step model (su.go (. su.step model (su.go (su.run (su.filled)) (ui.msg "su.submit" "" ""))) (ui.msg "su.sent" "201" "{}")))
+  (bytes.contains (su.page m) "Thanks!")))
+(test su-accessible (bytes.eq (view.a11y (su.tree (. su.step model (su.go (su.init) (ui.msg "su.submit" "" ""))))) ""))
+; nothing goes to the server unless every field is valid
+(prove su-posts-only-valid ((m su.model) (e form.event))
+  (let s (su.update m e) (case su.fx (. su.step fx s) (post () (form.valid (su.fields) (. su.model form (. su.step model s)))) (none () 1) (focus (x) 1))))
+
+; ---- the server: the page rendered by the first step, the module and shim as files, and a stand-in for the API
+(def su.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss ()
+      (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+        (html.page 200 (ui.doc "Sign up" (html.empty) "/ui.js" (ui.mount "/signup.wasm" "" (. http.request now q) (view.html (su.tree (su.init))))))
+        (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/signup"))
+          (http.json (if (bytes.eq (json.get-str (. http.request body q) "email") "taken@example.com") 422 201) "{}")
+          (http.respond 404 "not found\n"))))))
+(def su.serve ((x http.in)) http.out (http.send (su.handle (http.parse x))))
