@@ -201,3 +201,17 @@ Loops step into every iteration shown, with the loop variable and the accumulato
 asks for an expression), "Pure: Replay Test Under Cursor" does the same from the palette, and `launch.json`
 snippets cover expressions, tests and recorded inputs. Not yet run inside VS Code itself: checked with a
 scripted DAP client (initialize, launch, breakpoints, all step requests both ways, stack, variables, evaluate).
+
+## `pure map`: planning queries for agents
+
+`build/pure map FILES` prints one line per definition of the files named (file:line, kind, parameters, result, how many definitions use it, the header comment; a table or migration on one line with what it generates, tests as one list). `build/pure map FILES NAME...` prints a name's source, every line that uses it (file:line), what it uses, the tests and claims that reach it through calls (static, so a superset of what selection reruns after an edit) and the `PURE_TEST_ONLY=... build/pure test` / `PURE_PROVE_ONLY=... build/pure prove` commands for exactly those. `REC.FIELD` lists a field's reads and `with` writes; a record lists its `(new R ...)` sites, a sum its `case` and `make` sites; `PREFIX.` lists names by prefix; an unknown name lists names containing it. `src/map.c`; measured in `docs/language.md`.
+
+Measured (2026-12-14, fresh general-purpose agents, Opus, planning only, two tasks: `PATCH /posts/ID` with live pushes in the feed app, an Alt+I ids overlay in Pure Draw):
+
+| Run | feed: tool calls, tokens, time | Draw: tool calls, tokens, time |
+|---|---|---|
+| before (no map, no docs/language.md) | 17, 128k, 187 s | 17, 132k, 121 s |
+| after, docs only point to map | 17, 127k, 170 s; 17, 126k, 167 s | 15, 144k, 140 s; 18, 120k, 120 s |
+| after, prompt says to use map | 21, 130k, 157 s | 24, 130k, 151 s |
+
+Agents did not reach for `map` from the docs alone (they grepped and read ranges). Told to use it, they used it for reach and construction sites: the plans named the affected tests from `map` (84 of 90 feed tests), used `PURE_TEST_ONLY`/`PURE_PROVE_ONLY` and the bare file instead of `$(sed ...)` load lists, and found the single `(new xa.model ...)` site directly. Cost did not fall: both tasks hinge on reading the code that changes (the live cursor design, the positional settings line), which agents still read by line ranges. What remains costly is in strings (`map` cannot see key tables inside string literals) and in subsystem design (how live delivery works), not in finding names.

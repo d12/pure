@@ -1,0 +1,161 @@
+# Pure for agents: the one-page reference
+
+Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure`, so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
+
+## 1. Find your way before you read files
+
+Use `pure map` before you read whole files. Large apps are 90 to 130 KB of source, and `pure map` answers most planning questions in one call.
+
+```
+build/pure map FILE.pure                # index: file:line kind name (params) -> result  <-N users  ; header comment
+build/pure map FILE.pure NAME...        # NAME's source, every use (file:line + the line), what it uses,
+                                        #   the tests and claims that reach it, and the commands that run exactly those
+build/pure map FILE.pure REC.FIELD      # every read (. REC FIELD e) and every (with REC e (FIELD v)) of one field
+build/pure map FILE.pure PREFIX.        # index lines of every name starting with PREFIX. (e.g. bytes. json. post.)
+build/pure map FILE.pure WORD           # a name that does not exist lists the names containing WORD
+```
+
+- The index covers only the files you name. The files their `; load:` lines pull in are loaded but not listed.
+- Forms that expand to many definitions, such as tables and migrations, are listed on one line with the names they generate.
+- For a record, `pure map` shows its `(new R ...)` sites. `new` is positional, so adding a field means editing every one of those sites.
+- For a sum, it shows its `case` and `make` sites.
+- "Reaches" is static: it means every transitive caller. So the tests listed are every test whose result an edit could change.
+- Data inside strings is invisible to `map`, for example key names in `"ctrl+z undo|..."` tables. Use `grep -n` for those.
+
+Library names: `build/pure map lib/bytes.pure bytes.` lists the byte-string API, and `json.`, `html.` and `http.` work the same way. These calls are used most in the apps: `bytes.eq` `bytes.concat` `bytes.cat3` `bytes.format-int` `bytes.parse-int` `bytes.slice` `bytes.find` `bytes.contains` `bytes.split-nth` `bytes.split-count` `bytes.join` `bytes.starts-with` `bytes.trim`; `json.obj` `json.f` `json.f+` `json.str` `json.int` `json.bytes` `json.get-str` `json.get-int`; `html.el` `html.text` `html.attr` `html.attrs+` `html.cat` `html.join` `html.empty` `html.bytes`.
+
+## 2. Files, loading, names
+
+- **`; load:` lines.** A file's first line `; load: lib/bytes.pure framework/http.pure` names the files it needs. Every `pure` command loads them first, transitively and each once, so `build/pure test examples/app/feed.pure` is the whole command. Paths are tried from the working directory, then from each parent of the file's directory. `PURE_LOAD_LINES=0` turns this off.
+- **One flat store.** All files load into one global namespace. Defining the same name twice is an error. This includes test and claim names, so prefix them (`app-...`, `xt-...`).
+- **Library prefixes.** Library names carry a prefix: `bytes.find`, `json.obj`. A file that starts with `(module P)` may write `.x` for `P.x` (`docs/modules.md`).
+- **No imports, no dynamic dispatch.** Calls resolve statically by name.
+- **Layout.**
+  - The language: the compiler/runtime in C (`src/`) and the standard library (`lib/`).
+  - The web framework is a separate layer, written in Pure (`framework/`). Never put HTTP in `src/` (`docs/architecture.md`).
+  - Apps: `examples/app/feed.pure` (a JSON+HTML social feed), `apps/excalidraw/` (Pure Draw: a Wasm front end plus a server) and `apps/crux/`.
+
+## 3. Syntax
+
+One spelling per construct. There is no sugar: no `cond`, no variadic `+`, no string interpolation.
+
+```
+(def lang.add (a b) (+ a b))                ; bare params are int; result type defaults to int
+(def lang.greet ((name bytes) n) bytes (bytes.concat "hi " (bytes.cat3 name "#" (bytes.format-int n))))
+(def lang.seven () 7)                       ; constants are 0-param defs: (lang.seven)
+(rec lang.pt (x int) (y int) (tag bytes))   ; immutable record, fields in order
+(sum lang.shape (circle (r int)) (rect (w int) (h int)) (dot))
+(generic (T) (def lang.pair ((a T) (b T)) (arr T) (arr 2 i (if (== i 0) a b))))   ; use: (lang.pair<bytes> "x" "y")
+(test NAME expr)                            ; passes iff expr evaluates to nonzero
+(prove NAME (x (s bytes)) expr)             ; claim: expr != 0 for ALL values of the parameters
+(summary NAME f (params) r post)            ; claim about one call: (let r (f params) post) for all params
+```
+
+Types: `int` (64-bit), `float`, `bytes` (byte string), `db` (persistent ordered map), `(arr T)`, a record name, a sum name, a generic instance `list.option<int>`. A function takes at most 6 parameters; more are packed into a record automatically.
+
+| Expression | Meaning |
+|---|---|
+| `(if c t e)` `(and a b)` `(or a b)` `(not a)` | `c` is true iff it is nonzero; and/or take exactly 2 arguments |
+| `(let x v body)`, `(lets a e1 b e2 body)` | binding; `lets` is flat nested lets |
+| `(chain v x (+ v 1) (* v 10))` | each step sees the previous value as `v` |
+| `(for i lo hi acc init body)` | fold `acc` over `i` in `[lo, hi)` |
+| `(while i lo hi acc init cond body)` | the same, stopping once `cond` is 0 (tested before each step) |
+| `(arr n i body)`, `(bytes n i body)` | build `n` elements; for `bytes`, each element is the low byte of `body` |
+| `(flat n i piece)` | concatenate `n` byte pieces in one pass |
+| `(len a)` `(get a i dflt)` `(bget s i dflt)` | length; element (or `dflt` if out of range); byte as int |
+| `(set a i v)` `(bset s i v)` | a copy with one element replaced; in place inside a loop that owns the block |
+| `(new R v...)` | build a record: every field, in declaration order |
+| `(. R field e)` | read a field; the record name is required |
+| `(with R e (f v)...)` | copy of `e` with the named fields replaced |
+| `(make S variant v...)` | build a variant of sum `S` |
+| `(case S e (variant (x...) body)...)` | exactly one arm per variant; fields are bound by position |
+| `(zero T)` | 0, `""`, empty array, a record of zeros, or the first variant |
+| `"..."` | bytes literal; escapes `\\ \" \n \t \r \0 \xHH` |
+
+Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >= neg not clz ctz popcount`. Byte strings: `(bytes-same a b)` or `bytes.eq` for equality, never `==`. Database: `db-empty db-put db-del db-get db-has db-count db-next db-prev db-seek db-rank db-nth db-fold` (`docs/db.md`). Crypto, compression and blob primitives: `docs/design.md`, "The language".
+
+## 4. Semantics that bite
+
+- **Arithmetic is total and wraps.** `(/ x 0)` is 0, `(% x 0)` is x, `MIN/-1` is MIN, shift amounts are taken mod 64, and `+`/`*` wrap at 64 bits.
+- **Reads are total.** `get` and `bget` return their default when the index is out of range.
+- **No recursion,** direct or mutual, so every program terminates. Use `for`/`while` with explicit bounds.
+- **Everything is immutable.** The way to "update" is `with` or `set`.
+- **Records are positional in `new`.** Adding a field to a record means every `(new R ...)` must grow; `pure map FILE R` lists them. Prefer `(with R (zero R) ...)`, or a constructor def, when building far from the declaration.
+- **Strict operators.** `and`, `or`, `+` and `==` take exactly 2 arguments. Nest them: `(and (and a b) c)`.
+- **`==` is for ints only.** Compare bytes with `bytes.eq`.
+- **Parameters default to int.** A parameter without a type is an int. Give `bytes`, records and arrays an explicit type: `((s bytes) (p lang.pt))`.
+- **Primitives win over definitions.** A definition named after a primitive (`get`, `len`, `set`, `max`, ...) loads, but every call still goes to the primitive. Do not reuse those names.
+- **Fields starting with `_` are sealed.** Only `M.*` definitions in the record's own file may build the record or read those fields. This is how `json`, `html` and `http.response` values stay well-formed.
+- **Errors name the fix.** Load errors give `file:line` and the likely repair: a near name, the missing `case` arm, the field list of a `new` with the wrong count, the recursion that is not allowed. Read the error before you look anything up.
+
+## 5. Tables (`lib/table.pure`, `docs/tables.md`)
+
+```
+(table lang.note "N" (id int) (owner int) (text bytes) (key id) (index by-owner owner) (check text-length (len text 1 140)))
+(def lang.add-note ((d db) owner (text bytes)) db
+  (case lang.note.saved (lang.note.save d (new lang.note (lang.note.next-id d) owner text)) (ok (d2) d2) (taken (x) d) (invalid (w) d)))
+```
+
+A table generates its record `T` and these functions:
+
+| Generated | Meaning |
+|---|---|
+| `(T.get d id)`, `(T.has d id)` | read a row (the zero row if absent), presence |
+| `(T.save d r)` | insert or replace a row; returns sum `T.saved`: `ok d2`, `taken index`, and `invalid rule` (only if the table has checks). A save must be `case`d |
+| `(T.del d id)` | delete a row and its index entries |
+| `T.count`, `T.nth`, `T.before`/`T.after d id limit` | counts and pages (newest first / oldest first) |
+| `T.next-id` | 1 + the highest id ever saved |
+| `T.IX.count/.nth/.before/.after` | non-unique index `IX` |
+| `T.IX`, `T.has-IX` | unique index `IX` |
+| `T.valid` | the table's invariant over the whole database |
+| claims `T.save-has`, `T.save-checks`, `T.del-removes`, ... | proved automatically |
+
+Changing a table's fields, key or indexes changes its stored layout and needs a `(migration ...)`. Adding a check does not.
+
+## 6. Tests, claims, summaries
+
+- **Tests.** `(test NAME expr)` must be closed: no inputs, no I/O. A failing test prints the false subexpression and its operands' values.
+  - Test a handler by calling it on a literal input. Each app has helpers for this: the feed app's `call`/`world`, Pure Draw's `xt.run "MSG\nMSG"`.
+- **Claims.** `(prove NAME params expr)` must hold for every input. State an implication as `(or (not pre) post)`.
+  - The prover first tries random samples on the compiled code, so a false claim is refuted fast, with a counterexample.
+  - A claim named `wrong-*` is meant to be false; `make prove` requires it to be REFUTED. One named `bounded-*` may be proved only for blocks up to 8 bytes.
+  - `PURE_SHOW_MODEL=1` shows the model behind an `unknown` verdict.
+- **Summaries.** `(summary NAME f (params) r post)` is proved once against `f`'s body. After that, every other proof sees `f` only through its summaries. That keeps whole-app claims cheap (the feed app's `app-no-5xx` is built from handler summaries), but `f`'s effects are then hidden. So:
+  - do not give a status summary to a handler you want to prove claims about its writes for (`delete-post` has none, for that reason);
+  - if you add a handler under a router that has a summary, add the handler's summary too, or the router's summary will read its whole body.
+
+## 7. Commands (from the repository root; `make` builds `build/pure`)
+
+```
+build/pure map FILE [NAME...]                              # plan (section 1)
+PURE_TEST_ONLY=a-,b build/pure test FILE                   # run only tests named a-* or b (comma-separated prefixes)
+PURE_PROVE_ONLY=app-gate,post. build/pure prove FILE       # prove only those claims
+build/pure debug FILE '(expr)'                             # evaluate an expression with every call and binding shown
+build/pure debug FILE --test NAME                          # replay one test
+build/pure run FILE FN ARGS...                             # run a function, or a program entry (docs/programs.md)
+build/pure fmt --check FILE                                # canonical layout; --parens finds misplaced parens
+make app-feed | make app-draw                              # an app's whole suite, as CI runs it
+```
+
+- **Repeat runs are cheap.** Test results and proofs are cached by content in `.pure-cache`, so a rerun only does what an edit changed.
+- **Interactive loops** (the edit/verify half): `build/pure watch FILE` reruns the affected tests and claims on every save, and `pure session` replays edits.
+- **Entry shapes.**
+  - A server's entry takes and returns records bound by field name: `(def main ((d db) (x http.in)) http.dbout)` (`framework/http.pure`, header).
+  - A CLI program is `(def P.main ((x P.in)) P.out)` (`docs/programs.md`).
+  - A browser front end is a step function compiled by `pure wasm --step` (`docs/frontend-wasm.md`).
+
+## 8. Where to read more
+
+| Subject | File |
+|---|---|
+| Full language reference, guarantees, measurements | `docs/design.md` |
+| Tables, migrations | `docs/tables.md` |
+| Database primitives | `docs/db.md` |
+| Generics, `option`/`result` | `docs/generics.md`, `lib/list.pure` |
+| HTML, JSON, forms, sessions, CSRF | `docs/web.md` |
+| The host contract, and what goes in `framework/` vs `src/` | `docs/architecture.md` |
+| Outgoing calls (contracts) | `docs/effects.md` |
+| Jobs | `docs/jobs.md` |
+| Live updates | `docs/live.md` |
+| Front ends | `docs/frontend-wasm.md` |
+| Tooling | `docs/tooling.md` |

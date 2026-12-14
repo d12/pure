@@ -1,0 +1,79 @@
+; load: lib/bytes.pure lib/list.pure lib/table.pure
+; Every snippet in docs/language.md (the agent's one-page reference) comes from this file, so the reference is
+; checked by `make test`/`make prove` like any example.  lang.* names keep it apart from the libraries.
+
+; ---- definitions and calls
+(def lang.add (a b) (+ a b)) ; bare params are int; result type defaults to int
+(def lang.greet ((name bytes) n) bytes
+  (bytes.concat "hi " (bytes.cat3 name "#" (bytes.format-int n))))
+(def lang.seven () 7) ; a constant is a 0-param def, called (lang.seven)
+
+; ---- records and sums
+(rec lang.pt (x int) (y int) (tag bytes))
+(sum lang.shape (circle (r int)) (rect (w int) (h int)) (dot))
+(def lang.area ((s lang.shape))
+  (case lang.shape s (circle (r) (* 3 (* r r))) (rect (w h) (* w h)) (dot () 0)))
+(def lang.moved ((p lang.pt) dx) lang.pt (with lang.pt p (x (+ (. lang.pt x p) dx))))
+
+; ---- expressions
+(def lang.squares (n) (arr int) (arr n i (* i i))) ; (arr n i body): element i is body
+(def lang.sum ((a (arr int))) (for i 0 (len a) acc 0 (+ acc (get a i 0)))) ; for: fold over [0, len)
+(def lang.first-neg ((a (arr int))) (while i 0 (len a) r -1 (< r 0) (if (< (get a i 0) 0) i -1))) ; stops once r >= 0
+(def lang.upper ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 97) (<= c 122)) (- c 32) c))))
+(def lang.csv ((a (arr int))) bytes
+  (flat (len a) i
+    (if (== i 0) (bytes.format-int (get a i 0)) (bytes.concat "," (bytes.format-int (get a i 0))))))
+(def lang.poly (x) (lets a (* x x) b (* 2 x) (+ a (+ b 1))))
+(def lang.steps (x) (chain v x (+ v 1) (* v 10) (- v 3)))
+
+; ---- generics (lib/list.pure)
+(generic (T) (def lang.pair ((a T) (b T)) (arr T) (arr 2 i (if (== i 0) a b))))
+
+; ---- tables (lib/table.pure)
+(table lang.note
+  "N"
+  (id int)
+  (owner int)
+  (text bytes)
+  (key id)
+  (index by-owner owner)
+  (check text-length (len text 1 140)))
+(def lang.add-note ((d db) owner (text bytes)) db
+  (case lang.note.saved (lang.note.save d (new lang.note (lang.note.next-id d) owner text))
+    (ok (d2) d2)
+    (taken (x) d)
+    (invalid (w) d)))
+
+; ---- tests: closed expressions, pass iff nonzero
+(test lang-add (== (lang.add 2 3) 5))
+(test lang-greet (bytes.eq (lang.greet "ada" 7) "hi ada#7"))
+(test lang-area
+  (and (== (lang.area (make lang.shape rect 2 3)) 6) (== (lang.area (make lang.shape dot)) 0)))
+(test lang-with
+  (let p (lang.moved (new lang.pt 1 2 "a") 5)
+    (and (== (. lang.pt x p) 6) (bytes.eq (. lang.pt tag p) "a"))))
+(test lang-loops
+  (and (== (lang.sum (lang.squares 4)) 14) (== (lang.first-neg (lang.squares 3)) -1)))
+(test lang-bytes
+  (and (bytes.eq (lang.upper "aZ!") "AZ!") (bytes.eq (lang.csv (lang.squares 3)) "0,1,4")))
+(test lang-lets-chain (and (== (lang.poly 3) 16) (== (lang.steps 1) 17)))
+(test lang-total
+  (and (and (== (/ 7 0) 0) (== (% 7 0) 7))
+    (and (== (get (lang.squares 2) 9 -1) -1) (== (bget "a" 5 0) 0))))
+(test lang-wraps (== (+ 9223372036854775807 1) -9223372036854775808))
+(test lang-generic (bytes.eq (get (lang.pair<bytes> "x" "y") 1 "") "y"))
+(test lang-zero (and (== (. lang.pt x (zero lang.pt)) 0) (== (lang.area (zero lang.shape)) 0)))
+(test lang-table
+  (let d (lang.add-note (lang.add-note (db-empty) 7 "one") 7 "")
+    (and (== (lang.note.count d) 1) (== (lang.note.by-owner.count d 7) 1))))
+
+; ---- claims: proved for ALL inputs; wrong-* must be refuted
+(prove lang-add-commutes (a b) (== (lang.add a b) (lang.add b a)))
+(prove lang-upper-keeps-length ((s bytes)) (== (len (lang.upper s)) (len s)))
+(prove wrong-lang-add-grows (a b) (>= (lang.add a b) a)) ; false: b may be negative, and + wraps
+(summary lang-area-nonneg-rect lang.area ((s lang.shape)) r
+  (case lang.shape s
+    (circle (x) 1)
+    (rect (w h) (or (or (or (< w 0) (< h 0)) (or (> w 1000000) (> h 1000000))) (>= r 0)))
+    (dot () (== r 0))))

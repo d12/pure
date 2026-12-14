@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure fmt [--check] FILES | pure lsp | pure dap | pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] | pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] [--watch] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]] | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...] [--write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--log FILE] [--log-rate N] [--log-format FN] [--limit NAME=N/MS]... [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=form:FIELD:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--drain-ms N] [--max-conns N] [--idle-ms N] [--read-ms N] [--metrics FILE] [--pid-file FILE] [--takeover] (docs/deploy.md) | pure backup (export|verify|restore|list) ... | pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--key FILE] [--tls-ca FILE] (pure serve ... --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads]: docs/db-server.md)\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure fmt [--check] FILES | pure lsp | pure dap | pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] | pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure map FILES [NAME | PREFIX. ...] | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] [--watch] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]] | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...] [--write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--log FILE] [--log-rate N] [--log-format FN] [--limit NAME=N/MS]... [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=form:FIELD:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--drain-ms N] [--max-conns N] [--idle-ms N] [--read-ms N] [--metrics FILE] [--pid-file FILE] [--takeover] (docs/deploy.md) | pure backup (export|verify|restore|list) ... | pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--key FILE] [--tls-ca FILE] (pure serve ... --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads]: docs/db-server.md)\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 /* Why a test failed: its body is read again and walked down the path that made it 0: the first false operand of an
  * and, the branch an if took, the body of a let (kept as a prefix, so every subexpression evaluated is closed).  At the
  * first expression that is none of those, it and each operand that is not a literal are evaluated, each as a
@@ -88,6 +88,32 @@ static int sample_claim(Def *p, int n, int secs, char *cex, int cexcap, int *ran
     if (r == 1) { size_t m = b.n - i - 1; if (m >= (size_t)cexcap) m = cexcap - 1; memcpy(cex, b.p + i + 1, m); cex[m] = 0; }
     free(b.p); return r;
 }
+/* "; load: FILES" on a file's first line: those files load before it, transitively, each once (by real path), so
+ * `pure test examples/app/feed.pure` needs no hand-built file list.  A path is tried from the working directory,
+ * then from each parent of the naming file's directory (the repository root, wherever the command runs). */
+static char **ll_out, **ll_seen; static int ll_n, ll_ns;
+static char *ll_find(const char *name, const char *from) {
+    if (name[0] == '/' || access(name, R_OK) == 0) return strdup(name);
+    char dir[4096]; snprintf(dir, sizeof dir, "%s", from); char *sl = strrchr(dir, '/'); if (!sl) return 0; *sl = 0;
+    for (;;) { char c[8192]; snprintf(c, sizeof c, "%s/%s", dir, name); if (access(c, R_OK) == 0) return strdup(c);
+        char *q = strrchr(dir, '/'); if (!q || q == dir) return 0; *q = 0; }
+}
+static void ll_add(const char *path, int depth) {
+    char rp[PATH_MAX]; if (!realpath(path, rp)) die("cannot read %s", path);
+    for (int i = 0; i < ll_ns; i++) if (!strcmp(ll_seen[i], rp)) return;
+    ll_seen = realloc(ll_seen, (ll_ns + 1) * sizeof *ll_seen); ll_seen[ll_ns++] = strdup(rp);
+    FILE *f = fopen(path, "r"); char line[8192] = ""; if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
+    if (depth < 64 && !strncmp(line, "; load: ", 8)) { char *w[256]; int nw = 0;
+        for (char *t = strtok(line + 8, " \t\r\n"); t && nw < 256; t = strtok(0, " \t\r\n")) w[nw++] = t;
+        for (int i = 0; i < nw; i++) { char *q = ll_find(w[i], path);
+            if (!q) die("%s: ; load: %s not found (tried the working directory and each parent of the file's)", path, w[i]);
+            ll_add(q, depth + 1); free(q); } }
+    ll_out = realloc(ll_out, (ll_n + 1) * sizeof *ll_out); ll_out[ll_n++] = strdup(path);
+}
+static char **load_lines(char **files, int *nf) { /* PURE_LOAD_LINES=0: the files exactly as given */
+    const char *e = getenv("PURE_LOAD_LINES"); if (e && *e == '0') return files;
+    for (int i = 0; i < *nf; i++) ll_add(files[i], 0); *nf = ll_n; return ll_out;
+}
 int main(int argc, char **argv) {
 #ifdef PURE_RT
     { int r = image_main(argc, argv); if (r >= 0) return r; fprintf(stderr, "pure-rt: the runtime for programs built by pure build; it holds no program\n"); return 2; }
@@ -108,6 +134,7 @@ int main(int argc, char **argv) {
     if (!nf) usage();
     char **files = xmalloc(nf * sizeof(char *)); memcpy(files, argv + 2, nf * sizeof(char *));
     for (int i = 2 + nf; i < argc; i++) argv[i - nf + 1] = argv[i]; argc -= nf - 1;
+    char **named = files; int nnamed = nf; files = load_lines(files, &nf);
     if (!strcmp(argv[1], "session")) { if (argc < 4) usage(); int check = 1, proofs = 1, serial = 0;
         for (int i = 4; i < argc; i++) { if (!strcmp(argv[i], "--no-check")) check = 0; else if (!strcmp(argv[i], "--serial-proofs")) serial = 1; else if (!strcmp(argv[i], "--no-prove")) proofs = 0; else if (!strcmp(argv[i], "--prove-always")) proofs = 2; else usage(); }
         return session(files, nf, argv[3], check, proofs, serial); }
@@ -116,6 +143,7 @@ int main(int argc, char **argv) {
         char hx[33]; hex_h(files_version(fh, nf), hx); printf("%s\n", hx); return 0; }
     if (!strcmp(argv[1], "wasm")) for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--watch")) { wasm_watch(files, nf, argc > 4 ? argv[4] : "out.wasm"); break; } /* src/wasm.c: returns in each build's child */
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
+    if (!strcmp(argv[1], "map")) return map_main(argc, argv, named, nnamed); /* src/map.c */
     if (!strcmp(argv[1], "watch")) { int proofs = 1; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); } return watch_main(proofs); } /* src/watch.c */
     if (!strcmp(argv[1], "wasm")) return wasm_main(argc, argv); /* src/wasm.c */
     if (!strcmp(argv[1], "wasm-check")) return wasm_check();
@@ -140,10 +168,11 @@ int main(int argc, char **argv) {
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
         if (reads) tcx_open = 1; /* read sets are only known from a run */
-        for (int i = 0; i < ntests; i++) { run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); test_why(tests[i].sym); } }
-        double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
+        const char *only = getenv("PURE_TEST_ONLY"); int nrun = 0; /* names or prefixes, comma-separated: run only those tests */
+        for (int i = 0; i < ntests; i++) { if (only && !name_in_prefixes(sym_name[tests[i].sym], only)) continue; nrun++; run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); test_why(tests[i].sym); } }
+        double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) if (!only || name_in_prefixes(sym_name[tests[i].sym], only)) avg += tests[i].ntrace;
         tcx_flush();
-        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
+        printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", nrun, fail, tc * 1e3, tr * 1e3, nrun ? avg / nrun : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
         z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* name prefixes, comma-separated: prove only those claims */
