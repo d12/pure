@@ -27,9 +27,20 @@ LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 all: $(PURE)
 
-$(PURE): $(SRCS) build/aws-lc/host/libcrypto.a
+$(PURE): $(SRCS) build/aws-lc/host/libcrypto.a build/pure-rt build/pure-rt-lite
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host)
+
+# The runtime alone, for programs pure build compiles (src/cli.c, image_write): the same source with PURE_RT, so
+# main only runs an appended image, and the linker drops the reader, compiler and prover it no longer reaches.
+RT_FLAGS = -DPURE_RT -ffunction-sections -fdata-sections
+build/pure-rt: $(SRCS) build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
+# and without AWS-LC, for programs that reach no crypto primitive and no fetch (it refuses any other image)
+build/pure-rt-lite: $(SRCS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
 test: $(PURE)
@@ -61,6 +72,8 @@ check: test prove
 arm64: build/aws-lc/a64/libcrypto.a
 	@mkdir -p build
 	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
 
 # macOS (Apple silicon) from Linux: zig cc carries the Darwin headers and libSystem stubs, so this compiles
 # and links the real port (src/os.c, the MAP_JIT path) without a Mac.  It cannot run here: docs/macos.md.

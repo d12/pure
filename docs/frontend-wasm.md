@@ -66,6 +66,28 @@ Stage 5, Crux screens, has started with the gym's climbs list (`apps/crux/wasm/`
 
   The todo module was 6.9 KB gzipped before the view tree. The tree, with its accessibility attributes, costs about 1.7 KB of that. Preact's todo is 5.8 KB and React's 69.1 KB.
 
+  A second round shrank the generated code itself. Every function still means what it did, and the round is checked by `wasm-check` (0 differ on todo, zip, float, json and zl), 1,600 fuzzed tests and the five browser suites:
+  - A helper is emitted only when some function calls it, and otherwise as `unreachable`. The merge sorts and the 27 float helpers were in every module.
+  - Creating an array, bytes or a record is one helper call instead of about 40 bytes inline (clamp, the 4 GB check, the size, the length store).
+  - A record's block is allocated first and each field is stored as it is computed, without temporaries. Blocks never move, so a field that allocates only lands after its record.
+  - Outside loops, a `get`/`bget` whose default is a constant or a local calls a shared helper. Inside `for`/`while` bodies it stays inline. With the call everywhere, deflating 300 KB took 50% longer in node; with this split, the times are within noise of before.
+  - A condition is computed as an i32: `x == 0` is `eqz`, `and`/`or` stay i32, and a value is tested with `eqz; eqz` instead of a compare with 0.
+  - `local.set x` followed by `local.get x` is `local.tee x`.
+
+  | Module | Before (raw / gz) | After (raw / gz) |
+  |---|---|---|
+  | todo (`examples/ui.pure`) | 23,742 / 8,633 | 17,704 / 7,268 |
+  | sign-up (`examples/signup.pure`) | 27,829 / 10,487 | 21,665 / 9,090 |
+  | notes (`examples/screens.pure`) | 25,909 / 9,401 | 19,288 / 7,870 |
+
+  The todo module is now 0.4 KB above where it was before the view tree, so the tree's cost is mostly won back. It is still 1.5 KB above Preact's whole todo (5.8 KB), and `framework/ui.js` adds 4.0 KB gzipped as served (2.4 KB if minified). What is left is code: `bytes` (4.5 KB raw), `json` (3.4 KB, the effects' JSON and replies) and `view` (2.9 KB). Two steps would close the gap: effects sent to the shim in a flat encoding, so no JSON writer ships, and a minified shim. The time per event in Chromium is unchanged (0.22 ms over 200 events, which varies by ±0.1 ms from run to run).
+
+  Then both of those steps were taken:
+  - **Effects without JSON.** `ui.out` now sends each effect as `K:` and its K strings, each `N:` and its N bytes, after the view's `N:` markup. Length prefixes need no escaping, so a module whose app writes no JSON itself ships no JSON writer. `framework/ui.js` reads the message by bytes. `ui.fx-of` still gives tests the effects as JSON, so their expectations stay readable. Gzipped, todo went from 7,268 to 7,180 bytes, notes from 7,870 to 7,344, and sign-up from 9,090 to 9,022. The todo app builds a JSON body for its POST and reads JSON flags, so most of `json` (3.0 KB raw) stays. That cost is the app's: Preact gets `JSON` from the browser for free.
+  - **A minified shim.** `tools/jsmin.py` (in-tree, no dependencies) drops comments, indentation and needless spaces. It keeps line breaks, so semicolon insertion is unchanged, and it refuses regular-expression and template literals rather than guess. It writes `framework/ui.min.js` and `framework/wasm-host.min.js`, which are generated and never edited. The browser tests serve them, and `tests/ui-browser.cjs` fails if they are stale. Gzipped, the shim and host went from 4,944 to 3,132 bytes. esbuild, which also renames locals, gets the shim to 2,457 bytes.
+
+  So the todo page now downloads 10.3 KB gzipped: a 7.2 KB module plus a 3.1 KB shim. Preact's todo is 5.8 KB and React's 69.1 KB. The rest of the gap is code the app and framework write in Pure where a JS app uses the browser's own (JSON, number formatting, string building). A shim that offered those as effects would make the proofs depend on JavaScript, so it is not done.
+
 The Crux port is paused. The next front-end work is the framework and proofs for UIs.
 
 ## The short answer

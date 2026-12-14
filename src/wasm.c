@@ -23,26 +23,30 @@ enum { W_UNREACH = 0x00, W_BLOCK = 0x02, W_LOOP = 0x03, W_IF = 0x04, W_ELSE = 0x
 #define WT_I64 0x7E
 #define WT_I32 0x7F
 #define WT_NONE 0x40
-static Buf wb; static int w_nloc, w_ntmp; /* the function being emitted: its body and locals (i64 all) */
+static Buf wb; static int w_nloc, w_ntmp, w_inloop; /* w_inloop: inside a loop body, where speed beats size */ /* the function being emitted: its body and locals (i64 all) */
 static void wbyte(Buf *b, u8 x) { bput(b, &x, 1); }
 static void wuleb(Buf *b, u64 v) { do { u8 c = v & 0x7f; v >>= 7; if (v) c |= 0x80; wbyte(b, c); } while (v); }
 static void wsleb(Buf *b, i64 v) { for (;;) { u8 c = v & 0x7f; v >>= 7; if ((v == 0 && !(c & 0x40)) || (v == -1 && (c & 0x40))) { wbyte(b, c); return; } wbyte(b, c | 0x80); } }
 static void wo(u8 op) { wbyte(&wb, op); }
-static void wi(u8 op, u64 imm) { wo(op); wuleb(&wb, imm); }
+static u8 w_hused[64]; /* helpers a body calls: the others are emitted as `unreachable` */
+static void wi(u8 op, u64 imm) { wo(op); wuleb(&wb, imm); if (op == 0x10 && imm < 64) w_hused[imm] = 1; }
 static void wc(i64 v) { wo(W_I64C); wsleb(&wb, v); }
 static void wc32(int v) { wo(W_I32C); wsleb(&wb, v); }
 static void wmem(u8 op, int align, u32 off) { wo(op); wuleb(&wb, align); wuleb(&wb, off); } /* address (i32) already on the stack */
 static void wfc(int sub) { wo(0xFC); wuleb(&wb, sub); if (sub == 10) { wo(0); wo(0); } else wo(0); } /* memory.copy dst src n / memory.fill dst v n (i32 operands) */
 static int wtmp(void) { return w_nloc + w_ntmp++; }
-static void wget(int l) { wi(W_LGET, l); } static void wset(int l) { wi(W_LSET, l); } static void wtee(int l) { wi(W_LTEE, l); }
+/* local.set x right before local.get x is local.tee x: no branch can land between two instructions in a row */
+static size_t w_setpos, w_setend; static int w_setidx;
+static void wget(int l) { if (wb.n && wb.n == w_setend && w_setidx == l) { wb.p[w_setpos] = 0x22; w_setend = 0; return; } wi(W_LGET, l); }
+static void wset(int l) { w_setpos = wb.n; wi(W_LSET, l); w_setend = wb.n; w_setidx = l; } static void wtee(int l) { wi(W_LTEE, l); }
 static void waddr(int l) { wget(l); wo(W_WRAP); } /* a block's address as the i32 every load and store takes */
 
 /* helper functions: fixed indices before the definitions; each takes and returns i64s */
 /* The float primitives from f+ to bits->f (DB_FADD..DB_BITSF, in that order) are helpers WH_F0.. : a float is its
  * IEEE bits in the i64, reinterpreted at each operation, as natively (src/db.c). */
-enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_F0,
+enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_GET, WH_BGET, WH_NEWA, WH_NEWB, WH_REC, WH_F0,
        WH_N = WH_F0 + DB_BITSF - DB_FADD + 1 };
-static const int wh_np0[WH_F0] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1 };
+static const int wh_np0[WH_F0] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1, 3, 3, 1, 1, 1 };
 static int wh_np(int h) { int p = DB_FADD + h - WH_F0; return h < WH_F0 ? wh_np0[h] : p <= DB_FMAX || (p >= DB_FLT && p <= DB_FEQ) ? 2 : 1; }
 static int wh_of_native(int p) {
     switch (p) { case DB_SAME: return WH_SAME; case DB_ACOPY: return WH_ACOPY; case DB_BCOPY: return WH_BCOPY; case DB_SETI: return WH_SETI; case DB_BSETI: return WH_BSETI;
@@ -186,6 +190,16 @@ static void wh_body(int h) {
           wget(r); wget(t); wset(r); wset(t); /* swap the buffers */
           wget(w); wc(1); wo(W_SHL); wset(w); wi(W_BR, 0);
         wo(W_END); wo(W_END); wget(r); break; }
+    case WH_GET: case WH_BGET: /* element b of a, or c when b is outside [0, len): a get whose default is a constant or a local */
+        wget(b); waddr(a); wmem(W_LD, 3, 0); wo(W_LTU); wo(W_IF); wo(WT_I64);
+          wget(a); wget(b); if (h == WH_GET) { wc(3); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); if (h == WH_BGET) wmem(W_LD8U, 0, 8); else wmem(W_LD, 3, 8);
+        wo(W_ELSE); wget(c); wo(W_END); break;
+    case WH_NEWA: case WH_NEWB: /* a block of max(a, 0) elements, its length stored; longer than 2^32 traps */
+        wget(a); wc(0); wget(a); wc(0); wo(W_GTS); wo(W_SELECT); wset(a);
+        wget(a); wc(MAXLEN); wo(W_GTS); wo(W_IF); wo(WT_NONE); wo(W_UNREACH); wo(W_END);
+        if (h == WH_NEWB) { wget(a); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); } else { wget(a); wc(3); wo(W_SHL); wc(8); wo(W_ADD); }
+        { int p = wtmp(); w_alloc_call(); wset(p); waddr(p); wget(a); wmem(W_ST, 3, 0); wget(p); } break;
+    case WH_REC: { int p = wtmp(); wget(a); wc(3); wo(W_SHL); wc(8); wo(W_ADD); w_alloc_call(); wset(p); waddr(p); wget(a); wmem(W_ST, 3, 0); wget(p); break; } /* a record of a fields, its count stored */
     default: w_float(DB_FADD + h - WH_F0); break;
     }
 }
@@ -224,9 +238,15 @@ static i64 w_str(Node *e) { /* a literal's block in the data segment: [len][byte
 static void w_expr(Node *e);
 static void w_cond(Node *e) { /* an i32 that is nonzero when e is */
     static const u8 C[] = { W_EQ, W_NE, W_LTS, W_LES, W_GTS, W_GES };
+    if (e->k == K_PRIM && (e->op == P_EQ || e->op == P_NE) && e->kid[1]->k == K_INT && e->kid[1]->v == 0 && !e->kid[1]->op) { /* against 0: eqz */
+        w_expr(e->kid[0]); wo(W_EQZ); if (e->op == P_NE) wo(W_I32EQZ); return; }
     if (e->k == K_PRIM && e->op >= P_EQ && e->op <= P_GE) { w_expr(e->kid[0]); w_expr(e->kid[1]); wo(C[e->op - P_EQ]); return; }
     if (e->k == K_PRIM && e->op == P_NOT) { w_expr(e->kid[0]); wo(W_EQZ); return; }
-    w_expr(e); wc(0); wo(W_NE);
+    if (e->k == K_AND || e->k == K_OR) { /* an i32 throughout: no widening and no compare with 0 */
+        w_cond(e->kid[0]); wo(W_IF); wo(WT_I32);
+        if (e->k == K_AND) { w_cond(e->kid[1]); wo(W_ELSE); wc32(0); } else { wc32(1); wo(W_ELSE); w_cond(e->kid[1]); }
+        wo(W_END); return; }
+    w_expr(e); wo(W_EQZ); wo(W_I32EQZ);
 }
 static int w_uses(Node *e, int loc) { if (!e) return 0; if (e->k == K_LOC) return e->a == loc; for (int i = 0; i < e->n; i++) if (w_uses(e->kid[i], loc)) return 1; return 0; }
 static int w_is(Node *e, int loc) { return e->k == K_LOC && e->a == loc; }
@@ -302,8 +322,8 @@ static void w_expr(Node *e) {
         w_expr(e->kid[0]); wset(iv); w_expr(e->kid[1]); wset(h); w_expr(e->kid[2]); wset(acc);
         wo(W_BLOCK); wo(WT_NONE); wo(W_LOOP); wo(WT_NONE);
           wget(iv); wget(h); wo(W_GES); wi(W_BRIF, 1);
-          if (e->kid[3]) { w_cond(e->kid[3]); wo(W_I32EQZ); wi(W_BRIF, 1); }
-          w_expr(e->kid[4]); wset(acc); wget(iv); wc(1); wo(W_ADD); wset(iv); wi(W_BR, 0);
+          w_inloop++; if (e->kid[3]) { w_cond(e->kid[3]); wo(W_I32EQZ); wi(W_BRIF, 1); }
+          w_expr(e->kid[4]); w_inloop--; wset(acc); wget(iv); wc(1); wo(W_ADD); wset(iv); wi(W_BR, 0);
         wo(W_END); wo(W_END); wget(acc); return; }
     case K_CALL: {
         Def *c = defs[e->a]; int f = -1;
@@ -326,24 +346,24 @@ static void w_expr(Node *e) {
             waddr(p); waddr(src); wc32(8 + 8 * e->n); wfc(10);
             for (int i = 0; i < e->n; i++) if (t[i] >= 0) { waddr(p); wget(t[i]); wmem(W_ST, 3, 8 + 8 * i); }
             wget(p); return; }
-        for (int i = 0; i < e->n; i++) { t[i] = wtmp(); w_expr(e->kid[i]); wset(t[i]); }
-        wc(8 + 8LL * e->n); w_alloc_call(); wset(p);
-        waddr(p); wc(e->n); wmem(W_ST, 3, 0);
-        for (int i = 0; i < e->n; i++) { waddr(p); wget(t[i]); wmem(W_ST, 3, 8 + 8 * i); }
+        /* the block first, then each field stored as it is computed: a field that allocates lands after the record, which
+         * nothing depends on (blocks never move), and no temporaries are needed */
+        wc(e->n); wi(W_CALL, WH_REC); wset(p);
+        for (int i = 0; i < e->n; i++) { waddr(p); w_expr(e->kid[i]); wmem(W_ST, 3, 8 + 8 * i); }
         wget(p); return; }
     case K_FIELD: case K_LEN: w_expr(e->kid[0]); wo(W_WRAP); wmem(W_LD, 3, e->k == K_LEN ? 0 : 8 + 8 * e->ix); return;
     case K_GET: case K_BGET: { /* element i, or the default when i is outside [0, len): one unsigned compare */
-        int a = wtmp(), i = wtmp(), byte = e->k == K_BGET;
+        int byte = e->k == K_BGET; Node *d = e->kid[2];
+        if (!w_inloop && (d->k == K_INT || d->k == K_LOC || d->k == K_STR)) { /* outside loops, a default with no work to skip: the shared helper, a call instead of the check inline */
+            w_expr(e->kid[0]); w_expr(e->kid[1]); w_expr(d); wi(W_CALL, byte ? WH_BGET : WH_GET); return; }
+        int a = wtmp(), i = wtmp();
         w_expr(e->kid[0]); wset(a); w_expr(e->kid[1]); wset(i);
         wget(i); waddr(a); wmem(W_LD, 3, 0); wo(W_LTU); wo(W_IF); wo(WT_I64);
           wget(a); wget(i); if (!byte) { wc(3); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); if (byte) wmem(W_LD8U, 0, 8); else wmem(W_LD, 3, 8);
         wo(W_ELSE); w_expr(e->kid[2]); wo(W_END); return; }
     case K_ARR: case K_BYTES: { /* [len][elements]: element i = body for i in [0, max(n, 0)); longer than 2^32 traps */
         int byte = e->k == K_BYTES, n = wtmp(), p = wtmp(), iv = e->a;
-        w_expr(e->kid[0]); wset(n); wget(n); wc(0); wget(n); wc(0); wo(W_GTS); wo(W_SELECT); wset(n);
-        wget(n); wc(MAXLEN); wo(W_GTS); wo(W_IF); wo(WT_NONE); wo(W_UNREACH); wo(W_END);
-        if (byte) { wget(n); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); } else { wget(n); wc(3); wo(W_SHL); wc(8); wo(W_ADD); }
-        w_alloc_call(); wset(p); waddr(p); wget(n); wmem(W_ST, 3, 0);
+        w_expr(e->kid[0]); wi(W_CALL, byte ? WH_NEWB : WH_NEWA); wset(p); waddr(p); wmem(W_LD, 3, 0); wset(n); /* the length, clamped at 0 */
         { int lo = wtmp(); wc(0); wset(lo); w_fill(e->kid[1], iv, p, lo, n, byte, 0); }
         wget(p); return; }
     }
@@ -468,9 +488,14 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
     free(w_data.p); memset(&w_data, 0, sizeof w_data); w_database = 16; /* address 0 stays unused: (flat nil) is 0 */
     Buf code = { 0 }, m = { 0 }, s = { 0 }; int codebytes = 0;
     wuleb(&code, WH_N + n + nx);
-    for (int f = 0; f < WH_N + n + nx; f++) {
-        free(wb.p); memset(&wb, 0, sizeof wb); w_ntmp = 0;
-        if (f < WH_N) { w_nloc = wh_np(f); wh_body(f); }
+    /* the definitions first, then the helpers from the last down (a helper only calls helpers before it), so each
+     * helper's use is known when it is emitted; the bodies are then written in index order */
+    int nf = WH_N + n + nx; Buf *fns = xcalloc(nf, sizeof(Buf)); memset(w_hused, 0, sizeof w_hused); w_hused[WH_ALLOC] = w_hused[WH_RESET] = 1; /* exported */
+    if (WH_N > 64) die("wasm: too many helpers");
+    for (int g = 0; g < nf; g++) { int f = g < n + nx ? WH_N + g : WH_N - 1 - (g - n - nx);
+        free(wb.p); memset(&wb, 0, sizeof wb); w_ntmp = 0; w_setend = 0;
+        if (f < WH_N && !w_hused[f]) { w_nloc = wh_np(f); wo(W_UNREACH); }
+        else if (f < WH_N) { w_nloc = wh_np(f); wh_body(f); }
         else if (f >= WH_N + n) { int k = f - WH_N - n; w_nloc = k < w_ntypes ? 1 : k == w_ntypes ? 2 : 1;
             if (k < w_ntypes) w_copy_body(w_types[k]); else if (k == w_ntypes) w_step_body(step);
             else { int pp = wtmp(); wget(0); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); w_alloc_call(); wset(pp); waddr(pp); wget(0); wmem(W_ST, 3, 0); wget(pp); } }
@@ -479,10 +504,12 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
         wo(W_END);
         int np = f < WH_N ? wh_np(f) : f >= WH_N + n ? (f - WH_N - n == w_ntypes ? 2 : 1) : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
         Buf fn = { 0 }; if (nl) { wuleb(&fn, 1); wuleb(&fn, nl); wbyte(&fn, WT_I64); } else wuleb(&fn, 0);
-        bput(&fn, wb.p, wb.n); wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n;
-        if (f == 0) { free(w_fsz); free(w_fsym); w_fsz = xmalloc((WH_N + n + nx) * sizeof(int)); w_fsym = xmalloc((WH_N + n + nx) * sizeof(int)); w_nfsz = WH_N + n + nx; }
-        w_fsz[f] = (int)fn.n; w_fsym[f] = f >= WH_N && f < WH_N + n ? order[f - WH_N] : -1; free(fn.p);
+        bput(&fn, wb.p, wb.n); fns[f] = fn;
     }
+    free(w_fsz); free(w_fsym); w_fsz = xmalloc(nf * sizeof(int)); w_fsym = xmalloc(nf * sizeof(int)); w_nfsz = nf;
+    for (int f = 0; f < nf; f++) { Buf fn = fns[f]; wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n;
+        w_fsz[f] = (int)fn.n; w_fsym[f] = f >= WH_N && f < WH_N + n ? order[f - WH_N] : -1; free(fn.p); }
+    free(fns);
     static const u8 magic[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 }; bput(&m, magic, 8);
     for (int k = 0; k <= 6; k++) { if (!k) wuleb(&s, 7); wbyte(&s, 0x60); wuleb(&s, k); for (int i = 0; i < k; i++) wbyte(&s, WT_I64); wuleb(&s, 1); wbyte(&s, WT_I64); }
     wsec(&m, 1, &s);
