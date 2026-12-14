@@ -69,4 +69,6 @@ Sandbox (4-core Xeon), warm caches, 2026-12-14.
 
 | a src/ edit, `make` (build/pure, both runtimes) | 29.5 s (`-j4`; 3 single-core -O2 compiles of one unity unit) | 9.7 s: `-flto=auto` spreads the same -O2 back end over the cores, and the Makefile is parallel by itself. Tests (feed 5.0 vs 5.1 s) and proofs (Draw 18.4 vs 18.2 s, cold) run at the same speed |
 
+When a browser script does run, its time is mostly input pacing: headless Chromium answers each `mouse.move` at the next frame (16.6 ms; measured on a blank page too, and `--deterministic-mode`, which lifts it, stalls `requestAnimationFrame`), so a script should wait for a frame rather than sleep a fixed time after input. Pure Draw's editor script went from 12.1 s to 9.1 s that way. Dropping the extra sleep from Draw's drags exposed a real bug: a move that sent the pointer dropped the flush timer it had just started, so after a quick drag the other page kept the element where it was halfway (`xt-room-move-keeps-flush-timer`). In CI, Chromium is restored from the cache when a browser check has to run.
+
 The first run with no records costs what the whole suite costs (proofs included: minutes cold); after that a run costs what the edit touched.
