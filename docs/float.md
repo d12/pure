@@ -14,7 +14,7 @@ Pure has one floating-point type, `float`: an IEEE 754 double in a 64-bit word. 
 | `(fsin a)` `(fcos a)` `(ftan a)` `(fatan a)` `(fatan2 y x)` `(fexp a)` `(flog a)` `(fpow x y)` | elementary functions, below |
 | `(int->f n)` `(f->int a)` | `f->int` truncates toward zero, saturates at the int range, NaN is 0 |
 | `(f->bits a)` `(bits->f n)` | the IEEE bits as an int and back (hashing, storing in a db, codecs) |
-| `(f->bytes a)` `(bytes->f s default)` | Ruby's `Float#to_s` (shortest digits that read back exactly; `1.0`, `0.0001`, `1.0e+16`, `1.0e-05`, `NaN`, `Infinity`); parsing a float literal or an integer, else `default` |
+| `(f->bytes a)` `(bytes->f s default)` | Ruby's `Float#to_s` (shortest digits that read back exactly; `1.0`, `0.0001`, `1.0e+16`, `1.0e-05`, `NaN`, `Infinity`; Ryu's shortest digits (`ry_short` in `src/float.c`), with the digit-by-digit search kept for powers of two, whose rounding interval is lopsided: 59 ns per call, was 3.7 µs; equal to the search on 4M doubles); parsing a float literal or an integer, else `default` |
 | `(zero float)` | `0.0` |
 
 `pure run FILE F ARGS` takes float arguments as decimal text and prints float results as `f->bytes` does.
