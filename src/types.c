@@ -19,19 +19,26 @@ static int ty_str(char *b, int n, int t) { /* a type as source text, for error m
     int k = tkind[t]; if (k != 2) return snprintf(b, n, "%s", k == 0 ? "int" : k == 1 ? "bytes" : k == 4 ? "db" : sym_name[telem[t]]);
     int m = snprintf(b, n, "(arr "); m += ty_str(b + m, n > m ? n - m : 0, telem[t]); return m + snprintf(b + m, n > m ? n - m : 0, ")");
 }
-static int tc(Node *e) {
+static int tc_mis(const char *what, int want, int got) { /* "what: expected X, got Y" */
+    char x[128], y[128]; ty_str(x, sizeof x, want); ty_str(y, sizeof y, got);
+    snprintf(terr_buf, sizeof terr_buf, "%s: expected %s, got %s", what, x, y); terr = terr_buf; return -1; }
+static int tc_line; /* the innermost expression whose check failed: its line goes with the error */
+static int tc_go(Node *e);
+static int tc(Node *e) { int r = tc_go(e); if (r < 0 && !tc_line) tc_line = e->line; return r; }
+static int tc_go(Node *e) {
     int t = -1, a, b;
 #define SUB(i) ((a = tc(e->kid[i])) < 0 ? -1 : a)
-#define WANT(i, ty, msg) do { if (SUB(i) < 0) return -1; if (a != (ty)) { terr = msg; return -1; } } while (0)
+#define WANT(i, ty, msg) do { if (SUB(i) < 0) return -1; if (a != (ty)) return tc_mis(msg, ty, a); } while (0)
     switch (e->k) {
     case K_INT: if (e->op == 1) { Def *r = defs[e->a]; e->v = -1; for (int v = 0; v < r->nv; v++) if (r->vname[v] == e->ix) e->v = v;
             if (e->v < 0) { terr = "no such variant"; return -1; } } t = T_INT; break;
     case K_STR: t = T_BYTES; break;
     case K_LOC: t = tc_lty[e->a]; break;
-    case K_PRIM: for (int i = 0; i < e->n; i++) WANT(i, T_INT, "arithmetic and comparison take ints"); t = T_INT; break;
+    case K_PRIM: for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != T_INT) { char w[200]; snprintf(w, sizeof w, "argument %d of %s (primitives take ints%s)", i + 1, prim_names[e->op],
+                a == T_BYTES && (e->op == P_EQ || e->op == P_NE) ? "; compare bytes with (bytes-same a b) or bytes.eq" : ""); return tc_mis(w, T_INT, a); } } t = T_INT; break;
     case K_AND: case K_OR: WANT(0, T_INT, "and/or take ints"); WANT(1, T_INT, "and/or take ints"); t = T_INT; break;
     case K_IF: WANT(0, T_INT, "if condition must be an int"); if (SUB(1) < 0) return -1; b = a; if (SUB(2) < 0) return -1;
-        if (a != b) { terr = "if branches have different types"; return -1; } t = a; break;
+        if (a != b) return tc_mis("the else branch must have the then branch's type", b, a); t = a; break;
     case K_LET: if (SUB(0) < 0) return -1;
         if (e->aux) { /* a desugared case: the scrutinee is the sum, and the arms cover each variant exactly once */
             int S = telem[a]; Def *r = tkind[a] == 3 ? defs[S] : NULL; if (!r || !r->nv) { terr = "case on a value that is not a sum"; return -1; }
@@ -40,8 +47,13 @@ static int tc(Node *e) {
     case K_FOR: WANT(0, T_INT, "loop bounds must be ints"); WANT(1, T_INT, "loop bounds must be ints");
         tc_lty[e->a] = T_INT; if (SUB(2) < 0) return -1; b = a; tc_lty[(int)e->v] = b;
         if (e->kid[3]) WANT(3, T_INT, "while condition must be an int");
-        if (SUB(4) < 0) return -1; if (a != b) { terr = "loop body type differs from the accumulator's"; return -1; } t = b; break;
+        if (SUB(4) < 0) return -1; if (a != b) return tc_mis("the loop body must have the accumulator's type", b, a); t = b; break;
     case K_CALL: { Def *c = defs[e->a];
+        static int Sp[3]; if (!Sp[0]) { Sp[0] = intern("set", 3); Sp[1] = intern("set in place", 12); Sp[2] = intern("copy arr", 8); }
+        if (c->native && (c->sym == Sp[0] || c->sym == Sp[1] || c->sym == Sp[2])) { /* polymorphic over (arr T) */
+            if (SUB(0) < 0) return -1; int at = a; if (tkind[at] != 2) { terr = "set takes an (arr T); use bset for bytes"; return -1; }
+            if (e->n == 3) { WANT(1, T_INT, "set index must be an int"); WANT(2, telem[at], "set value must have the element type"); }
+            t = at; break; }
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { char x[128], y[128]; ty_str(x, sizeof x, c->pty[i]); ty_str(y, sizeof y, a);
             snprintf(terr_buf, sizeof terr_buf, "argument %d of %s: expected %s, got %s", i + 1, sym_name[c->sym], x, y); terr = terr_buf; return -1; } }
         t = c->rty; break; }
@@ -52,20 +64,20 @@ static int tc(Node *e) {
     case K_NEW: if (e->op == 1) { Def *r = defs[e->a]; if (!r->nv) { terr = "make takes a sum type; records use new"; return -1; }
             if (SUB(0) < 0) return -1; int v = (int)e->kid[0]->v;
             if (e->n - 1 != r->vnf[v]) { terr = "make: wrong number of fields for the variant"; return -1; }
-            for (int i = 1; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->vfty[v][i - 1]) { terr = "variant field type mismatch"; return -1; } }
+            for (int i = 1; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->vfty[v][i - 1]) { char w[200]; snprintf(w, sizeof w, "field %s of variant %s.%s", sym_name[r->vfname[v][i - 1]], sym_name[r->sym], sym_name[r->vname[v]]); return tc_mis(w, r->vfty[v][i - 1], a); } }
             t = rec_of(e->a); break; }
     { Def *r = defs[e->a]; if (r->nv) { terr = "new takes a record; sums use make"; return -1; }
         for (int i = 0; i < r->nf; i++) if (sym_name[r->fname[i]][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "build it");
-        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { terr = "field value type mismatch"; return -1; } }
+        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { char w[200]; snprintf(w, sizeof w, "(new %s ...): field %d (%s)", sym_name[r->sym], i + 1, sym_name[r->fname[i]]); return tc_mis(w, r->fty[i], a); } }
         t = rec_of(e->a); break; }
-    case K_FIELD: { Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { terr = "field access on a value of another type"; return -1; }
+    case K_FIELD: { Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { char w[200]; snprintf(w, sizeof w, "(. %s %s e): e", sym_name[e->a], sym_name[(int)e->v]); return tc_mis(w, rec_of(e->a), a); }
         if (e->op == 1) { e->ix = 0; t = T_INT; break; } /* the tag word */
         if (e->op == 2) { int v = -1; for (int j = 0; j < r->nv; j++) if (r->vname[j] == (int)e->v) v = j;
             if (v < 0) { terr = "no such variant"; return -1; } if (e->aux >= r->vnf[v]) { terr = "case arm binds more fields than the variant has"; return -1; }
             e->op = 2; e->ix = 1 + e->aux; e->ty = 0; t = r->vfty[v][e->aux]; break; }
         if (r->nv) { terr = "a sum's fields are read with case"; return -1; }
         e->ix = -1; for (int i = 0; i < r->nf; i++) if (r->fname[i] == (int)e->v) e->ix = i;
-        if (e->ix < 0) { terr = "no such field"; return -1; }
+        if (e->ix < 0) { int m = snprintf(terr_buf, sizeof terr_buf, "%s has no field %s; its fields:", sym_name[r->sym], sym_name[(int)e->v]); for (int i = 0; i < r->nf && m < (int)sizeof terr_buf - 64; i++) m += snprintf(terr_buf + m, sizeof terr_buf - m, " %s", sym_name[r->fname[i]]); terr = terr_buf; return -1; }
         if (sym_name[(int)e->v][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "read its sealed fields"); t = r->fty[e->ix]; break; }
     case K_ARR: case K_BYTES: WANT(0, T_INT, "length must be an int"); tc_lty[e->a] = T_INT; if (SUB(1) < 0) return -1;
         if (e->k == K_BYTES && a != T_INT) { terr = "bytes elements must be ints"; return -1; }
@@ -100,8 +112,10 @@ static int typecheck(Def *d) {
     for (int i = 0; i < d->np; i++) if (!type_ok(d->pty[i])) return 0;
     if (!type_ok(d->rty)) return 0;
     if (!d->lty) d->lty = xcalloc(d->nloc + 1, sizeof(int));
-    tc_lty = d->lty; tc_sym = d->sym; for (int i = 0; i < d->np; i++) tc_lty[i] = d->pty[i];
+    tc_lty = d->lty; tc_sym = d->sym; tc_line = 0; for (int i = 0; i < d->np; i++) tc_lty[i] = d->pty[i];
     int t = tc(d->body); if (t < 0) return 0;
-    if (t != d->rty) { terr = d->kind == D_FN ? "body type differs from the declared result type" : "tests and proofs must be ints"; return 0; }
+    if (t != d->rty) { char x[128], y[128]; ty_str(x, sizeof x, d->rty); ty_str(y, sizeof y, t);
+        snprintf(terr_buf, sizeof terr_buf, d->kind == D_FN ? "the body is %s but the declared result type is %s%s" : "a test or claim must be an int, not %s%s", y, d->kind == D_FN ? x : "",
+            d->kind == D_FN && d->rty == T_INT ? " (a result type left out defaults to int)" : ""); terr = terr_buf; return 0; }
     return 1;
 }

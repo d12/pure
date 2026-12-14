@@ -1,0 +1,62 @@
+; load: lib/bytes.pure
+; Pure standard library: arrays of any element type, with generics (docs/generics.md).  Load it beside a program:
+;   pure test lib/bytes.pure lib/list.pure my.pure
+; Each function is a template; name an instance by its element type: (list.reverse<bytes> a), (list.concat<[int]> a b),
+; (list.pick<user> rows ix).  Every function is total: out-of-range indices are clamped, missing elements are (zero T).
+; Building is O(n) per output array, except flatten and where (prefix sums and a binary search per element).
+
+(generic (T) (def list.reverse ((a (arr T))) (arr T) (arr (len a) i (get a (- (- (len a) 1) i) (zero T)))))
+(generic (T) (def list.slice ((a (arr T)) from to) (arr T) ; elements [from, to), both clamped to [0, len a]
+  (let lo (max 0 (min from (len a))) (let hi (max lo (min to (len a))) (arr (- hi lo) i (get a (+ lo i) (zero T)))))))
+(generic (T) (def list.take ((a (arr T)) n) (arr T) (list.slice<T> a 0 n)))
+(generic (T) (def list.drop ((a (arr T)) n) (arr T) (list.slice<T> a n (len a))))
+(generic (T) (def list.concat ((a (arr T)) (b (arr T))) (arr T)
+  (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i (zero T)) (get b (- i (len a)) (zero T))))))
+(generic (T) (def list.push ((a (arr T)) (x T)) (arr T) (arr (+ (len a) 1) i (get a i x))))
+(generic (T) (def list.set ((a (arr T)) i (x T)) (arr T) (arr (len a) j (if (== j i) x (get a j (zero T)))))) ; unchanged if i is out of range
+(generic (T) (def list.insert ((a (arr T)) i (x T)) (arr T) ; x at index i (clamped), the rest after it
+  (let k (max 0 (min i (len a))) (arr (+ (len a) 1) j (if (< j k) (get a j (zero T)) (if (== j k) x (get a (- j 1) (zero T))))))))
+(generic (T) (def list.remove ((a (arr T)) i) (arr T) ; without element i; unchanged if i is out of range
+  (if (or (< i 0) (>= i (len a))) a (arr (- (len a) 1) j (get a (if (< j i) j (+ j 1)) (zero T))))))
+(generic (T) (def list.repeat ((x T) n) (arr T) (arr n i x)))
+(generic (T) (def list.first ((a (arr T)) (d T)) T (get a 0 d)))
+(generic (T) (def list.last ((a (arr T)) (d T)) T (get a (- (len a) 1) d)))
+(generic (T) (def list.pick ((a (arr T)) (ix (arr int))) (arr T) (arr (len ix) k (get a (get ix k 0) (zero T))))) ; a[ix[0]], a[ix[1]], ...: apply a sort order
+(generic (T) (def list.where ((a (arr T)) (keep (arr int))) (arr T) ; the elements whose keep entry is nonzero, in order, O(n)
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
+    (for i 0 n o (arr (get pre (- n 1) 0) j (zero T)) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (get a i (zero T))) o))))))
+(generic (T) (def list.flatten ((a (arr (arr T)))) (arr T) ; all pieces in order
+  (let n (len a) (let pre (bytes.scan-sum (arr n i (len (get a i (zero (arr T)))))) (let st (bytes.lg (+ n 1))
+    (arr (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (get (get a i (zero (arr T))) (- k (get pre (- i 1) 0)) (zero T)))))))))
+(generic (T) (def list.chunks ((a (arr T)) n) (arr (arr T)) ; pieces of n (the last may be shorter); n < 1 counts as 1
+  (let m (max n 1) (arr (/ (+ (len a) (- m 1)) m) k (list.slice<T> a (* k m) (+ (* k m) m))))))
+
+; Optional values and results as sums.  (zero option<T>) is none, (zero result<T,E>) is (ok (zero T)).
+(generic (T) (sum option (none) (some (v T))))
+(generic (T E) (sum result (ok (v T)) (err (e E))))
+(generic (T) (def option.get ((o option<T>) (d T)) T (case option<T> o (none () d) (some (v) v))))
+(generic (T) (def option.is-some ((o option<T>)) (case option<T> o (none () 0) (some (v) 1))))
+(generic (T) (def list.at ((a (arr T)) i) option<T> (if (and (>= i 0) (< i (len a))) (make option<T> some (get a i (zero T))) (make option<T> none))))
+(generic (T E) (def result.get ((r result<T,E>) (d T)) T (case result<T,E> r (ok (v) v) (err (e) d))))
+
+; tests
+(def list.abc () (arr bytes) (arr 3 i (if (== i 0) "a" (if (== i 1) "b" "c"))))
+(test list-reverse (and (bytes-same (bytes.join (list.reverse<bytes> (list.abc))) "cba") (== (len (list.reverse<int> (arr 0 i 0))) 0)))
+(test list-slice (and (bytes-same (bytes.join (list.slice<bytes> (list.abc) 1 9)) "bc") (== (len (list.slice<bytes> (list.abc) 2 1)) 0)))
+(test list-take-drop (and (bytes-same (bytes.join (list.take<bytes> (list.abc) 2)) "ab") (bytes-same (bytes.join (list.drop<bytes> (list.abc) 2)) "c")))
+(test list-concat-push (bytes-same (bytes.join (list.push<bytes> (list.concat<bytes> (list.abc) (list.abc)) "d")) "abcabcd"))
+(test list-set-insert-remove (and (bytes-same (bytes.join (list.set<bytes> (list.abc) 1 "X")) "aXc")
+  (and (bytes-same (bytes.join (list.insert<bytes> (list.abc) 1 "X")) "aXbc") (and (bytes-same (bytes.join (list.insert<bytes> (list.abc) 9 "X")) "abcX")
+    (and (bytes-same (bytes.join (list.remove<bytes> (list.abc) 0)) "bc") (bytes-same (bytes.join (list.remove<bytes> (list.abc) 5)) "abc"))))))
+(test list-pick-where (and (bytes-same (bytes.join (list.pick<bytes> (list.abc) (arr 3 i (- 2 i)))) "cba")
+  (bytes-same (bytes.join (list.where<bytes> (list.abc) (arr 3 i (!= i 1)))) "ac")))
+(test list-flatten-chunks (let c (list.chunks<bytes> (list.concat<bytes> (list.abc) (list.abc)) 4)
+  (and (== (len c) 2) (and (== (len (get c 1 (arr 0 i ""))) 2) (bytes-same (bytes.join (list.flatten<bytes> c)) "abcabc")))))
+(test list-nested (== (len (list.flatten<[int]> (arr 2 i (arr 2 j (arr j k k))))) 4))
+(test list-option (and (bytes-same (option.get<bytes> (list.at<bytes> (list.abc) 2) "-") "c")
+  (and (bytes-same (option.get<bytes> (list.at<bytes> (list.abc) 3) "-") "-") (not (option.is-some<int> (zero option<int>))))))
+(test list-result (== (result.get<int,bytes> (make result<int,bytes> err "boom") 7) 7))
+(prove list-reverse-twice ((a (arr int)) i) (== (get (list.reverse<int> (list.reverse<int> a)) i 0) (get a i 0)))
+(prove list-concat-len ((a (arr int)) (b (arr int))) (== (len (list.concat<int> a b)) (+ (len a) (len b))))
+(prove list-insert-at ((a (arr int)) i x) (or (or (< i 0) (> i (len a))) (== (get (list.insert<int> a i x) i 0) x)))
+(prove list-remove-len ((a (arr int)) i) (== (len (list.remove<int> a i)) (if (or (< i 0) (>= i (len a))) (len a) (- (len a) 1))))

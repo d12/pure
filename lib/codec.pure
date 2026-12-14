@@ -38,6 +38,13 @@
     (let b (* 8 k) (let c (/ b 6)
       (band (shr (bor (shl (codec.b64-val (bget s c 0)) 6) (max 0 (codec.b64-val (bget s (+ c 1) 0)))) (- 4 (% b 6))) 255)))))
 (def codec.unb64url ((s bytes)) bytes (if (codec.b64url-ok s) (codec.unb64url-raw s) ""))
+; standard base64 (RFC 4648 section 4, "+/" and "=" padding), as Ruby's pack("m0") and Lockbox write it: "" when malformed
+(def codec.unb64 ((s bytes)) bytes
+  (let pd (if (and (== (% (len s) 4) 0) (== (bget s (- (len s) 1) 0) 61)) (if (== (bget s (- (len s) 2) 0) 61) 2 1) 0)
+    (let t (bytes (- (len s) pd) i (let c (bget s i 0) (if (== c 43) 45 (if (== c 47) 95 (if (or (== c 45) (== c 95)) 0 c)))))
+      (if (and (== (% (len s) 4) 0) (codec.b64url-ok t)) (codec.unb64url-raw t) ""))))
+(test codec-unb64 (and (and (bytes.eq (codec.unb64 "Zm9vYg==") "foob") (bytes.eq (codec.unb64 "Zm8=") "fo"))
+  (and (and (bytes.eq (codec.unb64 "+/8=") "\xfb\xff") (bytes.eq (codec.unb64 "") "")) (and (bytes.eq (codec.unb64 "Zm9vYg") "") (bytes.eq (codec.unb64 "_-8=") "")))))
 (test codec-unb64url (and (and (bytes.eq (codec.unb64url "") "") (bytes.eq (codec.unb64url "Zg") "f"))
   (and (and (bytes.eq (codec.unb64url "Zm8") "fo") (bytes.eq (codec.unb64url "Zm9v") "foo")) (and (bytes.eq (codec.unb64url "Zm9vYg") "foob") (bytes.eq (codec.unb64url "_-8") "\xff\xef")))))
 (test codec-unb64url-bad (and (and (bytes.eq (codec.unb64url "Zm9v=") "") (bytes.eq (codec.unb64url "Z") "")) (bytes.eq (codec.unb64url "Zm+v") "")))
