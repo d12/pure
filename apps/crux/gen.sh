@@ -15,6 +15,7 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climbs=(rollup sends-at (by gym_id) (sum sends_count))' \
   --clause 'sends=(index by-user-climb user_id climb_id)' \
   --clause 'climb_sessions=(index by-user user_id)' \
+  --clause 'climb_attempts=(index by-climb climb_id)' \
   --clause 'climbs=(index by-gym gym_id)' \
   --clause 'climbs=(index by-poster poster_id climb_type)' \
   --clause 'notifications=(index by-post post_type post_id)' \

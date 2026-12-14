@@ -195,7 +195,7 @@
     (id cid) (active (. climbs active c)) (angle (. climbs angle c)) (beta_subscriptions_count (nz (. climbs climb_beta_subscriptions_count c)))
     (climb_grade_proposals_count (. climbs climb_grade_proposals_count c)) (cloudflare_image_id img) (color (. climbs color c))
     (created_at (iso (. climbs created_at c))) (description (. climbs description c)) (draft (. climbs draft c)) (foot_rules (. climbs foot_rules c))
-    (full_image_url (if (bytes.contains img "imagedelivery") img (image-url g img im)))
+    (full_image_url (let shown (if (== (len img) 0) photo img) (if (bytes.contains shown "imagedelivery") shown (image-url g shown im)))) ; drawn climbs (no image): the photo, the renderer is not ported
     (grade (. climbs grade c)) (grade_index (grade-index d (. gyms id g) (. climbs grade c))) (gym_name (. gyms name g)) (gym_slug (. gyms url_slug g))
     (has_beta_videos 0) (has_circuit (. climbs has_circuit c)) (image_focus_point_x (. climbs image_focus_point_x c)) (rating (if (bytes.eq (. climbs climb_type c) "custom") (. climbs aggregate_rating c) ""))
     (image_focus_point_y (. climbs image_focus_point_y c))
@@ -662,9 +662,9 @@
     (if (or (route.get q "/logout") (route.is q "DELETE" "/logout")) (tx d (cookie.clear (http.with-header (http.respond 302 "") "location" "/login?logged_out=true") (cookie-name)))
     (if (route.get q "/app/*") (tx d (shell x "Crux"))
     (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/sign_in/:id")) (tx d (dev-sign-in x))
-    (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/images/*")) ; development: every image is the placeholder
-      (case assets.hit (assets.alias q (. config files (. cx c x)) "climb_image_placeholder.png" (assets.no-cache)) (hit (r) (tx d r)) (miss () (fail d 404 "Not found")))
-      (fail d 404 "Not found"))))))))))
+    (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.post q "/dev/uploads/:id")) (dev-upload x) ; development: uploads kept as blobs (setting.pure)
+    (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/images/*")) (dev-image x)
+      (fail d 404 "Not found")))))))))))
 (def handle ((d db) (q http.request) (c config)) http.tx
   (if (route.get q "/up") (tx d (http.text 200 "OK\n"))
   (if (route.get q "/serviceworker.js")
