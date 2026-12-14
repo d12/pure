@@ -146,8 +146,8 @@ int main(int argc, char **argv) {
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
         return fail != 0;
     } else if (!strcmp(argv[1], "prove")) {
-        z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */
-        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && strncmp(sym_name[d->sym], only, strlen(only)))) continue;
+        z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* name prefixes, comma-separated: prove only those claims */
+        for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && !name_in_prefixes(sym_name[d->sym], only))) continue;
             char cex[4096] = ""; double t1 = now(); char note[200] = ""; const char *e = getenv("PURE_SAMPLES"); int ns = e ? atoi(e) : 1000, r, ran = 0;
             /* first a short run of random inputs (at most 200, 1 s): a false claim the solvers cannot settle would otherwise wait
              * for their timeouts (minutes on whole-page view claims) before the same samples refute it */
