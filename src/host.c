@@ -348,7 +348,8 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
          * else rerun it serially on the current version */
         if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(&ws, v.seq, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
         else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_ran_seq = v.seq; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf); dbs_ws(&ws, v.root, nd); }
-        u64 c = dbs_commit_ws(v.root, nd, &ws); if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
+        u64 c = dbs_commit_ws(v.root, nd, &ws); if (c == DBS_FULL) HST_DBFAIL(); /* disk full: nothing written, a database trap (503); reads go on */
+        if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
     return rs;
 }
@@ -536,7 +537,8 @@ static void health(Conn *c) { /* kind 2: a connection to the health port; answer
     if (lm_n) n += snprintf(b + n, 64, " limited %llu", (unsigned long long)lm_refused);
     n += snprintf(b + n, 128, " traps %llu log-lines %llu log-dropped %llu", (unsigned long long)hst_traps, (unsigned long long)lg_lines, (unsigned long long)lg_dropped);
     if (tk_on()) n += snprintf(b + n, 128, " ticks %llu tick-traps %llu ticking %d", (unsigned long long)tk_runs, (unsigned long long)tk_traps, tk_live);
-    if (hst_dbon || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases); dbs_unpin();
+    if (hst_dbon || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases);
+        if (dbs->full) n += snprintf(b + n, 64, " full %llu", (unsigned long long)dbs->full); /* commits refused for want of disk */ dbs_unpin();
         if (dbs_file) n += snprintf(b + n, 256, " file %llu disk %llu db-live %llu cleaned %llu punched %llu", (unsigned long long)dbs->end, (unsigned long long)(fstat(dbsf.fd, &hst_st) ? 0 : hst_st.st_blocks * 512), (unsigned long long)dbs->live, (unsigned long long)dbs->cleaned, (unsigned long long)dbs->punched); }
     if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}

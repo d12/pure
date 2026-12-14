@@ -257,6 +257,7 @@ static void dn_apply(u64 seq, const u8 *p, u32 n) {
     if (dn_nlk) dn_layout_check(p, p + n); /* before the copy holds it: a worker that reruns on it will not commit */
     static DbWs w; dbs_lock(); DbSnap cur = dbs_cur(); if (seq != cur.seq + 1) die("db: commit %llu arrived after %llu", (unsigned long long)seq, (unsigned long long)cur.seq);
     u64 mark = arena_ctl[0]; i64 x = dn_apply_ops(cur.root, p, p + n, &w); u64 s = n ? dbs_commit_ws(cur.root, x, &w) : dbs_commit_mark();
+    if (s == DBS_FULL) die("db: disk full: this copy cannot hold commit %llu (free space, then restart: it copies or catches up again)", (unsigned long long)seq);
     if (s != seq) die("db: commit %llu changed nothing here: this copy has diverged", (unsigned long long)seq);
     dn_note(s); if (!dn_ncl) __atomic_store_n(&dbs->durable, s, __ATOMIC_RELEASE); /* durable on the primary, which is what an answer waits for; a cluster member syncs before it acknowledges */
     dbs_unlock(); arena_ctl[0] = mark; if (dbs_shared) os_wake32((u32 *)&dbs->seq);
@@ -439,7 +440,8 @@ static int dn_rerun(DnC *c, const u8 *p, const u8 *e, DbSnap cur) {
     if (d->np == 3) { if (!is_cfg(d->pty[2])) return 0; if (!hst_cfr) cf_bind(d->pty[2], sym_name[d->sym]); else if (hst_cfr != defs[telem[d->pty[2]]]) return 0; }
     if (sigsetjmp(dn_jmp, 0)) { dn_in_run = 0; arena_reset(); return 0; } /* a trap: the worker reruns it, and traps there too */
     dn_in_run = 1; i64 rs = ((i64(*)(i64, i64, i64))d->code[0])(cur.root, x, hst_cfg); dn_in_run = 0; i64 nd = FLD(rs, f);
-    static DbWs w; dbs_ws(&w, cur.root, nd); u64 s = dbs_commit_ws(cur.root, nd, &w); if (s) { dn_note(s); dn_ncommit++; }
+    static DbWs w; dbs_ws(&w, cur.root, nd); u64 s = dbs_commit_ws(cur.root, nd, &w); if (s == DBS_FULL) { arena_reset(); dn_err(c, "disk full: commit refused"); return 1; }
+    if (s) { dn_note(s); dn_ncommit++; }
     static Buf ob; ob.n = 0; if (dn_enc(&ob, rs, d->rty, 0)) return 0; /* cannot fail after the commit: the types are the program's */
     u64 at = s ? s : cur.seq; dn_nrerun++; dn_answer(c, DN_DONE, at, 1, ob.p, (u32)ob.n); if (at > c->need) c->need = at; arena_reset(); return 1;
 }
@@ -482,7 +484,9 @@ static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
         if ((h->b & 2) && dn_app && dn_rerun(c, rq, re, cur)) { dbs_unlock(); return; }
         dbs_unlock(); dn_nconflict++; dn_answer(c, DN_CONFLICT, cur.seq, 0, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; } /* the fingerprint: a deploy since the worker's handshake shows here */
     if (snap != cur.seq) dbs->rebases++;
-    static DbWs w; arena_reset(); i64 x = dn_apply_ops(cur.root, q, e, &w); u64 s = dbs_commit_ws(cur.root, x, &w); if (s) { dn_note(s); dn_ncommit++; }
+    static DbWs w; arena_reset(); i64 x = dn_apply_ops(cur.root, q, e, &w); u64 s = dbs_commit_ws(cur.root, x, &w);
+    if (s == DBS_FULL) { dbs_unlock(); arena_reset(); dn_err(c, "disk full: commit refused"); return; } /* nothing written: the client's commit fails, its reads go on */
+    if (s) { dn_note(s); dn_ncommit++; }
     dbs_unlock(); arena_reset(); u64 at = s ? s : cur.seq; dn_answer(c, DN_DONE, at, 0, 0, 0); if (at > c->need) c->need = at;
 }
 /* a copy of the current version for a new replica, written by a grandchild from its copy-on-write image of the heap
