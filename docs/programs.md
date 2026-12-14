@@ -72,6 +72,8 @@ Arguments: `sys.flag args "-v"`, `sys.option args "--out" default` (`--out=FILE`
 
 A map is a `db` value: a persistent B+tree from bytes to bytes (`docs/db.md`), built by folding `db-put`, read with `db-get`, walked in key order with `db-nth`/`db-next`, counted with `db-count`. A set is a map whose values are `""`. Sorting anything is by key with `lib/sort.pure`: `sort.order-bytes keys` (or `-ints`, `-ints-desc`) gives the stable permutation, and the caller permutes whatever the keys belong to. `examples/wordfreq.pure` counts words in a map and sorts by count.
 
+For whole collections there is also `lib/sets.pure` (union, intersection, difference, dedupe and tallies over sorted arrays). Other libraries programs commonly need: `lib/text.pure` (replace, split and join on strings, padding, `{}` templates), `lib/csv.pure`, `lib/path.pure` (join, base, dir, normalize), `lib/glob.pure` (wildcard matching with `**`), `lib/utf8.pure`, `lib/math.pure`, `lib/random.pure` and `lib/binary.pure`.
+
 ## Examples
 
 ```

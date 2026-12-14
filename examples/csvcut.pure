@@ -1,0 +1,23 @@
+; load: lib/bytes.pure lib/text.pure lib/sys.pure lib/csv.pure lib/glob.pure lib/sort.pure lib/sets.pure
+; A command-line program over the standard library: csvcut.  Reads CSV on stdin and prints the columns whose header
+; matches a wildcard, as CSV; --count NAME prints each distinct value of column NAME with how often it occurs.
+;   pure run lib/bytes.pure lib/text.pure lib/sys.pure lib/csv.pure lib/glob.pure lib/sort.pure lib/sets.pure examples/csvcut.pure csvcut.main --cols 'n*' < people.csv
+(def csvcut.pick ((rows (arr (arr bytes))) (pat bytes)) bytes
+  (let h (get rows 0 (arr 0 j "")) (let ix (sets.keep-ints (arr (len h) i i) (arr (len h) i (glob.match pat (get h i ""))))
+    (csv.format-eol (arr (len rows) r (arr (len ix) k (get (get rows r (arr 0 j "")) (get ix k 0) ""))) 44 "\n"))))
+(def csvcut.count ((rows (arr (arr bytes))) (name bytes)) bytes
+  (let k (csv.col (get rows 0 (arr 0 j "")) name)
+    (if (< k 0) "" (let t (sets.top (sets.count-bytes (csvcut.drop1 (csv.column rows k))))
+      (sys.unlines (arr (len (. sets.tally keys t)) i (text.fill "{} {}" (arr 2 j (if (== j 0) (bytes.format-int (get (. sets.tally counts t) i 0)) (get (. sets.tally keys t) i ""))))))))))
+(def csvcut.drop1 ((a (arr bytes))) (arr bytes) (arr (max 0 (- (len a) 1)) i (get a (+ i 1) "")))
+(def csvcut.main ((x sys.in)) sys.out
+  (let rows (csv.parse (. sys.in stdin x)) (let a (. sys.in args x) (let c (sys.option a "--count" "")
+    (if (> (len c) 0) (let o (csvcut.count rows c) (if (== (len o) 0) (sys.fail (text.fill "no column {}\n" (arr 1 i c)) 2) (sys.ok o)))
+      (sys.ok (csvcut.pick rows (sys.option a "--cols" "*"))))))))
+
+(def csvcut.people () bytes "name,city,nickname\nAnn,\"Paris, FR\",annie\nBo,Oslo,\nCy,\"Paris, FR\",\"the \"\"cy\"\"\"\n")
+(def csvcut.run ((args (arr bytes))) sys.out (csvcut.main (new sys.in args (arr 0 i "") (csvcut.people))))
+(test csvcut-cols (bytes.eq (. sys.out out (csvcut.run (arr 2 i (if (== i 0) "--cols" "n*")))) "name,nickname\nAnn,annie\nBo,\nCy,\"the \"\"cy\"\"\"\n"))
+(test csvcut-all (bytes.eq (csv.cells (csv.parse (. sys.out out (csvcut.run (arr 0 i ""))))) (csv.cells (csv.parse (csvcut.people)))))
+(test csvcut-count (bytes.eq (. sys.out out (csvcut.run (arr 2 i (if (== i 0) "--count" "city")))) "2 Paris, FR\n1 Oslo\n"))
+(test csvcut-missing (let o (csvcut.run (arr 2 i (if (== i 0) "--count" "zip"))) (and (== (. sys.out code o) 2) (bytes.eq (. sys.out err o) "no column zip\n"))))

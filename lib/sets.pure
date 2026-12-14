@@ -1,0 +1,67 @@
+; load: lib/bytes.pure lib/sort.pure
+; Pure standard library: sets and counters over sorted arrays.  Load with lib/bytes.pure and lib/sort.pure:
+;   pure test lib/bytes.pure lib/sort.pure lib/sets.pure my.pure
+; A set is a sorted array without duplicates (sets.ints / sets.bytes make one from any array), so membership is a binary
+; search and the operations below are linear after one sort.  For a mutable-style map or a set built one key at a time,
+; use a db value (docs/programs.md); these are for whole collections at once.  A tally counts each distinct value.
+
+(def sets.ints ((a (arr int))) (arr int) (sort.unique-ints a))
+(def sets.bytes ((a (arr bytes))) (arr bytes) (sort.unique-bytes a))
+(def sets.has-int ((s (arr int)) x) (let i (sort.lower-int s x) (and (< i (len s)) (== (get s i 0) x))))
+(def sets.has-bytes ((s (arr bytes)) (x bytes)) (sort.has-bytes s x))
+(def sets.keep-ints ((a (arr int)) (keep (arr int))) (arr int) ; a's elements whose keep entry is nonzero, in order
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
+    (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (get a i 0)) o)))))
+(def sets.keep-bytes ((a (arr bytes)) (keep (arr int))) (arr bytes)
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
+    (for i 0 n o (arr (get pre (- n 1) 0) j "") (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (get a i "")) o)))))
+(def sets.cat-ints ((a (arr int)) (b (arr int))) (arr int) (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i 0) (get b (- i (len a)) 0))))
+(def sets.cat-bytes ((a (arr bytes)) (b (arr bytes))) (arr bytes) (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i "") (get b (- i (len a)) ""))))
+
+; The operations take sets and give sets (inputs that are not sets are made into sets first by union, and filtered
+; as they are by inter and diff).
+(def sets.union-ints ((a (arr int)) (b (arr int))) (arr int) (sort.unique-ints (sets.cat-ints a b)))
+(def sets.inter-ints ((a (arr int)) (b (arr int))) (arr int) (sets.keep-ints a (arr (len a) i (sets.has-int b (get a i 0)))))
+(def sets.diff-ints ((a (arr int)) (b (arr int))) (arr int) (sets.keep-ints a (arr (len a) i (not (sets.has-int b (get a i 0))))))
+(def sets.subset-ints ((a (arr int)) (b (arr int))) (== 0 (for i 0 (len a) bad 0 (bor bad (not (sets.has-int b (get a i 0)))))))
+(def sets.union-bytes ((a (arr bytes)) (b (arr bytes))) (arr bytes) (sort.unique-bytes (sets.cat-bytes a b)))
+(def sets.inter-bytes ((a (arr bytes)) (b (arr bytes))) (arr bytes) (sets.keep-bytes a (arr (len a) i (sets.has-bytes b (get a i "")))))
+(def sets.diff-bytes ((a (arr bytes)) (b (arr bytes))) (arr bytes) (sets.keep-bytes a (arr (len a) i (not (sets.has-bytes b (get a i ""))))))
+(def sets.subset-bytes ((a (arr bytes)) (b (arr bytes))) (== 0 (for i 0 (len a) bad 0 (bor bad (not (sets.has-bytes b (get a i "")))))))
+; Duplicates removed keeping first occurrences in their original order: a stable sort groups equal values with the
+; first occurrence leading each run, so those positions are kept.
+(def sets.dedupe-bytes ((a (arr bytes))) (arr bytes)
+  (let p (sort.order-bytes a) (let n (len a) (let first (for k 0 n f (arr n j 0)
+      (if (or (== k 0) (not (bytes.eq (get a (get p k 0) "") (get a (get p (- k 1) 0) "")))) (set f (get p k 0) 1) f))
+    (sets.keep-bytes a first)))))
+(def sets.dedupe-ints ((a (arr int))) (arr int)
+  (let p (sort.order-ints a) (let n (len a) (let first (for k 0 n f (arr n j 0)
+      (if (or (== k 0) (!= (get a (get p k 0) 0) (get a (get p (- k 1) 0) 0))) (set f (get p k 0) 1) f))
+    (sets.keep-ints a first)))))
+
+; Tallies: each distinct value with how many times it occurs, sorted by value; sets.top orders them by count.
+(rec sets.tally (keys (arr bytes)) (counts (arr int)))
+(def sets.count-bytes ((a (arr bytes))) sets.tally
+  (let s (sort.bytes a) (let r (sort.runs-bytes s)
+    (new sets.tally (sort.permute-bytes s r) (arr (len r) k (- (get r (+ k 1) (len s)) (get r k 0)))))))
+(def sets.count-of ((t sets.tally) (x bytes)) (let k (. sets.tally keys t) (let i (sort.lower-bytes k x)
+  (if (and (< i (len k)) (bytes.eq (get k i "") x)) (get (. sets.tally counts t) i 0) 0))))
+(def sets.top ((t sets.tally)) sets.tally ; most frequent first, ties by value
+  (let p (sort.order-ints-desc (. sets.tally counts t))
+    (new sets.tally (sort.permute-bytes (. sets.tally keys t) p) (sort.permute-ints (. sets.tally counts t) p))))
+
+(def sets.eqi ((a (arr int)) (b (arr int))) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (get a i 0) (get b i 0)))))))
+(def sets.show ((a (arr bytes))) bytes (flat (len a) i (bytes.concat (get a i "") ",")))
+(def sets.words () (arr bytes) (arr 6 i (if (== i 0) "pear" (if (== i 1) "fig" (if (== i 2) "pear" (if (== i 3) "apple" (if (== i 4) "fig" "pear")))))))
+(test sets-make (and (sets.eqi (sets.ints (arr 6 i (% (* i 5) 3))) (arr 3 i i)) (bytes.eq (sets.show (sets.bytes (sets.words))) "apple,fig,pear,")))
+(test sets-has (and (and (sets.has-int (arr 3 i (* i 2)) 4) (not (sets.has-int (arr 3 i (* i 2)) 3))) (and (sets.has-bytes (sets.bytes (sets.words)) "fig") (not (sets.has-bytes (sets.bytes (sets.words)) "kiwi")))))
+(test sets-ops-ints (let a (arr 5 i i) (let b (arr 4 i (+ i 3)) (and (and (sets.eqi (sets.union-ints a b) (arr 7 i i)) (sets.eqi (sets.inter-ints a b) (arr 2 i (+ i 3))))
+  (and (sets.eqi (sets.diff-ints a b) (arr 3 i i)) (and (sets.subset-ints (arr 2 i i) a) (not (sets.subset-ints b a))))))))
+(test sets-ops-bytes (let a (sets.bytes (sets.words)) (let b (arr 2 i (if (== i 0) "fig" "kiwi")) (and (and (bytes.eq (sets.show (sets.union-bytes a b)) "apple,fig,kiwi,pear,") (bytes.eq (sets.show (sets.inter-bytes a b)) "fig,"))
+  (and (bytes.eq (sets.show (sets.diff-bytes a b)) "apple,pear,") (sets.subset-bytes (arr 1 i "pear") a))))))
+(test sets-dedupe (and (bytes.eq (sets.show (sets.dedupe-bytes (sets.words))) "pear,fig,apple,") (sets.eqi (sets.dedupe-ints (arr 6 i (% (- 9 i) 3))) (arr 3 i (% (- 9 i) 3)))))
+(test sets-tally (let t (sets.count-bytes (sets.words)) (and (and (bytes.eq (sets.show (. sets.tally keys t)) "apple,fig,pear,") (sets.eqi (. sets.tally counts t) (arr 3 i (+ i 1))))
+  (and (and (== (sets.count-of t "pear") 3) (== (sets.count-of t "kiwi") 0)) (bytes.eq (sets.show (. sets.tally keys (sets.top t))) "pear,fig,apple,")))))
+(test sets-empty (and (== (len (sets.union-ints (arr 0 i 0) (arr 0 i 0))) 0) (and (== (len (. sets.tally keys (sets.count-bytes (arr 0 i "")))) 0) (== (len (sets.dedupe-bytes (arr 0 i ""))) 0))))
+
+(prove bounded-sets-keep-len ((a (arr int)) (k (arr int))) (<= (len (sets.keep-ints a k)) (max 0 (len a))))

@@ -43,6 +43,27 @@
   (let pd (if (and (== (% (len s) 4) 0) (== (bget s (- (len s) 1) 0) 61)) (if (== (bget s (- (len s) 2) 0) 61) 2 1) 0)
     (let t (bytes (- (len s) pd) i (let c (bget s i 0) (if (== c 43) 45 (if (== c 47) 95 (if (or (== c 45) (== c 95)) 0 c)))))
       (if (and (== (% (len s) 4) 0) (codec.b64url-ok t)) (codec.unb64url-raw t) ""))))
+; standard base64 with padding (RFC 4648 section 4), the inverse of codec.unb64
+(def codec.b64 ((s bytes)) bytes (let e (codec.b64url s) (bytes (len e) i (let c (bget e i 0) (if (== c 45) 43 (if (== c 95) 47 c))))))
+; base32 (RFC 4648 section 6: A-Z 2-7, "=" padding), as TOTP secrets and some ids use.  Decoding accepts either case and
+; optional padding, and gives "" for anything else (a stray character, or a length no encoding has).
+(def codec.b32-char (v) (if (< v 26) (+ 65 v) (+ 24 v)))
+(def codec.b32 ((s bytes)) bytes
+  (bytes (* 8 (/ (+ (len s) 4) 5)) k (let g (* 5 (/ k 8)) (let r (% k 8)
+    (if (>= (* 5 r) (* 8 (- (len s) g))) 61
+      (let w (for j 0 5 w 0 (bor (shl w 8) (bget s (+ g j) 0))) (codec.b32-char (band (shr w (- 35 (* 5 r))) 31))))))))
+(def codec.b32-val (c) (if (and (>= c 65) (<= c 90)) (- c 65) (if (and (>= c 97) (<= c 122)) (- c 97) (if (and (>= c 50) (<= c 55)) (- c 24) -1))))
+(def codec.unb32 ((s bytes)) bytes
+  (let n (while k 0 (len s) r (len s) (== r (len s)) (if (== (bget s k 0) 61) k (len s))) ; data before any padding
+    (let pad-ok (and (== 0 (for i n (len s) bad 0 (bor bad (!= (bget s i 0) 61)))) (or (== n (len s)) (== (% (len s) 8) 0)))
+      (if (or (not pad-ok) (or (< 0 (for i 0 n bad 0 (bor bad (< (codec.b32-val (bget s i 0)) 0)))) (let m (% n 8) (or (or (== m 1) (== m 3)) (== m 6)))))
+        ""
+        (bytes (/ (* 5 n) 8) k (let b (* 8 k) (let c (/ b 5)
+          (band (shr (for j 0 3 w 0 (bor (shl w 5) (max 0 (codec.b32-val (bget s (+ c j) 61))))) (- 7 (% b 5))) 255))))))))
+(test codec-b64 (and (and (bytes.eq (codec.b64 "\xfb\xff") "+/8=") (bytes.eq (codec.b64 "foob") "Zm9vYg==")) (bytes.eq (codec.unb64 (codec.b64 "any carnal pleas")) "any carnal pleas")))
+(test codec-b32 (and (and (and (bytes.eq (codec.b32 "") "") (bytes.eq (codec.b32 "f") "MY======")) (and (bytes.eq (codec.b32 "fo") "MZXQ====") (bytes.eq (codec.b32 "foobar") "MZXW6YTBOI======")))
+  (and (and (bytes.eq (codec.unb32 "MZXW6YTBOI======") "foobar") (bytes.eq (codec.unb32 "mzxw6ytboi") "foobar")) (and (bytes.eq (codec.unb32 "MZXW6YTB") "fooba") (and (bytes.eq (codec.unb32 "MZ1W") "") (bytes.eq (codec.unb32 "M=A") ""))))))
+(test codec-b32-roundtrip (== 0 (for n 0 40 bad 0 (bor bad (let s (bytes n i (* (+ i n) 37)) (not (bytes.eq (codec.unb32 (codec.b32 s)) s)))))))
 (test codec-unb64 (and (and (bytes.eq (codec.unb64 "Zm9vYg==") "foob") (bytes.eq (codec.unb64 "Zm8=") "fo"))
   (and (and (bytes.eq (codec.unb64 "+/8=") "\xfb\xff") (bytes.eq (codec.unb64 "") "")) (and (bytes.eq (codec.unb64 "Zm9vYg") "") (bytes.eq (codec.unb64 "_-8=") "")))))
 (test codec-unb64url (and (and (bytes.eq (codec.unb64url "") "") (bytes.eq (codec.unb64url "Zg") "f"))
