@@ -215,3 +215,15 @@ Measured (2026-12-14, fresh general-purpose agents, Opus, planning only, two tas
 | after, prompt says to use map | 21, 130k, 157 s | 24, 130k, 151 s |
 
 Agents did not reach for `map` from the docs alone (they grepped and read ranges). Told to use it, they used it for reach and construction sites: the plans named the affected tests from `map` (84 of 90 feed tests), used `PURE_TEST_ONLY`/`PURE_PROVE_ONLY` and the bare file instead of `$(sed ...)` load lists, and found the single `(new xa.model ...)` site directly. Cost did not fall: both tasks hinge on reading the code that changes (the live cursor design, the positional settings line), which agents still read by line ranges. What remains costly is in strings (`map` cannot see key tables inside string literals) and in subsystem design (how live delivery works), not in finding names.
+
+Second round (same day): per-app notes (`examples/app/NOTES.md`, `apps/excalidraw/NOTES.md`: wiring and a recipe per common change; `pure map` prints the path) and string search (`build/pure map FILES '"WORD'`: every string literal holding WORD, so key tables and action words are visible). Four new planning tasks, prompts unchanged between runs and not mentioning map or the notes:
+
+| Task | before: calls, tokens, time | with notes + string search |
+|---|---|---|
+| feed: likes (table, counts, cascade) | 20, 162k, 181 s | 22, 145k, 183 s |
+| feed: profile bio (`PATCH /me`) | 19, 119k, 125 s | 22, 131k, 165 s |
+| Draw: duplicate to the right (Ctrl+Shift+D) | 22, 143k, 151 s | 17, 139k, 134 s |
+| Draw: lock all / unlock all | 9, 109k, 102 s | 10, 119k, 105 s |
+| total | 70, 533k, 559 s | 71, 534k, 587 s |
+
+No cost reduction: the difference is inside run-to-run noise. Draw agents read the notes and cited them (view mode is enforced only on keys, a shortcut needs three key strings, Ctrl+Shift+D arrives as `ctrl+D`), facts earlier agents missed or got wrong; feed agents still read `docs/tables.md` to decide new table versus new field. The notes are kept as correctness aids, not as a speed-up. Planning cost is dominated by the fixed context (AGENTS.md alone is ~48 KB) and by reading the regions to change, so the next lever is a smaller fixed context, not more documents.

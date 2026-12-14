@@ -105,7 +105,32 @@ static void map_detail(int s, char **named, int nn) {
     if (nc + nsum) { printf("prove them: PURE_PROVE_ONLY="); int k = 0; for (int i = 0; i < nsum; i++) printf("%s%s", k++ ? "," : "", sym_name[ss[i]]); for (int i = 0; i < nc; i++) printf("%s%s", k++ ? "," : "", sym_name[cs[i]]); printf(" build/pure prove%s\n", f.p); }
     free(f.p); free(ts); free(cs); free(ss);
 }
+static int map_near(int fi, char **named, int nn) { /* fi was named, or sits in the directory of a named file (an app's other parts) */
+    if (map_named(fi, named, nn)) return 1; char a[PATH_MAX], b[PATH_MAX]; if (!realpath(ld_paths[fi], a)) return 0; char *s = strrchr(a, '/'); if (!s) return 0; *s = 0;
+    for (int i = 0; i < nn; i++) if (realpath(named[i], b)) { char *t = strrchr(b, '/'); if (t) { *t = 0; if (!strcmp(a, b)) return 1; } }
+    return 0;
+}
+static void map_strings(const char *q, char **named, int nn) { /* "TEXT: every line whose string literal holds TEXT (key tables, action words, labels) */
+    int shown = 0;
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; int fi = def_file && d ? def_file[d->sym] - 1 : -1; if (fi < 0 || !d->src || !map_near(fi, named, nn)) continue;
+        if (d->src[0] == '(' && strncmp(d->src, "(def", 4) && strncmp(d->src, "(test", 5) && strncmp(d->src, "(prove", 6) && strncmp(d->src, "(summary", 8)) continue; /* generated text of a table form */
+        const char *ls = d->src; int line = d->line, last = -1, inq = 0;
+        for (const char *p = d->src; *p; p++) {
+            if (*p == '\n') { line++; ls = p + 1; continue; }
+            if (*p == '\\' && inq && p[1]) { p++; continue; }
+            if (*p == '"') { inq = !inq; continue; }
+            if (inq && line != last && !strncmp(p, q, strlen(q))) { last = line; const char *le = strchr(ls, '\n'); int n = le ? (int)(le - ls) : (int)strlen(ls), off = (int)(p - ls), a = off > 80 ? off - 80 : 0;
+                printf("  %s:%d %s: %s", ld_paths[fi], line, sym_name[d->sym], a ? "..." : ""); map_put_squeezed(stdout, ls + a, n - a, 200); putchar('\n'); shown++; } } }
+    if (!shown) printf("  none\n");
+}
+static void map_notes(char **named, int nn) { /* an app's NOTES.md (how it is wired, change recipes), once per directory */
+    char seen[16][PATH_MAX]; int ns = 0;
+    for (int i = 0; i < nn; i++) { char d[PATH_MAX]; snprintf(d, sizeof d, "%s", named[i]); char *s = strrchr(d, '/'); if (s) *s = 0; else strcpy(d, ".");
+        int dup = 0; for (int k = 0; k < ns; k++) dup |= !strcmp(seen[k], d); if (dup || ns == 16) continue; snprintf(seen[ns++], PATH_MAX, "%s", d);
+        char n[PATH_MAX + 16]; snprintf(n, sizeof n, "%s/NOTES.md", d); if (access(n, R_OK) == 0) printf("notes: %s (read it first: how this app is wired, recipes for common changes)\n", n); }
+}
 static int map_main(int argc, char **argv, char **named, int nn) { /* argv[3..]: names */
+    map_notes(named, nn);
     if (argc <= 3) { /* the index */
         int last_f = -1, last_l = -1, gn = 0; Buf g = { 0 }; int *tests = xmalloc((nall + 1) * sizeof(int)), nt = 0, tf = -1;
         #define MAP_GFLUSH() do { if (gn > 1) { printf("%s:%d form: ", ld_paths[last_f], last_l); const char *ls = ld_file[last_f].t; int L = 1; for (const char *p = ls; *p && L < last_l; p++) if (*p == '\n') { L++; ls = p + 1; } \
@@ -122,6 +147,7 @@ static int map_main(int argc, char **argv, char **named, int nn) { /* argv[3..]:
         #undef MAP_TFLUSH
         free(tests); free(g.p); return 0; }
     for (int a = 3; a < argc; a++) { const char *q = argv[a]; size_t k = strlen(q);
+        if (k > 1 && q[0] == '"') { printf("== strings holding %s\n", q + 1); map_strings(q + 1, named, nn); continue; }
         if (k && (q[k - 1] == '.' || q[k - 1] == '*')) { size_t m = q[k - 1] == '*' ? k - 1 : k;
             for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d && !strncmp(sym_name[d->sym], q, m)) map_line(d); } continue; }
         int s = intern(q, k);
