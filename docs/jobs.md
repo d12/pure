@@ -113,7 +113,7 @@ Rails' `deliver_later` retries such failures blindly, so a timeout can send a ma
 
 With `jobs.pick` taking only due, unleased jobs and the host making a claim durable before its call, these give "each welcome mail is handed to Gmail at most once" for the feed app. The app's tests walk the cases: sent once and never again, `maybe-sent` never resent, `rate-limited` retried after the backoff, and a lease lost mid-call not resent.
 
-The app's welcome mail is built when the job runs (ActionMailer's `deliver_later` with a record): the job holds the user id, and the message is rendered from the user as stored then and from the deployment's `base-url` setting. Plain-text only for now; HTML mail would reuse `framework/html.pure` with a multipart body in `gmail.message`.
+The app's welcome mail is built when the job runs (ActionMailer's `deliver_later` with a record): the job holds the user id, and the message is rendered from the user as stored then and from the deployment's `base-url` setting. Plain text over Gmail; HTML mail over Postmark, translated, with a derived text part, is `framework/email.pure` (`docs/mail.md`).
 
 ## Live check
 

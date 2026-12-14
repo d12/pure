@@ -75,7 +75,7 @@ static void lv_push_one(Conn *c) {
     if (c->fall) for (int i = 0; i < c->nsub; i++) tb[n++] = c->subs[i].t; else for (int i = 0; i < c->nfired; i++) tb[n++] = c->fired[i];
     qsort(tb, n, 8, lv_cmp); int m = 0; for (int i = 0; i < n; i++) if (!m || tb[m - 1] != tb[i]) tb[m++] = tb[i];
     for (int i = 0; i < m; i++) for (int b = 0; b < 8; b++) buf[8 * i + b] = (u8)(tb[i] >> (56 - 8 * b));
-    arena_reset(); hst_cur = c; hst_sync = 0; lv_pushes++;
+    hst_plain(); hst_cur = c; hst_sync = 0; lv_pushes++;
     i64 rs = txn(hst_p->code[0], hst_po.db, mk_input((const char *)buf, 8 * (size_t)m)); hst_cur = 0;
     if (hst_sync > c->dneed) c->dneed = hst_sync; hst_sync = 0;
     if (!rs) { c->close = 1; return; } /* a trap: the client reconnects and resumes from its own cursor */
