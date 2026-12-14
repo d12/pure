@@ -113,6 +113,14 @@ static void *dbtls_connect(int fd, const char *host, char *err, size_t en) { /* 
     snprintf(err, en, "TLS: %s", ve ? ve : v != X509_V_OK ? X509_verify_cert_error_string(v) : "handshake failed (does the server have --tls-cert?)"); (void)c;
     ERR_clear_error(); SSL_free(s); return 0;
 }
+/* the same checks, without blocking: the handshake goes on inside dbtls_io as the event loop reads and writes */
+static void *dbtls_connect_nb(int fd, const char *host) {
+    SSL *s = SSL_new(fx_dbc_ctx); if (!s || !SSL_set_fd(s, fd)) fx_broke("TLS", "out of memory");
+    X509_VERIFY_PARAM *vp = SSL_get0_param(s); X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    if (fx_is_ip(host)) X509_VERIFY_PARAM_set1_ip_asc(vp, host); else { SSL_set_tlsext_host_name(s, host); X509_VERIFY_PARAM_set1_host(vp, host, strlen(host)); }
+    SSL_set_connect_state(s); return s;
+}
+static void dbtls_kick(void *s) { SSL_do_handshake(s); ERR_clear_error(); }
 /* read(2)/write(2) semantics: > 0 bytes, 0 closed, -1 with errno (EAGAIN: try again; *rd set when it waits to read) */
 static int dbtls_io(void *s, void *p, int n, int wr, int *rd) {
     int r = wr ? SSL_write(s, p, n) : SSL_read(s, p, n); if (r > 0) return r; int e = SSL_get_error(s, r); ERR_clear_error();
@@ -125,7 +133,7 @@ static void dbtls_free(void *s) { SSL_free(s); }
 static const char *dbtls_server(const char *c, const char *k) { (void)c; (void)k; return "TLS needs AWS-LC (this build has -DPURE_OWN_CRYPTO)"; }
 static const char *dbtls_client(const char *c) { (void)c; return "TLS needs AWS-LC (this build has -DPURE_OWN_CRYPTO)"; }
 static int dbtls_on_server(void) { return 0; } static int dbtls_on_client(void) { return 0; }
-static void *dbtls_accept(int fd) { (void)fd; return 0; } static void *dbtls_connect(int fd, const char *h, char *e, size_t n) { (void)fd; (void)h; (void)e; (void)n; return 0; }
+static void *dbtls_accept(int fd) { (void)fd; return 0; } static void *dbtls_connect_nb(int fd, const char *h) { (void)fd; (void)h; return 0; } static void dbtls_kick(void *s) { (void)s; } static void *dbtls_connect(int fd, const char *h, char *e, size_t n) { (void)fd; (void)h; (void)e; (void)n; return 0; }
 static int dbtls_io(void *s, void *p, int n, int wr, int *rd) { (void)s; (void)p; (void)n; (void)wr; (void)rd; errno = EIO; return -1; }
 static int dbtls_pending(void *s) { (void)s; return 0; } static void dbtls_free(void *s) { (void)s; }
 #endif

@@ -35,7 +35,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
-enum { DN_CHAL = 1, DN_AUTH, DN_OK, DN_ERR, DN_COMMIT, DN_DONE, DN_CONFLICT, DN_SEQ, DN_SUB, DN_REC, DN_SNAP, DN_KV, DN_SNAPEND, DN_BEHIND, DN_LOCK, DN_LOCKED, DN_UNLOCK, DN_CODE };
+enum { DN_CHAL = 1, DN_AUTH, DN_OK, DN_ERR, DN_COMMIT, DN_DONE, DN_CONFLICT, DN_SEQ, DN_SUB, DN_REC, DN_SNAP, DN_KV, DN_SNAPEND, DN_BEHIND, DN_LOCK, DN_LOCKED, DN_UNLOCK, DN_CODE, DN_HB, DN_ACK, DN_VOTE, DN_VOTED };
 typedef struct { u32 len; u8 type, pad[3]; u64 a, b; } DnHdr;
 #define DN_VER 1
 #define DN_MAXF (256u << 20)
@@ -43,11 +43,30 @@ typedef struct { u32 len; u8 type, pad[3]; u64 a, b; } DnHdr;
 static u8 dn_key[256]; static int dn_keyn, dn_haskey; static volatile sig_atomic_t dn_stop;
 static const char *dn_paddr, *dn_faddr; static int dn_linear = 1; static u64 hst_round, dn_rv_round = ~0ULL;
 static char **dn_argv; /* the command line, for the re-exec after a resync */
+/* a cluster (pure db serve --cluster A,B,C --self B): the state that elections need, kept in DIR/cluster */
+static char *dn_cl[16]; static int dn_ncl, dn_self = -1, dn_syncn; static double dn_fail_s = 2.0, dn_heard, dn_lease, dn_jit;
+static u64 dn_term, dn_voted, dn_cp, dn_tstart; static u64 dn_tl[64][2]; static int dn_ntl; static int dn_conn_ms = 3000; static u64 dn_ok_b;
 static pid_t *dn_pids; /* the server's workers, which a follower that fell behind stops (shared, written after the fork) */
 static int dn_stale(void) { return dn_pids && dn_pids[DBS_MAXW]; } /* the follower saw a migration move one of this program's tables */
 static void dn_stop_all(void) { for (int i = 0; dn_pids && i < DBS_MAXW; i++) if (dn_pids[i] > 0) kill(dn_pids[i], SIGTERM); }
 static void dn_load_key(const char *path) { size_t n; char *s = read_file(path, &n); while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) n--;
     if (!n || n > sizeof dn_key) die("db: --key %s must hold 1 to 256 bytes", path); memcpy(dn_key, s, n); dn_keyn = (int)n; dn_haskey = 1; free(s); }
+/* DIR/cluster: "term voted" then one "term first-seq" line per term this copy's history went through (a timeline) */
+static void dn_cl_save(void) {
+    char p[4200], q[4200]; dbs_path(p, sizeof p, "cluster.new"); dbs_path(q, sizeof q, "cluster"); FILE *f = fopen(p, "w"); if (!f) die("db: cannot write %s", p);
+    fprintf(f, "%llu %llu\n", (unsigned long long)dn_term, (unsigned long long)dn_voted); for (int i = 0; i < dn_ntl; i++) fprintf(f, "%llu %llu\n", (unsigned long long)dn_tl[i][0], (unsigned long long)dn_tl[i][1]);
+    if (fflush(f) || fsync(fileno(f))) die("db: cannot write %s", p); fclose(f); if (rename(p, q)) die("db: cannot write %s", q); /* a vote is a promise: on disk before it is given */
+}
+static void dn_cl_load(void) {
+    char p[4200]; dbs_path(p, sizeof p, "cluster"); FILE *f = fopen(p, "r"); if (!f) return; unsigned long long a, b;
+    if (fscanf(f, "%llu %llu", &a, &b) == 2) { dn_term = a; dn_voted = b; } while (dn_ntl < 64 && fscanf(f, "%llu %llu", &a, &b) == 2) { dn_tl[dn_ntl][0] = a; dn_tl[dn_ntl][1] = b; dn_ntl++; } fclose(f);
+}
+static u64 dn_last_term(void) { u64 t = 0; for (int i = 0; i < dn_ntl; i++) if (dn_tl[i][1] <= dbs->seq && dn_tl[i][0] > t) t = dn_tl[i][0]; return t; } /* the term that wrote this copy's last record */
+static void dn_cl_drop_up(void); static void dn_cl_term(u64 t) { if (t > dn_term) { dn_term = t; dn_voted = 0; dn_cl_save(); dn_cl_drop_up(); } } /* a newer term: whatever this member followed is not its primary any more */
+static void dn_cl_adopt(u64 t, const u8 *p, u32 n) { /* the primary's term and timeline, from its SUB answer */
+    int k = (int)(n / 16); if (k > 64) k = 64; int ch = k != dn_ntl || memcmp(dn_tl, p, 16 * k); if (ch) { memcpy(dn_tl, p, 16 * k); dn_ntl = k; }
+    if (t > dn_term) { dn_term = t; dn_voted = 0; ch = 1; } if (ch) dn_cl_save();
+}
 /* every database socket goes through these: TLS (src/foreign_tls.c, AWS-LC) when --tls-cert/--tls-ca turned it on */
 #define DN_MAXFD 65536
 static void *dn_ssl[DN_MAXFD]; static int dn_wantrd;
@@ -144,15 +163,19 @@ static Def *dn_ents[8]; static int dn_nents;
 static void dn_entry_add(Def *d) { if (d && dn_nents < 8 && dn_dbfield(d) >= 0) dn_ents[dn_nents++] = d; }
 static Def *dn_entry(void *code) { for (int i = 0; i < dn_nents; i++) if (dn_ents[i]->code[0] == code) return dn_ents[i]; return NULL; }
 /* ---- the client side: one blocking connection, the handshake */
-static int dn_dial(const char *addr, char *err, size_t en) {
+static int dn_dial1(const char *addr, char *err, size_t en) {
     char host[256]; const char *c = strrchr(addr, ':'); if (!c || c == addr || c - addr >= 255) { snprintf(err, en, "%s: expected HOST:PORT", addr); return -1; }
     memcpy(host, addr, c - addr); host[c - addr] = 0;
     struct addrinfo hi = { 0 }, *ai; hi.ai_family = AF_UNSPEC; hi.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, c + 1, &hi, &ai)) { snprintf(err, en, "%s: cannot resolve %s", addr, host); return -1; }
-    int fd = -1, e = 0; for (struct addrinfo *p = ai; p && fd < 0; p = p->ai_next) { fd = socket(p->ai_family, p->ai_socktype, 0); if (fd >= 0 && connect(fd, p->ai_addr, p->ai_addrlen)) { e = errno; close(fd); fd = -1; } }
+    int fd = -1, e = 0; for (struct addrinfo *p = ai; p && fd < 0; p = p->ai_next) { fd = socket(p->ai_family, p->ai_socktype, 0); if (fd < 0) continue; os_nonblock(fd);
+        if (connect(fd, p->ai_addr, p->ai_addrlen) && errno != EINPROGRESS) { e = errno; close(fd); fd = -1; continue; }
+        struct pollfd pf = { fd, POLLOUT, 0 }; int so = 0; socklen_t sl = sizeof so; /* a host that is down answers nothing: give up after dn_conn_ms */
+        if (poll(&pf, 1, dn_conn_ms) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl) || so) { e = so ? so : ETIMEDOUT; close(fd); fd = -1; continue; }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); }
     freeaddrinfo(ai); if (fd < 0) { snprintf(err, en, "%s: %s", addr, strerror(e)); return -1; }
     int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
-    struct timeval tv = { 10, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); /* a peer speaking the other mode (TLS or not) waits forever otherwise */
+    struct timeval tv = { dn_conn_ms >= 3000 ? 10 : 1, 0 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); /* a peer speaking the other mode (TLS or not) waits forever otherwise */
     if (fd >= DN_MAXFD) { close(fd); snprintf(err, en, "%s: too many descriptors", addr); return -1; }
     if (dbtls_on_client() && !(dn_ssl[fd] = dbtls_connect(fd, host, err, en))) { char t[300]; snprintf(t, sizeof t, "%s", err); snprintf(err, en, "%s: %s", addr, t); close(fd); return -1; }
     DnHdr h; Buf b = { 0 }; u8 mac[32];
@@ -161,9 +184,17 @@ static int dn_dial(const char *addr, char *err, size_t en) {
     if (dn_send(fd, DN_AUTH, DN_VER, 0, mac, 32) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost in the handshake", addr); goto bad; }
     if (h.type != DN_OK) { snprintf(err, en, "%s: %.*s", addr, h.type == DN_ERR ? (int)strnlen(b.p, b.n) : 7, h.type == DN_ERR ? b.p : "refused"); goto bad; }
     tv.tv_sec = 0; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    if (b.n == 16) memcpy(&dn_fp_srv, b.p, 16); else dn_fp_srv = (H){ 0, 0 };
+    if (b.n == 16) memcpy(&dn_fp_srv, b.p, 16); else dn_fp_srv = (H){ 0, 0 }; dn_ok_b = h.b; /* b: term << 1 | 1 on a primary */
     free(b.p); return fd;
 bad: free(b.p); dn_close(fd); return -1;
+}
+/* HOST:PORT, or a cluster's list A,B,C: then the member that says it is the primary, the newest term if two do */
+static int dn_dial(const char *addr, char *err, size_t en) {
+    if (!strchr(addr, ',')) return dn_dial1(addr, err, en);
+    char l[1024], e1[600]; snprintf(l, sizeof l, "%s", addr); int best = -1; u64 bb = 0; H bfp = { 0, 0 }; int sv = dn_conn_ms; if (dn_conn_ms > 500) dn_conn_ms = 500;
+    for (char *t = strtok(l, ","); t; t = strtok(0, ",")) { if (dn_self >= 0 && !strcmp(t, dn_cl[dn_self])) continue; int fd = dn_dial1(t, e1, sizeof e1); if (fd < 0) continue;
+        if (!(dn_ok_b & 1) || (best >= 0 && dn_ok_b <= bb)) { dn_close(fd); continue; } if (best >= 0) dn_close(best); best = fd; bb = dn_ok_b; bfp = dn_fp_srv; }
+    dn_conn_ms = sv; if (best < 0) { snprintf(err, en, "no primary among %s", addr); return -1; } dn_fp_srv = bfp; dn_ok_b = bb; return best;
 }
 /* ---- a replica's start: a copy of the whole database (SNAP), then the log from its sequence number (SUB) */
 static void dn_bootstrap(const char *addr, const char *dir) {
@@ -188,8 +219,9 @@ static void dn_bootstrap(const char *addr, const char *dir) {
 static int dn_subscribe(const char *addr, char *err, size_t en) {
     int fd = dn_dial(addr, err, en); if (fd < 0) return -1;
     DbRec *r = dbs->seq ? dn_find(dbs->seq) : NULL; H x = r ? dn_rec_hash(r) : (H){ 0, 0 }; DnHdr h; Buf b = { 0 };
-    if (dn_send(fd, DN_SUB, dbs->seq, 0, &x, r ? 16 : 0) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost", addr); dn_close(fd); free(b.p); return -1; }
-    if (h.type == DN_OK) { free(b.p); return fd; }
+    if (dn_send(fd, DN_SUB, dbs->seq, dn_ncl ? dn_term << 1 | 1 : 0, &x, r ? 16 : 0) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost", addr); dn_close(fd); free(b.p); return -1; }
+    if (h.type == DN_OK) { if (dn_ncl) dn_cl_adopt(h.b, (u8 *)b.p, (u32)b.n); free(b.p); return fd; } /* a member: it acknowledges what it holds (DN_ACK) */
+    if (dn_ncl && h.type == DN_ERR && strstr(b.p, "another one")) { snprintf(err, en, "%s: %.*s", addr, (int)strnlen(b.p, b.n), b.p); dn_close(fd); free(b.p); return -2; } /* history this copy has and the primary has not: never acknowledged, copied afresh */
     if (h.type == DN_BEHIND) { snprintf(err, en, "%s keeps commits from %llu on; this copy is at %llu", addr, (unsigned long long)h.a, (unsigned long long)dbs->seq); }
     else snprintf(err, en, "%s: %.*s", addr, h.type == DN_ERR ? (int)strnlen(b.p, b.n) : 7, h.type == DN_ERR ? b.p : "refused");
     dn_close(fd); free(b.p); return h.type == DN_BEHIND ? -2 : -1;
@@ -220,9 +252,9 @@ static void dn_apply(u64 seq, const u8 *p, u32 n) {
     if (!dn_ops_ok(p, p + n)) die("db: a malformed commit %llu from upstream", (unsigned long long)seq);
     if (dn_nlk) dn_layout_check(p, p + n); /* before the copy holds it: a worker that reruns on it will not commit */
     static DbWs w; dbs_lock(); DbSnap cur = dbs_cur(); if (seq != cur.seq + 1) die("db: commit %llu arrived after %llu", (unsigned long long)seq, (unsigned long long)cur.seq);
-    u64 mark = arena_ctl[0]; i64 x = dn_apply_ops(cur.root, p, p + n, &w); u64 s = dbs_commit_ws(cur.root, x, &w);
+    u64 mark = arena_ctl[0]; i64 x = dn_apply_ops(cur.root, p, p + n, &w); u64 s = n ? dbs_commit_ws(cur.root, x, &w) : dbs_commit_mark();
     if (s != seq) die("db: commit %llu changed nothing here: this copy has diverged", (unsigned long long)seq);
-    dn_note(s); __atomic_store_n(&dbs->durable, s, __ATOMIC_RELEASE); /* durable on the primary, which is what an answer waits for */
+    dn_note(s); if (!dn_ncl) __atomic_store_n(&dbs->durable, s, __ATOMIC_RELEASE); /* durable on the primary, which is what an answer waits for; a cluster member syncs before it acknowledges */
     dbs_unlock(); arena_ctl[0] = mark; if (dbs_shared) os_wake32((u32 *)&dbs->seq);
 }
 /* ---- an application's follower: a process of its own that replays the stream into the shared store */
@@ -354,13 +386,16 @@ static int dn_migrate(const char *dir, int check, int lock_s) {
     fprintf(stderr, "migrate: committed as %llu on %s (%d keys written, %.1f s under the lock)\n", (unsigned long long)s, dn_paddr, w.n, now() - t0); return 0;
 }
 /* ---- the server: the primary (commits) or a replica (follows its upstream); both send copies and logs */
-typedef struct { int fd, auth, sub, dead, wout, up, wlock, held; double hold; u8 *in; size_t nin, cap; Buf out; size_t sent; u64 need, next; u8 chal[32]; } DnC;
+typedef struct { int fd, auth, sub, dead, wout, up, wlock, held, member, leasew, peer, pst, conning; double hold, lw_at; u64 acked, hbk; u8 *in; size_t nin, cap; Buf out; size_t sent; u64 need, next; u8 chal[32]; } DnC;
 static DnC **dn_cs; static int dn_nc, dn_ep, dn_ls, dn_rep; static DnC *dn_upc; static u64 dn_ncommit, dn_nconflict;
 static void *dn_holder; static double dn_held_at, dn_hold_lim; /* the connection holding the commit lock, since when */
-static u64 dn_top(void) { return dn_rep ? dbs->seq : __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE); }
+static u64 dn_top(void) { /* what copies may hold and answers may wait for: in a cluster, what enough members hold (the commit point) */
+    if (dn_ncl) return dn_rep ? (dn_cp < dbs->seq ? dn_cp : dbs->seq) : dn_cp;
+    return dn_rep ? dbs->seq : __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE); }
 static void dn_answer(DnC *c, int type, u64 a, u64 b, const void *p, u32 n) { dn_hdr(&c->out, type, a, b, (n + 7) & ~7u); if (n) bput(&c->out, p, n); dn_pad(&c->out); }
 static void dn_err(DnC *c, const char *m) { dn_answer(c, DN_ERR, 0, 0, m, (u32)strlen(m) + 1); c->dead = 2; } /* 2: close once the answer is out */
 static int dn_flush(DnC *c) {
+    if (c->conning) return 1; /* still connecting: OUT means connected (src/dbnet.c, dn_dial_async) */
     while (c->sent < c->out.n) { ssize_t w = dn_io(c->fd, c->out.p + c->sent, c->out.n - c->sent, 1); if (w < 0 && errno == EINTR) continue;
         if (w < 0 && errno == EAGAIN && dn_wantrd) return 1; /* TLS waits for the peer (a handshake): the turn's flush tries again */
         if (w < 0 && errno == EAGAIN) { if (!c->wout) { ev_mod(dn_ep, c->fd, OS_IN | OS_OUT, c); c->wout = 1; } return 1; } if (w <= 0) return -1; c->sent += w; }
@@ -449,30 +484,119 @@ static void dn_snap(DnC *c) {
     if (pid > 0) waitpid(pid, 0, 0); if (rfd >= 0) close(rfd);
     if (pid < 0) dn_err(c, "cannot fork the copy"); else { c->out.n = c->sent = 0; c->dead = 1; }
 }
+/* ---- a cluster: heartbeats, acknowledgements, the commit point, the lease, votes.  A commit is answered once the
+ * primary and dn_syncn members hold it on disk (the commit point); a member that hears nothing from a primary for
+ * --failover-ms asks the others for votes, first without changing anything (a pre-vote, so that a member cut off alone
+ * cannot raise terms), then for real, and becomes the primary with dn_ncl - dn_syncn votes: every such set shares a member
+ * with every set that acknowledged a commit, and votes go only to a copy whose (last term, last commit) is not older, so
+ * the new primary holds every answered commit.  The old primary answers read versions only under a lease, the send
+ * time of a heartbeat dn_syncn members acknowledged plus 0.9 x --failover-ms: no member that acknowledged it votes before
+ * that has passed, so no read on the old primary misses a commit the new one answered */
+static DnC *dn_add(int fd); static void dn_vote_srv(DnC *c, DnHdr *h, const u8 *p); static void dn_step_down(const char *why);
+static u64 dn_hbk, dn_hbn, dn_ack_sent, dn_hbk_sent; static double dn_hbt[256], dn_hb_at, dn_look_at, dn_tl_at; static int dn_votes_needed(void) { int v = dn_ncl - dn_syncn, m = dn_ncl / 2 + 1; return v > m ? v : m; }
+static void dn_step_down(const char *why) {
+    if (dn_rep) return; fprintf(stderr, "pure db: no longer the primary (%s, term %llu)\n", why, (unsigned long long)dn_term);
+    dn_rep = 1; dn_holder = 0; dn_heard = now(); for (int i = 0; i < dn_nc; i++) if (!dn_cs[i]->up) dn_cs[i]->dead = 1; /* clients find the new primary; their unanswered commits are unknown, as after any loss of the primary */
+}
+static void dn_become_primary(void) {
+    dbs_sync(dbs->seq); dbs_lock(); u64 s = dbs_commit_mark(); dbs_unlock(); dbs_sync(s); dn_tstart = s;
+    if (dn_ntl == 64) { memmove(dn_tl, dn_tl + 1, 63 * 16); dn_ntl--; } dn_tl[dn_ntl][0] = dn_term; dn_tl[dn_ntl][1] = s; dn_ntl++; dn_cl_save();
+    if (dn_upc) dn_upc->dead = 1; dn_rep = 0; dn_lease = 0; dn_hb_at = 0; dn_tl_at = now();
+    fprintf(stderr, "pure db: %s is the primary at term %llu from commit %llu\n", dn_cl[dn_self], (unsigned long long)dn_term, (unsigned long long)s);
+}
+/* connections this member opens to the others, driven by the event loop like any other (two members dialling each other
+ * at once would wait on each other otherwise): peer 1 looks for the primary to follow, peer 2 asks for a vote */
+static int dn_vround = -1, dn_votes; static double dn_vend;
+static DnC *dn_dial_async(const char *addr, int kind) {
+    char host[256]; const char *c = strrchr(addr, ':'); if (!c || c == addr || c - addr >= 255) return 0; memcpy(host, addr, c - addr); host[c - addr] = 0;
+    struct addrinfo hi = { 0 }, *ai; hi.ai_family = AF_UNSPEC; hi.ai_socktype = SOCK_STREAM; if (getaddrinfo(host, c + 1, &hi, &ai)) return 0;
+    int fd = socket(ai->ai_family, ai->ai_socktype, 0); if (fd < 0 || fd >= DN_MAXFD) { if (fd >= 0) close(fd); freeaddrinfo(ai); return 0; }
+    os_nonblock(fd); int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) && errno != EINPROGRESS) { close(fd); freeaddrinfo(ai); return 0; } freeaddrinfo(ai);
+    if (dbtls_on_client()) dn_ssl[fd] = dbtls_connect_nb(fd, host);
+    DnC *n = dn_add(fd); n->peer = kind; n->auth = 1; n->conning = 1; ev_mod(dn_ep, fd, OS_IN | OS_OUT, n); n->wout = 1; return n;
+}
+static void dn_cl_drop_up(void) { if (dn_upc && dn_rep) dn_upc->dead = 1; }
+static void dn_peers(int kind) { for (int i = 0; i < dn_ncl; i++) if (i != dn_self) dn_dial_async(dn_cl[i], kind); }
+static void dn_peers_drop(int kind) { for (int i = 0; i < dn_nc; i++) if (dn_cs[i]->peer == kind) dn_cs[i]->dead = 1; }
+static void dn_vote_round(int pre) {
+    if (!pre) { dn_term++; dn_voted = dn_self + 1; dn_cl_save(); } dn_vround = pre; dn_votes = 1; dn_vend = now() + 0.5; dn_peers_drop(2); dn_peers(2);
+}
+static void dn_peer_frame(DnC *c, DnHdr *h, const u8 *p) {
+    if (h->type == DN_CHAL && h->len == 32) { u8 mac[32]; hmac256(dn_key, dn_keyn, p, 32, mac); dn_answer(c, DN_AUTH, DN_VER, 0, mac, 32); return; }
+    if (h->type == DN_OK && c->pst == 0) { c->pst = 1;
+        if (c->peer == 2) { u64 q[3] = { dn_last_term(), (u64)dn_self, (u64)dn_vround }; dn_answer(c, DN_VOTE, dn_term + dn_vround, dbs->seq, q, sizeof q); return; }
+        if (!(h->b & 1) || dn_upc || !dn_rep) { c->dead = 1; return; } /* not a primary (or one was found meanwhile) */
+        DbRec *r = dbs->seq ? dn_find(dbs->seq) : NULL; H x = r ? dn_rec_hash(r) : (H){ 0, 0 }; dn_answer(c, DN_SUB, dbs->seq, dn_term << 1 | 1, &x, r ? 16 : 0); return; }
+    if (c->peer == 2) { c->dead = 1; if (h->type != DN_VOTED || dn_vround < 0) return;
+        if (h->a > dn_term + dn_vround) { dn_cl_term(h->a); dn_vround = -1; dn_peers_drop(2); dn_heard = now(); return; }
+        if (h->b && ++dn_votes >= dn_votes_needed()) { if (dn_vround) dn_vote_round(0); else { dn_vround = -1; dn_peers_drop(2); dn_become_primary(); } } return; }
+    if (h->type == DN_OK && c->pst == 1 && dn_rep && !dn_upc) { dn_cl_adopt(h->b, p, h->len); c->peer = 0; c->up = 1; dn_upc = c; dn_heard = now(); dn_ack_sent = 0; dn_hbk_sent = ~0ULL; dn_peers_drop(1);
+        fprintf(stderr, "pure db: %s follows the primary at term %llu from commit %llu\n", dn_cl[dn_self], (unsigned long long)dn_term, (unsigned long long)dbs->seq); return; }
+    if (h->type == DN_BEHIND) dn_resync(dbs_dir, "fell behind the primary's log");
+    if (h->type == DN_ERR && strstr((char *)p, "another one")) { char m[300]; snprintf(m, sizeof m, "the primary: %.*s", (int)strnlen((char *)p, h->len), p); dn_resync(dbs_dir, m); }
+    c->dead = 1;
+}
+static void dn_vote_srv(DnC *c, DnHdr *h, const u8 *p) {
+    if (!dn_ncl || h->len != 24) { dn_err(c, "not a cluster member"); return; } const u64 *q = (const u64 *)p; u64 t = h->a; int pre = q[2] != 0;
+    int alive = dn_rep ? dn_upc && !dn_upc->dead && now() - dn_heard < dn_fail_s : (!dn_syncn || now() < dn_lease); /* a primary this member still hears from (or is): no vote */
+    if (t < dn_term || alive) { dn_answer(c, DN_VOTED, dn_term, 0, 0, 0); c->dead = 2; return; }
+    if (!pre && t > dn_term) { dn_cl_term(t); dn_step_down("a member asked for votes at a newer term"); }
+    u64 mt = dn_last_term(); int ok = (q[0] > mt || (q[0] == mt && h->b >= dbs->seq)) && (pre || !dn_voted || dn_voted == q[1] + 1);
+    if (ok && !pre) { dn_voted = q[1] + 1; dn_cl_save(); dn_heard = now(); dn_cl_drop_up(); }
+    dn_answer(c, DN_VOTED, dn_term, ok, 0, 0); c->dead = 2;
+}
+/* once per loop turn in a cluster */
+static void dn_cl_turn(void) {
+    double t = now();
+    if (!dn_rep) {
+        if (t - dn_hb_at >= 0.05) { dn_hb_at = t; dn_hbn++; dn_hbt[dn_hbn & 255] = t; for (int i = 0; i < dn_nc; i++) if (dn_cs[i]->member && !dn_cs[i]->dead) dn_answer(dn_cs[i], DN_HB, dn_cp, dn_term, &dn_hbn, 8); }
+        u64 ac[16], hk[16]; int nm = 0; for (int i = 0; i < dn_nc && nm < 16; i++) { DnC *c = dn_cs[i]; if (!c->member || c->dead) continue; int j = nm++; while (j && ac[j - 1] < c->acked) { ac[j] = ac[j - 1]; j--; } ac[j] = c->acked;
+            j = nm - 1; while (j && hk[j - 1] < c->hbk) { hk[j] = hk[j - 1]; j--; } hk[j] = c->hbk; }
+        u64 d = __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), cand = !dn_syncn ? d : nm >= dn_syncn ? (ac[dn_syncn - 1] < d ? ac[dn_syncn - 1] : d) : 0;
+        if (cand >= dn_tstart && cand > dn_cp) dn_cp = cand;
+        if (dn_syncn && nm >= dn_syncn && hk[dn_syncn - 1] && dn_hbn - hk[dn_syncn - 1] < 256) { double l = dn_hbt[hk[dn_syncn - 1] & 255] + 0.9 * dn_fail_s; if (l > dn_lease) dn_lease = l; }
+        if (dn_syncn && t - (dn_lease > dn_tl_at ? dn_lease : dn_tl_at) > dn_fail_s) { dn_step_down("no lease from the members"); return; } /* cut off: the others may have elected another */
+        for (int i = 0; i < dn_nc; i++) { DnC *c = dn_cs[i]; if (!c->leasew) continue;
+            if (t < dn_lease) { c->leasew = 0; dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); } else if (t - c->lw_at > dn_fail_s) { c->leasew = 0; dn_err(c, "this primary cannot reach enough members"); } }
+        return; }
+    if (dn_upc && !dn_upc->dead && t - dn_heard > dn_fail_s) { dn_upc->dead = 1; return; } /* a primary that went quiet (stopped, cut off) */
+    if (dn_upc && !dn_upc->dead) { if (dbs->seq > __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE)) dbs_sync(dbs->seq); u64 d = __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE);
+        if (d > dn_ack_sent || dn_hbk != dn_hbk_sent) { dn_ack_sent = d; dn_hbk_sent = dn_hbk; dn_answer(dn_upc, DN_ACK, d, dn_hbk, 0, 0); } }
+    if (dn_vround >= 0 && t > dn_vend) { dn_vround = -1; dn_peers_drop(2); dn_heard = t; } /* no quorum in time: wait another timeout */
+    if (dn_vround < 0 && t - dn_heard > dn_fail_s + dn_jit) { dn_jit = (rand() % 1000) * dn_fail_s / 2000.0; dn_vote_round(1); }
+}
+static void dn_upstream_cl(void) { /* a member without a primary: ask the others now and then */
+    double t = now(); if (t - dn_look_at < 0.2) return; dn_look_at = t; dn_peers_drop(1); dn_peers(1);
+}
 static void dn_grant(DnC *c) { DbSnap v = dbs_cur(); dn_holder = c; dn_held_at = now(); dn_hold_lim = c->hold; c->wlock = 0; dn_answer(c, DN_LOCKED, v.seq, 0, 0, 0); if (v.seq > c->need) c->need = v.seq; }
 static void dn_release(void *c) { if (dn_holder == c) dn_holder = 0; }
 static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
     if (!c->auth) { u8 m[32]; hmac256(dn_key, dn_keyn, c->chal, 32, m);
         if (h->type != DN_AUTH || h->len != 32 || h->a != DN_VER) { dn_err(c, "handshake: another protocol or version"); return; }
         if (dn_haskey && !dn_eq(m, p, 32)) { dn_err(c, "authentication failed (--key)"); return; }
-        c->auth = 1; dn_answer(c, DN_OK, dbs->seq, 0, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; }
+        c->auth = 1; dn_answer(c, DN_OK, dbs->seq, dn_term << 1 | !dn_rep, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; }
     switch (h->type) {
     case DN_COMMIT: dn_commit_srv(c, h, p); dn_release(c); return;
     case DN_LOCK: if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; } c->hold = h->a ? (h->a > 3600000 ? 3600 : h->a / 1e3) : 0.1; /* a: how long the holder may stay quiet, in ms (pure migrate) */
         if (!dn_holder) dn_grant(c); else c->wlock = 1; return;
     case DN_CODE: dn_deploy(c, p, h->len); return;
     case DN_UNLOCK: dn_release(c); dn_answer(c, DN_OK, 0, 0, 0, 0); return;
-    case DN_SEQ: dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); return;
+    case DN_SEQ: if (dn_ncl && (dn_rep || (dn_syncn && now() >= dn_lease))) { if (dn_rep) { dn_err(c, "this is a replica: ask the primary"); return; } c->leasew = 1; c->lw_at = now(); return; } /* answered once enough members confirm this is still the primary */
+        dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); return;
+    case DN_ACK: if (c->member) { if (h->a > c->acked) c->acked = h->a; c->hbk = h->b; } return;
+    case DN_VOTE: dn_vote_srv(c, h, p); return;
     case DN_SNAP: dn_snap(c); return;
     case DN_SUB: { u64 from = h->a; DbRec *r;
+        if (h->b & 1) { if (!dn_ncl || dn_rep) { dn_err(c, "not the primary"); return; } if (h->b >> 1 > dn_term) { dn_cl_term(h->b >> 1); dn_step_down("a member has a newer term"); return; } c->member = 1; }
         if (from > dbs->seq) { dn_err(c, "the copy is ahead of this database: it belongs to another one"); return; }
         if (from < dbs->seq && !dn_find(from + 1)) { dn_answer(c, DN_BEHIND, dbs->seq, 0, 0, 0); c->dead = 2; return; }
         if (h->len == 16 && from && (r = dn_find(from))) { H x = dn_rec_hash(r); if (!heq(x, *(H *)p)) { dn_err(c, "the copy's last commit differs from this database's: it belongs to another one"); return; } }
-        c->sub = 1; c->next = from + 1; dn_answer(c, DN_OK, dbs->seq, 0, 0, 0); return; }
+        c->sub = 1; c->next = from + 1; dn_answer(c, DN_OK, dbs->seq, dn_term, dn_ncl ? dn_tl : 0, dn_ncl ? 16 * dn_ntl : 0); return; }
     default: dn_err(c, "unexpected message"); }
 }
 static void dn_feed(DnC *c) { /* records up to what may be shipped, about 1 MB a turn per subscriber */
-    u64 top = dn_top();
+    u64 top = c->member ? __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE) : dn_top();
     while (c->next <= top && c->out.n - c->sent < (1 << 20)) { DbRec *r = dn_find(c->next);
         if (!r) { dn_answer(c, DN_BEHIND, dbs->seq, 0, 0, 0); c->sub = 0; c->dead = 2; return; }
         u32 n = (u32)(r->len - r->pad); dn_hdr(&c->out, DN_REC, r->seq, 0, n); bput(&c->out, r + 1, n); c->next++; }
@@ -488,7 +612,11 @@ static void dn_frames(DnC *c) {
         if (c->nin - o < sizeof *h + h->len) break; const u8 *p = c->in + o + sizeof *h;
         if (c->wlock || (dn_holder && dn_holder != c && h->type == DN_COMMIT)) { c->held = 1; break; } /* waits for the commit lock */
         c->held = 0;
-        if (c->up) { if (h->type == DN_REC) dn_apply(h->a, p, h->len); else if (h->type == DN_BEHIND) dn_resync(dbs_dir, "fell behind the upstream's log");
+        if (c->peer) dn_peer_frame(c, h, p);
+        else if (c->up) { dn_heard = now();
+            if (h->type == DN_REC) dn_apply(h->a, p, h->len); else if (h->type == DN_BEHIND) dn_resync(dbs_dir, "fell behind the upstream's log");
+            else if (h->type == DN_HB && h->len == 8) { if (h->b < dn_term) { c->dead = 1; break; } dn_cl_term(h->b); if (h->a > dn_cp) dn_cp = h->a; dn_hbk = *(u64 *)p; }
+            else if (h->type == DN_ERR && dn_ncl) { fprintf(stderr, "pure db: the primary: %.*s\n", (int)strnlen((char *)p, h->len), p); c->dead = 1; break; }
             else if (h->type == DN_ERR) die("db: %s: %.*s", dn_faddr, (int)strnlen((char *)p, h->len), p); }
         else dn_frame(c, h, p);
         o += sizeof *h + h->len; }
@@ -512,7 +640,7 @@ static void *dn_sync_main(void *a) { (void)a;
 }
 static const char *dn_tcert, *dn_tkey;
 static void dn_tls_ca(const char *path) { const char *e = dbtls_client(path); if (e) die("db: TLS: %s: %s", path, e); }
-static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--tls-ca FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db deploy FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
+static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--tls-ca FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] [--cluster A,B,C --self B [--sync N] [--failover-ms MS]] | pure db deploy FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
 /* pure db deploy FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE] */
 static int dn_deploy_main(int argc, char **argv) {
     Buf b = { 0 }; u64 n = 0; bput(&b, &n, 8);
@@ -530,14 +658,21 @@ static int dn_deploy_main(int argc, char **argv) {
 static int dbnet_main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[2], "deploy")) return dn_deploy_main(argc, argv);
     if (argc < 3) dn_usage(); int rep = !strcmp(argv[2], "replica"); if (!rep && strcmp(argv[2], "serve")) dn_usage();
-    const char *dir = 0, *bind_a = 0; int port = 5433; char *app[64]; int napp = 0;
+    const char *dir = 0, *bind_a = 0, *cl_self = 0; int port = 5433, cl_sync = -1, port_set = 0; char *app[64]; int napp = 0;
     { int k = 3; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--app")) { while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) && napp < 64) app[napp++] = argv[++i]; } else argv[k++] = argv[i]; } argc = k; }
     for (int i = 3; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--config")) { if (cf_n == 16) die("at most 16 --config files"); cf_files[cf_n++] = argv[i + 1]; continue; }
         if (!strcmp(argv[i], "--app-key")) { mac_add_key(argv[i + 1]); continue; }
+        if (!strcmp(argv[i], "--cluster")) { char *l = strdup(argv[i + 1]); for (char *t = strtok(l, ","); t && dn_ncl < 16; t = strtok(0, ",")) dn_cl[dn_ncl++] = t; continue; }
+        if (!strcmp(argv[i], "--self")) { cl_self = argv[i + 1]; continue; } if (!strcmp(argv[i], "--sync")) { cl_sync = atoi(argv[i + 1]); continue; }
+        if (!strcmp(argv[i], "--failover-ms")) { dn_fail_s = atoi(argv[i + 1]) / 1e3; if (dn_fail_s < 0.2) dn_fail_s = 0.2; continue; }
         if (!strcmp(argv[i], "--tls-cert")) { dn_tcert = argv[i + 1]; continue; } if (!strcmp(argv[i], "--tls-key")) { dn_tkey = argv[i + 1]; continue; }
-        if (!strcmp(argv[i], "--tls-ca")) { dn_tls_ca(argv[i + 1]); continue; } if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+        if (!strcmp(argv[i], "--tls-ca")) { dn_tls_ca(argv[i + 1]); continue; } if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) { port = atoi(argv[i + 1]); port_set = 1; }
         else if (!strcmp(argv[i], "--bind")) bind_a = argv[i + 1]; else if (!strcmp(argv[i], "--key")) dn_load_key(argv[i + 1]); else if (!strcmp(argv[i], "--follow")) dn_faddr = argv[i + 1]; else dn_usage(); }
-    if (!dir || (rep && !dn_faddr) || (rep && napp)) dn_usage(); dn_rep = rep;
+    if (dn_ncl) { if (rep || dn_faddr || !cl_self) die("db: --cluster A,B,C needs --self (one of them) and pure db serve, not --follow");
+        for (int i = 0; i < dn_ncl; i++) if (!strcmp(dn_cl[i], cl_self)) dn_self = i; if (dn_self < 0) die("db: --self %s is not in --cluster", cl_self);
+        dn_syncn = cl_sync >= 0 ? cl_sync : dn_ncl / 2; if (dn_syncn > dn_ncl - 1) die("db: --sync %d: a cluster of %d has %d other members", dn_syncn, dn_ncl, dn_ncl - 1);
+        if (!port_set) { const char *c = strrchr(cl_self, ':'); if (c) port = atoi(c + 1); } dn_faddr = "the primary"; rep = 1; }
+    if (!dir || (rep && !dn_faddr) || (rep && napp && !dn_ncl)) dn_usage(); dn_rep = rep;
     if (napp) { load_files(app, napp); double tc; compile_all(0, &tc); pack_flush(); mac_serving = 1; dn_app = 1; dn_fp = dn_fingerprint(files_version(ld_fh, ld_n));
         struct sigaction sa = { 0 }; sa.sa_handler = dn_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
         fprintf(stderr, "pure db: runs conflicting transactions of %d files itself (%d defs compiled in %.1f ms)\n", napp, nall, tc * 1e3); }
@@ -547,31 +682,41 @@ static int dbnet_main(int argc, char **argv) {
     struct in_addr ba; if (inet_pton(AF_INET, bind_a, &ba) != 1) die("db: --bind %s: an IPv4 address", bind_a);
     if (!dn_haskey && (ntohl(ba.s_addr) >> 24) != 127) die("db: listening beyond loopback needs --key FILE (a shared secret every client presents)");
     signal(SIGPIPE, SIG_IGN); struct sigaction st = { 0 }; st.sa_handler = dn_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0);
-    if (rep) { char p[4200]; struct stat sb; snprintf(p, sizeof p, "%s/data", dir); if (stat(p, &sb)) dn_bootstrap(dn_faddr, dir); }
+    if (rep && !dn_ncl) { char p[4200]; struct stat sb; snprintf(p, sizeof p, "%s/data", dir); if (stat(p, &sb)) dn_bootstrap(dn_faddr, dir); }
+    if (dn_ncl) { char p[4200], q[4200], l[1024] = "", err[600]; size_t o = 0; struct stat sb; snprintf(p, sizeof p, "%s/data", dir); snprintf(q, sizeof q, "%s/data.stale", dir);
+        for (int i = 0; i < dn_ncl; i++) if (i != dn_self) o += snprintf(l + o, sizeof l - o, "%s%s", o ? "," : "", dn_cl[i]); if (!strchr(l, ',')) strcat(l, ",");
+        /* no copy yet: one from the primary; a fresh cluster (no primary, nothing set aside) starts empty and elects one */
+        for (int i = 0; stat(p, &sb); i++) { dn_conn_ms = 500; int fd = dn_dial(l, err, sizeof err); dn_conn_ms = 3000; if (fd >= 0) { dn_close(fd); dn_bootstrap(l, dir); break; }
+            if (i >= 4 && stat(q, &sb)) break; if (i == 4) fprintf(stderr, "pure db: %s was set aside; waiting for a primary to copy from\n", q); usleep(500000); } }
     dbstore_open(dir, 0, 1, 0, 0); dn_ep = ev_open();
+    if (dn_ncl) { dn_cl_load(); dn_heard = now(); srand((unsigned)getpid() ^ (unsigned)(now() * 1e6)); dn_jit = (rand() % 1000) * dn_fail_s / 2000.0; }
     dn_ls = os_listen_socket(); int one = 1; setsockopt(dn_ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = ba };
     if (bind(dn_ls, (struct sockaddr *)&a, sizeof a) || listen(dn_ls, 1024)) die("db: cannot listen on %s:%d", bind_a, port);
     ev_add(dn_ep, dn_ls, OS_IN, 0);
-    if (rep) dn_upstream();
-    static DnC dn_sc; if (!rep) { if (pipe(dn_spipe)) die("db: pipe"); os_nonblock(dn_spipe[0]); ev_add(dn_ep, dn_spipe[0], OS_IN, &dn_sc);
+    if (rep && !dn_ncl) dn_upstream();
+    static DnC dn_sc; if (!rep || dn_ncl) { if (pipe(dn_spipe)) die("db: pipe"); os_nonblock(dn_spipe[0]); ev_add(dn_ep, dn_spipe[0], OS_IN, &dn_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); pthread_t t; if (pthread_create(&t, 0, dn_sync_main, 0)) die("db: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
+    if (dn_ncl) fprintf(stderr, "pure db: member %s of %d (commits wait for %d more, %d votes elect) on %s:%d at commit %llu, term %llu%s%s\n", dn_cl[dn_self], dn_ncl, dn_syncn, dn_votes_needed(), bind_a, port, (unsigned long long)dbs->seq, (unsigned long long)dn_term, dn_haskey ? ", clients authenticate with --key" : "", dbtls_on_server() ? ", TLS 1.3" : ""); else
     fprintf(stderr, "pure db: %s %s on %s:%d at commit %llu%s%s\n", rep ? "replica of" : "primary", rep ? dn_faddr : dir, bind_a, port, (unsigned long long)dbs->seq, dn_haskey ? ", clients authenticate with --key" : "", dbtls_on_server() ? ", TLS 1.3" : "");
     OsEvent evs[256];
     for (;;) { if (dn_stop) { dbs_shutdown(); fprintf(stderr, "pure db: stopped at commit %llu (%llu commits, %llu conflicts, %llu rerun here)\n", (unsigned long long)dbs->seq, (unsigned long long)dn_ncommit, (unsigned long long)dn_nconflict, (unsigned long long)dn_nrerun); return 0; }
-        int k = ev_wait_ms(dn_ep, evs, 256, dn_holder ? 10 : -1); if (k < 0) { if (errno == EINTR) continue; die("db: waiting for events"); }
+        int k = ev_wait_ms(dn_ep, evs, 256, dn_ncl ? 20 : dn_holder ? 10 : -1); if (k < 0) { if (errno == EINTR) continue; die("db: waiting for events"); }
         for (int i = 0; i < k; i++) { DnC *c = ev_ptr(&evs[i]);
             if (c == &dn_sc) { char b[256]; while (read(dn_spipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: its answers go below */
             if (!c) { for (;;) { int fd = os_accept(dn_ls); if (fd < 0) break; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
                     if (fd >= DN_MAXFD) { close(fd); continue; } if (dbtls_on_server()) dn_ssl[fd] = dbtls_accept(fd);
                     DnC *n = dn_add(fd); rand_bytes(n->chal, 32); dn_answer(n, DN_CHAL, DN_VER, 0, n->chal, 32); } continue; }
             if (c->dead) continue;
-            if (ev_out(&evs[i]) && dn_flush(c) < 0) { c->dead = 1; continue; }
+            if (c->conning && ev_out(&evs[i])) { c->conning = 0; int so = 0; socklen_t sl = sizeof so; if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &so, &sl) || so) { c->dead = 1; continue; }
+                if (dn_ssl[c->fd]) dbtls_kick(dn_ssl[c->fd]); if (c->out.n == c->sent) { ev_mod(dn_ep, c->fd, OS_IN, c); c->wout = 0; } }
+            else if (ev_out(&evs[i]) && dn_flush(c) < 0) { c->dead = 1; continue; }
             if (!(ev_bits(&evs[i]) & (EV_IN | EV_HUP))) continue;
             int r = dn_read(c); dn_frames(c); if (r < 0 && !c->dead) c->dead = 1; }
         if (dn_holder && now() - dn_held_at > dn_hold_lim) dn_holder = 0; /* a holder that went quiet */
         for (int pass = 0; pass < 2 && !dn_holder; pass++) for (int i = 0; i < dn_nc && !dn_holder; i++) { DnC *c = dn_cs[i]; /* waiters in order, then held commits */
             if (c->dead) continue; if (!pass && c->wlock) { dn_grant(c); dn_frames(c); } else if (pass && c->held) dn_frames(c); }
+        if (dn_ncl) dn_cl_turn();
         /* group commit: one fdatasync for every commit this turn answers, before any answer leaves */
         u64 mx = 0; for (int i = 0; i < dn_nc; i++) if (dn_cs[i]->need > mx) mx = dn_cs[i]->need;
         if (!dn_rep && mx > __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE)) { pthread_mutex_lock(&dn_sm); int idle = dn_swant <= dn_sdone; if (!idle && mx > dn_swant) { dn_swant = mx; pthread_cond_signal(&dn_scv); } pthread_mutex_unlock(&dn_sm);
@@ -583,5 +728,5 @@ static int dbnet_main(int argc, char **argv) {
             if (c->dead == 2 && c->out.n == c->sent) c->dead = 1;
             if (c->dead == 1) { if (c == dn_upc) { dn_upc = 0; fprintf(stderr, "pure db: lost %s at commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); } dn_free(c); continue; }
             dn_cs[j++] = c; }
-        dn_nc = j; if (dn_rep && !dn_upc) dn_upstream(); }
+        dn_nc = j; if (dn_rep && !dn_upc) { if (dn_ncl) dn_upstream_cl(); else dn_upstream(); } }
 }
