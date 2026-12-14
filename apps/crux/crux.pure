@@ -294,8 +294,8 @@
       (let kind (or-default (http.query q "type") "custom") (let act (http.query q "active") (let limit (page-limit (http.query q "limit"))
       (let on (if (bytes.eq act "All") 0 (active-of act)) (let n1 (min (climbs.by-list.count d gid on kind) 20000) (let n0 (if (bytes.eq act "All") (min (climbs.by-list.count d gid 1 kind) 20000) 0)
       (let all (arr (+ n1 n0) i (if (< i n1) (climbs.by-list.nth d gid on kind i) (climbs.by-list.nth d gid 1 kind (- i n1))))
-      (let f (filters-of q) (let none (or (> (len (http.query q "list")) 0) (or (> (len (http.query q "photo")) 0) (bytes.eq (http.query q "only_with_beta_videos") "true"))) ; lists, photos, beta videos: not ported
-      (let ok (if none (arr 0 i 0) (search.compact (arr (len all) i i) (arr (len all) i (passes d (get all i (zero climbs)) uid f))))
+      (let f (filters-of q) (let lid (body-int q "list") (let none (or (> (len (http.query q "photo")) 0) (bytes.eq (http.query q "only_with_beta_videos") "true")) ; photos, beta videos: not ported (a list the viewer may not see holds nothing)
+      (let ok (if none (arr 0 i 0) (search.compact (arr (len all) i i) (arr (len all) i (and (passes d (get all i (zero climbs)) uid f) (or (<= lid 0) (and (sees-list (climb_lists.get d lid) uid) (has-climb d lid (. climbs id (get all i (zero climbs))))))))))
       (let cs (arr (len ok) i (get all (get ok i 0) (zero climbs)))
       (let sort (sort-name (http.query q "sort")) (let rev (bytes.eq (http.query q "reverse") "true")
       (let names (let g (grades d gid) (arr (len g) i (. gym_grades name (get g i (zero gym_grades)))))
@@ -305,7 +305,7 @@
       (let last (get cs (get o (- (+ start take) 1) 0) (zero climbs))
         (ok-json d (json.obj (json.f+ (json.f+ (json.f "data" (json.list (arr take i (outline-json d (get cs (get o (+ start i) 0) (zero climbs)) uid (imgs x)))))
             (json.f "cursor" (if more (json.str (bytes.cat3 (cursor-val d last sort) "|" (bytes.format-int (. climbs id last)))) (json.null))))
-          (json.f+ (json.f "hasMore" (json.bool more)) (json.f "total" (json.int (len cs))))))))))))))))))))))))))))))))))
+          (json.f+ (json.f "hasMore" (json.bool more)) (json.f "total" (json.int (len cs)))))))))))))))))))))))))))))))))))
 ; writes
 (def follow-ok ((s gym_follows.saved) (d db)) db (case gym_follows.saved s (ok (d2) d2) (taken (i) d)))
 (def follow ((d db) uid gid now) db
@@ -481,13 +481,9 @@
     (if (route.post q "/api/delete_climb_private_comment/:id") (api-delete-note x)
     (if (route.post q "/api/climbs/:climb_id/rate") (api-rate x)
     (if (route.post q "/api/climbs/:climb_id/propose_grade") (api-propose-grade x)
-    (if (route.get q "/api/climbs/:id/lists") (on-climb x (json.empty-arr))
-    (if (route.get q "/api/climbs/:id/get_badge_list_that_climb_is_in") (on-climb x (json.empty-obj))
     (if (route.get q "/api/climbs/:id/get_rating") (api-get-rating x)
     (if (route.get q "/api/climbs/:id/get_grade_proposal") (api-get-proposal x)
-    (if (route.get q "/api/gyms/:gym_slug/badged_climbs")
-      (if (== (find-gym (. cx db x) (route.seg q 3)) 0) (fail (. cx db x) 404 "Couldn't find that gym") (ok-json (. cx db x) (json.empty-arr)))
-      (social-calls x))))))))))))))))
+      (social-calls x)))))))))))))
 ; ---- the Profile tab.  Teams and user blocks are not ported yet: they answer as for a climber with none.
 (def api-user-outline ((x cx)) http.tx ; GET /api/user_outline/:id
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
@@ -617,9 +613,9 @@
   (let p (provider-name w) (let found (login-id d p (oidc.sub w))
     (if (> found 0) (new account d found)
       (let id (users.next-id d) (let nm (oidc.name w)
-        (new account (users-ok (users.save d (with users (users.blank) (id id) (email (oidc.email w))
+        (new account (default-lists (users-ok (users.save d (with users (users.blank) (id id) (email (oidc.email w))
             (name (if (or (== (len nm) 0) (bytes.eq nm (oidc.email w))) "Unknown" nm)) (created_at now) (updated_at now) (provider p) (uid (oidc.sub w))
-            (theme "classic") (mentionable 1))) d) id)))))))
+            (theme "classic") (mentionable 1))) d) id now) id)))))))
 (def dev-sign-in ((x cx)) http.response ; development only (crux.dev.conf): sign in as any user without Google or Apple
   (let q (. cx q x) (session.save (http.redirect "/app") (cookie-name)
     (session.new (. http.request entropy q) (bytes.format-int (route.id q 3)) (+ (. http.request now q) 86400000)) (. http.request now q))))

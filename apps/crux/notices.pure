@@ -148,4 +148,4 @@
     (if (route.post q "/api/notifications/mark_as_read/:id") (api-notice-mark x 1)
     (if (route.post q "/api/notifications/mark_as_dismissed/:id") (api-notice-mark x 0)
     (if (route.post q "/api/notifications/mark_all_as_dismissed") (api-notices-dismiss x)
-      (profile-calls x)))))))
+      (list-calls x)))))))
