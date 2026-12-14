@@ -1,0 +1,81 @@
+; load: lib/bytes.pure lib/json.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure
+; A list to put in order (docs/frontend-wasm.md, "Drag to reorder"): each row has a handle (view.drag) that a mouse,
+; pen or finger drags; on release the shim sends the row's key and where it was dropped, and the app moves it with
+; list.move (proved to keep every other row in order).  The same handle takes ArrowUp and ArrowDown (view.keys), so
+; the keyboard can do everything the pointer does; focus stays on the handle, and the status line says where the
+; row went, for screen readers.  In the browser:
+;   pure wasm FILES -o order.wasm --step od.main;  pure serve FILES od.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/order-browser.cjs runs it in Chromium with a mouse, a finger and the keyboard.
+(rec od.item (id int) (name bytes))
+(rec od.model (items (arr od.item)) (note bytes))
+(def od.names () bytes "Rent Groceries Climbing Books Holiday")
+(def od.init () od.model (new od.model (arr 5 i (new od.item (+ i 1) (bytes.split-nth (od.names) 32 i))) ""))
+(sum od.event (none) (drop (id int) (to int)) (key (id int) (k bytes)))
+(def od.decode ((e ui.ev)) od.event
+  (if (ui.is e "od.drag") (make od.event drop (ui.arg e) (bytes.parse-int (. ui.ev value e)))
+    (if (ui.is e "od.key") (make od.event key (ui.arg e) (. ui.ev value e)) (make od.event none))))
+(def od.at ((xs (arr od.item)) id) (while k 0 (len xs) r -1 (< r 0) (if (== (. od.item id (get xs k (zero od.item))) id) k -1))) ; -1 if none
+; the search is a loop over the rows: claims take its answer as given (any index), so they hold for lists of any length
+(summary od-at-opaque od.at ((xs (arr od.item)) id) r 1)
+(rec od.step (model od.model) (focus int)) ; focus: the id whose handle gets focus back (a moved node loses it), 0 none
+(def od.move ((m od.model) id to) od.step
+  (let xs (. od.model items m) (let from (od.at xs id) (if (< from 0) (new od.step m 0)
+    (let ys (list.move<od.item> xs from to) (let t (max 0 (min to (- (len xs) 1)))
+      (new od.step (new od.model ys (bytes.concat (. od.item name (get ys t (zero od.item)))
+        (bytes.cat3 " moved to position " (bytes.format-int (+ t 1)) (bytes.cat3 " of " (bytes.format-int (len ys)) ".")))) id)))))))
+(def od.update ((m od.model) (e od.event)) od.step
+  (case od.event e
+    (none () (new od.step m 0))
+    (drop (id to) (od.move m id to))
+    (key (id k) (let at (od.at (. od.model items m) id)
+      (if (< at 0) (new od.step m 0)
+        (if (and (bytes.eq k "ArrowUp") (> at 0)) (od.move m id (- at 1))
+          (if (and (bytes.eq k "ArrowDown") (< at (- (len (. od.model items m)) 1))) (od.move m id (+ at 1)) (new od.step m 0))))))))
+
+(def od.handle-id (id) bytes (bytes.concat "od-h" (bytes.format-int id)))
+(def od.tree ((m od.model)) (arr view.node)
+  (let xs (. od.model items m) (let n (len xs)
+    (view.cat3
+      (view.leaf (view.text (view.n "h1") "Priorities"))
+      (view.el (view.label (view.id (view.n "ol") "od-list") "Priorities, most important first")
+        (view.flat (arr n i (let x (get xs i (zero od.item)) (let id (bytes.format-int (. od.item id x))
+          (view.el (view.key (view.n "li") id)
+            (view.cat
+              (view.leaf (view.text (view.label (view.keys (view.attr (view.drag (view.id (view.n "button") (od.handle-id (. od.item id x))) "od.drag") "data-arg" id) "od.key" "ArrowUp ArrowDown")
+                (bytes.cat3 "Move " (. od.item name x) (bytes.cat3 ", position " (bytes.format-int (+ i 1)) (bytes.cat3 " of " (bytes.format-int n) "")))) "⠿"))
+              (view.leaf (view.t (. od.item name x))))))))))
+      (view.leaf (view.text (view.attr (view.id (view.n "p") "od-note") "role" "status") (. od.model note m)))))))
+
+(rec od.in (state od.model) (in bytes))
+(rec od.out (state od.model) (out bytes))
+(def od.go ((m od.model) (msg bytes)) od.step (let e (ui.event msg) (if (ui.is e "init") (new od.step (od.init) 0) (od.update m (od.decode e)))))
+(def od.main ((x od.in)) od.out
+  (let s (od.go (. od.in state x) (. od.in in x)) (let m (. od.step model s)
+    (new od.out m (ui.out (view.html (od.tree m)) (if (> (. od.step focus s) 0) (ui.one (make ui.fx focus (bytes.concat "#" (od.handle-id (. od.step focus s))))) (ui.none)))))))
+
+(def od.run ((msgs (arr bytes))) od.model (for i 0 (len msgs) m (od.init) (. od.step model (od.go m (get msgs i "")))))
+(def od.order ((m od.model)) bytes (let xs (. od.model items m) (bytes.join (arr (len xs) i (bytes.concat (. od.item name (get xs i (zero od.item))) " ")))))
+(test od-drag-down (let m (od.run (arr 1 i (ui.msg "od.drag" "1" "3"))) (and (bytes.eq (od.order m) "Groceries Climbing Books Rent Holiday ") (bytes.eq (. od.model note m) "Rent moved to position 4 of 5."))))
+(test od-drag-up-and-clamp (bytes.eq (od.order (od.run (arr 2 i (if (== i 0) (ui.msg "od.drag" "5" "0") (ui.msg "od.drag" "2" "99"))))) "Holiday Rent Climbing Books Groceries "))
+(test od-keys (let m (od.run (arr 3 i (if (< i 2) (ui.msg "od.key" "3" "ArrowUp") (ui.msg "od.key" "3" "ArrowUp"))))
+  (and (bytes.eq (od.order m) "Climbing Rent Groceries Books Holiday ") (bytes.eq (. od.model note m) "Climbing moved to position 1 of 5."))))
+(test od-key-at-the-top-stays (bytes.eq (od.order (od.run (arr 1 i (ui.msg "od.key" "1" "ArrowUp")))) "Rent Groceries Climbing Books Holiday "))
+(test od-handle-named (bytes.contains (html.bytes (view.html (od.tree (od.init)))) "aria-label=\"Move Rent, position 1 of 5\""))
+(test od-accessible (bytes.eq (view.a11y (od.tree (od.init))) ""))
+; no event loses or adds a row
+(prove od-keeps-every-row ((m od.model) (e od.event)) (== (len (. od.model items (. od.step model (od.update m e)))) (len (. od.model items m))))
+; a key press moves a row by at most one place: the row at the moved row's old place came from next to it
+(prove od-key-moves-one ((m od.model) id (k bytes) j)
+  (let xs (. od.model items m) (let ys (. od.model items (. od.step model (od.update m (make od.event key id k))))
+    (or (or (< j 0) (>= j (len xs))) (or (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs j (zero od.item))))
+      (or (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs (- j 1) (zero od.item)))) (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs (+ j 1) (zero od.item))))))))))
+(prove wrong-od-drop-keeps-order ((m od.model) id to) (== (. od.item id (get (. od.model items (. od.step model (od.update m (make od.event drop id to)))) 0 (zero od.item))) (. od.item id (get (. od.model items m) 0 (zero od.item)))))
+
+(def od.css () bytes "#od-list li{display:flex;align-items:center;gap:8px;padding:4px 0;background:#fff}#od-list li button{font-size:20px;min-width:36px}")
+(def od.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (html.page 200 (ui.doc "Priorities" (html.el "style" (html.no-attrs) (html.text (od.css))) "/ui.js" (ui.mount "/order.wasm" "" (. http.request now q) (view.html (od.tree (od.init))))))
+      (http.respond 404 "not found\n")))))
+(def od.serve ((x http.in)) http.out (http.send (od.handle (http.parse x))))

@@ -1,0 +1,123 @@
+; load: lib/bytes.pure lib/codec.pure
+; Pure standard library: SVG drawings (posters, badges, charts, gym art).  Load it beside a program:
+;   pure test lib/bytes.pure lib/svg.pure my.pure
+; Every value is sealed (docs/web.md, "Sealed fields"): an `svg` fragment, an attribute list `svg.at` and a path `svg.d`
+; are made only by the constructors below, which escape every piece of data, so text and attribute values from users
+; can never close an element or start one.  Coordinates are ints in hundredths of a user unit (1250 is 12.5), which
+; keeps the output exact and identical everywhere; svg.px turns whole units into hundredths.  The one way to put
+; markup in unescaped is svg.trusted, for documents made by code you trust (lib/qr.pure's qr.svg, say).
+;   (svg.doc (svg.px 400) (svg.px 300) (svg.all (arr 2 i (if (== i 0)
+;     (svg.rect 0 0 (svg.px 400) (svg.px 300) (svg.fill "#1d3557"))
+;     (svg.text (svg.px 200) (svg.px 150) "Bouldering night" (svg.at+ (svg.fill "white") (svg.font "sans-serif" (svg.px 32) 700 "middle")))))))
+
+(rec svg (_b bytes))      ; a fragment: elements, in order
+(rec svg.at (_b bytes))   ; attributes, each with its leading space
+(rec svg.d (_b bytes))    ; path data
+
+(def svg.px (n) (* n 100))
+(def svg.n (v) bytes ; hundredths as the shortest decimal: 1250 -> "12.5", -5 -> "-0.05", 300 -> "3"
+  (let a (if (< v 0) (- 0 v) v) (let w (/ a 100) (let f (% a 100)
+    (bytes.concat (if (< v 0) (bytes.concat "-" (bytes.format-int w)) (bytes.format-int w))
+      (if (== f 0) "" (if (== (% f 10) 0) (bytes.concat "." (bytes.format-int (/ f 10))) (bytes.concat (if (< f 10) ".0" ".") (bytes.format-int f)))))))))
+(def svg.esc-len (c) (if (== c 60) 4 (if (== c 62) 4 (if (== c 38) 5 (if (== c 34) 6 (if (== c 39) 5 (if (and (< c 32) (and (!= c 9) (and (!= c 10) (!= c 13)))) 0 1))))))) ; control bytes are not XML: dropped
+(def svg.piece (c) bytes ; what byte c becomes in text and attribute values
+  (let k (svg.esc-len c) (if (== k 1) (bytes 1 j c) (if (== k 0) "" (if (== c 60) "&lt;" (if (== c 62) "&gt;" (if (== c 38) "&amp;" (if (== c 34) "&quot;" "&#39;"))))))))
+(def svg.esc ((s bytes)) bytes ; & < > " ' escaped, control bytes XML forbids dropped
+  (bytes.join (arr (len s) i (svg.piece (bget s i 0)))))
+(def svg.name-ok ((s bytes)) ; attribute names: letters, digits, - and : (xlink:href), starting with a letter
+  (and (> (len s) 0) (and (let c (bor (bget s 0 0) 32) (and (>= c 97) (<= c 122)))
+    (== 0 (for i 0 (len s) bad 0 (let c (bget s i 0) (bor bad (not (or (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))) (or (and (>= c 48) (<= c 57)) (or (== c 45) (== c 58))))))))))))
+
+; ---- attributes
+(def svg.a ((k bytes) (v bytes)) svg.at (new svg.at (if (svg.name-ok k) (bytes.concat (bytes.cat3 " " k "=\"") (bytes.concat (svg.esc v) "\"")) "")))
+(def svg.an ((k bytes) v) svg.at (svg.a k (svg.n v)))          ; a length or coordinate in hundredths
+(def svg.no () svg.at (new svg.at ""))
+(def svg.at+ ((a svg.at) (b svg.at)) svg.at (new svg.at (bytes.concat (. svg.at _b a) (. svg.at _b b))))
+(def svg.ats ((as (arr svg.at))) svg.at (new svg.at (bytes.join (arr (len as) i (. svg.at _b (get as i (svg.no)))))))
+(def svg.fill ((c bytes)) svg.at (svg.a "fill" c))
+(def svg.stroke ((c bytes) w) svg.at (svg.at+ (svg.a "stroke" c) (svg.an "stroke-width" w)))
+(def svg.opacity (pct) svg.at (svg.an "opacity" (max 0 (min 100 pct))))   ; percent
+(def svg.id ((s bytes)) svg.at (svg.a "id" s))
+(def svg.class ((s bytes)) svg.at (svg.a "class" s))
+(def svg.font ((family bytes) size weight (anchor bytes)) svg.at ; anchor: start, middle or end ("" leaves it out)
+  (svg.at+ (svg.at+ (svg.a "font-family" family) (svg.an "font-size" size))
+    (svg.at+ (if (> weight 0) (svg.a "font-weight" (bytes.format-int weight)) (svg.no)) (if (== (len anchor) 0) (svg.no) (svg.a "text-anchor" anchor)))))
+(def svg.translate (x y) svg.at (svg.a "transform" (bytes.concat (bytes.cat3 "translate(" (svg.n x) " ") (bytes.concat (svg.n y) ")"))))
+(def svg.rotate (deg100 cx cy) svg.at ; degrees in hundredths about (cx, cy)
+  (svg.a "transform" (bytes.concat (bytes.cat3 "rotate(" (svg.n deg100) " ") (bytes.cat3 (svg.n cx) " " (bytes.concat (svg.n cy) ")")))))
+(def svg.scale (pct) svg.at (svg.a "transform" (bytes.cat3 "scale(" (svg.n pct) ")"))) ; percent: 200 doubles
+(def svg.hex2 (v) bytes (let h "0123456789abcdef" (bytes 2 i (bget h (band (shr (max 0 (min 255 v)) (* 4 (- 1 i))) 15) 48))))
+(def svg.rgb (r g b) bytes (bytes.concat "#" (bytes.cat3 (svg.hex2 r) (svg.hex2 g) (svg.hex2 b))))
+
+; ---- path data
+(def svg.d+ ((a svg.d) (b svg.d)) svg.d (new svg.d (bytes.concat (. svg.d _b a) (. svg.d _b b))))
+(def svg.ds ((ds (arr svg.d))) svg.d (new svg.d (bytes.join (arr (len ds) i (. svg.d _b (get ds i (new svg.d "")))))))
+(def svg.pt (x y) bytes (bytes.cat3 (svg.n x) "," (svg.n y)))
+(def svg.M (x y) svg.d (new svg.d (bytes.cat3 "M" (svg.pt x y) " ")))
+(def svg.L (x y) svg.d (new svg.d (bytes.cat3 "L" (svg.pt x y) " ")))
+(def svg.Q (cx cy x y) svg.d (new svg.d (bytes.concat (bytes.cat3 "Q" (svg.pt cx cy) " ") (bytes.concat (svg.pt x y) " "))))
+(def svg.C (ax ay bx by x y) svg.d (new svg.d (bytes.concat (bytes.cat3 "C" (svg.pt ax ay) " ") (bytes.cat3 (svg.pt bx by) " " (bytes.concat (svg.pt x y) " ")))))
+(rec svg.arc (rx int) (ry int) (rot int) (large int) (sweep int) (x int) (y int)) ; rot in hundredths of a degree
+(def svg.A ((a svg.arc)) svg.d
+  (new svg.d (bytes.join (arr 6 i (if (== i 0) (bytes.cat3 "A" (svg.pt (. svg.arc rx a) (. svg.arc ry a)) " ") (if (== i 1) (bytes.concat (svg.n (. svg.arc rot a)) " ")
+    (if (== i 2) (if (. svg.arc large a) "1 " "0 ") (if (== i 3) (if (. svg.arc sweep a) "1 " "0 ") (if (== i 4) (svg.pt (. svg.arc x a) (. svg.arc y a)) " ")))))))))
+(def svg.Z () svg.d (new svg.d "Z "))
+(def svg.poly-d ((xy (arr int)) closed) svg.d ; x0 y0 x1 y1 ...: a polyline (closed: a polygon)
+  (new svg.d (bytes.concat (bytes.join (arr (shr (len xy) 1) i (bytes.cat3 (if (== i 0) "M" "L") (svg.pt (get xy (* 2 i) 0) (get xy (+ (* 2 i) 1) 0)) " "))) (if closed "Z" ""))))
+
+; ---- elements
+(def svg.el ((tag bytes) (a svg.at) (inner bytes)) svg ; svg.* only: tag is always a literal
+  (new svg (if (== (len inner) 0) (bytes.cat3 (bytes.cat3 "<" tag (. svg.at _b a)) "/>" "")
+    (bytes.concat (bytes.cat3 (bytes.cat3 "<" tag (. svg.at _b a)) ">" inner) (bytes.cat3 "</" tag ">")))))
+(def svg.none () svg (new svg ""))
+(def svg.cat ((a svg) (b svg)) svg (new svg (bytes.concat (. svg _b a) (. svg _b b))))
+(def svg.all ((xs (arr svg))) svg (new svg (bytes.join (arr (len xs) i (. svg _b (get xs i (svg.none)))))))
+(def svg.rect (x y w h (a svg.at)) svg (svg.el "rect" (svg.ats (arr 5 i (if (== i 0) (svg.an "x" x) (if (== i 1) (svg.an "y" y) (if (== i 2) (svg.an "width" w) (if (== i 3) (svg.an "height" h) a)))))) ""))
+(def svg.round-rect (x y w h r (a svg.at)) svg (svg.rect x y w h (svg.at+ (svg.at+ (svg.an "rx" r) (svg.an "ry" r)) a)))
+(def svg.circle (cx cy r (a svg.at)) svg (svg.el "circle" (svg.ats (arr 4 i (if (== i 0) (svg.an "cx" cx) (if (== i 1) (svg.an "cy" cy) (if (== i 2) (svg.an "r" r) a))))) ""))
+(def svg.ellipse (cx cy rx ry (a svg.at)) svg (svg.el "ellipse" (svg.ats (arr 5 i (if (== i 0) (svg.an "cx" cx) (if (== i 1) (svg.an "cy" cy) (if (== i 2) (svg.an "rx" rx) (if (== i 3) (svg.an "ry" ry) a)))))) ""))
+(def svg.line (x1 y1 x2 y2 (a svg.at)) svg (svg.el "line" (svg.ats (arr 5 i (if (== i 0) (svg.an "x1" x1) (if (== i 1) (svg.an "y1" y1) (if (== i 2) (svg.an "x2" x2) (if (== i 3) (svg.an "y2" y2) a)))))) ""))
+(def svg.path ((d svg.d) (a svg.at)) svg (svg.el "path" (svg.at+ (svg.a "d" (bytes.trim (. svg.d _b d))) a) ""))
+(def svg.text (x y (s bytes) (a svg.at)) svg (svg.el "text" (svg.ats (arr 3 i (if (== i 0) (svg.an "x" x) (if (== i 1) (svg.an "y" y) a)))) (svg.esc s)))
+(def svg.lines (x y lh (ls (arr bytes)) (a svg.at)) svg ; one text element, a line per tspan, lh apart
+  (svg.el "text" (svg.ats (arr 3 i (if (== i 0) (svg.an "x" x) (if (== i 1) (svg.an "y" y) a))))
+    (bytes.join (arr (len ls) i (bytes.concat (bytes.cat3 "<tspan" (. svg.at _b (svg.at+ (svg.an "x" x) (svg.an "dy" (if (== i 0) 0 lh)))) ">")
+      (bytes.concat (svg.esc (get ls i "")) "</tspan>"))))))
+(def svg.g ((a svg.at) (inner svg)) svg (let b (. svg _b inner) (svg.el "g" a (if (== (len b) 0) " " b))))
+(def svg.link ((href bytes) (inner svg)) svg ; a link; only http(s) and fragment targets
+  (let ok (or (or (bytes.starts-with href "https://") (bytes.starts-with href "http://")) (bytes.starts-with href "#"))
+    (if ok (svg.el "a" (svg.a "href" href) (. svg _b inner)) inner)))
+(def svg.title ((s bytes)) svg (svg.el "title" (svg.no) (svg.esc s)))   ; tooltip / accessible name of the parent
+(def svg.image (x y w h (mime bytes) (data bytes) (a svg.at)) svg ; an embedded raster (data: URL), mime like image/png
+  (let mok (or (or (bytes.eq mime "image/png") (bytes.eq mime "image/jpeg")) (or (bytes.eq mime "image/webp") (bytes.eq mime "image/gif")))
+    (if (not mok) (svg.none)
+      (svg.el "image" (svg.ats (arr 6 i (if (== i 0) (svg.an "x" x) (if (== i 1) (svg.an "y" y) (if (== i 2) (svg.an "width" w) (if (== i 3) (svg.an "height" h)
+        (if (== i 4) (svg.a "href" (bytes.concat (bytes.cat3 "data:" mime ";base64,") (codec.b64 data))) a))))))) ""))))
+(def svg.trusted ((markup bytes)) svg (new svg markup)) ; unescaped: only for markup made by trusted code
+(def svg.nest (x y w h (doc bytes)) svg ; a whole SVG document from trusted code (qr.svg) placed at x y, scaled to w h
+  (let p (bytes.find doc "<svg") (if (< p 0) (svg.none)
+    (new svg (bytes.concat (bytes.cat3 "<svg" (. svg.at _b (svg.ats (arr 4 i (if (== i 0) (svg.an "x" x) (if (== i 1) (svg.an "y" y) (if (== i 2) (svg.an "width" w) (svg.an "height" h))))))) "")
+      (bytes.slice doc (+ p 4) (len doc)))))))
+
+(def svg.doc (w h (inner svg)) bytes ; the document: width and height in hundredths, viewBox to match
+  (bytes.concat (bytes.cat3 "<svg xmlns=\"http://www.w3.org/2000/svg\"" (. svg.at _b (svg.ats (arr 3 i (if (== i 0) (svg.an "width" w) (if (== i 1) (svg.an "height" h)
+    (svg.a "viewBox" (bytes.concat (bytes.cat3 "0 0 " (svg.n w) " ") (svg.n h)))))))) ">")
+    (bytes.concat (. svg _b inner) "</svg>\n")))
+
+; ---- text layout without fonts: greedy wrapping by characters (UTF-8 code points, not bytes)
+(def svg.chars ((s bytes)) (for i 0 (len s) n 0 (+ n (!= (band (bget s i 0) 192) 128))))
+(def svg.words ((s bytes)) (arr bytes) ; runs of bytes other than space, tab and newline
+  (let st (arr (len s) i (let c (bget s i 0) (let p (bget s (- i 1) 32) (and (not (svg.sp c)) (or (== i 0) (svg.sp p))))))
+    (let n (for i 0 (len s) k 0 (+ k (get st i 0)))
+      (let at (for i 0 (len s) a (arr (+ n 1) j 0) (if (get st i 0) (let k (get a n 0) (set (set a k i) n (+ k 1))) a)) ; a[n] counts words seen
+        (arr n k (let b (get at k 0) (bytes.slice s b (while j b (len s) e (len s) (== e (len s)) (if (svg.sp (bget s j 0)) j (len s))))))))))
+(def svg.sp (c) (or (== c 32) (or (== c 9) (or (== c 10) (== c 13)))))
+(def svg.wrap ((s bytes) width) (arr bytes) ; words into lines of at most width characters (a longer word stands alone)
+  (let ws (svg.words s) (let n (len ws) (let w (max 1 width)
+    (let st (for i 0 n a (arr n j 0) ; a[i] = line of word i << 32 | characters on that line so far
+              (let c (svg.chars (get ws i "")) (let prev (if (== i 0) -1 (get a (- i 1) 0))
+                (set a i (if (< prev 0) c (let cur (band prev 4294967295) (let ln (shr prev 32)
+                  (if (<= (+ cur (+ 1 c)) w) (bor (shl ln 32) (+ cur (+ 1 c))) (bor (shl (+ ln 1) 32) c)))))))))
+      (let lines (if (== n 0) 0 (+ 1 (shr (get st (- n 1) 0) 32)))
+        (arr lines k (bytes.join (arr n i (if (!= (shr (get st i 0) 32) k) ""
+          (if (or (== i 0) (!= (shr (get st (- i 1) 0) 32) k)) (get ws i "") (bytes.concat " " (get ws i "")))))))))))))

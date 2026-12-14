@@ -1,0 +1,135 @@
+; load: lib/bytes.pure framework/http.pure
+; The bench/db workload as a Pure web app over the database value (docs/db.md, bench/db/README.md).
+; pure serve lib/bytes.pure framework/http.pure bench/db/app.pure main --frame http.framer --trap http.trap --port 8090
+; Keys (ids big-endian, so they sort numerically):
+;   u+id -> user: [posts][followers][following][logins] (8 bytes each), [name len], name, email
+;   e+email -> id        s+token -> user id      p+pid -> author, body      q -> next post id
+;   a+author+(MAX-pid) -> ""   newest-first posts of one author
+;   f+a+b -> ""  a follows b       g+b+a -> ""  b is followed by a
+; Routes (the letter after the first / chooses): GET /a/TOKEN /u/ID /e/EMAIL /p/ID /f/ID /c,
+; POST /n/ID (body = post) /o/A/B /l/ID/TOKEN /L/FROM/N/USERS (bulk load).  Bodies are compared
+; byte for byte with the Postgres and MySQL implementations in dbload.c.
+(rec hreq (method bytes) (path bytes) (body bytes))
+(rec hres (db db) (status int) (body bytes))
+(rec cur (key bytes) (n int) (sum int) (b0 int))
+(rec fl (key bytes) (ids (arr int)))
+(rec fs (heads (arr int)) (n int) (sum int) (b0 int))
+
+(def cat ((a bytes) (b bytes)) bytes (bytes.concat a b))
+(def sp ((a bytes) (b bytes)) bytes (bytes (+ (+ (len a) 1) (len b)) i (if (< i (len a)) (bget a i 0) (if (== i (len a)) 32 (bget b (- (- i (len a)) 1) 0)))))
+(def num (n) bytes (bytes.format-int n))
+(def be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def unbe64 ((s bytes) at) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ at i) 0))))
+(def hex16 (n) bytes (bytes 16 i (let d (band (shr n (* 4 (- 15 i))) 15) (if (< d 10) (+ 48 d) (+ 87 d)))))
+(def key1 (c a) bytes (bytes 9 i (if (== i 0) c (band (shr a (* 8 (- 8 i))) 255))))
+(def key2 (c a b) bytes (bytes 17 i (if (== i 0) c (if (< i 9) (band (shr a (* 8 (- 8 i))) 255) (band (shr b (* 8 (- 16 i))) 255)))))
+(def pre (c (s bytes)) bytes (bytes (+ 1 (len s)) i (if (== i 0) c (bget s (- i 1) 0))))
+(def succ ((k bytes)) bytes (bytes (+ (len k) 1) i (bget k i 0))) ; the least key above k
+(def field ((p bytes) k) bytes (bytes.split-nth p 47 k))
+(def int-at ((p bytes) k) (bytes.parse-int (field p k)))
+(def big () 9223372036854775807)
+
+(def user-val (posts followers following logins (name bytes) (email bytes)) bytes
+  (let nl (len name) (bytes (+ 33 (+ nl (len email))) i
+    (if (< i 32) (band (shr (if (< i 8) posts (if (< i 16) followers (if (< i 24) following logins))) (* 8 (- 7 (% i 8)))) 255)
+    (if (== i 32) nl (if (< i (+ 33 nl)) (bget name (- i 33) 0) (bget email (- (- i 33) nl) 0)))))))
+(def u-int ((v bytes) k) (unbe64 v (* 8 k)))
+(def u-name ((v bytes)) bytes (bytes.slice v 33 (+ 33 (bget v 32 0))))
+(def u-add ((v bytes) k dx) bytes
+  (let x (+ (u-int v k) dx) (bytes (len v) i (if (and (>= i (* 8 k)) (< i (* 8 (+ k 1)))) (band (shr x (* 8 (- 7 (% i 8)))) 255) (bget v i 0)))))
+(def body-of (pid) bytes (bytes 100 j (+ 97 (% (+ pid j) 26))))
+(def post-val (a (b bytes)) bytes (bytes (+ 8 (len b)) i (if (< i 8) (band (shr a (* 8 (- 7 i))) 255) (bget b (- i 8) 0))))
+(def pid-of ((k bytes)) (- (big) (unbe64 k 9)))
+(def b0 ((d db) pid) (bget (db-get d (key1 112 pid) "") 8 0))
+
+(def ok ((d db) (b bytes)) hres (new hres d 200 (cat b "\n")))
+(def nf ((d db)) hres (new hres d 404 ""))
+
+; reads
+(def auth ((d db) (tok bytes)) hres
+  (let s (db-get d (pre 115 tok) "") (if (== (len s) 0) (nf d)
+    (let id (unbe64 s 0) (ok d (sp (num id) (num (u-int (db-get d (key1 117 id) "") 0))))))))
+(def user ((d db) id) hres
+  (let u (db-get d (key1 117 id) "") (if (== (len u) 0) (nf d)
+    (ok d (sp (sp (sp (sp (sp (num id) (num (u-int u 0))) (num (u-int u 1))) (num (u-int u 2))) (num (u-int u 3))) (u-name u))))))
+(def email ((d db) (e bytes)) hres
+  (let s (db-get d (pre 101 e) "") (if (== (len s) 0) (nf d) (ok d (num (unbe64 s 0))))))
+(def posts ((d db) uid) hres ; the author's 20 newest posts
+  (let p (key1 97 uid)
+    (let c (while i 0 20 c (new cur (db-seek d p "") 0 0 0) (bytes.starts-with (. cur key c) p)
+             (let k (. cur key c) (let id (pid-of k)
+               (new cur (if (< i 19) (db-seek d (succ k) "") "") (+ (. cur n c) 1) (+ (. cur sum c) id) (+ (. cur b0 c) (b0 d id))))))
+      (ok d (sp (sp (num (. cur n c)) (num (. cur sum c))) (num (. cur b0 c)))))))
+(def newest ((d db) a (from bytes)) ; the newest post of a at or after index key `from`, or -1
+  (let k (db-seek d from "") (if (bytes.starts-with k (key1 97 a)) (pid-of k) -1)))
+(def push ((a (arr int)) x) (arr int) (arr (+ (len a) 1) i (if (< i (len a)) (get a i 0) x)))
+(def followees ((d db) uid) (arr int)
+  (let p (key1 102 uid)
+    (. fl ids (while i 0 (db-count d) s (new fl (db-seek d p "") (arr 0 j 0)) (bytes.starts-with (. fl key s) p)
+      (let k (. fl key s) (new fl (db-seek d (succ k) "") (push (. fl ids s) (unbe64 k 9))))))))
+(def feed ((d db) uid) hres ; the 20 newest posts by anyone uid follows: a merge of one cursor per followee
+  (let fe (followees d uid)
+    (let s (while i 0 20 s (new fs (arr (len fe) j (newest d (get fe j 0) (key1 97 (get fe j 0)))) 0 0 0)
+              (>= (let h (. fs heads s) (get h (for j 0 (len h) b 0 (if (> (get h j -1) (get h b -1)) j b)) -1)) 0)
+             (let h (. fs heads s) (let b (for j 0 (len h) b 0 (if (> (get h j -1) (get h b -1)) j b)) (let id (get h b -1) (let a (get fe b 0)
+               (new fs (arr (len h) j (if (== j b) (newest d a (succ (key2 97 a (- (big) id)))) (get h j -1))) (+ (. fs n s) 1) (+ (. fs sum s) id) (+ (. fs b0 s) (b0 d id))))))))
+      (ok d (sp (sp (num (. fs n s)) (num (. fs sum s))) (num (. fs b0 s)))))))
+
+; writes: each is one transaction, committed by the server when the handler returns
+(def new-post ((d db) uid (body bytes)) hres
+  (let u (db-get d (key1 117 uid) "") (if (== (len u) 0) (nf d)
+    (let id (unbe64 (db-get d "q" (be64 1)) 0)
+      (ok (db-put (db-put (db-put (db-put d "q" (be64 (+ id 1))) (key1 112 id) (post-val uid body)) (key2 97 uid (- (big) id)) "") (key1 117 uid) (u-add u 0 1))
+          (num id))))))
+(def follow ((d db) a b) hres
+  (if (or (== a b) (db-has d (key2 102 a b))) (ok d "0")
+    (let ua (db-get d (key1 117 a) "") (let ub (db-get d (key1 117 b) "") (if (or (== (len ua) 0) (== (len ub) 0)) (nf d)
+      (ok (db-put (db-put (db-put (db-put d (key2 102 a b) "") (key2 103 b a) "") (key1 117 a) (u-add ua 2 1)) (key1 117 b) (u-add ub 1 1)) "1"))))))
+(def login ((d db) uid (tok bytes)) hres
+  (let u (db-get d (key1 117 uid) "") (if (== (len u) 0) (nf d)
+    (ok (db-put (db-put d (pre 115 tok) (be64 uid)) (key1 117 uid) (u-add u 3 1)) "1"))))
+
+; the initial data set, generated exactly as dbload.c generates it for Postgres and MySQL
+(def fol (i k nu) (+ (% (+ (- i 1) (+ 1 (* k (/ nu 21)))) nu) 1)) ; i's k-th followee
+(def token (i) bytes (hex16 (* i -7046029254386353131)))
+(def load-user ((d db) i nu) db
+  (let name (cat "user" (num i)) (let em (cat (cat "u" (num i)) "@example.com")
+    (let d1 (db-put (db-put (db-put d (key1 117 i) (user-val 10 20 20 0 name em)) (pre 101 em) (be64 i)) (pre 115 (token i)) (be64 i))
+      (let d2 (for k 0 10 dd d1 (let pid (+ (* k nu) i) (db-put (db-put dd (key1 112 pid) (post-val i (body-of pid))) (key2 97 i (- (big) pid)) "")))
+        (for k 0 20 dd d2 (let b (fol i k nu) (db-put (db-put dd (key2 102 i b) "") (key2 103 b i) ""))))))))
+(def bulk ((d db) from n nu) hres
+  (let d1 (for i from (+ from n) dd d (load-user dd i nu)) (ok (db-put d1 "q" (be64 (+ (* 10 nu) 1))) (num (db-count d1)))))
+
+(def app ((d db) (h hreq)) hres
+  (let p (. hreq path h) (let c (bget p 1 0)
+    (if (== c 97) (auth d (field p 2))
+    (if (== c 117) (user d (int-at p 2))
+    (if (== c 101) (email d (field p 2))
+    (if (== c 112) (posts d (int-at p 2))
+    (if (== c 102) (feed d (int-at p 2))
+    (if (== c 110) (new-post d (int-at p 2) (. hreq body h))
+    (if (== c 111) (follow d (int-at p 2) (int-at p 3))
+    (if (== c 108) (login d (int-at p 2) (field p 3))
+    (if (== c 76) (bulk d (int-at p 2) (int-at p 3) (int-at p 4))
+    (if (== c 99) (ok d (num (db-count d)))
+    (nf d))))))))))))))
+
+(def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
+  (let r (http.parse x) (let o (app d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))
+    (new http.dbout (. hres db o) (http.render (http.respond (. hres status o) (. hres body o)) 0) ""))))
+
+(def seeded (nu) db (. hres db (bulk (db-empty) 1 nu nu)))
+(def body-at ((r hres)) bytes (. hres body r))
+(def get-at ((d db) (p bytes)) bytes (body-at (app d (new hreq "GET" p ""))))
+(test dbbench-load (bytes.eq (body-at (bulk (db-empty) 1 50 50)) "3150\n"))
+(test dbbench-user (bytes.eq (get-at (seeded 50) "/u/7") "7 10 20 20 0 user7\n"))
+(test dbbench-auth (bytes.eq (get-at (seeded 50) (cat "/a/" (token 9))) "9 10\n"))
+(test dbbench-email (bytes.eq (get-at (seeded 50) "/e/u12@example.com") "12\n"))
+(test dbbench-posts (bytes.eq (get-at (seeded 50) "/p/3") (cat (sp (sp "10" (num (+ 30 (* 50 45)))) (num (for k 0 10 s 0 (+ s (bget (body-of (+ 3 (* 50 k))) 0 0))))) "\n")))
+(test dbbench-feed-count (bytes.starts-with (get-at (seeded 50) "/f/3") "20 "))
+(test dbbench-write-then-read
+  (let d (. hres db (app (seeded 50) (new hreq "POST" "/n/4" "hello")))
+    (and (bytes.eq (get-at d "/u/4") "4 11 20 20 0 user4\n") (bytes.starts-with (get-at d "/p/4") "11 2791 "))))
+(test dbbench-follow
+  (let r (app (seeded 50) (new hreq "POST" "/o/1/3" ""))
+    (and (bytes.eq (. hres body r) "1\n") (and (bytes.eq (get-at (. hres db r) "/u/3") "3 10 21 20 0 user3\n") (bytes.eq (body-at (app (. hres db r) (new hreq "POST" "/o/1/3" ""))) "0\n")))))

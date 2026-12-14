@@ -1,0 +1,28 @@
+; Inlining.  In production code (run, serve, build), a call to a small function (at most 48
+; nodes once its own small callees are inlined) is compiled as a copy of the callee's body; `pure
+; disasm examples/inline.pure count-bright` shows bright, luma and the px reads in one loop.  The
+; caller's production code key names every inlined body, so an edit marks the callers that copied
+; it for rebuild (see inline.edits).  Tests run traced code, which never inlines, so traces and
+; selection are unchanged.  Loop facts are shown by weigh (running product, unchecked bget), lower
+; (range test as one compare and a cmov) and digit-pairs (constant divisors as a multiply).
+(rec px (r int) (g int) (b int))
+(def sq (x) (* x x))
+(def luma ((p px)) (+ (* 3 (. px r p)) (+ (* 6 (. px g p)) (. px b p))))
+(def bright ((p px)) (> (luma p) 1000))
+(def norm2 (x y) (+ (sq x) (sq y)))
+; loop facts: (* i k) is a running product, and (bget s i d) for i in [0, len s) needs no check
+(def weigh ((s bytes) (k int)) (for i 0 (len s) a 0 (+ a (* (bget s i 0) (* i k)))))
+(def lower ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (and (>= c 65) (<= c 90)) (+ c 32) c))))
+(def digit-pairs (n) (for i 0 n a 0 (+ a (+ (/ i 10) (% i 10))))) ; constant divisors are a high multiply
+(def count-bright (n) (for i 0 n c 0 (+ c (bright (new px i (* 2 i) (% i 7))))))
+
+(test sq-3 (== (sq 3) 9))
+(test norm2-34 (== (norm2 3 4) 25))
+(test bright-yes (bright (new px 100 100 200)))
+(test bright-no (not (bright (new px 10 10 10))))
+(test weigh-abc (== (weigh "abc" 2) (* 2 (+ (* 98 1) (* 99 2)))))
+(test lower-abc (== (bget (lower "aBc") 1 0) 98))
+(test digit-pairs-100 (== (digit-pairs 100) 900))
+(test count-bright-200 (== (count-bright 200) 133))
+(prove norm2-symmetric (x y) (== (norm2 x y) (norm2 y x)))
+(prove wrong-bright-monotone ((p px)) (or (bright p) (not (bright (new px (+ (. px r p) 1) (. px g p) (. px b p))))))

@@ -1,0 +1,142 @@
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/json.pure lib/jobs.pure lib/webhooks.pure lib/webpush.pure lib/fcm.pure framework/http.pure
+; Notifications to addresses that come from data (docs/effects.md, "Calls to addresses from data" and "Push notifications"):
+; signed webhooks to URLs users register, Web Push to browser subscriptions, FCM to app tokens.  Every delivery is a job
+; (lib/jobs.pure) enqueued in the transaction that records the event, and every call is a contract outcome, so a test walks
+; a delivery through any answer and the claims below hold for all of them.
+;   pure serve lib/bytes.pure lib/table.pure lib/codec.pure lib/json.pure lib/jobs.pure lib/webhooks.pure lib/webpush.pure lib/fcm.pure framework/http.pure \
+;     examples/notify.pure main --frame http.framer --trap http.trap --db DIR --tick work \
+;     --endpoint webhooks=public --endpoint webpush=public --key vapid=vapid.pem \
+;     --endpoint fcm=https://fcm.googleapis.com --sign fcm=gcp-sa:firebase-sa.json
+; tests/push.sh runs it against local stand-ins that check every signature and decrypt every push.
+;   POST /hooks        body: a URL.  201 "ID SECRET" (the secret signs its deliveries)
+;   POST /webpush      body: PushSubscription.toJSON().  201 "ID"
+;   POST /fcm          body: a device token.  201 "ID"
+;   POST /events       body: text.  202, one delivery per hook, subscription and token
+;   GET  /vapid-key    the applicationServerKey for PushManager.subscribe()
+;   GET  /deliveries   "JOB STATUS" per finished attempt, oldest first
+; Keys: n# last id; h/ id -> url \n secret; w/ id -> endpoint \n p256dh \n auth (base64url); f/ id -> token; r/ job -> status.
+
+(def be ((n int)) bytes (jobs.be64 n))
+(def new-id ((d db)) (+ 1 (jobs.at64 (db-get d "n#" (be 0)) 0)))
+(def line ((s bytes) k) bytes ; line k of s (lines end in \n), "" past the end
+  (let a (for i 0 k p 0 (let f (bytes.find (bytes.slice s p (len s)) "\n") (if (< f 0) (len s) (+ p (+ f 1)))))
+    (let f (bytes.find (bytes.slice s a (len s)) "\n") (bytes.slice s a (if (< f 0) (len s) (+ a f))))))
+(def project () bytes "pure-demo") ; the Firebase project id
+
+; ---- jobs
+(sum job (hook (id int) (body bytes)) (push (id int) (text bytes)) (app (id int) (text bytes)))
+(codec job)
+(def enqueue ((d db) now (v job)) db (jobs.enqueue d now (job.kind v) (job.args v)))
+(rec fan (db db) (k bytes))
+(def fan-out ((d db) (prefix bytes) now (text bytes) kind) db ; a job for every key under prefix (at most 1000 a call)
+  (. fan db (for i 0 1000 st (new fan d prefix)
+    (let k (db-next (. fan db st) (. fan k st) "")
+      (if (not (bytes.starts-with k prefix)) st
+        (let id (jobs.at64 k 2) (new fan (enqueue (. fan db st) now
+          (if (== kind 0) (make job hook id (bytes.cat3 "{\"type\":\"event\",\"text\":" (json.bytes (json.str text)) "}"))
+            (if (== kind 1) (make job push id text) (make job app id text)))) k)))))))
+(def event ((d db) now (text bytes)) db (fan-out (fan-out (fan-out d "h/" now text 0) "w/" now text 1) "f/" now text 2))
+
+; ---- HTTP
+(def created ((d db) (key bytes) (v bytes) (say bytes)) http.tx
+  (let id (new-id d) (new http.tx (db-put (db-put d "n#" (be id)) (bytes.concat key (be id)) v) (http.text 201 (bytes.cat3 (bytes.format-int id) say "\n")))))
+(def sub-json ((b bytes)) bytes ; endpoint \n p256dh \n auth, or "" unless a well-formed subscription
+  (if (not (json.valid b)) "" (let k (json.field b 0 "keys")
+    (let s (webpush.sub-of (json.get-str b "endpoint") (json.str-at b (json.field b k "p256dh")) (json.str-at b (json.field b k "auth")))
+      (if (webpush.sub-ok s) (bytes.cat3 (json.get-str b "endpoint") "\n" (bytes.cat3 (json.str-at b (json.field b k "p256dh")) "\n" (json.str-at b (json.field b k "auth")))) "")))))
+(rec acc (k bytes) (out bytes))
+(def listing ((d db)) bytes
+  (. acc out (for i 0 1000 st (new acc "r/" "")
+    (let k (db-next d (. acc k st) "") (if (not (bytes.starts-with k "r/")) st
+      (new acc k (bytes.concat (. acc out st) (bytes.cat3 (bytes.format-int (jobs.at64 k 2)) " " (bytes.concat (db-get d k "") "\n")))))))))
+(def handle ((d db) (r http.request)) http.tx
+  (let m (. http.request method r) (let p (. http.request path r) (let b (. http.request body r)
+    (if (bytes.eq m "POST")
+      (if (bytes.eq p "/hooks") (if (webhooks.url-ok b) (let s (webhooks.new-secret (. http.request entropy r)) (created d "h/" (bytes.cat3 b "\n" s) (bytes.concat " " s)))
+          (new http.tx d (http.text 400 "a webhook URL is http(s)://host[:port]/path\n")))
+      (if (bytes.eq p "/webpush") (let s (sub-json b) (if (== (len s) 0) (new http.tx d (http.text 400 "not a push subscription\n")) (created d "w/" s "")))
+      (if (bytes.eq p "/fcm") (if (== (len b) 0) (new http.tx d (http.text 400 "no token\n")) (created d "f/" b ""))
+      (if (bytes.eq p "/events") (new http.tx (event d (. http.request now r) b) (http.text 202 "queued\n"))
+        (new http.tx d (http.text 404 "no route\n"))))))
+      (if (bytes.eq p "/vapid-key") (new http.tx d (http.text 200 (bytes.concat (webpush.app-key) "\n")))
+        (if (bytes.eq p "/deliveries") (new http.tx d (http.text 200 (listing d))) (new http.tx d (http.text 404 "no route\n")))))))))
+(def main ((d db) (x http.in)) http.dbout (http.send-tx (handle d (http.parse x))))
+
+; ---- the worker: one job per tick, its call, its outcome
+(rec tick.in (now int) (entropy bytes))
+(sum work-ev (tick (x tick.in)) (webhooks.post (st jobs.job) (o webhooks.out) (x tick.in)) (webpush.send (st jobs.job) (o webpush.out) (x tick.in))
+  (fcm.send (st jobs.job) (o fcm.out) (x tick.in)))
+(sum work-next (done) (webhooks.post (st jobs.job) (call webhooks.req)) (webpush.send (st jobs.job) (call webpush.req)) (fcm.send (st jobs.job) (call fcm.req)))
+(rec work-out (db db) (wait int) (next work-next))
+(def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
+(def lease () 60000)
+(def opts () webpush.opts (new webpush.opts 86400 "normal" "" "mailto:ops@example.com"))
+(def perform ((d db) (j jobs.job) (x tick.in)) work-out
+  (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j))
+    (unknown () (finished (jobs.fail d j)))
+    (ok (v) (case job v
+      (hook (id body) (let h (db-get d (bytes.concat "h/" (be id)) "") (if (== (len h) 0) (finished (jobs.done d j)) ; unregistered since
+        (new work-out d 0 (make work-next webhooks.post j (webhooks.req-of (line h 0) (line h 1) (bytes.format-int (. jobs.job id j)) body (. tick.in now x)))))))
+      (push (id text) (let w (db-get d (bytes.concat "w/" (be id)) "") (if (== (len w) 0) (finished (jobs.done d j))
+        (new work-out d 0 (make work-next webpush.send j (webpush.req-of (webpush.sub-of (line w 0) (line w 1) (line w 2)) text (. tick.in entropy x) (. tick.in now x) (opts)))))))
+      (app (id text) (let t (db-get d (bytes.concat "f/" (be id)) "") (if (== (len t) 0) (finished (jobs.done d j))
+        (new work-out d 0 (make work-next fcm.send j (fcm.req-of (project) (fcm.message t "Pure" text (json.nofields))))))))))))
+(def note ((d db) (j jobs.job) (s bytes)) db (db-put d (bytes.concat "r/" (be (. jobs.job id j))) s))
+(def sub-id ((j jobs.job)) (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j)) (unknown () 0) (ok (v) (case job v (hook (i b) i) (push (i t) i) (app (i t) i)))))
+; a push outcome: delivered done; gone deletes the subscription; retryable again with backoff; anything else is final
+; v: 1 delivered, 2 gone, 3 retry, else final
+(def after-push ((d db) (j jobs.job) (key bytes) v now) db
+  (if (== v 1) (jobs.done d j) (if (== v 2) (jobs.done (db-del d (bytes.concat key (be (sub-id j)))) j) (if (== v 3) (jobs.retry d j now 5) (jobs.fail d j)))))
+(def verdict (ok gone retry) (if ok 1 (if gone 2 (if retry 3 0))))
+(def wp-status ((o webpush.out)) bytes
+  (case webpush.out o (delivered () "delivered") (gone () "gone: subscription removed") (too-large () "too large") (rate-limited (a) "rate limited")
+    (rejected (s) (bytes.concat "rejected " (bytes.format-int s))) (server-error (s) (bytes.concat "HTTP " (bytes.format-int s))) (not-sent (t) "not sent")
+    (maybe-sent (t) "no answer") (refused () "refused: host not allowed") (nonconforming (s b) (bytes.concat "nonconforming " (bytes.format-int s)))))
+(def fcm-status ((o fcm.out)) bytes
+  (case fcm.out o (sent (n) (bytes.concat "sent " n)) (gone () "gone: token removed") (rejected (s r) (bytes.concat "rejected " r)) (rate-limited (a) "rate limited")
+    (auth-expired () "auth expired") (server-error (s) (bytes.concat "HTTP " (bytes.format-int s))) (not-sent (t) "not sent") (maybe-sent (t) "no answer")
+    (nonconforming (s b) (bytes.concat "nonconforming " (bytes.format-int s)))))
+(def wp-gone ((o webpush.out)) (case webpush.out o (gone () 1) (delivered () 0) (too-large () 0) (rate-limited (a) 0) (rejected (s) 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (refused () 0) (nonconforming (s b) 0)))
+(def wp-ok ((o webpush.out)) (case webpush.out o (delivered () 1) (gone () 0) (too-large () 0) (rate-limited (a) 0) (rejected (s) 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (refused () 0) (nonconforming (s b) 0)))
+(def fcm-gone ((o fcm.out)) (case fcm.out o (gone () 1) (sent (n) 0) (rejected (s r) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0)))
+(def fcm-ok ((o fcm.out)) (case fcm.out o (sent (n) 1) (gone () 0) (rejected (s r) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0)))
+(def work ((d db) (ev work-ev)) work-out
+  (case work-ev ev
+    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w di) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j x))))
+    (webhooks.post (j o x) (finished (note (webhooks.after d j o (. tick.in now x)) j (webhooks.status o))))
+    (webpush.send (j o x) (finished (note (after-push d j "w/" (verdict (wp-ok o) (wp-gone o) (webpush.retryable o)) (. tick.in now x)) j (wp-status o))))
+    (fcm.send (j o x) (finished (note (after-push d j "f/" (verdict (fcm-ok o) (fcm-gone o) (fcm.retryable o)) (. tick.in now x)) j (fcm-status o))))))
+
+; ---- tests: requests and outcomes as values
+(def rq ((m bytes) (p bytes) (b bytes)) http.request (new http.request m p "" "" b 1000 (bytes 32 i i) ""))
+(def at ((d db) (m bytes) (p bytes) (b bytes)) db (. http.tx db (handle d (rq m p b))))
+(def sub-body () bytes "{\"endpoint\":\"https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV\",\"keys\":{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg\"}}")
+(def world () db (at (at (at (db-empty) "POST" "/hooks" "https://hooks.example.com/in") "POST" "/webpush" (sub-body)) "POST" "/fcm" "tok-1"))
+(def tk (now) work-ev (make work-ev tick (new tick.in now (bytes 32 i (* i 3)))))
+(def wdb ((o work-out)) db (. work-out db o))
+(def nx ((o work-out)) work-next (. work-out next o))
+(test notify-registers (and (== (new-id (world)) 4) (bytes.eq (line (db-get (world) (bytes.concat "w/" (be 2)) "") 2) "BTBZMqHH6r4Tts7J_aSIgg")))
+(test notify-bad-sub-400 (== (. http.response status (. http.tx res (handle (db-empty) (rq "POST" "/webpush" "{\"endpoint\":\"http://x\"}")))) 400))
+(test notify-bad-hook-400 (== (. http.response status (. http.tx res (handle (db-empty) (rq "POST" "/hooks" "ftp://x")))) 400))
+(test notify-event-fans-out (== (jobs.queued (at (world) "POST" "/events" "hello")) 3))
+(test notify-hook-call (case work-next (nx (work (at (world) "POST" "/events" "hello") (tk 2000)))
+  (webhooks.post (j q) (and (and (bytes.eq (. webhooks.req origin q) "https://hooks.example.com") (bytes.eq (. webhooks.req path q) "/in"))
+    (bytes.eq (. webhooks.req body q) "{\"type\":\"event\",\"text\":\"hello\"}")))
+  (done () 0) (webpush.send (j q) 0) (fcm.send (j q) 0)))
+(def second () work-out (let d (wdb (work (at (world) "POST" "/events" "hello") (tk 2000))) (work d (tk 2000)))) ; the push, after the hook's call left
+(test notify-push-call (case work-next (nx (second))
+  (webpush.send (j q) (and (and (bytes.eq (. webpush.req origin q) "https://push.example.net") (bytes.eq (. webpush.req content-encoding q) "aes128gcm"))
+    (and (== (len (. webpush.req body q)) (+ 86 (+ 16 (+ 5 1)))) (bytes.starts-with (. webpush.req authorization q) "vapid t="))))
+  (done () 0) (webhooks.post (j q) 0) (fcm.send (j q) 0)))
+(def push-job () jobs.job (case work-next (nx (second)) (webpush.send (j q) j) (done () (jobs.ran (jobs.pick (db-empty) 0 1))) (webhooks.post (j q) j) (fcm.send (j q) j)))
+(test notify-gone-removes-sub (let d (wdb (work (wdb (second)) (make work-ev webpush.send (push-job) (make webpush.out gone) (new tick.in 3000 ""))))
+  (and (not (db-has d (bytes.concat "w/" (be 2)))) (bytes.eq (db-get d (bytes.concat "r/" (be (. jobs.job id (push-job)))) "") "gone: subscription removed"))))
+(test notify-5xx-retried (let d (wdb (work (wdb (second)) (make work-ev webpush.send (push-job) (make webpush.out server-error 503) (new tick.in 3000 ""))))
+  (and (db-has d (bytes.concat "w/" (be 2))) (and (== (jobs.queued d) 3) (== (jobs.dead d) 0)))))
+(test notify-vapid-key (== (len (http.body (. http.tx res (handle (db-empty) (rq "GET" "/vapid-key" ""))))) 88))
+
+; ---- claims, for every database, job and outcome
+(prove notify-gone-push-removes ((d db) (j jobs.job) now) (not (db-has (after-push d j "w/" 2 now) (bytes.concat "w/" (be (sub-id j))))))
+(prove notify-delivered-leaves-queue ((d db) (j jobs.job) now) (not (jobs.owned (after-push d j "w/" 1 now) j)))
+(prove notify-final-not-requeued ((d db) (j jobs.job) now) (not (jobs.owned (after-push d j "f/" 0 now) j)))
+(prove wrong-notify-retry-removes ((d db) (j jobs.job) now) (not (db-has (after-push d j "w/" 3 now) (bytes.concat "w/" (be (sub-id j))))))

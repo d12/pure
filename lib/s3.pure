@@ -1,0 +1,130 @@
+; load: lib/bytes.pure lib/codec.pure
+; Amazon S3 as contracts (docs/effects.md): put, get and delete of objects, with every answer S3 documents
+; for them molded into a closed outcome sum.  Load with lib/bytes.pure and lib/codec.pure.
+; The runtime signs (SigV4) and speaks TLS; the program never holds a key:
+;   pure serve ... --endpoint s3=https://BUCKET.s3.REGION.amazonaws.com --sign s3=aws4:REGION:s3
+; Requests take the object's path: (s3.path key) percent-encodes any key, so any key bytes are safe on the wire
+; and in the signature; (s3.plain-path key) is for keys the program has checked with s3.plain-key, and keeps
+; the request inside the proof fragment (the encoder loops inside a bytes body, which proofs cannot yet see into).
+(rec s3.req (method bytes) (path bytes) (query bytes) (body bytes) (content-type bytes) (if-none-match bytes) (timeout-ms int))
+(rec s3.raw (transport int) (status int) (body bytes) (etag bytes) (x-amz-bucket-region bytes))
+
+; What S3 can say, by what the program must do about it:
+;   throttled      503 SlowDown or 429: retry later with backoff
+;   server-error   500 InternalError or 503 ServiceUnavailable: retry (put and delete are idempotent)
+;   denied         403 (AccessDenied, SignatureDoesNotMatch, InvalidAccessKeyId, RequestTimeTooSkewed): configuration, not retry
+;   wrong-region   301 PermanentRedirect, or 400 AuthorizationHeaderMalformed: the endpoint or --sign region is wrong
+;   no-bucket      404 NoSuchBucket
+;   unreachable    no response: transport 1 (nothing sent), 2 (timed out after sending), 3 (broken)
+(sum s3.put-out (stored (etag bytes)) (exists) (throttled) (server-error (status int)) (denied (code bytes)) (wrong-region (region bytes))
+  (no-bucket) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(sum s3.get-out (found (body bytes) (etag bytes)) (missing) (throttled) (server-error (status int)) (denied (code bytes)) (wrong-region (region bytes))
+  (no-bucket) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(sum s3.delete-out (deleted) (throttled) (server-error (status int)) (denied (code bytes)) (wrong-region (region bytes))
+  (no-bucket) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+
+(def s3.path ((key bytes)) bytes (bytes.concat "/" (codec.pct-encode key 1)))
+(def s3.plain-key ((key bytes)) (== 0 (for i 0 (len key) bad 0 (bor bad (let c (bget key i 0) (not (or (codec.unreserved c) (== c 47))))))))
+(def s3.plain-path ((key bytes)) bytes (bytes.concat "/" key))
+(def s3.code ((r s3.raw)) bytes (codec.xml-text (. s3.raw body r) "Code"))
+(def s3.put-req ((path bytes) (data bytes) (content-type bytes)) s3.req (new s3.req "PUT" path "" data content-type "" 10000))
+; only if absent: S3 answers 412 if the key exists, so a retried create cannot overwrite a newer write
+(def s3.create-req ((path bytes) (data bytes) (content-type bytes)) s3.req (new s3.req "PUT" path "" data content-type "*" 10000))
+(def s3.get-req ((path bytes)) s3.req (new s3.req "GET" path "" "" "" "" 10000))
+(def s3.delete-req ((path bytes)) s3.req (new s3.req "DELETE" path "" "" "" "" 10000))
+
+; the answers every operation shares; 0 means "not one of these", and the caller molds the rest
+(def s3.common ((r s3.raw)) ; 1 throttled, 2 server-error, 3 denied, 4 wrong-region, 5 no-bucket, 6 unreachable
+  (let s (. s3.raw status r) (let c (s3.code r)
+    (if (!= (. s3.raw transport r) 0) 6
+    (if (or (== s 429) (and (== s 503) (bytes.eq c "SlowDown"))) 1
+    (if (or (== s 500) (== s 503)) 2
+    (if (== s 403) 3
+    (if (or (== s 301) (and (== s 400) (bytes.eq c "AuthorizationHeaderMalformed"))) 4
+    (if (and (== s 404) (bytes.eq c "NoSuchBucket")) 5 0)))))))))
+(def s3.unquote ((e bytes)) bytes (if (and (> (len e) 1) (== (bget e 0 0) 34)) (bytes.slice e 1 (- (len e) 1)) e))
+
+(def s3.put-mold ((r s3.raw)) s3.put-out
+  (let s (. s3.raw status r) (let k (s3.common r)
+    (if (== k 1) (make s3.put-out throttled) (if (== k 2) (make s3.put-out server-error s) (if (== k 3) (make s3.put-out denied (s3.code r))
+    (if (== k 4) (make s3.put-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.put-out no-bucket)
+    (if (== k 6) (make s3.put-out unreachable (. s3.raw transport r))
+    (if (and (== s 200) (> (len (. s3.raw etag r)) 0)) (make s3.put-out stored (s3.unquote (. s3.raw etag r)))
+    (if (== s 412) (make s3.put-out exists)
+      (make s3.put-out nonconforming s (. s3.raw body r)))))))))))))
+(def s3.get-mold ((r s3.raw)) s3.get-out
+  (let s (. s3.raw status r) (let k (s3.common r)
+    (if (== k 1) (make s3.get-out throttled) (if (== k 2) (make s3.get-out server-error s) (if (== k 3) (make s3.get-out denied (s3.code r))
+    (if (== k 4) (make s3.get-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.get-out no-bucket)
+    (if (== k 6) (make s3.get-out unreachable (. s3.raw transport r))
+    (if (== s 200) (make s3.get-out found (. s3.raw body r) (s3.unquote (. s3.raw etag r)))
+    (if (and (== s 404) (bytes.eq (s3.code r) "NoSuchKey")) (make s3.get-out missing)
+      (make s3.get-out nonconforming s (. s3.raw body r)))))))))))))
+(def s3.delete-mold ((r s3.raw)) s3.delete-out
+  (let s (. s3.raw status r) (let k (s3.common r)
+    (if (== k 1) (make s3.delete-out throttled) (if (== k 2) (make s3.delete-out server-error s) (if (== k 3) (make s3.delete-out denied (s3.code r))
+    (if (== k 4) (make s3.delete-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.delete-out no-bucket)
+    (if (== k 6) (make s3.delete-out unreachable (. s3.raw transport r))
+    (if (or (== s 204) (== s 200)) (make s3.delete-out deleted) ; S3 answers 204 whether or not the key existed
+      (make s3.delete-out nonconforming s (. s3.raw body r))))))))))))
+(contract s3.put s3.req s3.put-out s3.put-mold)
+(contract s3.get s3.req s3.get-out s3.get-mold)
+(contract s3.delete s3.req s3.delete-out s3.delete-mold)
+
+; ---- blobs (lib/blob.pure) and object metadata, for framework/storage.pure
+; s3.put-blob: PUT with a blob slice as the body (`body-blob`, a reference: the runtime sends the bytes behind
+; it, which are never a value); same outcomes as s3.put.  The timeout grows with the size: at least 1 MB/s.
+(rec s3.blob-req (method bytes) (path bytes) (query bytes) (body-blob bytes) (content-type bytes) (timeout-ms int))
+(def s3.put-blob-req ((path bytes) (ref bytes) (content-type bytes) size) s3.blob-req (new s3.blob-req "PUT" path "" ref content-type (+ 30000 (/ (max 0 size) 1000))))
+(contract s3.put-blob s3.blob-req s3.put-out s3.put-mold)
+; s3.head: does the object exist, and how long is it (after a direct upload through a presigned URL)
+(rec s3.head-raw (transport int) (status int) (body bytes) (etag bytes) (content-length bytes) (x-amz-bucket-region bytes))
+(sum s3.head-out (found (size int) (etag bytes)) (missing) (throttled) (server-error (status int)) (denied (code bytes)) (wrong-region (region bytes))
+  (no-bucket) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def s3.head-req ((path bytes)) s3.req (new s3.req "HEAD" path "" "" "" "" 10000))
+(def s3.size ((s bytes)) (if (and (bytes.is-int s) (> (len s) 0)) (bytes.parse-int s) -1))
+(def s3.head-mold ((h s3.head-raw)) s3.head-out ; a HEAD answer has no body, so no error code: 404 is missing (NoSuchBucket looks the same)
+  (let s (. s3.head-raw status h) (let t (. s3.head-raw transport h)
+    (if (!= t 0) (make s3.head-out unreachable t)
+    (if (or (== s 429) (== s 503)) (make s3.head-out throttled)
+    (if (== s 500) (make s3.head-out server-error s)
+    (if (== s 403) (make s3.head-out denied "")
+    (if (or (== s 301) (== s 400)) (make s3.head-out wrong-region (. s3.head-raw x-amz-bucket-region h))
+    (if (== s 404) (make s3.head-out missing)
+    (if (and (== s 200) (>= (s3.size (. s3.head-raw content-length h)) 0)) (make s3.head-out found (s3.size (. s3.head-raw content-length h)) (s3.unquote (. s3.head-raw etag h)))
+      (make s3.head-out nonconforming s "")))))))))))
+(contract s3.head s3.req s3.head-out s3.head-mold)
+
+; ---- mold tests: raw responses as S3 sends them (bodies from the S3 error-response reference)
+(def s3.err ((code bytes)) bytes (bytes.concat (bytes.concat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>" code) "</Code><Message>m</Message><RequestId>4442587FB7D0A2F9</RequestId></Error>"))
+(def s3.put-kind ((o s3.put-out)) (case s3.put-out o (stored (e) 1) (exists () 2) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
+(def s3.get-kind ((o s3.get-out)) (case s3.get-out o (found (b e) 1) (missing () 2) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
+(def s3.del-kind ((o s3.delete-out)) (case s3.delete-out o (deleted () 1) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
+(test s3-put-stored (case s3.put-out (s3.put-mold (new s3.raw 0 200 "" "\"9b2cf535f27731c974343645a3985328\"" "")) (stored (e) (bytes.eq e "9b2cf535f27731c974343645a3985328"))
+  (exists () 0) (throttled () 0) (server-error (s) 0) (denied (c) 0) (wrong-region (g) 0) (no-bucket () 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test s3-put-200-without-etag (== (s3.put-kind (s3.put-mold (new s3.raw 0 200 "" "" ""))) 9))
+(test s3-put-exists (== (s3.put-kind (s3.put-mold (new s3.raw 0 412 (s3.err "PreconditionFailed") "" ""))) 2))
+(test s3-slowdown (and (== (s3.put-kind (s3.put-mold (new s3.raw 0 503 (s3.err "SlowDown") "" ""))) 3) (== (s3.get-kind (s3.get-mold (new s3.raw 0 429 "" "" ""))) 3)))
+(test s3-unavailable (and (== (s3.put-kind (s3.put-mold (new s3.raw 0 503 (s3.err "ServiceUnavailable") "" ""))) 4) (== (s3.del-kind (s3.delete-mold (new s3.raw 0 500 (s3.err "InternalError") "" ""))) 4)))
+(test s3-denied (case s3.get-out (s3.get-mold (new s3.raw 0 403 (s3.err "SignatureDoesNotMatch") "" "")) (denied (c) (bytes.eq c "SignatureDoesNotMatch"))
+  (found (b e) 0) (missing () 0) (throttled () 0) (server-error (s) 0) (wrong-region (g) 0) (no-bucket () 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test s3-wrong-region (and (== (s3.get-kind (s3.get-mold (new s3.raw 0 301 (s3.err "PermanentRedirect") "" "eu-west-1"))) 6)
+  (== (s3.put-kind (s3.put-mold (new s3.raw 0 400 (s3.err "AuthorizationHeaderMalformed") "" ""))) 6)))
+(test s3-get-missing (and (== (s3.get-kind (s3.get-mold (new s3.raw 0 404 (s3.err "NoSuchKey") "" ""))) 2) (== (s3.get-kind (s3.get-mold (new s3.raw 0 404 (s3.err "NoSuchBucket") "" ""))) 7)))
+(test s3-get-404-unknown (== (s3.get-kind (s3.get-mold (new s3.raw 0 404 "not xml" "" ""))) 9)) ; a 404 that names neither is outside the contract
+(test s3-get-found (case s3.get-out (s3.get-mold (new s3.raw 0 200 "data" "\"e1\"" "")) (found (b e) (and (bytes.eq b "data") (bytes.eq e "e1")))
+  (missing () 0) (throttled () 0) (server-error (s) 0) (denied (c) 0) (wrong-region (g) 0) (no-bucket () 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test s3-delete (and (== (s3.del-kind (s3.delete-mold (new s3.raw 0 204 "" "" ""))) 1) (== (s3.del-kind (s3.delete-mold (new s3.raw 2 0 "" "" ""))) 8)))
+(test s3-path (and (bytes.eq (. s3.req path (s3.get-req (s3.path "a b/c+d.txt"))) "/a%20b/c%2Bd.txt") (bytes.eq (. s3.req if-none-match (s3.create-req (s3.path "k") "" "")) "*")))
+(test s3-plain-key (and (s3.plain-key "receipts/r-1_a.txt") (and (not (s3.plain-key "a b")) (not (s3.plain-key "a?b")))))
+
+(def s3.head-kind ((o s3.head-out)) (case s3.head-out o (found (n e) 1) (missing () 2) (throttled () 3) (server-error (s) 4) (denied (c) 5) (wrong-region (g) 6) (no-bucket () 7) (unreachable (t) 8) (nonconforming (s b) 9)))
+(test s3-head-found (case s3.head-out (s3.head-mold (new s3.head-raw 0 200 "" "\"e9\"" "1234" "")) (found (n e) (and (== n 1234) (bytes.eq e "e9")))
+  (missing () 0) (throttled () 0) (server-error (s) 0) (denied (c) 0) (wrong-region (g) 0) (no-bucket () 0) (unreachable (t) 0) (nonconforming (s b) 0)))
+(test s3-head-missing (and (== (s3.head-kind (s3.head-mold (new s3.head-raw 0 404 "" "" "" ""))) 2) (== (s3.head-kind (s3.head-mold (new s3.head-raw 0 200 "" "" "" ""))) 9)))
+(test s3-put-blob-req (let q (s3.put-blob-req "/k" "REF" "image/png" 5000000) (and (== (. s3.blob-req timeout-ms q) 35000) (bytes.eq (. s3.blob-req body-blob q) "REF"))))
+
+; ---- proofs over every raw response
+(prove s3-transport-unreachable ((r s3.raw)) (or (== (. s3.raw transport r) 0) (== (s3.put-kind (s3.put-mold r)) 8)))
+(prove s3-200-get-found (b (e bytes) (g bytes)) (== (s3.get-kind (s3.get-mold (new s3.raw 0 200 "" e g))) 1))
+(prove s3-5xx-never-found (s (b bytes) (e bytes)) (or (< s 500) (!= (s3.get-kind (s3.get-mold (new s3.raw 0 s b e ""))) 1)))

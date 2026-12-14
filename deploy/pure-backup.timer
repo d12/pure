@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the Pure database every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

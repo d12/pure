@@ -1,0 +1,112 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/route.pure framework/nav.pure framework/assets.pure
+; Several screens in one front end (docs/frontend-wasm.md, "Routing"), on framework/nav.pure: a list of notes with a
+; filter, a page per note, an about page and a not-found page.  Links are <a href>; a click is a message, the address
+; changes by pushState, and back and forward arrive as "url" messages, so every move between screens is an event like
+; any other: tests press links, and claims cover every move.  The server renders any path by the same first step, so a
+; deep link or a reload shows the right screen before the module loads.  In the browser:
+;   pure wasm FILES -o screens.wasm --step sc.main;  pure serve FILES sc.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/nav-browser.cjs runs it in Chromium.
+(sum sc.route (home) (note (id int)) (about) (missing))
+(rec sc.model (route sc.route) (notes (arr bytes)) (filter bytes))
+(sum sc.event (ignore) (follow (href bytes)) (arrived (r sc.route)) (typed (text bytes)))
+(sum sc.fx (none) (go (href bytes)) (arrive (title bytes)))
+(rec sc.step (model sc.model) (fx sc.fx))
+
+; ---- routes: the path parsed once, in decode; update and view see only the sum
+(def sc.parse ((path bytes)) sc.route
+  (if (nav.match "/" path) (make sc.route home)
+    (if (nav.match "/about" path) (make sc.route about)
+      (if (and (nav.match "/notes/:id" path) (>= (nav.id path 2) 0)) (make sc.route note (nav.id path 2)) (make sc.route missing)))))
+(def sc.href ((r sc.route)) bytes
+  (case sc.route r (home () "/") (about () "/about") (note (i) (bytes.concat "/notes/" (bytes.format-int i))) (missing () "/404")))
+(def sc.title ((m sc.model)) bytes
+  (case sc.route (. sc.model route m) (home () "Notes") (about () "About") (missing () "Not found")
+    (note (i) (if (and (>= i 0) (< i (len (. sc.model notes m)))) (get (. sc.model notes m) i "") "Not found"))))
+
+; ---- update: moving is two events, follow (the click: push the address) and arrived (the address changed: show)
+(def sc.update ((m sc.model) (e sc.event)) sc.step
+  (case sc.event e
+    (ignore () (new sc.step m (make sc.fx none)))
+    (follow (h) (new sc.step m (make sc.fx go h)))
+    (arrived (r) (let m2 (with sc.model m (route r)) (new sc.step m2 (make sc.fx arrive (sc.title m2)))))
+    (typed (t) (new sc.step (with sc.model m (filter t)) (make sc.fx none)))))
+(def sc.decode ((e ui.ev)) sc.event
+  (case nav.event (nav.decode e)
+    (follow (h) (make sc.event follow h))
+    (arrived (p) (make sc.event arrived (sc.parse p)))
+    (none () (if (ui.is e "filter") (make sc.event typed (. ui.ev value e)) (make sc.event ignore)))))
+
+; ---- views: one per screen, each with its own h1 (focused on arrival)
+(def sc.menu () (arr view.node)
+  (view.el (view.label (view.n "nav") "Main") (view.cat (nav.a "/" "Notes") (nav.a "/about" "About"))))
+(def sc.home ((m sc.model)) (arr view.node)
+  (let xs (. sc.model notes m) (let f (bytes.to-lower (. sc.model filter m))
+    (view.cat3 (nav.heading "Notes")
+      (view.leaf (view.value (view.label (view.on (view.id (view.attr (view.n "input") "type" "search") "filter") "filter") "Filter notes") (. sc.model filter m)))
+      (view.el (view.n "ul") (view.flat (arr (len xs) i (let x (get xs i "")
+        (if (bytes.contains (bytes.to-lower x) f) (view.el (view.key (view.n "li") (bytes.format-int i)) (nav.a (sc.href (make sc.route note i)) x)) (view.none))))))))))
+(def sc.screen ((m sc.model)) (arr view.node)
+  (case sc.route (. sc.model route m)
+    (home () (sc.home m))
+    (about () (view.cat (nav.heading "About") (view.leaf (view.text (view.n "p") "A small app with several screens, all Pure."))))
+    (missing () (view.cat (nav.heading "Not found") (nav.a "/" "Back to notes")))
+    (note (i) (if (and (>= i 0) (< i (len (. sc.model notes m))))
+      (view.cat3 (nav.heading (sc.title m)) (view.leaf (view.text (view.n "p") (bytes.concat "Note number " (bytes.format-int (+ i 1))))) (nav.a "/" "Back to notes"))
+      (view.cat (nav.heading "Not found") (nav.a "/" "Back to notes"))))))
+(def sc.tree ((m sc.model)) (arr view.node) (view.cat (sc.menu) (view.el (view.n "main") (sc.screen m))))
+
+; ---- the browser entry.  Flags: {"path": "...", "notes": [...]}: the first step shows the path's screen
+(rec sc.in (state sc.model) (in bytes))
+(rec sc.out (state sc.model) (out bytes))
+(def sc.boot ((flags bytes)) sc.model
+  (let a (json.field flags 0 "notes")
+    (new sc.model (sc.parse (json.get-str flags "path")) (arr (min (json.length flags a) 1000) k (json.str-at flags (json.at flags a k))) "")))
+(def sc.wire ((f sc.fx)) (arr ui.fx)
+  (case sc.fx f (none () (ui.none)) (go (h) (ui.one (nav.go h))) (arrive (t) (nav.arrive t))))
+(def sc.go ((m sc.model) (msg bytes)) sc.step
+  (let e (ui.event msg) (if (ui.is e "init") (new sc.step (sc.boot (. ui.ev value e)) (make sc.fx none)) (sc.update m (sc.decode e)))))
+(def sc.main ((x sc.in)) sc.out
+  (let s (sc.go (. sc.in state x) (. sc.in in x)) (let m (. sc.step model s)
+    (new sc.out m (ui.out (view.html (sc.tree m)) (sc.wire (. sc.step fx s)))))))
+
+(def sc.flags ((path bytes)) bytes (json.bytes (json.obj (json.f+ (json.f "path" (json.str path))
+  (json.f "notes" (json.arr (json.e+ (json.e+ (json.e (json.str "Groceries")) (json.e (json.str "Climbing plan"))) (json.e (json.str "Books to read")))))))))
+(def sc.at ((path bytes)) sc.model (. sc.step model (sc.go (zero sc.model) (ui.init (sc.flags path)))))
+(def sc.page ((m sc.model)) bytes (html.bytes (view.html (sc.tree m))))
+(def sc.click ((m sc.model) (href bytes)) sc.model ; a click, then the "url" message the shim sends after pushState
+  (let s (sc.go m (ui.msg "nav" "" href)) (case sc.fx (. sc.step fx s) (go (h) (. sc.step model (sc.go (. sc.step model s) (ui.msg "url" "0" h)))) (none () m) (arrive (t) m))))
+
+(test sc-deep-link (let p (sc.page (sc.at "/notes/1")) (and (bytes.contains p "<h1 tabindex=\"-1\">Climbing plan</h1>") (bytes.contains p "Note number 2"))))
+(test sc-click-note (let m (sc.click (sc.at "/") "/notes/2") (and (bytes.contains (sc.page m) "<h1 tabindex=\"-1\">Books to read</h1>")
+  (bytes.eq (ui.fx-of (. sc.out out (sc.main (new sc.in m (ui.msg "url" "0" "/notes/2"))))) "[[\"title\",\"Books to read\"],[\"focus\",\"h1\"]]"))))
+(test sc-filter-survives-a-visit (let m (sc.click (sc.click (. sc.step model (sc.go (sc.at "/") (ui.msg "filter" "" "book"))) "/notes/2") "/")
+  (let p (sc.page m) (and (bytes.contains p "value=\"book\"") (and (bytes.contains p "Books to read") (not (bytes.contains p "Groceries")))))))
+(test sc-unknown-paths (and (bytes.contains (sc.page (sc.at "/nope")) "Not found") (and (bytes.contains (sc.page (sc.at "/notes/9")) "Not found") (bytes.contains (sc.page (sc.at "/notes/-1")) "Not found"))))
+(test sc-every-link-parses-back (== 0 (for i 0 2000 bad 0 (+ bad (let r (make sc.route note i)
+  (case sc.route (sc.parse (sc.href r)) (note (j) (!= i j)) (home () 1) (about () 1) (missing () 1)))))))
+(test sc-screens-accessible (for i 0 5 ok 1 (and ok (bytes.eq (view.a11y (sc.tree (sc.at (get (arr 5 k (if (== k 0) "/" (if (== k 1) "/about" (if (== k 2) "/notes/0" (if (== k 3) "/x" "/notes/7"))))) i "")))) ""))))
+
+; moving between screens never loses what was typed in the filter, and a click itself changes nothing but the address
+(prove sc-moves-keep-the-filter ((m sc.model) (e sc.event))
+  (or (case sc.event e (typed (t) 1) (ignore () 0) (follow (h) 0) (arrived (r) 0))
+    (bytes-same (. sc.model filter (. sc.step model (sc.update m e))) (. sc.model filter m))))
+(prove sc-arriving-shows-the-route ((m sc.model) (r sc.route))
+  (let m2 (. sc.step model (sc.update m (make sc.event arrived r)))
+    (case sc.route r (home () (case sc.route (. sc.model route m2) (home () 1) (about () 0) (note (j) 0) (missing () 0)))
+      (about () (case sc.route (. sc.model route m2) (about () 1) (home () 0) (note (j) 0) (missing () 0)))
+      (missing () (case sc.route (. sc.model route m2) (missing () 1) (home () 0) (note (j) 0) (about () 0)))
+      (note (i) (case sc.route (. sc.model route m2) (note (j) (== i j)) (home () 0) (about () 0) (missing () 0))))))
+(prove wrong-sc-click-shows-the-note ((m sc.model) (h bytes))
+  (case sc.route (. sc.model route (. sc.step model (sc.update m (make sc.event follow h)))) (note (j) 1) (home () 0) (about () 0) (missing () 0)))
+
+; ---- the server: any path is the app's first step on it (deep links, reloads), plus the module and shim
+(def sc.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss ()
+      (if (bytes.eq (. http.request method q) "GET")
+        (let path (. http.request path q) (let m (sc.at path)
+          (html.page (case sc.route (. sc.model route m) (missing () 404) (home () 200) (about () 200) (note (i) (if (< i (len (. sc.model notes m))) 200 404)))
+            (ui.doc (sc.title m) (html.empty) "/ui.js" (ui.mount "/screens.wasm" (sc.flags path) (. http.request now q) (view.html (sc.tree m)))))))
+        (http.respond 404 "not found\n")))))
+(def sc.serve ((x http.in)) http.out (http.send (sc.handle (http.parse x))))

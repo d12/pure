@@ -1,0 +1,45 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/combo.pure framework/assets.pure
+; A search box with suggestions (framework/combo.pure; docs/frontend-wasm.md, "Search with suggestions"): pick a city.
+; The page asks the server 200 ms after the last key; the server answers the names that start with the text, then
+; those that contain it, at most eight.  In the browser:
+;   pure wasm FILES -o find.wasm --step fd.main;  pure serve FILES fd.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/find-browser.cjs runs it in Chromium, with a slow first answer that must not replace a later one.
+(rec fd.model (box combo.state))
+(def fd.init () fd.model (new fd.model (combo.new "city")))
+(rec fd.in (state fd.model) (in bytes))
+(rec fd.out (state fd.model) (out bytes))
+(def fd.tree ((m fd.model)) (arr view.node)
+  (let b (. fd.model box m)
+    (view.cat3 (view.leaf (view.text (view.n "h1") "Where to?")) (combo.view b "City")
+      (view.leaf (view.text (view.id (view.n "p") "fd-picked") (if (> (len (. combo.state picked b)) 0) (bytes.cat3 "You picked " (. combo.state picked b) ".") ""))))))
+(def fd.main ((x fd.in)) fd.out
+  (let e (ui.event (. fd.in in x))
+    (if (ui.is e "init") (new fd.out (fd.init) (ui.out (view.html (fd.tree (fd.init))) (ui.none)))
+      (let st (combo.update (. fd.model box (. fd.in state x)) (combo.decode "city" e)) (let m (new fd.model (. combo.step state st))
+        (new fd.out m (ui.out (view.html (fd.tree m)) (combo.fx st "/api/find?q="))))))))
+
+; ---- the server
+(def fd.cities () bytes "Amsterdam|Athens|Auckland|Bangkok|Barcelona|Berlin|Bogotá|Boston|Brussels|Budapest|Buenos Aires|Cairo|Cape Town|Chicago|Copenhagen|Dublin|Edinburgh|Florence|Geneva|Hanoi|Helsinki|Hong Kong|Istanbul|Jakarta|Kyoto|Lagos|Lima|Lisbon|London|Los Angeles|Lyon|Madrid|Marseille|Melbourne|Mexico City|Milan|Montreal|Mumbai|Munich|Nairobi|Naples|New York|Oslo|Paris|Prague|Quebec City|Reykjavík|Rome|San Francisco|Santiago|Seoul|Singapore|Stockholm|Sydney|Taipei|Tokyo|Toronto|Vancouver|Vienna|Warsaw|Zurich")
+(def fd.nth ((rank (arr int)) r k) ; the index of the k-th entry ranked r (counting from 0), -1 if none
+  (let v (for i 0 (len rank) acc 0 (if (or (>= (shr acc 32) 1) (!= (get rank i 0) r)) acc (if (== (band acc 4294967295) k) (bor (shl (+ i 1) 32) k) (+ acc 1))))
+    (- (shr v 32) 1)))
+(def fd.find ((q bytes)) bytes ; names starting with q, then names containing it, at most 8, as a JSON array
+  (let c (fd.cities) (let n (bytes.split-count c 124) (let lq (bytes.to-lower (bytes.trim q))
+    (let rank (arr n i (let x (bytes.to-lower (bytes.split-nth c 124 i)) (if (== (len lq) 0) 0 (if (bytes.starts-with x lq) 1 (if (bytes.contains x lq) 2 0)))))
+      (let p (for i 0 n k 0 (+ k (== (get rank i 0) 1))) (let all (for i 0 n k 0 (+ k (> (get rank i 0) 0)))
+        (json.bytes (json.list (arr (min 8 all) j (json.str (bytes.split-nth c 124 (if (< j p) (fd.nth rank 1 j) (fd.nth rank 2 (- j p)))))))))))))))
+(test fd-find-prefix-first (bytes.eq (fd.find "lo") "[\"London\",\"Los Angeles\",\"Barcelona\",\"Florence\",\"Oslo\"]"))
+(test fd-find-capped (== (json.length (fd.find "a") 0) 8))
+(test fd-find-nothing (bytes.eq (fd.find "zzz") "[]"))
+(test fd-picks (let m (for i 0 5 m (fd.init) (let e (ui.event (if (== i 0) (ui.msg "city.input" "" "ly") (if (== i 1) (ui.msg "city.wait.1" "" "") (if (== i 2) (ui.msg "city.reply.1" "200" (fd.find "ly")) (if (== i 3) (ui.msg "city.key" "" "ArrowDown") (ui.msg "city.key" "" "Enter"))))))
+    (new fd.model (. combo.step state (combo.update (. fd.model box m) (combo.decode "city" e))))))
+  (bytes.contains (html.bytes (view.html (fd.tree m))) "You picked Lyon.")))
+(test fd-accessible (bytes.eq (view.a11y (fd.tree (fd.init))) ""))
+(def fd.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (let p (. http.request path q) (if (not (bytes.eq (. http.request method q) "GET")) (http.respond 405 "")
+      (if (bytes.eq p "/api/find") (http.with-header (http.respond 200 (fd.find (http.query q "q"))) "content-type" "application/json")
+        (if (bytes.eq p "/") (html.page 200 (ui.doc "Where to?" (html.empty) "/ui.js" (ui.mount "/find.wasm" "" (. http.request now q) (view.html (fd.tree (fd.init))))))
+          (http.respond 404 "not found\n"))))))))
+(def fd.serve ((x http.in)) http.out (http.send (fd.handle (http.parse x))))

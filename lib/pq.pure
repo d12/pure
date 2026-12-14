@@ -1,0 +1,51 @@
+; Pure standard library: priority queues.  Load it beside a program:
+;   pure test lib/pq.pure my.pure
+; A queue is a db value (a persistent B+tree) whose keys sort by priority, then by insertion order, so push, pop and
+; peek are O(log n) and every old version stays valid (persistent: pushing onto q leaves q as it was).  The lowest
+; priority comes out first (a min-queue); the -max functions read the other end.  Equal priorities leave in FIFO order.
+; Payloads are bytes; queue an int with pq.push-int, or an index into an array of anything.
+
+(rec pq (d db) (seq int))
+(def pq.be64 (n) bytes (bytes 8 i (shr n (* 8 (- 7 i)))))
+(def pq.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def pq.key (prio seq) bytes (let a (pq.be64 (bxor prio -9223372036854775808)) (let b (pq.be64 seq) (bytes 16 i (if (< i 8) (bget a i 0) (bget b (- i 8) 0))))))
+(def pq.empty () pq (new pq (db-empty) 0))
+(def pq.size ((q pq)) (db-count (. pq d q)))
+(def pq.is-empty ((q pq)) (== (db-count (. pq d q)) 0))
+(def pq.push ((q pq) prio (v bytes)) pq (new pq (db-put (. pq d q) (pq.key prio (. pq seq q)) v) (+ (. pq seq q) 1)))
+(def pq.push-int ((q pq) prio v) pq (pq.push q prio (pq.be64 v)))
+(def pq.end ((q pq) mx) bytes (db-nth (. pq d q) (if mx (- (db-count (. pq d q)) 1) 0) "")) ; the key at one end, "" if empty
+(def pq.prio-of ((k bytes) d) (if (== (len k) 0) d (bxor (pq.at64 k 0) -9223372036854775808)))
+(def pq.min-prio ((q pq) d) (pq.prio-of (pq.end q 0) d))          ; the lowest priority, or d if empty
+(def pq.max-prio ((q pq) d) (pq.prio-of (pq.end q 1) d))
+(def pq.peek ((q pq)) bytes (let k (pq.end q 0) (if (== (len k) 0) "" (db-get (. pq d q) k ""))))  ; the next payload, "" if empty
+(def pq.peek-max ((q pq)) bytes (let k (pq.end q 1) (if (== (len k) 0) "" (db-get (. pq d q) k ""))))
+(def pq.peek-int ((q pq) d) (if (pq.is-empty q) d (pq.at64 (pq.peek q) 0)))
+(def pq.peek-max-int ((q pq) d) (if (pq.is-empty q) d (pq.at64 (pq.peek-max q) 0)))
+(def pq.pop ((q pq)) pq (let k (pq.end q 0) (if (== (len k) 0) q (new pq (db-del (. pq d q) k) (. pq seq q)))))   ; without the next one
+(def pq.pop-max ((q pq)) pq (let k (pq.end q 1) (if (== (len k) 0) q (new pq (db-del (. pq d q) k) (. pq seq q)))))
+(def pq.count-below ((q pq) prio) (db-rank (. pq d q) (pq.key prio 0)))  ; how many have priority < prio
+(def pq.drain-ints ((q pq) n) (arr int) ; the next n int payloads in order (fewer if the queue runs out)
+  (let m (min n (pq.size q)) (arr m i (pq.at64 (db-get (. pq d q) (db-nth (. pq d q) i "") "") 0))))
+
+(def pq.sample () pq (for i 0 10 q (pq.empty) (pq.push-int q (% (* i 7) 5) i))) ; priorities 0 2 4 1 3 0 2 4 1 3
+(test pq-order (let q (pq.sample) (and (and (== (pq.size q) 10) (== (pq.min-prio q 99) 0))
+  (and (and (== (pq.peek-int q -1) 0) (== (pq.peek-int (pq.pop q) -1) 5)) (and (== (pq.max-prio q 99) 4) (== (pq.peek-max-int q -1) 7))))))
+(test pq-drain (let a (pq.drain-ints (pq.sample) 20) (and (== (len a) 10) (== (for i 0 10 v 0 (+ (* v 10) (get a i 0))) 538164927)))) ; 0 5 3 8 1 6 4 9 2 7
+(test pq-pop-all (let q (for i 0 10 q (pq.sample) (pq.pop q)) (and (and (pq.is-empty q) (== (pq.min-prio q 99) 99)) (and (bytes-same (pq.peek q) "") (pq.is-empty (pq.pop q))))))
+(test pq-persistent (let q (pq.sample) (let r (pq.pop (pq.pop q)) (and (== (pq.size q) 10) (== (pq.size r) 8)))))
+(test pq-negative (let q (pq.push (pq.push (pq.push (pq.empty) 5 "five") -9223372036854775808 "min") -1 "neg") (and (bytes-same (pq.peek q) "min") (and (bytes-same (pq.peek (pq.pop q)) "neg") (bytes-same (pq.peek-max q) "five")))))
+(test pq-count-below (== (pq.count-below (pq.sample) 2) 4))
+; Dijkstra on a 200-node ring with chords, as a check that the queue drives a real algorithm (lazy deletion: a popped
+; node already settled is skipped).
+(rec pq.dj (q pq) (dist (arr int)))
+(def pq.relax ((s pq.dj) v d) pq.dj
+  (if (< d (get (. pq.dj dist s) v 0)) (new pq.dj (pq.push-int (. pq.dj q s) d v) (set (. pq.dj dist s) v d)) s))
+(def pq.dist-step ((s pq.dj)) pq.dj ; edges u -> u + 1 (weight 3) and u -> u + 17 (weight 40), mod 200
+  (let q (. pq.dj q s) (if (pq.is-empty q) s (let u (pq.peek-int q 0) (let du (pq.min-prio q 0) (let t (new pq.dj (pq.pop q) (. pq.dj dist s))
+    (if (< (get (. pq.dj dist s) u 0) du) t (pq.relax (pq.relax t (% (+ u 1) 200) (+ du 3)) (% (+ u 17) 200) (+ du 40)))))))))
+(test pq-dijkstra (let s (for i 0 5000 s (new pq.dj (pq.push-int (pq.empty) 0 0) (arr 200 x (if (== x 0) 0 1000000))) (pq.dist-step s))
+  (let d (. pq.dj dist s) (and (== (get d 17 -1) 40) (and (== (get d 16 -1) 48) (and (== (get d 199 -1) 476) (== (for i 0 200 t 0 (+ t (get d i 0))) 47842)))))))
+
+(prove pq-key-len (p s) (== (len (pq.key p s)) 16))
+(prove pq-be64-roundtrip (n) (== (pq.at64 (pq.be64 n) 0) n))

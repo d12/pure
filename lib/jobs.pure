@@ -1,0 +1,130 @@
+; load: lib/bytes.pure
+; Background jobs as data in the database (docs/jobs.md).  Load with lib/bytes.pure.
+; A job is a key in the database, so enqueueing one is a db-put in the same transaction as the request that
+; wants it: the job exists if and only if the request's other writes committed.  The host runs a program's
+; --tick entry on a timer (pure serve --tick FN); that entry calls jobs.pick, does the work (in the same
+; transaction, or through a contract call), and records the outcome with jobs.done, jobs.retry, jobs.fail or
+; jobs.again.  Every function here is a pure function of the database and the clock it is given.
+;
+; A job's kind and args come from the app's job sum and its derived codec, never a number picked by hand:
+;   (sum job (welcome (uid int)) (sweep (after int)))  (codec job)       ; docs/tables.md, Codecs
+;   (jobs.enqueue d now (job.kind v) (job.args v))   ...   (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j)) ...)
+; so `case` makes the app handle every kind, and a job whose variant changed shape decodes as unknown (dead set).
+;
+; Keys (all under "~q", out of the way of an application's own keys):
+;   ~q#                    be64 the last job id
+;   ~q/ be64 due be64 id   a queued job: be64 kind ++ be64 attempt ++ be64 leased ++ args
+;   ~qd/ be64 id           a dead job (failed for good), same value; kept for inspection, never run again
+;   ~qs/ NAME              a recurring job named NAME was scheduled (jobs.ensure)
+; Queue keys sort by due time, so the first key is the next job to run.  Claiming a job (jobs.pick) moves it
+; to now + lease and sets `leased`: if the run never records an outcome (a crash, a trap, a lost call), the
+; job comes back when the lease ends with `interrupted` set, and the program decides what that means.  For a
+; call that is not idempotent (sending mail) it means "may have happened", so it must not be repeated.
+
+(rec jobs.job (id int) (due int) (kind int) (attempt int) (interrupted int) (args bytes))
+(sum jobs.picked (idle (wait int) (db db)) (run (j jobs.job) (db db))) ; idle carries the database it was given, unchanged: committing it is always safe
+
+(def jobs.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def jobs.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def jobs.qkey (due id) bytes (bytes.concat (bytes.concat "~q/" (jobs.be64 due)) (jobs.be64 id)))
+(def jobs.key ((j jobs.job)) bytes (jobs.qkey (. jobs.job due j) (. jobs.job id j)))
+(def jobs.dead-key (id) bytes (bytes.concat "~qd/" (jobs.be64 id)))
+(def jobs.enc (kind attempt leased (args bytes)) bytes
+  (bytes.concat (bytes.concat (bytes.concat (jobs.be64 kind) (jobs.be64 attempt)) (jobs.be64 leased)) args))
+(def jobs.decode ((k bytes) (v bytes)) jobs.job
+  (new jobs.job (jobs.at64 k 11) (jobs.at64 k 3) (jobs.at64 v 0) (jobs.at64 v 8) (jobs.at64 v 16) (bytes.slice v 24 (len v))))
+(def jobs.owned ((d db) (j jobs.job)) (db-has d (jobs.key j))) ; the run still holds its lease
+
+; ---- enqueue: in the transaction that wants the job.  at < 0 counts as 0, so keys sort by time.
+(def jobs.next-id ((d db)) (+ 1 (jobs.at64 (db-get d "~q#" (jobs.be64 0)) 0)))
+(def jobs.enqueue-at ((d db) at kind (args bytes)) db
+  (let id (jobs.next-id d) (db-put (db-put d "~q#" (jobs.be64 id)) (jobs.qkey (max at 0) id) (jobs.enc kind 0 0 args))))
+(def jobs.enqueue ((d db) now kind (args bytes)) db (jobs.enqueue-at d now kind args))
+; a recurring job, scheduled once under NAME: later calls with the same name change nothing (call it every tick)
+(def jobs.every-key ((name bytes)) bytes (bytes.concat "~qs/" name))
+(def jobs.ensure ((d db) (name bytes) at kind (args bytes)) db
+  (if (db-has d (jobs.every-key name)) d (db-put (jobs.enqueue-at d at kind args) (jobs.every-key name) "")))
+; the first time after now that lies offset past a multiple of period: daily at 03:00 UTC is (jobs.next-slot now 86400000 10800000)
+(def jobs.next-slot (now period offset)
+  (let p (max 1 period) (let q (- now offset) (let f (if (< q 0) (- (/ (+ q 1) p) 1) (/ q p)) (+ (* (+ f 1) p) offset)))))
+
+; ---- claim: the first due job, leased until now + lease (longer than any call the run makes)
+(def jobs.first ((d db)) bytes (let k (db-next d "~q/" "") (if (bytes.starts-with k "~q/") k "")))
+(def jobs.idle-max () 60000) ; with nothing queued, look again within a minute (the host also looks after every commit)
+(def jobs.pick ((d db) now lease) jobs.picked
+  (let k (jobs.first d)
+    (if (== (len k) 0) (make jobs.picked idle (jobs.idle-max) d)
+      (let due (jobs.at64 k 3)
+        (if (> due now) (make jobs.picked idle (min (jobs.idle-max) (- due now)) d)
+          (let j (jobs.decode k (db-get d k ""))
+            (let c (new jobs.job (. jobs.job id j) (+ now (max 1 lease)) (. jobs.job kind j) (+ (. jobs.job attempt j) 1) (. jobs.job interrupted j) (. jobs.job args j))
+              (make jobs.picked run c (db-put (db-del d k) (jobs.key c) (jobs.enc (. jobs.job kind c) (. jobs.job attempt c) 1 (. jobs.job args c)))))))))))
+
+; ---- outcomes.  Each does nothing if the run lost its lease (the job was claimed again after the lease ran out),
+; so a late outcome can neither duplicate nor resurrect a job.
+(def jobs.done ((d db) (j jobs.job)) db (db-del d (jobs.key j)))
+(def jobs.fail ((d db) (j jobs.job)) db ; to the dead set
+  (if (not (jobs.owned d j)) d
+    (db-put (db-del d (jobs.key j)) (jobs.dead-key (. jobs.job id j)) (jobs.enc (. jobs.job kind j) (. jobs.job attempt j) 0 (. jobs.job args j)))))
+; ms before attempt+1: 1 s doubling to at most an hour, plus up to a quarter more, spread by id so retries do not bunch
+(def jobs.backoff (attempt id)
+  (let b (min 3600000 (shl 1000 (min 22 (max 0 (- attempt 1))))) (+ b (% (band (* id 2654435761) 1048575) (+ 1 (/ b 4))))))
+(def jobs.retry ((d db) (j jobs.job) now max-attempts) db ; again after the backoff, or dead after max-attempts runs
+  (if (not (jobs.owned d j)) d
+    (if (>= (. jobs.job attempt j) max-attempts) (jobs.fail d j)
+      (db-put (db-del d (jobs.key j)) (jobs.qkey (max 0 (+ now (jobs.backoff (. jobs.job attempt j) (. jobs.job id j)))) (. jobs.job id j))
+        (jobs.enc (. jobs.job kind j) (. jobs.job attempt j) 0 (. jobs.job args j))))))
+(def jobs.again-with ((d db) (j jobs.job) at (args bytes)) db ; a recurring or resumable job: run again at `at`, attempts counted afresh
+  (if (not (jobs.owned d j)) d
+    (db-put (db-del d (jobs.key j)) (jobs.qkey (max at 0) (. jobs.job id j)) (jobs.enc (. jobs.job kind j) 0 0 args))))
+(def jobs.again ((d db) (j jobs.job) at) db (jobs.again-with d j at (. jobs.job args j)))
+
+; ---- inspection
+(def jobs.queued ((d db)) (- (db-rank d "~q0") (db-rank d "~q/")))
+(def jobs.dead ((d db)) (- (db-rank d "~qe") (db-rank d "~qd/")))
+(def jobs.dead-job ((d db) id) jobs.job (jobs.decode (bytes.concat (bytes.concat "~q/" (jobs.be64 0)) (jobs.be64 id)) (db-get d (jobs.dead-key id) "")))
+
+; ---- tests
+(def jobs.ran ((p jobs.picked)) jobs.job (case jobs.picked p (run (j d) j) (idle (w d) (new jobs.job -1 0 0 0 0 ""))))
+(def jobs.after ((p jobs.picked)) db (case jobs.picked p (run (j d) d) (idle (w d) d))) ; the db to commit: the claim, or the same db
+(def jobs.waits ((p jobs.picked)) (case jobs.picked p (run (j d) -1) (idle (w d) w)))
+(def jobs.two () db (jobs.enqueue (jobs.enqueue (db-empty) 1000 7 "a") 500 8 "b")) ; b is due first
+(test jobs-empty-idle (== (jobs.waits (jobs.pick (db-empty) 0 100)) 60000))
+(test jobs-not-yet-due (== (jobs.waits (jobs.pick (jobs.two) 400 100)) 100))
+(test jobs-pick-earliest (let j (jobs.ran (jobs.pick (jobs.two) 2000 100))
+  (and (and (== (. jobs.job id j) 2) (== (. jobs.job kind j) 8)) (and (and (bytes.eq (. jobs.job args j) "b") (== (. jobs.job attempt j) 1)) (and (== (. jobs.job due j) 2100) (== (. jobs.job interrupted j) 0))))))
+(test jobs-lease-hides (let p (jobs.pick (jobs.two) 2000 100) (let q (jobs.pick (jobs.after p) 2000 100)
+  (and (== (. jobs.job id (jobs.ran q)) 1) (== (jobs.waits (jobs.pick (jobs.after q) 2000 100)) 100)))))
+(test jobs-lease-expires-interrupted (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let j (jobs.ran (jobs.pick (jobs.after p) 110 100))
+  (and (and (== (. jobs.job id j) 1) (== (. jobs.job interrupted j) 1)) (== (. jobs.job attempt j) 2)))))
+(test jobs-done (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let d (jobs.done (jobs.after p) (jobs.ran p))
+  (and (== (jobs.queued d) 0) (== (jobs.waits (jobs.pick d 1000000 100)) 60000)))))
+(test jobs-retry-backs-off (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let d (jobs.retry (jobs.after p) (jobs.ran p) 10 3)
+  (let b (jobs.backoff 1 1) (and (and (>= b 1000) (<= b 1250)) (and (== (jobs.waits (jobs.pick d 10 100)) b)
+    (let j (jobs.ran (jobs.pick d (+ 10 b) 100)) (and (== (. jobs.job attempt j) 2) (== (. jobs.job interrupted j) 0)))))))))
+(test jobs-backoff-doubles (and (and (== (- (jobs.backoff 2 0) 0) 2000) (== (jobs.backoff 3 0) 4000)) (== (jobs.backoff 40 0) 3600000)))
+(def jobs.run-retry ((d db) now) db (let p (jobs.pick d now 100) (case jobs.picked p (run (j d2) (jobs.retry d2 j now 3)) (idle (w d1) d))))
+(test jobs-retry-to-dead (let d (jobs.run-retry (jobs.run-retry (jobs.run-retry (jobs.enqueue (db-empty) 0 5 "x") 0) 100000) 200000)
+  (and (and (== (jobs.queued d) 0) (== (jobs.dead d) 1)) (let j (jobs.dead-job d 1) (and (== (. jobs.job kind j) 5) (and (== (. jobs.job attempt j) 3) (bytes.eq (. jobs.job args j) "x")))))))
+(test jobs-late-outcome-noop (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let q (jobs.pick (jobs.after p) 200 100)
+  (let d (jobs.done (jobs.retry (jobs.fail (jobs.after q) (jobs.ran p)) (jobs.ran p) 200 9) (jobs.ran p))
+    (and (and (== (jobs.queued d) 1) (== (jobs.dead d) 0)) (jobs.owned d (jobs.ran q)))))))
+(test jobs-again (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let d (jobs.again-with (jobs.after p) (jobs.ran p) 5000 "y")
+  (let j (jobs.ran (jobs.pick d 5000 100)) (and (and (== (. jobs.job id j) 1) (bytes.eq (. jobs.job args j) "y")) (== (. jobs.job attempt j) 1))))))
+(test jobs-ensure-once (let d (jobs.ensure (jobs.ensure (db-empty) "sweep" 10 2 "") "sweep" 20 2 "") (and (== (jobs.queued d) 1) (== (jobs.next-id d) 2))))
+(test jobs-next-slot (and (and (== (jobs.next-slot 0 86400000 10800000) 10800000) (== (jobs.next-slot 10800000 86400000 10800000) 97200000))
+  (== (jobs.next-slot 100000000 86400000 10800000) 183600000)))
+
+; ---- proofs
+; an idle pick hands back the database it was given: committing (jobs.after p) never loses a key
+(prove jobs-idle-keeps-db ((d db) now lease (k bytes))
+  (let p (jobs.pick d now lease) (or (< (jobs.waits p) 0) (bytes.eq (db-get (jobs.after p) k "?") (db-get d k "?")))))
+(prove jobs-done-removes ((d db) (j jobs.job)) (not (jobs.owned (jobs.done d j) j)))
+(prove jobs-backoff-range (a id) (let b (jobs.backoff a id) (and (>= b 1000) (<= b 4500000))))
+; an outcome recorded after the lease was lost changes nothing at any key
+(prove jobs-lost-lease-noop ((d db) (j jobs.job) now m (k bytes))
+  (or (jobs.owned d j) (and (bytes.eq (db-get (jobs.retry d j now m) k "?") (db-get d k "?")) (bytes.eq (db-get (jobs.fail d j) k "?") (db-get d k "?")))))
+; a job at its last attempt goes to the dead set, never back to the queue
+(prove jobs-last-attempt-dead ((d db) (j jobs.job) now m)
+  (or (or (not (jobs.owned d j)) (< (. jobs.job attempt j) m))
+    (let d2 (jobs.retry d j now m) (and (db-has d2 (jobs.dead-key (. jobs.job id j))) (not (jobs.owned d2 j))))))

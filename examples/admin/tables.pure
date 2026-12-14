@@ -1,0 +1,8 @@
+; The tables behind examples/admin.pure.  examples/admin/admin.gen.pure is generated from this file:
+;   python3 tools/admingen.py --action post.publish=publish --dashboard figures examples/admin/tables.pure > examples/admin/admin.gen.pure
+(table author "a" (id int) (name bytes) (email bytes) (bio option<bytes>) (key id) (unique by-email email)
+  (check name-length (len name 1 40)) (has post author restrict) (search by-name name email))
+(table post "p" (id int) (author int) (title bytes) (body bytes) (rank option<int>) (key id) (references author author author)
+  (check title-present (present title)) (search by-title author title))
+(table tag "t" (post int) (n int) (label bytes) (key post n))
+(table note "n" (id int) (author int) (text bytes) (key id) (index by-author author) (encrypted "notes" text))

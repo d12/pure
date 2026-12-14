@@ -1,0 +1,250 @@
+
+### 1a row order after a no-op UPDATE (logical dumps equal: true)
+  run A: 1, 2, 3, 4, 5
+  run B: 3, 4, 5, 6, 7
+  => differs: YES (reproduces)
+  mitigation: ORDER BY id
+    run A: 1, 2, 3, 4, 5
+    run B: 1, 2, 3, 4, 5
+    => identical: YES
+
+### 1b ... then VACUUM + another no-op UPDATE (freed slot reused; logical dumps equal: true)
+  run A: 1, 2, 3, 4, 5
+  run B: 5, 3, 4, 6, 7
+  => differs: YES (reproduces)
+  mitigation: ORDER BY id
+    run A: 1, 2, 3, 4, 5
+    run B: 1, 2, 3, 4, 5
+    => identical: YES
+
+### 1c ORDER BY a non-unique key (ties) after a no-op UPDATE of one tied row
+  run A: 10, 20, 30, 40, 2000, 4000
+  run B: 10, 20, 30, 40, 2000, 4000
+  => differs: no (did not reproduce)
+  mitigation: ORDER BY with a unique tie-breaker (poster_id, id)
+    run A: 10, 20, 30, 40, 2000, 4000
+    run B: 10, 20, 30, 40, 2000, 4000
+    => identical: YES
+
+### 1d same tied ORDER BY, index scan vs seq scan + sort (plan: A=->  Index Scan using index_climbs_on_poster_i / B=->  Sort  (cost=206.62..219.12 rows=5000 widt)
+  run A: 10, 20, 30, 40, 2000, 4000
+  run B: 30, 10, 4000, 20, 2000, 40
+  => differs: YES (reproduces)
+  mitigation: unique tie-breaker
+    run A: 10, 20, 30, 40, 2000, 4000
+    run B: 10, 20, 30, 40, 2000, 4000
+    => identical: YES
+
+### 6 statistics-dependent plan: before vs after ANALYZE, same rows (logical dumps equal: true; plan A=->  Seq Scan on sends, B=->  Index Scan using index_sends_on_user_id on sends)
+  run A: 154, 1231, 2154, 3231, 4154, 5231
+  run B: 154, 2154, 4154, 6154, 8154, 10154
+  => differs: YES (reproduces)
+  mitigation: ORDER BY id (or: ANALYZE in the template and autovacuum off, so statistics are part of the fixed state)
+    run A: 154, 1231, 2154, 3231, 4154, 5231
+    run B: 154, 1231, 2154, 3231, 4154, 5231
+    => identical: YES
+
+### 2a serial id handed out after an earlier rolled-back INSERT
+  run A: id=51
+  run B: id=52
+  => differs: YES (reproduces)
+  mitigation: ALTER SEQUENCE gyms_id_seq RESTART WITH <template value> before each run
+    run A: id=51
+    run B: id=51
+    => identical: YES
+
+### 2b id after an INSERT ... ON CONFLICT DO NOTHING that inserted nothing (no rollback involved)
+  run A: id=51
+  run B: id=52
+  => differs: YES (reproduces)
+  note: a sequence value is consumed by any nextval(), committed or not; only setval/RESTART or a fresh clone puts it back
+
+### 3a now() / clock_timestamp()
+  run A: 2026-12-13 05:29:37.17042+00|2026-12-13 05:29:37.170715+00
+  run B: 2026-12-13 05:29:37.221057+00|2026-12-13 05:29:37.221461+00
+  => differs: YES (reproduces)
+  mitigation: pass the time as a bind parameter from a frozen application clock
+    run A: 2026-06-01 12:00:00+00
+    run B: 2026-06-01 12:00:00+00
+    => identical: YES
+
+### 3b in-database fake clock: a now() function ahead of pg_catalog in search_path
+  run A: {"shadowed_now" => "2026-06-01 12:00:00+00", "current_timestamp_faked" => "f", "transaction_timestamp_faked" => "f", "now_literal_faked" => "f", "clock_timestamp_faked" => "f"}
+  run B: {"shadowed_now" => "2026-06-01 12:00:00+00", "current_timestamp_faked" => "f", "transaction_timestamp_faked" => "f", "now_literal_faked" => "f", "clock_timestamp_faked" => "f"}
+  column defaults (table created while the shadow was in search_path): {"default_now_faked" => "t", "default_current_timestamp_faked" => "f"}
+  => a search_path shadow only replaces explicit now() calls (and defaults written as now() after the shadow exists); CURRENT_TIMESTAMP, transaction_timestamp(), 'now', clock_timestamp() still read the real clock
+  Crux schema columns whose DEFAULT reads the clock/random/uuid: 1
+
+### 4a random()
+  run A: 0.965348, 0.461664, 0.508403
+  run B: 0.812038, 0.474404, 0.420892
+  => differs: YES (reproduces)
+  mitigation: SELECT setseed(0.42) at session start
+    run A: 0.742945, 0.362471, 0.936605
+    run B: 0.742945, 0.362471, 0.936605
+    => identical: YES
+
+### 4b ORDER BY random() (both sessions already seeded identically, same number of prior draws)
+  run A: 39, 43, 1, 16
+  run B: 39, 43, 1, 16
+  => differs: no (did not reproduce)
+  mitigation: setseed again immediately before
+    run A: 42, 46, 4, 19
+    run B: 42, 46, 4, 19
+    => identical: YES
+
+### 4c gen_random_uuid() AFTER setseed(0.42) in both sessions
+  run A: 04aabd88-bdf4-413e-88f0-7dd5d2944e7c
+  run B: e9a3aeac-0db6-40a6-8e5e-ec33c7971b24
+  => differs: YES (reproduces)
+  mitigation: generate ids client-side from a seeded PRNG, or derive from seeded random(): md5(random()::text)::uuid
+    run A: 3d575d5d-7264-d91f-9cf1-a6083b64d06f
+    run B: 3d575d5d-7264-d91f-9cf1-a6083b64d06f
+    => identical: YES
+  note: gen_random_uuid() uses the OS CSPRNG (pg_strong_random); setseed has no effect on it
+
+### 4d TABLESAMPLE BERNOULLI(1) after setseed(0.42) in both
+  run A: 516|63|49995
+  run B: 519|128|49935
+  => differs: YES (reproduces)
+  mitigation: TABLESAMPLE ... REPEATABLE (7)
+    run A: 509|17|49964
+    run B: 509|17|49964
+    => identical: YES
+
+### 5a xmin of a freshly inserted row (id|ctid|xmin), two fresh clones
+  run A: 51|(1,4)|284163
+  run B: 51|(1,4)|284164
+  => differs: YES (reproduces)
+  mitigation: never select system columns; compare id and user columns only
+    run A: 51|X
+    run B: 51|X
+    => identical: YES
+  note: the xid counter is cluster-wide, so even a byte-identical clone hands out different xids
+
+### 5b txid_current(), pg_backend_pid()
+  run A: 284165|2042
+  run B: 284166|2043
+  => differs: YES (reproduces)
+
+### 5c oid of a table created during the run (oid counter is cluster-wide)
+  run A: 218541
+  run B: 218544
+  => differs: YES (reproduces)
+  mitigation: refer to objects by name, never by oid
+    run A: hermetic_new
+    run B: hermetic_new
+    => identical: YES
+
+### 5d ctid of a new row; B ran an earlier rolled-back test (sequence repaired) -> ROLLBACK is not a physical reset
+  run A: 51|(1,4)
+  run B: 51|(1,7)
+  => differs: YES (reproduces)
+  mitigation: don't read ctid
+    run A: 51
+    run B: 51
+    => identical: YES
+
+### 5e unordered SELECT after identical statements; B had an earlier rolled-back bulk insert, a VACUUM ran mid-test in both (logical dumps equal: true)
+  run A: t1,t2,t3,t4,t5,t6
+  run B: t2,t3,t4,t5,t6,t7
+  => differs: YES (reproduces)
+  mitigation: ORDER BY id (or reset by clone, not by rollback)
+    run A: t1,t2,t3,t4,t5,t6
+    run B: t1,t2,t3,t4,t5,t6
+    => identical: YES
+
+### 7 collation: same rows, ORDER BY name (database default collation = C.UTF-8/c; available: C, en-US-x-icu, und-x-icu)
+  default        Banana < Zebra < _x < a b < ab < apple < cherry < éclair
+  C              Banana < Zebra < _x < a b < ab < apple < cherry < éclair
+  en-US-x-icu    _x < a b < ab < apple < Banana < cherry < éclair < Zebra
+  und-x-icu      _x < a b < ab < apple < Banana < cherry < éclair < Zebra
+
+### 7 same query + rows in two databases created with different locales (A: ICU en-US, B: C)
+  run A: _x < a b < ab < apple < Banana < cherry < éclair < Zebra
+  run B: Banana < Zebra < _x < a b < ab < apple < cherry < éclair
+  => differs: YES (reproduces)
+  mitigation: pin the collation in the template (clones inherit it) or write COLLATE "C"
+    run A: Banana < Zebra < _x < a b < ab < apple < cherry < éclair
+    run B: Banana < Zebra < _x < a b < ab < apple < cherry < éclair
+    => identical: YES
+  note: collation versions recorded: hermetic_c:none, hermetic_icu:153.120, hermetic_tpl_seed:none
+
+(hermetic_big: 500000 rows, 71 MB; shared_buffers=128MB; max_parallel_workers_per_gather=2)
+
+### 8a parallel seq scan row order, same session, 12 executions (plan: Gather / Workers Planned: 2); distinct orders seen: 12
+  run A: 150000, 500000, 50000, 100000, 350000, 200000, 250000, 300000, 400000, 450000
+  run B: 200000, 300000, 250000, 350000, 450000, 50000, 100000, 150000, 400000, 500000
+  => differs: YES (reproduces)
+  mitigation: SET max_parallel_workers_per_gather = 0 (distinct orders in 12 runs: 1) or ORDER BY
+    run A: 50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000
+    run B: 50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000
+    => identical: YES
+
+### 8b sum(float8) under parallel aggregation, 12 executions; distinct results: 10
+  run A: 1.1295979012344832e+19
+  run B: 1.1295979012344775e+19
+  => differs: YES (reproduces)
+  mitigation: max_parallel_workers_per_gather = 0 (distinct: 1); or sum(v::numeric) with parallel on (distinct: 1)
+    run A: 1.1295979012343175e+19
+    run B: 1.1295979012343175e+19
+    => identical: YES
+
+### 8c serial sum(float8) before/after a no-op UPDATE of 500 rows (scan order changes)
+  run A: 1.1295979012343175e+19
+  run B: 1.1295979012343276e+19
+  => differs: YES (reproduces)
+  mitigation: sum(v ORDER BY id), or numeric
+    run A: 1.1295979012343175e+19
+    run B: 1.1295979012343175e+19
+    => identical: YES
+
+### 8d JIT on (forced, jit_above_cost=0) vs off, same query (pg_jit_available=t)
+  run A: 1.1295979012343175e+19|166666
+  run B: 1.1295979012343175e+19|166666
+  => differs: no (did not reproduce)
+  note: JIT changed timing only; no result difference observed in this query
+
+### 8e synchronize_seqscans: LIMIT 3 scan while another session is half-way through a scan of the same (>shared_buffers/4) table
+  run A: 2, 3, 4
+  run B: 249921, 249922, 249923
+  => differs: YES (reproduces)
+  mitigation: SET synchronize_seqscans = off (run B is 'during the other scan')
+    run A: 2, 3, 4
+    run B: 2, 3, 4
+    => identical: YES
+
+### 9 two concurrent sessions inserting: which session got which serial id (run-length encoded), distinct interleavings in 6 runs: 6
+  run A: A1B1A1B1A2B1A1B1A2B1A2B1A1B1A2B1A1B1A2B1A2B1A2B1A1B1A1B1A1B1A1B1A1B1A1...
+  run B: A1B1A1B1A1B1A1B1A1B1A1B1A1B1A1B1A1B1A1B1A2B1A1B1A1B1A1B1A1B1A1B1A1B1A1...
+  => differs: YES (reproduces)
+  mitigation: one session per database (what transactional tests do)
+    run A: A150B150...
+    run B: A150B150...
+    => identical: YES
+
+== summary ==
+1a  reproduces=YES mitigated=YES  row order after a no-op UPDATE (logical dumps equal: true)
+1b  reproduces=YES mitigated=YES  ... then VACUUM + another no-op UPDATE (freed slot reused; logical dumps equal: true)
+1c  reproduces=no  mitigated=YES  ORDER BY a non-unique key (ties) after a no-op UPDATE of one tied row
+1d  reproduces=YES mitigated=YES  same tied ORDER BY, index scan vs seq scan + sort (plan: A=->  Index Scan using index_climbs_on_poster_i / B=-
+6   reproduces=YES mitigated=YES  statistics-dependent plan: before vs after ANALYZE, same rows (logical dumps equal: true; plan A=->  Seq Scan 
+2a  reproduces=YES mitigated=YES  serial id handed out after an earlier rolled-back INSERT
+2b  reproduces=YES mitigated=n/a  id after an INSERT ... ON CONFLICT DO NOTHING that inserted nothing (no rollback involved)
+3a  reproduces=YES mitigated=YES  now() / clock_timestamp()
+4a  reproduces=YES mitigated=YES  random()
+4b  reproduces=no  mitigated=YES  ORDER BY random() (both sessions already seeded identically, same number of prior draws)
+4c  reproduces=YES mitigated=YES  gen_random_uuid() AFTER setseed(0.42) in both sessions
+4d  reproduces=YES mitigated=YES  TABLESAMPLE BERNOULLI(1) after setseed(0.42) in both
+5a  reproduces=YES mitigated=YES  xmin of a freshly inserted row (id|ctid|xmin), two fresh clones
+5b  reproduces=YES mitigated=n/a  txid_current(), pg_backend_pid()
+5c  reproduces=YES mitigated=YES  oid of a table created during the run (oid counter is cluster-wide)
+5d  reproduces=YES mitigated=YES  ctid of a new row; B ran an earlier rolled-back test (sequence repaired) -> ROLLBACK is not a physical reset
+5e  reproduces=YES mitigated=YES  unordered SELECT after identical statements; B had an earlier rolled-back bulk insert, a VACUUM ran mid-test i
+7   reproduces=YES mitigated=YES  same query + rows in two databases created with different locales (A: ICU en-US, B: C)
+8a  reproduces=YES mitigated=YES  parallel seq scan row order, same session, 12 executions (plan: Gather / Workers Planned: 2); distinct orders 
+8b  reproduces=YES mitigated=YES  sum(float8) under parallel aggregation, 12 executions; distinct results: 10
+8c  reproduces=YES mitigated=YES  serial sum(float8) before/after a no-op UPDATE of 500 rows (scan order changes)
+8d  reproduces=no  mitigated=n/a  JIT on (forced, jit_above_cost=0) vs off, same query (pg_jit_available=t)
+8e  reproduces=YES mitigated=YES  synchronize_seqscans: LIMIT 3 scan while another session is half-way through a scan of the same (>shared_buffe
+9   reproduces=YES mitigated=YES  two concurrent sessions inserting: which session got which serial id (run-length encoded), distinct interleavi

@@ -1,0 +1,178 @@
+{
+  "name": "pure-lang",
+  "displayName": "Pure",
+  "description": "Pure language support: diagnostics (parse, types, tests, claims), go to definition, hover with types, completion, references, rename, formatting, and a replay debugger (step forward and back through calls, bindings, branches and loops)",
+  "version": "0.1.0",
+  "publisher": "pure",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters",
+    "Debuggers"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:pure",
+    "onDebugResolve:pure",
+    "onDebugDynamicConfigurations:pure"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "pure",
+        "extensions": [
+          ".pure"
+        ],
+        "aliases": [
+          "Pure"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pure",
+        "scopeName": "source.pure",
+        "path": "./syntaxes/pure.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Pure",
+      "properties": {
+        "pure.path": {
+          "type": "string",
+          "default": "pure",
+          "description": "The pure binary (e.g. /path/to/repo/build/pure)."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[pure]": {
+        "editor.formatOnSave": true,
+        "editor.bracketPairColorization.enabled": true,
+        "editor.guides.bracketPairs": "active"
+      }
+    },
+    "breakpoints": [
+      {
+        "language": "pure"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "pure",
+        "label": "Pure replay",
+        "languages": [
+          "pure"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .pure file (its ; load: line brings the rest).",
+                "default": "${file}"
+              },
+              "expr": {
+                "type": "string",
+                "description": "An expression to replay, e.g. (is-prime 91)."
+              },
+              "test": {
+                "type": "string",
+                "description": "A test to replay, by name."
+              },
+              "replay": {
+                "type": "string",
+                "description": "An input recorded with PURE_RECORD=DIR (a .in file)."
+              },
+              "db": {
+                "type": "string",
+                "description": "The database directory a recorded handler read (opened at the recorded version)."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}"
+              },
+              "depth": {
+                "type": "number",
+                "default": 6,
+                "description": "How many calls deep to step."
+              },
+              "loops": {
+                "type": "number",
+                "default": 5,
+                "description": "Loop iterations shown (the first N and the last)."
+              },
+              "maxSteps": {
+                "type": "number",
+                "default": 20000
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "pure",
+            "request": "launch",
+            "name": "Replay an expression",
+            "program": "${file}",
+            "expr": "(main)",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Pure: replay a test",
+            "body": {
+              "type": "pure",
+              "request": "launch",
+              "name": "Replay a test",
+              "program": "^\"\\${file}\"",
+              "test": "NAME",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          },
+          {
+            "label": "Pure: replay an expression",
+            "body": {
+              "type": "pure",
+              "request": "launch",
+              "name": "Replay an expression",
+              "program": "^\"\\${file}\"",
+              "expr": "(f 1 2)",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          },
+          {
+            "label": "Pure: replay a recorded input",
+            "body": {
+              "type": "pure",
+              "request": "launch",
+              "name": "Replay a recorded input",
+              "program": "^\"\\${file}\"",
+              "replay": "records/NAME.in",
+              "db": "data",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "pure.debugTest",
+        "title": "Pure: Replay Test Under Cursor"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

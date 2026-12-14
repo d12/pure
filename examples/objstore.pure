@@ -1,0 +1,48 @@
+; load: lib/bytes.pure framework/http.pure
+; A fake S3-like object store, the "other service" for examples/effects.pure (docs/effects.md).
+; It is an ordinary Pure database handler, so it is tested like any other program:
+;   pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001
+; PUT /BUCKET/KEY stores the body (200), GET returns it (200) or 404 NoSuchKey, DELETE answers 204.
+; Faults are injected by key name, so every outcome of the contract can be produced live:
+;   a key containing "flaky"    answers 503 SlowDown to the first PUT, then behaves
+;   a key containing "throttle" always answers 503 SlowDown
+;   a key containing "moved"    answers 301 with a location header
+;   a key containing "teapot"   answers 418, which no contract mentions (a nonconforming response)
+;   a key containing "secret"   answers 403 AccessDenied
+(rec sreq (method bytes) (path bytes) (body bytes))
+(rec sres (db db) (status int) (body bytes) (location bytes))
+
+(def has ((s bytes) (p bytes)) (bytes.contains s p))
+(def ok ((d db) (status int) (body bytes)) sres (new sres d status body ""))
+(def store-put ((d db) (k bytes) (body bytes)) sres
+  (let tries (bytes.concat "tries" k)
+    (if (and (has k "flaky") (not (db-has d tries))) (ok (db-put d tries "1") 503 "SlowDown")
+      (ok (db-put d k body) 200 ""))))
+(def store-get ((d db) (k bytes)) sres
+  (if (db-has d k) (ok d 200 (db-get d k "")) (ok d 404 "NoSuchKey")))
+(def store ((d db) (r sreq)) sres
+  (let k (. sreq path r) (let m (. sreq method r)
+    (if (has k "throttle") (ok d 503 "SlowDown")
+    (if (has k "moved") (new sres d 301 "" "http://elsewhere.example/")
+    (if (has k "teapot") (ok d 418 "I'm a teapot")
+    (if (has k "secret") (ok d 403 "AccessDenied")
+    (if (bytes.eq m "PUT") (store-put d k (. sreq body r))
+    (if (bytes.eq m "GET") (store-get d k)
+    (if (bytes.eq m "DELETE") (ok (db-del d k) 204 "")
+      (ok d 405 "MethodNotAllowed")))))))))))
+
+(def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
+  (let r (http.parse x) (let o (store d (new sreq (. http.request method r) (. http.request path r) (. http.request body r)))
+    (new http.dbout (. sres db o) (http.render (http.with-header (http.respond (. sres status o) (. sres body o)) "location" (. sres location o)) 0) ""))))
+
+(def status ((r sres)) (. sres status r))
+(test objstore-put-get
+  (let r (store (db-empty) (new sreq "PUT" "/docs/a" "hello"))
+    (and (== (status r) 200) (bytes.eq (. sres body (store (. sres db r) (new sreq "GET" "/docs/a" ""))) "hello"))))
+(test objstore-missing (== (status (store (db-empty) (new sreq "GET" "/docs/none" ""))) 404))
+(test objstore-flaky-once
+  (let r (store (db-empty) (new sreq "PUT" "/docs/flaky" "x"))
+    (and (== (status r) 503) (== (status (store (. sres db r) (new sreq "PUT" "/docs/flaky" "x"))) 200))))
+(test objstore-faults
+  (and (== (status (store (db-empty) (new sreq "GET" "/docs/teapot" ""))) 418)
+       (bytes.eq (. sres location (store (db-empty) (new sreq "PUT" "/docs/moved" ""))) "http://elsewhere.example/")))

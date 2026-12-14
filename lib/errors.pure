@@ -1,0 +1,71 @@
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/jobs.pure lib/sentry.pure
+; Pure standard library: error reports, kept in the database and delivered to Sentry by a background job
+; (docs/logging.md).  Load with lib/bytes.pure lib/table.pure lib/json.pure lib/jobs.pure lib/sentry.pure.
+;
+; A report is recorded in a transaction (a --trap that takes a db, a handler that answers 500, a job that gave up),
+; so it exists exactly when the transaction committed, and a --tick job sends it through the sentry.send contract
+; (lib/sentry.pure) from any worker, later, without a request waiting on Sentry.  Sentry keeps one event per
+; event_id, so delivery retries anything that may not have arrived and is still at most one event in Sentry.
+; Reports are bounded: past `max` undelivered ones a report is counted in ~err#dropped instead of stored, so an
+; error storm (or Sentry being down for a day) cannot fill the database (errors-bounded).
+;
+; In the app's --tick entry, next to its other jobs:
+;   (sum ev (tick (x I)) (sentry.send (st jobs.job) (o sentry.out)))  (sum next (done) (sentry.send (st jobs.job) (call sentry.req)) ...)
+;   a picked job j with (errors.owns j): (errors.start d j project env release) -> send the call, or skip;
+;   its outcome: (errors.after d j o now).
+
+(sum errors.job (report (id bytes) (at int) (level bytes) (kind bytes) (message bytes) (where bytes) (detail bytes)))
+(codec errors.job)
+(sum errors.go (send (call sentry.req) (db db)) (skip (db db)))
+(def errors.max-attempts () 10) ; about 9 hours of backoff before a report is given up (dead set)
+(def errors.n ((d db) (k bytes)) (jobs.at64 (db-get d k (jobs.be64 0)) 0))
+(def errors.pending ((d db)) (errors.n d "~err#"))  ; recorded and not yet delivered or given up
+(def errors.dropped ((d db)) (errors.n d "~err#dropped"))
+(def errors.add ((d db) (k bytes) n) db (db-put d k (jobs.be64 (+ (errors.n d k) n))))
+(def errors.hexid ((entropy bytes)) bytes (bytes.hex (bytes.slice entropy 0 16))) ; an event id from the call's entropy
+(def errors.record ((d db) now mx (id bytes) (level bytes) (kind bytes) (message bytes) (where bytes) (detail bytes)) db
+  (if (>= (errors.pending d) mx) (errors.add d "~err#dropped" 1)
+    (let v (make errors.job report id now level kind message where detail)
+      (errors.add (jobs.enqueue d now (errors.job.kind v) (errors.job.args v)) "~err#" 1))))
+(def errors.decoded ((j jobs.job)) errors.job.decoded (errors.job.dec (. jobs.job kind j) (. jobs.job args j)))
+(def errors.owns ((j jobs.job)) (case errors.job.decoded (errors.decoded j) (ok (v) 1) (unknown () 0)))
+(def errors.event ((j jobs.job) (env bytes) (release bytes)) sentry.event
+  (case errors.job.decoded (errors.decoded j) (unknown () (new sentry.event "" 0 "" "" "" "" "" env release))
+    (ok (v) (case errors.job v (report (id at level kind message where detail) (new sentry.event id at level kind message where detail env release))))))
+(def errors.settled ((d db) (j jobs.job)) db (if (jobs.owned d j) (errors.add d "~err#" -1) d)) ; leaves the count (before it leaves the queue)
+(def errors.start ((d db) (j jobs.job) (project bytes) (env bytes) (release bytes)) errors.go
+  (if (errors.owns j) (make errors.go send (sentry.send-req project (errors.event j env release)) d)
+    (make errors.go skip (jobs.fail (errors.settled d j) j))))
+(def errors.after ((d db) (j jobs.job) (o sentry.out) now) db
+  (case sentry.out o
+    (sent (id) (jobs.done (errors.settled d j) j))
+    (refused (s) (jobs.done (errors.settled d j) j))
+    (nonconforming (s b) (jobs.done (errors.settled d j) j)) ; Sentry answered; resending the same event would not change that
+    (rate-limited (w) (jobs.again d j (+ now w)))
+    (retry (t s) (if (>= (. jobs.job attempt j) (errors.max-attempts)) (jobs.fail (errors.settled d j) j) (jobs.retry d j now (errors.max-attempts))))))
+
+; ---- tests
+(def errors.one ((d db)) db (errors.record d 1000 100 "0123456789abcdef0123456789abcdef" "error" "trap.arena" "out of arena" "GET /x" "peer=1.2.3.4"))
+(def errors.claimed ((d db) now) jobs.picked (jobs.pick d now 60000))
+(test errors-record-and-send (let p (errors.claimed (errors.one (db-empty)) 1000)
+  (and (== (errors.pending (jobs.after p)) 1)
+    (case errors.go (errors.start (jobs.after p) (jobs.ran p) "42" "production" "v1")
+      (skip (d) 0)
+      (send (q d) (and (bytes.eq (. sentry.req path q) "/api/42/envelope/") (and (bytes.contains (. sentry.req body q) "\"transaction\":\"GET /x\"") (bytes.contains (. sentry.req body q) "\"release\":\"v1\""))))))))
+(test errors-sent-settles (let p (errors.claimed (errors.one (db-empty)) 1000) (let d (errors.after (jobs.after p) (jobs.ran p) (make sentry.out sent "e1") 2000)
+  (and (== (errors.pending d) 0) (and (== (jobs.queued d) 0) (== (jobs.dead d) 0))))))
+(test errors-retry-keeps (let p (errors.claimed (errors.one (db-empty)) 1000) (let d (errors.after (jobs.after p) (jobs.ran p) (make sentry.out retry 2 0) 2000)
+  (and (== (errors.pending d) 1) (== (jobs.queued d) 1)))))
+(test errors-rate-limited-waits (let p (errors.claimed (errors.one (db-empty)) 1000) (let d (errors.after (jobs.after p) (jobs.ran p) (make sentry.out rate-limited 30000) 2000)
+  (and (== (jobs.waits (jobs.pick d 2000 60000)) 30000) (== (errors.pending d) 1)))))
+(test errors-bounded-drops (let d (errors.record (errors.one (errors.one (db-empty))) 1000 2 "ff" "error" "k" "m" "" "")
+  (and (== (errors.pending d) 2) (and (== (errors.dropped d) 1) (== (jobs.queued d) 2)))))
+(test errors-late-outcome-noop (let p (errors.claimed (errors.one (db-empty)) 1000) (let q (jobs.pick (jobs.after p) 70000 60000)
+  (let d (errors.after (jobs.after q) (jobs.ran p) (make sentry.out sent "e1") 70001) (== (errors.pending d) 1)))))
+
+; ---- proofs, for every database, time and bound
+(prove errors-bounded ((d db) now mx (id bytes) (l bytes) (k bytes) (m bytes) (w bytes) (x bytes))
+  (<= (errors.pending (errors.record d now mx id l k m w x)) (max (errors.pending d) mx)))
+; an outcome for a run that lost its lease changes nothing
+(prove errors-lost-lease-noop ((d db) (j jobs.job) (o sentry.out) now (k bytes))
+  (or (jobs.owned d j) (bytes.eq (db-get (errors.after d j o now) k "?") (db-get d k "?"))))

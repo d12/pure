@@ -1,0 +1,270 @@
+{
+ "app": {
+  "definitions": 54,
+  "tests": 78,
+  "cold_steps": 30214,
+  "warm_first_run_steps": 4749,
+  "mean_static_deps": 6.717948717948718,
+  "mean_executed_deps": 4.9743589743589745
+ },
+ "mutations": {
+  "logic": {
+   "changes": 244,
+   "killed": 218,
+   "mean_truth": 3.360655737704918,
+   "mean_l1": 7.762295081967213,
+   "mean_l2": 5.540983606557377,
+   "mean_lx": 4.598360655737705,
+   "exact_lx_pct": 52.049180327868854,
+   "mean_l3": 5.540983606557377,
+   "exact_l2_pct": 29.098360655737704,
+   "exact_l3_pct": 29.098360655737704,
+   "steps_pct_of_cold": 1.4245820402146319,
+   "wall_pct_of_cold": 4.931846362604075
+  },
+  "fixture": {
+   "changes": 343,
+   "killed": 194,
+   "mean_truth": 2.3527696793002915,
+   "mean_l1": 53.0,
+   "mean_l2": 53.0,
+   "mean_lx": 53.0,
+   "exact_lx_pct": 0.0,
+   "mean_l3": 20.43731778425656,
+   "exact_l2_pct": 0.0,
+   "exact_l3_pct": 0.0,
+   "steps_pct_of_cold": 7.3909547639038635,
+   "wall_pct_of_cold": 19.74774987695599
+  },
+  "all": {
+   "changes": 587,
+   "killed": 412,
+   "mean_truth": 2.7717206132879046,
+   "mean_l1": 34.195911413969334,
+   "mean_l2": 33.27257240204429,
+   "mean_lx": 32.88074957410562,
+   "exact_lx_pct": 21.63543441226576,
+   "mean_l3": 14.245315161839864,
+   "exact_l2_pct": 12.095400340715502,
+   "exact_l3_pct": 12.095400340715502,
+   "steps_pct_of_cold": 4.921864440428317,
+   "wall_pct_of_cold": 13.586138919307492
+  }
+ },
+ "multi_edit": {
+  "changes": 300,
+  "killed": 292,
+  "mean_truth": 7.383333333333334,
+  "mean_l1": 48.70333333333333,
+  "mean_l2": 48.33,
+  "mean_lx": 48.33,
+  "exact_lx_pct": 0.6666666666666666,
+  "mean_l3": 24.816666666666666,
+  "exact_l2_pct": 0.6666666666666666,
+  "exact_l3_pct": 0.6666666666666666,
+  "steps_pct_of_cold": 7.792722079719433,
+  "wall_pct_of_cold": 21.621277794589286
+ },
+ "edit_chain": {
+  "edits": 400,
+  "steps_pct_of_cold": 3.5667885565553745,
+  "memo_entries": 9180
+ },
+ "refactors": {
+  "rename variables": {
+   "refactors": 54,
+   "tests_rerun_plain_hash": 0.0,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.0
+  },
+  "rename definition": {
+   "refactors": 54,
+   "tests_rerun_plain_hash": 0.0,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.0
+  },
+  "De Morgan": {
+   "refactors": 10,
+   "tests_rerun_plain_hash": 8.6,
+   "tests_rerun_normalised_hash": 8.6,
+   "tests_rerun_after_proof": 2.4,
+   "tests_rerun_both": 2.4,
+   "memo_steps_pct_of_cold": 1.5422872410782784
+  },
+  "flip comparison": {
+   "refactors": 8,
+   "tests_rerun_plain_hash": 5.0,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.6015423313695638
+  },
+  "negate comparison": {
+   "refactors": 8,
+   "tests_rerun_plain_hash": 5.0,
+   "tests_rerun_normalised_hash": 5.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.614638827305516
+  },
+  "swap commutative operands": {
+   "refactors": 37,
+   "tests_rerun_plain_hash": 8.432432432432432,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 2.2432432432432434,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 1.6489581525657517
+  },
+  "add zero": {
+   "refactors": 16,
+   "tests_rerun_plain_hash": 10.8125,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 1.9375,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 2.1154124382531054
+  },
+  "invert condition": {
+   "refactors": 21,
+   "tests_rerun_plain_hash": 6.714285714285714,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 3.761904761904762,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 1.311829786697674
+  },
+  "reorder definitions": {
+   "refactors": 1,
+   "tests_rerun_plain_hash": 0.0,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.0
+  },
+  "add unused definition": {
+   "refactors": 1,
+   "tests_rerun_plain_hash": 0.0,
+   "tests_rerun_normalised_hash": 0.0,
+   "tests_rerun_after_proof": 0.0,
+   "tests_rerun_both": 0.0,
+   "memo_steps_pct_of_cold": 0.0
+  }
+ },
+ "hand_rewrites": [
+  {
+   "definition": "base-points",
+   "rewrite": "(+ (* grade 100) 100)",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 14
+  },
+  {
+   "definition": "clamp",
+   "rewrite": "(min hi (max lo x))",
+   "verdict": "refuted",
+   "counterexample": {
+    "args": [
+     2,
+     1,
+     0
+    ],
+    "old": 1,
+    "new": 0,
+    "differs": true
+   },
+   "tests_changed": 0,
+   "tests_selected_l2": 19
+  },
+  {
+   "definition": "discount",
+   "rewrite": "(div (* price (- 100 (clamp pct 0 100))) 100)",
+   "verdict": "refuted",
+   "counterexample": {
+    "args": [
+     1,
+     99
+    ],
+    "old": 1,
+    "new": 0,
+    "differs": true
+   },
+   "tests_changed": 0,
+   "tests_selected_l2": 2
+  },
+  {
+   "definition": "with-tax",
+   "rewrite": "(div (* amount (+ 100 (tax-rate country))) 100)",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 5
+  },
+  {
+   "definition": "send-points",
+   "rewrite": "(+ (base-points grade) (if (is-flash attempts) 50 (- 0 (attempt-penalty attempts))))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 14
+  },
+  {
+   "definition": "font-band",
+   "rewrite": "(if (>= g 10) 8 (if (>= g 6) 7 (if (>= g 3) 6 5)))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 5
+  },
+  {
+   "definition": "trial-active",
+   "rewrite": "(>= days 1)",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 3
+  },
+  {
+   "definition": "grade-valid",
+   "rewrite": "(not (or (< g 0) (> g 17)))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 3
+  },
+  {
+   "definition": "plan-price",
+   "rewrite": "(if (== plan \"standard\") 4900 (if (== plan \"pro\") 9900 0))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 4
+  },
+  {
+   "definition": "is-listed",
+   "rewrite": "(not (or (not (get climb \"active\")) (== (get climb \"kind\") \"draft\")))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 4
+  },
+  {
+   "definition": "attempt-penalty",
+   "rewrite": "(min 50 (* (max (- attempts 1) 0) 10))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 14
+  },
+  {
+   "definition": "active-climbs",
+   "rewrite": "(filter (fn (c) (and (get c \"active\") (!= (get c \"kind\") \"draft\"))) (gym-climbs db gym-id))",
+   "verdict": "proved",
+   "counterexample": null,
+   "tests_changed": 0,
+   "tests_selected_l2": 4
+  }
+ ]
+}

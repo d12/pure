@@ -1,0 +1,12 @@
+{
+  "scopeName": "source.pure",
+  "patterns": [
+    { "name": "comment.line.semicolon.pure", "match": ";.*$" },
+    { "name": "string.quoted.double.pure", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.pure", "match": "\\\\(x[0-9a-fA-F]{2}|.)" }] },
+    { "match": "(?<=\\()(def|rec|sum|test|prove|summary|table|migration|codec|cached|contract|generic|module|fixture)\\s+([^\\s()\";]+)", "captures": { "1": { "name": "keyword.declaration.pure" }, "2": { "name": "entity.name.function.pure" } } },
+    { "name": "keyword.control.pure", "match": "(?<=\\()(let|lets|chain|if|and|or|for|while|arr|bytes|flat|case|with|new|make|db-fold|zero|\\.)(?=[\\s()])" },
+    { "name": "constant.numeric.pure", "match": "(?<![^\\s()])-?[0-9]+(\\.[0-9]+([eE][-+]?[0-9]+)?)?(?![^\\s()])" },
+    { "name": "constant.language.pure", "match": "(?<![^\\s()])(true|false)(?![^\\s()])" },
+    { "name": "storage.type.pure", "match": "(?<![^\\s()])(int|bytes|db|float|arr)(?![^\\s()])" }
+  ]
+}

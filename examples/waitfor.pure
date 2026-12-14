@@ -1,0 +1,29 @@
+; load: lib/bytes.pure lib/sys.pure
+; waitfor: waits until PATH exists (a socket, a lock file, a build output), checking with backoff: every --every ms
+; at first, doubling up to 1 s, for at most --timeout ms.  Exit 0 once it exists, 1 on timeout.
+;   pure run lib/bytes.pure lib/sys.pure examples/waitfor.pure wf.main PATH [--timeout MS] [--every MS]
+; Each step asks for a stat and a pause (sleep): the runtime sleeps after the step's actions and before the stat, so
+; the next step sees the path as it is after the wait.  Time comes in as now, so the steps stay pure functions.
+(rec wf.st (t0 int) (wait int))
+(rec wf.in (args (arr bytes)) (now int) (step int) (state wf.st) (stats (arr sys.stat)))
+(rec wf.out (out bytes) (err bytes) (code int) (again int) (state wf.st) (stat (arr bytes)) (sleep int))
+(def wf.path ((x wf.in)) bytes (get (sys.positional (. wf.in args x) (sys.split "--timeout,--every" 44)) 0 ""))
+(def wf.check ((x wf.in) (st wf.st) pause) wf.out (new wf.out "" "" 0 1 st (arr 1 i (wf.path x)) pause))
+(def wf.stop ((out bytes) (err bytes) code) wf.out (new wf.out out err code 0 (new wf.st 0 0) (arr 0 i "") 0))
+(def wf.main ((x wf.in)) wf.out
+  (let st (. wf.in state x) (let a (. wf.in args x)
+    (if (== (len (wf.path x)) 0) (wf.stop "" "usage: waitfor PATH [--timeout MS] [--every MS]\n" 2)
+    (if (== (. wf.in step x) 0) (wf.check x (new wf.st (. wf.in now x) (max 1 (sys.option-int a "--every" 50))) 0)
+      (if (. sys.stat ok (get (. wf.in stats x) 0 (new sys.stat "" 0 0 0 0))) (wf.stop (bytes.concat (wf.path x) "\n") "" 0)
+        (let left (- (+ (. wf.st t0 st) (sys.option-int a "--timeout" 10000)) (. wf.in now x))
+          (if (<= left 0) (wf.stop "" (bytes.cat3 "waitfor: " (wf.path x) " did not appear\n") 1)
+            (wf.check x (new wf.st (. wf.st t0 st) (min 1000 (* 2 (. wf.st wait st)))) (min left (. wf.st wait st)))))))))))
+
+(def wf.step ((args bytes) step now (st wf.st) ok) wf.out
+  (wf.main (new wf.in (sys.split args 32) now step st (arr 1 i (new sys.stat "f" ok 0 0 0)))))
+(test wf-first-stats-now (let o (wf.step "f" 0 1000 (new wf.st 0 0) 0) (and (== (. wf.out sleep o) 0) (and (== (. wf.st wait (. wf.out state o)) 50) (bytes-same (get (. wf.out stat o) 0 "") "f")))))
+(test wf-backs-off (let o (wf.step "f --every 300" 3 1100 (new wf.st 1000 600) 0) (and (== (. wf.out sleep o) 600) (== (. wf.st wait (. wf.out state o)) 1000))))
+(test wf-sleeps-no-past-deadline (== (. wf.out sleep (wf.step "f --timeout 500" 3 1400 (new wf.st 1000 800) 0)) 100))
+(test wf-found (let o (wf.step "f" 4 1100 (new wf.st 1000 100) 1) (and (== (. wf.out code o) 0) (and (== (. wf.out again o) 0) (bytes-same (. wf.out out o) "f\n")))))
+(test wf-times-out (== (. wf.out code (wf.step "f --timeout 50" 2 1100 (new wf.st 1000 100) 0)) 1))
+(test wf-usage (== (. wf.out code (wf.step "--timeout 5" 0 0 (new wf.st 0 0) 0)) 2))

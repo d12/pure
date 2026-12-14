@@ -1,0 +1,117 @@
+; load: lib/bytes.pure
+; Pure standard library: encodings that web services need.  Load with lib/bytes.pure.
+;   codec.pct-encode   RFC 3986 percent-encoding (unreserved bytes kept), as S3 keys and query values want
+;   codec.b64url       base64url with padding (RFC 4648 section 5), as the Gmail API's "raw" field wants
+;   codec.json-str     the string value of the n-th "key": "..." in a JSON text, escapes left as they are
+;   codec.xml-text     the text of the first <tag>...</tag>, as S3 error bodies carry their <Code>
+; These are readers for the shapes services answer with, not validating parsers: a mold that finds no
+; field answers its contract's nonconforming variant, so malformed input is still an outcome.
+
+(def codec.unreserved (c) (or (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))) (or (and (>= c 48) (<= c 57)) (or (or (== c 45) (== c 46)) (or (== c 95) (== c 126))))))
+(def codec.hex-digit (d) (if (< d 10) (+ 48 d) (+ 55 d))) ; upper case, as SigV4 wants
+; keep-slash: 1 keeps "/" (a path), 0 encodes it (a query value)
+(def codec.kept (c keep-slash) (or (codec.unreserved c) (and keep-slash (== c 47))))
+(def codec.pct-len ((s bytes) keep-slash) (for i 0 (len s) n 0 (+ n (if (codec.kept (bget s i 0) keep-slash) 1 3))))
+; output byte k: walk the input to the byte whose encoding covers k (quadratic, for keys and query values)
+(def codec.pct-encode ((s bytes) keep-slash) bytes
+  (bytes (codec.pct-len s keep-slash) k
+    (let r (while i 0 (len s) p 0 (>= p 0) (let w (if (codec.kept (bget s i 0) keep-slash) 1 3) (if (< k (+ p w)) (- -1 (+ (* i 4) (- k p))) (+ p w))))
+      (let i (/ (- -1 r) 4) (let o (% (- -1 r) 4) (let c (bget s i 0)
+        (if (codec.kept c keep-slash) c (if (== o 0) 37 (if (== o 1) (codec.hex-digit (shr c 4)) (codec.hex-digit (band c 15)))))))))))
+
+(def codec.b64-char (v) (if (< v 26) (+ 65 v) (if (< v 52) (+ 71 v) (if (< v 62) (- v 4) (if (== v 62) 45 95)))))
+(def codec.b64-enc ((s bytes) (al bytes)) bytes ; al: the 64 characters
+  (let n (len s) (bytes (* 4 (/ (+ n 2) 3)) k
+    (let g (* 3 (shr k 2)) (let r (band k 3)
+      (if (> (+ g (if (== r 0) 0 (- r 1))) (- n 1)) 61
+        (let w (bor (shl (bget s g 0) 16) (bor (shl (bget s (+ g 1) 0) 8) (bget s (+ g 2) 0)))
+          (bget al (band (shr w (- 18 (* 6 r))) 63) 61))))))))
+(def codec.b64url ((s bytes)) bytes (codec.b64-enc s "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"))
+(def codec.b64url-np ((s bytes)) bytes (let e (codec.b64url s) (bytes.slice e 0 (- (len e) (if (== (len s) 0) 0 (% (- 3 (% (len s) 3)) 3))))))
+(def codec.b64-val (c) (if (and (>= c 65) (<= c 90)) (- c 65) (if (and (>= c 97) (<= c 122)) (- c 71) (if (and (>= c 48) (<= c 57)) (+ c 4) (if (== c 45) 62 (if (== c 95) 63 -1))))))
+(def codec.b64-table (std) bytes ; each byte's value in base64url (std: standard base64), 255 if none
+  (bytes 256 c (let v (if std (if (== c 43) 62 (if (== c 47) 63 (if (or (== c 45) (== c 95)) -1 (codec.b64-val c)))) (codec.b64-val c)) (if (< v 0) 255 v))))
+(def codec.b64-ok ((s bytes) n (tb bytes)) (and (!= (% n 4) 1) (== 0 (for i 0 n bad 0 (bor bad (== (bget tb (bget s i 0) 0) 255)))))) ; the first n bytes
+(def codec.b64url-ok ((s bytes)) (codec.b64-ok s (len s) (codec.b64-table 0)))
+(def codec.unb64-raw ((s bytes) n (tb bytes)) bytes ; the first n bytes of s, valid in tb's alphabet, without padding
+  (bytes (/ (* 6 n) 8) k
+    (let b (* 8 k) (let c (/ b 6)
+      (band (shr (bor (shl (bget tb (bget s c 0) 0) 6) (bget tb (if (< (+ c 1) n) (bget s (+ c 1) 65) 65) 0)) (- 4 (% b 6))) 255)))))
+(def codec.unb64url-raw ((s bytes)) bytes (codec.unb64-raw s (len s) (codec.b64-table 0)))
+(def codec.unb64url ((s bytes)) bytes (if (codec.b64url-ok s) (codec.unb64url-raw s) ""))
+; standard base64 (RFC 4648 section 4, "+/" and "=" padding), as Ruby's pack("m0") and Lockbox write it: "" when malformed
+(def codec.unb64 ((s bytes)) bytes
+  (let pd (if (and (== (% (len s) 4) 0) (== (bget s (- (len s) 1) 0) 61)) (if (== (bget s (- (len s) 2) 0) 61) 2 1) 0)
+    (let n (- (len s) pd) (let tb (codec.b64-table 1)
+      (if (and (== (% (len s) 4) 0) (codec.b64-ok s n tb)) (codec.unb64-raw s n tb) "")))))
+; standard base64 with padding (RFC 4648 section 4), the inverse of codec.unb64
+(def codec.b64 ((s bytes)) bytes (codec.b64-enc s "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+; base32 (RFC 4648 section 6: A-Z 2-7, "=" padding), as TOTP secrets and some ids use.  Decoding accepts either case and
+; optional padding, and gives "" for anything else (a stray character, or a length no encoding has).
+(def codec.b32-char (v) (if (< v 26) (+ 65 v) (+ 24 v)))
+(def codec.b32 ((s bytes)) bytes
+  (bytes (* 8 (/ (+ (len s) 4) 5)) k (let g (* 5 (/ k 8)) (let r (% k 8)
+    (if (>= (* 5 r) (* 8 (- (len s) g))) 61
+      (let w (for j 0 5 w 0 (bor (shl w 8) (bget s (+ g j) 0))) (codec.b32-char (band (shr w (- 35 (* 5 r))) 31))))))))
+(def codec.b32-val (c) (if (and (>= c 65) (<= c 90)) (- c 65) (if (and (>= c 97) (<= c 122)) (- c 97) (if (and (>= c 50) (<= c 55)) (- c 24) -1))))
+(def codec.unb32 ((s bytes)) bytes
+  (let n (while k 0 (len s) r (len s) (== r (len s)) (if (== (bget s k 0) 61) k (len s))) ; data before any padding
+    (let pad-ok (and (== 0 (for i n (len s) bad 0 (bor bad (!= (bget s i 0) 61)))) (or (== n (len s)) (== (% (len s) 8) 0)))
+      (if (or (not pad-ok) (or (< 0 (for i 0 n bad 0 (bor bad (< (codec.b32-val (bget s i 0)) 0)))) (let m (% n 8) (or (or (== m 1) (== m 3)) (== m 6)))))
+        ""
+        (bytes (/ (* 5 n) 8) k (let b (* 8 k) (let c (/ b 5)
+          (band (shr (for j 0 3 w 0 (bor (shl w 5) (max 0 (codec.b32-val (bget s (+ c j) 61))))) (- 7 (% b 5))) 255))))))))
+(test codec-b64 (and (and (bytes.eq (codec.b64 "\xfb\xff") "+/8=") (bytes.eq (codec.b64 "foob") "Zm9vYg==")) (bytes.eq (codec.unb64 (codec.b64 "any carnal pleas")) "any carnal pleas")))
+(test codec-b32 (and (and (and (bytes.eq (codec.b32 "") "") (bytes.eq (codec.b32 "f") "MY======")) (and (bytes.eq (codec.b32 "fo") "MZXQ====") (bytes.eq (codec.b32 "foobar") "MZXW6YTBOI======")))
+  (and (and (bytes.eq (codec.unb32 "MZXW6YTBOI======") "foobar") (bytes.eq (codec.unb32 "mzxw6ytboi") "foobar")) (and (bytes.eq (codec.unb32 "MZXW6YTB") "fooba") (and (bytes.eq (codec.unb32 "MZ1W") "") (bytes.eq (codec.unb32 "M=A") ""))))))
+(test codec-b32-roundtrip (== 0 (for n 0 40 bad 0 (bor bad (let s (bytes n i (* (+ i n) 37)) (not (bytes.eq (codec.unb32 (codec.b32 s)) s)))))))
+(test codec-unb64 (and (and (bytes.eq (codec.unb64 "Zm9vYg==") "foob") (bytes.eq (codec.unb64 "Zm8=") "fo"))
+  (and (and (bytes.eq (codec.unb64 "+/8=") "\xfb\xff") (bytes.eq (codec.unb64 "") "")) (and (bytes.eq (codec.unb64 "Zm9vYg") "") (bytes.eq (codec.unb64 "_-8=") "")))))
+(test codec-unb64url (and (and (bytes.eq (codec.unb64url "") "") (bytes.eq (codec.unb64url "Zg") "f"))
+  (and (and (bytes.eq (codec.unb64url "Zm8") "fo") (bytes.eq (codec.unb64url "Zm9v") "foo")) (and (bytes.eq (codec.unb64url "Zm9vYg") "foob") (bytes.eq (codec.unb64url "_-8") "\xff\xef")))))
+(test codec-unb64url-bad (and (and (bytes.eq (codec.unb64url "Zm9v=") "") (bytes.eq (codec.unb64url "Z") "")) (bytes.eq (codec.unb64url "Zm+v") "")))
+(test codec-b64url-np (and (and (bytes.eq (codec.b64url-np "f") "Zg") (bytes.eq (codec.b64url-np "foo") "Zm9v")) (bytes.eq (codec.b64url-np "fo") "Zm8")))
+(test codec-b64url-roundtrip (== 0 (for x 0 4096 bad 0 (let s (bytes (+ 1 (% x 5)) i (band (shr (* x 2654435761) (* 3 i)) 255)) (bor bad (not (bytes.eq (codec.unb64url (codec.b64url-np s)) s)))))))
+
+;   a URL's origin ("scheme://host[:port]", for a public endpoint's origin field) and path (from the first "/" after it; "/" if none)
+(def codec.path-at ((u bytes)) (let h (bytes.find u "://") (if (< h 0) (len u) (let p (bytes.find (bytes.slice u (+ h 3) (len u)) "/") (if (< p 0) (len u) (+ (+ h 3) p))))))
+(def codec.origin ((u bytes)) bytes (bytes.slice u 0 (codec.path-at u)))
+(def codec.path ((u bytes)) bytes (let p (bytes.slice u (codec.path-at u) (len u)) (if (== (len p) 0) "/" p)))
+(test codec-origin-path (and (and (bytes.eq (codec.origin "https://fcm.googleapis.com/fcm/send/abc?x=1") "https://fcm.googleapis.com") (bytes.eq (codec.path "https://fcm.googleapis.com/fcm/send/abc?x=1") "/fcm/send/abc?x=1"))
+  (and (bytes.eq (codec.origin "https://h:8443") "https://h:8443") (bytes.eq (codec.path "https://h:8443") "/"))))
+
+; JSON: the index just past the n-th (from 0) occurrence of "key" that is followed by optional spaces and ':'.
+(def codec.json-ws (c) (or (or (== c 32) (== c 10)) (or (== c 13) (== c 9))))
+(def codec.json-colon ((s bytes) p) ; index after the ':' that follows p (spaces allowed), or -1
+  (let q (while i p (len s) r -1 (< r 0) (if (codec.json-ws (bget s i 0)) -1 i)) (if (and (>= q 0) (== (bget s q 0) 58)) (+ q 1) -1)))
+(def codec.json-key-at ((s bytes) (key bytes) i) ; is "key": at index i?  then the index after ':', else -1
+  (if (and (== (bget s i 0) 34) (and (bytes.match-at s key (+ i 1)) (== (bget s (+ (+ i 1) (len key)) 0) 34)))
+    (codec.json-colon s (+ (+ i 2) (len key))) -1))
+(def codec.json-count ((s bytes) (key bytes)) (for i 0 (len s) n 0 (+ n (>= (codec.json-key-at s key i) 0))))
+(def codec.json-nth ((s bytes) (key bytes) n) ; index after the ':' of the n-th "key", or -1
+  (let r (while i 0 (len s) k 0 (>= k 0) (let a (codec.json-key-at s key i) (if (< a 0) k (if (== k n) (- -1 a) (+ k 1)))))
+    (if (< r 0) (- -1 r) -1)))
+(def codec.json-str-at ((s bytes) p) bytes ; the string starting after optional spaces at p, or "" if none
+  (let q (while i p (len s) r -1 (< r 0) (if (codec.json-ws (bget s i 0)) -1 i))
+    (if (or (< p 0) (or (< q 0) (!= (bget s q 0) 34))) ""
+      (let e (while i (+ q 1) (len s) r -1 (< r 0) (if (and (== (bget s i 0) 34) (!= (bget s (- i 1) 0) 92)) i -1))
+        (if (< e 0) "" (bytes.slice s (+ q 1) e))))))
+(def codec.json-str ((s bytes) (key bytes) n) bytes (codec.json-str-at s (codec.json-nth s key n)))
+(def codec.json-has ((s bytes) (key bytes)) (>= (codec.json-nth s key 0) 0))
+
+(def codec.xml-text ((s bytes) (tag bytes)) bytes
+  (let o (bytes.concat (bytes.concat "<" tag) ">") (let c (bytes.concat (bytes.concat "</" tag) ">")
+    (let a (bytes.find s o) (if (< a 0) ""
+      (let from (+ a (len o)) (let rest (bytes.slice s from (len s)) (let b (bytes.find rest c) (if (< b 0) "" (bytes.slice rest 0 b))))))))))
+
+(test codec-pct (and (and (bytes.eq (codec.pct-encode "a b/c~d" 1) "a%20b/c~d") (bytes.eq (codec.pct-encode "a b/c" 0) "a%20b%2Fc"))
+                     (and (bytes.eq (codec.pct-encode "" 0) "") (bytes.eq (codec.pct-encode "\xff=&" 0) "%FF%3D%26"))))
+(test codec-b64url (and (and (bytes.eq (codec.b64url "") "") (bytes.eq (codec.b64url "f") "Zg=="))
+                        (and (and (bytes.eq (codec.b64url "fo") "Zm8=") (bytes.eq (codec.b64url "foo") "Zm9v"))
+                             (and (bytes.eq (codec.b64url "foobar") "Zm9vYmFy") (bytes.eq (codec.b64url "\xfb\xff\xbf") "-_-_")))))
+(test codec-json (let j "{\n  \"messages\": [\n    {\n      \"id\": \"a1\",\n      \"threadId\": \"t1\"\n    },\n    {\"id\":\"b\\\"2\", \"threadId\": \"t2\"}\n  ],\n  \"next\" : \"p\"\n}"
+  (and (and (== (codec.json-count j "id") 2) (bytes.eq (codec.json-str j "id" 0) "a1"))
+       (and (and (bytes.eq (codec.json-str j "id" 1) "b\\\"2") (bytes.eq (codec.json-str j "id" 2) ""))
+            (and (bytes.eq (codec.json-str j "next" 0) "p") (and (codec.json-has j "threadId") (not (codec.json-has j "thread"))))))))
+(test codec-xml (and (bytes.eq (codec.xml-text "<Error><Code>NoSuchKey</Code></Error>" "Code") "NoSuchKey") (bytes.eq (codec.xml-text "<a>" "Code") "")))
+(prove codec-b64url-len ((s bytes)) (== (len (codec.b64url s)) (* 4 (/ (+ (len s) 2) 3))))

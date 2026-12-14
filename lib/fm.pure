@@ -1,0 +1,298 @@
+; Pure standard library: the float primitives that are not single IEEE operations, written in Pure.
+;   fm.exp fm.log fm.sin fm.cos fm.tan fm.atan fm.atan2 fm.pow   ; fexp flog fsin fcos ftan fatan fatan2 fpow
+;   fm.fmt fm.parse                                               ; f->bytes bytes->f
+; Natively those primitives are C (src/float.c, src/db.c); in WebAssembly they are these definitions: `pure wasm`
+; loads this file when a module reaches one of them, and compiles the primitive as a call here (src/wasm.c).  They
+; use only + - * / floor, comparisons, conversions and the bits, which Wasm computes exactly as the machine does, so
+; the results are the C's bit for bit.  The tests below check that natively against the primitives on thousands of
+; inputs, and `pure wasm-check` checks Wasm against native.  The algorithms are src/float.c's (fdlibm) line for line;
+; decimal text is exact: big integers (32-bit limbs for reading, 10^9 limbs for printing), round half to even.
+
+; ---- bits
+(def fm.p2 (n) float (bits->f (shl (+ n 1023) 52))) ; 2^n for n in [-1022, 1023]
+(def fm.ldexp ((y float) k) float ; y 2^k rounded once, as C's ldexp (y not tiny: every first product here is exact)
+  (if (> k 1023) (f* (f* y (fm.p2 1023)) (fm.p2 (min 1023 (- k 1023))))
+    (if (< k -1022) (f* (f* y (fm.p2 (max -1022 (+ k 1022)))) (fm.p2 -1022)) (f* y (fm.p2 k)))))
+(rec fm.fe (m float) (e int))
+(def fm.frexp ((x float)) fm.fe ; x = m 2^e, m in [0.5, 1), for finite x > 0
+  (let s (if (== (band (shr (f->bits x) 52) 2047) 0) 64 0) (let b (f->bits (if (> s 0) (f* x 18446744073709551616.0) x))
+    (new fm.fe (bits->f (bor (band b 4503599627370495) 4602678819172646912)) (- (- (band (shr b 52) 2047) 1022) s)))))
+(def fm.lsr (x k) (if (<= k 0) x (if (>= k 64) 0 (band (shr x k) (- (shl 1 (- 64 k)) 1))))) ; logical shift right
+(def fm.ult (a b) (< (bxor a -9223372036854775808) (bxor b -9223372036854775808))) ; unsigned a < b
+(def fm.mulhi (a b) ; the high 64 bits of the unsigned 128-bit a b
+  (let al (band a 4294967295) (let ah (fm.lsr a 32) (let bl (band b 4294967295) (let bh (fm.lsr b 32)
+    (let cross (+ (+ (fm.lsr (* al bl) 32) (band (* ah bl) 4294967295)) (* al bh))
+      (+ (+ (fm.lsr (* ah bl) 32) (fm.lsr cross 32)) (* ah bh))))))))
+(def fm.neg ((x float)) int (< (f->bits x) 0)) ; the sign bit
+(def fm.inf () float (f/ 1.0 0.0))
+
+; ---- exp, log
+(def fm.exp ((x float)) float
+  (if (fnan x) (f+ x x) (if (f< 7.09782712893383973096e+02 x) (fm.inf) (if (f< x -7.45133219101941108420e+02) 0.0
+    (if (f< (fabs x) 3.725290298461914e-09) (f+ 1.0 x)
+      (let kd (ffloor (f+ (f* x 1.44269504088896338700e+00) 0.5)) (let hi (f- x (f* kd 6.93147180369123816490e-01))
+        (let lo (f* kd 1.90821492927058770002e-10) (let r (f- hi lo) (let t (f* r r)
+          (let c (f- r (f* t (f+ 1.66666666666666019037e-01 (f* t (f+ -2.77777777770155933842e-03 (f* t (f+ 6.61375632143793436117e-05
+                   (f* t (f+ -1.65339022054652515390e-06 (f* t 4.13813679705723846039e-08))))))))))
+            (fm.ldexp (f- 1.0 (f- (f- lo (f/ (f* r c) (f- 2.0 c))) hi)) (f->int kd)))))))))))))
+(def fm.log ((x float)) float
+  (if (or (fnan x) (f== x (fm.inf))) (f+ x x) (if (f< x 0.0) (f/ 0.0 0.0) (if (f== x 0.0) (fneg (fm.inf))
+    (let fe (fm.frexp x) (let lt (f< (. fm.fe m fe) 0.70710678118654752440)
+      (let m (if lt (f* (. fm.fe m fe) 2.0) (. fm.fe m fe)) (let k (int->f (- (. fm.fe e fe) lt))
+        (let f (f- m 1.0) (let hfsq (f* (f* 0.5 f) f) (let s (f/ f (f+ 2.0 f)) (let z (f* s s) (let w (f* z z)
+          (let rr (f+ (f* z (f+ 6.666666666666735130e-01 (f* w (f+ 2.857142874366239149e-01 (f* w (f+ 1.818357216161805012e-01 (f* w 1.479819860511658591e-01)))))))
+                      (f* w (f+ 3.999999999940941908e-01 (f* w (f+ 2.222219843214978396e-01 (f* w 1.531383769920937332e-01))))))
+            (f- (f* k 6.93147180369123816490e-01) (f- (f- hfsq (f+ (f* s (f+ hfsq rr)) (f* k 1.90821492927058770002e-10))) f))))))))))))))))
+
+; ---- sin, cos, tan
+(def fm.ksin ((x float) (y float)) float ; sin(x + y), |x| <= pi/4
+  (let z (f* x x) (let v (f* z x) (let r (f+ 8.33333333332248946124e-03 (f* z (f+ -1.98412698298579493134e-04 (f* z (f+ 2.75573137070700676789e-06
+      (f* z (f+ -2.50507602534068634195e-08 (f* z 1.58969099521155010221e-10))))))))
+    (f- x (f- (f- (f* z (f- (f* 0.5 y) (f* v r))) y) (f* v -1.66666666666666324348e-01)))))))
+(def fm.kcos ((x float) (y float)) float
+  (let z (f* x x) (let r (f* z (f+ 4.16666666666666019037e-02 (f* z (f+ -1.38888888888741095749e-03 (f* z (f+ 2.48015872894767294178e-05
+      (f* z (f+ -2.75573143513906633035e-07 (f* z (f+ 2.08757232129817482790e-09 (f* z -1.13596475577881948265e-11)))))))))))
+    (let hz (f* 0.5 z) (let w (f- 1.0 hz) (f+ w (f+ (f- (f- 1.0 w) hz) (f- (f* z r) (f* x y)))))))))
+(def fm.opi (w) ; 2/pi in binary, 1344 bits: word w (src/float.c, fm_2opi)
+  (if (< w 7) (if (< w 3) (if (== w 0) -6703182060581546711 (if (== w 1) -277156292786332224 -2638381946312093631))
+      (if (== w 3) -121206125134887583 (if (== w 4) -5249950069107600672 (if (== w 5) 452944820249399836 -135693905287338178))))
+    (if (< w 14) (if (== w 7) -1692731182770600828 (if (== w 8) -1613291254968254911 (if (== w 9) 4148332274289687028
+        (if (== w 10) -7168499653074671557 (if (== w 11) 2303758334597371919 (if (== w 12) -1211730484530615009 7869616827067468215))))))
+      (if (== w 14) 5712322887342352941 (if (== w 15) 8441921394348257659 (if (== w 16) 4397547296490951402
+        (if (== w 17) 7780917995555872008 (if (== w 18) 6197850593633725355 (if (== w 19) -1094449336203069923 (if (== w 20) -6204956014196417784 0))))))))))
+(def fm.bits (i) ; the 64 bits of 2/pi from bit i on (bit 1 the first after the point)
+  (let w (shr (- i 1) 6) (let o (band (- i 1) 63) (if (>= w 21) 0
+    (if (== o 0) (fm.opi w) (bor (shl (fm.opi w) o) (fm.lsr (fm.opi (+ w 1)) (- 64 o))))))))
+(rec fm.rr (n int) (a float) (b float)) ; x = n pi/2 + a + b
+(rec fm.p4 (p0 int) (p1 int) (p2 int) (p3 int)) ; 256 bits, p0 the top word
+(def fm.word ((p fm.p4) k) (if (== k 0) (. fm.p4 p3 p) (if (== k 1) (. fm.p4 p2 p) (if (== k 2) (. fm.p4 p1 p) (if (== k 3) (. fm.p4 p0 p) 0))))) ; word k from the bottom
+(def fm.at ((p fm.p4) lo) ; the 64 bits of p from bit lo on (lo in [-64, 256)), as FM_GET
+  (if (or (<= lo -64) (>= lo 256)) 0 (if (< lo 0) (shl (. fm.p4 p3 p) (neg lo))
+    (let k (shr lo 6) (let o (band lo 63) (if (== o 0) (fm.word p k) (bor (fm.lsr (fm.word p k) o) (shl (fm.word p (+ k 1)) (- 64 o)))))))))
+(def fm.add-hi (lo carry hi) (+ hi (fm.ult (+ lo carry) lo))) ; hi plus the carry out of lo + carry
+(def fm.rem-big ((x float)) fm.rr ; Payne-Hanek, as src/float.c fm_rem_big
+  (let fe (fm.frexp (fabs x)) (let mm (f->int (fm.ldexp (. fm.fe m fe) 53)) (let ee (- (. fm.fe e fe) 53)
+    (let j0 (max 0 (- ee 2)) (let k (- 192 (- ee j0)) (let b0 (fm.bits (+ j0 1)) (let b1 (fm.bits (+ j0 65)) (let b2 (fm.bits (+ j0 129))
+      (let l2 (* mm b2) (let h2 (fm.mulhi mm b2) (let l1 (* mm b1) (let h1 (fm.mulhi mm b1) (let l0 (* mm b0) (let h0 (fm.mulhi mm b0)
+        (let q2 (+ l1 h2) (let c2 (fm.add-hi l1 h2 h1) (let q1 (+ l0 c2) (let q0 (fm.add-hi l0 c2 h0)
+          (fm.rem-big2 x (new fm.p4 q0 q1 q2 l2) k))))))))))))))))))))
+(def fm.rem-big2 ((x float) (p fm.p4) k) fm.rr
+  (let n0 (band (fm.at p k) 3) (let g1 (fm.at p (- k 64)) (let g2 (fm.at p (- k 128)) (let up (< g1 0)
+    (let n (if up (band (+ n0 1) 3) n0) (let f1 (if up (bxor g1 -1) g1) (let f2 (if up (bxor g2 -1) g2)
+      (let fh (fm.ldexp (int->f (fm.lsr f1 11)) -53) (let fl (f+ (fm.ldexp (int->f (band f1 2047)) -64) (fm.ldexp (int->f (fm.lsr f2 11)) -117))
+        (let hi (f+ fh fl) (let lo (f- fl (f- hi fh)) (fm.rem-big3 x n up hi lo)))))))))))))
+(def fm.rem-big3 ((x float) n up (hi float) (lo float)) fm.rr
+  (let ah (f- (f* hi 134217729.0) (f- (f* hi 134217729.0) hi)) (let al (f- hi ah)
+    (let bh (f- (f* 1.57079632679489655800e+00 134217729.0) (f- (f* 1.57079632679489655800e+00 134217729.0) 1.57079632679489655800e+00))
+      (let bl (f- 1.57079632679489655800e+00 bh) (let ph (f* hi 1.57079632679489655800e+00)
+        (let pl0 (f+ (f+ (f+ (f- (f* ah bh) ph) (f* ah bl)) (f* al bh)) (f* al bl))
+          (let pl (f+ pl0 (f+ (f* hi 6.12323399573676603587e-17) (f* lo 1.57079632679489655800e+00)))
+            (let r (f+ ph pl) (let rl (f- pl (f- r ph))
+              (let r1 (if up (fneg r) r) (let rl1 (if up (fneg rl) rl)
+                (if (f< x 0.0) (new fm.rr (band (- 4 n) 3) (fneg r1) (fneg rl1)) (new fm.rr n r1 rl1))))))))))))))
+(def fm.rem ((x float)) fm.rr ; x = n pi/2 + a + b, |a + b| <= pi/4
+  (if (f<= (fabs x) 0.785398163397448279) (new fm.rr 0 x 0.0) (if (f<= 1048576.0 (fabs x)) (fm.rem-big x)
+    (let fn (ffloor (f+ (f* x 6.36619772367581382433e-01) 0.5)) (let t (f- x (f* fn 1.57079632673412561417e+00))
+      (let w (f* fn 6.07710050630396597660e-11) (let r (f- t w) (let w2 (f- (f* fn 2.02226624879595063154e-21) (f- (f- t r) w))
+        (let y (f- r w2) (new fm.rr (band (f->int fn) 3) y (f- (f- r y) w2)))))))))))
+(def fm.trig ((x float) c) float ; c 0 sin, 1 cos, 2 tan
+  (if (or (fnan x) (f== (fabs x) (fm.inf))) (f/ 0.0 0.0) (if (f< (fabs x) 7.450580596923828e-09) (if (== c 1) 1.0 x)
+    (let q (fm.rem x) (let a (. fm.rr a q) (let b (. fm.rr b q) (let n (+ (. fm.rr n q) c)
+      (if (== c 2) (if (band (. fm.rr n q) 1) (f/ (fneg (fm.kcos a b)) (fm.ksin a b)) (f/ (fm.ksin a b) (fm.kcos a b)))
+        (if (== (band n 3) 0) (fm.ksin a b) (if (== (band n 3) 1) (fm.kcos a b) (if (== (band n 3) 2) (fneg (fm.ksin a b)) (fneg (fm.kcos a b)))))))))))))
+(def fm.sin ((x float)) float (fm.trig x 0))
+(def fm.cos ((x float)) float (fm.trig x 1))
+(def fm.tan ((x float)) float (fm.trig x 2))
+
+; ---- atan, atan2
+(def fm.athi (id) float (if (== id 0) 4.63647609000806093515e-01 (if (== id 1) 7.85398163397448278999e-01 (if (== id 2) 9.82793723247329054082e-01 1.57079632679489655800e+00))))
+(def fm.atlo (id) float (if (== id 0) 2.26987774529616870924e-17 (if (== id 1) 3.06161699786838301793e-17 (if (== id 2) 1.39033110312309984516e-17 6.12323399573676603587e-17))))
+(def fm.atan ((x float)) float
+  (if (fnan x) (f+ x x) (let ax (fabs x) (if (f<= 7.378697629483821e+19 ax) (if (f< 0.0 x) (f+ (fm.athi 3) (fm.atlo 3)) (f- (fneg (fm.athi 3)) (fm.atlo 3)))
+    (if (f< ax 1.862645149230957e-09) x
+      (let id (if (f< ax 0.4375) -1 (if (f< ax 1.1875) (if (f< ax 0.6875) 0 1) (if (f< ax 2.4375) 2 3)))
+        (let a (if (== id 0) (f/ (f- (f* 2.0 ax) 1.0) (f+ 2.0 ax)) (if (== id 1) (f/ (f- ax 1.0) (f+ ax 1.0))
+                 (if (== id 2) (f/ (f- ax 1.5) (f+ 1.0 (f* 1.5 ax))) (if (== id 3) (f/ -1.0 ax) ax))))
+          (let z (f* a a) (let w (f* z z)
+            (let s1 (f* z (f+ 3.33333333333329318027e-01 (f* w (f+ 1.42857142725034663711e-01 (f* w (f+ 9.09088713343650656196e-02
+                      (f* w (f+ 6.66107313738753120669e-02 (f* w (f+ 4.97687799461593236017e-02 (f* w 1.62858201153657823623e-02)))))))))))
+              (let s2 (f* w (f+ -1.99999999998764832476e-01 (f* w (f+ -1.11111104054623557880e-01 (f* w (f+ -7.69187620504482999495e-02
+                        (f* w (f+ -5.83357013379057348645e-02 (f* w -3.65315727442169155270e-02)))))))))
+                (if (< id 0) (f- x (f* x (f+ s1 s2)))
+                  (let r (f- (fm.athi id) (f- (f- (f* a (f+ s1 s2)) (fm.atlo id)) a)) (if (f< x 0.0) (fneg r) r))))))))))))))
+(def fm.atan2 ((y float) (x float)) float
+  (let pi 3.1415926535897931160e+00 (let pio2 1.5707963267948965580e+00 (let ys (fm.neg y) (let xs (fm.neg x)
+    (if (or (fnan x) (fnan y)) (f+ x y) (if (f== x 1.0) (fm.atan y)
+      (if (f== y 0.0) (if xs (if ys (fneg pi) pi) y) (if (f== x 0.0) (if ys (fneg pio2) pio2)
+        (if (f== (fabs x) (fm.inf)) (if (f== (fabs y) (fm.inf)) (let r (if xs (f/ (f* 3.0 pi) 4.0) (f/ pi 4.0)) (if ys (fneg r) r))
+            (if xs (if ys (fneg pi) pi) (if ys -0.0 0.0)))
+          (if (f== (fabs y) (fm.inf)) (if ys (fneg pio2) pio2)
+            (let z (fm.atan (fabs (f/ y x))) (if (not xs) (if ys (fneg z) z)
+              (let r (f- pi (f- z 1.2246467991473531772e-16)) (if ys (fneg r) r)))))))))))))))
+
+; ---- pow
+(rec fm.pw (r float) (b float))
+(def fm.pow ((x float) (y float)) float
+  (if (f== y 0.0) 1.0 (if (f== x 1.0) 1.0 (if (or (fnan x) (fnan y)) (f+ x y)
+    (let yint (f== (ffloor y) y) (let yodd (and yint (and (f< (fabs y) 9007199254740992.0) (band (f->int y) 1)))
+      (if (f== (fabs y) (fm.inf)) (let ax (fabs x) (if (f== ax 1.0) 1.0 (if (== (f< 1.0 ax) (f< 0.0 y)) (fm.inf) 0.0)))
+        (if (f== x 0.0) (if (f< y 0.0) (if yodd (if (fm.neg x) (fneg (fm.inf)) (fm.inf)) (fm.inf)) (if yodd x 0.0))
+          (if (f== (fabs x) (fm.inf)) (if (f< 0.0 x) (if (f< 0.0 y) x 0.0) (if (f< 0.0 y) (if yodd x (fneg x)) (if yodd -0.0 0.0)))
+            (if (and (f< x 0.0) (not yint)) (f/ 0.0 0.0)
+              (if (and (f== y 0.5) (f< 0.0 x)) (fsqrt x)
+                (let r (if (and yint (f<= (fabs y) 64.0)) (fm.pow-int (fabs x) y) (fm.pow-log (fabs x) y))
+                  (if (and (f< x 0.0) yodd) (fneg r) r)))))))))))))
+(def fm.pow-int ((ax float) (y float)) float ; exact squaring, |y| <= 64 an integer
+  (let n (f->int (fabs y)) (let p (for i 0 7 p (new fm.pw 1.0 ax) (if (== n (band n (- (shl 1 i) 1))) p
+      (new fm.pw (if (band (shr n i) 1) (f* (. fm.pw r p) (. fm.pw b p)) (. fm.pw r p)) (f* (. fm.pw b p) (. fm.pw b p)))))
+    (if (f< y 0.0) (f/ 1.0 (. fm.pw r p)) (. fm.pw r p)))))
+(def fm.split ((a float)) float (f- (f* a 134217729.0) (f- (f* a 134217729.0) a))) ; Dekker's high half
+(rec fm.dd (h float) (l float))
+(def fm.logdd ((ax float)) fm.dd ; log ax as h + l (src/float.c fm_pow)
+  (let fe (fm.frexp ax) (let lt (f< (. fm.fe m fe) 0.70710678118654752440)
+    (let m (if lt (f* (. fm.fe m fe) 2.0) (. fm.fe m fe)) (let k (int->f (- (. fm.fe e fe) lt))
+      (let f (f- m 1.0) (let d (f+ 2.0 f) (let dl (f- f (f- d 2.0)) (let sh (f/ f d)
+        (let shh (fm.split sh) (let shl (f- sh shh) (let dh (fm.split d) (let dlo (f- d dh) (let prod (f* sh d)
+          (let perr (f+ (f+ (f+ (f- (f* shh dh) prod) (f* shh dlo)) (f* shl dh)) (f* shl dlo))
+            (let sl (f/ (f- (f- (f- f prod) perr) (f* sh dl)) d) (let z (f* sh sh) (let w (f* z z)
+              (let rr (f+ (f* w (f+ 3.999999999940941908e-01 (f* w (f+ 2.222219843214978396e-01 (f* w 1.531383769920937332e-01)))))
+                          (f* z (f+ 6.666666666666735130e-01 (f* w (f+ 2.857142874366239149e-01 (f* w (f+ 1.818357216161805012e-01 (f* w 1.479819860511658591e-01))))))))
+                (let a (f* k 6.93147180369123816490e-01) (let b (f* 2.0 sh) (let lh (f+ a b)
+                  (let ll (f+ (f+ (f- a lh) b) (f+ (f+ (f* k 1.90821492927058770002e-10) (f* 2.0 sl)) (f* sh rr)))
+                    (let l (f+ lh ll) (new fm.dd l (f- ll (f- l lh)))))))))))))))))))))))))))
+(def fm.pow-log ((ax float) (y float)) float ; exp(y log x) with log x and the product in double-double
+  (let lg (fm.logdd ax) (let lh (. fm.dd h lg) (let ll (. fm.dd l lg)
+    (let yh (fm.split y) (let yl (f- y yh) (let hh (fm.split lh) (let hl (f- lh hh) (let ph (f* y lh)
+      (let pl (f+ (f+ (f+ (f+ (f- (f* yh hh) ph) (f* yh hl)) (f* yl hh)) (f* yl hl)) (f* y ll))
+        (if (f< 709.8 ph) (fm.inf) (if (f< ph -745.2) 0.0 (let r (fm.exp ph) (f+ r (f* r pl)))))))))))))))
+
+; ---- big naturals: little-endian limbs in base 2^32 (reading) or 10^9 (printing); leading zero limbs allowed
+(def fm.bmul ((a (arr int)) m c base) (arr int) ; a m + c, for m and c below base (every t < 2^63)
+  (let n (len a) (let o (for i 0 n o (arr (+ n 2) j (if (== j (+ n 1)) c 0))
+      (let t (+ (* (get a i 0) m) (get o (+ n 1) 0)) (set (set o i (% t base)) (+ n 1) (/ t base))))
+    (arr (+ n 1) i (if (< i n) (get o i 0) (get o (+ n 1) 0))))))
+(def fm.btrim ((a (arr int))) (arr int)
+  (let n (while k 0 (len a) r (len a) (and (> r 0) (== (get a (- r 1) 0) 0)) (- r 1)) (if (== n (len a)) a (arr n i (get a i 0)))))
+(def fm.bshl ((a (arr int)) s) (arr int) ; a 2^s, base 2^32
+  (let w (shr s 5) (let b (band s 31) (let n (len a)
+    (fm.btrim (arr (+ (+ n w) 1) i (if (< i w) 0
+      (band (bor (shl (get a (- i w) 0) b) (if (== b 0) 0 (fm.lsr (get a (- (- i w) 1) 0) (- 32 b)))) 4294967295))))))))
+(def fm.bcmp ((a (arr int)) (b (arr int))) ; -1, 0, 1 for trimmed a and b
+  (if (!= (len a) (len b)) (if (< (len a) (len b)) -1 1)
+    (while k 0 (len a) r 0 (== r 0) (let i (- (- (len a) 1) k) (let x (get a i 0) (let y (get b i 0) (if (< x y) -1 (if (> x y) 1 0))))))))
+(def fm.bsub ((a (arr int)) (b (arr int))) (arr int) ; a - b for a >= b, base 2^32; slot n holds the borrow
+  (let n (len a) (fm.btrim (let o (for i 0 n o (arr (+ n 1) j 0)
+      (let t (- (- (get a i 0) (get b i 0)) (get o n 0)) (if (< t 0) (set (set o i (+ t 4294967296)) n 1) (set (set o i t) n 0))))
+    (arr n i (get o i 0))))))
+(def fm.ibits (x) (for i 0 64 c 0 (if (!= (fm.lsr x i) 0) (+ i 1) c))) ; bit length of an int, as unsigned
+(def fm.bbits ((a (arr int))) (if (== (len a) 0) 0 (+ (* 32 (- (len a) 1)) (fm.ibits (get a (- (len a) 1) 0)))))
+(def fm.bpow10 (k) (arr int) ; 10^k, base 2^32
+  (fm.btrim (fm.bmul (for i 0 (/ k 9) a (arr 1 j 1) (fm.btrim (fm.bmul a 1000000000 0 4294967296))) (for i 0 (% k 9) p 1 (* p 10)) 0 4294967296)))
+(rec fm.qr (q int) (r (arr int)))
+(def fm.bdiv ((a (arr int)) (b (arr int))) fm.qr ; a / b when the quotient is below 2^63, bit by bit from the top
+  (let top (max 0 (min 62 (- (fm.bbits a) (fm.bbits b))))
+    (for k 0 (+ top 1) s (new fm.qr 0 a) (let bit (- top k) (let d (fm.bshl b bit)
+      (if (<= (fm.bcmp d (. fm.qr r s)) 0) (new fm.qr (bor (. fm.qr q s) (shl 1 bit)) (fm.bsub (. fm.qr r s) d)) s))))))
+
+; ---- decimal to float: correctly rounded, half to even (as strtod)
+(def fm.p10 (k) float (for i 0 k p 1.0 (f* p 10.0))) ; exact for k <= 22
+(def fm.round ((q int) t sticky) float ; q 2^t (q in [2^55, 2^63), and a bit more when sticky) to the nearest double
+  (let l (fm.ibits q) (let ex (- (+ t l) 1) (if (< ex -1075) 0.0 (if (> ex 1023) (fm.inf)
+    (let sh (if (>= ex -1022) (- l 53) (+ (- l 53) (- -1022 ex))) (let mant (shr q sh)
+      (let up (and (band (shr q (- sh 1)) 1) (or (or sticky (!= (band q (- (shl 1 (- sh 1)) 1)) 0)) (band mant 1)))
+        (let bits (+ (if (>= ex -1022) (shl (+ ex 1022) 52) 0) (+ mant up)) (if (>= bits 9218868437227405312) (fm.inf) (bits->f bits)))))))))))
+(def fm.floor-log2-10 (x) (let n (* x 3321928094887362) (let q (/ n 1000000000000000) (if (and (< n 0) (!= (% n 1000000000000000) 0)) (- q 1) q))))
+(def fm.dec ((d (arr int)) e10) float ; digits d (each 0-9) times 10^e10, as the nearest double
+  (let n (len d) (let f (while k 0 n i 0 (== (get d i 0) 0) (+ i 1)) (if (== f n) 0.0
+    (let l (while k 0 n i (- n 1) (== (get d i 0) 0) (- i 1)) (let nd (+ (- l f) 1) (let e (+ e10 (- (- n 1) l))
+      (if (> (+ nd e) 310) (fm.inf) (if (< (+ nd e) -324) 0.0
+        (if (and (<= nd 15) (and (>= e -22) (<= e 22)))
+          (let v (int->f (for i f (+ l 1) v 0 (+ (* v 10) (get d i 0)))) (if (< e 0) (f/ v (fm.p10 (neg e))) (f* v (fm.p10 e))))
+          (let big (for i f (+ l 1) a (arr 0 j 0) (fm.btrim (fm.bmul a 10 (get d i 0) 4294967296)))
+            (let t (- (fm.floor-log2-10 (- (+ nd e) 1)) 57)
+              (let num (fm.bshl (if (> e 0) (fm.btrim (fm.mul-pow10 big e)) big) (max 0 (neg t)))
+                (let den (fm.bshl (fm.bpow10 (max 0 (neg e))) (max 0 t))
+                  (let qr (fm.bdiv num den) (fm.round (. fm.qr q qr) t (> (len (. fm.qr r qr)) 0)))))))))))))))))
+(def fm.mul-pow10 ((a (arr int)) k) (arr int) ; a 10^k, base 2^32
+  (fm.btrim (fm.bmul (for i 0 (/ k 9) b a (fm.btrim (fm.bmul b 1000000000 0 4294967296))) (for i 0 (% k 9) p 1 (* p 10)) 0 4294967296)))
+(def fm.digit (c) (and (>= c 48) (<= c 57)))
+(def fm.parse ((s bytes) (dflt float)) float ; bytes->f: -?D+(.D+)?([eE][+-]?D+)?, else dflt
+  (let n (len s) (if (or (< n 1) (> n 400)) dflt
+    (let i0 (== (bget s 0 0) 45) (let a (while k i0 n j i0 (fm.digit (bget s j 0)) (+ j 1))
+      (let pt (== (bget s a 0) 46) (let b (if pt (while k (+ a 1) n j (+ a 1) (fm.digit (bget s j 0)) (+ j 1)) a)
+        (let ex (or (== (bget s b 0) 101) (== (bget s b 0) 69)) (let c (if (and ex (or (== (bget s (+ b 1) 0) 43) (== (bget s (+ b 1) 0) 45))) (+ b 2) (+ b 1))
+          (let z (if ex (while k c n j c (fm.digit (bget s j 0)) (+ j 1)) b)
+            (if (or (or (== a i0) (and pt (== b (+ a 1)))) (or (and ex (== z c)) (!= z n))) dflt
+              (let ni (- a i0) (let nf (if pt (- (- b a) 1) 0)
+                (let ev (for k c z v 0 (min 100000 (+ (* v 10) (- (bget s k 0) 48))))
+                  (let v (fm.dec (arr (+ ni nf) i (- (bget s (if (< i ni) (+ i0 i) (+ (+ a 1) (- i ni))) 0) 48))
+                                 (- (if (and ex (== (bget s (+ b 1) 0) 45)) (neg ev) ev) nf))
+                    (if i0 (fneg v) v))))))))))))))))
+
+; ---- float to decimal: Ruby's Float#to_s (the shortest digits that read back, src/db.c flt_fmt)
+(def fm.dig10 ((a (arr int))) (arr int) ; the decimal digits of a base-10^9 natural (no leading zeros; zero is no digits)
+  (let t (fm.btrim a) (let n (len t) (if (== n 0) (arr 0 i 0)
+    (let top (get t (- n 1) 0) (let tl (for i 0 10 c 0 (if (>= top (for j 0 i p 1 (* p 10))) (+ i 1) c))
+      (arr (+ tl (* 9 (- n 1))) i (if (< i tl) (% (/ top (for j 0 (- (- tl 1) i) p 1 (* p 10))) 10)
+        (let r (- i tl) (% (/ (get t (- (- n 2) (/ r 9)) 0) (for j 0 (- 8 (% r 9)) p 1 (* p 10))) 10))))))))))
+(rec fm.dg (d (arr int)) (e int)) ; digits d1 d2 ... meaning d1.d2... 10^e
+(def fm.exact ((x float)) fm.dg ; every digit of |x| > 0 (finite)
+  (let ab (band (f->bits x) 9223372036854775807) (let ex (shr ab 52) (let fr (band ab 4503599627370495)
+    (let mm (if (== ex 0) fr (bor fr 4503599627370496)) (let ee (if (== ex 0) -1074 (- ex 1075))
+      (let m9 (arr 2 i (if (== i 0) (% mm 1000000000) (/ mm 1000000000)))
+        (let a (if (>= ee 0) (fm.bmul (for i 0 (/ ee 29) a m9 (fm.btrim (fm.bmul a 536870912 0 1000000000))) (shl 1 (% ee 29)) 0 1000000000)
+                 (fm.bmul (for i 0 (/ (neg ee) 12) a m9 (fm.btrim (fm.bmul a 244140625 0 1000000000))) (for j 0 (% (neg ee) 12) p 1 (* p 5)) 0 1000000000))
+          (let d (fm.dig10 a) (new fm.dg d (+ (- (len d) 1) (min 0 ee))))))))))))
+(def fm.round-to ((g fm.dg) p) fm.dg ; g to p significant digits, half to even (exact: g has every digit)
+  (let d (. fm.dg d g) (let n (len d) (if (>= p n) g
+    (let r (get d p 0) (let rest (for i (+ p 1) n c 0 (bor c (get d i 0)))
+      (let up (or (> r 5) (and (== r 5) (or (!= rest 0) (band (get d (- p 1) 0) 1))))
+        (if (not up) (new fm.dg (arr p i (get d i 0)) (. fm.dg e g))
+          (let k (while j 0 p k (- p 1) (and (>= k 0) (== (get d k 0) 9)) (- k 1)) ; the last digit that is not a 9
+            (if (< k 0) (new fm.dg (arr p i (== i 0)) (+ (. fm.dg e g) 1))
+              (new fm.dg (arr p i (if (< i k) (get d i 0) (if (== i k) (+ (get d i 0) 1) 0))) (. fm.dg e g))))))))))))
+(def fm.short ((x float)) fm.dg ; the shortest correctly rounded digits that read back to |x|
+  (let g (fm.exact x) (let ab (band (f->bits x) 9223372036854775807)
+    (let p (while k 1 17 p 1 (!= (f->bits (let c (fm.round-to g p) (fm.dec (. fm.dg d c) (- (. fm.dg e c) (- (len (. fm.dg d c)) 1))))) ab) (+ p 1))
+      (fm.round-to g p)))))
+(def fm.cat ((a bytes) (b bytes)) bytes (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+(def fm.digits ((d (arr int)) lo hi) bytes (bytes (max 0 (- hi lo)) i (+ 48 (get d (+ lo i) 0))))
+(def fm.fmt ((x float)) bytes ; f->bytes
+  (if (fnan x) "NaN" (if (f== x (fm.inf)) "Infinity" (if (f== x (fneg (fm.inf))) "-Infinity"
+    (let sg (if (fm.neg x) "-" "") (if (f== x 0.0) (fm.cat sg "0.0")
+      (let g (fm.short x) (let d0 (. fm.dg d g) (let e (. fm.dg e g)
+        (let nd (while k 0 (len d0) m (len d0) (and (> m 1) (== (get d0 (- m 1) 0) 0)) (- m 1))
+          (fm.cat sg (if (and (>= e -4) (< e 16))
+            (if (< e 0) (fm.cat (fm.cat "0." (bytes (- (neg e) 1) i 48)) (fm.digits d0 0 nd))
+              (fm.cat (fm.cat (bytes (+ e 1) i (if (< i nd) (+ 48 (get d0 i 0)) 48)) ".") (if (> nd (+ e 1)) (fm.digits d0 (+ e 1) nd) "0")))
+            (let ae (if (< e 0) (neg e) e)
+              (fm.cat (fm.cat (fm.cat (fm.digits d0 0 1) ".") (if (> nd 1) (fm.digits d0 1 nd) "0"))
+                (fm.cat (if (< e 0) "e-" "e+") (bytes (max 2 (if (>= ae 100) 3 2)) i (+ 48 (% (/ ae (if (== i 0) (if (>= ae 100) 100 10) (if (== i 1) (if (>= ae 100) 10 1) 1))) 10))))))))))))))))))
+
+; ---- each definition against its primitive, bit for bit, on ranges and on random bit patterns (NaNs, subnormals,
+; infinities and every exponent); `pure test lib/fm.pure`.  The same comparisons over 1.2M inputs agreed too.
+(def fm.t-rnd (i) (* (+ i 7919) -7046029254386353131))
+(def fm.t-in (i (lo float) (hi float)) float (f+ lo (f* (f/ (int->f (band (fm.t-rnd i) 4503599627370495)) 4503599627370496.0) (f- hi lo))))
+(def fm.t-x (i) float (let k (% i 4) (if (== k 0) (bits->f (fm.t-rnd i)) (if (== k 1) (fm.t-in i -20.0 20.0) (if (== k 2) (fm.t-in i -1e6 1e6) (fm.t-in i 0.0 2.0))))))
+(def fm.t-same ((a float) (b float)) (== (f->bits a) (f->bits b)))
+(test fm-exp-log (for i 0 3000 ok 1 (let x (fm.t-x i) (and ok (and (fm.t-same (fexp x) (fm.exp x)) (fm.t-same (flog x) (fm.log x)))))))
+(test fm-trig (for i 0 3000 ok 1 (let x (fm.t-x i) (and ok (and (fm.t-same (fsin x) (fm.sin x)) (and (fm.t-same (fcos x) (fm.cos x)) (fm.t-same (ftan x) (fm.tan x))))))))
+(test fm-trig-big (for i 0 500 ok 1 (let x (fm.t-in i 1e8 1e300) (and ok (and (fm.t-same (fsin x) (fm.sin x)) (fm.t-same (fcos x) (fm.cos x)))))))
+(test fm-atan (for i 0 3000 ok 1 (let x (fm.t-x i) (let y (fm.t-x (* i 7)) (and ok (and (fm.t-same (fatan x) (fm.atan x)) (fm.t-same (fatan2 y x) (fm.atan2 y x))))))))
+(test fm-pow (for i 0 3000 ok 1 (let x (fm.t-x i) (let y (fm.t-x (* i 7)) (and ok (and (fm.t-same (fpow x y) (fm.pow x y)) (fm.t-same (fpow x (ffloor y)) (fm.pow x (ffloor y)))))))))
+(test fm-pow-edges (and (fm.t-same (fm.pow -2.0 3.0) -8.0) (and (fnan (fm.pow -2.0 0.5)) (and (fm.t-same (fm.pow 0.0 -1.0) (fm.inf)) (fm.t-same (fm.pow 4.0 0.5) 2.0)))))
+(test fm-fmt (for i 0 300 ok 1 (let x (fm.t-x i) (let y (f/ (fround (f* x 100.0)) 100.0) (and ok (and (bytes-same (f->bytes x) (fm.fmt x)) (bytes-same (f->bytes y) (fm.fmt y))))))))
+(test fm-fmt-cases (and (bytes-same (fm.fmt 1e100) "1.0e+100") (and (bytes-same (fm.fmt -0.0) "-0.0") (and (bytes-same (fm.fmt 0.0001) "0.0001")
+  (and (bytes-same (fm.fmt 5e-324) "5.0e-324") (and (bytes-same (fm.fmt 1e16) "1.0e+16") (bytes-same (fm.fmt (f/ 0.0 0.0)) "NaN")))))))
+(test fm-parse (for i 0 300 ok 1 (let s (f->bytes (fm.t-x i)) (and ok (fm.t-same (bytes->f s 7.0) (fm.parse s 7.0))))))
+(test fm-parse-cases (for i 0 16 ok 1 (let s (if (== i 0) "9007199254740993" (if (== i 1) "2.4703282292062327e-324" (if (== i 2) "2.4703282292062328e-324" (if (== i 3) "1e-400"
+    (if (== i 4) "1e400" (if (== i 5) "00012.5000" (if (== i 6) "-0" (if (== i 7) "1." (if (== i 8) ".5" (if (== i 9) "1e" (if (== i 10) "+1" (if (== i 11) "1E5"
+    (if (== i 12) "1.7976931348623158e308" (if (== i 13) "1e99999999999999999999" (if (== i 14) "-" "0.1e-0")))))))))))))))
+  (and ok (fm.t-same (bytes->f s 7.0) (fm.parse s 7.0))))))
+; Digests of the primitives' results: natively the C, in WebAssembly these definitions, so `pure wasm-check
+; lib/bytes.pure lib/fm.pure` compares the two machines on the same inputs (a digest is never 0 here).
+(def fm.t-mix (h x) (bor (+ (* h 1099511628211) x) 1))
+(test fm-digest-math (for i 0 2000 h 1 (let x (fm.t-x i) (let y (fm.t-x (* i 7))
+  (fm.t-mix (fm.t-mix (fm.t-mix (fm.t-mix h (f->bits (fexp x))) (f->bits (flog x))) (+ (f->bits (fsin x)) (* 3 (f->bits (fcos x)))))
+    (+ (+ (f->bits (ftan x)) (* 5 (f->bits (fatan x)))) (+ (* 7 (f->bits (fatan2 y x))) (* 11 (f->bits (fpow x y))))))))))
+(test fm-digest-text (for i 0 300 h 1 (let x (fm.t-x i) (let s (f->bytes x) (fm.t-mix (fm.t-mix h (len s)) (+ (bget s (- (len s) 1) 0) (* 31 (f->bits (bytes->f s 0.0)))))))))

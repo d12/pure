@@ -1,0 +1,19 @@
+; Edits for `pure session lib/bytes.pure examples/effects.pure examples/effects.edits` (docs/effects.md).
+; 1. the store starts answering 500 under load: the mold now reads 500 as throttled. Only tests that ran the
+;    mold rerun (the mold tests); the flow tests fed outcomes directly, so a mold edit cannot change them.
+(def store.put-mold ((r store.raw)) store.put-out
+  (let s (. store.raw status r) (let t (. store.raw transport r)
+    (if (!= t 0) (make store.put-out unreachable t)
+    (if (or (== s 200) (== s 204)) (make store.put-out stored)
+    (if (or (== s 503) (or (== s 429) (== s 500))) (make store.put-out throttled)
+    (if (and (or (== s 301) (or (== s 302) (== s 307))) (> (len (. store.raw location r)) 0)) (make store.put-out moved (. store.raw location r))
+    (if (or (== s 401) (== s 403)) (make store.put-out denied s)
+      (make store.put-out nonconforming s (. store.raw body r))))))))))
+; 2. the contract gains an outcome: every case over it is now incomplete, so the edit is rejected, store unchanged
+(sum store.put-out (stored) (throttled) (moved (to bytes)) (denied (status int)) (unreachable (transport int))
+  (quota-exceeded) (nonconforming (status int) (body bytes)))
+; 3. dropping the nonconforming variant is rejected too: the contract requires it, and every case names it
+(sum store.get-out (found (body bytes)) (missing) (throttled) (denied (status int)) (unreachable (transport int)))
+; 4. one more retry: only the 2 tests whose flows reached the retry decision rerun, and flow-put-gives-up
+;    (a third throttle now retries instead of answering 503) fails, as it should
+(def max-attempts () 4)

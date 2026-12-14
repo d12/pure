@@ -1,0 +1,27 @@
+; load: lib/bytes.pure lib/sys.pure
+; calc: an interactive calculator.  Each line typed is "A OP B" (integers; OP one of + - * / %) and gets its answer
+; at once: the pulls are partial, so a step gets whatever one read of stdin brings (a line from a terminal) instead
+; of waiting for a full buffer.  A blank line or end of input stops.
+;   pure run lib/bytes.pure lib/sys.pure examples/calc.pure calc.main
+(rec calc.in (step int) (state bytes) (chunk bytes) (eof int))
+(rec calc.out (out bytes) (again int) (state bytes) (pull int) (partial int))
+(def calc.eval ((line bytes)) bytes ; the answer to one line, or what is wrong with it
+  (let w (sys.words line) (let a (get w 0 "") (let op (get w 1 "") (let b (get w 2 "")
+    (if (or (!= (len w) 3) (or (not (bytes.is-int a)) (or (not (bytes.is-int b)) (!= (len op) 1)))) "? expected A OP B"
+      (let x (bytes.parse-int a) (let y (bytes.parse-int b) (let c (bget op 0 0)
+        (if (== c 43) (bytes.format-int (+ x y)) (if (== c 45) (bytes.format-int (- x y)) (if (== c 42) (bytes.format-int (* x y))
+          (if (and (or (== c 47) (== c 37)) (== y 0)) "? division by zero"
+            (if (== c 47) (bytes.format-int (/ x y)) (if (== c 37) (bytes.format-int (% x y)) "? unknown operator")))))))))))))))
+(def calc.main ((x calc.in)) calc.out
+  (if (== (. calc.in step x) 0) (new calc.out "" 1 "" 4096 1)
+    (let text (bytes.concat (. calc.in state x) (. calc.in chunk x)) (let ls (sys.split text 10) (let n (- (len ls) 1) ; the last piece is an unfinished line
+      (let stop (or (. calc.in eof x) (< (for i 0 n r n (if (and (== r n) (== (len (bytes.trim (get ls i ""))) 0)) i r)) n))
+        (let m (for i 0 n r n (if (and (== r n) (== (len (bytes.trim (get ls i ""))) 0)) i r)) ; lines before a blank one
+          (new calc.out (sys.unlines (arr m i (calc.eval (get ls i "")))) (not stop) (get ls n "") 4096 1))))))))
+
+(def calc.feed ((st bytes) (chunk bytes) eof) calc.out (calc.main (new calc.in 1 st chunk eof)))
+(test calc-asks-partial (let o (calc.main (new calc.in 0 "" "" 0)) (and (. calc.out partial o) (== (. calc.out pull o) 4096))))
+(test calc-answers-lines (let o (calc.feed "" "1 + 2\n6 * 7\n10 % 4\n7 / 0\nx\n12 - 5" 0)
+  (and (bytes-same (. calc.out out o) "3\n42\n2\n? division by zero\n? expected A OP B\n") (bytes-same (. calc.out state o) "12 - 5"))))
+(test calc-blank-stops (let o (calc.feed "" "2 * 3\n\n4 * 4\n" 0) (and (bytes-same (. calc.out out o) "6\n") (== (. calc.out again o) 0))))
+(test calc-joins-pieces (bytes-same (. calc.out out (calc.feed "4" "0 + 2\n" 0)) "42\n"))

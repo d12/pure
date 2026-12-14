@@ -1,0 +1,154 @@
+; load: lib/bytes.pure framework/http.pure
+; Outgoing calls through contracts (docs/effects.md). A document service that keeps its files in an
+; S3-like object store (examples/objstore.pure). Run both:
+;   pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001
+;   pure serve lib/bytes.pure framework/http.pure examples/effects.pure main --frame http.framer --trap http.trap --port 8080 --endpoint store=127.0.0.1:9001
+;   curl -X PUT --data hi localhost:8080/docs/a.txt     -> 201 stored a.txt
+;   curl localhost:8080/docs/a.txt                      -> 200 hi
+;   curl -X POST localhost:8080/copy/a.txt/b.txt        -> 201 stored b.txt   (a get, then a put)
+;   curl -X PUT --data x localhost:8080/docs/flaky.txt  -> 201 after one retry (the store throttles once)
+;   curl localhost:8080/docs/teapot                     -> 502, and the raw response is logged as a fixture
+; Code never performs I/O. A step returns the call it wants as data, and the runtime hands back the
+; contract's outcome as a value, so tests feed outcomes directly and proofs range over all of them.
+
+; ---- the contracts: everything this program may observe from the object store
+; The runtime binds by field name. Request: method, path, query, body, timeout-ms; any other bytes field is
+; a header. Raw response: transport (0 a response, 1 could not connect so nothing was sent, 2 timed out after
+; sending, 3 broken connection or not HTTP), status, body;
+; any other bytes field is the response header of that name. The mold is the only code that sees raw bytes.
+(rec store.req (method bytes) (path bytes) (query bytes) (body bytes) (timeout-ms int))
+(rec store.raw (transport int) (status int) (body bytes) (location bytes))
+(sum store.put-out (stored) (throttled) (moved (to bytes)) (denied (status int)) (unreachable (transport int))
+  (nonconforming (status int) (body bytes)))
+(sum store.get-out (found (body bytes)) (missing) (throttled) (denied (status int)) (unreachable (transport int))
+  (nonconforming (status int) (body bytes)))
+(def store.put-mold ((r store.raw)) store.put-out
+  (let s (. store.raw status r) (let t (. store.raw transport r)
+    (if (!= t 0) (make store.put-out unreachable t)
+    (if (or (== s 200) (== s 204)) (make store.put-out stored)
+    (if (or (== s 503) (== s 429)) (make store.put-out throttled)
+    (if (and (or (== s 301) (or (== s 302) (== s 307))) (> (len (. store.raw location r)) 0)) (make store.put-out moved (. store.raw location r))
+    (if (or (== s 401) (== s 403)) (make store.put-out denied s)
+      (make store.put-out nonconforming s (. store.raw body r))))))))))
+(def store.get-mold ((r store.raw)) store.get-out
+  (let s (. store.raw status r) (let t (. store.raw transport r)
+    (if (!= t 0) (make store.get-out unreachable t)
+    (if (== s 200) (make store.get-out found (. store.raw body r))
+    (if (== s 404) (make store.get-out missing)
+    (if (or (== s 503) (== s 429)) (make store.get-out throttled)
+    (if (or (== s 401) (== s 403)) (make store.get-out denied s)
+      (make store.get-out nonconforming s (. store.raw body r))))))))))
+(contract store.put store.req store.put-out store.put-mold)
+(contract store.get store.req store.get-out store.get-mold)
+
+; ---- the flow: a step maps an event to the next thing to do; its state is an ordinary value
+(sum put-st (upload (name bytes) (data bytes) (attempt int)) (copy-write (name bytes) (data bytes) (attempt int)))
+(sum get-st (fetch (name bytes)) (copy-read (dst bytes)))
+(sum event (start (x http.in)) (store.put (st put-st) (o store.put-out)) (store.get (st get-st) (o store.get-out)))
+(sum next (reply (res http.response)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
+
+(def max-attempts () 3)
+(def object ((name bytes)) bytes (bytes.concat "/docs/" name))
+(def put-call ((st put-st)) store.req
+  (case put-st st (upload (n d a) (new store.req "PUT" (object n) "" d 2000)) (copy-write (n d a) (new store.req "PUT" (object n) "" d 2000))))
+(def get-call ((name bytes)) store.req (new store.req "GET" (object name) "" "" 2000))
+(def put-attempt ((st put-st)) (case put-st st (upload (n d a) a) (copy-write (n d a) a)))
+(def put-name ((st put-st)) bytes (case put-st st (upload (n d a) n) (copy-write (n d a) n)))
+(def put-retry ((st put-st)) put-st
+  (case put-st st (upload (n d a) (make put-st upload n d (+ a 1))) (copy-write (n d a) (make put-st copy-write n d (+ a 1)))))
+(def answer (s (b bytes)) next (make next reply (http.respond s b)))
+(def do-put ((st put-st)) next (make next store.put st (put-call st)))
+(def no-storage (t) next (answer (if (== t 2) 504 502) "storage unreachable\n"))
+
+(def after-put ((st put-st) (o store.put-out)) next
+  (case store.put-out o
+    (stored () (answer 201 (bytes.concat (bytes.concat "stored " (put-name st)) "\n")))
+    (throttled () (if (< (put-attempt st) (max-attempts)) (do-put (put-retry st)) (answer 503 "storage is throttling, try later\n")))
+    (moved (to) (answer 502 "storage moved\n"))
+    (denied (s) (answer 502 "storage denied access\n"))
+    (unreachable (t) (no-storage t))
+    (nonconforming (s b) (answer 502 "storage answered outside its contract\n"))))
+(def fetched ((o store.get-out)) next
+  (case store.get-out o
+    (found (b) (answer 200 b))
+    (missing () (answer 404 "no such document\n"))
+    (throttled () (answer 503 "storage is throttling, try later\n"))
+    (denied (s) (answer 502 "storage denied access\n"))
+    (unreachable (t) (no-storage t))
+    (nonconforming (s b) (answer 502 "storage answered outside its contract\n"))))
+(def after-get ((st get-st) (o store.get-out)) next
+  (case get-st st
+    (fetch (n) (fetched o))
+    (copy-read (dst) (case store.get-out o
+      (found (b) (do-put (make put-st copy-write dst b 1)))
+      (missing () (fetched o)) (throttled () (fetched o)) (denied (s) (fetched o)) (unreachable (t) (fetched o)) (nonconforming (s b) (fetched o))))))
+(def route ((req http.request)) next
+  (let p (. http.request path req) (let m (. http.request method req)
+    (let s1 (bytes.split-nth p 47 1) (let s2 (bytes.split-nth p 47 2) (let s3 (bytes.split-nth p 47 3)
+      (if (and (bytes.eq s1 "docs") (and (> (len s2) 0) (== (bytes.split-count p 47) 3)))
+        (if (bytes.eq m "PUT") (do-put (make put-st upload s2 (. http.request body req) 1))
+        (if (bytes.eq m "GET") (make next store.get (make get-st fetch s2) (get-call s2))
+          (answer 405 "GET or PUT\n")))
+      (if (and (bytes.eq s1 "copy") (and (> (len s2) 0) (and (> (len s3) 0) (bytes.eq m "POST"))))
+        (make next store.get (make get-st copy-read s3) (get-call s2))
+        (answer 404 "no route\n")))))))))
+(def step ((ev event)) next
+  (case event ev (start (x) (route (http.parse x))) (store.put (st o) (after-put st o)) (store.get (st o) (after-get st o))))
+; the host's view of a step: the same, with the reply rendered as HTTP by the framework (docs/architecture.md)
+(sum wire (reply (o http.out)) (store.put (st put-st) (call store.req)) (store.get (st get-st) (call store.req)))
+(def main ((ev event)) wire (case next (step ev) (reply (r) (make wire reply (http.send r))) (store.put (s c) (make wire store.put s c)) (store.get (s c) (make wire store.get s c))))
+
+; ---- tests: a step is a pure function, so a test feeds it outcomes as values; no service, no mocks
+(def status-of ((n next)) (case next n (reply (r) (. http.response status r)) (store.put (s c) -1) (store.get (s c) -2)))
+(def body-is ((n next) (b bytes)) (case next n (reply (r) (bytes.eq (. http.response body r) b)) (store.put (s c) 0) (store.get (s c) 0)))
+(def call-of ((n next)) store.req (case next n (reply (r) (new store.req "" "" "" "" 0)) (store.put (s c) c) (store.get (s c) c)))
+(def attempt-of ((n next)) (case next n (reply (r) 0) (store.put (s c) (put-attempt s)) (store.get (s c) 0)))
+(def begin ((m bytes) (p bytes) (b bytes)) next (route (new http.request m p "" "" b 0 "" "")))
+(def on-put ((st put-st) (o store.put-out)) next (step (make event store.put st o)))
+(def on-get ((st get-st) (o store.get-out)) next (step (make event store.get st o)))
+(def up (a) put-st (make put-st upload "a.txt" "hi" a))
+
+(test flow-put-calls-store
+  (let n (begin "PUT" "/docs/a.txt" "hi")
+    (and (== (status-of n) -1) (and (bytes.eq (. store.req path (call-of n)) "/docs/a.txt") (bytes.eq (. store.req body (call-of n)) "hi")))))
+(test flow-put-stored (and (== (status-of (on-put (up 1) (make store.put-out stored))) 201) (body-is (on-put (up 1) (make store.put-out stored)) "stored a.txt\n")))
+(test flow-put-retries (let n (on-put (up 1) (make store.put-out throttled)) (and (== (status-of n) -1) (== (attempt-of n) 2))))
+(test flow-put-gives-up (== (status-of (on-put (up 3) (make store.put-out throttled))) 503))
+(test flow-put-timeout (== (status-of (on-put (up 1) (make store.put-out unreachable 2))) 504))
+(test flow-put-nonconforming (== (status-of (on-put (up 1) (make store.put-out nonconforming 418 "teapot"))) 502))
+(test flow-get-found (body-is (on-get (make get-st fetch "a.txt") (make store.get-out found "hi")) "hi"))
+(test flow-get-missing (== (status-of (on-get (make get-st fetch "a.txt") (make store.get-out missing))) 404))
+(test flow-copy ; a two-call flow, driven step by step: get the source, put the destination, reply
+  (let n1 (begin "POST" "/copy/a.txt/b.txt" "")
+    (let n2 (case next n1 (reply (r) n1) (store.put (s c) n1) (store.get (s c) (on-get s (make store.get-out found "data"))))
+      (and (and (== (status-of n1) -2) (bytes.eq (. store.req path (call-of n1)) "/docs/a.txt"))
+        (and (bytes.eq (. store.req body (call-of n2)) "data")
+          (case next n2 (reply (r) 0) (store.get (s c) 0) (store.put (s c) (body-is (on-put s (make store.put-out stored)) "stored b.txt\n"))))))))
+(test flow-no-route (== (status-of (begin "GET" "/nope" "")) 404))
+
+; mold tests: raw responses in, outcomes out. A response logged by `pure serve --violations` is pasted here as-is.
+(def put-kind ((o store.put-out)) (case store.put-out o (stored () 1) (throttled () 2) (moved (t) 3) (denied (s) 4) (unreachable (t) 5) (nonconforming (s b) 6)))
+(def get-kind ((o store.get-out)) (case store.get-out o (found (b) 1) (missing () 2) (throttled () 3) (denied (s) 4) (unreachable (t) 5) (nonconforming (s b) 6)))
+(test mold-put-ok (== (put-kind (store.put-mold (new store.raw 0 200 "" ""))) 1))
+(test mold-put-slowdown (== (put-kind (store.put-mold (new store.raw 0 503 "SlowDown" ""))) 2))
+(test mold-put-moved (== (put-kind (store.put-mold (new store.raw 0 301 "" "http://elsewhere.example/"))) 3))
+(test mold-put-moved-nowhere (== (put-kind (store.put-mold (new store.raw 0 301 "" ""))) 6)) ; a redirect with no location is outside the contract
+(test mold-put-refused (== (put-kind (store.put-mold (new store.raw 1 0 "" ""))) 5))
+(test mold-get-found (== (get-kind (store.get-mold (new store.raw 0 200 "hi" ""))) 1))
+(test mold-get-404 (== (get-kind (store.get-mold (new store.raw 0 404 "NoSuchKey" ""))) 2))
+(test fixture-teapot ; logged by pure serve when GET /docs/teapot reached examples/objstore.pure
+  (== (get-kind (store.get-mold (new store.raw 0 418 "I'm a teapot" ""))) 6))
+
+; ---- proofs: a sum-typed parameter ranges over every variant, so these hold for every possible outcome
+(prove put-never-500 ((st put-st) (o store.put-out))
+  (let s (status-of (after-put st o)) (or (== s -1) (or (== s 201) (or (== s 502) (or (== s 503) (== s 504)))))))
+(prove put-retries-bounded ((st put-st) (o store.put-out)) ; with every flow starting at attempt 1, at most 3 puts
+  (case next (after-put st o) (reply (r) 1) (store.get (s c) 0)
+    (store.put (s c) (and (< (put-attempt st) 3) (== (put-attempt s) (+ (put-attempt st) 1))))))
+(prove put-nonconforming-is-502 ((st put-st) s (b bytes)) (== (status-of (after-put st (make store.put-out nonconforming s b))) 502))
+(prove get-never-500 ((st get-st) (o store.get-out))
+  (let s (status-of (after-get st o)) (or (== s -1) (or (== s 200) (or (== s 404) (or (== s 502) (or (== s 503) (== s 504))))))))
+(prove mold-put-transport ((r store.raw)) (or (== (. store.raw transport r) 0) (== (put-kind (store.put-mold r)) 5)))
+(prove mold-put-2xx ((r store.raw)) (or (!= (. store.raw transport r) 0) (or (!= (. store.raw status r) 200) (== (put-kind (store.put-mold r)) 1))))
+(prove wrong-5xx-is-throttled (s) ; false: a 500 is outside the contract, not a throttle
+  (or (< s 500) (or (> s 599) (== (put-kind (store.put-mold (new store.raw 0 s "" ""))) 2))))

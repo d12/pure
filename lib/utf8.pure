@@ -1,0 +1,86 @@
+; load: lib/bytes.pure
+; Pure standard library: UTF-8 text as code points.  Load with lib/bytes.pure:
+;   pure test lib/bytes.pure lib/utf8.pure my.pure
+; Bytes are the string type; these functions read them as UTF-8 (RFC 3629, the rules of bytes.utf8-ok).  Every function
+; is total: an invalid sequence decodes as one U+FFFD per maximal subpart (as browsers do), and an invalid code point (negative, a surrogate or past
+; U+10FFFF) encodes as U+FFFD, so decode then encode is the usual "replace invalid sequences" cleanup.
+
+(def utf8.width-at ((s bytes) i) ; bytes in the valid sequence starting at byte i: 1 to 4, or 0 if none starts there
+  (let c (bget s i 256) (if (< c 128) 1 (if (or (< c 194) (> c 244)) 0
+    (let w (if (< c 224) 2 (if (< c 240) 3 4))
+      (if (== 0 (for j 0 w st 0 (bytes.utf8-step st (bget s (+ i j) 256)))) w 0))))))
+(def utf8.cp-at ((s bytes) i w) ; the code point of the w-byte sequence at i (w from width-at)
+  (let c (bget s i 0) (let x (band (bget s (+ i 1) 0) 63) (let y (band (bget s (+ i 2) 0) 63) (let z (band (bget s (+ i 3) 0) 63)
+    (if (<= w 1) c (if (== w 2) (bor (shl (band c 31) 6) x)
+      (if (== w 3) (bor (shl (band c 15) 12) (bor (shl x 6) y)) (bor (shl (band c 7) 18) (bor (shl x 12) (bor (shl y 6) z)))))))))))
+(def utf8.prefix-ok ((s bytes) i m) (>= (for j 0 m st 0 (bytes.utf8-step st (bget s (+ i j) 256))) 0))
+(def utf8.skip-at ((s bytes) i) ; bytes an invalid sequence at i covers: its longest valid prefix, at least 1 (Unicode's
+  ; "maximal subpart" rule, as browsers decode: "\xe2\x82" truncated is one U+FFFD, "\xff\xfe" is two)
+  (max 1 (for j 0 3 k 0 (if (and (== k j) (utf8.prefix-ok s i (+ j 1))) (+ j 1) k))))
+(def utf8.valid-cp (cp) (and (and (>= cp 0) (<= cp 1114111)) (not (and (>= cp 55296) (<= cp 57343)))))
+(def utf8.cp-len (cp) (if (not (utf8.valid-cp cp)) 3 (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4)))))
+(def utf8.char (cp) bytes ; one code point as UTF-8
+  (let c (if (utf8.valid-cp cp) cp 65533) (let w (utf8.cp-len c)
+    (bytes w i (if (== i 0) (if (== w 1) c (if (== w 2) (bor 192 (shr c 6)) (if (== w 3) (bor 224 (shr c 12)) (bor 240 (shr c 18)))))
+      (bor 128 (band (shr c (* 6 (- (- w 1) i))) 63)))))))
+(def utf8.valid ((s bytes)) (bytes.utf8-ok s))
+
+; One pass over the bytes, writing each code point (or its offset) where the count says, into an array sized by a
+; first count of sequence starts: the record accumulator is updated in place, so it is one store per code point.
+(rec utf8.dec (o (arr int)) (k int) (nx int)) ; output so far, how many, where the next sequence starts
+(def utf8.starts ((s bytes)) ; how many sequences (one per code point, U+FFFD per maximal invalid subpart)
+  (if (bytes.utf8-ok s) (for i 0 (len s) n 0 (+ n (!= (band (bget s i 0) 192) 128)))
+    (. utf8.dec k (for i 0 (len s) st (new utf8.dec (arr 0 j 0) 0 0)
+      (if (< i (. utf8.dec nx st)) st (let w (utf8.width-at s i)
+        (new utf8.dec (. utf8.dec o st) (+ (. utf8.dec k st) 1) (+ i (if (== w 0) (utf8.skip-at s i) w)))))))))
+(def utf8.scan ((s bytes) what) (arr int) ; what = 0: code points, 1: byte offsets of each one
+  (. utf8.dec o (for i 0 (len s) st (new utf8.dec (arr (utf8.starts s) j 0) 0 0)
+    (if (< i (. utf8.dec nx st)) st (let c (bget s i 0)
+      (if (< c 128) (new utf8.dec (set (. utf8.dec o st) (. utf8.dec k st) (if what i c)) (+ (. utf8.dec k st) 1) (+ i 1))
+        (let w (utf8.width-at s i)
+          (new utf8.dec (set (. utf8.dec o st) (. utf8.dec k st) (if what i (if (== w 0) 65533 (utf8.cp-at s i w)))) (+ (. utf8.dec k st) 1)
+            (+ i (if (== w 0) (utf8.skip-at s i) w))))))))))
+(def utf8.decode ((s bytes)) (arr int) (utf8.scan s 0))
+(def utf8.offsets ((s bytes)) (arr int) (utf8.scan s 1)) ; the byte index where each code point starts
+(def utf8.encode ((cps (arr int))) bytes (flat (len cps) i (utf8.char (get cps i 0))))
+(def utf8.count ((s bytes)) ; code points; for valid text, the bytes that are not 10xxxxxx
+  (if (bytes.utf8-ok s) (for i 0 (len s) n 0 (+ n (!= (band (bget s i 0) 192) 128))) (len (utf8.decode s))))
+(def utf8.sanitize ((s bytes)) bytes (if (bytes.utf8-ok s) s (utf8.encode (utf8.decode s))))
+
+; Slicing by code point: characters [from, to), clamped like bytes.slice; never splits a sequence.
+(def utf8.slice ((s bytes) from to) bytes
+  (let o (utf8.offsets s) (let n (len o) (let lo (max 0 (min from n)) (let hi (max lo (min to n))
+    (bytes.slice s (get o lo (len s)) (get o hi (len s))))))))
+(def utf8.at ((s bytes) k) (let o (utf8.offsets s) (let i (get o k -1) (if (< i 0) -1 (let w (utf8.width-at s i) (if (== w 0) 65533 (utf8.cp-at s i w)))))))
+(def utf8.truncate ((s bytes) n (tail bytes)) bytes ; at most n characters; if cut, the last ones make room for tail
+  (let o (utf8.offsets s) (if (<= (len o) n) s
+    (let t (utf8.count tail) (bytes.concat (bytes.slice s 0 (get o (max 0 (- n t)) (len s))) (if (> t n) "" tail))))))
+(def utf8.reverse ((s bytes)) bytes (let c (utf8.decode s) (utf8.encode (arr (len c) i (get c (- (- (len c) 1) i) 0)))))
+(def utf8.index-of ((s bytes) (p bytes)) ; the character index of the first occurrence of p, or -1
+  (let b (bytes.find s p) (if (< b 0) -1 (utf8.count (bytes.slice s 0 b)))))
+
+(def utf8.same ((a (arr int)) (b (arr int))) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (get a i 0) (get b i 0)))))))
+(test utf8-width (and (and (and (== (utf8.width-at "a" 0) 1) (== (utf8.width-at "\xc3\xa9" 0) 2)) (and (== (utf8.width-at "\xe2\x82\xac" 0) 3) (== (utf8.width-at "\xf0\x9f\x98\x80" 0) 4)))
+  (and (and (== (utf8.width-at "\xc3" 0) 0) (== (utf8.width-at "\xc0\x80" 0) 0)) (and (== (utf8.width-at "\xed\xa0\x80" 0) 0) (== (utf8.width-at "" 0) 0)))))
+(test utf8-char (and (and (bytes.eq (utf8.char 233) "\xc3\xa9") (bytes.eq (utf8.char 8364) "\xe2\x82\xac"))
+  (and (and (bytes.eq (utf8.char 128512) "\xf0\x9f\x98\x80") (bytes.eq (utf8.char 55296) "\xef\xbf\xbd")) (and (bytes.eq (utf8.char 65) "A") (bytes.eq (utf8.char -1) "\xef\xbf\xbd")))))
+(test utf8-decode (and (utf8.same (utf8.decode "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80") (arr 4 i (if (== i 0) 97 (if (== i 1) 233 (if (== i 2) 8364 128512)))))
+  (and (utf8.same (utf8.decode "a\xffb\xe2\x82") (arr 4 i (if (== i 0) 97 (if (== i 1) 65533 (if (== i 2) 98 65533)))))
+    (== (len (utf8.decode "")) 0))))
+(test utf8-roundtrip (let s "na\xc3\xafve caf\xc3\xa9 \xe2\x82\xac5 \xf0\x9f\x98\x80" (and (bytes.eq (utf8.encode (utf8.decode s)) s) (== (utf8.count s) 15))))
+(test utf8-roundtrip-all (== 0 (for cp 0 1114112 bad 0 (bor bad (let c (* cp 1) (let b (utf8.char c)
+  (if (utf8.valid-cp c) (or (not (bytes.utf8-ok b)) (!= (utf8.cp-at b 0 (utf8.width-at b 0)) c)) (not (bytes.eq b "\xef\xbf\xbd")))))))))
+(test utf8-count (and (and (== (utf8.count "h\xc3\xa9llo") 5) (== (utf8.count "\xff\xfe") 2)) (== (utf8.count "") 0)))
+(test utf8-sanitize (and (bytes.eq (utf8.sanitize "ok\xc3\xf0\x9f\x98") "ok\xef\xbf\xbd\xef\xbf\xbd") (bytes.eq (utf8.sanitize "caf\xc3\xa9") "caf\xc3\xa9")))
+(test utf8-slice (and (and (bytes.eq (utf8.slice "h\xc3\xa9llo" 1 3) "\xc3\xa9l") (bytes.eq (utf8.slice "h\xc3\xa9llo" 3 99) "lo"))
+  (and (bytes.eq (utf8.slice "h\xc3\xa9llo" 4 2) "") (and (== (utf8.at "h\xc3\xa9llo" 1) 233) (== (utf8.at "abc" 5) -1)))))
+(test utf8-truncate (and (and (bytes.eq (utf8.truncate "h\xc3\xa9llo world" 6 "\xe2\x80\xa6") "h\xc3\xa9llo\xe2\x80\xa6") (bytes.eq (utf8.truncate "short" 9 "...") "short"))
+  (bytes.eq (utf8.truncate "abcdef" 2 "...") "")))
+(test utf8-reverse (bytes.eq (utf8.reverse "a\xc3\xa9\xe2\x82\xac") "\xe2\x82\xac\xc3\xa9a"))
+(test utf8-index-of (and (== (utf8.index-of "\xc3\xa9t\xc3\xa9 ici" "ici") 4) (== (utf8.index-of "abc" "x") -1)))
+
+(prove utf8-char-len (cp) (and (>= (len (utf8.char cp)) 1) (<= (len (utf8.char cp)) 4)))
+(prove utf8-char-valid (cp) (bytes.utf8-ok (utf8.char cp)))
+(prove utf8-char-roundtrip (cp) (or (not (utf8.valid-cp cp)) (let b (utf8.char cp) (== (utf8.cp-at b 0 (utf8.width-at b 0)) cp))))
+(prove utf8-width-range ((s bytes) i) (and (>= (utf8.width-at s i) 0) (<= (utf8.width-at s i) 4)))
+(prove wrong-utf8-char-ascii (cp) (== (len (utf8.char cp)) 1))

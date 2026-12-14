@@ -1,0 +1,153 @@
+# Build and check the native prototype. `make check` is the gate every change must pass.
+CC       ?= gcc
+CFLAGS   ?= -O2 -w
+A64CC    ?= aarch64-linux-gnu-gcc
+PURE      := build/pure
+SRCS     := $(wildcard src/*.c)
+# Cached machine code is keyed by this: a compiler whose sources differ never reuses another's code.
+BUILD_ID := $(shell cat $(SRCS) tools/aws-lc.sh | cksum | cut -d' ' -f1)
+# AWS-LC, the vetted crypto and TLS behind src/foreign.c (docs/foreign.md): fetched once at the pinned version and
+# hash in tools/aws-lc.sh, built into build/aws-lc/TARGET (cmake; about 25 s).  -DPURE_OWN_CRYPTO builds without it.
+FX        = build/aws-lc/$(1)
+FX_FLAGS  = -I$(call FX,$(1))/include
+LD_GC_Linux  := -Wl,--gc-sections
+LD_GC_Darwin := -Wl,-dead_strip
+FX_GC_host   := $(LD_GC_$(shell uname -s))
+FX_GC_a64    := $(LD_GC_Linux)
+FX_GC_macos  := $(LD_GC_Darwin)
+FX_LIBS   = $(call FX,$(1))/libssl.a $(call FX,$(1))/libcrypto.a -lpthread -lm $(FX_GC_$(1))
+build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
+	tools/aws-lc.sh $* build/aws-lc/$*
+# lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
+# "; load: FILES" is loaded together with those files (one store, names global).
+EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
+LOADS     = $$(sed -n '1s/^; load: //p' $$f)
+
+.PHONY: all draw-aws test prove check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+
+all: $(PURE)
+
+$(PURE): $(SRCS) build/aws-lc/host/libcrypto.a build/pure-rt build/pure-rt-lite
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Werror=implicit-function-declaration $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host)
+
+# The runtime alone, for programs pure build compiles (src/cli.c, image_write): the same source with PURE_RT, so
+# main only runs an appended image, and the linker drops the reader, compiler and prover it no longer reaches.
+RT_FLAGS = -DPURE_RT -ffunction-sections -fdata-sections
+build/pure-rt: $(SRCS) build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
+# and without AWS-LC, for programs that reach no crypto primitive and no fetch (it refuses any other image)
+build/pure-rt-lite: $(SRCS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
+
+# Run every example's tests natively.
+# Pure Draw on AWS (apps/excalidraw/DEPLOY.md): provisions what is missing, then installs or updates; safe to rerun.
+# Options: make draw-aws ARGS="--domain draw.example.com --region eu-west-1"
+draw-aws: $(PURE)
+	$(PURE) run lib/bytes.pure lib/json.pure lib/sys.pure apps/excalidraw/deploy/aws.pure dp.main $(ARGS)
+
+test: $(PURE)
+	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
+
+# Every example's tests natively and in WebAssembly (src/wasm.c) under node: results must agree word for word.
+# Tests that reach a primitive with no Wasm version (database, crypto, blobs) trap there and are counted apart.
+wasm-check: $(PURE)
+	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) wasm-check $(LOADS) $$f 2>/dev/null; done
+
+# Random well-typed programs, natively and in Wasm, results compared (tools/wasmfuzz.py; SEED=N for another batch).
+wasm-fuzz: $(PURE)
+	python3 tools/wasmfuzz.py --files 200 --tests 40 --seed $${SEED:-1}
+
+# Run proofs (own solver; z3 on PATH is only a fallback for queries it leaves unknown). Claims named bounded-* may be proved only up to the
+# unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
+# refuted; every other claim must be proved.
+prove: $(PURE)
+	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
+	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \
+	  if echo "$$out" | grep -v '^wrong-' | grep -v '^bounded-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
+	  if echo "$$out" | grep '^bounded-' | grep -qv ' bounded \| proved '; then echo "a bounded-* claim was neither proved nor bounded in $$f"; exit 1; fi; \
+	  if echo "$$out" | grep '^wrong-' | grep -qv ' REFUTED '; then echo "a wrong-* claim was not refuted in $$f"; exit 1; fi; \
+	done
+
+check: test prove
+
+# ARM64 build, for running under qemu-aarch64 on x86-64 hosts.
+arm64: build/aws-lc/a64/libcrypto.a
+	@mkdir -p build
+	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
+
+# macOS (Apple silicon) from Linux: zig cc carries the Darwin headers and libSystem stubs, so this compiles
+# and links the real port (src/os.c, the MAP_JIT path) without a Mac.  It cannot run here: docs/macos.md.
+ZIG ?= zig
+macos: build/aws-lc/macos/libcrypto.a
+	@mkdir -p build
+	$(ZIG) cc -target aarch64-macos -O2 -w -Werror=implicit-function-declaration $(call FX_FLAGS,macos) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-macos src/pure.c $(call FX_LIBS,macos)
+
+# src/blake3.c against the official test vectors.
+blake3-check:
+	@mkdir -p build
+	$(CC) -O2 -o build/blake3-check tests/blake3-check.c && build/blake3-check < tests/blake3-vectors.txt
+
+clean:
+	rm -f build/pure build/pure-a64 build/blake3-check build/pure-asan build/fuzz
+
+# src/crypto.c, src/tls.c, src/sign.c against published vectors (SHA-2, HMAC, HKDF, AES-GCM, X25519, SigV4);
+# tests/tls-interop.sh runs the TLS 1.3 client against OpenSSL servers with RSA and ECDSA chains.
+tls-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/tls-check tests/tls-check.c $(call FX_LIBS,host) && build/tls-check && PURE_CRYPTO=own build/tls-check && PURE_CRYPTO=check build/tls-check && tests/tls-interop.sh
+
+# src/foreign.c: Wycheproof vectors (pinned, fetched once) on AWS-LC and on the in-tree oracle (docs/foreign.md).
+foreign-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	tests/foreign-check.sh
+
+# src/db.c on 1M keys: put/get/delete/range against a reference, with timings.
+db-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/db-check tests/db-check.c $(call FX_LIBS,host) && build/db-check
+
+# src/dbfile.c: durable commits of 1M keys, reopen in place, crash recovery on every torn prefix, db_diff.
+dbfile-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/dbfile-check tests/dbfile-check.c $(call FX_LIBS,host) && build/dbfile-check
+
+# src/backup.c: full + incremental backups of a 1M-key log, restore of every chain prefix against the log, damage refused.
+backup-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/backup-check tests/backup-check.c $(call FX_LIBS,host) && build/backup-check
+
+# src/dbstore.c: kill -9 crash recovery against a reference, torn and corrupted copies, concurrent workers.
+dbstore-check: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/dbstore-check tests/dbstore-check.c $(call FX_LIBS,host) && build/dbstore-check
+
+# ASan + UBSan build of the compiler/runtime, for running the tests you touch when changing parsers,
+# recovery, the allocator or the arenas: build/pure-asan test FILES.  (ASan does not see inside Pure's own
+# mmapped arenas, heap, node log or code region.)
+SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment
+asan: build/aws-lc/host/libcrypto.a
+	@mkdir -p build
+	$(CC) $(SAN) -w $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-asan src/pure.c $(call FX_LIBS,host)
+
+# Coverage-guided fuzzing (tests/fuzz.c, in-tree, no libFuzzer) of everything that reads bytes Pure did not
+# write: HTTP requests, node-log and dbstore recovery, backup restore.  FUZZ_SECS per target; inputs that
+# trigger a sanitizer report are saved under build/ with a replay command.
+FUZZ_SECS ?= 60
+FUZZ_TARGETS ?= http dbfile dbstore backup
+build/fuzz: tests/fuzz.c tests/fuzz-cov.c $(SRCS)
+	@mkdir -p build
+	$(CC) $(SAN) -w -fsanitize-coverage=trace-pc -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -c -o build/fuzz.o tests/fuzz.c
+	$(CC) $(SAN) -c -o build/fuzz-cov.o tests/fuzz-cov.c
+	$(CC) $(SAN) -o $@ build/fuzz.o build/fuzz-cov.o
+fuzz: build/fuzz
+	@st=0; for t in $(FUZZ_TARGETS); do build/fuzz $$t $(FUZZ_SECS) build || st=1; done; exit $$st
+
+# Bounded memory-safety proofs of the shipped C with CBMC (apt-get install cbmc; docs/verify.md).  Each
+# harness in tests/verify/ includes src/pure.c unchanged.  CBMC_SOLVER=--z3 proves the same on Z3.
+verify:
+	@tests/verify/run.sh

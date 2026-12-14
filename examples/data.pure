@@ -1,0 +1,61 @@
+; Arrays and bytes: immutable blocks in a per-call arena.
+; (arr n i body) builds element i = body for i in [0, max(n,0)); (bytes n i body) keeps body's low byte.
+; (get a i d) / (bget s i d) read element i, or d when i is out of range; (len a) works on both.
+(def squares ((n int)) (arr int) (arr n i (* i i)))
+(def sum ((a (arr int))) (for i 0 (len a) s 0 (+ s (get a i 0))))
+(def cat ((a bytes) (b bytes)) bytes
+  (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+(def bytes-eq ((a bytes) (b bytes))
+  (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (bget a i 0) (bget b i 0)))))))
+(def upper ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 97) (<= c 122)) (- c 32) c))))
+(def count-byte ((s bytes) (c int)) (for i 0 (len s) n 0 (+ n (== (bget s i 0) c))))
+(def digits ((n int)) bytes ; decimal digits of n >= 0
+  (let k (for i 0 20 k 1 (if (>= n (for j 0 k p 1 (* p 10))) (+ k 1) k))
+    (bytes k i (+ 48 (% (/ n (for j 0 (- (- k 1) i) p 1 (* p 10))) 10)))))
+(def grid ((w int) (h int)) (arr (arr int)) (arr h y (arr w x (* x y))))
+(def grid-sum ((g (arr (arr int)))) (for y 0 (len g) s 0 (+ s (sum (get g y (arr 0 i 0))))))
+(def greet ((name bytes)) bytes (cat (cat "Hello, " name) "!"))
+
+(test squares-sum (== (sum (squares 10)) 285))
+(test negative-length (== (len (squares -5)) 0))
+(test get-out-of-range (and (== (get (squares 3) 3 -1) -1) (== (get (squares 3) -1 7) 7)))
+(test greet-world (bytes-eq (greet "Pure") "Hello, Pure!"))
+(test upper-ascii (bytes-eq (upper "abc-XYZ") "ABC-XYZ"))
+(test count (== (count-byte "mississippi" 115) 4))
+(test escapes (and (== (len "a\n\x00\"") 4) (== (bget "\xff" 0 0) 255)))
+(test byte-wrap (== (bget (bytes 1 i 300) 0 0) 44))
+(test digits-of (and (bytes-eq (digits 0) "0") (bytes-eq (digits 90210) "90210")))
+(test grid-total (== (grid-sum (grid 4 3)) 18))
+
+(prove len-squares (n) (== (len (squares n)) (max n 0)))
+(prove get-squares (n i) (or (or (>= i n) (< i 0)) (== (get (squares n) i 0) (* i i))))
+(prove upper-len ((s bytes)) (== (len (upper s)) (len s)))
+(prove cat-len ((a bytes) (b bytes)) (== (len (cat a b)) (+ (len a) (len b))))
+(prove cat-right ((a bytes) (b bytes) i) (or (< i 0) (== (bget (cat a b) (+ (len a) i) 0) (bget b i 0))))
+(prove upper-idempotent ((s bytes) i) (== (bget (upper (upper s)) i 0) (bget (upper s) i 0)))
+(prove wrong-upper-first ((s bytes)) (== (bget (upper s) 0 0) (bget s 0 0)))
+
+; Loops whose bound is a length: the first 8 iterations are exact, the rest is a free oracle value
+; bounded by the loop's inferred inductive invariants, so these are proofs for every length.
+(def sum-bytes ((s bytes)) (for i 0 (len s) t 0 (+ t (bget s i 0))))
+(prove sum-bytes-le-255-len ((s bytes)) (and (>= (sum-bytes s) 0) (<= (sum-bytes s) (* 255 (len s)))))
+(prove count-le-len ((s bytes) c) (and (>= (count-byte s c) 0) (<= (count-byte s c) (len s))))
+; These need the loop's invariants for the arguments the claim gives it (count-byte over upper s, bytes-eq of s
+; with itself): the callee is inlined and its invariants inferred in that context.  Every counterexample is
+; confirmed by running the compiled claim on it.
+(prove upper-has-no-lower-a ((s bytes)) (== (count-byte (upper s) 97) 0))
+(prove eq-refl ((s bytes)) (bytes-eq s s))
+(prove wrong-upper-identity ((s bytes)) (bytes-eq (upper s) s))
+(prove wrong-few-x ((s bytes)) (< (count-byte s 120) 3))
+(prove wrong-sum-nonneg ((a (arr int))) (>= (sum a) 0))
+
+; Arrays of blocks and records as claim parameters: a free array whose elements are made canonical where they are
+; read (src/smt.c, smt_canon_term), so a claim ranges over every list of strings or records.
+(rec data.item (name bytes) (qty int))
+(def data.blanks ((xs (arr bytes))) (for i 0 (len xs) c 0 (+ c (== (len (get xs i "")) 0))))
+(prove blanks-at-most-all ((xs (arr bytes))) (<= (data.blanks xs) (len xs)))
+(def data.rename ((xs (arr data.item)) i (n bytes)) (arr data.item) (set xs i (with data.item (get xs i (new data.item "" 0)) (name n))))
+(prove rename-keeps-qty ((xs (arr data.item)) i (n bytes) j)
+  (== (. data.item qty (get (data.rename xs i n) j (new data.item "" 0))) (. data.item qty (get xs j (new data.item "" 0)))))
+(prove wrong-items-unnamed ((xs (arr data.item))) (== (len (. data.item name (get xs 0 (new data.item "" 0)))) 0))

@@ -1,0 +1,179 @@
+{
+  "total_tables": 191,
+  "observe_overhead_s": 0.027,
+  "files": {
+    "./spec/requests/merged_gym_slugs_spec.rb": {
+      "examples": 4,
+      "sql_statements": 111,
+      "pg_read": [
+        "api_keys",
+        "climb_lists",
+        "climbs",
+        "gym_follows",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "api_keys",
+        "climb_lists",
+        "gym_admins",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "pg_touched": 12,
+      "sql_read": [
+        "api_keys",
+        "climb_lists",
+        "climbs",
+        "gym_follows",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "api_keys",
+        "climb_lists",
+        "gym_admins",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 8,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 14,
+          "idx_scan": 0,
+          "n_tup_ins": 14,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 24,
+          "idx_scan": 0,
+          "n_tup_ins": 7,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 9,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_grades": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "sends": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "api_keys": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_follows": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug serves the keeper from the internal API",
+      "tables_touched": 7,
+      "read": 7,
+      "written": 4,
+      "sql": 32
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug serves the keeper from the public API",
+      "tables_touched": 11,
+      "read": 11,
+      "written": 5,
+      "sql": 32
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug redirects gym admin pages to the keeper's, keeping the q",
+      "tables_touched": 7,
+      "read": 6,
+      "written": 5,
+      "sql": 26
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug opens a go link on the keeper",
+      "tables_touched": 6,
+      "read": 6,
+      "written": 4,
+      "sql": 21
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+spec/models/gym_chain_spec.rb spec/models/climb_report_spec.rb spec/models/gym_request_spec.rb spec/models/account_deletion_request_spec.rb spec/models/climb_beta_subscription_spec.rb spec/requests/health_spec.rb spec/requests/climb_page_wall_loading_spec.rb spec/requests/gym_admin_controller_spec.rb spec/requests/merged_gym_slugs_spec.rb spec/requests/merged_climbs_spec.rb

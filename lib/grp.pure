@@ -1,0 +1,21 @@
+; Pure standard library: the grouping primitives, written in Pure.
+;   grp.ints grp.bytes    ; group-ints group-bytes (lib/sort.pure's sort.group-ints and sort.group-bytes)
+; Natively those primitives are a hash table in C (src/db.c); in WebAssembly they are these definitions: `pure wasm`
+; loads this file when a module reaches one of them and compiles the primitive as a call here (src/wasm.c), as it does
+; with lib/fm.pure and lib/zl.pure.  Here grouping goes through the stable sort instead (O(n log n), no hashing): the
+; keys in order, runs of equal keys, each run's first index (the least, since the sort is stable), and the runs ranked
+; by that index are the ids.  The tests check both against sort.group-*-ref's definition by first appearance.
+(def grp.ids ((o (arr int)) (starts (arr int))) (arr int) ; o sorts the keys; starts[j]: sorted position j starts a run
+  (let n (len o) (let run (for j 0 n r (arr n t 0) (set r j (+ (get r (- j 1) -1) (get starts j 0)))) ; run of position j
+    (let m (+ (get run (- n 1) -1) 1) (let first (for j 0 n f (arr m t 0) (if (get starts j 0) (set f (get run j 0) (get o j 0)) f))
+      (let q (order-ints first) (let rank (for t 0 m a (arr m u 0) (set a (get q t 0) t))
+        (for j 0 n id (arr n t 0) (set id (get o j 0) (get rank (get run j 0) 0))))))))))
+(def grp.ints ((k (arr int))) (arr int)
+  (let o (order-ints k) (grp.ids o (arr (len o) j (bor (== j 0) (!= (get k (get o j 0) 0) (get k (get o (- j 1) 0) 0)))))))
+(def grp.bytes ((k (arr bytes))) (arr int)
+  (let o (order-bytes k) (grp.ids o (arr (len o) j (bor (== j 0) (- 1 (bytes-same (get k (get o j 0) "") (get k (get o (- j 1) 0) ""))))))))
+
+(def grp.same ((a (arr int)) (b (arr int))) (band (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (!= (get a i 0) (get b i 0)))))))
+(test grp-agrees (== 0 (for n 0 60 bad 0 (bor bad (let k (arr n i (- (% (* (+ i n) 2654435761) 7) 3))
+  (- 1 (band (grp.same (grp.ints k) (group-ints k))
+    (let kb (arr n i (if (< (get k i 0) 0) "" (if (== (get k i 0) 0) "a" (if (== (get k i 0) 1) "ab" "b")))) (grp.same (grp.bytes kb) (group-bytes kb))))))))))

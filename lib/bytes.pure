@@ -1,0 +1,188 @@
+; Pure standard library: bytes (byte strings).  Load it beside a program:
+;   pure test lib/bytes.pure my.pure
+; Every function is total: out-of-range indices are clamped, missing results are -1 or "".
+; Bytes are unsigned (0..255); comparisons are by unsigned byte value, then by length.
+
+(def bytes.eq ((a bytes) (b bytes))
+  (and (== (len a) (len b)) (== 0 (while i 0 (len a) d 0 (== d 0) (!= (bget a i 0) (bget b i 0))))))
+(def bytes.compare ((a bytes) (b bytes)) ; -1, 0 or 1, lexicographic
+  (let r (while i 0 (min (len a) (len b)) d 0 (== d 0) (- (bget a i 0) (bget b i 0)))
+    (if (!= r 0) (if (< r 0) -1 1) (if (< (len a) (len b)) -1 (if (> (len a) (len b)) 1 0)))))
+(def bytes.match-at ((s bytes) (p bytes) i) ; does p occur in s at index i?  (i <= len s - len p cannot overflow)
+  (and (and (>= i 0) (<= i (- (len s) (len p))))
+       (== 0 (while j 0 (len p) d 0 (== d 0) (!= (bget s (+ i j) 0) (bget p j 0))))))
+(def bytes.starts-with ((s bytes) (p bytes)) (bytes.match-at s p 0))
+(def bytes.ends-with ((s bytes) (p bytes)) (bytes.match-at s p (- (len s) (len p))))
+(def bytes.find ((s bytes) (p bytes)) ; first index of p in s, or -1; "" is found at 0
+  (if (== (len p) 0) 0 (let c (bget p 0 0) ; the first byte filters positions before the call
+    (while i 0 (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (== (bget s i 0) c) (if (bytes.match-at s p i) i -1) -1)))))
+(def bytes.contains ((s bytes) (p bytes)) (>= (bytes.find s p) 0))
+(def bytes.index-of-byte ((s bytes) c) (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i -1)))
+(def bytes.count-byte ((s bytes) c) (for i 0 (len s) n 0 (+ n (== (bget s i 0) c))))
+(def bytes.slice ((s bytes) from to) bytes ; bytes [from, to), both clamped to [0, len s]
+  (let lo (max 0 (min from (len s))) (let hi (max lo (min to (len s))) (bytes (- hi lo) i (bget s (+ lo i) 0)))))
+(def bytes.concat ((a bytes) (b bytes)) bytes
+  (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
+
+; Splitting on a separator byte c: fields are numbered from 0; "" has one (empty) field.
+(def bytes.split-count ((s bytes) c) (+ 1 (bytes.count-byte s c)))
+(def bytes.nth-byte-pos ((s bytes) c k) ; index of the k-th (from 1) occurrence of c, or len s if there are fewer
+  (let r (while i 0 (len s) n 0 (>= n 0) (if (== (bget s i 0) c) (if (== n (- k 1)) (- -1 i) (+ n 1)) n))
+    (if (< r 0) (- -1 r) (len s))))
+(def bytes.split-nth ((s bytes) c n) bytes ; field n, or "" if there is none
+  (if (< n 0) ""
+    (bytes.slice s (if (== n 0) 0 (+ 1 (bytes.nth-byte-pos s c n))) (bytes.nth-byte-pos s c (+ n 1)))))
+
+(def bytes.is-space (c) (bor (== c 32) (band (>= c 9) (<= c 13)))) ; space \t \n \v \f \r (bor/band: no branches in byte loops)
+(def bytes.trim ((s bytes)) bytes
+  (let lo (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i))
+    (let hi (while i 0 (len s) r 0 (== r 0) (if (bytes.is-space (bget s (- (- (len s) 1) i) 0)) 0 (- (len s) i)))
+      (bytes.slice s lo hi))))
+(def bytes.to-upper ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 97) (<= c 122)) (- c 32) c))))
+(def bytes.to-lower ((s bytes)) bytes
+  (bytes (len s) i (let c (bget s i 0) (if (and (>= c 65) (<= c 90)) (+ c 32) c))))
+
+; Decimal integers.  parse-int accepts [+-]?[0-9]+ and wraps like the hardware on overflow
+; (so "-9223372036854775808" parses exactly); anything else gives 0, so check with is-int.
+(def bytes.sign-len ((s bytes)) (let c (bget s 0 0) (or (== c 43) (== c 45))))
+(def bytes.is-int ((s bytes))
+  (let st (bytes.sign-len s)
+    (and (> (len s) st) (== 0 (while i st (len s) bad 0 (== bad 0) (let c (bget s i 0) (or (< c 48) (> c 57))))))))
+(def bytes.parse-int ((s bytes))
+  (if (bytes.is-int s)
+    (let ng (== (bget s 0 0) 45) (for i (bytes.sign-len s) (len s) v 0 (let d (- (bget s i 0) 48) (if ng (- (* v 10) d) (+ (* v 10) d)))))
+    0))
+(def bytes.pow10 (p) (for j 0 19 r 1 (if (< j p) (* r 10) r))) ; 10^p for p in [0, 18]
+; digits of n: 1 plus how many of 10, 100, ..., 10^18 |n| reaches, compared on -|n| (no overflow at MIN); branch-free
+(def bytes.int-digits (n) (let m (if (< n 0) n (neg n))
+  (+ 1 (+ (<= m -10) (+ (<= m -100) (+ (<= m -1000) (+ (<= m -10000) (+ (<= m -100000) (+ (<= m -1000000) (+ (<= m -10000000) (+ (<= m -100000000) (+ (<= m -1000000000) (+ (<= m -10000000000) (+ (<= m -100000000000) (+ (<= m -1000000000000) (+ (<= m -10000000000000) (+ (<= m -100000000000000) (+ (<= m -1000000000000000) (+ (<= m -10000000000000000) (+ (<= m -100000000000000000) (<= m -1000000000000000000)))))))))))))))))))))
+(def bytes.p10 (p) (if (< p 9) (if (< p 4) (if (< p 2) (if (< p 1) 1 10) (if (< p 3) 100 1000)) (if (< p 6) (if (< p 5) 10000 100000) (if (< p 7) 1000000 (if (< p 8) 10000000 100000000)))) (if (< p 14) (if (< p 11) (if (< p 10) 1000000000 10000000000) (if (< p 12) 100000000000 (if (< p 13) 1000000000000 10000000000000))) (if (< p 16) (if (< p 15) 100000000000000 1000000000000000) (if (< p 17) 10000000000000000 (if (< p 18) 100000000000000000 1000000000000000000)))))) ; 10^p for p in [0, 18] by a search tree of constants (no loop)
+(def bytes.format-int (n) bytes ; works on negative digits, so MIN needs no negation
+  (let ng (< n 0) (let k (+ (bytes.int-digits n) ng)
+    (bytes k i (if (and ng (== i 0)) 45
+      (let d (% (/ n (bytes.p10 (- (- k 1) i))) 10) (+ 48 (if (< d 0) (neg d) d))))))))
+
+; Linear building blocks.  There is no mutation, so an output whose byte k depends on a variable-width piece of
+; the input is built in two steps: an inclusive prefix sum of the pieces' widths (lg n passes of n, Hillis-Steele,
+; so O(n log n) with no array-building fold), then for each output byte a binary search for its piece (lg n steps).
+(def bytes.lg (n) (while p 0 63 k 0 (< (shl 1 k) n) (+ k 1))) ; ceil(log2 n), 0 for n <= 1 (stops at the answer)
+(rec bytes.out (b bytes) (o int)) ; output being filled and where its next byte goes: a loop's accumulator, owned so written in place
+(def bytes.scan-sum ((a (arr int))) (arr int) ; s[i] = a[0] + ... + a[i]
+  (let n (len a) (for p 0 (bytes.lg n) s a (let w (shl 1 p) (arr n i (+ (get s i 0) (if (>= i w) (get s (- i w) 0) 0)))))))
+(def bytes.scan-max ((a (arr int))) (arr int) ; s[i] = max(a[0], ..., a[i])
+  (let n (len a) (for p 0 (bytes.lg n) s a (let w (shl 1 p) (arr n i (if (>= i w) (max (get s i 0) (get s (- i w) 0)) (get s i 0)))))))
+(def bytes.locate ((pre (arr int)) steps k) ; for a nondecreasing pre: how many entries are <= k (the piece holding output byte k);
+  (for t 0 steps p 0 (let b (shl 1 (- (- steps 1) t))  ; steps = (bytes.lg (+ (len pre) 1))
+    (if (and (<= (+ p b) (len pre)) (<= (get pre (- (+ p b) 1) 0) k)) (+ p b) p))))
+(def bytes.positions ((f (arr int))) (arr int) ; the indices i with f[i] != 0, in order, in O(n + m lg n): counts per
+  ; 16-entry block, a prefix sum over the blocks only, then per result a search for its block and a scan inside it
+  (let n (len f) (let nb (shr (+ n 15) 4)
+    (let bp (bytes.scan-sum (arr nb b (for t (shl b 4) (min n (+ (shl b 4) 16)) c 0 (+ c (!= (get f t 0) 0)))))
+      (let st (bytes.lg (+ nb 1))
+        (arr (get bp (- nb 1) 0) j (let b (bytes.locate bp st j) (let lo (shl b 4)
+          (- -1 (while t lo (min n (+ lo 16)) r (- j (get bp (- b 1) 0)) (>= r 0)
+                  (if (!= (get f t 0) 0) (if (== r 0) (- -1 t) (- r 1)) r)))))))))))
+(def bytes.join ((parts (arr bytes))) bytes (flat (len parts) i (get parts i ""))) ; all parts in order, each copied once (flat)
+(def bytes.cat3 ((a bytes) (b bytes) (c bytes)) bytes
+  (let x (len a) (let y (+ x (len b))
+    (bytes (+ y (len c)) i (if (< i x) (bget a i 0) (if (< i y) (bget b (- i x) 0) (bget c (- i y) 0)))))))
+(def bytes.cat4 ((a bytes) (b bytes) (c bytes) (d bytes)) bytes
+  (let x (len a) (let y (+ x (len b)) (let z (+ y (len c))
+    (bytes (+ z (len d)) i (if (< i x) (bget a i 0) (if (< i y) (bget b (- i x) 0) (if (< i z) (bget c (- i y) 0) (bget d (- i z) 0)))))))))
+
+; Hex (lower case) and its inverse; unhex answers "" unless s is an even number of hex digits.
+(def bytes.hex-digit (v) (if (< v 10) (+ 48 v) (+ 87 v)))
+(def bytes.hex ((s bytes)) bytes (bytes (* 2 (len s)) i (bytes.hex-digit (band (shr (bget s (shr i 1) 0) (* 4 (- 1 (band i 1)))) 15))))
+(def bytes.hex-val (c) (if (and (>= c 48) (<= c 57)) (- c 48) (if (and (>= c 97) (<= c 102)) (- c 87) (if (and (>= c 65) (<= c 70)) (- c 55) -1))))
+(def bytes.is-hex ((s bytes)) (and (== (band (len s) 1) 0) (== 0 (while i 0 (len s) bad 0 (== bad 0) (< (bytes.hex-val (bget s i 0)) 0)))))
+(def bytes.unhex-raw ((s bytes)) bytes (bytes (shr (len s) 1) i (bor (shl (bytes.hex-val (bget s (* 2 i) 0)) 4) (bytes.hex-val (bget s (+ (* 2 i) 1) 0)))))
+(def bytes.unhex ((s bytes)) bytes (if (bytes.is-hex s) (bytes.unhex-raw s) ""))
+; Constant-time equality for secrets (MAC tags, tokens): no early exit, so the time depends only on the lengths.
+(def bytes.ct-eq ((a bytes) (b bytes)) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (bxor (bget a i 0) (bget b i 0)))))))
+
+; UTF-8 (RFC 3629: no overlongs, no surrogates, at most U+10FFFF).  State: -1 invalid, else 8 * (continuation
+; bytes still due) + the range class of the next one (0: 80-BF, 1: A0-BF, 2: 80-9F, 3: 90-BF, 4: 80-8F).
+(def bytes.utf8-step (st c)
+  (if (< st 0) -1
+    (if (== (shr st 3) 0)
+      (if (< c 128) 0 (if (and (>= c 194) (<= c 223)) 8 (if (== c 224) 17 (if (== c 237) 18 (if (and (>= c 225) (<= c 239)) 16
+        (if (== c 240) 27 (if (and (>= c 241) (<= c 243)) 24 (if (== c 244) 28 -1))))))))
+      (let k (band st 7) (let lo (if (== k 1) 160 (if (== k 3) 144 128)) (let hi (if (== k 2) 159 (if (== k 4) 143 191))
+        (if (and (>= c lo) (<= c hi)) (* 8 (- (shr st 3) 1)) -1)))))))
+(def bytes.utf8-ok ((s bytes)) (== 0 (while i 0 (len s) st 0 (>= st 0) (bytes.utf8-step st (bget s i 0)))))
+
+(test bytes-eq (and (and (bytes.eq "abc" "abc") (not (bytes.eq "abc" "abd"))) (and (not (bytes.eq "ab" "abc")) (bytes.eq "" ""))))
+(test bytes-compare (and (and (== (bytes.compare "abc" "abd") -1) (== (bytes.compare "b" "abc") 1))
+                   (and (and (== (bytes.compare "ab" "abc") -1) (== (bytes.compare "abc" "ab") 1))
+                        (and (== (bytes.compare "" "") 0) (== (bytes.compare "\xff" "\x01") 1)))))
+(test bytes-find (and (and (== (bytes.find "hello world" "o w") 4) (== (bytes.find "hello" "") 0))
+                (and (and (== (bytes.find "hello" "xyz") -1) (== (bytes.find "ab" "abc") -1))
+                     (and (== (bytes.find "aaab" "aab") 1) (== (bytes.find "abcabc" "c") 2)))))
+(test bytes-contains (and (bytes.contains "pure language" "lang") (not (bytes.contains "pure" "pures"))))
+(test bytes-starts-ends (and (and (bytes.starts-with "prefix-rest" "prefix") (not (bytes.starts-with "pre" "prefix")))
+                       (and (bytes.ends-with "file.pure" ".pure") (not (bytes.ends-with "file.pur" ".pure")))))
+(test bytes-index-count (and (and (== (bytes.index-of-byte "a,b,c" 44) 1) (== (bytes.index-of-byte "abc" 44) -1))
+                       (== (bytes.count-byte "mississippi" 115) 4)))
+(test bytes-slice (and (and (bytes.eq (bytes.slice "hello world" 6 11) "world") (bytes.eq (bytes.slice "hello" -5 2) "he"))
+                 (and (bytes.eq (bytes.slice "hello" 3 99) "lo") (bytes.eq (bytes.slice "hello" 4 2) ""))))
+(test bytes-concat (and (bytes.eq (bytes.concat "foo" "bar") "foobar") (bytes.eq (bytes.concat "" "x") "x")))
+(test bytes-split (and (and (== (bytes.split-count "a,bb,,c" 44) 4) (== (bytes.split-count "" 44) 1))
+                 (and (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 0) "a") (bytes.eq (bytes.split-nth "a,bb,,c" 44 1) "bb"))
+                      (and (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 2) "") (bytes.eq (bytes.split-nth "a,bb,,c" 44 3) "c"))
+                           (and (bytes.eq (bytes.split-nth "a,bb,,c" 44 4) "") (bytes.eq (bytes.split-nth "a,b" 44 -1) ""))))))
+(test bytes-trim (and (and (bytes.eq (bytes.trim "  hi there\n") "hi there") (bytes.eq (bytes.trim " \t\r\n ") ""))
+                (and (bytes.eq (bytes.trim "x") "x") (bytes.eq (bytes.trim "") ""))))
+(test bytes-case (and (bytes.eq (bytes.to-upper "Hello, World 9") "HELLO, WORLD 9") (bytes.eq (bytes.to-lower "Hello, World 9") "hello, world 9")))
+(test bytes-parse-int (and (and (and (== (bytes.parse-int "0") 0) (== (bytes.parse-int "12345") 12345))
+                          (and (== (bytes.parse-int "-42") -42) (== (bytes.parse-int "+7") 7)))
+                     (and (and (== (bytes.parse-int "9223372036854775807") 9223372036854775807) (== (bytes.parse-int "-9223372036854775808") (- -9223372036854775807 1)))
+                          (and (== (bytes.parse-int "12a") 0) (and (== (bytes.parse-int "-") 0) (== (bytes.parse-int "") 0))))))
+(test bytes-int-roundtrip-sweep (and (== 0 (for n -10000 10001 bad 0 (bor bad (!= (bytes.parse-int (bytes.format-int n)) n))))
+  (and (== (bytes.parse-int (bytes.format-int 9223372036854775807)) 9223372036854775807)
+       (== (bytes.parse-int (bytes.format-int (- -9223372036854775807 1))) (- -9223372036854775807 1)))))
+(test bytes-is-int (and (and (bytes.is-int "-0") (bytes.is-int "007")) (and (not (bytes.is-int " 1")) (not (bytes.is-int "+")))))
+(test bytes-format-int (and (and (and (bytes.eq (bytes.format-int 0) "0") (bytes.eq (bytes.format-int 7) "7"))
+                           (and (bytes.eq (bytes.format-int -305) "-305") (bytes.eq (bytes.format-int 1000000) "1000000")))
+                      (and (bytes.eq (bytes.format-int 9223372036854775807) "9223372036854775807")
+                           (bytes.eq (bytes.format-int (- -9223372036854775807 1)) "-9223372036854775808"))))
+
+(test bytes-positions (let f (arr 40 i (== (% (* i 7) 5) 1)) (let p (bytes.positions f)
+  (and (and (== (len p) 8) (== (len (bytes.positions (arr 0 i 1))) 0))
+       (== 0 (for j 0 (len p) bad 0 (+ bad (or (== (get f (get p j -1) 0) 0) (and (> j 0) (<= (get p j 0) (get p (- j 1) 0)))))))))))
+(test bytes-join (and (and (bytes.eq (bytes.join (arr 4 i (if (== i 0) "ab" (if (== i 1) "" (if (== i 2) "c" "def"))))) "abcdef")
+  (bytes.eq (bytes.join (arr 0 i "x")) "")) (and (bytes.eq (bytes.join (arr 1 i "solo")) "solo") (bytes.eq (bytes.join (arr 1000 i (if (== (% i 3) 0) "" "xy"))) (bytes 1332 i (if (band i 1) 121 120))))))
+(test bytes-scan (and (== (get (bytes.scan-sum (arr 100 i i)) 99 0) 4950) (and (== (get (bytes.scan-max (arr 9 i (% (* i 5) 7))) 8 0) 6) (== (get (bytes.scan-max (arr 9 i (% (* i 5) 7))) 1 0) 5))))
+(test bytes-cat3 (bytes.eq (bytes.cat3 "a" "" "bc") "abc"))
+(test bytes-hex (and (and (bytes.eq (bytes.hex "\x00\xffA") "00ff41") (bytes.eq (bytes.unhex "00fF41") "\x00\xffA")) (and (bytes.eq (bytes.unhex "0") "") (bytes.eq (bytes.unhex "zz") ""))))
+(test bytes-hex-all (let s (bytes 256 i i) (and (bytes.is-hex (bytes.hex s)) (bytes.eq (bytes.unhex (bytes.hex s)) s))))
+(test bytes-ct-eq (and (and (bytes.ct-eq "abc" "abc") (not (bytes.ct-eq "abc" "abd"))) (and (not (bytes.ct-eq "ab" "abc")) (bytes.ct-eq "" ""))))
+(test bytes-utf8 (and (and (and (bytes.utf8-ok "plain") (bytes.utf8-ok "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80")) (and (not (bytes.utf8-ok "\xc3")) (not (bytes.utf8-ok "\xc0\x80"))))
+  (and (and (not (bytes.utf8-ok "\xed\xa0\x80")) (not (bytes.utf8-ok "\xf4\x90\x80\x80"))) (and (not (bytes.utf8-ok "\xe0\x80\x80")) (not (bytes.utf8-ok "\xff"))))))
+
+; Proofs.  Plain names are proved for blocks of every length; bounded-* ones need induction over a
+; loop and are proved for every block of length <= 8 (see docs/design.md, loop abstraction).
+(prove bytes-slice-len ((s bytes) a b) (== (len (bytes.slice s a b)) (max 0 (- (max 0 (min b (len s))) (max 0 (min a (len s)))))))
+(prove bytes-slice-get ((s bytes) a b i) (or (or (< i 0) (>= i (len (bytes.slice s a b))))
+  (== (bget (bytes.slice s a b) i 0) (bget s (+ (max 0 (min a (len s))) i) 0))))
+(prove bytes-concat-len ((a bytes) (b bytes)) (== (len (bytes.concat a b)) (+ (len a) (len b))))
+(prove bytes-concat-left ((a bytes) (b bytes) i) (or (>= i (len a)) (== (bget (bytes.concat a b) i 0) (bget a i 0))))
+(prove bytes-concat-right ((a bytes) (b bytes) i) (or (< i 0) (== (bget (bytes.concat a b) (+ (len a) i) 0) (bget b i 0))))
+(prove bytes-upper-len ((s bytes)) (== (len (bytes.to-upper s)) (len s)))
+(prove bytes-upper-lower ((s bytes) i) (== (bget (bytes.to-upper (bytes.to-lower s)) i 0) (bget (bytes.to-upper s) i 0)))
+(prove bytes-eq-refl ((s bytes)) (bytes.eq s s))
+(prove bytes-compare-eq ((a bytes) (b bytes)) (== (== (bytes.compare a b) 0) (bytes.eq a b)))
+(prove bytes-compare-antisym ((a bytes) (b bytes)) (== (bytes.compare a b) (neg (bytes.compare b a))))
+(prove bytes-starts-concat ((p bytes) (t bytes)) (bytes.starts-with (bytes.concat p t) p))
+(prove bytes-find-matches ((s bytes) (p bytes)) (let r (bytes.find s p) (or (== r -1) (bytes.match-at s p r))))
+(prove bytes-trim-shorter ((s bytes)) (<= (len (bytes.trim s)) (len s)))
+(prove bytes-split-count-pos ((s bytes) c) (>= (bytes.split-count s c) 1))
+(prove bytes-format-small-len (n) (or (or (< n 0) (> n 9999)) (<= (len (bytes.format-int n)) 4)))
+; parse/format round trip: proved for 0..99 (about 6 s in Z3: wider ranges time out), and checked on
+; every n in [-10000, 10000] plus the extremes by the test int-roundtrip-sweep.
+(prove bytes-int-roundtrip-0-99 (n) (or (or (< n 0) (> n 99)) (== (bytes.parse-int (bytes.format-int n)) n)))
+(prove bytes-hex-len ((s bytes)) (== (len (bytes.hex s)) (* 2 (len s))))
+(prove bytes-hex-digits ((s bytes) i) (or (or (< i 0) (>= i (len (bytes.hex s)))) (>= (bytes.hex-val (bget (bytes.hex s) i 0)) 0)))
+(prove bytes-hex-roundtrip ((s bytes) i) (and (== (len (bytes.unhex-raw (bytes.hex s))) (len s)) (== (bget (bytes.unhex-raw (bytes.hex s)) i 0) (bget s i 0))))
+(prove bounded-bytes-ct-eq-sound ((a bytes) (b bytes) i) (or (not (bytes.ct-eq a b)) (== (bget a i 0) (bget b i 0))))
+(prove wrong-bytes-trim-idempotent-len ((s bytes)) (< (len (bytes.trim s)) (len s)))

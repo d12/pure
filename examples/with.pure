@@ -1,0 +1,20 @@
+; load: lib/bytes.pure
+; (with R e (field v)...): the record e with the fields named replaced, the others copied.  It desugars at load to
+; (let t e (new R ... (. R f t) ...)), so it is an ordinary `new` to the type check, code generator and prover; like
+; (zero R) it reads R's field list, and an edit that changes R re-checks every body using it.  Wide records (a
+; table row of 60 columns, a JSON shape of 50 fields) are built as (with R (R.default) (f v)...) and updated one
+; field at a time without naming the rest.
+(rec account (id int) (name bytes) (email bytes) (admin int) (theme bytes) (logins int))
+(def blank () account (with account (zero account) (theme "classic")))
+(def promote ((a account)) account (with account a (admin 1)))
+(def seen ((a account)) account (with account a (logins (+ (. account logins a) 1))))
+(def renamed ((a account) (n bytes)) account (with account a (name n) (email (bytes.concat n "@example.com"))))
+
+(test with-keeps-others (let a (promote (renamed (blank) "ada"))
+  (and (and (. account admin a) (bytes.eq (. account theme a) "classic")) (and (bytes.eq (. account email a) "ada@example.com") (== (. account logins a) 0)))))
+(test with-reads-the-old-value (== (. account logins (seen (seen (blank)))) 2))
+; every field not named is the old value, for every record
+(prove with-only-admin ((a account)) (let b (promote a)
+  (and (and (== (. account id b) (. account id a)) (bytes-same (. account name b) (. account name a)))
+    (and (and (bytes-same (. account email b) (. account email a)) (bytes-same (. account theme b) (. account theme a))) (== (. account logins b) (. account logins a))))))
+(prove wrong-with-keeps-admin ((a account)) (== (. account admin (promote a)) (. account admin a)))

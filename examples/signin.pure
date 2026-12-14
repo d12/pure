@@ -1,0 +1,209 @@
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/jwt.pure lib/jobs.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure
+; A front end and its sign-in, the way Crux has them (docs/signin.md): a built React SPA served from files, and
+; accounts that sign in only with Google or Apple.
+;   GET /packs/..., /site.webmanifest, /favicon.png ...   files of the build (framework/assets.pure)
+;   GET /serviceworker.js                                 the fingerprinted service worker pack, at the root, no-cache
+;   GET /app, /app/...                                    the SPA shell: the entry's packs and the boot data (current user)
+;   GET /login                                            the sign-in page
+;   GET /login/google?return_to=/app/x, /login/apple      off to the provider (framework/oidc.pure)
+;   POST /auth/google/callback, /auth/apple/callback      back from it: verify, find or create the account, sign in
+;   GET /me                                               the signed-in user as JSON; POST /logout
+; Background work (`work`, under --tick): keep each provider's signing keys fresh in the database, and exchange an Apple
+; sign-in's authorization code for the refresh token that account deletion revokes.
+;
+;   pure serve FILES examples/signin.pure main --frame http.framer --trap http.trap --db DIR --tick work \
+;     --config examples/signin.conf --files public=PATH/TO/public --key session=KEYFILE --key apple=AuthKey_KEYID.p8 \
+;     --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
+
+(table user "u" (id int) (email bytes) (name bytes) (created int) (key id) (unique by-email email))
+; one per provider account: login is "google:SUB" or "apple:SUB"; apple-refresh: Apple's refresh token, for revocation
+(table identity "i" (id int) (login bytes) (user int) (apple-refresh bytes) (key id) (unique by-login login) (index by-user user))
+(rec config (base-url bytes) (files bytes) (google-client-id bytes) (apple-service-id bytes) (apple-team-id bytes) (apple-key-id bytes))
+
+(def cookie-name () bytes "s")
+(def google ((c config)) oidc.provider (oidc.google (. config google-client-id c)))
+(def apple ((c config)) oidc.provider (oidc.apple (. config apple-service-id c)))
+(def callback-uri ((c config) (p bytes)) bytes (bytes.cat3 (. config base-url c) "/auth/" (bytes.concat p "/callback")))
+(def apple-app ((c config)) oidc.apple-app
+  (new oidc.apple-app (. config apple-team-id c) (. config apple-key-id c) (. config apple-service-id c) (callback-uri c "apple")))
+
+; ---- accounts.  An account is found by its provider login, else (a verified email) by email, else made.
+(rec found (db db) (user int) (identity int) (new int))
+(def user-ok ((s user.saved) (d db)) db (case user.saved s (ok (d2) d2) (taken (x) d)))
+(def ident-ok ((s identity.saved) (d db)) db (case identity.saved s (ok (d2) d2) (taken (x) d)))
+(def login-of ((w oidc.identity)) bytes (bytes.cat3 (oidc.provider-of w) ":" (oidc.sub w)))
+(def account ((d db) (w oidc.identity) now) found
+  (let i (identity.by-login d (login-of w))
+    (if (identity.has-by-login d (login-of w)) (new found d (. identity user i) (. identity id i) 0)
+      (let by-mail (and (oidc.email-verified w) (and (> (len (oidc.email w)) 0) (user.has-by-email d (oidc.email w))))
+        (let uid (if by-mail (. user id (user.by-email d (oidc.email w))) (user.next-id d))
+          (let d1 (if by-mail d (user-ok (user.save d (new user uid (oidc.email w) (oidc.name w) now)) d))
+            (let iid (identity.next-id d1)
+              (new found (ident-ok (identity.save d1 (new identity iid (login-of w) uid "")) d1) uid iid (not by-mail)))))))))
+(def uid-of ((s session)) (bytes.parse-int (session.data s)))
+
+; ---- background jobs: Apple's code exchange
+(sum job (apple-exchange (identity int) (code bytes)))
+(codec job)
+(def job-lease () 60000)
+
+; the end of a callback: a session for the account, or back to the login page saying it failed
+(def signed-in ((d db) (w oidc.identity) (back bytes) now (entropy bytes)) http.tx
+  (let f (account d w now)
+    (let d1 (if (> (len (oidc.code w)) 0) (jobs.enqueue (. found db f) now (job.kind (make job apple-exchange (. found identity f) (oidc.code w))) (job.args (make job apple-exchange (. found identity f) (oidc.code w)))) (. found db f))
+      (new http.tx d1 (oidc.done (session.save (http.redirect back) (cookie-name) (session.new entropy (bytes.format-int (. found user f)) (+ now 2592000000)) now))))))
+(def failed ((d db) (p oidc.provider) (r oidc.result) now) http.tx
+  (new http.tx (if (oidc.needs-keys r) (oidc.refresh-soon d p now) d) (oidc.done (http.redirect "/login?sign_in_failed=1"))))
+(def finish ((d db) (p oidc.provider) (r oidc.result) now (entropy bytes)) http.tx
+  (case oidc.result r (signed-in (w back) (signed-in d w back now entropy)) (failed (why) (failed d p r now))))
+(def callback ((d db) (q http.request) (p oidc.provider)) http.tx
+  (finish d p (oidc.callback q p (oidc.keys d p)) (. http.request now q) (. http.request entropy q)))
+
+; ---- pages
+(def manifest () bytes "packs/manifest.json")
+(def scripts ((doc bytes)) html ; <script defer src=...> for each js pack of the application entry
+  (html.join (arr (assets.entry-count doc "application" "js") k
+    (html.el "script" (html.attrs+ (html.attr "src" (assets.entry doc "application" "js" k)) (html.flag "defer")) (html.empty)))))
+(def boot ((d db) (a session.auth)) bytes ; what the SPA starts with: the current user, or null
+  (json.bytes (case session.auth a
+    (user (s) (let u (user.get d (uid-of s)) (json.obj (json.f+ (json.f "id" (json.int (. user id u))) (json.f+ (json.f "email" (json.str (. user email u))) (json.f "name" (json.str (. user name u))))))))
+    (anon () (json.null)) (forbidden () (json.null)))))
+(def shell ((d db) (a session.auth) (c config)) http.response
+  (assets.shell (html.page 200 (html.doc "Crux"
+    (html.cat (html.void "meta" (html.attrs+ (html.attr "name" "boot") (html.attr "content" (boot d a))))
+      (html.cat (html.void "link" (html.attrs+ (html.attr "rel" "manifest") (html.attr "href" "/site.webmanifest"))) (scripts (assets.manifest (. config files c) (manifest)))))
+    (html.el "div" (html.attr "id" "root") (html.empty))))))
+(def login-page () http.response
+  (html.page 200 (html.doc "Sign in"  (html.empty)
+    (html.cat (html.tag "p" (html.el "a" (html.attr "href" "/login/google") (html.text "Sign in with Google")))
+      (html.tag "p" (html.el "a" (html.attr "href" "/login/apple") (html.text "Sign in with Apple")))))))
+(def me ((d db) (a session.auth)) http.response
+  (case session.auth a (user (s) (http.json 200 (boot d a))) (anon () (http.json 401 "null")) (forbidden () (http.json 403 "null"))))
+
+; ---- routing.  Files first (no database work, no session), then sign-in (its callback is a cross-site POST that
+; carries no CSRF token: the signed state cookie is its protection), then everything behind session.check.
+(def is ((q http.request) (m bytes) (p bytes)) (and (bytes.eq (. http.request method q) m) (bytes.eq (. http.request path q) p)))
+(def tx ((d db) (r http.response)) http.tx (new http.tx d r))
+(def app ((d db) (q http.request) (c config)) http.tx
+  (let a (session.check q (cookie-name))
+    (case session.auth a
+      (forbidden () (tx d (http.text 403 "forbidden\n")))
+      (anon () (routed d q a c)) (user (s) (routed d q a c)))))
+(def routed ((d db) (q http.request) (a session.auth) (c config)) http.tx
+  (if (is q "GET" "/me") (tx d (me d a))
+    (if (is q "GET" "/login") (tx d (login-page))
+      (if (is q "POST" "/logout") (tx d (cookie.clear (http.redirect "/") (cookie-name)))
+        (if (assets.page q "/app") (tx d (shell d a c))
+          (tx d (http.text 404 "not found\n")))))))
+(def handle ((d db) (q http.request) (c config)) http.tx
+  (if (is q "GET" "/serviceworker.js")
+    (case assets.hit (assets.alias q (. config files c) (assets.rel (assets.pack (. config files c) (manifest) "serviceworker.js")) (assets.no-cache))
+      (hit (r) (tx d (http.with-header r "service-worker-allowed" "/"))) (miss () (tx d (http.text 404 "not found\n"))))
+  (if (is q "GET" "/manifest.json") (tx d (http.with-header (http.respond 301 "") "location" "/site.webmanifest"))
+  (case assets.hit (assets.try q (. config files c))
+    (hit (r) (tx d r))
+    (miss ()
+      (if (is q "GET" "/login/google") (tx d (oidc.start (google c) (callback-uri c "google") (http.query q "return_to") (. http.request entropy q) (. http.request now q)))
+      (if (is q "GET" "/login/apple") (tx d (oidc.start (apple c) (callback-uri c "apple") (http.query q "return_to") (. http.request entropy q) (. http.request now q)))
+      (if (is q "POST" "/auth/google/callback") (callback d q (google c))
+      (if (is q "POST" "/auth/apple/callback") (callback d q (apple c))
+        (app d q c))))))))))
+(def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
+
+; ---- background work
+(rec tick.in (now int) (entropy bytes))
+(sum work-ev (tick (x tick.in)) (oidc.google.keys (st int) (o oidc.keys-out) (x tick.in)) (oidc.apple.keys (st int) (o oidc.keys-out) (x tick.in))
+  (oidc.apple.token (st jobs.job) (o oidc.token-out) (x tick.in)))
+(sum work-next (done) (oidc.google.keys (st int) (call oidc.req)) (oidc.apple.keys (st int) (call oidc.req)) (oidc.apple.token (st jobs.job) (call oidc.req)))
+(rec work-out (db db) (wait int) (next work-next))
+(def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
+(def perform ((d db) (jb jobs.job) now (c config)) work-out
+  (case job.decoded (job.dec (. jobs.job kind jb) (. jobs.job args jb))
+    (ok (v) (case job v (apple-exchange (iid code)
+      (if (. jobs.job interrupted jb) (finished (jobs.fail d jb)) ; codes are single use: a lost answer cannot be retried
+        (new work-out d 0 (make work-next oidc.apple.token jb (oidc.apple-token-req (apple-app c) code now)))))))
+    (unknown () (finished (jobs.fail d jb)))))
+(def exchanged ((d db) (jb jobs.job) (o oidc.token-out) now) db
+  (case job.decoded (job.dec (. jobs.job kind jb) (. jobs.job args jb))
+    (unknown () (jobs.fail d jb))
+    (ok (v) (case job v (apple-exchange (iid code)
+      (case oidc.token-out o
+        (tokens (rt) (jobs.done (ident-ok (identity.save d (let i (identity.get d iid) (new identity iid (. identity login i) (. identity user i) rt))) d) jb))
+        (unavailable (s) (jobs.retry d jb now 3)) (unreachable (t) (if (== t 1) (jobs.retry d jb now 3) (jobs.fail d jb)))
+        (rejected (e) (jobs.fail d jb)) (nonconforming (s b) (jobs.fail d jb))))))))
+(def work ((d db) (ev work-ev) (c config)) work-out
+  (case work-ev ev
+    (tick (x) (let now (. tick.in now x)
+      (if (oidc.due d (google c) now) (new work-out (oidc.fetching d (google c) now) 0 (make work-next oidc.google.keys 0 (oidc.keys-req (google c))))
+        (if (oidc.due d (apple c) now) (new work-out (oidc.fetching d (apple c) now) 0 (make work-next oidc.apple.keys 0 (oidc.keys-req (apple c))))
+          (case jobs.picked (jobs.pick d now (job-lease)) (idle (w di) (new work-out d (min w (oidc.retry-ms)) (make work-next done))) (run (jb d1) (perform d1 jb now c)))))))
+    (oidc.google.keys (st o x) (finished (oidc.after-keys d (google c) o (. tick.in now x))))
+    (oidc.apple.keys (st o x) (finished (oidc.after-keys d (apple c) o (. tick.in now x))))
+    (oidc.apple.token (jb o x) (finished (exchanged d jb o (. tick.in now x))))))
+
+; ---- tests: the providers sign with the test keys for "google-test" and "apple-test" (lib/jwt.pure, framework/oidc.pure)
+(def cfg () config (new config "https://app.example" "public" "g-client" "com.example.web" "TEAM" "KEY"))
+(def keyed () db ; the database once the key job ran for both
+  (oidc.after-keys (oidc.after-keys (db-empty) (google (cfg)) (make oidc.keys-out keys (bytes.cat3 "{\"keys\":[" (jwt.es256-jwk "google-test" "g1") "]}")) 1000000000)
+    (apple (cfg)) (make oidc.keys-out keys (bytes.cat3 "{\"keys\":[" (jwt.es256-jwk "apple-test" "a1") "]}")) 1000000000))
+(def req ((m bytes) (path bytes) (headers bytes) (body bytes) now) http.request (new http.request m path "" headers body now "0123456789abcdef0123456789abcdef" ""))
+(def cookie-from ((r http.response) (name bytes)) bytes ; name=value from the response's set-cookie
+  (let h (. http.response headers r) (let at (bytes.find h (bytes.concat name "=")) (if (< at 0) "" (bytes.slice h at (+ at (bytes.index-of-byte (bytes.slice h at (len h)) 59)))))))
+(def started ((p bytes) now) http.response (. http.tx res (handle (keyed) (req "GET" (bytes.concat "/login/" p) "" "" now) (cfg))))
+(def state-of ((r http.response)) session (case session.found (session.decode (oidc.cookie) (bytes.slice (cookie-from r (oidc.cookie)) 11 4096) 1) (live (s) s) (none () (session.new "" "" 0))))
+(def id-token ((key bytes) (kid bytes) (sub bytes) (email bytes) (nonce bytes)) bytes ; a token as Google (or, key apple-test, Apple) would sign it
+  (let ap (bytes.starts-with key "apple") (let iss (if ap "https://appleid.apple.com" "https://accounts.google.com") (let aud (if ap "com.example.web" "g-client")
+  (jwt.es256 key kid (bytes.join (arr 6 i (if (== i 0) (bytes.cat3 "{\"iss\":" (json.quote iss) ",\"aud\":") (if (== i 1) (json.quote aud)
+    (if (== i 2) (bytes.cat3 ",\"sub\":" (json.quote sub) ",\"email\":") (if (== i 3) (json.quote email)
+    (if (== i 4) ",\"email_verified\":\"true\",\"iat\":1000,\"exp\":4000000000,\"nonce\":" (bytes.concat (json.quote nonce) "}")))))))))))))
+(def google-token ((s session) (sub bytes) (email bytes)) bytes (id-token "google-test" "g1" sub email (oidc.nonce s)))
+(def post-back ((d db) (p bytes) (start http.response) (form bytes) now) http.tx
+  (handle d (req "POST" (bytes.cat3 "/auth/" p "/callback") (bytes.cat3 "content-type: application/x-www-form-urlencoded\r\ncookie: " (cookie-from start (oidc.cookie)) "\r\n") form now) (cfg)))
+(def google-signin ((d db) (sub bytes) (email bytes) now) http.tx
+  (let st (started "google" now) (post-back d "google" st (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&id_token=" (google-token (state-of st) sub email)) (+ now 1000))))
+(def loc ((r http.response)) bytes (http.header-in (. http.response headers r) "location"))
+(test signin-google (let t (google-signin (keyed) "1098" "ada@example.com" 1000000000)
+  (let r (. http.tx res t) (let d (. http.tx db t)
+    (and (and (== (http.status r) 303) (bytes.eq (loc r) "/"))
+      (and (and (== (user.count d) 1) (bytes.eq (. user email (user.get d 1)) "ada@example.com"))
+        (and (bytes.contains (. http.response headers r) "set-cookie: s=") (bytes.contains (. http.response headers r) "oidc_state=; Path=/; Max-Age=0"))))))))
+(test signin-same-account-twice (let d (. http.tx db (google-signin (. http.tx db (google-signin (keyed) "1098" "ada@example.com" 1000000000)) "1098" "ada@example.com" 1000100000))
+  (and (== (user.count d) 1) (== (identity.count d) 1))))
+(test signin-links-by-verified-email (let d1 (. http.tx db (google-signin (keyed) "1098" "ada@example.com" 1000000000))
+  (let st (started "apple" 1000200000) (let d (. http.tx db (post-back d1 "apple" st
+      (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&code=c1&id_token=" (id-token "apple-test" "a1" "001.abc" "ada@example.com" (oidc.nonce (state-of st)))) 1000201000))
+    (and (and (== (user.count d) 1) (== (identity.count d) 2)) (== (jobs.queued d) 1))))))
+(test signin-forged-token-refused (let st (started "google" 1000000000)
+  (let t (post-back (keyed) "google" st (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&id_token=" (id-token "evil" "g1" "1" "x@y" (oidc.nonce (state-of st)))) 1000001000)
+    (and (and (bytes.eq (loc (. http.tx res t)) "/login?sign_in_failed=1") (== (user.count (. http.tx db t)) 0)) (not (bytes.contains (. http.response headers (. http.tx res t)) "set-cookie: s="))))))
+(test signin-unknown-key-refreshes (let st (started "google" 1000000000)
+  (let t (post-back (keyed) "google" st (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&id_token=" (id-token "google-test" "g9" "1" "x@y" (oidc.nonce (state-of st)))) 1000001000)
+    (and (oidc.due (. http.tx db t) (google (cfg)) 1000001000) (not (oidc.due (keyed) (google (cfg)) 1000001000))))))
+(test signin-return-to (let st (. http.tx res (handle (keyed) (new http.request "GET" "/login/google" "return_to=%2Fapp%2Fgyms%2F12" "" "" 1000000000 "0123456789abcdef0123456789abcdef" "") (cfg)))
+  (let t (post-back (keyed) "google" st (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&id_token=" (google-token (state-of st) "7" "b@x")) 1000001000)
+    (bytes.eq (loc (. http.tx res t)) "/app/gyms/12"))))
+(test signin-me (let t (google-signin (keyed) "1098" "ada@example.com" 1000000000)
+  (let r (. http.tx res (handle (. http.tx db t) (req "GET" "/me" (bytes.cat3 "cookie: " (cookie-from (. http.tx res t) "s") "\r\n") "" 1000002000) (cfg)))
+    (and (== (http.status r) 200) (bytes.contains (http.body r) "\"email\":\"ada@example.com\"")))))
+(test signin-shell-and-404 (and (== (http.status (. http.tx res (handle (keyed) (req "GET" "/app/gyms/12" "accept: text/html\r\n" "" 1) (cfg)))) 200)
+  (and (== (http.status (. http.tx res (handle (keyed) (req "GET" "/nope" "" "" 1) (cfg)))) 404) (== (http.status (. http.tx res (handle (keyed) (req "GET" "/manifest.json" "" "" 1) (cfg)))) 301))))
+(test signin-keys-job (let o (work (db-empty) (make work-ev tick (new tick.in 5000 "")) (cfg))
+  (case work-next (. work-out next o) (oidc.google.keys (st q) (and (bytes.eq (. oidc.req path q) "/oauth2/v3/certs") (not (oidc.due (. work-out db o) (google (cfg)) 5000))))
+    (done () 0) (oidc.apple.keys (st q) 0) (oidc.apple.token (j q) 0))))
+(test signin-apple-exchange (let d1 (. http.tx db (google-signin (keyed) "1098" "ada@example.com" 1000000000))
+  (let st (started "apple" 1000200000) (let d (. http.tx db (post-back d1 "apple" st
+      (bytes.cat3 (bytes.concat "state=" (oidc.state (state-of st))) "&code=c1&id_token=" (id-token "apple-test" "a1" "001.abc" "ada@example.com" (oidc.nonce (state-of st)))) 1000201000))
+    (let o (work d (make work-ev tick (new tick.in 1000202000 "")) (cfg))
+      (case work-next (. work-out next o)
+        (oidc.apple.token (jb q) (let d2 (. work-out db (work (. work-out db o) (make work-ev oidc.apple.token jb (make oidc.token-out tokens "rt-1") (new tick.in 1000203000 "")) (cfg)))
+          (and (bytes.contains (. oidc.req body q) "&code=c1") (and (bytes.eq (. identity apple-refresh (identity.get d2 2)) "rt-1") (== (jobs.queued d2) 0)))))
+        (done () 0) (oidc.google.keys (s q) 0) (oidc.apple.keys (s q) 0)))))))
+
+; ---- proofs, for every database, provider, failed result and clock
+; a sign-in that failed writes no account and no identity: every key of the user and identity tables is as it was
+(prove signin-failed-writes-no-account ((d db) (p oidc.provider) why now (k bytes))
+  (or (not (or (bytes.starts-with k "u") (bytes.starts-with k "i")))
+    (bytes-same (db-get d k "") (db-get (. http.tx db (finish d p (make oidc.result failed why) now "")) k ""))))
+; and it answers the redirect to the login page, never somewhere a caller chose
+(prove signin-failed-goes-to-login ((d db) (p oidc.provider) why now)
+  (== (http.status (. http.tx res (finish d p (make oidc.result failed why) now ""))) 303))

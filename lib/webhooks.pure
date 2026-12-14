@@ -1,0 +1,97 @@
+; load: lib/bytes.pure lib/codec.pure lib/jobs.pure
+; Signed webhooks to URLs that users register: delivery through a public endpoint, HMAC signatures, retries as jobs.
+; Load with lib/bytes.pure lib/codec.pure lib/jobs.pure.  docs/effects.md, "Calls to addresses from data".
+;
+; The URL is data, so the contract goes through `pure serve ... --endpoint webhooks=public`: the runtime refuses an origin
+; that is malformed or whose host resolves to a private, loopback, link-local or reserved address (transport 4, nothing
+; sent), connects to the address it checked, and pools connections per host.  Redirects are never followed.
+;
+; Signature: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">` keyed with the registration's secret, the scheme
+; Crux and Stripe use, so receivers verify with one line and refuse old timestamps against replays.  The secret is the
+; receiver's as much as ours (they hold a copy), so it is a value: store it with the registration, show it to its owner.
+;
+; An app with its own header names declares its own request record and reuses the outcome and mold:
+;   (rec hook.req (origin bytes) (method bytes) (path bytes) (body bytes) (content-type bytes) (user-agent bytes)
+;     (x-crux-delivery-id bytes) (x-crux-signature bytes) (timeout-ms int))
+;   (contract hook.post hook.req webhooks.out webhooks.mold)
+
+(rec webhooks.req (origin bytes) (method bytes) (path bytes) (body bytes) (content-type bytes) (user-agent bytes)
+  (webhook-id bytes) (webhook-signature bytes) (timeout-ms int))
+(rec webhooks.raw (transport int) (status int))
+; delivered: any 2xx.  failed: the receiver answered otherwise (retry).  refused: the URL may not be called (permanent).
+; unreachable: no answer; transport 1 nothing sent, 2 timed out after sending, 3 broken.
+(sum webhooks.out (delivered (status int)) (failed (status int)) (refused) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def webhooks.mold ((r webhooks.raw)) webhooks.out
+  (let t (. webhooks.raw transport r) (let s (. webhooks.raw status r)
+    (if (== t 4) (make webhooks.out refused) (if (!= t 0) (make webhooks.out unreachable t)
+      (if (or (< s 100) (> s 599)) (make webhooks.out nonconforming s "")
+        (if (and (>= s 200) (<= s 299)) (make webhooks.out delivered s) (make webhooks.out failed s))))))))
+(contract webhooks.post webhooks.req webhooks.out webhooks.mold)
+
+(def webhooks.signature ((secret bytes) now-ms (body bytes)) bytes
+  (let t (bytes.format-int (/ now-ms 1000)) (bytes.cat3 "t=" t (bytes.concat ",v1=" (bytes.hex (hmac-sha256 secret (bytes.cat3 t "." body)))))))
+; a fresh secret, from 32 bytes of entropy: "whsec_" and 64 hex digits, as Crux makes them
+(def webhooks.new-secret ((entropy bytes)) bytes (bytes.concat "whsec_" (bytes.hex (hmac-sha256 entropy "webhook secret"))))
+(def webhooks.url-ok ((u bytes)) ; worth storing: http(s), a host, no spaces (the runtime still decides at call time)
+  (and (or (bytes.starts-with u "https://") (bytes.starts-with u "http://")) (and (> (len (codec.origin u)) 8) (< (bytes.find u " ") 0))))
+(def webhooks.req-of ((url bytes) (secret bytes) (id bytes) (body bytes) now) webhooks.req
+  (new webhooks.req (codec.origin url) "POST" (codec.path url) body "application/json" "Pure-Webhooks" id (webhooks.signature secret now body) 5000))
+
+; ---- delivery as a job: record the outcome of one attempt.  At least once: a receiver that timed out may have
+; processed it, so receivers deduplicate by the delivery id, as with every webhook sender.
+(def webhooks.max-attempts () 4) ; the first try and three retries
+(def webhooks.after ((d db) (j jobs.job) (o webhooks.out) now) db
+  (case webhooks.out o
+    (delivered (s) (jobs.done d j))
+    (refused () (jobs.fail d j))
+    (nonconforming (s b) (jobs.retry d j now (webhooks.max-attempts)))
+    (failed (s) (jobs.retry d j now (webhooks.max-attempts)))
+    (unreachable (t) (jobs.retry d j now (webhooks.max-attempts)))))
+; what to show the registration's owner: never the response body, only a status or a reason
+(def webhooks.status ((o webhooks.out)) bytes
+  (case webhooks.out o (delivered (s) "delivered") (refused () "Refused: the URL's host is private, reserved or not valid")
+    (failed (s) (bytes.concat "HTTP " (bytes.format-int s))) (nonconforming (s b) (bytes.concat "HTTP " (bytes.format-int s)))
+    (unreachable (t) (if (== t 2) "Timed out" "Connection failed"))))
+
+; ---- tests
+(test webhooks-signature ; t=1700000000, v1 = HMAC-SHA256("whsec_test", "1700000000.{}"), checked with Python's hmac
+  (bytes.eq (webhooks.signature "whsec_test" 1700000000123 "{}") "t=1700000000,v1=35495024f4ef3f94e5a93e22221544c4b75e9a42300cd965ab81cb85cd994e91"))
+(test webhooks-hmac-rfc4231-2 (bytes.eq (bytes.hex (hmac-sha256 "Jefe" "what do ya want for nothing?")) "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+(test webhooks-secret (let s (webhooks.new-secret (bytes 32 i i)) (and (== (len s) 70) (bytes.starts-with s "whsec_"))))
+(test webhooks-url-ok (and (and (webhooks.url-ok "https://example.com/hook") (webhooks.url-ok "http://a.b")) (and (not (webhooks.url-ok "ftp://x/y")) (not (webhooks.url-ok "https://")))))
+(test webhooks-req (let q (webhooks.req-of "https://h.example:8443/in/x?a=1" "s" "42" "{}" 5000)
+  (and (and (bytes.eq (. webhooks.req origin q) "https://h.example:8443") (bytes.eq (. webhooks.req path q) "/in/x?a=1")) (bytes.starts-with (. webhooks.req webhook-signature q) "t=5,v1="))))
+(def webhooks.one () jobs.picked (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 60000))
+(test webhooks-delivered-done (== (jobs.queued (webhooks.after (jobs.after (webhooks.one)) (jobs.ran (webhooks.one)) (make webhooks.out delivered 204) 20)) 0))
+(test webhooks-refused-dead (== (jobs.dead (webhooks.after (jobs.after (webhooks.one)) (jobs.ran (webhooks.one)) (make webhooks.out refused) 20)) 1))
+(test webhooks-500-retried (let d (webhooks.after (jobs.after (webhooks.one)) (jobs.ran (webhooks.one)) (make webhooks.out failed 500) 20)
+  (and (== (jobs.queued d) 1) (== (jobs.dead d) 0))))
+(test webhooks-status (and (bytes.eq (webhooks.status (make webhooks.out failed 503)) "HTTP 503") (bytes.eq (webhooks.status (make webhooks.out unreachable 2)) "Timed out")))
+
+; ---- proofs, for every raw response and every outcome
+(prove webhooks-2xx-delivered (s) (or (or (< s 200) (> s 299))
+  (case webhooks.out (webhooks.mold (new webhooks.raw 0 s)) (delivered (x) (== x s)) (failed (x) 0) (refused () 0) (unreachable (t) 0) (nonconforming (x b) 0))))
+(prove webhooks-refused-only-policy (t s) (or (== t 4)
+  (case webhooks.out (webhooks.mold (new webhooks.raw t s)) (refused () 0) (delivered (x) 1) (failed (x) 1) (unreachable (u) 1) (nonconforming (x b) 1))))
+; a refused URL is never tried again: its job goes to the dead set
+(prove webhooks-refused-final ((d db) (j jobs.job) now) (or (not (jobs.owned d j))
+  (let d2 (webhooks.after d j (make webhooks.out refused) now) (and (db-has d2 (jobs.dead-key (. jobs.job id j))) (not (jobs.owned d2 j))))))
+; a delivered job leaves the queue
+(prove webhooks-delivered-final ((d db) (j jobs.job) now s) (not (jobs.owned (webhooks.after d j (make webhooks.out delivered s) now) j)))
+(prove wrong-webhooks-3xx-delivered (s) (or (or (< s 300) (> s 399))
+  (case webhooks.out (webhooks.mold (new webhooks.raw 0 s)) (delivered (x) 1) (failed (x) 0) (refused () 0) (unreachable (t) 0) (nonconforming (x b) 0))))
+
+; Receiving webhooks signed with HMAC-MD5 or HMAC-SHA1 (older schemes services still use).  Patreon: the header
+; X-Patreon-Signature is the hex HMAC-MD5 of the raw body under the webhook's secret.  Compared in constant time.
+(def webhooks.hex-ok ((tag bytes) (sig bytes)) (bytes.ct-eq (bytes.hex tag) (bytes.to-lower sig)))
+(def webhooks.patreon-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-md5 secret body) sig))
+(def webhooks.sha1-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-sha1 secret body) sig))
+(test webhooks-legacy-rfc1321-2202 (and (and (bytes.eq (bytes.hex (md5 "abc")) "900150983cd24fb0d6963f7d28e17f72")
+    (bytes.eq (bytes.hex (sha1 "abc")) "a9993e364706816aba3e25717850c26c9cd0d89d"))
+  (and (bytes.eq (bytes.hex (hmac-md5 "Jefe" "what do ya want for nothing?")) "750c783e6ab0b503eaa86e310a5db738")
+       (bytes.eq (bytes.hex (hmac-sha1 "Jefe" "what do ya want for nothing?")) "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"))))
+(test webhooks-patreon (let body "{\"data\":{\"id\":\"1\"}}" (let sig (bytes.hex (hmac-md5 "s3cret" body))
+  (and (and (webhooks.patreon-ok "s3cret" body sig) (webhooks.patreon-ok "s3cret" body (bytes.to-upper sig)))
+       (and (not (webhooks.patreon-ok "other" body sig)) (not (webhooks.patreon-ok "s3cret" (bytes.concat body " ") sig)))))))
+(prove webhooks-legacy-lengths ((k bytes) (m bytes)) (and (and (== (len (md5 m)) 16) (== (len (hmac-md5 k m)) 16)) (and (== (len (sha1 m)) 20) (== (len (hmac-sha1 k m)) 20))))
+(prove wrong-webhooks-md5-zero ((k bytes) (m bytes)) (bytes.eq (hmac-md5 k m) "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))

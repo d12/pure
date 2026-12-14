@@ -1,0 +1,19 @@
+; load: lib/bytes.pure framework/http.pure framework/html.pure
+; A static landing page as marketing sites write them (docs/porting.md): inline CSS, JSON-LD and one inline script
+; whose pin is also the page's CSP hash, the response gzipped by http.compress when the client accepts it.
+(def landing.css () bytes "body > main { font: 16px/1.5 system-ui, \"Segoe UI\", sans-serif } .cta::after { content: \" >\" }")
+(def landing.js () bytes "document.body.classList.toggle('js', true)")
+(def landing.pin () bytes "d83LvROp3UYfiYmNetax3HkTeAcT3jmUO5Z0zITn0YU=") ; (html.pin (landing.js)): written here, so data cannot become script
+(def landing.ld () bytes "{\"@type\":\"Organization\",\"name\":\"Granite Hall </script>\"}")
+(def landing.page () html
+  (html.doc "Granite Hall" (html.cat (html.style (landing.css)) (html.json-script "application/ld+json" (landing.ld)))
+    (html.cat (html.tag "main" (html.join (arr 40 i (html.el "p" (html.attr "class" "cta") (html.text "Climb with us <today>"))))) (html.script (landing.js) (landing.pin)))))
+(def landing.respond ((q http.request)) http.response
+  (http.compress q (http.with-header (html.page 200 (landing.page)) "content-security-policy" (bytes.concat "script-src " (html.csp-hash (landing.pin))))))
+(def landing.req ((ae bytes)) http.request (new http.request "GET" "/" "" (bytes.cat3 "accept-encoding: " ae "\r\n") "" 0 "" ""))
+(test landing-script-runs (bytes.contains (html.bytes (landing.page)) (bytes.cat3 "<script>" (landing.js) "</script>")))
+(test landing-pin-is-csp (bytes.eq (landing.pin) (html.pin (landing.js))))
+(test landing-no-early-close (let h (html.bytes (landing.page)) (and (not (bytes.contains h "Hall </script>")) (bytes.contains h "Hall \\u003c/script>"))))
+(test landing-gzipped (let r (landing.respond (landing.req "gzip, br"))
+  (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "gzip") (< (len (. http.response body r)) (len (html.bytes (landing.page)))))))
+(test landing-plain (bytes.eq (. http.response body (landing.respond (landing.req "identity"))) (html.bytes (landing.page))))

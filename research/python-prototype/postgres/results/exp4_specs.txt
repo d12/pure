@@ -1,0 +1,47 @@
+schema tables: 191; observe overhead total: 0.144s over 36 examples
+| spec file | examples | SQL stmts | tables read (pg) | tables written (pg) | touched / 191 | in pg counters, not in SQL text | in SQL text, no pg activity |
+|---|---|---|---|---|---|---|---|
+| models/gym_chain_spec.rb | 2 | 19 | 6 | 3 | 6 (3.1%) |  |  |
+| models/climb_report_spec.rb | 4 | 61 | 10 | 8 | 12 (6.3%) |  |  |
+| models/gym_request_spec.rb | 3 | 18 | 5 | 3 | 6 (3.1%) |  |  |
+| models/account_deletion_request_spec.rb | 5 | 21 | 3 | 3 | 3 (1.6%) |  |  |
+| models/climb_beta_subscription_spec.rb | 4 | 120 | 11 | 8 | 12 (6.3%) |  |  |
+| requests/health_spec.rb | 3 | 20 | 2 | 2 | 2 (1.0%) |  |  |
+| requests/climb_page_wall_loading_spec.rb | 2 | 98 | 25 | 7 | 26 (13.6%) |  | climb_tags_climbs, comment_replies, competition_notifications, competitions, team_announcements, team_assignment_notes, team_assignments, team_charges, team_chat_messages, team_chats, team_conversations, team_dues_price_changes, team_events, team_fees, team_groups, team_invitations, team_medical_events, team_medical_infos, team_memberships, team_messages |
+| requests/gym_admin_controller_spec.rb | 3 | 226 | 20 | 12 | 22 (11.5%) |  |  |
+| requests/merged_gym_slugs_spec.rb | 4 | 111 | 11 | 6 | 12 (6.3%) |  |  |
+| requests/merged_climbs_spec.rb | 6 | 493 | 25 | 13 | 26 (13.6%) |  | climb_tags_climbs, team_guardianships, team_memberships |
+
+models/gym_chain_spec.rb
+  read:    gym_chains, gym_edits, gym_slug_redirects, gym_walls, gyms, webhook_registrations
+  written: gym_chains, gym_walls, gyms
+models/climb_report_spec.rb
+  read:    climb_lists, community_leaderboard_point_events, gym_grades, gym_slug_redirects, gym_walls, gyms, team_message_images, team_resources, users, webhook_registrations
+  written: climb_lists, climb_reports, climbs, community_leaderboard_point_events, gym_grades, gym_walls, gyms, users
+models/gym_request_spec.rb
+  read:    gym_admins, gym_slug_redirects, gym_walls, gyms, webhook_registrations
+  written: gym_requests, gym_walls, gyms
+models/account_deletion_request_spec.rb
+  read:    account_deletion_requests, climb_lists, users
+  written: account_deletion_requests, climb_lists, users
+models/climb_beta_subscription_spec.rb
+  read:    climb_beta_subscriptions, climb_lists, climbs, gym_grades, gym_slug_redirects, gym_walls, gyms, team_message_images, team_resources, users, webhook_registrations
+  written: climb_beta_subscriptions, climb_lists, climbs, community_leaderboard_point_events, gym_grades, gym_walls, gyms, users
+requests/health_spec.rb
+  read:    climb_lists, users
+  written: climb_lists, users
+requests/climb_page_wall_loading_spec.rb
+  read:    active_users, climb_attempts, climb_beta_subscriptions, climb_comments, climb_lists, climb_sessions, climb_tags, climbs, gym_admins, gym_follows, gym_foot_rules, gym_grades, gym_info_pages, gym_slug_redirects, gym_subscriptions, gym_walls, gyms, notifications, sends, site_configurations, team_message_images, team_resources, teams, users, webhook_registrations
+  written: climb_lists, climbs, community_leaderboard_point_events, gym_grades, gym_walls, gyms, users
+requests/gym_admin_controller_spec.rb
+  read:    active_users, climb_attempts, climb_comments, climb_lists, climb_reports, climb_sessions, climb_tags, climb_tags_climbs, climbs, gym_admins, gym_grades, gym_slug_redirects, gym_walls, gyms, sends, team_memberships, team_message_images, team_resources, users, webhook_registrations
+  written: climb_lists, climb_reports, climb_sessions, climbs, community_leaderboard_point_events, count_metrics, gym_admins, gym_grades, gym_walls, gyms, sends, users
+requests/merged_gym_slugs_spec.rb
+  read:    api_keys, climb_lists, climbs, gym_follows, gym_grades, gym_slug_redirects, gym_walls, gyms, sends, users, webhook_registrations
+  written: api_keys, climb_lists, gym_admins, gym_walls, gyms, users
+requests/merged_climbs_spec.rb
+  read:    activity_feed_items, climb_angle_grades, climb_attempts, climb_beta_subscriptions, climb_comments, climb_grade_proposals, climb_lists, climb_merges, climb_sessions, climb_tags, climbs, comment_replies, gym_admins, gym_grades, gym_slug_redirects, gym_walls, gyms, marketing_email_consents, private_comments, sends, team_message_images, team_resources, teams, users, webhook_registrations
+  written: activity_feed_items, climb_angle_grades, climb_attempts, climb_lists, climb_merges, climb_sessions, climbs, community_leaderboard_point_events, gym_grades, gym_walls, gyms, sends, users
+
+per example: tables touched min=0 median=11 max=23; examples touching 0 tables: 7/36
+union over these files: 42 tables; most common: gym_slug_redirects(8), gym_walls(8), gyms(8), webhook_registrations(8), climb_lists(8), users(8), gym_grades(6), climbs(6)

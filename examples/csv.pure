@@ -1,0 +1,15 @@
+; load: lib/bytes.pure lib/ints.pure
+; Uses the standard library: run with  pure test lib/bytes.pure lib/ints.pure examples/csv.pure
+; (make test reads the "load:" line above).  Library names are global, so nothing is imported.
+(def parse-row ((line bytes)) (arr int) ; "3, 1,2" -> [3, 1, 2]; a field that is not an integer reads as 0
+  (let s (bytes.trim line) (arr (bytes.split-count s 44) i (bytes.parse-int (bytes.trim (bytes.split-nth s 44 i))))))
+(def format-row ((a (arr int))) bytes ; [1, 2, 3] -> "1,2,3"
+  (for i 0 (len a) out "" (if (== i 0) (bytes.format-int (get a i 0)) (bytes.concat (bytes.concat out ",") (bytes.format-int (get a i 0))))))
+(def sort-row ((line bytes)) bytes (format-row (ints.merge-sort (parse-row line))))
+(def row-stats ((line bytes)) bytes ; "min,max,sum"
+  (let a (parse-row line) (format-row (arr 3 i (if (== i 0) (ints.min a 0) (if (== i 1) (ints.max a 0) (ints.sum a)))))))
+
+(test parse (ints.eq (parse-row " 3, -1,20 \n") (arr 3 i (if (== i 0) 3 (if (== i 1) -1 20)))))
+(test sort (bytes.eq (sort-row "5,3,-10,3,0") "-10,0,3,3,5"))
+(test stats (bytes.eq (row-stats "5,3,-10,3,0") "-10,5,1"))
+(test empty (bytes.eq (sort-row "") "0"))

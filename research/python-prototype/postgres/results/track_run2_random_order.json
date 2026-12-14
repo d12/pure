@@ -1,0 +1,1804 @@
+{
+  "total_tables": 191,
+  "observe_overhead_s": 0.156,
+  "files": {
+    "./spec/requests/merged_climbs_spec.rb": {
+      "examples": 6,
+      "sql_statements": 494,
+      "pg_read": [
+        "activity_feed_items",
+        "climb_angle_grades",
+        "climb_attempts",
+        "climb_beta_subscriptions",
+        "climb_comments",
+        "climb_grade_proposals",
+        "climb_lists",
+        "climb_merges",
+        "climb_sessions",
+        "climb_tags",
+        "climbs",
+        "comment_replies",
+        "gym_admins",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "marketing_email_consents",
+        "private_comments",
+        "sends",
+        "team_message_images",
+        "team_resources",
+        "teams",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "activity_feed_items",
+        "climb_angle_grades",
+        "climb_attempts",
+        "climb_lists",
+        "climb_merges",
+        "climb_sessions",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users"
+      ],
+      "pg_touched": 26,
+      "sql_read": [
+        "activity_feed_items",
+        "climb_angle_grades",
+        "climb_attempts",
+        "climb_beta_subscriptions",
+        "climb_comments",
+        "climb_grade_proposals",
+        "climb_lists",
+        "climb_merges",
+        "climb_sessions",
+        "climb_tags",
+        "climb_tags_climbs",
+        "climbs",
+        "comment_replies",
+        "gym_admins",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "marketing_email_consents",
+        "private_comments",
+        "sends",
+        "team_guardianships",
+        "team_memberships",
+        "team_message_images",
+        "team_resources",
+        "teams",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "activity_feed_items",
+        "climb_angle_grades",
+        "climb_attempts",
+        "climb_lists",
+        "climb_merges",
+        "climb_sessions",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+        "climb_tags_climbs",
+        "team_guardianships",
+        "team_memberships"
+      ],
+      "counters": {
+        "gym_grades": {
+          "seq_scan": 35,
+          "idx_scan": 0,
+          "n_tup_ins": 18,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_grade_proposals": {
+          "seq_scan": 11,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "teams": {
+          "seq_scan": 7,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_sessions": {
+          "seq_scan": 11,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 6,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 40,
+          "idx_scan": 0,
+          "n_tup_ins": 40,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "activity_feed_items": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 9,
+          "n_tup_upd": 0,
+          "n_tup_del": 2
+        },
+        "sends": {
+          "seq_scan": 30,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 41,
+          "idx_scan": 0,
+          "n_tup_ins": 7,
+          "n_tup_upd": 5,
+          "n_tup_del": 0
+        },
+        "climb_merges": {
+          "seq_scan": 0,
+          "idx_scan": 16,
+          "n_tup_ins": 6,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 75,
+          "idx_scan": 0,
+          "n_tup_ins": 20,
+          "n_tup_upd": 4,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 35,
+          "idx_scan": 0,
+          "n_tup_ins": 12,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 66,
+          "idx_scan": 0,
+          "n_tup_ins": 6,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_comments": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_attempts": {
+          "seq_scan": 10,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 1,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 14,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_tags": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_message_images": {
+          "seq_scan": 7,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "community_leaderboard_point_events": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 9,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_angle_grades": {
+          "seq_scan": 28,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "team_resources": {
+          "seq_scan": 7,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_beta_subscriptions": {
+          "seq_scan": 0,
+          "idx_scan": 3,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "marketing_email_consents": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "comment_replies": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "private_comments": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/requests/gym_admin_controller_spec.rb": {
+      "examples": 3,
+      "sql_statements": 226,
+      "pg_read": [
+        "active_users",
+        "climb_attempts",
+        "climb_comments",
+        "climb_lists",
+        "climb_reports",
+        "climb_sessions",
+        "climb_tags",
+        "climb_tags_climbs",
+        "climbs",
+        "gym_admins",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "team_memberships",
+        "team_message_images",
+        "team_resources",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "climb_lists",
+        "climb_reports",
+        "climb_sessions",
+        "climbs",
+        "community_leaderboard_point_events",
+        "count_metrics",
+        "gym_admins",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users"
+      ],
+      "pg_touched": 22,
+      "sql_read": [
+        "active_users",
+        "climb_attempts",
+        "climb_comments",
+        "climb_lists",
+        "climb_reports",
+        "climb_sessions",
+        "climb_tags",
+        "climb_tags_climbs",
+        "climbs",
+        "gym_admins",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "team_memberships",
+        "team_message_images",
+        "team_resources",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "climb_attempts",
+        "climb_lists",
+        "climb_reports",
+        "climb_sessions",
+        "climbs",
+        "community_leaderboard_point_events",
+        "count_metrics",
+        "gym_admins",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_grades": {
+          "seq_scan": 12,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 4,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 26,
+          "idx_scan": 0,
+          "n_tup_ins": 26,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 14,
+          "idx_scan": 0,
+          "n_tup_ins": 6,
+          "n_tup_upd": 1,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 37,
+          "idx_scan": 0,
+          "n_tup_ins": 13,
+          "n_tup_upd": 1,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 15,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 23,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_reports": {
+          "seq_scan": 3,
+          "idx_scan": 5,
+          "n_tup_ins": 2,
+          "n_tup_upd": 1,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_tags": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_message_images": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "community_leaderboard_point_events": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 9,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_resources": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "count_metrics": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_memberships": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_sessions": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_tags_climbs": {
+          "seq_scan": 0,
+          "idx_scan": 4,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "sends": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_comments": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_attempts": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "active_users": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/requests/merged_gym_slugs_spec.rb": {
+      "examples": 4,
+      "sql_statements": 110,
+      "pg_read": [
+        "api_keys",
+        "climb_lists",
+        "climbs",
+        "gym_follows",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "api_keys",
+        "climb_lists",
+        "gym_admins",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "pg_touched": 12,
+      "sql_read": [
+        "api_keys",
+        "climb_lists",
+        "climbs",
+        "gym_follows",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "sends",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "api_keys",
+        "climb_lists",
+        "gym_admins",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 8,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 14,
+          "idx_scan": 0,
+          "n_tup_ins": 14,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 23,
+          "idx_scan": 0,
+          "n_tup_ins": 7,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 9,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_grades": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "sends": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "api_keys": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_follows": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/models/account_deletion_request_spec.rb": {
+      "examples": 5,
+      "sql_statements": 21,
+      "pg_read": [
+        "account_deletion_requests",
+        "climb_lists",
+        "users"
+      ],
+      "pg_written": [
+        "account_deletion_requests",
+        "climb_lists",
+        "users"
+      ],
+      "pg_touched": 3,
+      "sql_read": [
+        "account_deletion_requests",
+        "climb_lists"
+      ],
+      "sql_written": [
+        "account_deletion_requests",
+        "climb_lists",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "climb_lists": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "account_deletion_requests": {
+          "seq_scan": 0,
+          "idx_scan": 9,
+          "n_tup_ins": 2,
+          "n_tup_upd": 1,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/models/climb_beta_subscription_spec.rb": {
+      "examples": 4,
+      "sql_statements": 120,
+      "pg_read": [
+        "climb_beta_subscriptions",
+        "climb_lists",
+        "climbs",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "team_message_images",
+        "team_resources",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "climb_beta_subscriptions",
+        "climb_lists",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "pg_touched": 12,
+      "sql_read": [
+        "climb_beta_subscriptions",
+        "climb_lists",
+        "climbs",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "team_message_images",
+        "team_resources",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "climb_beta_subscriptions",
+        "climb_lists",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_grades": {
+          "seq_scan": 12,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 4,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 16,
+          "idx_scan": 0,
+          "n_tup_ins": 16,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 7,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 18,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 12,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 12,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_message_images": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "community_leaderboard_point_events": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_resources": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_beta_subscriptions": {
+          "seq_scan": 0,
+          "idx_scan": 5,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/models/gym_request_spec.rb": {
+      "examples": 3,
+      "sql_statements": 18,
+      "pg_read": [
+        "gym_admins",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "gym_requests",
+        "gym_walls",
+        "gyms"
+      ],
+      "pg_touched": 6,
+      "sql_read": [
+        "gym_admins",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "gym_requests",
+        "gym_walls",
+        "gyms"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 2,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_requests": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/requests/health_spec.rb": {
+      "examples": 3,
+      "sql_statements": 20,
+      "pg_read": [
+        "climb_lists",
+        "users"
+      ],
+      "pg_written": [
+        "climb_lists",
+        "users"
+      ],
+      "pg_touched": 2,
+      "sql_read": [
+        "climb_lists",
+        "users"
+      ],
+      "sql_written": [
+        "climb_lists",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "climb_lists": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 6,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/requests/climb_page_wall_loading_spec.rb": {
+      "examples": 2,
+      "sql_statements": 98,
+      "pg_read": [
+        "active_users",
+        "climb_attempts",
+        "climb_beta_subscriptions",
+        "climb_comments",
+        "climb_lists",
+        "climb_sessions",
+        "climb_tags",
+        "climbs",
+        "gym_admins",
+        "gym_follows",
+        "gym_foot_rules",
+        "gym_grades",
+        "gym_info_pages",
+        "gym_slug_redirects",
+        "gym_subscriptions",
+        "gym_walls",
+        "gyms",
+        "notifications",
+        "sends",
+        "site_configurations",
+        "team_message_images",
+        "team_resources",
+        "teams",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "climb_lists",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "pg_touched": 26,
+      "sql_read": [
+        "active_users",
+        "climb_attempts",
+        "climb_beta_subscriptions",
+        "climb_comments",
+        "climb_lists",
+        "climb_sessions",
+        "climb_tags",
+        "climb_tags_climbs",
+        "climbs",
+        "comment_replies",
+        "competition_notifications",
+        "competitions",
+        "gym_admins",
+        "gym_follows",
+        "gym_foot_rules",
+        "gym_grades",
+        "gym_info_pages",
+        "gym_slug_redirects",
+        "gym_subscriptions",
+        "gym_walls",
+        "gyms",
+        "notifications",
+        "sends",
+        "site_configurations",
+        "team_announcements",
+        "team_assignment_notes",
+        "team_assignments",
+        "team_charges",
+        "team_chat_messages",
+        "team_chats",
+        "team_conversations",
+        "team_dues_price_changes",
+        "team_events",
+        "team_fees",
+        "team_groups",
+        "team_invitations",
+        "team_medical_events",
+        "team_medical_infos",
+        "team_memberships",
+        "team_message_images",
+        "team_messages",
+        "team_resources",
+        "teams",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "climb_lists",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+        "climb_tags_climbs",
+        "comment_replies",
+        "competition_notifications",
+        "competitions",
+        "team_announcements",
+        "team_assignment_notes",
+        "team_assignments",
+        "team_charges",
+        "team_chat_messages",
+        "team_chats",
+        "team_conversations",
+        "team_dues_price_changes",
+        "team_events",
+        "team_fees",
+        "team_groups",
+        "team_invitations",
+        "team_medical_events",
+        "team_medical_infos",
+        "team_memberships",
+        "team_messages"
+      ],
+      "counters": {
+        "gym_grades": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_sessions": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 2,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "sends": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 14,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 11,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 11,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_comments": {
+          "seq_scan": 3,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_attempts": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 4,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_tags": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_message_images": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "community_leaderboard_point_events": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_resources": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_beta_subscriptions": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_info_pages": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "teams": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_foot_rules": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "notifications": {
+          "seq_scan": 0,
+          "idx_scan": 2,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "site_configurations": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_subscriptions": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_admins": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "active_users": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_follows": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/models/climb_report_spec.rb": {
+      "examples": 4,
+      "sql_statements": 61,
+      "pg_read": [
+        "climb_lists",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "team_message_images",
+        "team_resources",
+        "users",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "climb_lists",
+        "climb_reports",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "pg_touched": 12,
+      "sql_read": [
+        "climb_lists",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "team_message_images",
+        "team_resources",
+        "users",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "climb_lists",
+        "climb_reports",
+        "climbs",
+        "community_leaderboard_point_events",
+        "gym_grades",
+        "gym_walls",
+        "gyms",
+        "users"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_grades": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 2,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_lists": {
+          "seq_scan": 8,
+          "idx_scan": 0,
+          "n_tup_ins": 8,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climbs": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "users": {
+          "seq_scan": 9,
+          "idx_scan": 0,
+          "n_tup_ins": 4,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 5,
+          "idx_scan": 0,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "climb_reports": {
+          "seq_scan": 0,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_message_images": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "community_leaderboard_point_events": {
+          "seq_scan": 2,
+          "idx_scan": 1,
+          "n_tup_ins": 3,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "team_resources": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    },
+    "./spec/models/gym_chain_spec.rb": {
+      "examples": 2,
+      "sql_statements": 19,
+      "pg_read": [
+        "gym_chains",
+        "gym_edits",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "gym_chains",
+        "gym_walls",
+        "gyms"
+      ],
+      "pg_touched": 6,
+      "sql_read": [
+        "gym_chains",
+        "gym_edits",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "gym_chains",
+        "gym_edits",
+        "gym_walls",
+        "gyms"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_chains": {
+          "seq_scan": 0,
+          "idx_scan": 8,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 1
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_edits": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs a merged climb's URLs returns the kept climb from the API",
+      "tables_touched": 23,
+      "read": 21,
+      "written": 10,
+      "sql": 71
+    },
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs a merged climb's URLs still 404s climbs that never existed",
+      "tables_touched": 16,
+      "read": 14,
+      "written": 10,
+      "sql": 55
+    },
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs a merged climb's URLs keeps an angle the link names, and redirects",
+      "tables_touched": 15,
+      "read": 13,
+      "written": 10,
+      "sql": 54
+    },
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs a merged climb's URLs redirects the climb page to the kept climb a",
+      "tables_touched": 15,
+      "read": 13,
+      "written": 10,
+      "sql": 54
+    },
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs a merged climb's URLs follows merges of merged climbs",
+      "tables_touched": 15,
+      "read": 13,
+      "written": 10,
+      "sql": 57
+    },
+    {
+      "file": "./spec/requests/merged_climbs_spec.rb",
+      "example": "Merged climbs marking a climb as a duplicate (legacy) moves sends and attempts a",
+      "tables_touched": 23,
+      "read": 22,
+      "written": 12,
+      "sql": 203
+    },
+    {
+      "file": "./spec/requests/gym_admin_controller_spec.rb",
+      "example": "GymAdminController POST /admin/:gym_url_slug/archive_climb_reports archives only",
+      "tables_touched": 15,
+      "read": 13,
+      "written": 10,
+      "sql": 74
+    },
+    {
+      "file": "./spec/requests/gym_admin_controller_spec.rb",
+      "example": "GymAdminController GET /admin/:gym_url_slug (dashboard) renders a gym's most rec",
+      "tables_touched": 22,
+      "read": 20,
+      "written": 11,
+      "sql": 112
+    },
+    {
+      "file": "./spec/requests/gym_admin_controller_spec.rb",
+      "example": "GymAdminController GET /admin/:gym_url_slug (dashboard) renders for a gym that h",
+      "tables_touched": 15,
+      "read": 14,
+      "written": 6,
+      "sql": 40
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug opens a go link on the keeper",
+      "tables_touched": 6,
+      "read": 6,
+      "written": 4,
+      "sql": 21
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug redirects gym admin pages to the keeper's, keeping the q",
+      "tables_touched": 7,
+      "read": 6,
+      "written": 5,
+      "sql": 26
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug serves the keeper from the internal API",
+      "tables_touched": 7,
+      "read": 7,
+      "written": 4,
+      "sql": 31
+    },
+    {
+      "file": "./spec/requests/merged_gym_slugs_spec.rb",
+      "example": "A merged gym's old slug serves the keeper from the public API",
+      "tables_touched": 11,
+      "read": 11,
+      "written": 5,
+      "sql": 32
+    },
+    {
+      "file": "./spec/models/account_deletion_request_spec.rb",
+      "example": "AccountDeletionRequest schedules a deletion 14 days out, once, and cancels it",
+      "tables_touched": 3,
+      "read": 3,
+      "written": 3,
+      "sql": 13
+    },
+    {
+      "file": "./spec/models/account_deletion_request_spec.rb",
+      "example": "AccountDeletionRequest is invalid without a user",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/account_deletion_request_spec.rb",
+      "example": "AccountDeletionRequest is expected to validate that :user_id cannot be empty/fal",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/account_deletion_request_spec.rb",
+      "example": "AccountDeletionRequest is expected to belong to user required: true",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/account_deletion_request_spec.rb",
+      "example": "AccountDeletionRequest treats rows without a status as the legacy backlog",
+      "tables_touched": 3,
+      "read": 3,
+      "written": 3,
+      "sql": 8
+    },
+    {
+      "file": "./spec/models/climb_beta_subscription_spec.rb",
+      "example": "ClimbBetaSubscription does not allow duplicate subscriptions for the same user a",
+      "tables_touched": 12,
+      "read": 11,
+      "written": 8,
+      "sql": 31
+    },
+    {
+      "file": "./spec/models/climb_beta_subscription_spec.rb",
+      "example": "ClimbBetaSubscription is expected to belong to user required: true",
+      "tables_touched": 12,
+      "read": 10,
+      "written": 7,
+      "sql": 28
+    },
+    {
+      "file": "./spec/models/climb_beta_subscription_spec.rb",
+      "example": "ClimbBetaSubscription is expected to belong to climb required: true counter_cach",
+      "tables_touched": 12,
+      "read": 10,
+      "written": 7,
+      "sql": 28
+    },
+    {
+      "file": "./spec/models/climb_beta_subscription_spec.rb",
+      "example": "ClimbBetaSubscription increments the climb counter cache",
+      "tables_touched": 12,
+      "read": 11,
+      "written": 8,
+      "sql": 33
+    },
+    {
+      "file": "./spec/models/gym_request_spec.rb",
+      "example": "GymRequest normalizes and validates what the requester sent",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/gym_request_spec.rb",
+      "example": "GymRequest stores the gyms that looked like a match when it came in",
+      "tables_touched": 6,
+      "read": 5,
+      "written": 3,
+      "sql": 18
+    },
+    {
+      "file": "./spec/models/gym_request_spec.rb",
+      "example": "GymRequest keys requests for the same gym by normalized name and country",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 503 when the database fails",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 6
+    },
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 503 naming the failed check, without reporting to Sen",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 7
+    },
+    {
+      "file": "./spec/requests/health_spec.rb",
+      "example": "Health check (/up) answers 200 when the database and Redis respond",
+      "tables_touched": 2,
+      "read": 2,
+      "written": 2,
+      "sql": 7
+    },
+    {
+      "file": "./spec/requests/climb_page_wall_loading_spec.rb",
+      "example": "Loading a climb's wall for its page renders the climb with its wall, without loa",
+      "tables_touched": 17,
+      "read": 16,
+      "written": 7,
+      "sql": 42
+    },
+    {
+      "file": "./spec/requests/climb_page_wall_loading_spec.rb",
+      "example": "Loading a climb's wall for its page names the wall on the climb's page, without ",
+      "tables_touched": 23,
+      "read": 22,
+      "written": 7,
+      "sql": 56
+    },
+    {
+      "file": "./spec/models/climb_report_spec.rb",
+      "example": "ClimbReport is expected to belong to user required: true",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/climb_report_spec.rb",
+      "example": "ClimbReport is expected to belong to climb required: true",
+      "tables_touched": 0,
+      "read": 0,
+      "written": 0,
+      "sql": 0
+    },
+    {
+      "file": "./spec/models/climb_report_spec.rb",
+      "example": "ClimbReport callbacks creates a community leaderboard point event after create",
+      "tables_touched": 12,
+      "read": 10,
+      "written": 8,
+      "sql": 34
+    },
+    {
+      "file": "./spec/models/climb_report_spec.rb",
+      "example": "ClimbReport validations rejects categories outside the allowed list",
+      "tables_touched": 11,
+      "read": 9,
+      "written": 7,
+      "sql": 27
+    },
+    {
+      "file": "./spec/models/gym_chain_spec.rb",
+      "example": "GymChain owns gyms and lets them go when it's deleted",
+      "tables_touched": 6,
+      "read": 6,
+      "written": 3,
+      "sql": 14
+    },
+    {
+      "file": "./spec/models/gym_chain_spec.rb",
+      "example": "GymChain has a unique name, ignoring case",
+      "tables_touched": 1,
+      "read": 1,
+      "written": 1,
+      "sql": 5
+    }
+  ]
+}
