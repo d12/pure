@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""JSON shapes for Pure from TypeScript interfaces (docs/import.md).
+"""JSON shapes for Pure from TypeScript interfaces (apps/crux/README.md).
 
 Reads a TypeScript file of `export interface NAME { field: type; ... }` declarations (read-only), such as the
 serializer types a Rails app generates for its front end, and writes one Pure file with, for each interface
