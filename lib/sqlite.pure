@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/binary.pure
 ; Pure standard library: reading SQLite database files (format 3), as left by any program that uses SQLite: tables,
 ; their rows and values.  Load it beside a program:
 ;   pure test lib/bytes.pure lib/binary.pure lib/sqlite.pure my.pure
