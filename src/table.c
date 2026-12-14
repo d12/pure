@@ -14,10 +14,11 @@
 #define TB_MAXF 96
 #define TB_MAXI 32
 #define TB_MAXC 32
-enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB };
+enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB, CK_REF };
+enum { HAS_CASCADE, HAS_NULLIFY, HAS_RESTRICT };
 typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
     int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32];
-    int fenc[TB_MAXF], nek; char ekey[4][64]; } Table; /* fenc: 0, or 1 + the index in ekey of the key an encrypted field is under */
+    int fenc[TB_MAXF], nek; char ekey[4][64]; int nh, hch[8], hnm[8], hmode[8]; } Table; /* fenc: 0, or 1 + the index in ekey of the key an encrypted field is under */
 typedef struct { int sym, from, to, via, vnp; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
 static int tb_editing, tb_pending = -1; /* pure session: a (table ...) edit expands into a scratch slot, kept by tb_commit only if the edit is accepted */
@@ -62,6 +63,21 @@ static void tb_check(Table *t, SX *c) {
     t->nc++;
 }
 static void tb_rollup(Table *t, SX *c);
+/* (references NAME f T [optional]): int field f holds the key of a row of table T (single int key).  It is a check named
+ * NAME (save answers invalid NAME unless T has the row; with optional, 0 means none) and an index named NAME on f (C.NAME.count,
+ * nth, before, after: the rows naming one parent), plus what T's (has C NAME ...) clauses call on delete. */
+static void tb_ref(Table *t, SX *c) {
+    if (c->n < 4 || c->n > 5 || c->kid[1]->k != 1 || c->kid[2]->k != 1 || c->kid[3]->k != 1 || (c->n == 5 && (c->kid[4]->k != 1 || strcmp(sym_name[c->kid[4]->sym], "optional"))))
+        die("table %s: (references name f T) or (references name f T optional)", tn(t));
+    int ns = c->kid[1]->sym; const char *N = sym_name[ns];
+    if (strlen(N) > 48) die("table %s: reference name too long", tn(t));
+    int f = tb_field(t, c->kid[2]->sym); if (f < 0 || t->fty[f] != T_INT) die("table %s: references %s: f is an int field declared before it", tn(t), N);
+    if (t->nc == TB_MAXC) die("table %s: at most %d checks", tn(t), TB_MAXC); if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI);
+    for (int i = 0; i < t->nc; i++) if (t->csym[i] == ns) die("table %s: check %s repeated", tn(t), N);
+    for (int i = 0; i < t->ni; i++) if (t->isym[i] == ns) die("table %s: index %s repeated", tn(t), N);
+    int x = t->nc++; t->csym[x] = ns; t->ckind[x] = CK_REF; t->cf[x] = f; t->cfn[x] = c->kid[3]->sym; t->clo[x] = c->n == 5;
+    int i = t->ni++; t->isym[i] = ns; t->inf[i] = 1; t->ifl[i][0] = f;
+}
 static void tb_parse(SX *f, Table *t) {
     memset(t, 0, sizeof *t);
     if (f->n < 4 || f->kid[1]->k != 1 || f->kid[2]->k != 3) die("(table name \"prefix\" (field int|bytes)... (key f...) (unique ix f...)... (index ix f...)...)");
@@ -84,6 +100,15 @@ static void tb_parse(SX *f, Table *t) {
                 if (fi < 0 || t->fty[fi] != T_BYTES || tb_ispk(t, fi) >= 0) die("table %s: encrypted fields are bytes fields declared before the clause", tn(t));
                 if (t->fenc[fi]) die("table %s: field %s encrypted twice", tn(t), sym_name[t->fsym[fi]]); t->fenc[fi] = 1 + e; } }
         else if (!strcmp(h, "rollup")) tb_rollup(t, c);
+        else if (!strcmp(h, "references")) tb_ref(t, c);
+        else if (!strcmp(h, "has")) { /* (has C NAME cascade|nullify|restrict): what deleting a row does to C's rows whose reference NAME names it */
+            if (t->nh == 8) die("table %s: at most 8 has clauses", tn(t));
+            if (c->n != 4 || c->kid[1]->k != 1 || c->kid[2]->k != 1 || c->kid[3]->k != 1) die("table %s: (has C name cascade|nullify|restrict)", tn(t));
+            const char *m = sym_name[c->kid[3]->sym]; int h = !strcmp(m, "cascade") ? HAS_CASCADE : !strcmp(m, "nullify") ? HAS_NULLIFY : !strcmp(m, "restrict") ? HAS_RESTRICT : -1;
+            if (h < 0) die("table %s: has %s: cascade, nullify or restrict, not %s", tn(t), sym_name[c->kid[2]->sym], m);
+            /* T.del would call C.NAME.drop-all, which calls T.del: no recursion, so a tree of rows is deleted level by level by the app */
+            if (h == HAS_CASCADE && c->kid[1]->sym == t->sym) die("table %s: has %s: a table cannot cascade into itself (Pure has no recursion); use nullify or restrict", tn(t), sym_name[c->kid[2]->sym]);
+            t->hch[t->nh] = c->kid[1]->sym; t->hnm[t->nh] = c->kid[2]->sym; t->hmode[t->nh++] = h; }
         else if (!strcmp(h, "unique") || !strcmp(h, "index") || !strcmp(h, "search")) { if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI); int x = t->ni++;
             t->iuniq[x] = h[0] == 'u'; t->isrch[x] = t->ispec[x] = h[0] == 's'; if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (%s ix f...)", tn(t), h); t->isym[x] = c->kid[1]->sym;
             if (strlen(sym_name[t->isym[x]]) > 48) die("table %s: index name too long", tn(t));
@@ -141,7 +166,8 @@ static void tb_checks(Buf *o, Table *t) {
         case CK_PRESENT: bprintf(o, "(table.present %s)", fx); break;
         case CK_CHARS: bprintf(o, "(table.all-in %s ", fx); tb_lit(o, (char *)t->cset[x], 32); bprintf(o, ")"); break;
         case CK_FN: bprintf(o, "(!= (%s r) 0)", sym_name[t->cfn[x]]); break;
-        case CK_FNDB: bprintf(o, "(!= (%s d r) 0)", sym_name[t->cfn[x]]); break; }
+        case CK_FNDB: bprintf(o, "(!= (%s d r) 0)", sym_name[t->cfn[x]]); break;
+        case CK_REF: bprintf(o, t->clo[x] ? "(let v %s (or (== v 0) (%s.has d v)))" : "(%s.has d %s)", t->clo[x] ? fx : sym_name[t->cfn[x]], t->clo[x] ? sym_name[t->cfn[x]] : fx); break; }
         bprintf(o, ")\n"); }
     bprintf(o, "(def %s.ok ((d db) (r %s)) ", T, T); for (int x = 1; x < t->nc; x++) bprintf(o, "(and "); for (int x = 0; x < t->nc; x++) { bprintf(o, "(%s.ok.%s d r)", T, sym_name[t->csym[x]]); if (x) bput(o, ")", 1); } bprintf(o, ")\n");
 }
@@ -373,9 +399,29 @@ static void table_expand(SX *f, Buf *o) {
     for (int x = 0; x < t->nc; x++) { bprintf(o, "(if (not (%s.ok.%s d r)) (make %s.saved invalid (make %s.rule %s)) ", T, sym_name[t->csym[x]], T, T, sym_name[t->csym[x]]); nu++; }
     for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { bprintf(o, "(if (%s.%s.clash d r) (make %s.saved taken %d) ", T, sym_name[t->isym[x]], T, x + 1); nu++; }
     bprintf(o, "(make %s.saved ok (%s.write d r))", T, T); for (int i = 0; i < nu; i++) bput(o, ")", 1); bprintf(o, ")\n");
-    bprintf(o, "(def %s.del ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) (let o (%s.at d k) (db-del ", T);
-    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, "(%s.%s.drop ", T, sym_name[t->isym[x]]); bprintf(o, "(%s.unlink d o)", T);
-    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, " o)"); bprintf(o, " k)) d)))\n");
+    /* references: C.NAME.drop-all deletes, C.NAME.unset-all sets f to 0 on, every row naming parent v (the first entry each
+     * step: each step removes it from v's range, so n steps empty it) */
+    for (int x = 0; x < t->nc; x++) if (t->ckind[x] == CK_REF) { const char *N = sym_name[t->csym[x]], *P = sym_name[t->cfn[x]], *F = sym_name[t->fsym[t->cf[x]]];
+        bprintf(o, "(def %s.%s.parent ((d db) (r %s)) %s (%s.get d (. %s %s r)))\n", T, N, T, P, P, T, F);
+        bprintf(o, "(def %s.%s.drop-all ((d db) v) db (for i 0 (%s.%s.count d v) acc d (let r (%s.%s.nth acc v 0) (%s.del acc", T, N, T, N, T, N, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, "))))\n");
+        int inu = 0; for (int i = 0; i < t->ni; i++) if (t->iuniq[i]) for (int j = 0; j < t->inf[i]; j++) inu |= t->ifl[i][j] == t->cf[x];
+        if (t->clo[x] && !inu) { /* not with f in a unique index: two rows set to 0 could clash, and write keeps no unique check */
+            bprintf(o, "(def %s.%s.unset-all ((d db) v) db (for i 0 (%s.%s.count d v) acc d (let r (%s.%s.nth acc v 0) (%s.write acc (new %s", T, N, T, N, T, N, T, T);
+            for (int i = 0; i < t->nf; i++) if (i == t->cf[x]) bprintf(o, " 0"); else bprintf(o, " (. %s %s r)", T, sym_name[t->fsym[i]]); bprintf(o, ")))))\n"); } }
+    int nrs = 0, nact = 0; for (int h = 0; h < t->nh; h++) { if (t->hmode[h] == HAS_RESTRICT) nrs++; else nact++; }
+    if (t->nh && !onepk) die("table %s: has clauses need a single int key (references name it)", T);
+    if (nrs) { /* T.blocked d id: 0, or the 1-based has clause whose rows keep id from being deleted */
+        bprintf(o, "(def %s.blocked ((d db) id) ", T); for (int h = 0; h < t->nh; h++) if (t->hmode[h] == HAS_RESTRICT) bprintf(o, "(if (> (%s.%s.count d id) 0) %d ", sym_name[t->hch[h]], sym_name[t->hnm[h]], h + 1);
+        bprintf(o, "0"); for (int i = 0; i < nrs; i++) bput(o, ")", 1); bprintf(o, ")\n"); }
+    /* the dependent rows go first and the row's own delete is last, so del-removes still holds whatever they do */
+    const char *dv = nact ? "d0" : "d";
+    bprintf(o, "(def %s.del ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) ", T);
+    if (nrs) bprintf(o, "(if (!= (%s.blocked d %s) 0) d ", T, pkn);
+    if (nact) { bprintf(o, "(let d0 "); for (int h = t->nh - 1; h >= 0; h--) if (t->hmode[h] != HAS_RESTRICT) bprintf(o, "(%s.%s.%s ", sym_name[t->hch[h]], sym_name[t->hnm[h]], t->hmode[h] == HAS_CASCADE ? "drop-all" : "unset-all");
+        bprintf(o, "d"); for (int h = 0; h < t->nh; h++) if (t->hmode[h] != HAS_RESTRICT) bprintf(o, " %s)", pkn); bprintf(o, " "); }
+    bprintf(o, "(let o (%s.at %s k) (db-del ", T, dv);
+    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, "(%s.%s.drop ", T, sym_name[t->isym[x]]); bprintf(o, "(%s.unlink %s o)", T, dv);
+    for (int x = 0; x < t->ni; x++) if (t->ispec[x]) bprintf(o, " o)"); bprintf(o, " k))%s%s d)))\n", nact ? ")" : "", nrs ? ")" : "");
     /* layout stamp and the consistency check the migrator runs before it commits */
     bprintf(o, "(def %s.stamp ((d db)) db (db-put d (%s.layout-key) (%s.layout)))\n", T, T, T);
     bprintf(o, "(def %s.stamped ((d db)) (let v (db-get d (%s.layout-key) \"\") (let l (%s.layout) (and (== (len v) 16) (and (== (table.at64 v 0) (table.at64 l 0)) (== (table.at64 v 8) (table.at64 l 8)))))))\n", T, T, T);
@@ -415,7 +461,7 @@ static void table_expand(SX *f, Buf *o) {
     bprintf(o, "(prove %s.save-has ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.has d2", T, T, T, T, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : "");
     /* a loop in a check (present, chars, a function's) is abstracted per occurrence, so the save's test and the claim's
      * get unrelated oracles: then the claim is proved for every field up to 8 bytes (bounded-) */
-    int loopy = 0; for (int x = 0; x < t->nc; x++) loopy |= t->ckind[x] >= CK_PRESENT;
+    int loopy = 0; for (int x = 0; x < t->nc; x++) loopy |= t->ckind[x] >= CK_PRESENT && t->ckind[x] != CK_REF;
     if (t->nc) bprintf(o, "(prove %s%s.save-checks", loopy ? "bounded-" : "", T);
     if (t->nc) bprintf(o, " ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.ok d r)) (taken (x) 1) (invalid (w) 1)))\n", T, T, T, T);
     /* reading one unique entry back through the puts of later ones needs their keys told apart; with bytes values on
@@ -425,12 +471,17 @@ static void table_expand(SX *f, Buf *o) {
         bprintf(o, "(prove %s%s.save-finds-%s ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (let f (%s.%s d2", x == lastu ? "" : "bounded-", T, I, T, T, T, T, I); tb_fields_of(o, t, t->ifl[x], t->inf[x], "r"); bprintf(o, ") ");
         for (int i = 1; i < npk; i++) bprintf(o, "(and "); for (int i = 0; i < npk; i++) { const char *kf = sym_name[t->fsym[t->pk[i]]]; bprintf(o, "(== (. %s %s f) (. %s %s r))", T, kf, T, kf); if (i) bput(o, ")", 1); }
         bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : ""); }
-    bprintf(o, "(prove %s.del-removes ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") (not (%s.has (%s.del d", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")"); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")))\n");
+    bprintf(o, "(prove %s.del-removes ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") ");
+    if (nrs) bprintf(o, "(or (!= (%s.blocked d %s) 0) ", T, pkn);
+    bprintf(o, "(not (%s.has (%s.del d", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")"); tb_names(o, t, t->pk, npk, ""); bprintf(o, "))%s)\n", nrs ? ")" : "");
+    /* a saved row's parent exists (the reference's check, read back through the save's puts, which stay in this table's prefix) */
+    if (!nsp) for (int x = 0; x < t->nc; x++) if (t->ckind[x] == CK_REF) { const char *N = sym_name[t->csym[x]], *F = sym_name[t->fsym[t->cf[x]]];
+        bprintf(o, "(prove %s.%s.save-parent ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (let v (. %s %s r) (or (== v 0) (%s.has d2 v)))) (taken (x) 1) (invalid (w) 1)))\n", T, N, T, T, T, T, F, sym_name[t->cfn[x]]); }
     /* with a search index or a rollup, save and del rewrite their entries through calls the prover sees only as opaque
      * (summaries with post 1 in lib/search.pure and lib/table.pure), so "nothing outside the prefix changes" cannot be claimed; the entries' keys are built from the prefix,
      * and T.valid counts every key under it */
     if (!nsp) bprintf(o, "(prove %s.save-stays-inside ((d db) (r %s) (k bytes) i) (or %s (case %s.saved (%s.save d r) (ok (d2) %s) (taken (x) 1)%s)))\n", T, T, hyp, T, T, same, t->nc ? " (invalid (w) 1)" : "");
-    if (npk < 4 && !nsp) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
+    if (npk < 4 && !nsp && !nact) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
     /* a bytes field after the first sits at an offset decoded from the header: Z3 proves those in 5-10 s, near its
      * timeout, so they are claimed bounded- (every row whose fields are at most 8 bytes; full with function summaries) */
     /* an encrypted field's round trip is decrypt after encrypt, which the solver sees as two unrelated functions: tests carry it */

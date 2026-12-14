@@ -1,0 +1,42 @@
+; load: lib/bytes.pure lib/table.pure
+; References between tables (docs/tables.md, References): (references NAME f T [optional]) makes field f name a row
+; of T, checked by every save, with an index NAME over f; (has C NAME cascade|nullify|restrict) on T says what
+; deleting a row of T does to C's rows that name it.  Rails' belongs_to and has_many dependent:.
+(table team "t" (id int) (name bytes) (key id) (has person team restrict))
+(table person "u" (id int) (name bytes) (team int) (key id) (references team team team optional)
+  (has post author cascade) (has note by nullify))
+(table post "p" (id int) (author int) (title bytes) (key id) (references author author person) (has note on cascade))
+(table note "n" (id int) (on int) (by int) (text bytes) (key id) (references on on post) (references by by person optional))
+
+(def ok-t ((s team.saved)) db (case team.saved s (ok (d) d) (taken (x) (db-empty))))
+(def ok-u ((s person.saved)) db (case person.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
+(def ok-p ((s post.saved)) db (case post.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
+(def ok-n ((s note.saved)) db (case note.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
+(def bad-p ((s post.saved)) bytes (case post.saved s (ok (d) "") (taken (x) "taken") (invalid (w) (post.rule-name w))))
+(def bad-n ((s note.saved)) bytes (case note.saved s (ok (d) "") (taken (x) "taken") (invalid (w) (note.rule-name w))))
+; team 1; ada (1, in team 1) and bob (2, no team); ada's posts 1 and 2, bob's post 3;
+; notes: 1 on post 1 by bob, 2 on post 3 by ada, 3 on post 2 by nobody
+(def world () db
+  (let d (ok-u (person.save (ok-u (person.save (ok-t (team.save (db-empty) (new team 1 "red"))) (new person 1 "ada" 1))) (new person 2 "bob" 0)))
+  (let d (ok-p (post.save (ok-p (post.save (ok-p (post.save d (new post 1 1 "hi"))) (new post 2 1 "again"))) (new post 3 2 "yo")))
+  (ok-n (note.save (ok-n (note.save (ok-n (note.save d (new note 1 1 2 "nice"))) (new note 2 3 1 "+1"))) (new note 3 2 0 "anon"))))))
+(def all-valid ((d db)) (and (and (team.valid d) (person.valid d)) (and (post.valid d) (note.valid d))))
+
+(test refs-world-valid (let d (world) (and (all-valid d) (and (== (post.count d) 3) (== (note.count d) 3)))))
+(test refs-save-needs-parent (let d (world)
+  (and (bytes.eq (bad-p (post.save d (new post 9 7 "ghost"))) "author")
+    (and (bytes.eq (bad-n (note.save d (new note 9 8 1 "x"))) "on") (bytes.eq (bad-n (note.save d (new note 9 1 7 "x"))) "by")))))
+(test refs-optional-zero (bytes.eq (bad-n (note.save (world) (new note 9 1 0 "x"))) ""))
+(test refs-children-and-parent (let d (world)
+  (and (and (== (post.author.count d 1) 2) (== (post.author.count d 2) 1))
+    (and (bytes.eq (. person name (post.author.parent d (post.get d 3))) "bob") (== (. post id (post.author.nth d 1 1)) 2)))))
+; deleting ada removes her posts and their notes (two levels), clears her name from note 2 and keeps bob's
+(test refs-cascade (let d (person.del (world) 1)
+  (and (and (not (person.has d 1)) (== (post.count d) 1))
+    (and (and (== (note.count d) 1) (== (. note by (note.get d 2)) 0)) (all-valid d)))))
+(test refs-cascade-post (let d (post.del (world) 1) (and (and (not (note.has d 1)) (note.has d 3)) (all-valid d))))
+(test refs-nullify (let d (person.del (world) 2)
+  (and (and (not (post.has d 3)) (not (note.has d 2))) (and (== (. note by (note.get d 1)) 0) (all-valid d)))))
+(test refs-restrict (let d (world)
+  (and (and (== (team.blocked d 1) 1) (team.has (team.del d 1) 1))
+    (let d2 (team.del (ok-u (person.save d (new person 1 "ada" 0))) 1) (and (not (team.has d2 1)) (all-valid d2))))))
