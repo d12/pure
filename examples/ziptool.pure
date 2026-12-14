@@ -5,6 +5,7 @@
 ;   t ARCHIVE        list its entries: size, compressed size, name
 ;   x ARCHIVE DIR    extract into DIR; refuses the whole archive if any name would land outside DIR
 ;   gz FILE          write FILE.gz          gunzip FILE.gz   write FILE
+;   br FILE [Q]      write FILE.br (Brotli, quality Q, default 11)
 ; Step 0 asks to read the input files; step 1 gets them back and returns the writes as values; step 2 sees whether
 ; every write succeeded.
 (rec zt.in (args (arr bytes)) (step int) (files (arr sys.file)) (wrote (arr int)) (made (arr int)))
@@ -40,7 +41,7 @@
               (arr (+ n 1) k (if (== k n) dir (path.join dir (let nm (. zip.entry name (get es k (zip.cd-entry "" 0))) (if (== (bget nm (- (len nm) 1) 0) 47) nm (path.dir nm)))))))))))))))
 (def zt.main ((x zt.in)) zt.out
   (let a (. zt.in args x) (let cmd (get a 0 "") (let fs (. zt.in files x) (let f0 (get fs 0 (zt.nf))
-    (if (< (len a) 2) (zt.fail "usage: c OUT FILES... | t ARCHIVE | x ARCHIVE DIR | gz FILE | gunzip FILE.gz")
+    (if (< (len a) 2) (zt.fail "usage: c OUT FILES... | t ARCHIVE | x ARCHIVE DIR | gz FILE | br FILE [Q] | gunzip FILE.gz")
     (if (== (. zt.in step x) 0) ; read the inputs first
       (new zt.out "" "" 0 1 (if (bytes.eq cmd "c") (arr (- (len a) 2) i (get a (+ i 2) "")) (arr 1 i (get a 1 ""))) (arr 0 i "") (zt.none))
     (if (>= (. zt.in step x) 2) (let w (. zt.in wrote x) (if (== (for k 0 (len w) b 1 (and b (get w k 0))) 1) (zt.done "" (zt.none) (arr 0 i "")) (zt.fail "cannot write the output")))
@@ -50,9 +51,10 @@
       (if (bytes.eq cmd "t") (if (< (zip.eocd (. sys.file data f0)) 0) (zt.fail "not a ZIP archive") (zt.done (zt.list (. sys.file data f0)) (zt.none) (arr 0 i "")))
       (if (bytes.eq cmd "x") (zt.extract (. sys.file data f0) (get a 2 "."))
       (if (bytes.eq cmd "gz") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".gz") (zip.gzip (. sys.file data f0) 6)) (arr 0 i ""))
+      (if (bytes.eq cmd "br") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".br") (brotli (. sys.file data f0) (if (> (len a) 2) (bytes.parse-int (get a 2 "")) 11))) (arr 0 i ""))
       (if (bytes.eq cmd "gunzip") (let g (zip.gunzip (. sys.file data f0) (zt.max))
           (if (zip.is-ok g) (zt.done "" (zt.one (path.with-ext (get a 1 "") "") (zip.data g)) (arr 0 i "")) (zt.fail (zt.why g))))
-        (zt.fail (bytes.concat "unknown command " cmd)))))))))))))))))
+        (zt.fail (bytes.concat "unknown command " cmd))))))))))))))))))
 
 ; ---- tests: each run is two calls of main on literal records
 (def zt.run ((args bytes) (files (arr sys.file))) zt.out (zt.main (new zt.in (sys.split args 32) 1 files (arr 0 i 0) (arr 0 i 0))))

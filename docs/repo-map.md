@@ -29,6 +29,7 @@ The full map of the repository and every check command, moved out of `AGENTS.md`
 | `src/theory.c` | Datatypes, arrays and lambdas for the own solver (`#include`d by `solver.c`): tuples, read-over-write, beta reduction, Ackermann and extensionality closure at check-sat, width reduction of order-only values. |
 | `src/smt.c` | Proof bridge: emits SMT-LIB (64-bit bit-vectors, arrays, datatypes) to the own solver or Z3. |
 | `src/deflate.c` | DEFLATE both ways and CRC-32 for the `inflate`, `deflate` and `crc32` primitives (`docs/compression.md`): table-driven inflate that reports corrupt/too-big/truncated, a deterministic hash-chain deflate (lazy matching, per block the cheapest of dynamic, fixed and stored), slice-by-8 CRC-32. |
+| `src/brotli.c` | The `brotli` primitive (`docs/compression.md`, Brotli): a deterministic in-tree encoder (hash chains with the last-distance cache, UTF8-context literal trees, per meta-block the smaller of compressed and stored). `make brotli-check` (`tests/brotli-check.py`) decodes its output with Google's decoder, optimised and under ASan/UBSan. |
 | `src/float.c` | Deterministic elementary functions for `float` (`docs/float.md`): exp, log, sin, cos, tan, atan, atan2, pow from fdlibm's algorithms with IEEE operations only (no libm), Payne-Hanek reduction; the float primitives themselves are in the P table of `src/db.c`. |
 | `src/db.c` | The database as a persistent value: `db` primitives (C code in the slot tables), persistent B+tree, commit/release, read-set log, SMT encoding. Design in `docs/db.md`; checked on 1M keys by `make db-check` (`tests/db-check.c`). |
 | `src/dbfile.c` | The database on disk (append-only node log read in place, crash recovery), fixtures as data, `db_diff`, per-test read sets for selection; checked by `make dbfile-check` (`tests/dbfile-check.c`). |
@@ -126,6 +127,7 @@ make wasm-check # every example's tests natively and as WebAssembly under node, 
 make wasm-fuzz  # random programs natively and as WebAssembly, results compared (tools/wasmfuzz.py; SEED=N)
 make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
+make brotli-check  # the Brotli encoder against Google's decoder (pip install brotli)
 make tls-check     # crypto/TLS/SigV4 vectors on AWS-LC, in-tree and check modes, then TLS interop against OpenSSL (tests/tls-interop.sh)
 make foreign-check # Wycheproof vectors on AWS-LC and the in-tree oracle (docs/foreign.md)
 tests/billing.sh   # examples/billing.pure live: Stripe Checkout, idempotent retry, verified webhooks, events once, Postmark mail against stand-ins (python3 only)
