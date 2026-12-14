@@ -364,7 +364,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -714,6 +714,7 @@ static i64 scryptt_prim(i64 pw, i64 sa, i64 c) { DB_MARK(DB_SCRYPT); return scry
 static i64 inflt_prim(i64 s, i64 o, i64 m) { DB_MARK(DB_INFL); return inflate_prim(s, o, m); }
 static i64 deflt_prim(i64 s, i64 l) { DB_MARK(DB_DEFL); return deflate_prim(s, l); }
 static i64 crc32t_prim(i64 c, i64 s) { DB_MARK(DB_CRC32); return crc32_prim(c, s); }
+static i64 brott_prim(i64 s, i64 q) { DB_MARK(DB_BROT); return brotli_prim(s, q); }
 static i64 ecdh_prim(i64 d, i64 q) { u8 z[32]; if (*(i64 *)d != 32 || !p256_ecdh((u8 *)d + 8, (u8 *)q + 8, *(i64 *)q, z)) return bytes_new(z, 0); return bytes_new(z, 32); }
 static i64 ecdht_prim(i64 d, i64 q) { DB_MARK(DB_ECDH); return ecdh_prim(d, q); }
 static i64 ecpub_prim(i64 d) { u8 q[65]; if (*(i64 *)d != 32 || !p256_pub((u8 *)d + 8, q)) return bytes_new(q, 0); return bytes_new(q, 65); }
@@ -889,6 +890,7 @@ static void db_init(void) {
         [DB_INFL] = { "inflate", inflate_prim, inflt_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_DEFL] = { "deflate", deflate_prim, deflt_prim, 2, { T_BYTES, T_INT }, T_BYTES },
         [DB_CRC32] = { "crc32", crc32_prim, crc32t_prim, 2, { T_INT, T_BYTES }, T_INT },
+        [DB_BROT] = { "brotli", brotli_prim, brott_prim, 2, { T_BYTES, T_INT }, T_BYTES },
         [DB_SET] = { "set", set_prim, sett_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* (arr T) int T -> (arr T): types.c */
         [DB_BSET] = { "bset", bset_prim, bsett_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_SETI] = { "set in place", seti_prim, setit_prim, 3, { T_INT, T_INT, T_INT }, T_INT },
@@ -1044,7 +1046,7 @@ static int db_smt_call(Buf *b, Node *e) {
         if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
-    case DB_ORDI: case DB_ORDB: case DB_GRPI: case DB_GRPB: case DB_INFL: case DB_DEFL: case DB_CRC32: return smt_ufcall(b, defs[e->a], e);
+    case DB_ORDI: case DB_ORDB: case DB_GRPI: case DB_GRPB: case DB_INFL: case DB_DEFL: case DB_CRC32: case DB_BROT: return smt_ufcall(b, defs[e->a], e);
     case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: K(0); return 1;
     case DB_FBITS: case DB_BITSF: K(0); return 1;
     default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */

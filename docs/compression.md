@@ -1,6 +1,6 @@
-# Compression: DEFLATE, gzip, zlib and ZIP
+# Compression: DEFLATE, gzip, zlib, ZIP and Brotli
 
-Status: built. Three native primitives do the byte work (`src/deflate.c`), and `lib/zip.pure` builds the formats on them in Pure. `examples/ziptool.pure` is a command-line archiver over both.
+Status: built. Four native primitives do the byte work (`src/deflate.c`, `src/brotli.c`), and `lib/zip.pure` builds the formats on them in Pure. `examples/ziptool.pure` is a command-line archiver over both. HTTP uses them through `http.compress` and `framework/assets.pure` (section Brotli).
 
 ## Primitives
 
@@ -9,13 +9,14 @@ Status: built. Three native primitives do the byte work (`src/deflate.c`), and `
 | `(deflate s level)` | `bytes int -> bytes` | The raw DEFLATE stream (RFC 1951) of `s`. Level 0 stores; 1 to 9 trade speed for size as zlib's do, and a negative level means 6. |
 | `(inflate s off max)` | `bytes int int -> bytes` | Decodes the stream that starts at `s[off]`. The result is 1 status byte (0 ok, 1 corrupt, 2 longer than `max`, 3 truncated), then 8 bytes little-endian giving where the stream ended in `s`, then the data. The data is empty unless the status is 0. |
 | `(crc32 crc s)` | `int bytes -> int` | CRC-32 (the zip/gzip/PNG polynomial) of `s`, continued from `crc`. Start from 0. |
+| `(brotli s quality)` | `bytes int -> bytes` | The Brotli stream (RFC 7932) of `s`. Quality 0 stores; 1 to 11 trade speed for size, and a negative quality means 5. Encoder only (section Brotli). |
 
 Both directions are total:
 
 - **inflate** answers a status for every input. Its only trap is arena exhaustion, and that happens only when the arena is smaller than `max`. Input is decoded straight into the arena. A stream that would grow past `max` stops at `max` and reports status 2, so a "zip bomb" is an outcome the program handles.
 - **deflate** is deterministic: the same bytes on every machine. It uses only integers, and every tie (hash chains, Huffman construction) is broken by position or by symbol. A gzip of `src/codegen.c` is byte-identical on x86-64 and on ARM64 under qemu.
 
-The prover sees the three primitives as uninterpreted functions of their arguments. A proof about a program that compresses therefore holds for any compressor. It does not prove that inflate inverts deflate. The tests and the cross-checks below establish that.
+The prover sees the four primitives as uninterpreted functions of their arguments. A proof about a program that compresses therefore holds for any compressor. It does not prove that inflate inverts deflate. The tests and the cross-checks below establish that.
 
 ## In WebAssembly
 
@@ -50,9 +51,44 @@ pure run lib/bytes.pure lib/text.pure lib/path.pure lib/sys.pure lib/binary.pure
 
 Extraction refuses the whole archive if any name is absolute or has a `..` part ("zip slip"), and nothing is written in that case. It also refuses it if any entry fails its check or inflates past 1 GiB.
 
+## Brotli
+
+`(brotli s quality)` is an in-tree encoder (`src/brotli.c`, about 250 lines of C), not Google's library behind the foreign boundary: that boundary is kept for cryptography and TLS (`AGENTS.md`, `docs/foreign.md`), and an encoder is ordinary code whose output any decoder checks. It is deterministic like `deflate`: integers only (the entropy estimates are 16.16 fixed point, log2 by repeated squaring), and every tie is broken by position or symbol.
+
+What a stream holds:
+
+- Meta-blocks of 1 MiB of input (plus the last command's copy), each compressed or stored, whichever is smaller. The window is the smallest from 1 KiB to 4 MiB that covers the input.
+- One block type per category, NPOSTFIX and NDIRECT 0, one distance tree, no static dictionary.
+- Literals coded by context (UTF8 mode, RFC 7932 7.1) from quality 2: the 64 contexts' histograms are grouped into at most 8 trees, greedily by size and then one pass that moves each context to its cheapest tree.
+- Matches from hash chains over 4-byte hashes, with the four last distances tried first (a repeat of the last one costs no distance symbol). Matches are chosen by a score of length against distance bits, and from quality 4 lazily (up to 4 positions ahead).
+
+The quality is the search depth: chain 4 to 4,096 and lazy matching from 4. There is no decoder: nothing in Pure reads Brotli yet, and `tests/brotli-check.py` checks the output with Google's.
+
+On the web side the negotiation is in the framework, the byte work in the core:
+
+- `(http.compress q r)` (`framework/http.pure`) uses Brotli quality 3 when `accept-encoding` allows `br` and gzip level 1 otherwise, for a compressible body of 1 KB or more. `http.compress-at q r level quality` takes both. An `etag` on the response gets `-br` or `-gz` inside its quotes (`"abc"` becomes `"abc-br"`): the compressed body is another representation and must not share a strong tag with the plain one. `http.fresh` accepts the tag back, so a client holding `"abc-br"` gets a 304 that carries `"abc-br"`.
+- `framework/assets.pure` serves a compressible file with no prebuilt `.br` or `.gz` compressed once per worker (`(cached ...)`): Brotli quality 11 up to 1 MB and 5 above when the client accepts `br`, else gzip 9. The tag is the file's with `-br` or `-gz`. Prebuilt variants are still preferred.
+
+Measured on the sandbox Xeon (`make brotli-check` prints the last two rows' kind of table; times are the mean of 20 runs, one core). gzip sizes include its 18 bytes of framing. libbrotli is Google's 1.2.1 through Python, for reference.
+
+| Input | gzip 1 | gzip 9 | br 1 | br 3 | br 5 | br 11 | libbrotli 5 / 11 |
+|---|---|---|---|---|---|---|---|
+| `examples/landing.pure`'s page, 2,231 B | 338 B, 0.030 ms | 338 B, 0.031 ms | 313 B, 0.020 ms | 313 B, 0.043 ms | 313 B, 0.045 ms | 312 B, 0.048 ms | 263 / 241 B |
+| Go's language spec, HTML, 293,108 B | 92,189 B, 3.3 ms | 78,961 B, 20 ms | 82,731 B, 3.3 ms | 77,533 B, 4.9 ms | 73,693 B, 11 ms | 71,867 B, 49 ms | 74,937 / 65,176 B |
+| webcomponents.min.js, 118,419 B | 37,754 B, 1.8 ms | 33,519 B, 5.7 ms | 35,070 B, 1.4 ms | 33,584 B, 1.9 ms | 32,116 B, 3.5 ms | 31,743 B, 7.8 ms | 32,182 / 29,298 B |
+| `src/codegen.c`, 77,343 B | 26,736 B, 1.0 ms | 23,792 B, 5.2 ms | 25,003 B, 0.95 ms | 23,792 B, 1.5 ms | 22,860 B, 2.3 ms | 22,699 B, 4.8 ms | 23,063 / 20,882 B |
+
+So:
+
+- **Dynamic pages:** quality 3 costs about 1.5 times gzip level 1's time and is 11 to 16% smaller on inputs past 50 KB (the size of gzip 9 at a quarter of its time). Quality 1 is as fast as gzip 1 and 6 to 10% smaller.
+- **Static files:** quality 11 is 6 to 9% smaller than gzip 9, and at quality 5 and up it matches or beats libbrotli's quality 5. It is 7 to 10% behind libbrotli's quality 11, which adds an optimal parse, block splitting and the 122 KB static dictionary.
+- **Small pages** (a few KB) gain little: the landing page is 313 bytes against 338. libbrotli's 263 comes from its static dictionary, which Pure leaves out.
+
 ## Checked
 
 All on the sandbox Xeon.
+
+- **Brotli against Google's decoder** (`make brotli-check`, `tests/brotli-check.py`): 300 generated inputs at random qualities 0 to 11 (random bytes, slices and splices of repository files, two-letter text, HTML-like tokens, runs up to 3 MB, the empty input) decode to the same bytes in Python's `brotli` 1.2.1, and 100 more under ASan and UBSan with no errors. Not yet run on ARM64 (no cross toolchain in the sandbox); the code is integer-only and little-endian loads, as on both targets.
 
 - **Against Python's zlib (raw, wbits -15):**
   - 157 inputs: random bytes, text, runs, mixed, and slices of the source and the binary, from 0 bytes to 3 MB.

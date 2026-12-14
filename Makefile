@@ -30,7 +30,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE) build/pure-rt build/pure-rt-lite $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
 
@@ -118,6 +118,10 @@ clean:
 tls-check: build/aws-lc/host/libcrypto.a
 	@mkdir -p build
 	$(CC) -O2 -w $(call FX_FLAGS,host) -o build/tls-check tests/tls-check.c $(call FX_LIBS,host) && build/tls-check && PURE_CRYPTO=own build/tls-check && PURE_CRYPTO=check build/tls-check && tests/tls-interop.sh
+
+# src/brotli.c against Google's decoder (pip install brotli), optimised and under ASan/UBSan (docs/compression.md).
+brotli-check:
+	python3 tests/brotli-check.py 300 src/codegen.c docs/design.md
 
 # src/foreign.c: Wycheproof vectors (pinned, fetched once) on AWS-LC and on the in-tree oracle (docs/foreign.md).
 foreign-check: build/aws-lc/host/libcrypto.a
