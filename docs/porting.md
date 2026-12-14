@@ -34,11 +34,10 @@ What the port found missing, now fixed:
 
 - Inline style, script and JSON-LD: `html.style`, `html.json-script` and `html.script` (`docs/web.md`). The page's script pin equals the hash in its live CSP header.
 - Sealed records could be built by `html.*` definitions in any file. They now belong to their file (`docs/web.md`, Sealed fields).
-- No compression at run time. The 91 KB hero SVG went out raw and LCP was 220 ms worse. Assets without a prebuilt variant are now gzipped once per worker, and `http.compress` gzips dynamic responses (`docs/assets.md`).
+- No compression at run time. The 91 KB hero SVG went out raw and LCP was 220 ms worse. Assets without a prebuilt variant are now compressed once per worker (Brotli, or gzip for clients without `br`), and `http.compress` does the same for dynamic responses (`docs/assets.md`, `docs/compression.md`).
 
 Still missing:
 
-- Brotli at run time (gzip only).
 - Whole-document scripting from the Wasm front end. The page's JS sets cookies, sends a beacon and closes `<details>` menus anywhere on the page. `framework/ui` owns one mounted region and has none of those effects. Compiling this page's view to Wasm gives a 96 KB module (26.6 KB gzip) to replace about 3 KB of gzipped JS, so a page like this keeps its small script (`html.script`).
 
 For a single-page app on both servers with the same data, `PORTCHECK_FIRST_ORIG`/`PORTCHECK_FIRST_PORT` open a URL first in the same browser context (sign in as the same user) and `PORTCHECK_LOCAL_ONLY=1` refuses requests to other origins on both sides, so an error reporter never leaves the machine (`docs/porting-equivalence.md`).

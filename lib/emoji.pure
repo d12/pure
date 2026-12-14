@@ -1,0 +1,42 @@
+; load: lib/bytes.pure lib/utf8.pure lib/graphemedata.pure lib/grapheme.pure
+; Pure standard library: finding emoji in text (UTS #51), by grapheme cluster (lib/grapheme.pure).  A cluster is an
+; emoji when it is a flag (two regional indicators), a keycap ("1" U+FE0F U+20E3), or starts with an Emoji code point
+; that shows as an emoji: Emoji_Presentation, or followed by U+FE0F, a skin-tone modifier or a ZWJ.  So "☺" alone
+; (text presentation) is not one, "☺️" is; "1" is not, "1️⃣" is.  This is what Ruby's unicode-emoji gem's
+; Unicode::Emoji::REGEX finds (tests/unicode.py: every line of emoji-test.txt that is fully or minimally qualified, or a
+; component, is one emoji; unqualified single code points are none; unqualified ZWJ sequences are one), except that a
+; cluster keeps the marks that follow it.
+;   (emoji.all s)     the emoji in s, in order        (emoji.first s)  the first one, "" if none
+;   (emoji.count s)   how many                         (emoji.only s)   s is one or more emoji and nothing else
+;   (emoji.strip s)   s without its emoji
+
+(def emoji.props (cp) (grapheme.prop cp))
+(def emoji.at ((cps (arr int)) i j) ; is the cluster cps[i, j) an emoji?
+  (let c (get cps i 0) (let p (emoji.props c) (let b (shr p 8) (let c2 (get cps (+ i 1) -1)
+    (if (== (band p 15) 6) (and (== (- j i) 2) (== (band (emoji.props c2) 15) 6))
+      (if (not (band b 4)) 0
+        (if (or (or (== c 35) (== c 42)) (and (>= c 48) (<= c 57))) (for k i j h 0 (bor h (== (get cps k 0) 8419)))
+          (if (band b 8) 1
+            (or (or (== c2 65039) (== c2 8205)) (band (shr (emoji.props c2) 8) 16)))))))))))
+(def emoji.spans ((s bytes)) (arr int) ; for each emoji cluster: start code point << 32 | end code point
+  (if (== 0 (for i 0 (len s) h 0 (bor h (shr (bget s i 0) 7)))) (arr 0 i 0)
+    (let cps (utf8.decode s) (let b (grapheme.breaks cps) (let n (len cps)
+      (let ends (for i 0 n a (arr n j n) (let k (- (- n 1) i) (if (== k (- n 1)) a (set a k (if (get b (+ k 1) 0) (+ k 1) (get a (+ k 1) n))))))
+        (let hit (arr n i (and (get b i 0) (emoji.at cps i (get ends i n))))
+          (let m (for i 0 n c 0 (+ c (get hit i 0))) (let pos (for i 0 n a (arr (+ n 1) j 0) (set a (+ i 1) (+ (get a i 0) (get hit i 0))))
+            (for i 0 n a (arr m j 0) (if (get hit i 0) (set a (get pos i 0) (bor (shl i 32) (get ends i n))) a)))))))))))
+(def emoji.cut ((s bytes) (o (arr int)) span) bytes (bytes.slice s (get o (shr span 32) 0) (get o (band span 4294967295) (len s))))
+(def emoji.all ((s bytes)) (arr bytes) (let sp (emoji.spans s) (if (== (len sp) 0) (arr 0 i "")
+  (let o (utf8.offsets s) (arr (len sp) i (emoji.cut s o (get sp i 0)))))))
+(def emoji.count ((s bytes)) (len (emoji.spans s)))
+(def emoji.first ((s bytes)) bytes (get (emoji.all s) 0 ""))
+(def emoji.only ((s bytes)) (let a (emoji.all s) (and (> (len a) 0) (== (for i 0 (len a) t 0 (+ t (len (get a i "")))) (len s)))))
+(def emoji.strip ((s bytes)) bytes (let sp (emoji.spans s) (if (== (len sp) 0) s (let o (utf8.offsets s)
+  (bytes.join (arr (+ (len sp) 1) i (let from (if (== i 0) 0 (get o (band (get sp (- i 1) 0) 4294967295) (len s)))
+    (bytes.slice s from (if (== i (len sp)) (len s) (get o (shr (get sp i 0) 32) (len s)))))))))))
+
+(test emoji-first (and (bytes.eq (emoji.first "My list \xf0\x9f\xa7\x97\xe2\x80\x8d\xe2\x99\x80\xef\xb8\x8f and \xf0\x9f\x93\x9d") "\xf0\x9f\xa7\x97\xe2\x80\x8d\xe2\x99\x80\xef\xb8\x8f") (bytes.eq (emoji.first "none here 1 #") "")))
+(test emoji-text-default (and (== (emoji.count "\xe2\x98\xba") 0) (== (emoji.count "\xe2\x98\xba\xef\xb8\x8f") 1))) ; ☺ vs ☺️
+(test emoji-keycap-flag (and (== (emoji.count "1\xef\xb8\x8f\xe2\x83\xa3 \xf0\x9f\x87\xa8\xf0\x9f\x87\xa6") 2) (== (emoji.count "1 2") 0)))
+(test emoji-skin (bytes.eq (emoji.first "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd!") "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd"))
+(test emoji-only-strip (and (and (emoji.only "\xf0\x9f\x93\x9d\xf0\x9f\x8e\x89") (not (emoji.only "\xf0\x9f\x93\x9d x"))) (bytes.eq (emoji.strip "a\xf0\x9f\x93\x9db\xf0\x9f\x8e\x89c") "abc")))
