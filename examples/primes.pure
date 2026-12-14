@@ -1,0 +1,41 @@
+; load: lib/bytes.pure lib/math.pure lib/sys.pure
+; primes: count the primes below N on every processor (docs/programs.md, Parallel work).  The first step splits
+; [0, N) into segments and returns them as (work ...); the runtime maps primes.main.work over them in forked
+; workers, up to --jobs=K at once (default: every processor), and the second step sums (done ...), which is in the
+; order of work whatever order the workers finished in.  The worker is an ordinary pure function, so the tests call
+; it directly and the count is the one a sequential map gives.
+;   pure run lib/bytes.pure lib/math.pure lib/sys.pure examples/primes.pure primes.main 100000000 --jobs=4
+(rec primes.seg (lo int) (hi int))
+(rec primes.in (args (arr bytes)) (step int) (done (arr int)))
+(rec primes.out (out bytes) (err bytes) (code int) (again int) (work (arr primes.seg)) (jobs int))
+
+(def primes.base (r) bytes ; 1 at every i <= r that is not prime
+  (for p 2 (+ r 1) s (bytes (+ r 1) i (if (< i 2) 1 0))
+    (if (or (bget s p 0) (> (* p p) r)) s
+      (for k 0 (+ (/ (- r (* p p)) p) 1) t s (bset t (+ (* p p) (* k p)) 1)))))
+(def primes.main.work ((g primes.seg)) int ; the primes in [lo, hi): a sieve of the segment by the primes up to sqrt(hi)
+  (let lo (. primes.seg lo g) (let hi (. primes.seg hi g) (let r (math.isqrt hi) (let b (primes.base r)
+    (let s (for p 2 (+ r 1) s (bytes (max 0 (- hi lo)) i 0)
+        (if (bget b p 1) s
+          (let st (max (* p p) (* (/ (+ lo (- p 1)) p) p))
+            (for k 0 (if (< st hi) (+ (/ (- (- hi 1) st) p) 1) 0) t s (bset t (- (+ st (* k p)) lo) 1)))))
+      (for i (max lo 2) hi n 0 (+ n (== (bget s (- i lo) 1) 0)))))))))
+(def primes.size () (shl 1 21))
+(def primes.segs (n) (arr primes.seg) (arr (/ (+ (max n 0) (- (primes.size) 1)) (primes.size)) k (new primes.seg (* k (primes.size)) (min n (* (+ k 1) (primes.size))))))
+(def primes.sum ((a (arr int))) (for i 0 (len a) n 0 (+ n (get a i 0))))
+(def primes.main ((x primes.in)) primes.out
+  (let a (. primes.in args x) (let n (bytes.parse-int (get (sys.positional a (arr 0 i "")) 0 ""))
+    (if (== (. primes.in step x) 0)
+      (if (<= n 0) (new primes.out "" "usage: primes N [--jobs=K]\n" 2 0 (arr 0 i (new primes.seg 0 0)) 0)
+        (new primes.out "" "" 0 1 (primes.segs n) (sys.option-int a "--jobs" 0)))
+      (new primes.out (bytes.concat (bytes.format-int (primes.sum (. primes.in done x))) "\n") "" 0 0 (arr 0 i (new primes.seg 0 0)) 0)))))
+
+(def primes.slow (lo hi) (for i (max lo 2) hi n 0 (+ n (for d 2 i p 1 (if (== (% i d) 0) 0 p))))) ; trial division, the reference
+(test primes-segment-matches-trial-division
+  (and (== (primes.main.work (new primes.seg 0 1000)) 168)
+    (and (== (primes.main.work (new primes.seg 1000 2000)) (primes.slow 1000 2000)) (== (primes.main.work (new primes.seg 7 8)) 1))))
+(test primes-splits-and-sums
+  (let o (primes.main (new primes.in (arr 2 i (if (== i 0) "5000000" "--jobs=3")) 0 (arr 0 i 0)))
+    (and (and (== (len (. primes.out work o)) 3) (== (. primes.out jobs o) 3))
+      (and (== (. primes.seg hi (get (. primes.out work o) 2 (new primes.seg 0 0))) 5000000)
+        (bytes-same (. primes.out out (primes.main (new primes.in (arr 1 i "10") 1 (arr 2 i (+ i 4))))) "9\n")))))
