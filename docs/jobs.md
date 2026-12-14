@@ -53,7 +53,7 @@ A job is a key, so enqueueing is a `db-put` in the transaction that wants the jo
 | `(jobs.enqueue d now kind args)`, `(jobs.enqueue-at d at kind args)` | queue a job; `kind` and `args` come from the app's job sum: `(S.kind v)`, `(S.args v)` (below) |
 | `(jobs.ensure d name at kind args)` | schedule a recurring job once under `name`; later calls change nothing, so a tick can call it every time |
 | `(jobs.next-slot now period offset)` | cron-style times: daily at 03:00 UTC is `(jobs.next-slot now 86400000 10800000)` |
-| `(jobs.pick d now lease)` | `(idle (wait))`, or `(run (j jobs.job) (db db))`: the first due job, claimed until `now + lease` |
+| `(jobs.pick d now lease)` | `(idle (wait int) (db db))` with `d` unchanged, or `(run (j jobs.job) (db db))`: the first due job, claimed until `now + lease`. Either way `(jobs.after p)` is safe to commit (`jobs-idle-keeps-db`). |
 | `(jobs.done d j)` | finished: removed |
 | `(jobs.retry d j now max)` | again after a backoff (1 s doubling to 1 h, plus up to 25% spread by id), or to the dead set after `max` runs |
 | `(jobs.fail d j)` | to the dead set (`~qd/`), kept for inspection and never run again |

@@ -136,7 +136,7 @@
     (tick (x) (let now (. tick.in now x)
       (if (oidc.due d (google c) now) (new work-out (oidc.fetching d (google c) now) 0 (make work-next oidc.google.keys 0 (oidc.keys-req (google c))))
         (if (oidc.due d (apple c) now) (new work-out (oidc.fetching d (apple c) now) 0 (make work-next oidc.apple.keys 0 (oidc.keys-req (apple c))))
-          (case jobs.picked (jobs.pick d now (job-lease)) (idle (w) (new work-out d (min w (oidc.retry-ms)) (make work-next done))) (run (jb d1) (perform d1 jb now c)))))))
+          (case jobs.picked (jobs.pick d now (job-lease)) (idle (w di) (new work-out d (min w (oidc.retry-ms)) (make work-next done))) (run (jb d1) (perform d1 jb now c)))))))
     (oidc.google.keys (st o x) (finished (oidc.after-keys d (google c) o (. tick.in now x))))
     (oidc.apple.keys (st o x) (finished (oidc.after-keys d (apple c) o (. tick.in now x))))
     (oidc.apple.token (jb o x) (finished (exchanged d jb o (. tick.in now x))))))

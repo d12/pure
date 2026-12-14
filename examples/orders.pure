@@ -59,7 +59,7 @@
 
 ; ---- tests: each step is a pure function of a db and an event
 (def orders.req ((m bytes) (p bytes) (b bytes)) http.in
-  (new http.in (bytes.concat (bytes.concat (bytes.concat (bytes.concat m " ") p) (bytes.concat " HTTP/1.1\r\ncontent-length: " (bytes.format-int (len b)))) (bytes.concat "\r\n\r\n" b)) 0 "" "" "" ""))
+  (new http.in (bytes.concat (bytes.concat (bytes.concat (bytes.concat m " ") p) (bytes.concat " HTTP/1.1\r\ncontent-length: " (bytes.format-int (len b)))) (bytes.concat "\r\n\r\n" b)) 0 "" "" "" "" "" ""))
 (def orders.go ((d db) (m bytes) (p bytes) (b bytes)) orders.res (orders.main d (make orders.ev start (orders.req m p b))))
 (def orders.code ((r orders.res)) (case orders.wire (. orders.res next r) (reply (o) (bytes.parse-int (bytes.slice (. http.out out o) 9 12))) (archive.put (id c) -1)))
 (def orders.on ((r orders.res) (o archive.out)) orders.res

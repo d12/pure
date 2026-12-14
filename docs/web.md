@@ -48,6 +48,14 @@ JSON is a data format, not a web one, so it lives in the standard library.
 
 **Reading.** `json.valid` is a strict RFC 8259 validator: one pass, an int state (mode, depth, a stack of 40 object/array bits, UTF-8 state). The readers take the document and an index and return an index, so nothing is copied or built into a tree (Pure has no recursive types): `(json.field s 0 "user")`, `(json.at s i 3)`, `json.length`, `json.kind`, `json.str-at` (decodes escapes and surrogate pairs; a lone surrogate becomes U+FFFD), `json.int-at` (canonical integers that fit 64 bits, else the default), `json.bool-at`, and `json.get-str` / `json.get-int` for top-level members. Validate once at the edge: the feed answers 400 to any `application/json` body that `json.valid` rejects, before routing. Duplicate member names: the first wins. Decoding 1 MB of escaped string and validating 2 MB takes about 0.7 s in all (sandbox).
 
+**Canonical JSON** (`json.canonical s`, RFC 8785/JCS), for signatures over JSON such as a render spec in a signed URL:
+- **Form:** members sorted by name, no white space, strings escaped only where `JSON.stringify` escapes them, and numbers printed as ECMAScript prints them (`1.50` gives `1.5`, `1e21` gives `1e+21`, `1E-7` gives `1e-7`, `-0` gives `0`).
+- **Invalid input:** `""` for a document `json.valid` refuses.
+- **Name order:** names sort by the bytes of their decoded UTF-8, which is code point order. RFC 8785 sorts by UTF-16 units, and the two orders differ only between names holding U+E000 to U+FFFF and names holding characters beyond U+FFFF.
+- **Checked:** on 300 random documents (nesting, escapes, emoji, U+2028, floats such as `5e-324`, `1e300`, `2^53`, compact and indented input), it is byte-identical to Node's `JSON.stringify` with keys sorted at every level.
+- **How:** it uses no recursion. Every token gets a sort key from the ranks of the members that enclose it, and one `order-bytes` sort puts them in canonical order.
+- **Speed:** 0.32 s for a 1.1 MB document. Python's C `json` takes 0.04 s for `dumps(sort_keys=True)`. That is plenty for signing specs, and slow for bulk data.
+
 ## Forms (`framework/http.pure`)
 
 `(http.form body name)` and `(http.query req name)` return a decoded value; `http.form-raw` the encoded one. `http.pct-decode` is linear (it was quadratic in the feed): `%XY` with two hex digits is a byte, `+` a space, and anything else, a stray `%` included, is kept. `http.is-form`, `http.is-json`, `(http.redirect location)` (303).
