@@ -79,6 +79,27 @@ static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLL
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
 #endif
+/* pure serve --reload: which files changed, told by the kernel rather than found by polling.  Linux: inotify on the
+ *   directories of the loaded files (editors save by rename, so the directory is what sees every kind of save), on a
+ *   finished write (close) or rename, not on each write, so a half-written file is not read; the
+ *   event names the file.  os_watch_read calls f(wd, name) per event, f(-1, 0) when events were lost or a watched
+ *   directory went away (look at everything).  Events are queued during the write or rename itself, so a save that
+ *   returned before a request arrived is in the queue when the request is read.  macOS: none yet (-1): reload polls. */
+#if defined(__APPLE__)
+static int os_watch_open(void) { return -1; }
+static int os_watch_dir(int fd, const char *dir) { (void)fd; (void)dir; return -1; }
+static void os_watch_read(int fd, void (*f)(int, const char *)) { (void)fd; (void)f; }
+#else
+#include <sys/inotify.h>
+static int os_watch_open(void) { return inotify_init1(IN_NONBLOCK | IN_CLOEXEC); }
+static int os_watch_dir(int fd, const char *dir) { return inotify_add_watch(fd, dir, IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF); }
+static void os_watch_read(int fd, void (*f)(int, const char *)) {
+    char b[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
+    for (;;) { ssize_t n = read(fd, b, sizeof b); if (n <= 0) return;
+        for (char *p = b; p < b + n; ) { struct inotify_event *e = (struct inotify_event *)p; p += sizeof *e + e->len;
+            if (e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) f(-1, 0); else if (e->len) f(e->wd, e->name); } }
+}
+#endif
 /* pure serve --reload: has a file changed since it was last read?  (modification time in ns, size, inode) */
 #if defined(__APPLE__)
 static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
