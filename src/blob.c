@@ -35,31 +35,53 @@ static void blob_dir_init(const char *dbdir) {
  * more).  path is relative to DIR, without a leading slash; anything not indexed at startup, "../x" included, is "".
  * Under test and run there are no directories, so file-ref is "" and a test of a file handler uses blob-of. */
 static i64 blob_bytes(const u8 *p, size_t n); static i64 blob_mkref(const u8 *h, u64 n);
-typedef struct { char *k; size_t kn; u8 h[32]; const u8 *p; size_t n; } FsE;
+typedef struct { char *k; size_t kn; u8 h[32]; const u8 *p; size_t n; struct stat st; u8 cur, seen; } FsE;
 static FsE *fs_e; static int fs_n, fs_cap; static int *fs_byk, *fs_byh; static u64 fs_mask;
+static const char *fs_spec[64]; static int fs_nspec, fs_scan; static double fs_last; /* fs_scan: a rescan under pure serve --reload */
+static FsE *fs_by_key(const char *k, size_t n);
 static u64 fs_hk(const char *k, size_t n) { u64 h = 0x9e3779b97f4a7c15ULL; for (size_t i = 0; i < n; i++) h = fmix(h ^ (u8)k[i]); return h; }
 static void fs_walk(const char *name, const char *root, const char *rel, int depth) {
     char d[4200]; snprintf(d, sizeof d, "%s%s%s", root, *rel ? "/" : "", rel); DIR *dp = opendir(d); if (!dp) die("--files %s: cannot read %s", name, d);
     struct dirent *de; while ((de = readdir(dp))) { if (de->d_name[0] == '.') continue;
         char r[4200], f[8400]; snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", de->d_name); snprintf(f, sizeof f, "%s/%s", root, r); struct stat st; if (stat(f, &st)) continue;
         if (S_ISDIR(st.st_mode)) { if (depth < 32) fs_walk(name, root, r, depth + 1); continue; } if (!S_ISREG(st.st_mode)) continue;
-        int fd = open(f, O_RDONLY); if (fd < 0) die("--files: cannot open %s", f); size_t n = st.st_size; const u8 *m = (const u8 *)"";
-        if (n) { m = mmap(0, n, PROT_READ, MAP_SHARED, fd, 0); if (m == MAP_FAILED) die("--files: cannot map %s", f); } close(fd);
+        char k[8400]; size_t kn = (size_t)snprintf(k, sizeof k, "%s/%s", name, r);
+        if (fs_scan) { FsE *o = fs_by_key(k, kn); if (o && os_file_same(&st, &o->st)) { o->seen = 1; continue; } }
+        int fd = open(f, O_RDONLY); if (fd < 0) { if (fs_scan) continue; die("--files: cannot open %s", f); }
+        if (fs_scan && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); continue; }
+        size_t n = st.st_size; const u8 *m = (const u8 *)"";
+        if (n) { m = mmap(0, n, PROT_READ, MAP_SHARED, fd, 0); if (m == MAP_FAILED) { if (fs_scan) { close(fd); continue; } die("--files: cannot map %s", f); } } close(fd);
         if (fs_n == fs_cap) { fs_cap = fs_cap ? 2 * fs_cap : 256; fs_e = realloc(fs_e, fs_cap * sizeof *fs_e); if (!fs_e) die("oom"); }
-        FsE *e = &fs_e[fs_n++]; e->kn = strlen(name) + 1 + strlen(r); e->k = xmalloc(e->kn + 1); snprintf(e->k, e->kn + 1, "%s/%s", name, r);
-        sha256(m, n, e->h); e->p = m; e->n = n; }
+        FsE *e = &fs_e[fs_n++]; e->kn = kn; e->k = xmalloc(kn + 1); memcpy(e->k, k, kn + 1);
+        sha256(m, n, e->h); e->p = m; e->n = n; e->st = st; e->cur = 1; e->seen = 1; }
     closedir(dp);
 }
 static void fs_add(const char *spec) { /* NAME=DIR; call fs_index once all are added */
     const char *eq = strchr(spec, '='); if (!eq || eq == spec || eq - spec >= 64 || memchr(spec, '/', eq - spec)) die("--files NAME=DIR (NAME without '/')");
     char nm[64]; memcpy(nm, spec, eq - spec); nm[eq - spec] = 0; struct stat st; if (stat(eq + 1, &st) || !S_ISDIR(st.st_mode)) die("--files %s: %s is not a directory", nm, eq + 1);
-    fs_walk(nm, eq + 1, "", 0);
+    fs_walk(nm, eq + 1, "", 0); if (fs_nspec < 64) fs_spec[fs_nspec++] = spec;
 }
 static void fs_index(void) { /* two open-addressing tables over the entries: by name/path and by content hash */
     if (!fs_n) return; u64 sz = 16; while (sz < 2 * (u64)fs_n) sz *= 2; fs_mask = sz - 1; fs_byk = xmalloc(sz * sizeof *fs_byk); fs_byh = xmalloc(sz * sizeof *fs_byh);
     for (u64 i = 0; i < sz; i++) fs_byk[i] = fs_byh[i] = -1;
-    for (int i = 0; i < fs_n; i++) { u64 j = fs_hk(fs_e[i].k, fs_e[i].kn) & fs_mask; while (fs_byk[j] >= 0) j = (j + 1) & fs_mask; fs_byk[j] = i;
-        u64 h; memcpy(&h, fs_e[i].h, 8); j = h & fs_mask; while (fs_byh[j] >= 0) j = (j + 1) & fs_mask; fs_byh[j] = i; }
+    for (int i = 0; i < fs_n; i++) { if (fs_e[i].cur) { u64 j = fs_hk(fs_e[i].k, fs_e[i].kn) & fs_mask; while (fs_byk[j] >= 0) j = (j + 1) & fs_mask; fs_byk[j] = i; }
+        u64 h; memcpy(&h, fs_e[i].h, 8); u64 j = h & fs_mask; while (fs_byh[j] >= 0) j = (j + 1) & fs_mask; fs_byh[j] = i; }
+}
+static FsE *fs_by_key(const char *k, size_t n) { if (!fs_n || !fs_byk) return 0;
+    for (u64 j = fs_hk(k, n) & fs_mask; fs_byk[j] >= 0; j = (j + 1) & fs_mask) { FsE *e = &fs_e[fs_byk[j]]; if (e->kn == n && !memcmp(e->k, k, n)) return e; } return 0; }
+/* pure serve --reload: each worker looks at its --files directories again (a front end rebuilt by `pure wasm --watch`).
+ * A changed file is a new entry; the old one keeps its mapping and stays findable by hash, so a reference already
+ * handed out still reads the bytes it named, and only the name moves to the new content (a new hash, a new ETag).
+ * Writers should replace a file by rename, as `pure wasm` does: a file rewritten in place changes under its mapping. */
+static void fs_rescan(void) {
+    if (!fs_nspec) return; double t = now(); if ((t - fs_last) * 1e3 < 100) return; fs_last = t;
+    int n0 = fs_n; for (int i = 0; i < fs_n; i++) fs_e[i].seen = 0;
+    fs_scan = 1; for (int i = 0; i < fs_nspec; i++) { const char *eq = strchr(fs_spec[i], '='); char nm[64]; memcpy(nm, fs_spec[i], eq - fs_spec[i]); nm[eq - fs_spec[i]] = 0;
+        struct stat st; if (!stat(eq + 1, &st) && S_ISDIR(st.st_mode)) fs_walk(nm, eq + 1, "", 0); } fs_scan = 0;
+    int moved = fs_n != n0; for (int i = 0; i < n0; i++) if (fs_e[i].cur && !fs_e[i].seen) { fs_e[i].cur = 0; moved = 1; }
+    if (!moved) return; /* the new entries replace their names: drop the older entries' claim on them */
+    for (int i = n0; i < fs_n; i++) { FsE *o = fs_by_key(fs_e[i].k, fs_e[i].kn); if (o) o->cur = 0; }
+    free(fs_byk); free(fs_byh); fs_byk = fs_byh = 0; fs_index();
 }
 static FsE *fs_by_hash(const u8 *h) { if (!fs_n) return 0; u64 x; memcpy(&x, h, 8); for (u64 j = x & fs_mask; fs_byh[j] >= 0; j = (j + 1) & fs_mask) if (!memcmp(fs_e[fs_byh[j]].h, h, 32)) return &fs_e[fs_byh[j]]; return 0; }
 static i64 file_ref_prim(i64 nm, i64 path) {

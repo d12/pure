@@ -72,6 +72,9 @@
 (def ui.mount ((wasm bytes) (flags bytes) now (view html)) html
   (html.el "div" (html.attrs+ (html.attrs3 (html.attr "id" "pure-root") (html.attr "data-wasm" wasm) (html.attr "data-flags" flags))
     (html.attr "data-now" (bytes.format-int now))) view))
+(def ui.mount-hot ((wasm bytes) (flags bytes) now (view html)) html ; development: ui.js swaps in each rebuild of the module (hot reload)
+  (html.el "div" (html.attrs+ (html.attrs3 (html.attr "id" "pure-root") (html.attr "data-wasm" wasm) (html.attr "data-flags" flags))
+    (html.attrs+ (html.attr "data-now" (bytes.format-int now)) (html.attr "data-hot" "1"))) view))
 (def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
   (html.doc title (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
     head (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))

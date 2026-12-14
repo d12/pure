@@ -180,6 +180,19 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
         if (o && rl_bnd[d->sym] == 2) { int same = o->kind == d->kind && o->np == d->np && o->rty == d->rty; for (int k = 0; same && k < d->np; k++) same = o->pty[k] == d->pty[k];
             if (!same) RL_FAIL("%s is called by the host: its parameters and result cannot change without a restart", sym_name[d->sym]); }
         rl_chg[d->sym] = 1; rl_ds[nc++] = d; }
+    /* (zero T) and (with T ...) become T's fields when their form is parsed, and parsing saw the loaded T: with the changed records in
+     * place, every form that names one is parsed again (a kept form joins what changed) */
+    { int nz = nc, *rs = xmalloc((nz + 1) * sizeof(int)), nr = 0; Def **old = xmalloc((nz + 1) * sizeof(Def *));
+      for (int i = 0; i < nz; i++) if (rl_ds[i]->kind == D_REC) { rs[nr] = rl_ds[i]->sym; old[nr] = defs[rs[nr]]; defs[rs[nr]] = rl_ds[i]; nr++; }
+      for (int r = 0; r < nr; r++) { char nd[300], nw[300]; int ndn = snprintf(nd, sizeof nd, "(zero %s)", sym_name[rs[r]]), nwn = snprintf(nw, sizeof nw, "(with %s ", sym_name[rs[r]]); if (nwn >= (int)sizeof nw) continue;
+        for (int fi = 0; fi < ld_n; fi++) { const char *t = isch[fi] ? rl_dtxt[fi] : ld_file[fi].t; LdFile *X = isch[fi] ? &rl_nix[fi] : &ld_file[fi]; if (!t) continue;
+            for (int k = 0; k < X->nf; k++) { int sy = X->f[k].sym; if (sy < 0 || !rl_own[sy] || (!memmem(t + X->f[k].off, X->f[k].n, nd, ndn) && !memmem(t + X->f[k].off, X->f[k].n, nw, nwn))) continue;
+                set_fix_dir(ld_paths[fi]); die_jmp = &dj; rp = t + X->f[k].off; rend = rp + X->f[k].n; rl_base = rl_ptr = t; rl_end = t + (isch[fi] ? rl_dlen[fi] : ld_file[fi].n); rl_path = ld_paths[fi];
+                Def *d = parse_def(readx()); die_jmp = 0; rp = srp; rend = srend; rl_base = rl_ptr = rl_end = 0; rl_path = 0;
+                if (rl_chg[sy]) { for (int q = 0; q < nc; q++) if (rl_ds[q]->sym == sy) rl_ds[q] = d; continue; }
+                if (nc == rl_cd) { rl_cd = 2 * rl_cd; rl_ds = realloc(rl_ds, rl_cd * sizeof(Def *)); } /* past nc: only the unchanged, read no more */
+                rl_chg[sy] = 1; rl_ds[nc++] = d; } } }
+      for (int r = 0; r < nr; r++) defs[rs[r]] = old[r]; free(rs); free(old); }
     /* what was removed: nothing left may call it, and the host must not need it */
     for (int i = 0; i < nall; i++) { int s = all_syms[i], f = def_file[s]; if (!f || !isch[f - 1] || rl_own[s]) continue;
         { const char *nm = sym_name[s]; size_t n = strlen(nm); if (n && nm[n - 1] == '>' && strchr(nm, '<')) continue; } /* a generic's instance: made by the forms that name it, kept */
@@ -266,8 +279,9 @@ static void rl_park_add(Conn *c) { if (c->parked) return; c->parked = 1;
     if (rl_npark == rl_cpark) { rl_cpark = rl_cpark ? 2 * rl_cpark : 64; rl_park = realloc(rl_park, rl_cpark * sizeof *rl_park); if (!rl_park) die("oom"); } rl_park[rl_npark++] = c; }
 static void rl_park_del(Conn *c) { if (!c->parked) return; c->parked = 0; for (int i = 0; i < rl_npark; i++) if (rl_park[i] == c) { rl_park[i] = rl_park[--rl_npark]; return; } }
 static void ready_add(Conn *c, int dead); static void run_conn(Conn *c);
+static void fs_rescan(void);
 static void rl_turn(void) { /* once per loop turn: look at the files; parked messages try again at every look */
-    if (!rl_on) return; double t = now();
+    if (!rl_on) return; double t = now(); fs_rescan();
     if (rl_wfd >= 0) { H v = rl_live; rl_check(0); if (!rl_npark || (heq(v, rl_live) && (t - rl_last) * 1e3 < rl_poll)) return; rl_last = t; }
     else { if ((t - rl_last) * 1e3 < rl_poll) return; rl_check(0); }
     if (!rl_npark) return; int n = rl_npark; Conn **p = xmalloc(n * sizeof *p); memcpy(p, rl_park, n * sizeof *p);
