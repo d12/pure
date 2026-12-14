@@ -242,7 +242,21 @@ static int bundle_write(char **files, int nf, const char *entry, const char *out
     size_t n; char *exe = read_file(self, &n);
     { size_t k = n; if (n > 16 && !memcmp(exe + n - 8, bundle_magic, 8)) { u64 pl; memcpy(&pl, exe + n - 16, 8); k = n - 16 - pl; } n = k; } /* never nest a bundle */
     Buf b = { 0 }; bput(&b, exe, n); free(exe); size_t p0 = b.n;
-    bput32(&b, nf); for (int i = 0; i < nf; i++) { size_t m; char *t = read_file(files[i], &m); bput32(&b, strlen(files[i])); bput(&b, files[i], strlen(files[i])); u64 mm = m; bput(&b, &mm, 8); bput(&b, t, m); free(t); }
+    /* only the forms the entry needs: its static closure (definitions, records), the expansions that make any of
+     * them, and every template (instances are made again when a kept form names them).  Tests, claims and unused
+     * library code stay out, so a run parses and compiles what it can execute and nothing else. */
+    u8 *keep = xcalloc(MAXSYM, 1); int *st = xmalloc(MAXSYM * sizeof(int)), sp = 0, root = intern(entry, strlen(entry));
+    if (root >= 0 && defs[root]) { keep[root] = 1; st[sp++] = root; }
+    while (sp) { Def *d = defs[st[--sp]]; if (!d) continue; for (int i = 0; i < d->ncallees; i++) { int c = d->callees[i]; if (c >= 0 && !keep[c]) { keep[c] = 1; st[sp++] = c; } } }
+    bput32(&b, nf);
+    for (int i = 0; i < nf; i++) { bput32(&b, strlen(files[i])); bput(&b, files[i], strlen(files[i]));
+        Buf t = { 0 }; LdFile *L = ld_file && i < ld_n ? &ld_file[i] : NULL;
+        if (!L || !L->t) { size_t m; char *r = read_file(files[i], &m); bput(&t, r, m); free(r); }
+        else for (int k = 0; k < L->nf; k++) { int y = L->f[k].sym, use = y == -1 || (y >= 0 && keep[y]);
+            if (y <= -2) { LdForm *f = &ld_forms[-2 - y]; for (int j = 0; j < f->nsyms && !use; j++) use = keep[f->syms[j]]; }
+            if (use) { bput(&t, L->t + L->f[k].off, L->f[k].n); bput(&t, "\n", 1); } }
+        u64 mm = t.n; bput(&b, &mm, 8); bput(&b, t.p, t.n); free(t.p); }
+    free(keep); free(st);
     bput32(&b, strlen(entry)); bput(&b, entry, strlen(entry)); u64 pl = b.n - p0; bput(&b, &pl, 8); bput(&b, bundle_magic, 8);
     int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0755); if (fd < 0) die("build: cannot write %s", out);
     for (size_t o = 0; o < b.n;) { ssize_t r = write(fd, b.p + o, b.n - o); if (r <= 0) die("build: write %s", out); o += r; } fchmod(fd, 0755); close(fd);
