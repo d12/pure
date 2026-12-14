@@ -19,16 +19,12 @@
 (def bd.main ((x http.in)) http.out (http.send (bd.handle (http.parse x))))
 (def bd.status ((q http.request)) (http.status-code (. http.response status (bd.handle q))))
 
+(def bd.in-bounds ((q http.request)) ; POST /items with a title of 1..200 bytes and a count of 0..100, as the server reads them
+  (let b (. http.request body q) (and (bd.items q) (and (bd.title-ok (json.get-str b "title")) (bd.count-ok (json.get-int b "count" -1))))))
 ; ---- claims, over every request q
 (prove bd-never-5xx ((q http.request)) (< (bd.status q) 500))
-(prove bd-in-bounds-200 ((q http.request))
-  (let b (. http.request body q)
-    (or (not (and (bd.items q) (and (bd.title-ok (json.get-str b "title")) (bd.count-ok (json.get-int b "count" -1)))))
-      (== (bd.status q) 200))))
-(prove bd-out-of-bounds-422 ((q http.request))
-  (let b (. http.request body q)
-    (or (not (and (bd.items q) (not (and (bd.title-ok (json.get-str b "title")) (bd.count-ok (json.get-int b "count" -1))))))
-      (== (bd.status q) 422))))
+(prove bd-in-bounds-200 ((q http.request)) (or (not (bd.in-bounds q)) (== (bd.status q) 200)))
+(prove bd-out-of-bounds-422 ((q http.request)) (or (or (not (bd.items q)) (bd.in-bounds q)) (== (bd.status q) 422)))
 (prove wrong-bd-always-200 ((q http.request)) (== (bd.status q) 200))
 
 ; ---- tests
