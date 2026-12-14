@@ -57,7 +57,7 @@
     (posts_hidden_from_social_feed (. users posts_hidden_from_social_feed u)) (profile_hidden (. users profile_hidden u))
     (profile_image_url (profile-image u im)) (send_animations_enabled (. users send_animations_enabled u))
     (showPatreonBadge (and (. users display_patreon_badge u) (perks u))) (swipe_animations_enabled (. users swipe_animations_enabled u))
-    (administratedGyms (admin-slugs d (. users id u))) (climb_appearance (json.raw-ok (. users climb_appearance u)))
+    (accountDeletionScheduledFor (deletion-at d (. users id u))) (administratedGyms (admin-slugs d (. users id u))) (climb_appearance (json.raw-ok (. users climb_appearance u)))
     (climbs_at_official_climbs_gym 0)
     (custom_climbs_layout (or-default (. users custom_climbs_layout u) (if (. users compact_mode u) "compact" "standard")))
     (darkMode (and (perks u) (. users dark_mode u))) (denied_notifications_permissions_popup (. users denied_notifications_permissions_popup u))

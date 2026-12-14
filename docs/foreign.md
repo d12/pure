@@ -74,7 +74,7 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 
 | Primitive | Contract (what proofs may assume) | Checked at run time by |
 |---|---|---|
-| `hmac-sha256`, `mac`, `blake3` | 32 bytes | the wrapper (HMAC length) |
+| `hmac-sha256`, `sha256`, `mac`, `blake3` | 32 bytes | the wrapper (HMAC length) |
 | `sign` | 64 bytes; `(sig-verify (++ "E" (public-key n)) m (sign n m)) = 1` | p256_sign verifies every signature it makes under the key's public key |
 | `public-key`, `p256-public` | 65 bytes starting 04 (`p256-public`: or "" unless a 32-byte scalar) | the wrapper (point encoding) |
 | `sig-verify` | 0 or 1 | by construction |

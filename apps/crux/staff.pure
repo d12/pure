@@ -89,4 +89,4 @@
     (if (route.post q "/api/gyms/:gym_slug/update_admin_role") (api-staff-role x)
     (if (route.post q "/api/gyms/:gym_slug/toggle_can_manage_gym") (api-toggle-manager x)
     (if (route.post q "/api/gyms/:gym_slug/update_info") (api-gym-info x)
-      (profile-calls x)))))))))
+      (account-calls x)))))))))

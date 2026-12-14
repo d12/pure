@@ -5,9 +5,11 @@
 
 (def notifs-ok ((s notifications.saved) (d db)) db (case notifications.saved s (ok (d2) d2) (taken (i) d)))
 (def notify ((d db) uid (kind bytes) (pt bytes) pid actor cc now) db ; Notification::KIND.create(user:, post:, ...); guests get none
-  (if (not (users.has d uid)) d
+  (if (or (not (users.has d uid)) (blocks d uid (causer d pt pid actor cc))) d ; nobody hears from someone they blocked
     (notifs-ok (notifications.save d (with notifications (notifications.blank) (id (notifications.next-id d)) (type (bytes.concat "Notification::" kind))
       (user_id uid) (post_type pt) (post_id pid) (fist_bumper_id actor) (climb_comment_id cc) (created_at now) (updated_at now))) d)))
+(def causer ((d db) (pt bytes) pid actor cc) ; who caused a notice: the fist bumper, else the comment's or the post's writer
+  (if (> actor 0) actor (if (> cc 0) (if (climb_comments.has d cc) (. climb_comments user_id (climb_comments.get d cc)) 0) (post-author d pt pid))))
 (def drop-notices ((d db) (pt bytes) pid) db ; has_many :notifications, as: :post, dependent: :destroy
   (let n (notifications.by-post.count d pt pid) (let ids (arr n i (. notifications id (notifications.by-post.nth d pt pid i)))
     (for i 0 n e d (notifications.del e (get ids i 0))))))

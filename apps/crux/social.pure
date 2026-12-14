@@ -80,9 +80,10 @@
 (def count-comments ((d db) cid) db (case climbs.saved (climbs.save d (with climbs (climbs.get d cid) (climb_comments_count (climb_comments.by-climb_id.count d cid)))) (ok (z) z) (taken (i) d)))
 (def api-comments ((x cx)) http.tx ; GET /api/climb_comments/:id: the climb's comments, oldest first
   (let d (. cx db x) (let c (seen-climb x) (let cid (. climbs id c) (if (== cid 0) (no-climb x)
-    (let n (min (climb_comments.by-climb_id.count d cid) 5000) (let cs (arr n i (climb_comments.by-climb_id.nth d cid i))
-      (let o (sort.order-ints (arr n i (. climb_comments created_at (get cs i (zero climb_comments)))))
-        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x)))))))))))))))
+    (let m (min (climb_comments.by-climb_id.count d cid) 5000) (let all (arr m i (climb_comments.by-climb_id.nth d cid i))
+      (let cs (let k (search.compact (arr m i i) (arr m i (not (blocks d (. cx uid x) (. climb_comments user_id (get all i (zero climb_comments))))))) (arr (len k) i (get all (get k i 0) (zero climb_comments))))
+      (let n (len cs) (let o (sort.order-ints (arr n i (. climb_comments created_at (get cs i (zero climb_comments)))))
+        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x)))))))))))))))))
 (def api-comment ((x cx)) http.tx ; GET /api/climb_comments/:id/show
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
     (if (climb_comments.has d id) (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x))) (fail d 404 "Couldn't find that comment")))))
@@ -162,8 +163,10 @@
 (def api-replies ((x cx)) http.tx ; GET /api/climb_comments/:id/replies: oldest first
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let n (min (comment_replies.by-parent_type-parent_id.count d "ClimbComment" id) 5000)
     (if (not (climb_comments.has d id)) (fail d 404 "Couldn't find that comment")
-      (let rs (arr n i (comment_replies.by-parent_type-parent_id.nth d "ClimbComment" id i)) (let o (sort.order-ints (arr n i (. comment_replies created_at (get rs i (zero comment_replies)))))
-        (ok-json d (json.list (arr n i (reply-json d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x))))))))))))
+      (let all (arr n i (comment_replies.by-parent_type-parent_id.nth d "ClimbComment" id i))
+      (let rs (let k (search.compact (arr n i i) (arr n i (not (blocks d (. cx uid x) (. comment_replies user_id (get all i (zero comment_replies))))))) (arr (len k) i (get all (get k i 0) (zero comment_replies))))
+      (let o (sort.order-ints (arr (len rs) i (. comment_replies created_at (get rs i (zero comment_replies)))))
+        (ok-json d (json.list (arr (len rs) i (reply-json d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x)))))))))))))
 (def api-add-reply ((x cx)) http.tx ; POST /api/comment_replies {parent_type, parent_id, body, cloudflare_attachment_*, user_in_attachment_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let ty (body-str q "parent_type") (let pid (body-int q "parent_id") (let gid (parent-gym d ty pid)
     (if (== gid 0) (fail d 404 "Couldn't find what you replied to")
@@ -185,7 +188,7 @@
     (in-csv (bytes.slice (. gyms opted_in_activity_feed_items g) 1 (- (len (. gyms opted_in_activity_feed_items g)) 1)) t)))
 (def feed-ok ((d db) (a activity_feed_items) (g gyms) uid) ; on_gym_public_climbs, visible_to_user, and the gym's types
   (let cid (. activity_feed_items climb_id a)
-    (and (feed-type g (. activity_feed_items activity_type a))
+    (and (and (feed-type g (. activity_feed_items activity_type a)) (not (blocks d uid (. activity_feed_items user_id a))))
       (or (not (climbs.has d cid)) (let c (climbs.get d cid) (and (gym-climb c) (visible c uid)))))))
 (def api-activity-feed ((x cx)) http.tx
   (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (route.seg q 3)) (let uid (. cx uid x)

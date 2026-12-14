@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -227,3 +227,28 @@
 (test crux-gym-info (let d (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/update_info" "{\"name\":\"Granite Hall East\",\"description\":\"Bouldering\",\"location\":\"Testville\"}" 8))
   (has (get-as d "/api/gym_by_slug/granite-hall" "" 0) "Granite Hall East")))
 (test crux-gym-info-name (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/update_info" "{\"name\":\"\"}" 8))) 400))
+; ---- settings and account (account.pure)
+(test crux-settings-privacy (let t (post-as (world) "/api/update_privacy_settings" "{\"profile_hidden\":true}" 7)
+  (and (has (. http.tx res t) "\"profile_hidden\":true") (. users profile_hidden (users.get (. http.tx db t) 7)))))
+(test crux-settings-display (and (has (. http.tx res (post-as (world) "/api/update_display_settings" "{\"custom_climbs_layout\":\"compact\"}" 7)) "\"custom_climbs_layout\":\"compact\"")
+  (and (== (http.status (. http.tx res (post-as (world) "/api/update_display_settings" "{\"dark_mode\":true}" 7))) 403)
+       (== (http.status (. http.tx res (post-as (world) "/api/update_display_settings" "{\"custom_climbs_layout\":\"tiles\"}" 7))) 400))))
+(test crux-settings-appearance (let t (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":1},\"holds\":{\"finish\":{\"color\":\"#FF0505\",\"label\":\" TOP \"}}}}" 7)
+  (and (has (. http.tx res t) "\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":1.0},\"holds\":{\"finish\":{\"color\":\"#ff0505\",\"label\":\"TOP\"}}}")
+    (and (has (. http.tx res (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":3}}}" 7)) "line_thickness must be between 0.25 and 2.0")
+         (has (. http.tx res (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":1}}" 7)) "enabled must be true or false")))))
+(test crux-settings-name (and (has (. http.tx res (post-as (world) "/api/update_personal_settings" "{\"name\":\"Ada L\"}" 7)) "\"name\":\"Ada L\"")
+  (== (http.status (. http.tx res (post-as (world) "/api/update_personal_settings" "{\"name\":\"\"}" 7))) 400)))
+(test crux-settings-notifications (let d (. http.tx db (post-as (world) "/api/update_notifications_settings" "{\"new_sets\":false,\"fistbumps_on_sends\":true}" 7))
+  (let r (get-as d "/api/notifications_settings" "" 7) (and (has r "\"new_sets\":false") (has r "\"fistbumps_on_sends\":true")))))
+(test crux-account-deletion (let d (. http.tx db (post-as (world) "/api/account/delete" "{}" 7))
+  (and (has (get-as d "/app" "" 7) "") (and (> (len (deletion-at d 7)) 0)
+    (== (len (deletion-at (. http.tx db (post-as d "/api/account/cancel_deletion" "{}" 7)) 7)) 0)))))
+(test crux-blocks (let d (. http.tx db (post-as (world) "/api/user_blocks" "{\"blocked_id\":8}" 7))
+  (and (and (blocks d 7 8) (not (blocks d 8 7))) (and (has (get-as d "/api/user_blocks" "" 7) "\"name\":\"Bo\"")
+    (not (blocks (. http.tx db (post-as d "/api/user_blocks/8/destroy" "{}" 7)) 7 8))))))
+(test crux-api-key (let t (post-as (world) "/api/users/7/regenerate_api_key" "{}" 7) (let b (body-of (. http.tx res t))
+  (let key (json.get-str b "key") (let k (key-of (. http.tx db t) 7)
+    (and (and (bytes.starts-with key "crux_v1_") (== (len key) 72)) (and (bytes.eq (. api_keys key_digest k) (bytes.hex (sha256 key)))
+      (and (has (get-as (. http.tx db t) "/api/users/7/api_key" "" 7) "\"has_key\":true") (== (http.status (get-as (world) "/api/users/8/api_key" "" 7)) 404)))))))))
+(test crux-supporters-name (and (== (len (name-error "Ada Lovelace")) 0) (and (> (len (name-error "see ada.com")) 0) (and (> (len (name-error "x")) 0) (== (len (name-error "J.R. Smith")) 0)))))
