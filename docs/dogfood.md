@@ -113,7 +113,7 @@ Status: **done** (usable now), **partial** (possible but missing pieces an app n
 | 14 | WebSockets / ActionCable, SSE | connection `state`, `topics`, `notify` and `--push` in the host; `framework/websocket.pure` (RFC 6455 in Pure) and `framework/live.pure` (channels, subscriptions with cursors, session re-checked on every push); the feed pushes each new post to followers' sockets as it commits, and the page prepends it (`docs/live.md`) | done (first cut) | Server heartbeats (a per-connection timer hook), an SSE helper, fragmented and binary messages, pub/sub across several servers |
 | 15 | Asset pipeline, JS, CSS (Propshaft, importmap) | none | missing | Static file serving with content-hashed names; precompiled assets embedded at build time |
 | 16 | Rate limiting, CORS, security headers | by hand | missing | Middleware as functions around `handle`; rate counters in the db or in worker memory |
-| 17 | Console, runner, seeds, admin | `pure run` on a fixed program; fixtures as data | partial | `pure console --db DIR` to evaluate expressions against a live snapshot; seeds as fixtures |
+| 17 | Console, runner, seeds, admin | `pure run` on a fixed program; fixtures as data; `pure query --db DIR` (`docs/query.md`) | partial | read-only console done; seeds as fixtures, writes as audited entries |
 | - | Tests (unit, request, system) | request tests with exact selection and proofs | done (system tests missing) | `expect-eq` and request sequences (gap 6); browser tests later |
 | - | Server, deployment, backups | `pure serve`, multi-worker durable db, systemd units, `pure backup` | done | TLS termination stays with a proxy for now |
 | - | Pagination | `db-prev`/`db-next` keyset pages, `db-rank`/`db-nth` for counts and page n | done | |

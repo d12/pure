@@ -36,6 +36,7 @@ build/pure test  examples/basics.pure                 # runs tests, records whic
 build/pure test  lib/bytes.pure lib/ints.pure examples/csv.pure   # several files load into one store
 build/pure run   examples/basics.pure count-primes 200000
 build/pure run   lib/bytes.pure lib/sys.pure examples/wc.pure wc.main -l FILES   # a command-line program: args, env, stdin, files, exit code (docs/programs.md)
+build/pure query FILES --db DIR '(T.count d)'           # read-only questions to a live database, beside pure serve (docs/query.md)
 build/pure prove examples/basics.pure                 # own solver; PURE_SOLVER=auto|own|z3|check (see below)
 PURE_PROVE_ONLY=app- build/pure prove FILES           # only the claims whose names start with app-
 PURE_SHOW_MODEL=1 build/pure prove FILES             # also prints the solver model behind an `unknown` verdict

@@ -192,7 +192,7 @@ Everything becomes bound by the sandbox's random reads. Pure relies on the kerne
 | MySQL feature | Pure | How |
 |---|---|---|
 | SQL | **absent** | Queries are Pure functions compiled into the app. There is no query language and no parser at runtime. |
-| Ad hoc queries (`mysql` client, a console) | **absent** | No way to ask a running database a new question without writing and deploying a function. The workaround is to restore a backup into a new directory and serve a one-off handler against it with `pure serve --db`. This is the biggest operational gap. |
+| Ad hoc queries (`mysql` client, a console) | **yes, read-only** | `pure query FILES --db DIR [EXPR...]` (`docs/query.md`): Pure expressions over one snapshot of the live store, in the program's own compiled code, beside the running server; a console on standard input, `--at SEQ` for an older state. No ad hoc writes: a change is still a deployed function or a migration. |
 | Primary keys, clustered storage | present | The database is one ordered map from bytes to bytes (a B+tree). Typed tables (`docs/tables.md`) generate row keys from 1-5 int key fields, and rows are clustered by key. |
 | Secondary indexes | different | Extra keys written in the same transaction. Typed tables generate and maintain them (`(index IX f...)`), and `T.valid` checks rows and indexes agree. No covering indexes or index-only scans as a concept: an index entry is a key, and you read the row by a second get. |
 | Unique constraints | present | `(unique IX f...)`: `save` answers `taken` and writes nothing. Proved correct for every database by generated claims. |

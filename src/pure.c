@@ -135,5 +135,6 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "blob.c"
 #include "cli.c"
 static void usage(void);
+#include "query.c"
 #include "wasm.c"
 #include "drivers.c"
