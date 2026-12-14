@@ -18,8 +18,8 @@
 (test fold-to-end (== (len (keys-in (seed 5) "g/3" "")) 2))
 (test fold-empty (and (== (sum-values (db-empty) "f/") 0) (== (len (keys-in (seed 5) "f/3" "f/1")) 0)))
 (test fold-nested (let d (seed 4) (== 16 (db-fold d "f/" "g/" k v n 0 (+ n (db-fold d "g/" "" k2 v2 m 0 (+ m 1)))))))
-; Claims over a symbolic range answer unknown (the solver cannot bound db-rank), so pure prove runs them on random
-; databases instead: the first holds on every sample, the second is refuted by one, on the compiled code.
+; Claims over a symbolic range: ranks and counts are bounded (0 <= rank <= count), so the first is proved for every
+; database; the second is refuted by a random database on the compiled code.
 (def count-in ((d db) (lo bytes) (hi bytes)) (db-fold d lo hi k v n 0 (+ n 1)))
 (prove fold-count-at-most-all ((d db) (lo bytes) (hi bytes)) (<= (count-in d lo hi) (db-count d)))
 (prove wrong-fold-count-small ((d db) (lo bytes)) (< (count-in d lo "") 3))
