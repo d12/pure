@@ -22,9 +22,9 @@
 (generic (T) (def list.first ((a (arr T)) (d T)) T (get a 0 d)))
 (generic (T) (def list.last ((a (arr T)) (d T)) T (get a (- (len a) 1) d)))
 (generic (T) (def list.pick ((a (arr T)) (ix (arr int))) (arr T) (arr (len ix) k (get a (get ix k 0) (zero T))))) ; a[ix[0]], a[ix[1]], ...: apply a sort order
-(generic (T) (def list.where ((a (arr T)) (keep (arr int))) (arr T) ; the elements whose keep entry is nonzero, in order
-  (let n (len a) (let pre (bytes.scan-sum (arr n i (!= (get keep i 0) 0))) (let st (bytes.lg (+ n 1))
-    (arr (get pre (- n 1) 0) k (get a (bytes.locate pre st k) (zero T))))))))
+(generic (T) (def list.where ((a (arr T)) (keep (arr int))) (arr T) ; the elements whose keep entry is nonzero, in order, O(n)
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
+    (for i 0 n o (arr (get pre (- n 1) 0) j (zero T)) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (get a i (zero T))) o))))))
 (generic (T) (def list.flatten ((a (arr (arr T)))) (arr T) ; all pieces in order
   (let n (len a) (let pre (bytes.scan-sum (arr n i (len (get a i (zero (arr T)))))) (let st (bytes.lg (+ n 1))
     (arr (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (get (get a i (zero (arr T))) (- k (get pre (- i 1) 0)) (zero T)))))))))

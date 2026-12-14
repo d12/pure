@@ -75,6 +75,49 @@ static Node *conv_bind(SX *name, SX *rest, int *idx) {
     if (name->k != 1) die("binder must be a name");
     *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_n++; (void)rest; return NULL;
 }
+/* A loop that owns its accumulator updates it in place.  (set a i v) and (bset s i v) are functional (a copy with
+ * one element changed), so a fold that writes one element a step is O(n) a step.  When a for/while accumulator is
+ * an array or bytes, its body ends (through if/let/case arms) in set calls on it, and the accumulator appears
+ * nowhere else except as the block of len/get/bget, no other value can hold the block: the body's reads finish
+ * before the write, nothing keeps it past the step, and the next step sees only the result.  Then the sets become
+ * in-place primitives users cannot name and the initial value is copied once on entry (unless it is a fresh
+ * arr/bytes), which is the only reference.  Both primitives mean the same in proofs, so nothing else changes. */
+static int own_acc, own_byte, own_sets, S_set, S_bset;
+static int own_free(Node *e) { if (!e) return 1; if (e->k == K_LOC && e->a == own_acc) return 0; for (int i = 0; i < e->n; i++) if (!own_free(e->kid[i])) return 0; return 1; }
+static int own_reads(Node *e) {
+    if (!e) return 1; if (e->k == K_LOC) return e->a != own_acc;
+    int from = (e->k == K_LEN || e->k == K_GET || e->k == K_BGET) && e->kid[0]->k == K_LOC && e->kid[0]->a == own_acc;
+    for (int i = from; i < e->n; i++) if (!own_reads(e->kid[i])) return 0; return 1;
+}
+static int own_spine(Node *e, int fix) { /* fix: rewrite the sets on a spine already checked */
+    switch (e->k) {
+    case K_LOC: return e->a == own_acc;
+    case K_IF: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix) && own_spine(e->kid[2], fix);
+    case K_LET: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix);
+    case K_CALL: { int byte = e->a == S_bset;
+        if (e->n != 3 || (e->a != S_set && e->a != S_bset)) return 0;
+        if (fix) { e->a = intern(byte ? "bset in place" : "set in place", byte ? 13 : 12); add_dep(e->a); return own_spine(e->kid[0], 1); }
+        if (own_byte >= 0 && own_byte != byte) return 0; own_byte = byte; own_sets++;
+        Node *x = e->kid[0]; if (x->k == K_LOC && x->a == own_acc) return own_reads(e->kid[1]) && own_reads(e->kid[2]);
+        return own_free(e->kid[1]) && own_free(e->kid[2]) && own_spine(x, 0); } /* evaluated after an inner write: may not read it */
+    case K_FOR: { /* an inner loop that owns its accumulator, started from this one: hand the block over, no copy */
+        Node *c = e->kid[2]; int ca = intern("copy arr", 8), cb = intern("copy bytes", 10);
+        if (c->k != K_CALL || (c->a != ca && c->a != cb)) return 0;
+        if (fix) { e->kid[2] = c->kid[0]; return own_spine(c->kid[0], 1); }
+        if (own_byte >= 0 && own_byte != (c->a == cb)) return 0; own_byte = c->a == cb;
+        own_sets++; int bare = c->kid[0]->k == K_LOC; /* the bounds may run after a write in the start value: then they may not read it */
+        return (bare ? own_reads(e->kid[0]) && own_reads(e->kid[1]) : own_free(e->kid[0]) && own_free(e->kid[1])) && own_free(e->kid[3]) && own_free(e->kid[4]) && own_spine(c->kid[0], 0); }
+    default: return 0;
+    }
+}
+static void own_loop(Node *f) {
+    if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); }
+    own_acc = (int)f->v; own_byte = -1; own_sets = 0;
+    if (!own_reads(f->kid[0]) || !own_reads(f->kid[1]) || !own_free(f->kid[2]) || !own_reads(f->kid[3]) || !own_spine(f->kid[4], 0) || !own_sets) return;
+    own_spine(f->kid[4], 1);
+    if (f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return;
+    Node *c = mk(K_CALL, 1); c->a = intern(own_byte ? "copy bytes" : "copy arr", own_byte ? 10 : 8); add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c;
+}
 static Node *conv(SX *x) {
     if (x->line) diag_line = x->line;
     if (x->k == 0) { Node *e = mk(K_INT, 0); e->v = x->v; return e; }
@@ -104,7 +147,7 @@ static Node *conv(SX *x) {
         Node *e = mk(K_FOR, 5);
         e->kid[0] = conv(x->kid[2]); e->kid[1] = conv(x->kid[3]); e->kid[2] = conv(x->kid[5]);
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); int acc; conv_bind(x->kid[4], 0, &acc); e->v = acc;
-        e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; return e;
+        e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; own_loop(e); return e;
     }
     static int S_flat; if (!S_flat) S_flat = intern("flat", 4);
     if (h == S_flat) { /* (flat n i piece): pieces concatenated in one pass; a fold over primitives users cannot name (db.c) */
