@@ -66,7 +66,7 @@ the cases and wrote its own code from them. If that ever shows up, move the seal
 | Column | Source |
 |---|---|
 | Tests passed, requirements met | `grade.py`: a requirement is met when every case tagged with it passes |
-| Wall time, tokens, tool calls | the Agent tool's usage line for each builder (`duration_ms`, `total_tokens`, `tool_uses`), copied into `metrics.json` by the orchestrator |
+| Wall time, tokens, tool calls | the Agent tool's `<usage>` block for each builder (`duration_ms`, `subagent_tokens`, `tool_uses`), copied into `metrics.json` by the orchestrator |
 | Code lines | non-blank lines of source in the submission (excluding `target/`, virtualenvs, data, the spec and brief) |
 | Build | `build` exit and seconds |
 
