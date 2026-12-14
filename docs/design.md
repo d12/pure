@@ -7,7 +7,7 @@ Where things now live:
 | Path | What it is |
 |---|---|
 | `docs/PROMPTS.md` | The user's prompts, verbatim |
-| `src/*.c` | The native prototype in C: a unity build rooted at `src/pure.c` (see AGENTS.md for the per-file map) |
+| `src/*.c` | The native prototype in C: a unity build rooted at `src/pure.c` (see docs/repo-map.md for the per-file map) |
 | `src/drivers.c` | Command-line drivers (`run`, `test`, `prove`, `disasm`, `build`), included by `pure.c` |
 | `examples/basics.pure` | Example program with tests and proofs |
 | `examples/data.pure` | Arrays, bytes (strings) and proofs over them |

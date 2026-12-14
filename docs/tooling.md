@@ -226,4 +226,15 @@ Second round (same day): per-app notes (`examples/app/NOTES.md`, `apps/excalidra
 | Draw: lock all / unlock all | 9, 109k, 102 s | 10, 119k, 105 s |
 | total | 70, 533k, 559 s | 71, 534k, 587 s |
 
-No cost reduction: the difference is inside run-to-run noise. Draw agents read the notes and cited them (view mode is enforced only on keys, a shortcut needs three key strings, Ctrl+Shift+D arrives as `ctrl+D`), facts earlier agents missed or got wrong; feed agents still read `docs/tables.md` to decide new table versus new field. The notes are kept as correctness aids, not as a speed-up. Planning cost is dominated by the fixed context (AGENTS.md alone is ~48 KB) and by reading the regions to change, so the next lever is a smaller fixed context, not more documents.
+No cost reduction: the difference is inside run-to-run noise. Draw agents read the notes and cited them (view mode is enforced only on keys, a shortcut needs three key strings, Ctrl+Shift+D arrives as `ctrl+D`), facts earlier agents missed or got wrong; feed agents still read `docs/tables.md` to decide new table versus new field. The notes are kept as correctness aids, not as a speed-up. Planning cost is dominated by reading the regions to change.
+
+Third round: `AGENTS.md` cut from 51 KB to 11 KB (the per-file repository map and every check command moved to `docs/repo-map.md`; what every agent needs stays: start here, the phase rules, priorities, a short map, the main commands, invariants, working rules). Same four tasks, prompts now saying "follow AGENTS.md, read it first if it is not in your context":
+
+| Task | round 2 (notes) | AGENTS.md 11 KB |
+|---|---|---|
+| feed: likes | 22, 145k, 183 s | 31, 181k, 295 s (applied the plan to a copy and ran the whole suite and every claim) |
+| feed: profile bio | 22, 131k, 165 s | 18, 135k, 190 s (same, plus a real database migrate check) |
+| Draw: duplicate to the right | 17, 139k, 134 s | 8, 110k, 87 s |
+| Draw: lock all / unlock all | 10, 119k, 105 s | 14, 110k, 111 s |
+
+A subagent that only answers "OK" uses 57,634 tokens with the 51 KB file and 57,597 with the 11 KB one: subagents do not load `CLAUDE.md`, so these planning measurements never carried AGENTS.md as fixed context, and the cut cannot show up in them (the earlier "fixed context dominates" reading was wrong). Where it does count is a top-level Claude Code session in the repository, which imports `AGENTS.md` through `CLAUDE.md` on every start: 40 KB (about 10k tokens) less there. The Draw plans were cheaper this round and the feed plans dearer, because the feed agents chose to verify their plans by running them; with four tasks and this much variance, that is noise, not an effect of the cut.
