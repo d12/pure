@@ -3,11 +3,17 @@
 # and ECDSA chains, plus the failures that must be refused (wrong host, untrusted root, expired).  Run from the repo root.
 set -e
 D=$(mktemp -d); trap 'kill $(cat $D/pids 2>/dev/null) 2>/dev/null; rm -rf $D' EXIT
+# OpenSSL 3 makes the certificates (an expired one needs -days -1, EC keys -pkeyopt): macOS's /usr/bin/openssl is
+# LibreSSL, which refuses both, so Homebrew's openssl@3 is used when it is there.  $OPENSSL overrides.
+if [ -z "$OPENSSL" ]; then OPENSSL=openssl
+  for o in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do [ -x $o ] && OPENSSL=$o && break; done; fi
+$OPENSSL version | grep -q '^OpenSSL [3-9]' || { echo "tls-interop: needs OpenSSL 3 to make test certificates (got: $($OPENSSL version)); brew install openssl@3 or set OPENSSL=" >&2; exit 1; }
+run() { if ! "$@" >$D/log 2>&1; then echo "tls-interop: failed: $*" >&2; cat $D/log >&2; exit 1; fi; }
 mk() { # NAME CAKEYOPT LEAFKEYOPT DAYS SAN
-  openssl req -x509 -new -nodes $2 -keyout $D/$1-ca.key -out $D/$1-ca.pem -days 30 -subj "/CN=$1 test root" -addext basicConstraints=critical,CA:TRUE >/dev/null 2>&1
-  openssl req -new -nodes $3 -keyout $D/$1.key -out $D/$1.csr -subj "/CN=$1 leaf" >/dev/null 2>&1
+  run $OPENSSL req -x509 -new -nodes $2 -keyout $D/$1-ca.key -out $D/$1-ca.pem -days 30 -subj "/CN=$1 test root" -addext basicConstraints=critical,CA:TRUE
+  run $OPENSSL req -new -nodes $3 -keyout $D/$1.key -out $D/$1.csr -subj "/CN=$1 leaf"
   printf "subjectAltName=$5\nbasicConstraints=CA:FALSE\n" > $D/$1.ext
-  openssl x509 -req -in $D/$1.csr -CA $D/$1-ca.pem -CAkey $D/$1-ca.key -CAcreateserial -out $D/$1.pem -days $4 -extfile $D/$1.ext >/dev/null 2>&1
+  run $OPENSSL x509 -req -in $D/$1.csr -CA $D/$1-ca.pem -CAkey $D/$1-ca.key -CAcreateserial -out $D/$1.pem -days $4 -extfile $D/$1.ext
 }
 mk rsa "-newkey rsa:2048" "-newkey rsa:2048" 10 "DNS:localhost,IP:127.0.0.1"
 mk rsa4k "-newkey rsa:4096" "-newkey rsa:4096" 10 "DNS:*.example.test,DNS:localhost"
