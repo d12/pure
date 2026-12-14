@@ -154,3 +154,37 @@ static int cli_main(Def *d, int argc, char **argv) {
             free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0; }
     }
 }
+/* ---- pure build on a program entry: a bundle.  The executable is this pure binary with the program appended:
+ * each file's path and text, the entry's name, then the payload length and a magic trailer.  Started, it finds
+ * the trailer, loads the files from memory, compiles them (no code cache on disk) and runs the entry as pure run
+ * would, with argv[1..] as args.  So the shipped program is the source the tests ran, compiled by the same
+ * compiler; the native ELF (src/elf.c) is still int-only.  Bundles run where pure runs (Linux, macOS). */
+static const char bundle_magic[8] = { 'P', 'U', 'R', 'E', 'B', 'N', 'D', '1' };
+static void bput32(Buf *b, u32 v) { bput(b, &v, 4); }
+static int bundle_write(char **files, int nf, const char *entry, const char *out) {
+    char self[4096]; if (os_self_exe(self, sizeof self)) die("build: cannot find the pure executable");
+    size_t n; char *exe = read_file(self, &n);
+    { size_t k = n; if (n > 16 && !memcmp(exe + n - 8, bundle_magic, 8)) { u64 pl; memcpy(&pl, exe + n - 16, 8); k = n - 16 - pl; } n = k; } /* never nest a bundle */
+    Buf b = { 0 }; bput(&b, exe, n); free(exe); size_t p0 = b.n;
+    bput32(&b, nf); for (int i = 0; i < nf; i++) { size_t m; char *t = read_file(files[i], &m); bput32(&b, strlen(files[i])); bput(&b, files[i], strlen(files[i])); u64 mm = m; bput(&b, &mm, 8); bput(&b, t, m); free(t); }
+    bput32(&b, strlen(entry)); bput(&b, entry, strlen(entry)); u64 pl = b.n - p0; bput(&b, &pl, 8); bput(&b, bundle_magic, 8);
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0755); if (fd < 0) die("build: cannot write %s", out);
+    for (size_t o = 0; o < b.n;) { ssize_t r = write(fd, b.p + o, b.n - o); if (r <= 0) die("build: write %s", out); o += r; } fchmod(fd, 0755); close(fd);
+    int size = (int)b.n; free(b.p); return size;
+}
+static int bundle_main(int argc, char **argv) { /* -1: this executable is pure itself, not a bundle */
+    char self[4096]; if (os_self_exe(self, sizeof self)) return -1;
+    int fd = open(self, O_RDONLY); if (fd < 0) return -1; struct stat st; char tr[16];
+    if (fstat(fd, &st) || st.st_size < 16 || pread(fd, tr, 16, st.st_size - 16) != 16 || memcmp(tr + 8, bundle_magic, 8)) { close(fd); return -1; }
+    u64 pl; memcpy(&pl, tr, 8); if (pl > (u64)st.st_size - 16) { close(fd); return -1; }
+    char *p = xmalloc(pl); if (pread(fd, p, pl, st.st_size - 16 - pl) != (ssize_t)pl) die("bundle: read"); close(fd);
+    setenv("PURE_CACHE", "off", 1); pack_open(); sym_init(); runtime_init(); db_init();
+    const char *q = p; u32 nf; memcpy(&nf, q, 4); q += 4; char **paths = xmalloc(nf * sizeof(char *)); char **texts = xmalloc(nf * sizeof(char *)); u64 *lens = xmalloc(nf * 8);
+    for (u32 i = 0; i < nf; i++) { u32 k; memcpy(&k, q, 4); q += 4; paths[i] = strndup(q, k); q += k; memcpy(&lens[i], q, 8); q += 8; texts[i] = (char *)q; q += lens[i]; }
+    u32 k; memcpy(&k, q, 4); q += 4; char *entry = strndup(q, k);
+    ld_paths = paths; ld_n = nf; ld_fh = xcalloc(nf, sizeof(H)); ld_st = xcalloc(nf, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, 1);
+    for (u32 i = 0; i < nf; i++) { ld_fi = i; load_forms(texts[i], lens[i], paths[i]); ld_fi = -1; } /* texts stay: definitions point into them */
+    load_finish(); compile_all(0, NULL);
+    Def *d = defs[intern(entry, strlen(entry))]; if (!d || d->kind != D_FN) die("bundle: no function %s", entry);
+    return cli_main(d, argc - 1, argv + 1);
+}
