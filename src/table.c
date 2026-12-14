@@ -566,7 +566,27 @@ static void tb_commit(void) { /* the edit was accepted: the table's new declarat
     if (tb_pending < 0) return; int i = 0; while (i < ntbls && tbls[i].sym != tbls[tb_pending].sym) i++;
     if (i < ntbls) tbls[i] = tbls[tb_pending]; else ntbls++; tb_pending = -1;
 }
+/* A def or prove with more than 6 parameters: parameters 6 on travel in a record NAME%args, built at each call
+ * (ast.c, conv) and unpacked by lets at the top of the body.  Calls stay six registers wide, so codegen, tests and
+ * proofs see an ordinary 6-parameter definition; the price is one small block per call. */
+static int wide_def(SX *f) {
+    if (f->k != 2 || f->n < 4 || f->kid[0]->k != 1 || f->kid[1]->k != 1 || f->kid[2]->k != 2 || f->kid[2]->n <= 6) return 0;
+    const char *h = sym_name[f->kid[0]->sym]; return !strcmp(h, "def") || !strcmp(h, "prove");
+}
+static void wide_expand(SX *f, Buf *o) {
+    const char *nm = sym_name[f->kid[1]->sym]; SX *ps = f->kid[2]; int np = ps->n;
+    bprintf(o, "(rec %s%%args", nm);
+    for (int i = 5; i < np; i++) { SX *p = ps->kid[i]; if (p->k == 2 && (p->n != 2 || p->kid[0]->k != 1)) die("param: x or (x T)");
+        if (p->k == 2) bprintf(o, " (%s %.*s)", sym_name[p->kid[0]->sym], p->kid[1]->srclen, p->kid[1]->src); else if (p->k == 1) bprintf(o, " (%s int)", sym_name[p->sym]); else die("param: x or (x T)"); }
+    bprintf(o, ")\n(%s %s (", sym_name[f->kid[0]->sym], nm);
+    for (int i = 0; i < 5; i++) bprintf(o, "%.*s ", ps->kid[i]->srclen, ps->kid[i]->src);
+    bprintf(o, "(args%% %s%%args))", nm);
+    for (int i = 3; i < f->n - 1; i++) bprintf(o, " %.*s", f->kid[i]->srclen, f->kid[i]->src);
+    for (int i = 5; i < np; i++) { SX *p = ps->kid[i]; int s = p->k == 2 ? p->kid[0]->sym : p->sym; bprintf(o, " (let %s (. %s%%args %s args%%)", sym_name[s], nm, sym_name[s]); }
+    SX *b = f->kid[f->n - 1]; bprintf(o, " %.*s", b->srclen, b->src); for (int i = 5; i < np; i++) bput(o, ")", 1); bput(o, ")\n", 2);
+}
 static int expand_form(SX *f, Buf *o) {
+    if (wide_def(f)) { wide_expand(f, o); return 1; }
     if (f->k != 2 || f->n < 1 || f->kid[0]->k != 1) return 0; const char *h = sym_name[f->kid[0]->sym];
     if (!strcmp(h, "table")) { table_expand(f, o); return 1; }
     if (!strcmp(h, "migration")) { migration_expand(f, o); return 1; }
