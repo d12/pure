@@ -137,4 +137,5 @@ static void print_val(FILE *f, i64 v, int ty) {
 static void usage(void);
 #include "query.c"
 #include "wasm.c"
+#include "fmt.c"
 #include "drivers.c"
