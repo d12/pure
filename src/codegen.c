@@ -670,6 +670,24 @@ static void inl_replaced(Def *d, Def *old) {
     if (!old || (old->esz_ok && (d->kind != D_FN || !d->body || (esize(d), d->esz != old->esz)))) esz_recheck(d->sym); /* !old: callers loaded before it sized it as missing */
 }
 
+/* Reclaiming a loop's garbage (production code, when the runtime sets ARENA[2]: pure run and programs, not serve, whose
+ * read and write logs keep pointers into the arena).  If every step's result is a scalar or a value from before the
+ * loop, nothing made during a step outlives it, so the bump pointer goes back to where it was before the first step:
+ * a loop of n steps that each allocate runs in one step's memory.  Decided from the expanded body alone (no types):
+ * results that are ints by construction (arithmetic, comparisons, len, bget, literals), the accumulator or index
+ * themselves, or an inner loop of the same kind whose start is one too. */
+static int rc_allocs(Node *e) { if (e->k == K_ARR || e->k == K_BYTES || e->k == K_NEW || e->k == K_CALL) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && rc_allocs(e->kid[i])) return 1; return 0; }
+static int rc_scalar(Node *e, int *ls, int nl) {
+    switch (e->k) {
+    case K_INT: case K_PRIM: case K_LEN: case K_BGET: case K_AND: case K_OR: return 1;
+    case K_LOC: for (int i = 0; i < nl; i++) if (ls[i] == e->a) return 1; return 0;
+    case K_FIELD: return e->op == 1; /* a sum's tag */
+    case K_IF: return rc_scalar(e->kid[1], ls, nl) && rc_scalar(e->kid[2], ls, nl);
+    case K_LET: if (nl < 24 && rc_scalar(e->kid[0], ls, nl)) { ls[nl] = e->a; return rc_scalar(e->kid[1], ls, nl + 1); } return rc_scalar(e->kid[1], ls, nl);
+    case K_FOR: if (nl + 2 > 24 || !rc_scalar(e->kid[2], ls, nl)) return 0; ls[nl] = (int)e->v; ls[nl + 1] = e->a; return rc_scalar(e->kid[4], ls, nl + 2);
+    default: return 0;
+    }
+}
 static void gen_to(Node *e, int D) { put(D, gen(e, D)); }
 static int simple(Node *e) { return e->k == K_INT || e->k == K_LOC; }
 static Op opnd_of(Node *e) { if (e->k == K_INT) return IMM(e->v); return VS(e->a); }
@@ -855,6 +873,9 @@ static Op gen(Node *e, int dst) {
         gen_to(e->kid[0], iv);
         Op hop; if (simple(e->kid[1])) hop = opnd_of(e->kid[1]); else { int h = alloc_tmp(); gen_to(e->kid[1], h); hop = VS(h); }
         gen_to(e->kid[2], acc);
+        int mark = -1; /* reclaim: the arena's bump pointer before the first iteration, or 0 when the runtime does not allow it */
+        if (!traced && rc_allocs(e->kid[4]) | (e->kid[3] && rc_allocs(e->kid[3]))) { int ls[24] = { acc, iv }; if (rc_scalar(e->kid[4], ls, 2)) {
+            mark = alloc_tmp(); int A = RA(), B = RB(); ld_abs(A, ARENA + 16); ld_abs(B, ARENA); arith(P_MUL, A, RG(A), RG(B)); store_r(mark, A); } }
         int sr0 = nsr, sf0 = nsafe, ng = 0, gt[8]; Op gk[8];
         if (safe_bound(e->kid[0], e->kid[1]) && nsafe < 64) { safe[nsafe].s = e->kid[1]->kid[0]->a; safe[nsafe].i = iv; nsafe++; }
         { nbnd = 0; bound_in(e->kid[4]); if (e->kid[3]) bound_in(e->kid[3]); bnd_iv = iv; bnd_acc = acc;
@@ -871,6 +892,7 @@ static Op gen(Node *e, int dst) {
             if (e->kid[3] || e->kid[0]->k != K_INT || hop.k != O_IMM || e->kid[0]->v >= hop.v) jmp(ltop);
             loopdepth++; place(lbody);
             gen_to(e->kid[4], acc);
+            if (mark >= 0) { int lk = newlab(), A = opreg(VS(mark), RA()); jcc(inv(emit_cmp(C_NE, RG(A), IMM(0))), lk); st_abs(ARENA, A); place(lk); }
             { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
             for (int g = 0; g < ng; g++) { int d = dst_reg(gt[g]); arith(P_ADD, d, VS(gt[g]), gk[g]); store_r(gt[g], d); }
             place(ltop);

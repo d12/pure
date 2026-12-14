@@ -127,13 +127,16 @@ int main(int argc, char **argv) {
         if (d->np == 1 && cli_rec(d->pty[0]) && tkind[d->rty] == 3) { fflush(stdout); return cli_main(d, argc - 4, argv + 4); } /* a program (src/cli.c) */
         /* PURE_RUN_REPEAT=R: R calls, each from an empty arena as a served request gets (warm pages); run is their total */
         const char *rp = getenv("PURE_RUN_REPEAT"); int rep = rp ? atoi(rp) : 1; if (rep < 1) rep = 1;
+        arena_ctl[2] = !rp && rc_allowed(); /* loops reclaim their garbage (codegen.c rc_scalar); a repeated run stands for served requests, which do not */
         double t1 = now(); i64 r = 0;
         for (int k = 0; k < rep; k++) { arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]); r = call_fn(d, a, 0); }
         double tr = now() - t1;
         print_val(stdout, r, d->rty); putchar('\n');
         fprintf(stderr, "load %.3f ms, compile %d defs %.3f ms (%d bytes), run %.3f ms\n", tload * 1e3, nall, tc * 1e3, bytes, tr * 1e3);
     } else if (!strcmp(argv[1], "test")) {
-        double tc; compile_all(1, &tc); pack_flush(); register_tests();
+        double tc; compile_all(1, &tc);
+        if (getenv("PURE_TEST_PROD") && *getenv("PURE_TEST_PROD") == '1') { prod_tests = 1; compile_all(0, 0); arena_ctl[2] = rc_allowed(); }
+        pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
         if (reads) tcx_open = 1; /* read sets are only known from a run */

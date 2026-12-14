@@ -296,6 +296,7 @@ static i64 cli_work(i64 a, Def *wk, int Rt, int jobs) {
     free(seen); return res;
 }
 static int cli_main(Def *d, int argc, char **argv) {
+    arena_ctl[2] = rc_allowed(); /* a program's loops reclaim their garbage: nothing outside the arena points into it */
     CliIn I = { 0 }; CliOut O = { 0 }; I.r = cli_rec(d->pty[0]); O.r = cli_rec(d->rty);
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
     I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = -1;
