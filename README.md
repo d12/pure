@@ -5,15 +5,86 @@ Pure is a programming language, toolchain and web framework designed for agents 
 1. **Correctness.** Program behaviour can be proved, fast enough to prove claims on every edit.
 2. **Traceability.** For any change, Pure knows exactly which tests could have changed their result, and runs only those. That selection is sound: it never skips an affected test.
 3. **Build time.** A one-line edit recompiles only the definition it touches, in microseconds.
-4. **Speed.** Ruby is the upper bound to stay under. The target is C.
+4. **Speed.** As close to C as possible. Today Pure is within 1.1× of `gcc -O2` on four of five CPU kernels.
 5. **Size.** The binary, the deploy and each running process are small.
 
 Two usual goals are dropped on purpose. The syntax is an interchange format for agents, not something tuned for human reading or writing, so there is no sugar: one spelling per construct. And Pure targets only the machines it runs on: AArch64 Linux in production (AWS Graviton4), Apple M2 for development, and x86-64 Linux for the agent sandbox.
 
 This README describes what exists today. [`docs/design.md`](docs/design.md) is the full reference. [`docs/PROMPTS.md`](docs/PROMPTS.md) holds the brief, verbatim. [`AGENTS.md`](AGENTS.md) explains how to work in this repository.
 
+## Why not Rust?
+
+Rust is becoming the default answer to "which language should agents write?", and for good reasons: a strict compiler catches a class of mistakes before anything runs, and it is as fast as C. Pure starts from the same observation and goes further. An agent's loop is *edit, check, repeat*, thousands of times a day, and the language decides how much each turn of that loop can tell the agent and how long it takes. Rust's checks stop at memory and types. Pure's checks reach the program's behaviour, and every one of them is fast enough to run on every edit.
+
+What Pure gives an agent that Rust does not:
+
+- **Proofs, not only types.** A `(prove ...)` claim is checked for *every* input by an SMT solver, on save, usually in milliseconds: "every request gets a 200 or a 404", "no S3 answer makes this endpoint return 500", "a mail that may have gone out is never sent again", "the Add button is disabled while a save is in flight". A false claim comes back with a counterexample the agent can turn into a test. In Rust this needs an external verifier (Kani, Prusti, Creusot) and annotations, and few projects run one.
+- **Sound test selection.** Every test is a pure function of the definitions it executes, so after an edit Pure reruns exactly the tests whose result could have changed, and never skips one. `cargo test` rebuilds the crate and reruns whatever the agent names.
+- **Recorded results.** Test and proof results are cached under the content hash of the code they ran, so a result that cannot have changed is never recomputed, across runs and machines.
+- **An edit costs microseconds.** A one-line edit at 106,000 definitions parses, hashes, compiles, patches the running code and reruns the affected tests in about 13 µs. A Rust incremental rebuild is measured in seconds.
+- **No hidden state in handlers.** A request handler is a function `(db, request) -> (db', response)`: no globals, no I/O, no clock or randomness except as inputs. Tests need no mocks, no fixtures that leak between tests, and no test database to reset.
+- **The database is a value.** Tests start from a seed function or fixture, proofs quantify over every possible database, and old versions stay readable. Rust apps talk to Postgres over a socket, where none of that holds.
+- **Every call outside is a contract.** There is no I/O primitive. An outgoing call is a declared contract whose outcome sum must include `nonconforming`, so proofs cover every possible response, and the crypto library (AWS-LC) is checked against its contract on every call.
+- **Everything terminates and every operation is defined.** No recursion, bounded loops, wrapping arithmetic, `x/0 = 0`. A Pure program cannot hang, panic on overflow, or hit undefined behaviour, so "it type-checks" and "it runs to an answer" are the same thing. Rust can still loop forever, panic, or deadlock.
+- **One spelling per construct.** The syntax is s-expressions with no sugar, macros or traits to resolve, so what an agent writes is what runs, and a generated edit is easy to check.
+
+What Rust has that Pure does not: a decade of production use, a large ecosystem of crates, recursion and general-purpose data structures, threads, and a stable language. **Pure has no production deployment yet**, has not been timed on its production hardware (Graviton), and changes weekly. See [Limits](#limits).
+
+### Languages: Pure, C, Rust, Python
+
+| | Pure | C | Rust | Python |
+|---|---|---|---|---|
+| Who writes it | agents | people | people | people |
+| Speed, CPU kernels (sandbox Xeon) | within 1.1× of `gcc -O2` on 4 of 5 kernels | 1× (`gcc -O2`) | ≈ C (not measured on these kernels; safe Rust +10% in the SAT core of [`docs/rust.md`](docs/rust.md)) | 7–125× slower than Pure on the same kernels |
+| Rebuild after a one-line edit | ~13 µs at 106,000 definitions, code patched live | seconds (make) | seconds (incremental cargo) | none (interpreted) |
+| Which tests rerun after an edit | exactly the affected ones, checked sound | the ones you name | the ones you name | the ones you name |
+| Test results reused across runs | yes, keyed by code hash | no | no | no (pytest caches only failures) |
+| Proofs of behaviour for every input | built in, on save (own SMT solver) | external (CBMC, Frama-C) | external (Kani, Prusti, Creusot) | no |
+| Memory safety | yes (no pointers; bounds-checked, total primitives) | no | yes, outside `unsafe` | yes |
+| Undefined behaviour, panics, overflow traps | none: every operation is total | many | panics; UB in `unsafe` | exceptions |
+| Termination | guaranteed (no recursion, bounded loops) | no | no | no |
+| Hidden I/O and globals in functions | impossible | possible | possible | possible |
+| Static binary size | 848 B for a numeric kernel (ARM64, no libc) | ~1 KB with `-nostdlib`; 530 KB static glibc | ~400 KB with std | needs an interpreter |
+| Ecosystem and production use | none yet | vast | large | vast |
+
+Pure, C and Python kernel numbers are from [`docs/design.md`](docs/design.md) (Benchmarks); Rust's from [`docs/rust.md`](docs/rust.md). The Rust and C rebuild times are typical figures, not measured here.
+
+### Web backend: Pure vs Rails vs Axum vs Express
+
+| | Pure (`pure serve` + `framework/`) | Rails 8 | Axum (Rust) | Express (Node) |
+|---|---|---|---|---|
+| JSON endpoint with a database read, 4 workers (sandbox) | 193,000 req/s, p99 0.35 ms | 7,100 req/s, p99 6.8 ms (YJIT) | not measured here | not measured here |
+| Memory per worker under load | 6.9 MB | 94–98 MB | not measured (typically a few MB) | not measured (tens of MB) |
+| Boot to first response | 10 ms | 0.89 s | not measured (milliseconds) | not measured (~100 ms) |
+| Save to live in development | 1.2 ms (hot reload, one atomic edit) | 9.2 ms (reload on request) | full rebuild and restart | restart (nodemon) |
+| Rerun the tests an edit affects | 0.08 ms, 2 of 68 tests, chosen soundly | 0.65 s for one file, chosen by hand | rebuild + `cargo test` | `jest --watch`: by import graph, not sound |
+| Proofs about handlers over every request | yes ("never 500", "only GETs are public") | no | no | no |
+| Database | built in, a persistent value: snapshots, serializable writes, proofs | Postgres/MySQL via Active Record | external (sqlx, Diesel) | external |
+| Outgoing calls | declared contracts; every response mold-checked, tested as values | any library, mocked in tests | any crate | any package |
+| HTML escaping | by construction (sealed `html`, no raw strings) | by default, `html_safe` escape hatch | template crate dependent | template engine dependent |
+| Jobs, mail, uploads, live updates, i18n, sign-in | in the framework, in Pure | yes, mature | assembled from crates | assembled from packages |
+| Production use, ecosystem | none yet | huge | growing | huge |
+
+Pure and Rails figures are measured on the same machine in [`docs/vs-ruby.md`](docs/vs-ruby.md). Axum and Express were not benchmarked here; their entries are typical published figures, not measurements.
+
+### Web frontend: Pure (Wasm) vs React vs Vue vs Angular
+
+| | Pure (`pure wasm` + `framework/ui.pure`) | React 19 | Vue 3 | Angular |
+|---|---|---|---|---|
+| Todo app download, gzipped | 10.3 KB (7.2 KB module + 3.1 KB shim) | 69.1 KB (measured, React 19.3) | ~25–35 KB (estimate) | ~50–70 KB (estimate) |
+| Testing a button press | an ordinary test, microseconds, no browser | Testing Library in jsdom, or a browser | Vue Test Utils in jsdom, or a browser | TestBed in a browser (Karma) or jsdom |
+| Which UI tests rerun after an edit | the affected ones (1 of 71 for an edit to the event decoder) | Jest/Vitest: by import graph, not sound | Vitest: by import graph | by file |
+| Proofs about the page after any event | yes ("at most one save in flight", "the button is disabled while saving") | no | no | no |
+| Server rendering | the same code compiled natively, same bytes, nothing to hydrate | hydration, mismatches possible | hydration, mismatches possible | hydration |
+| One event (step + patch) | 0.11–0.13 ms (Chromium) | not measured here | not measured here | not measured here |
+| Type safety from server to page | one language, same records and `html` type on both sides | TypeScript, types generated from the API | TypeScript | TypeScript |
+| Ecosystem, components, devtools | small framework, no third-party components | vast | large | large |
+
+Pure and React figures are measured in [`docs/frontend-wasm.md`](docs/frontend-wasm.md) (Chromium 158, esbuild 0.28). Vue and Angular sizes are estimates from published bundle sizes, not measured here. Size on a very large app is still unmeasured for Pure.
+
 ## Contents
 
+- [Why not Rust?](#why-not-rust)
 - [Quick start](#quick-start)
 - [The language in one screen](#the-language-in-one-screen)
 - [How the guarantees are bought](#how-the-guarantees-are-bought)
@@ -326,7 +397,7 @@ Everything below was measured on the agent sandbox: an Intel Xeon at 2.1 GHz, 4 
 | Boot to the first 200 on a JSON endpoint | 10 ms | Rails 8: 0.89 s |
 | JSON endpoint with a database read, 4 workers | 193,000 req/s, p99 0.35 ms | Rails 8 + YJIT: 7,100 req/s, p99 6.8 ms |
 | Memory per worker under load | 6.9 MB RSS | Rails: 94–98 MB |
-| CPU kernels (arithmetic, division, calls, branches, strings) | within 1.1× of `gcc -O2` | 1.2–92× faster than YJIT |
+| CPU kernels (arithmetic, division, calls, branches, strings) | within 1.1× of `gcc -O2` on 4 of 5 | Python: 7–125× slower |
 | Durable `POST` (read-modify-write plus insert, fdatasync), 1 worker | 42,800/s | |
 | `GET` by key, 4 workers | 266,000/s | |
 | 1M-key tree: get / put in committed transactions | 1.1 µs / 3.6 µs | |
