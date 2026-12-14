@@ -3,6 +3,10 @@
 // For each viewport: full-page screenshots of both (animations off, lazy images forced, fonts ready),
 // a per-element snapshot (path, box, computed style, own text), then python's pixdiff.py compares pixels
 // and this script compares elements, so a difference is reported with the element and property that cause it.
+// PORTCHECK_FIRST_ORIG / PORTCHECK_FIRST_PORT: a URL each side's browser opens first, in the same context (signing in
+// as the same user on both, docs/porting-equivalence.md).  PORTCHECK_LOCAL_ONLY=1: requests to any other origin than the
+// page's own are refused on both sides (an app's error reporter and analytics never leave the machine; remote images
+// are missing on both).
 const { chromium } = require('playwright');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
@@ -17,7 +21,10 @@ const FREEZE = `*,*::before,*::after{animation:none!important;transition:none!im
 
 async function capture(browser, url, w, h, tag) {
   const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  if (process.env.PORTCHECK_LOCAL_ONLY) { const o = new URL(url).origin; await ctx.route(u => u.origin !== o, r => r.abort()); }
   const page = await ctx.newPage();
+  const first = process.env[tag === 'orig' ? 'PORTCHECK_FIRST_ORIG' : 'PORTCHECK_FIRST_PORT'];
+  if (first) await page.goto(first, { waitUntil: 'networkidle' });
   await page.goto(url, { waitUntil: 'networkidle' });
   await page.addStyleTag({ content: FREEZE });
   await page.evaluate(async () => {
