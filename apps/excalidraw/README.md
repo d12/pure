@@ -5,6 +5,8 @@ WebAssembly, the server is `pure serve` with the Pure database, and live rooms g
 It is a port of [Excalidraw](https://github.com/excalidraw/excalidraw) (MIT); see `NOTICE` for the licences of the
 works it reimplements. It is not affiliated with the Excalidraw project and uses none of its branding.
 
+Front end only (no server, the drawing kept in the browser, no rooms): `sh apps/excalidraw/build.sh --static DIR` writes a folder any static host serves (`static.pure`; live at https://d12.github.io/pure/draw/, checked by `node tests/excalidraw-static.cjs [URL]`).
+
 Deploying it on AWS: `make draw-aws` provisions and deploys everything in one command (`DEPLOY.md`).
 
 ## What it does
