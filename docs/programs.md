@@ -24,6 +24,11 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `files` | `(arr F)` | one entry per path in the previous step's `read` |
 | `wrote` | `(arr int)` | 1 or 0 for each entry of the previous step's `write` |
 | `dirs` | `(arr D)` | one entry per path in the previous step's `list` |
+| `removed`, `made`, `renamed` | `(arr int)` | 1 or 0 for each entry of the previous step's `remove`, `mkdir`, `rename` |
+| `stats` | `(arr S)` | one entry per path in the previous step's `stat` |
+| `ran` | `(arr Q)` | one entry per process in the previous step's `exec` |
+| `chunk` | `bytes` | the next bytes of stdin, as many as the previous step's `pull` asked for (fewer only at the end) |
+| `eof` | `int` | 1 once stdin has ended |
 
 **Output record:**
 
@@ -37,8 +42,14 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `read` | `(arr bytes)` | paths to read before the next step |
 | `write` | `(arr W)` | files to write, in order, before the reads |
 | `list` | `(arr bytes)` | directories to list before the next step |
+| `mkdir` | `(arr bytes)` | directories to create, parents too (`mkdir -p`); first of all the effects |
+| `remove` | `(arr bytes)` | files or empty directories to remove, after the writes and renames |
+| `rename` | `(arr M)` | moves, after the writes |
+| `exec` | `(arr P)` | processes to run, in order, each to completion, after the removes |
+| `stat` | `(arr bytes)` | paths to describe (`lstat`) before the next step |
+| `pull` | `int` | how many bytes of stdin the next step's `chunk` should hold |
 
-The element records are bound by name too: `F` has `(path bytes) (ok int) (data bytes)`, `W` has `(path bytes) (data bytes) (append int)` (create or truncate, or append), and `D` has `(path bytes) (ok int) (names (arr bytes)) (kinds (arr int))` (names sorted bytewise without `.` and `..`; kind 1 for a directory, 0 for anything else, symlinks included, so a walk never loops). `lib/sys.pure` declares them as `sys.file`, `sys.write` and `sys.dir`, with `sys.in`/`sys.out` for one-step programs. The pairs go together: a program with `files` must have `read`, `wrote` goes with `write`, and `dirs` with `list`.
+Effects run in this order after a step: `mkdir`, `write`, `rename`, `remove`, `exec`, then `read`, `list`, `stat` and `pull`. `M` is `(from bytes) (to bytes)`. `S` is `(path bytes) (ok int) (kind int) (size int) (mtime int)` (kind 0 file, 1 directory, 2 symlink, 3 other; mtime in milliseconds). `P` is `(argv (arr bytes)) (stdin bytes)` (`argv[0]` is searched in `PATH`), and `Q` is `(code int) (out bytes) (err bytes)`: the exit status, 128 + a signal, or -1 if it could not start; stdin is written while stdout and stderr are read, so large outputs cannot deadlock. A program that has `chunk` and `pull` streams its input instead of naming `stdin`. The element records are bound by name too: `F` has `(path bytes) (ok int) (data bytes)`, `W` has `(path bytes) (data bytes) (append int)` (create or truncate, or append), and `D` has `(path bytes) (ok int) (names (arr bytes)) (kinds (arr int))` (names sorted bytewise without `.` and `..`; kind 1 for a directory, 0 for anything else, symlinks included, so a walk never loops). `lib/sys.pure` declares them as `sys.file`, `sys.write` and `sys.dir`, with `sys.in`/`sys.out` for one-step programs. The pairs go together: a program with `files` must have `read`, `wrote` goes with `write`, and `dirs` with `list`.
 
 A failure is a value, never an exception: a file that cannot be read is `ok = 0`, a write that fails is a 0 in `wrote`. A trap (arena exhaustion, an array longer than 2^32) ends the run with exit status 3, as everywhere else. `PURE_MAX_STEPS` (default 10^8) stops a program that never clears `again`, with exit status 4: each step terminates, like every Pure call, and the step bound is the runtime's resource limit like `--max-steps` for flows.
 
@@ -64,8 +75,11 @@ A map is a `db` value: a persistent B+tree from bytes to bytes (`docs/db.md`), b
 ## Examples
 
 ```
+pure run lib/bytes.pure lib/sys.pure examples/grep.pure grep.main PATTERN < FILE                  # streaming filter (pull/chunk)
+pure run lib/bytes.pure lib/sys.pure examples/runner.pure run.main [--dir=DIR] CMD ARGS...     # exec, mkdir, write, rename, stat, remove
 pure run lib/bytes.pure lib/sys.pure examples/wc.pure wc.main [-l] FILES...        # wc: lines, words, bytes
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
+printf 'widget,3,19.99\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825   # exact money
 pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE   # the most frequent words
 ```
 
@@ -73,6 +87,6 @@ pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.mai
 
 ## Limits and next steps
 
-- `pure build` still makes executables that take int arguments and print an int. A native executable of a program entry needs the step loop and the effects in the ELF's `_start` (system calls, no libc).
-- stdin is read whole before the first step, and there is no streaming output between steps other than `out` per step. Reading stdin in chunks (an input field per step) would make filters over unbounded input possible.
-- No processes, sockets, file metadata (sizes, times, permissions), removal or renames yet. Each would be one more output field and input field pair.
+- `pure build` of a program entry writes a **bundle**: this `pure` binary with the program's source files and entry appended (`src/cli.c`). Started, it finds its payload, loads and compiles the source in memory (no code cache on disk) and runs the entry with `argv[1..]` as `args`, exactly as `pure run` does: `pure build lib/bytes.pure lib/sys.pure examples/wc.pure wc.main -o wc && ./wc FILES`. The file is 793 KB, and a run of `wc` on `AGENTS.md` takes 9 ms from exec to exit (20 runs in 0.18 s, sandbox Xeon), most of it runtime start (code and arena mappings) and compiling 90 definitions. A bundle targets the machine it was built on. Still to do: a true static executable of a program entry, with the step loop and effects in the ELF's `_start` (system calls, no libc), as `pure build` already does for int functions.
+- Streaming: `pull`/`chunk` read stdin in pieces (`examples/grep.pure` filters 15 MB in 0.41 s holding one 64 KB chunk plus a partial line), and `out` is written after every step.
+- No sockets, permissions, environment changes for child processes, or concurrent processes yet: `exec` runs one process at a time to completion. Each would be one more output field and input field pair.

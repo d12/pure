@@ -2,6 +2,7 @@
 static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
+    { int r = bundle_main(argc, argv); if (r >= 0) return r; } /* a program built by pure build (src/cli.c) */
     if (argc < 3) usage();
     pack_open(); sym_init(); runtime_init(); db_init();
     if (!strcmp(argv[1], "backup")) return backup_main(argc, argv); /* no program: backups of database files (src/backup.c) */
@@ -79,6 +80,14 @@ int main(int argc, char **argv) {
         if (argc < 6 || strcmp(argv[4], "-o")) usage();
         if (argc >= 8 && !strcmp(argv[6], "--target")) { if (!strcmp(argv[7], "linux")) target = T_LINUX; else if (!strcmp(argv[7], "macos")) target = T_MACOS; else usage(); }
         Def *d = defs[intern(argv[3], strlen(argv[3]))]; if (!d || d->kind != D_FN) die("no function %s", argv[3]);
+        if (d->np == 1 && cli_rec(d->pty[0]) && tkind[d->rty] == 3) { /* a program: a bundle of this compiler and the source */
+#if defined(__APPLE__)
+            if (target != T_MACOS) die("build: a program bundles this pure binary, so it targets this machine only");
+#else
+            if (target != T_LINUX) die("build: a program bundles this pure binary, so it targets this machine only");
+#endif
+            double t1 = now(); int size = bundle_write(files, nf, argv[3], argv[5]);
+            fprintf(stderr, "%s: program bundle (this pure binary + %d source files), %d bytes, built in %.3f ms\n", argv[5], nf, size, (now() - t1) * 1e3); return 0; }
         int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code, target);
         fprintf(stderr, "%s: %s, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], target == T_MACOS ? "ARM64 macOS Mach-O (ad-hoc signed)" : "static ARM64 Linux ELF", size, code, nfn, (now() - t1) * 1e3);
     } else usage();
