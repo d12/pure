@@ -8,6 +8,9 @@
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
 (rec sys.kid (id int) (out bytes) (err bytes) (done int) (code int) (timedout int)) ; a long-lived child (start -> kids): what it wrote since the last step; done once it ended
 (rec sys.feed (id int) (data bytes) (close int))            ; bytes for child id's stdin (feed); close: then end its stdin
+(rec sys.listen (host bytes) (port int))                     ; a TCP listener for the whole run (listen -> listening: the bound port, 0 if it failed); host "" = 127.0.0.1, port 0 = any free one
+(rec sys.conn (id int) (port int) (peer bytes) (data bytes) (closed int)) ; a connection new, with bytes, or closed since the last step (conns)
+(rec sys.reply (id int) (data bytes) (close int))           ; bytes back on connection id (reply); close: then close it
 (rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
 (rec sys.got (path bytes) (ok int) (at int) (data bytes) (size int)) ; what it read: data starts at byte at (clamped to the file), size = the file's size
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
