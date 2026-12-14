@@ -16,7 +16,7 @@
  * test calls it on a literal record and every effect is a value a test can inspect.  Between steps the state is
  * copied out of the arena by its type (sharing kept) and the arena is reset, so memory is bounded by one step's
  * work plus the state. */
-typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids, listening, conns, tty, cols, rows, sigs; } CliIn;
+typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids, listening, conns, tty, cols, rows, sigs, clock, pid; } CliIn;
 typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink, dial, span, sleep, partial, start, feed, kill, wait, listen, reply, raw; } CliOut;
 static volatile int cli_sigs; /* signals received since the last step (cli_sig, below) */
 static int cli_ty_arr_bytes(int t) { return tkind[t] == 2 && telem[t] == T_BYTES; }
@@ -448,7 +448,7 @@ static int cli_main(Def *d, int argc, char **argv) {
     arena_cap();
     CliIn I = { 0 }; CliOut O = { 0 }; I.r = cli_rec(d->pty[0]); O.r = cli_rec(d->rty);
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
-    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.tty = I.cols = I.rows = I.sigs = I.listening = I.conns = -1;
+    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.tty = I.cols = I.rows = I.sigs = I.clock = I.pid = I.listening = I.conns = -1;
     O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = O.listen = O.reply = O.raw = -1;
     int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[6], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
     static const char *hn5[] = { "url", "method", "headers", "body", "timeout" }, *rn5[] = { "ok", "status", "headers", "body", "error" };
@@ -462,6 +462,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "entropy") && t == T_BYTES) I.entropy = i;
         else if (!strcmp(n, "tty") && t == T_INT) I.tty = i; else if (!strcmp(n, "cols") && t == T_INT) I.cols = i; else if (!strcmp(n, "rows") && t == T_INT) I.rows = i; else if (!strcmp(n, "step") && t == T_INT) I.step = i;
         else if (!strcmp(n, "signals") && t == T_INT) I.sigs = i;
+        else if (!strcmp(n, "clock") && t == T_INT) I.clock = i; else if (!strcmp(n, "pid") && t == T_INT) I.pid = i;
         else if (!strcmp(n, "state")) I.state = i; else if (!strcmp(n, "files")) { I.files = i; cli_elem(t, n, fn, ft, 3, fidx); }
         else if (!strcmp(n, "wrote") && tkind[t] == 2 && telem[t] == T_INT) I.wrote = i;
         else if (!strcmp(n, "dirs")) { int dt[] = { T_BYTES, T_INT, arr_of(T_BYTES), arr_of(T_INT) }; I.dirs = i; cli_elem(t, n, dn, dt, 4, didx); }
@@ -477,7 +478,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "conns")) { static const char *cn2[] = { "id", "port", "peer", "data", "closed" }; static const int ct2[] = { T_INT, T_INT, T_BYTES, T_BYTES, T_INT }; I.conns = i; cli_elem(t, n, cn2, ct2, 5, cidx2); }
         else if (!strcmp(n, "spans")) { static const char *gn[] = { "path", "ok", "at", "data", "size" }; static const int gt[] = { T_BYTES, T_INT, T_INT, T_BYTES, T_INT }; I.spans = i; cli_elem(t, n, gn, gt, 5, gidx); }
         else if ((!strcmp(n, "chmodded") || !strcmp(n, "linked")) && tkind[t] == 2 && telem[t] == T_INT) *(n[0] == 'c' ? &I.chmodded : &I.linked) = i;
-        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K)) (listening (arr int)) (conns (arr C)) (tty cols rows signals int)", sym_name[I.r->sym], n); }
+        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K)) (listening (arr int)) (conns (arr C)) (tty cols rows signals clock pid int)", sym_name[I.r->sym], n); }
     for (int i = 0; i < O.r->nf; i++) { const char *n = sym_name[O.r->fname[i]]; int t = O.r->fty[i];
         if (!strcmp(n, "out") && t == T_BYTES) O.out = i; else if (!strcmp(n, "err") && t == T_BYTES) O.err = i;
         else if (!strcmp(n, "code") && t == T_INT) O.code = i; else if (!strcmp(n, "again") && t == T_INT) O.again = i;
@@ -533,6 +534,8 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (I.cols >= 0 || I.rows >= 0) { /* the terminal's size, asked each step so a resize shows: stdout's, else stderr's or stdin's; 0 without one */
             struct winsize ws = { 0 }; int ok = !ioctl(1, TIOCGWINSZ, &ws) || !ioctl(2, TIOCGWINSZ, &ws) || !ioctl(0, TIOCGWINSZ, &ws);
             if (I.cols >= 0) FLD(x, I.cols) = ok ? ws.ws_col : 0; if (I.rows >= 0) FLD(x, I.rows) = ok ? ws.ws_row : 0; }
+        if (I.clock >= 0) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); FLD(x, I.clock) = (i64)ts.tv_sec * 1000000000 + ts.tv_nsec; }
+        if (I.pid >= 0) FLD(x, I.pid) = getpid();
         if (I.sigs >= 0) FLD(x, I.sigs) = __atomic_exchange_n(&cli_sigs, 0, __ATOMIC_SEQ_CST);
         if (I.step >= 0) FLD(x, I.step) = step; if (I.state >= 0) FLD(x, I.state) = state;
         if (I.files >= 0) FLD(x, I.files) = files ? files : arena_block(0, 0);
