@@ -5,15 +5,21 @@
 static const char *terr; static char terr_buf[512];
 static int *tc_lty, tc_sym;
 /* Sealed fields: a field whose name starts with '_' can be read, and its record built with new, only by
- * definitions in the record's module (the record's name up to its first '.', followed by '.').  So a module
- * such as html can promise that every value of its type came from its own constructors (escaped text). */
+ * definitions in the record's module (the record's name up to its first '.', followed by '.') that are defined in
+ * the record's own file.  So a module such as html can promise that every value of its type came from its own
+ * constructors (escaped text): another file cannot add an html.* definition that builds one from raw bytes.
+ * def_file (store.c) and rl_own (a reload's new owners, reload.c) say where a definition comes from; 0 means no
+ * file (an expression, a session edit), which a file's record does not trust either. */
+static u16 *def_file, *rl_own; static char **ld_paths;
+static int tc_file(int s) { return rl_own && rl_own[s] ? rl_own[s] : def_file ? def_file[s] : 0; }
 static int tc_sealed_ok(int rs) {
     const char *r = sym_name[rs], *d = sym_name[tc_sym], *dot = strchr(r, '.'); size_t m = dot ? (size_t)(dot - r) : strlen(r);
-    return !strncmp(r, d, m) && d[m] == '.';
+    return !strncmp(r, d, m) && d[m] == '.' && tc_file(rs) == tc_file(tc_sym);
 }
 static int tc_seal_err(int rs, const char *what) {
-    const char *r = sym_name[rs], *dot = strchr(r, '.'); int m = dot ? (int)(dot - r) : (int)strlen(r);
-    snprintf(terr_buf, sizeof terr_buf, "%s has sealed fields; only %.*s.* definitions may %s", r, m, r, what); terr = terr_buf; return -1;
+    const char *r = sym_name[rs], *dot = strchr(r, '.'); int m = dot ? (int)(dot - r) : (int)strlen(r), f = tc_file(rs);
+    snprintf(terr_buf, sizeof terr_buf, "%s has sealed fields; only %.*s.* definitions%s%s may %s", r, m, r,
+        f && ld_paths ? " in " : "", f && ld_paths ? ld_paths[f - 1] : "", what); terr = terr_buf; return -1;
 }
 static int ty_str(char *b, int n, int t) { /* a type as source text, for error messages */
     int k = tkind[t]; if (k != 2) return snprintf(b, n, "%s", k == 0 ? "int" : k == 1 ? "bytes" : k == 4 ? "db" : sym_name[telem[t]]);

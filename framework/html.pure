@@ -13,7 +13,16 @@
 ;                            becomes "#" (no javascript: links)
 ;   (html.cat a b) ... (html.cat6 ...), (html.join (arr html)), (html.int n), (html.doc title head body)
 ; So an application cannot write markup from data at all: there is no raw-HTML escape hatch to forget about.
-; Text inside <script> and <style> is escaped too (it cannot close the element; it is not meant as code).
+; Text inside <script> and <style> through html.text is escaped too (it cannot close the element; it is not meant as code).
+; Inline code has its own builders, each unable to end its element early:
+;   (html.style css)         <style>css</style>, every < written \3c  (same meaning in CSS strings; < is nothing else in CSS)
+;   (html.json-script type s) <script type=application/json or application/ld+json> with every < written \u003c (JSON-LD,
+;                            data islands); any other type becomes application/json, so data never runs
+;   (html.script code pin)   <script>code</script> only when pin is the base64 SHA-256 of code, the value a CSP
+;                            script-src 'sha256-PIN' names (html.csp-hash); code holding </ or <!-- is refused.  Data
+;                            cannot reach a script by accident: its pin is a constant written beside the code.  A wrong
+;                            pin renders a script that throws, naming the right one.
+; html.* definitions outside this file cannot build html (sealed records belong to their file, docs/web.md).
 ; (html.page status h) is the http.response.
 
 (rec html (_b bytes))
@@ -70,6 +79,31 @@
 (def html.cat5 ((a html) (b html) (c html) (d html) (e html)) html (html.join (arr 5 i (if (== i 0) a (if (== i 1) b (if (== i 2) c (if (== i 3) d e)))))))
 (def html.cat6 ((a html) (b html) (c html) (d html) (e html) (f html)) html (html.join (arr 6 i (if (== i 0) a (if (== i 1) b (if (== i 2) c (if (== i 3) d (if (== i 4) e f))))))))
 (def html.join ((xs (arr html))) html (new html (bytes.join (arr (len xs) i (. html _b (get xs i (new html "")))))))
+; ---- inline code
+(def html.swap ((s bytes) c (rep bytes)) bytes ; every byte c of s written as rep, in one linear pass
+  (let n (len s) (let r (len rep) (if (== 0 (while i 0 n e 0 (== e 0) (== c (bget s i 0)))) s
+    (let m (for i 0 n t 0 (+ t (if (== c (bget s i 0)) r 1)))
+      (. bytes.out b (for i 0 n st (new bytes.out (bytes m k 0) 0)
+        (let x (bget s i 0) (let w (if (== x c) r 1) (let o (. bytes.out o st)
+          (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (html.swb x c rep k))) (+ o w))))))))))))
+(def html.swb (x c (rep bytes) k) (if (== x c) (bget rep k 0) x)) ; byte k of what x becomes
+(def html.style ((css bytes)) html (new html (bytes.cat3 "<style>" (html.swap css 60 "\\3c ") "</style>")))
+(def html.json-type ((t bytes)) bytes (if (bytes.eq t "application/ld+json") t "application/json"))
+(def html.json-script ((type bytes) (s bytes)) html
+  (new html (bytes.join (arr 5 i (if (== i 0) "<script type=\"" (if (== i 1) (html.json-type type) (if (== i 2) "\">" (if (== i 3) (html.swap s 60 "\\u003c") "</script>"))))))))
+(def html.b64c (v) (if (< v 26) (+ 65 v) (if (< v 52) (+ 71 v) (if (< v 62) (- v 4) (if (== v 62) 43 47)))))
+(def html.b64 ((s bytes)) bytes ; standard base64 with padding, as CSP hashes are written
+  (let n (len s) (bytes (* 4 (/ (+ n 2) 3)) i (let g (* 3 (/ i 4)) (let k (% i 4)
+    (if (>= (+ g (if (< k 2) 0 (- k 1))) n) 61
+      (let w (bor (shl (bget s g 0) 16) (bor (shl (bget s (+ g 1) 0) 8) (bget s (+ g 2) 0)))
+        (html.b64c (band (shr w (- 18 (* 6 k))) 63)))))))))
+(def html.pin ((code bytes)) bytes (html.b64 (sha256 code))) ; what (html.script code pin) wants
+(def html.csp-hash ((pin bytes)) bytes (bytes.cat3 "'sha256-" pin "'")) ; for a content-security-policy script-src
+(def html.script-ok ((code bytes)) (not (or (bytes.contains code "</") (bytes.contains code "<!--"))))
+(def html.script ((code bytes) (pin bytes)) html
+  (let real (html.pin code)
+    (new html (bytes.cat3 "<script>" (if (and (bytes.eq pin real) (html.script-ok code)) code
+      (bytes.cat3 "throw new Error(\"html.script: " (if (html.script-ok code) (bytes.concat "pin is " real) "code holds </ or <!--, write <\\/") "\")")) "</script>"))))
 ; ---- documents, forms, responses
 (def html.doc ((title bytes) (head html) (body html)) html
   (new html (bytes.join (arr 5 i (if (== i 0) "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" (if (== i 1) (html.esc title)
@@ -103,6 +137,14 @@
 (test html-form (bytes.eq (html.bytes (html.form "/web/posts" "tok" (html.button "Go")))
   "<form method=\"post\" action=\"/web/posts\"><input type=\"hidden\" name=\"authenticity_token\" value=\"tok\"><button type=\"submit\">Go</button></form>"))
 (test html-doc (bytes.starts-with (html.bytes (html.doc "a<b" (html.empty) (html.text "hi"))) "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>a&lt;b</title></head><body>hi</body>"))
+(test html-style (bytes.eq (html.bytes (html.style "a > b { content: \"</style>\" }")) "<style>a > b { content: \"\\3c /style>\" }</style>"))
+(test html-json-script (and (bytes.eq (html.bytes (html.json-script "application/ld+json" "{\"a\":\"</script><x>\"}")) "<script type=\"application/ld+json\">{\"a\":\"\\u003c/script>\\u003cx>\"}</script>")
+  (bytes.starts-with (html.bytes (html.json-script "text/javascript" "1")) "<script type=\"application/json\">")))
+(test html-style-every-byte (let h (html.bytes (html.style (bytes 256 i i))) (== -1 (bytes.find (bytes.slice h 7 (- (len h) 8)) "<"))))
+(test html-b64 (and (and (bytes.eq (html.b64 "") "") (bytes.eq (html.b64 "f") "Zg==")) (and (bytes.eq (html.b64 "fo") "Zm8=") (bytes.eq (html.b64 "foobar") "Zm9vYmFy"))))
+(test html-script-pinned (let c "if (a < b && c > 'd') go()" (and (bytes.eq (html.bytes (html.script c (html.pin c))) (bytes.cat3 "<script>" c "</script>"))
+  (and (bytes.eq (html.pin "") "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") (bytes.contains (html.bytes (html.script c "x")) (bytes.concat "throw new Error(\"html.script: pin is " (html.pin c)))))))
+(test html-script-refuses-close (let c "s = '</script><img src=x>'" (not (bytes.contains (html.bytes (html.script c (html.pin c))) "<img"))))
 (test html-join (bytes.eq (html.bytes (html.join (arr 3 i (html.tag "li" (html.int i))))) "<li>0</li><li>1</li><li>2</li>"))
 (test html-page (let r (html.page 200 (html.text "x")) (and (== (http.status r) 200) (bytes.contains (. http.response headers r) "text/html; charset=utf-8"))))
 ; every byte, alone and between two others, escapes to text with no < > " ' and only entity-starting &
@@ -121,4 +163,7 @@
   (let c (bget (html.name s) i 0) (or (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))) (== c 45)))))
 ; No attribute can be an event handler
 (prove html-no-event-attrs ((s bytes)) (not (bytes.starts-with (html.attr-name s) "on")))
+; Inline style and JSON: no byte of what any byte becomes is <, so neither can end its element or open a comment
+(prove html-style-no-lt (x k) (or (or (< k 0) (>= k 4)) (!= 60 (html.swb x 60 "\\3c " k))))
+(prove html-json-no-lt (x k) (or (or (< k 0) (>= k 6)) (!= 60 (html.swb x 60 "\\u003c" k))))
 (prove wrong-html-names-kept ((s bytes)) (bytes.eq (html.name s) s))
