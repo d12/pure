@@ -66,7 +66,7 @@ typedef struct {
     u64 end, ckpt_off, since, nsince, nsuper; H prev; /* since: log bytes after the newest checkpoint; nsince: commits */
     u64 ph, pt; struct { u64 epoch; i64 root; } pend[DBS_NPEND]; /* superseded heap roots waiting for readers */
     u64 live, switch_epoch, drop_gen;    /* compaction: live bytes after the last one; the epoch of the last switch; the generation whose predecessor may be unmapped */
-    u64 cstate, c_from, c_seq, c_root, c_end, c_live; H c_prev; u64 alloc; /* 1 running, 2 done: copied tree of commit c_seq (file offset c_from) in data.new */
+    u64 cstate, c_from, c_seq, c_root, c_end, c_live; H c_prev; u64 alloc, full; /* 1 running, 2 done: copied tree of commit c_seq (file offset c_from) in data.new */
     HeapState heap;
     u64 roff[1024]; i64 c_pid;          /* roff: where the TXN record of commit seq is, at seq % 1024 (what raced handlers check against); c_pid: the compaction child, so that one that died does not block compaction for good */
     u64 fsh, acct, ck_root, ck_begin, ck_bytes, ck_clean, used, npq, pq_lo, c_ck; /* segments (below): the newest checkpoint's root and where it began; disk use; queued segments and their lowest epoch */
@@ -116,7 +116,7 @@ static void dbs_pace(int fd, u64 end) {
     dbs_pace_t0 = (dbs_pace_t0 > t ? dbs_pace_t0 : t) + chunk; if (dbs_pace_t0 > t) usleep((useconds_t)((dbs_pace_t0 - t) * 1e6));
 }
 static u64 dbs_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (u64)t.tv_sec * 1000000000ULL + t.tv_nsec; }
-static void dbs_pwrite_fd(int fd, const void *p, size_t n, u64 off) { const u8 *q = p; while (n) { ssize_t w = pwrite(fd, q, n, off); if (w <= 0) die("database write failed"); q += w; n -= w; off += w; } }
+static void dbs_pwrite_fd(int fd, const void *p, size_t n, u64 off) { const u8 *q = p; while (n) { ssize_t w = pwrite(fd, q, n, off); if (w <= 0) die("database write failed: %s", w ? strerror(errno) : "no progress"); q += w; n -= w; off += w; } }
 static void dbs_fsync(void) { double t0 = now(); if (os_datasync(dbsf.fd)) die("database fdatasync failed"); dbs->tsync += now() - t0; dbs->nsync++; }
 static void dbs_path(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", dbs_dir, name); }
 static void dbs_syncdir(void) { int d = open(dbs_dir, O_RDONLY); if (d >= 0) { fsync(d); close(d); } }
@@ -148,8 +148,24 @@ static u64 dbs_append_to(DbLog *l, Buf *b, int kind, u64 seq, u64 aux, u64 time)
 }
 /* the log is extended ahead of its end in 64 MB steps, so an append writes inside the file and its fdatasync
  * need not commit a size change (75 -> 42 us per sync on the sandbox's ext4); recovery stops at the zeros */
-static void dbs_prealloc(u64 need) { if (need <= dbs->alloc) return; u64 a = (need + (64UL << 20)) & ~((1UL << 20) - 1);
-    if (!os_prealloc(dbsf.fd, dbs->alloc, a - dbs->alloc)) dbs->alloc = a; else dbs->alloc = ~0ULL; /* no fallocate here: plain appends */ }
+/* 1 if the file has blocks allocated through need.  A full disk (ENOSPC, EDQUOT) is 0, retried at the next commit; a file
+ * system without fallocate is 1 for good (alloc ~0: plain appends, and a full disk there stops the server as before) */
+static int dbs_room(u64 need) { if (need <= dbs->alloc) return 1; u64 a = (need + (64UL << 20)) & ~((1UL << 20) - 1);
+    if (!os_prealloc(dbsf.fd, dbs->alloc, a - dbs->alloc)) { dbs->alloc = a; return 1; }
+    if (errno != ENOSPC && errno != EDQUOT) { dbs->alloc = ~0ULL; return 1; }
+    a = (need + (1UL << 20) - 1) & ~((1UL << 20) - 1); if (!os_prealloc(dbsf.fd, dbs->alloc, a - dbs->alloc)) { dbs->alloc = a; return 1; } /* the last few MB */
+    return 0; }
+static void dbs_prealloc(u64 need) { dbs_room(need); }
+/* Disk full: a commit is refused before anything is written unless the file already holds, allocated, its record, two
+ * segments of padding and dbs_reserve for the checkpoint after it (checkpoints and the log write inside that allocation,
+ * so they never meet ENOSPC).  Reads go on from the mapped file; the host answers the refused commit as a database trap
+ * (the framework's 503).  fdatasync failing is different: the page cache may have dropped what it held, so that still
+ * stops the server (exit, then crash recovery from the log). */
+#define DBS_FULL (~0ULL)
+static u64 dbs_reserve = 64ULL << 20; static double dbs_full_t;
+static void dbs_full_note(const char *what) { double t = now(); if (t - dbs_full_t > 10) { dbs_full_t = t; fprintf(stderr, "pure db: disk full: %s (reads go on); %llu commits refused so far\n", what, (unsigned long long)dbs->full); } }
+static int dbs_full_check(u64 n) { if (dbs_room(dbs->end + n + (dbs->fsh ? 2ULL << dbs->fsh : 0) + dbs_reserve)) return 0;
+    dbs->full++; dbs_full_note("commits refused"); return 1; }
 static u64 dbs_append(Buf *b, int kind, u64 seq, u64 aux) { dbs_prealloc(dbs->end + b->n + 8); DbLog l = { dbsf.fd, dbs->end, dbs->prev, dbs->acct ? dbs_segt : NULL, (int)dbs->fsh }; u64 at = dbs_append_to(&l, b, kind, seq, aux, dbs_now()); dbs->prev = l.prev; __atomic_store_n(&dbs->end, l.end, __ATOMIC_RELEASE); return at; } /* a compaction reads up to end without the lock */
 static void dbs_super(int fd, u64 seq, u64 ckpt, u64 n, u64 live) { DbSuper s = { { 0, 0 }, DBS_SUPM, seq, ckpt, n, { live, 0 } }; /* live: the size of the last compacted file */ s.hash = hbytes((u8 *)&s + 16, sizeof s - 16); dbs_pwrite_fd(fd, &s, sizeof s, 1024 + 64 * (n % 2)); }
 /* the record at off of the mapping at map if it is complete, intact and follows prev */
@@ -414,6 +430,7 @@ static void dbs_compact_write(i64 root, u64 seq, int forked) {
     __atomic_store_n(&dbs->cstate, 2, __ATOMIC_RELEASE);
 }
 static void dbs_compact_start(void) {
+    { struct statvfs f; if (!fstatvfs(dbsf.fd, &f) && (u64)f.f_bavail * f.f_frsize < dbs->live + dbs->live / 4 + dbs_reserve) return; } /* a copy that cannot fit would fill the disk and fail */
     dbs->cstate = 1; dbs->c_pid = 0; dbs->c_from = dbs->end; dbs->c_seq = dbs->seq; i64 root = dbs->root;
     if (!dbs_shared) { dbs_compact_write(root, dbs->c_seq, 0); return; }
     pid_t p = fork(); if (p < 0) { dbs->cstate = 0; return; }
@@ -532,8 +549,13 @@ static void dbs_switch(void) {
  * them.  A commit that checkpoints then starts a compaction if the file has outgrown twice its live size. */
 static void dbs_checkpoint(void) {
     u32 *seg = dbs->acct ? dbs_segt : NULL; int sh = dbs->fsh; DbLog l = { dbsf.fd, dbs->end, dbs->prev, seg, sh };
+    /* disk full: a checkpoint writes the values committed since the last (TXN bytes, `since`), their paths and up to a
+     * cleaning budget, all inside space allocated first.  Without room for cleaning it only checkpoints; without room for
+     * that it is put off (the log holds every commit, recovery replays them), never half written */
+    u64 S = sh ? 1ULL << sh : 0, base = dbs->end + 2 * dbs->since + 4 * S + (8ULL << 20), cb = dbs->ck_bytes > 4 * S ? dbs->ck_bytes : 4 * S;
+    int clean = dbs_room(base + cb); if (!clean && !dbs_room(base)) { dbs_full_note("checkpoint put off"); return; }
     Em m = { &l, &dbs_em, dbs->seq, 1, dbsf.map, dbsf.mapn, seg, 0, 0, 0 }; static Buf tb; u64 nv = 0;
-    dbs->ck_clean = 0; if (seg && !dbs->cstate) { nv = dbs_victims(&tb); m.t = (i64 *)tb.p; m.nt = tb.n / 8; }
+    dbs->ck_clean = 0; if (seg && !dbs->cstate && clean) { nv = dbs_victims(&tb); m.t = (i64 *)tb.p; m.nt = tb.n / 8; }
     u64 begin = dbs->end, ro, at = em_tree(&m, dbs->root, &ro, dbs->ck_root); dbs->prev = l.prev; __atomic_store_n(&dbs->end, l.end, __ATOMIC_RELEASE);
     if (nv) for (u64 s = 0; s <= begin >> sh; s++) dbs_segt[s] &= ~DBS_VIC;
     if (seg && dbs_acct_bad) { dbs->acct = 0; fprintf(stderr, "pure db: segment accounting went wrong; nothing more is reclaimed until the next compaction\n"); }
@@ -604,6 +626,7 @@ static u64 dbs_commit_ws(i64 start, i64 nd, DbWs *w) { /* start: current; nd: st
     if (nd == start || !w->n) return 0; u64 seq = dbs->seq + 1;
     if (dbs_file) {
         Buf *b = &dbs_tx; b->n = 0; DbRec z = { 0 }; bput(b, &z, sizeof z); for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
+        if (dbs_full_check(b->n)) return DBS_FULL;
         dbs->roff[seq & 1023] = dbs_append(b, REC_TXN, seq, w->n); dbs->since += b->n; dbs->nsince++;
     }
     dbs_publish(db_keep(nd), seq); dbs->commits++;
@@ -701,6 +724,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     for (int w = 0; w < DBS_MAXW; w++) dbs->pins[w] = ~0ULL;
     const char *e; if ((e = getenv("PURE_DB_CKPT_MB"))) dbs_ckpt_bytes = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_CKPT_COMMITS"))) dbs_ckpt_commits = strtoull(e, 0, 10); if ((e = getenv("PURE_DB_HEAP_MB"))) dbs_ckpt_heap = (u64)(atof(e) * (1 << 20));
     if ((e = getenv("PURE_DB_COMPACT_MB"))) dbs_compact_min = (u64)(atof(e) * (1 << 20)); if ((e = getenv("PURE_DB_COMPACT_RATIO"))) dbs_compact_ratio = atof(e);
+    if ((e = getenv("PURE_DB_RESERVE_MB"))) dbs_reserve = (u64)(atof(e) * 1048576); /* headroom a commit must leave allocated (disk full, above) */
     if ((e = getenv("PURE_DB_SEG_KB"))) { int k = 10; while (k < 29 && (1ULL << k) < (u64)(atof(e) * 1024)) k++; dbs_sh_new = k < 14 ? 14 : k; } /* new files only */
     if ((e = getenv("PURE_DB_CLEAN_RATIO"))) dbs_clean_ratio = atof(e);
     dbs_shared = shared; if (!dir) return 0;
