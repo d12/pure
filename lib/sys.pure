@@ -6,6 +6,8 @@
 ; Every function is total: a missing option or variable gives the caller's default.
 
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
+(rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
+(rec sys.got (path bytes) (ok int) (at int) (data bytes) (size int)) ; what it read: data starts at byte at (clamped to the file), size = the file's size
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
 (rec sys.dir (path bytes) (ok int) (names (arr bytes)) (kinds (arr int))) ; one listing: names sorted bytewise, no . or ..; kind 1 = directory (symlinks are 0)
 (rec sys.stat (path bytes) (ok int) (kind int) (size int) (mtime int)) ; lstat: kind 0 file, 1 directory, 2 symlink, 3 other; mtime in ms
