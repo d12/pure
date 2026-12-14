@@ -1,0 +1,92 @@
+; load: lib/bytes.pure framework/http.pure framework/html.pure
+; A browser front end as Pure (docs/frontend-wasm.md): the Elm architecture, (model, event) -> (model', effects),
+; and view : model -> html.  Nothing here knows about a browser.  A thin JS shim would turn DOM events into
+; `todo.event`s (todo.decode), hand the step's effect to fetch, and morph the page to `todo.view`.  Because update
+; and view are ordinary definitions, "press Add -> the item appears and one POST goes out" is a test, test
+; selection by trace covers it, and claims about every event sequence are proofs.  Compiling this to Wasm is the
+; part that does not exist yet; everything below runs today on the native back ends.
+(rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes))
+(sum todo.event (ignore) (typed (text bytes)) (add) (remove (i int)) (saved (ok int)))
+(sum todo.fx (none) (post (url bytes) (body bytes)))
+(rec todo.step (model todo.model) (fx todo.fx))
+
+(def todo.init () todo.model (zero todo.model))
+(def todo.stay ((m todo.model)) todo.step (new todo.step m (make todo.fx none)))
+(def todo.push ((xs (arr bytes)) (x bytes)) (arr bytes) (arr (+ (len xs) 1) i (get xs i x)))
+(def todo.drop ((xs (arr bytes)) i) (arr bytes) ; xs without element i (unchanged if i is out of range)
+  (if (or (< i 0) (>= i (len xs))) xs (arr (- (len xs) 1) j (get xs (if (< j i) j (+ j 1)) ""))))
+
+; ---- update: every event, every model; no I/O, the request is a value
+(def todo.update ((m todo.model) (e todo.event)) todo.step
+  (case todo.event e
+    (ignore () (todo.stay m))
+    (typed (t) (todo.stay (with todo.model m (draft t))))
+    (add () (let d (bytes.trim (. todo.model draft m))
+      (if (or (== (len d) 0) (. todo.model saving m)) (todo.stay m) ; blank, or a save already in flight
+        (new todo.step (with todo.model m (items (todo.push (. todo.model items m) d)) (draft "") (saving 1) (note ""))
+          (make todo.fx post "/todos" d)))))
+    (remove (i) (todo.stay (with todo.model m (items (todo.drop (. todo.model items m) i)))))
+    (saved (ok) (todo.stay (with todo.model m (saving 0) (note (if ok "" "Could not save. Try again.")))))))
+
+; ---- events from the shim: the delegated listener reads data-ev, data-arg and the field's value
+(def todo.decode ((kind bytes) arg (text bytes)) todo.event
+  (if (bytes.eq kind "typed") (make todo.event typed text)
+    (if (bytes.eq kind "add") (make todo.event add)
+      (if (bytes.eq kind "remove") (make todo.event remove arg) (make todo.event ignore)))))
+
+; ---- view: the same sealed html as server pages (escaping by construction, no on* attributes)
+(def todo.ev ((kind bytes)) html.attrs (html.attr "data-ev" kind))
+(def todo.row ((x bytes) i) html
+  (html.el "li" (html.no-attrs) (html.cat (html.text x)
+    (html.el "button" (html.attrs3 (todo.ev "remove") (html.attr "data-arg" (bytes.format-int i)) (html.attr "aria-label" (bytes.concat "Remove " x))) (html.text "x")))))
+(def todo.view ((m todo.model)) html
+  (let xs (. todo.model items m)
+    (html.cat3
+      (html.el "form" (todo.ev "add") (html.cat
+        (html.void "input" (html.attrs3 (todo.ev "typed") (html.attr "aria-label" "New item") (html.attr "value" (. todo.model draft m))))
+        (html.el "button" (if (. todo.model saving m) (html.flag "disabled") (html.no-attrs)) (html.text "Add"))))
+      (html.el "ul" (html.no-attrs) (html.join (arr (len xs) i (todo.row (get xs i "") i))))
+      (html.el "p" (html.attr "role" "status") (html.text (. todo.model note m))))))
+
+; ---- "press X -> Y": a list of events from the initial model
+(def todo.run ((evs (arr todo.event))) todo.model
+  (for i 0 (len evs) m (todo.init) (. todo.step model (todo.update m (get evs i (make todo.event ignore))))))
+(def todo.last-fx ((evs (arr todo.event))) todo.fx ; the effect of the last event
+  (let n (len evs) (. todo.step fx (todo.update (todo.run (arr (- n 1) i (get evs i (make todo.event ignore)))) (get evs (- n 1) (make todo.event ignore))))))
+(def todo.typed ((s bytes)) todo.event (make todo.event typed s))
+(def todo.page ((evs (arr todo.event))) bytes (html.bytes (todo.view (todo.run evs))))
+(def todo.posts ((f todo.fx) (body bytes)) (case todo.fx f (none () 0) (post (u b) (and (bytes.eq u "/todos") (bytes.eq b body)))))
+
+(test todo-add-shows-item-and-posts (let evs (arr 2 i (if (== i 0) (todo.typed "  milk ") (make todo.event add)))
+  (and (bytes.contains (todo.page evs) "<li>milk<button") (todo.posts (todo.last-fx evs) "milk"))))
+(test todo-add-clears-the-field (bytes.eq (. todo.model draft (todo.run (arr 2 i (if (== i 0) (todo.typed "eggs") (make todo.event add))))) ""))
+(test todo-button-disabled-while-saving (let p (todo.page (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add))))
+  (bytes.contains p "<button disabled>Add</button>")))
+(test todo-second-add-waits (let m (todo.run (arr 4 i (if (== (% i 2) 0) (todo.typed "a") (make todo.event add))))
+  (== (len (. todo.model items m)) 1)))
+(test todo-blank-add-ignored (let evs (arr 2 i (if (== i 0) (todo.typed "   ") (make todo.event add)))
+  (and (== (len (. todo.model items (todo.run evs))) 0) (not (todo.posts (todo.last-fx evs) "")))))
+(test todo-failed-save-says-so (let m (todo.run (arr 3 i (if (== i 0) (todo.typed "a") (if (== i 1) (make todo.event add) (make todo.event saved 0)))))
+  (and (bytes.contains (html.bytes (todo.view m)) "<p role=\"status\">Could not save. Try again.</p>") (== (. todo.model saving m) 0))))
+(test todo-text-is-escaped (bytes.contains (todo.page (arr 2 i (if (== i 0) (todo.typed "<img src=x onerror=alert(1)>") (make todo.event add)))) "&lt;img"))
+(test todo-remove-second (let m (todo.run (arr 7 i (if (== i 0) (todo.typed "a") (if (== i 1) (make todo.event add) (if (== i 2) (make todo.event saved 1)
+    (if (== i 3) (todo.typed "b") (if (== i 4) (make todo.event add) (if (== i 5) (make todo.event saved 1) (todo.decode "remove" 1 "")))))))))
+  (and (== (len (. todo.model items m)) 1) (bytes.eq (get (. todo.model items m) 0 "") "a"))))
+
+;; ---- claims about every event, so (by induction from todo.init) about every sequence of presses.  A claim
+; cannot take a free (arr bytes) yet (docs/frontend-wasm.md, "What the prover lacks"), so the model is built from
+; free scalars and a list of k copies of a free item x; none of these claims depends on the items.
+(def todo.m (k (x bytes) (d bytes) s (n bytes)) todo.model (new todo.model (arr (min k 8) i x) d s n))
+; saving stays a flag: with the initial model's 0, it is 0 or 1 after any sequence of events
+(prove todo-saving-is-a-flag (k (x bytes) (d bytes) s (n bytes) (e todo.event))
+  (let s2 (. todo.model saving (. todo.step model (todo.update (todo.m k x d s n) e)))
+    (or (not (or (== s 0) (== s 1))) (or (== s2 0) (== s2 1)))))
+; at most one save in flight: no event sends a request while one is pending
+(prove todo-one-save-at-a-time (k (x bytes) (d bytes) s (n bytes) (e todo.event))
+  (or (== s 0) (case todo.fx (. todo.step fx (todo.update (todo.m k x d s n) e)) (none () 1) (post (u b) 0))))
+; a request is never blank, and it carries exactly the item the list gained
+(prove todo-post-is-the-new-item (k (x bytes) (d bytes) s (n bytes) (e todo.event))
+  (let m (todo.m k x d s n) (let st (todo.update m e) (case todo.fx (. todo.step fx st) (none () 1)
+    (post (u b) (and (> (len b) 0) (bytes-same b (get (. todo.model items (. todo.step model st)) (len (. todo.model items m)) ""))))))))
+(prove wrong-todo-add-always-posts (k (x bytes) (d bytes) s (n bytes))
+  (case todo.fx (. todo.step fx (todo.update (todo.m k x d s n) (make todo.event add))) (none () 0) (post (u b) 1)))

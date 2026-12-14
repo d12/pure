@@ -1,0 +1,220 @@
+# A front end in Pure, compiled to WebAssembly: an evaluation
+
+Nat asked (December 2026): with a front end written in Pure and compiled to WebAssembly, can we test what happens when a button is pressed? How much of a front end can be pure and covered by the same guarantees (tests, proofs, test selection, hot reload)? Does it work on 99.9% of devices? Does the download get bigger or smaller?
+
+This document answers with measurements where they could be taken, and with estimates (marked as such) where they could not. The prototype is `examples/ui.pure`: a small todo front end written in the Elm architecture. Its tests and proofs pass today on the native back ends. The Wasm back end does not exist yet.
+
+## The short answer
+
+- **Yes, front-end behaviour becomes testable like the rest of Pure.** "Type ' milk ', press Add → the list shows `milk`, the field is cleared, the Add button is disabled and exactly one POST goes out with body `milk`" is an ordinary `(test ...)` in `examples/ui.pure`. It needs no browser, no DOM and no mock, and it runs in microseconds. Test selection works unchanged. In `pure session`, an edit to the event decoder reran 1 of 71 tests and an edit to the view's attribute helper reran 4 of 71, and the full rerun agreed both times. Claims about *every* event in *every* state prove in milliseconds. One example is "at most one save is in flight", which by induction holds for every sequence of presses.
+- **Most of the front end can be pure, but not all of it.** State, transitions, validation, routing, request building, response handling and the markup are all pure. What stays in JavaScript is a fixed shim: about 1 KB gzipped in the sketch below, the same for every app. It delivers events, applies the new markup to the page and performs effects (fetch, timers, storage, navigation). Other things live in the browser and are never values: focus, text input and IME, the caret, scrolling, animation, accessibility semantics as the browser computes them, and third-party widgets. They are tested by a small number of browser tests of the shim, written once and not once per app.
+- **Compatibility: about as good as any modern JavaScript build, and not 99.9%.** caniuse puts WebAssembly at 97.35% of all users and ES modules at 97.33%. ES modules are what a default Vite or React build already requires. The 2.65% gap is almost entirely browsers that caniuse does not track, not browsers known to lack Wasm: among tracked browsers Wasm reaches 99.8%. No client-side approach can show a measured 99.9%. The way to serve the remainder is that Pure renders the same `view` on the server, so pages and forms still work when the Wasm never runs. iOS Lockdown Mode disables WebAssembly entirely, and that is the one notable group of modern devices that needs this fallback.
+- **Bytes: much smaller than React for small and medium apps. For a Crux-sized app it is unknown.** The same todo app is 69.1 KB gzipped with React 19.3 and 5.8 KB with Preact. In Pure it is an estimated 7 to 8 KB (6.9 KB of gzipped machine code plus a 1.0 KB shim). Pure ships no runtime (no garbage collector, no allocator beyond a bump pointer, no virtual DOM library), so it behaves more like Elm (10 KB in the standard benchmark) than like Rust Wasm frameworks (40 to 115 KB). For large apps the app's own code dominates. Pure's code generator does not optimise for size, and its code density on a 200k-line app has not been measured.
+- **Recommendation: build it, in stages, as a separate framework layer.** The pure core is cheap and already works. The real costs are a third code generator (Wasm) that must match the other two exactly, a JS shim with its own browser test suite, and two prover gaps (below). Use it for new screens and islands. Do not port Crux's 210k-line React app wholesale.
+
+## The architecture
+
+A front end is three pure functions and one record that the runtime keeps between calls, the same shape as `pure run` programs (`docs/programs.md`):
+
+```
+update : (model, event) -> (model', effects)     every state change, every request, as values
+view   : model -> html                           the same sealed html as server pages (framework/html.pure)
+decode : (kind, arg, text) -> event              what the shim saw, as a typed event
+```
+
+The shim delegates `click`, `submit` and `input` on the app's root element. It reads `data-ev`, `data-arg` and the field's value, and calls the Wasm module once per event. The module runs `decode`, `update` and `view` and returns one buffer: the new markup and the effects. The shim applies the markup to the page in place and performs the effects. A result, such as a fetch reply or a timer firing, comes back as another event. The model stays in Wasm memory between events. It is copied out of the per-call arena by type, exactly as `src/cli.c` does between steps, so there is still no GC and every call starts with an empty arena.
+
+`examples/ui.pure` is this architecture with the browser left out:
+
+```
+(rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes))
+(sum todo.event (ignore) (typed (text bytes)) (add) (remove (i int)) (saved (ok int)))
+(sum todo.fx (none) (post (url bytes) (body bytes)))
+(def todo.update ((m todo.model) (e todo.event)) todo.step ...)
+(def todo.view ((m todo.model)) html ...)
+```
+
+Because the view is `framework/html.pure`'s sealed `html`, the front end inherits its guarantees. Text is escaped by construction, there are no `on*` attributes, and there are no `javascript:` URLs. So a front end written this way cannot produce an XSS sink, and `todo-text-is-escaped` checks it on a hostile item.
+
+## How much can be pure, and which guarantees carry over
+
+| Guarantee | Carries over? | Evidence |
+|---|---|---|
+| Tests of behaviour ("press X → Y") | **Yes, unchanged.** A test folds a list of events over `todo.init` and inspects the model, the rendered markup and the effects. | 8 `todo-*` tests in `examples/ui.pure`, all passing (`pure test lib/bytes.pure framework/http.pure framework/html.pure examples/ui.pure`: 71 tests in 18 ms) |
+| Exact test selection | **Yes, unchanged.** These are ordinary definitions, traced like any other. | `pure session` with two edits: `todo.decode` reran 1 of 71 tests, `todo.ev` (an attribute helper used by the view) reran 4 of 71 (the four tests that render); "full rerun agrees" on both |
+| Proofs about state transitions | **Yes**, for every event in every state, so (by induction from `todo.init`) for every sequence of presses. | `todo-saving-is-a-flag` (291 ms), `todo-one-save-at-a-time` (4 ms), `todo-post-is-the-new-item` (90 ms), all proved; `wrong-todo-add-always-posts` refuted with a model confirmed on the machine |
+| Proofs about the rendered page | **Not yet.** "While saving, the page contains `<button disabled>Add</button>`" and "the input's value is the escaped draft" both came back `unknown` (23 s and 48 s). They ask the solver to search bytes built by concatenation loops. | measured with the claims in this PR's history; not committed |
+| Hot reload | **Yes, in design.** Pure already relinks an edit with one store into the slot table. In Wasm the slot table is a `funcref` table: an edited definition is a small module that imports the shared memory and table, and `table.set` puts it in the slot. The model lives in linear memory, so it survives the edit. `pure serve --reload` would push the module over the existing WebSocket. | not built; it rests on the same invariant (codegen of a definition depends only on its body) that makes native reload work |
+| Content-addressed caching | **Yes, and it is new for front ends.** Definitions are Merkle-hashed, so a deploy could ship code grouped by hash, and a browser would re-download only the groups an edit touched. | not built |
+
+### What the prover lacks for front ends
+
+Two gaps showed up immediately, and both are core work, not framework work.
+
+1. **A claim cannot take an `(arr bytes)` parameter.** A free array of blocks needs every element to be canonical, which needs a quantifier (`src/smt.c`, `smt_canon`). Front-end models are full of lists of strings and records. The prototype works around this by building the model from scalars and `k` copies of one free item, which is sound for its claims because none of them reads the items. That workaround does not generalise.
+2. **Claims about the page should not search bytes.** A view that returns a structured tree (elements, attributes, text as data) lets a claim read "the Add button's `disabled` attribute" directly instead of searching rendered text. A shim can also diff such a tree cheaply. Pure has no recursive types (records may not cycle), so the tree has to be a flat array of nodes with parent indices. That is also the shape a patch list needs. This is the main design decision for `framework/ui.pure`.
+
+## What must stay in JavaScript, and how it is tested
+
+| Concern | Where it lives | How it is tested |
+|---|---|---|
+| Event delivery, applying markup, running effects | The shim (sketch below: 1,810 bytes minified, **973 bytes gzipped**) | Browser tests (Playwright) of the shim itself, once per shim version. The shim is a fixed dependency, keyed by its hash like a definition, so app edits never select them |
+| `fetch`, timers, `localStorage`, history and URL, clipboard, file pickers, notifications, geolocation | Effects: values in `update`'s result that the shim performs, with results coming back as events. This is how `pure run` already treats files and processes | The app's side by Pure tests (an effect is a value, a reply is an event). The shim's side by its browser tests |
+| Text input and IME composition | The browser. The shim ignores `input` while `isComposing` and sends the value at `compositionend`; it never overwrites the value of the focused field | Shim browser tests with composition events (CJK and dead keys); this is where frameworks most often break |
+| Focus, caret, selection, scroll position | The browser, preserved because the shim patches nodes in place (it never replaces a node that survives). Moving focus on purpose is an effect (`focus #id`) | Shim browser tests |
+| Animation | CSS transitions and animations keyed on classes the view sets; the Web Animations API as an effect if needed | Visual or end-to-end tests where it matters; not provable |
+| Accessibility | Semantic markup from `view` (labels, `role`, `aria-*`), which Pure tests and could prove once views are structured ("every input has a label"). What the browser builds from it (the accessibility tree, focus order, screen-reader output) is outside Pure | axe-core in a small set of browser tests per app; manual screen-reader passes for key flows |
+| Third-party widgets (Stripe Elements, maps, video players, rich-text editors) | Custom elements the view places; they talk to the app only through events and effects, like any other foreign code | Their own tests; the app sees them as a source of events |
+
+The honest limit: a browser test suite never goes away. It shrinks to the shim, plus a handful of end-to-end tests per app that check the wiring. That is the part of a React app's tests that was already slow and flaky. Everything that decides what happens moves into Pure tests.
+
+### The shim, sketched
+
+This sketch is about 60 lines, ESM, measured with esbuild 0.28 and `gzip -9`. It has not been run, because there is no Wasm module to load yet. A real one adds more effect kinds, `data-key` handling for lists, and navigation.
+
+```js
+const enc = new TextEncoder(), dec = new TextDecoder();
+export async function start(root, url) {
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
+  const w = instance.exports, mem = () => new Uint8Array(w.memory.buffer);
+  const put = s => { const b = enc.encode(s), p = w.alloc(b.length); mem().set(b, p); return [p, b.length]; };
+  const get = (p, n) => dec.decode(mem().subarray(p, p + n));
+  function send(kind, arg, text) {
+    const [kp, kn] = put(kind), [tp, tn] = put(text || "");
+    const o = new Int32Array(w.memory.buffer, w.step(kp, kn, arg | 0, tp, tn), 5);
+    morph(root, get(o[0], o[1]));
+    if (o[2] === 1) effect(get(o[3], o[4]));
+  }
+  function effect(req) {
+    const [u, body] = req.split("\n");
+    fetch(u, { method: "POST", body }).then(r => send("saved", r.ok ? 1 : 0), () => send("saved", 0));
+  }
+  const ev = (e, type) => {
+    const t = e.target.closest("[data-ev]"); if (!t || !root.contains(t)) return;
+    if (type === "submit") e.preventDefault();
+    if ((type === "click") !== (t.tagName === "BUTTON" && t.type !== "submit")) return;
+    if (type === "input" && e.isComposing) return;          // IME: wait for compositionend
+    send(t.dataset.ev, +(t.dataset.arg || 0), t.value);
+  };
+  for (const type of ["click", "submit", "input"]) root.addEventListener(type, e => ev(e, type));
+  root.addEventListener("compositionend", e => ev(e, "input"));
+}
+// morph(root, html): parse into a <template>, walk old and new children in step, patch text and
+// attributes in place, keep the focused field's value; replace only nodes whose tag or data-key differ.
+```
+
+## Compatibility
+
+Figures are from caniuse's data file as of 2026-12-12 (StatCounter, November 2026), computed per feature over every tracked browser version (`fulldata-json/data-2.0.json` in `Fyrd/caniuse`). They are shares of *all* users, and caniuse tracks 97.54% of usage.
+
+| Feature | All users | Tracked browsers that lack it | First versions |
+|---|---:|---|---|
+| WebAssembly (MVP) | **97.35%** | IE 11 (0.165%) | Chrome 57, Firefox 52, Safari/iOS 11 (2017), Samsung 7.2 |
+| ES modules (what Vite/React builds target) | 97.33% | IE 11 | |
+| Wasm bulk memory (`memory.copy`/`fill`) | 97.12% | IE 11, QQ 14.9 (0.10%), iOS 12, old Safari/Chrome | Chrome 75, Firefox 79, Safari/iOS 15 (2021) |
+| Wasm multi-value, reference types | 97.16%, 97.07% | as above | Safari 13.1 / 15 |
+| WasmGC, tail calls | not in caniuse | | Chrome 119, Firefox 120, Safari 18.2 (late 2024) (webassembly.org `features.json`) |
+| JS string builtins | not in caniuse | | Chrome 130, Firefox 134, Safari 26.2 |
+
+What this means:
+
+- **Wasm reaches the same users as a modern JS build.** The difference between Wasm (97.35%) and ES modules (97.33%) is noise. A Pure front end that targets the Wasm MVP plus bulk memory loses about 0.2 percentage points relative to a React build, mostly iOS 12–14 and QQ Browser. Bulk memory is worth it, because block copies are most of what `bytes` code does. Pure needs no GC, so WasmGC, which only Safari 18.2 and later have, is not required. That is a real advantage over Kotlin, Dart and Java on Wasm.
+- **99.9% is not measurable, and no client-side approach gets there.** The untracked 2.46% is a long tail (in-app browsers, regional browsers, bots) that caniuse does not break down. Opera Mini (no Wasm, no real JS) and KaiOS 2.5 (Wasm off by default) are in it.
+- **Modern devices that refuse Wasm:** iOS and macOS **Lockdown Mode** disables WebAssembly (and the JS JIT). A WebKit bug report says that since iOS 17.4 a per-site exception no longer re-enables it. Edge's enhanced security mode runs Wasm in an interpreter (slower, not broken) on 64-bit systems and does not support it on 32-bit systems.
+- **Old Android:** the stock Android Browser up to 4.4.4 has no Wasm. Chrome on Android, which auto-updates and has had Wasm since 57, covers the rest. **Old iOS:** iOS 11 and later run the MVP; bulk memory needs iOS 15.
+- **The fallback is free, and it is the right answer for the last percent.** `view` is ordinary Pure, so the server renders the same markup natively (`pure serve`). Forms keep `action`/`method` and links keep `href`, and they work without the Wasm. The module enhances the page when it loads. Users without Wasm get server round trips instead of in-page updates, which is how every Pure page works today.
+
+## Download size
+
+Measured in the sandbox on 2026-12-14. The same todo app (input, Add button disabled while saving, list with remove buttons, one POST) is written three ways:
+
+| Build | Minified | Gzipped (`-9`) |
+|---|---:|---:|
+| React 19.3.1 + react-dom/client (esbuild 0.28, production) | 223,342 B | **69,123 B** |
+| Preact 11.3.0 with hooks (same app) | 13,562 B | 5,821 B |
+| Pure, estimate: x86-64 code of the 48 definitions reachable from `todo.update`/`view`/`decode` | 29,922 B | 6,935 B |
+| Pure shim (sketch above) | 1,810 B | 973 B |
+| **Pure total, estimated** | ~26–32 KB | **~7–8 KB** |
+
+How the Pure number was estimated: `pure disasm` on every definition reachable from the roots, including the `bytes.*` and `html.*` helpers, with string literals inside the code. Wasm code density was measured against x86-64 on `bench/kernels.c` with clang 18 (`-O2`, no inlining, as Pure does). The Wasm code section was 1,353 bytes against 1,706 bytes of x86-64 `.text` (0.79×). Applied to Pure's x86-64 output that gives 24 to 30 KB raw, so 6 to 7 KB gzipped plus the shim. This is an estimate until a Wasm back end exists.
+
+The standard benchmark app (js-framework-benchmark, keyed, results file as of 2026-12-14, compressed size of everything the page loads) shows the landscape:
+
+| Framework | KB compressed | Language |
+|---|---:|---|
+| Solid 1.9 | 4.5 | JS |
+| Preact 11 (hooks) | 5.9 | JS |
+| Svelte 5.42 | 9.7 | JS |
+| Elm 0.19.1 | 10.4 | Elm → JS |
+| Dominator 0.5 | 40.1 | Rust → Wasm |
+| Sycamore 0.9 | 47.2 | Rust → Wasm |
+| Leptos 0.7 | 48.8 | Rust → Wasm |
+| React 19.2 (hooks) | 51.4 | JS |
+| Yew 0.23 | 56.8 | Rust → Wasm |
+| Dioxus 0.7 | 114.9 | Rust → Wasm |
+| Blazor 11 (AOT) | 2,951.8 | C# → Wasm |
+
+Wasm is not small by itself: Rust frameworks land at React's size because they ship Rust's allocator, formatting and panic machinery, and Blazor ships a .NET runtime. Pure has none of that. Values live in a bump arena that is reset per call, and there is no GC and no exception machinery, so its weight is its own code, like Elm's.
+
+**For a large app** the framework stops mattering and the app's code is the download. The median mobile page loaded 558 KB of JavaScript in 2024 (HTTP Archive Web Almanac). That is the comparison for Crux-sized front ends. Pure's code generator emits fast code, not small code: `html.esc` alone is 1,747 bytes of x86-64. A front end will want a size-tuned Wasm back end (shared helpers instead of block-copy versioning in cold code) and `wasm-opt`-style passes. How Pure's bytes per feature compare with minified TypeScript at 200k lines is the biggest open number, and the first thing to measure once a back end exists. Content addressing gives a lever no JS bundler has: a deploy changes only the hashes it touched, so returning visitors re-download only those.
+
+## Performance across the Wasm/JS boundary
+
+The boundary is not the bottleneck it was. Since 2018, calls between JS and Wasm cost about as much as non-inlined JS calls (Firefox: 100M JS→Wasm calls from 5.5 s down to 0.45 s). In js-framework-benchmark (Chrome, ms, median), Wasm frameworks that touch the DOM through JS bindings sit level with React or ahead of it:
+
+| ms | vanilla JS | Solid | React 19.2 | Leptos 0.7 | Dioxus 0.7 | Elm |
+|---|---:|---:|---:|---:|---:|---:|
+| create 1,000 rows | 20.0 | 21.1 | 24.6 | 24.8 | 23.4 | 26.8 |
+| swap rows | 10.9 | 12.3 | 87.4 | 12.2 | 14.3 | 14.6 |
+| create 10,000 rows | 203.8 | 220.8 | 341.6 | 261.9 | 259.3 | 244.6 |
+| select row | 2.4 | 3.1 | 5.5 | 3.0 | 3.0 | 6.3 |
+
+Most of each number is the browser's layout and paint (18 of the 20 to 25 ms in "create 1,000 rows" for every framework), and that is the same whoever drives the DOM.
+
+The Pure design crosses the boundary once per event in each direction, with one buffer each way. That is cheaper than frameworks that call into JS for every DOM operation. Its real cost is elsewhere. Rendering the whole view to a string and parsing it in the shim is O(page) per event, like htmx with idiomorph, and fine-grained frameworks are O(change). For forms and typical screens that is a few milliseconds. For a 10,000-row table updated on every keystroke it is not. The fix is the structured view above: Pure diffs the old and new node arrays (a loop, no recursion needed) and returns a patch list, so the shim touches only what changed. Pure's arena also means there are no GC pauses in the app's code. Wasm compiles at tens of MB/s with V8's Liftoff, lazily per function, so a module of tens of KB costs nothing noticeable at startup.
+
+## Server rendering and hydration
+
+This is where the design is strongest. The same `view` definition runs natively on the server and as Wasm in the browser. They are the same definition with the same Merkle hash, so a hydration mismatch (server and client rendering different markup) is ruled out by construction. That holds as long as the back ends agree, and keeping them in agreement is already an invariant: the SMT encoding must match the generated machine code, and the Wasm back end joins that rule.
+
+There is nothing to hydrate in React's sense. The server embeds the model, encoded with the existing codecs, and the markup in the page. The shim attaches its delegated listeners and the module reads the model, with no re-render. The module can even load on first interaction or when the browser is idle, because until then links and forms work as server round trips. This is "resumability" (Qwik's term), and Pure gets it because the model is plain data and the view is a function of it.
+
+## What it would take
+
+| Piece | Where | Size of the job |
+|---|---|---|
+| Wasm back end: i64 arithmetic, linear-memory blocks, `call_indirect` through a `funcref` slot table (direct calls in release builds), traps as `unreachable` | `src/codegen.c` (third back end), a Wasm binary writer beside `src/elf.c` | Large. Wasm's `i64.div_s` traps on zero and on `MIN/-1`, and `i64.rem_s` traps on zero, while Pure defines `x/0 = 0`, `x%0 = x`, `MIN/-1 = MIN`, so every division needs guards (shifts are already mod 64 in Wasm). Every codegen change then lands three times, checked under Node or a browser in the sandbox. Node 22 is available here |
+| Runtime in the module: arena reset per call, state copy between calls, the `bytes` primitives | generated into the module, no libc | Medium; the copy-out logic exists in `src/cli.c` |
+| `framework/ui.pure`: events, effects, structured view (flat node array), diff to patches, `data-key` | `framework/` (the framework layer, not the core) | Medium |
+| The shim and its browser test suite (Playwright, composition events, focus, axe-core) | `framework/` or a `web/` directory | Medium; the only JS in the stack |
+| Prover: free `(arr bytes)` and `(arr R)` parameters; claims over structured views | `src/smt.c`, `src/theory.c` | Medium to large; core work that also helps server code |
+| Hot reload in the browser: per-definition modules, `table.set`, push over WebSocket | `src/reload.c`, `framework/live.pure` | Medium |
+
+Costs to weigh honestly:
+
+- A third back end is a permanent tax on every codegen change, and it must match the other two bit for bit.
+- There is no npm component ecosystem. Date pickers, rich text, charts and maps arrive as custom elements, or they get written.
+- Browser devtools will show Wasm frames, not Pure source, until the module carries a name section and source maps.
+- Accessibility can only be partly proved. Real browser checks remain.
+- Crux's React app is about 210k lines of TypeScript. Porting it would dwarf everything above. The shim mounts on any element, so Pure islands can live inside the React app screen by screen, and that is the realistic path for Crux.
+
+## Recommendation
+
+Build it, staged, with numbers at each gate:
+
+1. **Done here:** the architecture runs natively. `examples/ui.pure` has behaviour tests, exact selection and proofs over every event sequence.
+2. **Next:** a Wasm back end for the subset `update`/`view` use, plus `framework/ui.pure` with a structured view, plus the shim and its browser tests. Gate: the todo app ships at 10 KB gzipped or less, and one real screen (a Crux-like list with a form) has measured size and keystroke latency against its React version.
+3. **Then:** the prover gaps (array-of-block parameters, view claims) and browser hot reload.
+4. **Adopt by island,** never by rewrite, and keep every page working without the Wasm. That keeps reach at the server-rendered 100% and makes the 97% that run Wasm a fast path rather than a requirement.
+
+## Sources
+
+- caniuse: [WebAssembly](https://caniuse.com/wasm), [bulk memory](https://caniuse.com/wasm-bulk-memory); data file [`Fyrd/caniuse` fulldata-json/data-2.0.json](https://github.com/Fyrd/caniuse) (updated 2026-12-12, StatCounter November 2026)
+- Wasm feature support per browser: [webassembly.org/features](https://webassembly.org/features/) (`features.json` in `WebAssembly/website`)
+- [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark) results file (`webdriver-ts-results/src/results.ts`, master as of 2026-12-14); interactive table at krausest.github.io/js-framework-benchmark
+- [HTTP Archive Web Almanac 2024, JavaScript](https://almanac.httparchive.org/en/2024/javascript): median 558 KB of JS on mobile
+- [Mozilla Hacks: Calls between JavaScript and WebAssembly are finally fast](https://hacks.mozilla.org/2018/10/calls-between-javascript-and-webassembly-are-finally-fast-🎉/) (2018)
+- [V8: WebAssembly compilation pipeline](https://v8.dev/docs/wasm-compilation-pipeline), [Liftoff](https://v8.dev/blog/liftoff)
+- Lockdown Mode: [9to5Mac](https://9to5mac.com/2022/07/25/lockdown-mode-ios-16-restricts-web-browsing/), [WebKit bug 273824](https://bugs.webkit.org/show_bug.cgi?id=273824); Edge: [Browse more safely with Microsoft Edge](https://learn.microsoft.com/en-us/DeployEdge/microsoft-edge-security-browse-safer)
+- Elm's size story: [Small Assets without the Headache](https://elm-lang.org/blog/small-assets-without-the-headache); [idiomorph](https://github.com/bigskysoftware/idiomorph) (about 3.2 KB gzipped, for comparison with the shim's morph)
+- Measured here: React 19.3.1 and Preact 11.3.0 bundles with esbuild 0.28.2; clang 18.1.3 `--target=wasm32` on `bench/kernels.c`; `pure disasm`, `pure test`, `pure prove`, `pure session` on `examples/ui.pure` (sandbox Xeon)

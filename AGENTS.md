@@ -86,6 +86,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/assets.md`, `docs/signin.md` | Serving a built front end (`--files`, `file-ref`, `out-blob`, `framework/assets.pure`) and Google/Apple sign-in (`sig-verify`, `lib/jwt.pure`, `framework/oidc.pure`, `examples/signin.pure`). |
 | `docs/storage.md` | File uploads and storage: blobs and spooled request bodies in the host, multipart, `framework/storage.pure`, presigned URLs, proofs, limits. |
 | `docs/reload.md` | Hot reload in development and app versions: what a reload does and refuses, `pure-want-version`/`pure-version`, waiting without hanging, measurements. |
+| `docs/frontend-wasm.md` | Evaluation of a front end in Pure compiled to WebAssembly (Elm architecture, JS shim): which guarantees carry over, browser support, download size against React, performance, SSR; the prototype `examples/ui.pure`. |
 | `docs/live.md` | Live updates: the host's `state`/`topics`/`notify`/`--push`, WebSockets and channels in `framework/`, broadcast on commit in the feed app, measurements (`bench/live/`). |
 | `docs/jobs.md` | Background jobs, schedules, mailers and config: the `--tick` and `--config` host hooks, `lib/jobs.pure` (durable queue in the db), `framework/mailer.pure` (at-most-once mail over the Gmail contract). |
 | `docs/web.md` | The framework's templates, JSON, forms, cookies, signed sessions and CSRF: API, guarantees, proofs, and the two core pieces they rest on (sealed `_` fields, the `mac` primitive with `pure serve --key`). |
