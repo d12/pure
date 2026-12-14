@@ -552,12 +552,24 @@ static double flt_max(double a, double b) { return a != a ? b : b != b ? a : a >
 static i64 flt_toi(double a) { return a != a ? 0 : a >= 9223372036854775807.0 ? INT64_MAX : a <= -9223372036854775808.0 ? INT64_MIN : (i64)a; } /* toward zero, saturating, NaN 0 */
 /* Ruby's Float#to_s: the shortest digits that read back to the same double; fixed notation for 1e-4 <= |x| < 1e16
  * with at least one digit after the point, else d.ddde+XX */
-static void flt_fmt(i64 v, char *o) {
+static void flt_fmt_slow(i64 v, char *o) {
     double x = fd(v); if (x != x) { strcpy(o, "NaN"); return; } if (x == 1.0 / 0.0) { strcpy(o, "Infinity"); return; } if (x == -1.0 / 0.0) { strcpy(o, "-Infinity"); return; }
     char t[40]; int p = 1; for (; p < 17; p++) { snprintf(t, sizeof t, "%.*e", p - 1, x); if (strtod(t, 0) == x) break; } snprintf(t, sizeof t, "%.*e", p - 1, x);
     char dg[24]; int nd = 0, neg = t[0] == '-'; const char *q = t + neg; for (; *q && *q != 'e'; q++) if (*q != '.') dg[nd++] = *q; int e = atoi(q + 1);
     while (nd > 1 && dg[nd - 1] == '0') nd--; char *w = o; if (neg) *w++ = '-';
     if (x == 0) { strcpy(w, "0.0"); return; }
+    if (e >= -4 && e < 16) { if (e < 0) { *w++ = '0'; *w++ = '.'; for (int i = 0; i < -e - 1; i++) *w++ = '0'; for (int i = 0; i < nd; i++) *w++ = dg[i]; }
+        else { for (int i = 0; i <= e; i++) *w++ = i < nd ? dg[i] : '0'; *w++ = '.'; if (nd > e + 1) for (int i = e + 1; i < nd; i++) *w++ = dg[i]; else *w++ = '0'; }
+        *w = 0; return; }
+    *w++ = dg[0]; *w++ = '.'; if (nd > 1) for (int i = 1; i < nd; i++) *w++ = dg[i]; else *w++ = '0'; sprintf(w, "e%c%02d", e < 0 ? '-' : '+', e < 0 ? -e : e);
+}
+static void flt_fmt(i64 v, char *o) { /* the same text, from ry_short (src/float.c) where it gives the same digits */
+    double x = fd(v); u64 bits = (u64)v; u64 m = bits & ((1ULL << 52) - 1); int ex = (int)((bits >> 52) & 2047);
+    if (ex == 2047 || x == 0 || (m == 0 && ex > 1)) { flt_fmt_slow(v, o); return; }
+    u64 d; int p; ry_short(bits, &d, &p);
+    char dg[24], r[24]; int nd = 0; while (d) { r[nd++] = (char)('0' + d % 10); d /= 10; } for (int i = 0; i < nd; i++) dg[i] = r[nd - 1 - i];
+    int e = p + nd - 1; while (nd > 1 && dg[nd - 1] == '0') nd--;
+    char *w = o; if (bits >> 63) *w++ = '-';
     if (e >= -4 && e < 16) { if (e < 0) { *w++ = '0'; *w++ = '.'; for (int i = 0; i < -e - 1; i++) *w++ = '0'; for (int i = 0; i < nd; i++) *w++ = dg[i]; }
         else { for (int i = 0; i <= e; i++) *w++ = i < nd ? dg[i] : '0'; *w++ = '.'; if (nd > e + 1) for (int i = e + 1; i < nd; i++) *w++ = dg[i]; else *w++ = '0'; }
         *w = 0; return; }

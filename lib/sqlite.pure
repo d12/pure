@@ -1,0 +1,166 @@
+; Pure standard library: reading SQLite database files (format 3), as left by any program that uses SQLite: tables,
+; their rows and values.  Load it beside a program:
+;   pure test lib/bytes.pure lib/binary.pure lib/sqlite.pure my.pure
+; The whole file is one bytes value (read it with a program's read effect); nothing is decoded up front.  Every reader
+; is total: a damaged or hostile file gives ok = 0, fewer rows or nulls, never a hang (every walk is bounded by the
+; page count).  Read: rowid tables (table b-trees, overflow pages), the schema, column names from CREATE TABLE, an
+; INTEGER PRIMARY KEY as the rowid.  Not read: WITHOUT ROWID tables and indexes (index b-trees), UTF-16 databases
+; (ok = 0), changes still in a -wal file (checkpoint first: sqlite3 FILE 'PRAGMA wal_checkpoint').
+; Format: sqlite.org/fileformat.html.
+;   (let d (sqlite.open file) (sqlite.read d "users"))      -> columns and rows
+(rec sqlite.db (s bytes) (ok int) (psize int) (usable int) (pages int))
+(sum sqlite.v (null) (int (i int)) (real (f float)) (text (s bytes)) (blob (b bytes)))
+(rec sqlite.row (rowid int) (vals (arr sqlite.v)))
+(rec sqlite.table (kind bytes) (name bytes) (tbl bytes) (root int) (sql bytes)) ; one entry of the schema (sqlite_schema)
+(rec sqlite.data (cols (arr bytes)) (rows (arr sqlite.row)))                    ; a table read with its column names
+
+(def sqlite.open ((s bytes)) sqlite.db
+  (let p0 (bin.be s 16 2) (let ps (if (== p0 1) 65536 p0) (let u (- ps (bget s 20 0))
+    (let ok (and (bytes.eq (bytes.slice s 0 16) "SQLite format 3\x00")
+              (and (>= ps 512) (and (== 0 (band ps (- ps 1))) (and (>= u 480) (<= (bin.be s 56 4) 1)))))
+      (new sqlite.db s ok ps u (if ok (/ (len s) ps) 0)))))))
+(def sqlite.at ((d sqlite.db) pg) (* (- pg 1) (. sqlite.db psize d)))       ; where page pg (from 1) starts
+(def sqlite.hdr ((d sqlite.db) pg) (+ (sqlite.at d pg) (if (== pg 1) 100 0))) ; its b-tree header (page 1: after the file header)
+
+; varints: 1 to 9 bytes, 7 bits each big-endian, the ninth byte all 8 bits
+(def sqlite.vlen ((s bytes) p) (+ 1 (while i 0 8 k 8 (== k 8) (if (< (bget s (+ p i) 0) 128) i 8))))
+(def sqlite.var ((s bytes) p)
+  (let n (sqlite.vlen s p) (for i 0 n v 0 (if (== i 8) (bor (shl v 8) (bget s (+ p i) 0)) (bor (shl v 7) (band (bget s (+ p i) 0) 127))))))
+
+; a table b-tree's leaf pages in key order: a walk with an explicit stack (slots [0, n)) writing the leaves after it
+; (slots [n, 2n)), one page a step, at most n steps, so a cycle in a damaged file only ends the walk
+(def sqlite.leaves ((d sqlite.db) root) (arr int)
+  (let s (. sqlite.db s d) (let n (max 1 (. sqlite.db pages d)) (let SP (* 2 n) (let LN (+ SP 1)
+    (let a (for k 0 n a (arr (+ SP 2) j (if (== j 0) root (if (== j SP) 1 0)))
+             (let sp (get a SP 0) (let ln (get a LN 0)
+               (if (== sp 0) a
+                 (let pg (get a (- sp 1) 0) (let h (sqlite.hdr d pg) (let t (bget s h 0)
+                   (if (or (< pg 1) (> pg n)) (set a SP (- sp 1))
+                   (if (== t 13) (set (set (set a (+ n ln) pg) LN (+ ln 1)) SP (- sp 1))
+                   (if (!= t 5) (set a SP (- sp 1))
+                     (let nc (bin.be s (+ h 3) 2) (let room (min (+ nc 1) (- n (- sp 1))) (let base (sqlite.at d pg) ; the right-most child first, then the cells' children last to first
+                       (let a2 (for c 0 room a2 a (set a2 (+ (- sp 1) c)
+                                 (if (== c 0) (bin.be s (+ h 8) 4) (bin.be s (+ base (bin.be s (+ h (+ 12 (* 2 (- nc c)))) 2)) 4))))
+                         (set a2 SP (+ (- sp 1) room))))))))))))))))
+      (arr (get a LN 0) i (get a (+ n i) 0))))))))
+
+; one table-leaf cell's payload, with its overflow pages
+(def sqlite.payload ((d sqlite.db) c) bytes ; c: where the cell starts in the file
+  (let s (. sqlite.db s d) (let u (. sqlite.db usable d) (let P (sqlite.var s c) (let h (+ c (+ (sqlite.vlen s c) (sqlite.vlen s (+ c (sqlite.vlen s c)))))
+    (let X (- u 35) (let M (- (/ (* (- u 12) 32) 255) 23) (let K (+ M (% (- P M) (- u 4)))
+      (let loc (if (<= P X) P (if (<= K X) K M))
+        (if (or (< P 0) (> P (len s))) ""
+        (if (== loc P) (bytes.slice s h (+ h P))
+          (let no (/ (+ (- P loc) (- u 5)) (- u 4)) (let ovs (for k 0 no ov (arr (+ no 1) j (if (== j no) (bin.be s (+ h loc) 4) 0)) ; overflow pages in order
+                                                            (let nx (get ov no 0) (set (set ov k nx) no (bin.be s (sqlite.at d nx) 4))))
+            (bytes P k (if (< k loc) (bget s (+ h k) 0)
+              (let r (- k loc) (let pg (get ovs (/ r (- u 4)) 0) (if (or (< pg 1) (> pg (. sqlite.db pages d))) 0 (bget s (+ (+ (sqlite.at d pg) 4) (% r (- u 4))) 0)))))))))))))))))))
+
+(def sqlite.size (t) (if (< t 5) t (if (== t 5) 6 (if (< t 8) 8 (if (< t 12) 0 (shr (- t (if (band t 1) 13 12)) 1)))))) ; bytes of serial type t
+(def sqlite.value ((r bytes) t p) sqlite.v ; serial type t at r[p]
+  (if (== t 0) (make sqlite.v null)
+  (if (< t 7) (make sqlite.v int (bin.be-signed r p (sqlite.size t)))
+  (if (== t 7) (make sqlite.v real (bits->f (bin.be r p 8)))
+  (if (or (== t 8) (== t 9)) (make sqlite.v int (- t 8))
+  (if (< t 12) (make sqlite.v null)
+  (let n (sqlite.size t) (if (band t 1) (make sqlite.v text (bytes.slice r p (+ p n))) (make sqlite.v blob (bytes.slice r p (+ p n)))))))))))
+(def sqlite.record ((r bytes)) (arr sqlite.v) ; a record's values: the header's serial types, then the bodies in order
+  (let hs (min (len r) (sqlite.var r 0)) (let h0 (sqlite.vlen r 0)
+    (let nt (while k 0 (len r) st h0 (>= st 0) ; how many types: positions until the header ends (count << 32 | position, scalar)
+              (let p (band st 4294967295) (if (>= p hs) (bor st -9223372036854775808) (+ (+ st (shl 1 32)) (sqlite.vlen r p)))))
+      (let n (band (shr nt 32) 2147483647)
+        (let a (for i 0 n a (arr (+ (* 2 n) 2) j (if (== j (* 2 n)) h0 (if (== j (+ (* 2 n) 1)) hs 0))) ; each type and where its body starts
+                 (let p (get a (* 2 n) 0) (let b (get a (+ (* 2 n) 1) 0) (let t (sqlite.var r p)
+                   (set (set (set (set a (* 2 i) t) (+ (* 2 i) 1) b) (* 2 n) (+ p (sqlite.vlen r p))) (+ (* 2 n) 1) (+ b (sqlite.size t)))))))
+          (arr n i (let t (get a (* 2 i) 0) (let b (get a (+ (* 2 i) 1) 0) (if (> (+ b (sqlite.size t)) (len r)) (make sqlite.v null) (sqlite.value r t b)))))))))))
+
+(def sqlite.rows ((d sqlite.db) root) (arr sqlite.row) ; every row of the table b-tree at root, in rowid order
+  (let s (. sqlite.db s d) (let lv (sqlite.leaves d root) (let nl (len lv)
+    (let cnt (for i 0 nl c 0 (+ c (bin.be s (+ (sqlite.hdr d (get lv i 0)) 3) 2)))
+      (let cells (for i 0 nl a (arr (+ cnt 1) j 0) ; each cell's position in the file; slot cnt: how many so far
+                   (let pg (get lv i 0) (let h (sqlite.hdr d pg) (let nc (bin.be s (+ h 3) 2) (let o (get a cnt 0)
+                     (for c 0 nc a2 a (set (set a2 (+ o c) (+ (sqlite.at d pg) (bin.be s (+ h (+ 8 (* 2 c))) 2))) cnt (+ o (+ c 1)))))))))
+        (arr cnt i (let c (get cells i 0) (new sqlite.row (sqlite.var s (+ c (sqlite.vlen s c))) (sqlite.record (sqlite.payload d c)))))))))))
+
+(def sqlite.str ((v sqlite.v)) bytes (case sqlite.v v (null () "") (int (i) "") (real (f) "") (text (s) s) (blob (b) b)))
+(def sqlite.int ((v sqlite.v)) (case sqlite.v v (null () 0) (int (i) i) (real (f) (f->int f)) (text (s) 0) (blob (b) 0)))
+(def sqlite.is-null ((v sqlite.v)) (case sqlite.v v (null () 1) (int (i) 0) (real (f) 0) (text (s) 0) (blob (b) 0)))
+(def sqlite.show ((v sqlite.v)) bytes ; as text: "" for null, decimal ints, shortest round-trip reals, text and blobs as they are
+  (case sqlite.v v (null () "") (int (i) (bytes.format-int i)) (real (f) (f->bytes f)) (text (s) s) (blob (b) b)))
+
+(def sqlite.schema ((d sqlite.db)) (arr sqlite.table) ; sqlite_schema: type, name, tbl_name, rootpage, sql
+  (let rs (sqlite.rows d 1) (arr (len rs) i (let v (. sqlite.row vals (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))
+    (new sqlite.table (sqlite.str (get v 0 (make sqlite.v null))) (sqlite.str (get v 1 (make sqlite.v null))) (sqlite.str (get v 2 (make sqlite.v null)))
+      (sqlite.int (get v 3 (make sqlite.v null))) (sqlite.str (get v 4 (make sqlite.v null))))))))
+(def sqlite.tables ((d sqlite.db)) (arr bytes) ; the names of the tables, in schema order
+  (let sc (sqlite.schema d) (let ix (sqlite.where-tables sc) (arr (len ix) i (. sqlite.table name (get sc (get ix i 0) (sqlite.notable)))))))
+(def sqlite.notable () sqlite.table (new sqlite.table "" "" "" 0 ""))
+(def sqlite.where-tables ((sc (arr sqlite.table))) (arr int)
+  (let n (for i 0 (len sc) c 0 (+ c (bytes.eq (. sqlite.table kind (get sc i (sqlite.notable))) "table")))
+    (let a (for i 0 (len sc) a (arr (+ n 1) j 0) (let k (get a n 0) (if (bytes.eq (. sqlite.table kind (get sc i (sqlite.notable))) "table") (set (set a k i) n (+ k 1)) a)))
+      (arr n i (get a i 0)))))
+(def sqlite.find ((d sqlite.db) (name bytes)) sqlite.table ; the schema entry of a table by name (case-insensitive, as SQL), root 0 if none
+  (let sc (sqlite.schema d) (let k (while i 0 (len sc) k -1 (< k 0) (let t (get sc i (sqlite.notable)) (if (and (bytes.eq (. sqlite.table kind t) "table") (bytes.eq (bytes.to-lower (. sqlite.table name t)) (bytes.to-lower name))) i -1)))
+    (get sc k (sqlite.notable)))))
+
+; column names from CREATE TABLE: the definitions between the outer parentheses, split at commas outside parentheses
+; and quotes; table constraints (PRIMARY KEY (...), UNIQUE, CHECK, FOREIGN KEY, CONSTRAINT) are not columns
+(def sqlite.defs ((sql bytes)) (arr bytes)
+  (let n (len sql) (let o (while i 0 n o -1 (< o 0) (if (== (bget sql i 0) 40) i -1))
+    (let e (while i 0 n e -1 (< e 0) (let j (- (- n 1) i) (if (== (bget sql j 0) 41) j -1)))
+      (if (or (< o 0) (<= e o)) (arr 0 i "")
+        (let cuts (for i (+ o 1) e a (arr (+ (- e o) 3) j 0) ; slots: cuts..., then depth, quote byte, count
+                    (let L (+ (- e o) 0) (let dp (get a L 0) (let q (get a (+ L 1) 0) (let c (get a (+ L 2) 0) (let b (bget sql i 0)
+                      (if (> q 0) (if (== b q) (set a (+ L 1) 0) a)
+                      (if (or (== b 34) (or (== b 39) (== b 96))) (set a (+ L 1) b) (if (== b 91) (set a (+ L 1) 93)
+                      (if (== b 40) (set a L (+ dp 1)) (if (== b 41) (set a L (- dp 1))
+                      (if (and (== b 44) (== dp 0)) (set (set a c i) (+ L 2) (+ c 1)) a))))))))))))
+          (let L (- e o) (let c (get cuts (+ L 2) 0)
+            (arr (+ c 1) k (bytes.trim (bytes.slice sql (if (== k 0) (+ o 1) (+ (get cuts (- k 1) 0) 1)) (if (== k c) e (get cuts k 0)))))))))))))
+(def sqlite.word ((d bytes)) bytes ; the first word of a definition, unquoted
+  (let b (bget d 0 0) (if (or (== b 34) (or (== b 96) (== b 91)))
+    (let cl (if (== b 91) 93 b) (let z (while i 1 (len d) z -1 (< z 0) (if (== (bget d i 0) cl) i -1)) (bytes.slice d 1 (if (< z 0) (len d) z))))
+    (let z (while i 0 (len d) z -1 (< z 0) (let c (bget d i 0) (if (or (== c 32) (or (== c 9) (or (== c 10) (or (== c 13) (== c 40))))) i -1))) (bytes.slice d 0 (if (< z 0) (len d) z))))))
+(def sqlite.constraint ((w bytes)) (let u (bytes.to-upper w) (or (bytes.eq u "PRIMARY") (or (bytes.eq u "UNIQUE") (or (bytes.eq u "CHECK") (or (bytes.eq u "FOREIGN") (bytes.eq u "CONSTRAINT")))))))
+(def sqlite.cols ((sql bytes)) (arr bytes) ; the column names of a CREATE TABLE
+  (let ds (sqlite.defs sql) (let n (while i 0 (len ds) n -1 (< n 0) (if (sqlite.constraint (sqlite.word (get ds i ""))) i -1))
+    (let m (if (< n 0) (len ds) n) (arr m i (sqlite.word (get ds i "")))))))
+(def sqlite.alias ((sql bytes)) ; the column that is the rowid (an INTEGER PRIMARY KEY), -1 if none
+  (let ds (sqlite.defs sql) (while i 0 (len ds) k -1 (< k 0)
+    (let u (bytes.to-upper (get ds i "")) (let w (sqlite.word (get ds i ""))
+      (if (and (not (sqlite.constraint w)) (and (bytes.contains u " INTEGER ") (bytes.contains u " PRIMARY KEY"))) i -1))))))
+(def sqlite.read ((d sqlite.db) (name bytes)) sqlite.data ; a table's column names and rows, its INTEGER PRIMARY KEY filled from the rowid
+  (let t (sqlite.find d name) (let sql (. sqlite.table sql t) (let al (sqlite.alias (bytes.concat sql " "))
+    (let rs (if (> (. sqlite.table root t) 0) (sqlite.rows d (. sqlite.table root t)) (arr 0 i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))
+      (new sqlite.data (sqlite.cols sql)
+        (if (< al 0) rs (arr (len rs) i (let r (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))) (let v (. sqlite.row vals r)
+          (new sqlite.row (. sqlite.row rowid r) (arr (len v) j (if (== j al) (make sqlite.v int (. sqlite.row rowid r)) (get v j (make sqlite.v null)))))))))))))))
+
+; a database written by SQLite 3.53 (page size 512): pets with an INTEGER PRIMARY KEY, a 700-byte name spilling into
+; overflow pages, a NULL, reals and blobs; and an empty table e
+(def sqlite.t-db () sqlite.db (sqlite.open (bytes.slice (inflate (bytes.unhex "0b0ef4c92c495548cb2fca4d2c5130666062606464705050606000321918d8191000c46741e2333210064c0c7a534ff232fe606066d46160f4633c0fa4862c50606613e7e767342c494cca494d4d65770e72750c7155087174f271554855d0a8d0ac6764171715656c4c042b29482d2906612614854a202125058dcc14054fbf105777d7208580204f5fc7a048056fd7481d85bcc4dc548510d78810053f7f200ef5f1d151484c4f0529d6512857001a051428c84c5670f2f177d25108f5f30c0c7555d00069d3d454676213b7166564c8cc4b49ad282ecc01c66d7c6269493e981f0fb239de10443203bdc301f2132f103333fc66607cc57805488d24d0eac7caced0cdcacccee3337c00d05f6c224c6c0c92c0ac1b9298c49954b9ff02c4bb228c6c0cc28cec0241a915cc0e9ad030f8cf058a7fc6830c8c07197f32be631805432e153bb274b33212973258b898251921a982898d599813981480a2ac3ea360c40250121ad40e641dcde2b406a3b96084817fef26d4993fb1e960289dc30b6bd98f82110900") 0 4096) 9 4105)))
+(def sqlite.t-v ((v sqlite.v)) bytes ; a value as type letter + text
+  (case sqlite.v v (null () "N") (int (i) (bytes.concat "I" (bytes.format-int i))) (real (f) (bytes.concat "R" (f->bytes f))) (text (s) (bytes.concat "T" s)) (blob (b) (bytes.concat "B" (bytes.hex b)))))
+(def sqlite.t-row ((r sqlite.row)) bytes (let v (. sqlite.row vals r) (bytes.join (arr (len v) i (bytes.concat (sqlite.t-v (get v i (make sqlite.v null))) ";")))))
+(def sqlite.t-at ((t sqlite.data) i) bytes (sqlite.t-row (get (. sqlite.data rows t) i (new sqlite.row 0 (arr 0 k (make sqlite.v null))))))
+(test sqlite-opens (let d (sqlite.t-db) (and (. sqlite.db ok d) (and (== (. sqlite.db psize d) 512) (== (. sqlite.db pages d) 7)))))
+(test sqlite-tables (let ts (sqlite.tables (sqlite.t-db)) (and (== (len ts) 2) (and (bytes.eq (get ts 0 "") "pets") (bytes.eq (get ts 1 "") "e")))))
+(test sqlite-columns (let c (. sqlite.data cols (sqlite.read (sqlite.t-db) "PETS"))
+  (and (== (len c) 5) (and (bytes.eq (get c 0 "") "id") (bytes.eq (get c 4 "") "pic")))))
+(test sqlite-rows (let t (sqlite.read (sqlite.t-db) "pets")
+  (and (== (len (. sqlite.data rows t)) 3)
+    (and (bytes.eq (sqlite.t-at t 0) "I1;TRex;I3;R12.5;B00ff;")
+      (and (bytes.eq (sqlite.t-at t 1) "I2;TTab\tby;N;R-0.25;N;")
+        (let r (get (. sqlite.data rows t) 2 (new sqlite.row 0 (arr 0 k (make sqlite.v null)))) (let nm (sqlite.str (get (. sqlite.row vals r) 1 (make sqlite.v null)))
+          (and (== (. sqlite.row rowid r) 5) (and (== (len nm) 700) (and (== (bget nm 699 0) 76)
+            (bytes.eq (sqlite.t-v (get (. sqlite.row vals r) 3 (make sqlite.v null))) "R1.0e+300")))))))))))
+(test sqlite-empty-and-missing (let d (sqlite.t-db) (and (== (len (. sqlite.data rows (sqlite.read d "e"))) 0) (and (== (len (. sqlite.data cols (sqlite.read d "e"))) 1) (== (. sqlite.table root (sqlite.find d "nope")) 0)))))
+(test sqlite-varints (and (== (sqlite.var "\x81\x00" 0) 128) (and (== (sqlite.vlen "\x81\x00" 0) 2)
+  (and (== (sqlite.var "\xff\xff\xff\xff\xff\xff\xff\xff\xff" 0) -1) (== (sqlite.vlen "\xff\xff\xff\xff\xff\xff\xff\xff\xff" 0) 9)))))
+(test sqlite-record (let v (sqlite.record "\x04\x01\x09\x13\x80abc") (and (== (len v) 3) (bytes.eq (bytes.join (arr 3 i (sqlite.t-v (get v i (make sqlite.v null))))) "I-128I1Tabc"))))
+(test sqlite-not-a-database (and (not (. sqlite.db ok (sqlite.open "SQLite format 2"))) (== (len (sqlite.tables (sqlite.open ""))) 0)))
+(test sqlite-cols-quoted (let c (sqlite.cols "CREATE TABLE t (\"a b\" TEXT, [c] INT DEFAULT (1,2), `d`, CONSTRAINT k PRIMARY KEY (a))")
+  (and (== (len c) 3) (and (bytes.eq (get c 0 "") "a b") (and (bytes.eq (get c 1 "") "c") (bytes.eq (get c 2 "") "d"))))))
+(test sqlite-alias (and (== (sqlite.alias "CREATE TABLE t (a TEXT, b INTEGER PRIMARY KEY )") 1) (== (sqlite.alias "CREATE TABLE t (a INT PRIMARY KEY )") -1)))
+(prove sqlite-vlen-bounded ((s bytes) p) (let n (sqlite.vlen s p) (and (>= n 1) (<= n 9))))
+(prove wrong-sqlite-vlen-one ((s bytes) p) (== (sqlite.vlen s p) 1))
