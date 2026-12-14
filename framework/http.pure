@@ -193,9 +193,11 @@
 (def http.pct-at ((s bytes) i) (and (== (bget s i 0) 37) (and (>= (bytes.hex-val (bget s (+ i 1) 0)) 0) (>= (bytes.hex-val (bget s (+ i 2) 0)) 0))))
 (def http.pct-w ((s bytes) i) (if (or (http.pct-at s (- i 1)) (http.pct-at s (- i 2))) 0 1))
 (def http.pct-byte ((s bytes) i) (if (http.pct-at s i) (bor (shl (bytes.hex-val (bget s (+ i 1) 0)) 4) (bytes.hex-val (bget s (+ i 2) 0))) (let c (bget s i 0) (if (== c 43) 32 c))))
-(def http.pct-decode ((s bytes)) bytes
-  (let n (len s) (let pre (bytes.scan-sum (arr n i (http.pct-w s i))) (let st (bytes.lg (+ n 1))
-    (bytes (get pre (- n 1) 0) k (http.pct-byte s (bytes.locate pre st k)))))))
+(def http.pct-decode ((s bytes)) bytes ; escapes never overlap (% is not a hex digit), so each %XY drops two bytes: O(n)
+  (let n (len s) (let m (for i 0 n t n (if (http.pct-at s i) (- t 2) t))
+    (. bytes.out b (for i 0 n st (new bytes.out (bytes m k 0) 0)
+      (if (== 0 (http.pct-w s i)) st (let o (. bytes.out o st)
+        (new bytes.out (bset (. bytes.out b st) o (http.pct-byte s i)) (+ o 1)))))))))
 (def http.form ((body bytes) (name bytes)) bytes (http.pct-decode (http.form-raw body name)))
 (def http.unreserved (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))) (or (and (>= c 48) (<= c 57)) (or (or (== c 45) (== c 46)) (or (== c 95) (== c 126))))))
 (def http.pct-encode ((s bytes)) bytes ; for a query value or a path segment: every byte but A-Z a-z 0-9 - . _ ~ as %XX
