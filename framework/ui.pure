@@ -10,6 +10,7 @@
 ;                   field's value; checkboxes "1" or ""), with arg = its data-arg
 ;          TAG      a fetch's reply (arg = the HTTP status, 0 if the network failed; value = the body), a timer
 ;          "url"    the back and forward buttons (value = path and query)
+;          KIND     an element with data-scroll=KIND scrolled or resized (once per frame): value = "top height" in CSS px
 ;          KIND     files chosen in an <input type=file> with data-ev, or dropped on an element with data-drop=KIND:
 ;                   value = one line per file, "id TAB name TAB size TAB type TAB preview" (ui.files).  The files stay
 ;                   in the page; the module only ever holds their id, and an upload effect sends one by its id.
@@ -40,7 +41,8 @@
   ; again: the app sends what resumes it (its subscriptions, the cursor it has), as framework/live.pure expects
   (socket (tag bytes) (url bytes))
   (say (tag bytes) (text bytes)) ; send text on socket TAG; dropped unless it is open (the app knows: it saw "open")
-  (hangup (tag bytes))) ; close socket TAG for good: no reconnect, no "closed" event
+  (hangup (tag bytes)) ; close socket TAG for good: no reconnect, no "closed" event
+  (scroll (selector bytes) (top int))) ; scroll the element to top (CSS px); one with data-scroll then sends where it is
 (def ui.event ((in bytes)) ui.ev
   (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
     (let b (bytes.index-of-byte rest 9)
@@ -83,7 +85,8 @@
     (abort (t) (arr 2 i (if (== i 0) "abort" t)))
     (socket (t u) (arr 3 i (if (== i 0) "socket" (if (== i 1) t u))))
     (say (t x) (arr 3 i (if (== i 0) "say" (if (== i 1) t x))))
-    (hangup (t) (arr 2 i (if (== i 0) "hangup" t)))))
+    (hangup (t) (arr 2 i (if (== i 0) "hangup" t)))
+    (scroll (q t) (arr 3 i (if (== i 0) "scroll" (if (== i 1) q (bytes.format-int t)))))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes

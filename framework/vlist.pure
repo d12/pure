@@ -1,0 +1,69 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure
+; Very long lists (docs/frontend-wasm.md, "Long lists"): only the rows in view, plus a few either side, are in the
+; page, so a list of 100,000 rows costs what a list of 30 does, in the step, the markup and the DOM.  Rows have one
+; height (rowh, CSS px).  The list is a scrolling box with data-scroll: the shim sends where it is scrolled to and how
+; tall it is (once per frame), vlist.update keeps that, and vlist.window says which rows to render.  Spacers above
+; and below keep the scrollbar the length of the whole list; rows are keyed, so a row that stays keeps its node.
+;
+;   (vlist.new) (vlist.decode lid e) (vlist.update st ev)       where the box is: top and height (clamped)
+;   (vlist.window st count rowh over)                           -> vlist.win: first, end (rows [first, end))
+;   (vlist.view lid st count rowh over label rows)              the box; rows = the rendered rows of the window, in
+;                                                               order (the app builds them from vlist.window)
+;   (vlist.goto lid i rowh)                                     the ui.fx that scrolls row i to the top
+; lid is the box's id and its event kind: no dots (the scroll effect finds the box as #lid).
+; Screen readers hear the whole list: the box is role=list with aria-label, each row role=listitem with
+; aria-setsize (count) and aria-posinset (its place, from 1); the box is focusable, so keys scroll it.
+(rec vlist.state (top int) (height int))
+(rec vlist.win (first int) (end int))
+(def vlist.new () vlist.state (new vlist.state 0 600)) ; before the shim reports: what a server render shows
+(def vlist.max-height () 4096) ; a taller viewport renders as if it were this tall (bounds the rows in the page)
+(def vlist.max-over () 50)
+(sum vlist.event (none) (at (top int) (height int)))
+(def vlist.decode ((lid bytes) (e ui.ev)) vlist.event
+  (if (not (ui.is e lid)) (make vlist.event none)
+    (let v (. ui.ev value e) (let sp (bytes.index-of-byte v 32)
+      (if (< sp 0) (make vlist.event none) (make vlist.event at (bytes.parse-int (bytes.slice v 0 sp)) (bytes.parse-int (bytes.slice v (+ sp 1) (len v)))))))))
+(def vlist.update ((st vlist.state) (e vlist.event)) vlist.state
+  (case vlist.event e (none () st) (at (t h) (new vlist.state (max 0 t) (max 0 (min h (vlist.max-height)))))))
+(def vlist.rh (rowh) (max 1 (min rowh 100000))) ; row heights in [1, 100000] px and lengths below 2^40: no arithmetic here can wrap
+(def vlist.count (count) (max 0 (min count 1099511627776)))
+(def vlist.window ((st vlist.state) count rowh over) vlist.win
+  (let rh (vlist.rh rowh) (let ov (max 0 (min over (vlist.max-over))) (let n (vlist.count count)
+    (let h (max 0 (min (. vlist.state height st) (vlist.max-height))) (let t (max 0 (min (. vlist.state top st) (* n rh)))
+      (let first (max 0 (- (/ t rh) ov)) (let first (min first n)
+        (let vis (min (/ (+ h (- rh 1)) rh) (vlist.max-height)) ; rows that fit (capped: a claim bounds the window without dividing)
+          (new vlist.win first (min n (+ (+ (/ t rh) (+ vis 1)) ov))))))))))))
+(def vlist.px (n) bytes (bytes.concat (bytes.format-int n) "px"))
+(def vlist.row ((n view.node) i count rowh) view.node ; a rendered row: keyed by position, its height, its place in the list
+  (view.attr (view.attr (view.attr (view.attr (view.key n (bytes.format-int i)) "role" "listitem") "aria-setsize" (bytes.format-int count))
+    "aria-posinset" (bytes.format-int (+ i 1))) "style" (bytes.cat3 "height:" (vlist.px rowh) ";overflow:hidden")))
+(def vlist.view ((lid bytes) (st vlist.state) count rowh over (label bytes) (rows (arr view.node))) (arr view.node)
+  (let w (vlist.window st count rowh over) (let rh (vlist.rh rowh)
+    (view.el (view.label (view.attr (view.attr (view.attr (view.id (view.n "div") lid) "data-scroll" lid) "role" "list") "tabindex" "0") label)
+      (view.cat3
+        (view.leaf (view.attr (view.attr (view.n "div") "aria-hidden" "true") "style" (bytes.concat "height:" (vlist.px (* (. vlist.win first w) rh)))))
+        rows
+        (view.leaf (view.attr (view.attr (view.n "div") "aria-hidden" "true") "style" (bytes.concat "height:" (vlist.px (* (- (vlist.count count) (. vlist.win end w)) rh))))))))))
+(def vlist.goto ((lid bytes) i rowh) ui.fx (make ui.fx scroll (bytes.concat "#" lid) (* (max 0 (min i 1099511627776)) (vlist.rh rowh))))
+
+(def vlist.t-at ((st vlist.state) top h) vlist.state (vlist.update st (vlist.decode "L" (ui.event (ui.msg "L" "" (bytes.cat3 (bytes.format-int top) " " (bytes.format-int h)))))))
+(test vlist-window-top (let w (vlist.window (vlist.t-at (vlist.new) 0 300) 100000 30 5) (and (== (. vlist.win first w) 0) (== (. vlist.win end w) 16))))
+(test vlist-window-middle (let w (vlist.window (vlist.t-at (vlist.new) 30000 300) 100000 30 5) (and (== (. vlist.win first w) 995) (== (. vlist.win end w) 1016))))
+(test vlist-window-end (let w (vlist.window (vlist.t-at (vlist.new) 99999999 300) 100000 30 5) (and (== (. vlist.win first w) 99995) (== (. vlist.win end w) 100000))))
+(test vlist-window-short-list (let w (vlist.window (vlist.new) 3 30 5) (and (== (. vlist.win first w) 0) (== (. vlist.win end w) 3))))
+(test vlist-decode-junk (== (. vlist.state height (vlist.update (vlist.new) (vlist.decode "L" (ui.event (ui.msg "L" "" "x"))))) 600))
+(test vlist-spacers (let st (vlist.t-at (vlist.new) 300 60) (let w (vlist.window st 1000 30 0)
+  (let p (html.bytes (view.html (vlist.view "L" st 1000 30 0 "Things" (view.flat (arr (- (. vlist.win end w) (. vlist.win first w)) k
+      (view.leaf (view.text (vlist.row (view.n "div") (+ (. vlist.win first w) k) 1000 30) "x")))))))
+    (and (bytes.contains p "<div aria-hidden=\"true\" style=\"height:300px\"></div><div data-key=\"10\" role=\"listitem\" aria-setsize=\"1000\" aria-posinset=\"11\"")
+      (bytes.contains p "style=\"height:29610px\"></div></div>"))))))
+(test vlist-goto (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (vlist.goto "L" 500 30)))) "[[\"scroll\",\"#L\",\"15000\"]]"))
+; whatever the list's length, the scroll position or the size the page reports, the rows in the page are bounded:
+; at most max-height rows (a 1 px row height) and one more, plus the overscan either side
+(prove vlist-window-bounded ((st vlist.state) count rowh over)
+  (let w (vlist.window st count rowh over) (let n (- (. vlist.win end w) (. vlist.win first w))
+    (and (>= n 0) (<= n (+ (+ (vlist.max-height) 1) (* 2 (max 0 (min over (vlist.max-over))))))))))
+; the window stays inside the list
+(prove vlist-window-inside ((st vlist.state) count rowh over)
+  (let w (vlist.window st count rowh over) (and (>= (. vlist.win first w) 0) (<= (. vlist.win end w) (vlist.count count)))))
+(prove wrong-vlist-shows-everything ((st vlist.state) count rowh over) (== (. vlist.win end (vlist.window st count rowh over)) (vlist.count count)))
