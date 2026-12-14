@@ -270,8 +270,13 @@ static int dn_send_commit(u64 snap, Def *ent, i64 x, i64 a, i64 b) {
     if (dn_send(dn_fd, DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n)) { close(dn_fd); dn_fd = -1; return 0; } /* nothing was sent whole: the blocking path dials again */
     return 1;
 }
-static int dn_read_version(void) { /* once per loop turn: every commit acknowledged before the turn's requests arrived */
-    if (!dn_linear || dn_rv_round == hst_round) return 0; DnHdr h; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h) || h.type != DN_SEQ || dn_wait(h.a)) return -1;
+/* once per loop turn: every commit acknowledged before the turn's requests arrived.  With linearizable reads a worker
+ * answers a commit before its copy holds it (the next turn's read version covers it for every later request, here or
+ * on another server); dn_floor makes a later transaction of the same turn wait for it instead */
+static u64 dn_floor;
+static int dn_read_version(void) {
+    if (!dn_linear) return 0;
+    if (dn_rv_round == hst_round) return dn_floor ? dn_wait(dn_floor) : 0; DnHdr h; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h) || h.type != DN_SEQ || dn_wait(h.a)) return -1;
     dn_rv_round = hst_round; return 0;
 }
 /* pure serve --primary: copy or open the local database, catch it up, start the follower; before the workers fork */
@@ -414,6 +419,15 @@ static void dn_upstream(void) { /* (re)connect a replica to what it follows */
         if (fd >= 0) { os_nonblock(fd); dn_upc = dn_add(fd); dn_upc->up = dn_upc->auth = 1; if (i) fprintf(stderr, "pure db: following %s again from commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); return; }
         if (!i) fprintf(stderr, "pure db: %s; retrying\n", err); usleep(200000); }
 }
+/* group commit off the event loop, as src/host.c does it: with no sync in flight the turn syncs inline (lowest latency
+ * for a lone commit); with one in flight the thread takes the rest and the loop goes on reading and validating
+ * commits, which join the next sync */
+static pthread_mutex_t dn_sm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t dn_scv = PTHREAD_COND_INITIALIZER; static u64 dn_swant, dn_sdone; static int dn_spipe[2] = { -1, -1 };
+static void *dn_sync_main(void *a) { (void)a;
+    for (;;) { pthread_mutex_lock(&dn_sm); while (dn_swant <= dn_sdone) pthread_cond_wait(&dn_scv, &dn_sm); u64 t = dn_swant; pthread_mutex_unlock(&dn_sm);
+        dbs_sync_bg(t); pthread_mutex_lock(&dn_sm); dn_sdone = t; pthread_mutex_unlock(&dn_sm); char one = 1; if (write(dn_spipe[1], &one, 1)) {} }
+    return 0;
+}
 static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
 static int dbnet_main(int argc, char **argv) {
     if (argc < 3) dn_usage(); int rep = !strcmp(argv[2], "replica"); if (!rep && strcmp(argv[2], "serve")) dn_usage();
@@ -437,11 +451,14 @@ static int dbnet_main(int argc, char **argv) {
     if (bind(dn_ls, (struct sockaddr *)&a, sizeof a) || listen(dn_ls, 1024)) die("db: cannot listen on %s:%d", bind_a, port);
     ev_add(dn_ep, dn_ls, OS_IN, 0);
     if (rep) dn_upstream();
+    static DnC dn_sc; if (!rep) { if (pipe(dn_spipe)) die("db: pipe"); os_nonblock(dn_spipe[0]); ev_add(dn_ep, dn_spipe[0], OS_IN, &dn_sc);
+        sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); pthread_t t; if (pthread_create(&t, 0, dn_sync_main, 0)) die("db: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
     fprintf(stderr, "pure db: %s %s on %s:%d at commit %llu%s\n", rep ? "replica of" : "primary", rep ? dn_faddr : dir, bind_a, port, (unsigned long long)dbs->seq, dn_haskey ? ", clients authenticate with --key" : "");
     OsEvent evs[256];
     for (;;) { if (dn_stop) { dbs_shutdown(); fprintf(stderr, "pure db: stopped at commit %llu (%llu commits, %llu conflicts, %llu rerun here)\n", (unsigned long long)dbs->seq, (unsigned long long)dn_ncommit, (unsigned long long)dn_nconflict, (unsigned long long)dn_nrerun); return 0; }
         int k = ev_wait_ms(dn_ep, evs, 256, dn_holder ? 10 : -1); if (k < 0) { if (errno == EINTR) continue; die("db: waiting for events"); }
         for (int i = 0; i < k; i++) { DnC *c = ev_ptr(&evs[i]);
+            if (c == &dn_sc) { char b[256]; while (read(dn_spipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: its answers go below */
             if (!c) { for (;;) { int fd = os_accept(dn_ls); if (fd < 0) break; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
                     DnC *n = dn_add(fd); rand_bytes(n->chal, 32); dn_answer(n, DN_CHAL, DN_VER, 0, n->chal, 32); } continue; }
             if (c->dead) continue;
@@ -453,7 +470,8 @@ static int dbnet_main(int argc, char **argv) {
             if (c->dead) continue; if (!pass && c->wlock) { dn_grant(c); dn_frames(c); } else if (pass && c->held) dn_frames(c); }
         /* group commit: one fdatasync for every commit this turn answers, before any answer leaves */
         u64 mx = 0; for (int i = 0; i < dn_nc; i++) if (dn_cs[i]->need > mx) mx = dn_cs[i]->need;
-        if (!dn_rep && mx) dbs_sync(mx);
+        if (!dn_rep && mx > __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE)) { pthread_mutex_lock(&dn_sm); int idle = dn_swant <= dn_sdone; if (!idle && mx > dn_swant) { dn_swant = mx; pthread_cond_signal(&dn_scv); } pthread_mutex_unlock(&dn_sm);
+            if (idle) dbs_sync(mx); }
         u64 top = dn_top(); int j = 0;
         for (int i = 0; i < dn_nc; i++) { DnC *c = dn_cs[i];
             if (c->sub && !c->dead) dn_feed(c);

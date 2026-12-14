@@ -327,7 +327,8 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
         for (int t = 0; nd != v.root; t++) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); u64 s; int c = dn_commit(v.seq, &ws, &s, ent, x);
             if (c < 0 || t == 1000) HST_DBFAIL(); /* the outcome is unknown, as with any database whose connection breaks during a commit */
             dbs_unpin(); if (c == 0 && t >= 1 && dn_lock(&s)) HST_DBFAIL(); /* conflicted twice: rerun holding the commit lock */
-            if (dn_wait(s)) HST_DBFAIL(); if (c) { if (dn_out) { rs = dn_out; FLD(rs, dbf) = dbs->root; } break; } /* read your writes: the copy holds the commit before the answer leaves; a rerun on the primary answers with its output */
+            if (c && dn_linear) { if (s > dn_floor) dn_floor = s; } else if (dn_wait(s)) HST_DBFAIL();
+            if (c) { if (dn_out) { rs = dn_out; FLD(rs, dbf) = dbs->root; } break; } /* read your writes: the copy holds the commit before the answer leaves; a rerun on the primary answers with its output */
             __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
             hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
             if (nd == v.root && t >= 1) dn_unlock(); }
@@ -556,7 +557,7 @@ static void dn_collect(void) {
         if (h.type == DN_DONE) { seqs[i] = h.a; kind[i] = h.b & 1; if (h.a > mx) mx = h.a; if (kind[i]) { outs[i].n = 0; bput(&outs[i], dn_rb.p, dn_rb.n); } }
         else if (h.type == DN_CONFLICT) kind[i] = 2;
         else { close(dn_fd); dn_fd = -1; } }
-    int waited = !mx || !dn_wait(mx);
+    int waited = 1; if (mx && dn_linear) { if (mx > dn_floor) dn_floor = mx; } else if (mx) waited = !dn_wait(mx); /* linearizable: answers need not wait for the copy (dn_read_version) */
     for (int i = 0; i < n; i++) { Conn *c = cs[i]; c->dnwait = 0; hst_cur = c; hst_plain(); i64 rs = 0;
         if (kind[i] == 2) rs = guarded(mk_input(c->in, c->mlen)); /* dn_pipe is 0: the blocking path, which reruns or locks */
         else if (kind[i] >= 0 && waited) { const u8 *p = (u8 *)(kind[i] ? outs[i].p : encs[i].p), *e = p + (kind[i] ? outs[i].n : encs[i].n);

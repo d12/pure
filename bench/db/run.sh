@@ -4,7 +4,7 @@
 # storage size, crash recovery.  Servers run on CPUs 0-2 and the load generator on CPU 3.  Each engine
 # gets a discarded WARM-second warm-up run after loading, so every one starts from a warm cache.
 # Pure runs `pure serve --db` (durable: fdatasync per commit, group commit) with PURE_WORKERS workers.
-# usage: U=1000000 SECS=20 bench/db/run.sh [pure] [pg] [my]     (needs bench/db/setup.sh's packages)
+# usage: U=1000000 SECS=20 bench/db/run.sh [pure] [pure-remote] [pg] [my]   (pure-remote: PURE_READS=stale for --stale-reads)     (needs bench/db/setup.sh's packages)
 set -u
 cd "$(dirname "$0")/../.."
 U=${U:-1000000}; SECS=${SECS:-20}; WARM=${WARM:-20}; W=${PURE_WORKERS:-3}; D=$PWD/build/dbdata; PG=/usr/lib/postgresql/16/bin
@@ -42,6 +42,21 @@ pure)
   echo "file_bytes_after_runs=$(du -sB1 $D/pure | cut -f1) (on disk; the file has holes) apparent=$(du -sb $D/pure | cut -f1)"
   recover pure "pkill -9 -f '[b]uild/pure serve'; while pgrep -x pure >/dev/null; do sleep 0.05; done" "pure_up" "curl -sf localhost:8090/u/1"
   pkill -f '[b]uild/pure serve' ;;
+pure-remote)
+  # the same data served over the network (docs/db-server.md): a primary (pure db serve, running conflicting
+  # transactions itself with --app) and one application server on a local copy, both on CPUs 0-2
+  say "pure-remote: U=$U workers=$W reads=${PURE_READS:-linearizable}"
+  pkill -f '[b]uild/pure (serve|db)'; sleep 0.3; rm -rf $D/pure $D/pure-copy; mkdir -p $D
+  t0=$(date +%s.%N); build/dbload kv pure $U | taskset -c 0-2 build/pure backup import - -o $D/pure >/dev/null
+  echo "import_s=$(echo "$(date +%s.%N) - $t0" | bc)"
+  APP="lib/bytes.pure framework/http.pure bench/db/app.pure"
+  (taskset -c 0-2 build/pure db serve --db $D/pure --app $APP >>$D/pure.log 2>&1 &); sleep 1
+  t0=$(date +%s.%N)
+  (taskset -c 0-2 build/pure serve $APP main --frame http.framer --trap http.trap --port 8090 --db $D/pure-copy --primary 127.0.0.1:5433 --workers $W $([ "${PURE_READS:-}" = stale ] && echo --stale-reads) >>$D/pure.log 2>&1 &)
+  until curl -sf localhost:8090/c >/dev/null; do sleep 0.01; done; echo "copy_s=$(echo "$(date +%s.%N) - $t0" | bc)"
+  $L check pure $U 3000 | tail -1
+  runs pure fsync
+  pkill -f '[b]uild/pure (serve|db)' ;;
 pg)
   say "postgres: U=$U"; pg_up
   $L load pg:$D/pg $U 2>&1 | grep -v NOTICE; $L check pg:$D/pg $U 3000 | tail -1
