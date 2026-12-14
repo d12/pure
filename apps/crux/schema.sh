@@ -5,13 +5,17 @@
 set -e
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_float_digits TO 1;
+\copy (SELECT "id", "user_id", "gym_id", "climb_id", "climb_comment_id", "activity_type", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "body", "old_grade", "new_grade", "milestone_count", "cta_url", "cta_text", "created_at", "updated_at", "comment_replies_count", "comments_enabled", "visible_to_all_home_walls", "visible_to_all_partnered_gyms", "pinned_at", "visible_to_all_partnered_free_gyms", "a_send_id", "sponsor_name", "sponsor_icon_url", "angle" FROM "activity_feed_items" ORDER BY "id") TO 'activity_feed_items.copy'
 \copy (SELECT "id", "climb_id", "user_id", "attempt_count", "created_at", "updated_at", "send_id", "climb_session_id", "angle" FROM "climb_attempts" ORDER BY "id") TO 'climb_attempts.copy'
+\copy (SELECT "id", "climb_id", "user_id", "body", "created_at", "updated_at", "cached_preview_image_url", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "user_in_attachment_id", "comment_replies_count", "pinned_at", "angle" FROM "climb_comments" ORDER BY "id") TO 'climb_comments.copy'
 \copy (SELECT "id", "grade", "climb_id", "user_id", "created_at", "updated_at", "angle" FROM "climb_grade_proposals" ORDER BY "id") TO 'climb_grade_proposals.copy'
 \copy (SELECT "id", "rating", "climb_id", "user_id", "created_at", "updated_at" FROM "climb_ratings" ORDER BY "id") TO 'climb_ratings.copy'
 \copy (SELECT "id", "user_id", "gym_id", "local_date", "created_at", "updated_at", "private_comments_count", "date" FROM "climb_sessions" ORDER BY "id") TO 'climb_sessions.copy'
 \copy (SELECT "id", "name", "created_at", "updated_at", "color", "gym_id" FROM "climb_tags" ORDER BY "id") TO 'climb_tags.copy'
 \copy (SELECT "climb_id", "climb_tag_id" FROM "climb_tags_climbs" ORDER BY "climb_id", "climb_tag_id") TO 'climb_tags_climbs.copy'
 \copy (SELECT "id", "gym_id", "poster_id", "active", "grade", "area", "color", "created_at", "updated_at", "number", "cached_preview_image_url", "cloudflare_image_id", "likes_count", "climb_comments_count", "sends_count", "private_comments_count", "climb_beta_subscriptions_count", "aggregate_rating", "climb_ratings_count", "relative_difficulty", "community_ghost", "import_id", "name", "description", "climb_type", "foot_rules", "author_proposed_grade", "climb_grade_proposals_count", "original_image_cloudflare_id", "modifications_json", "original_image_width", "original_image_height", "original_image_crop_x1", "original_image_crop_y1", "original_image_crop_x2", "original_image_crop_y2", "image_focus_point_x", "image_focus_point_y", "unset_at", "gym_wall_id", "angle", "draft", "render_spec", "wall_photo_id", "no_matching", "team_id", "has_circuit" FROM "climbs" ORDER BY "id") TO 'climbs.copy'
+\copy (SELECT "id", "gym_id", "user_id", "parent_type", "parent_id", "body", "cached_preview_image_url", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "user_in_attachment_id", "created_at", "updated_at" FROM "comment_replies" ORDER BY "id") TO 'comment_replies.copy'
+\copy (SELECT "id", "user_id", "climb_comment_id", "created_at", "updated_at", "subject_type", "subject_id" FROM "fist_bumps" ORDER BY "id") TO 'fist_bumps.copy'
 \copy (SELECT "id", "gym_id", "user_id", "created_at", "updated_at", "can_access_dashboard", "can_manage_gym", "role" FROM "gym_admins" ORDER BY "id") TO 'gym_admins.copy'
 \copy (SELECT "id", "user_id", "gym_id", "created_at", "updated_at" FROM "gym_follows" ORDER BY "id") TO 'gym_follows.copy'
 \copy (SELECT "id", "gym_id", "name", "min_v_grade", "max_v_grade", "color", "position" FROM "gym_grades" ORDER BY "id") TO 'gym_grades.copy'
@@ -26,13 +30,17 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 SQL
 pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/lib/time.pure "$PURE_HOME"/lib/table.pure "$PURE_HOME"/lib/pgcopy.pure "$PURE_HOME"/lib/lockbox.pure schema.pure \
   --db "$PURE_DB" --key lockbox="$LOCKBOX_KEY_FILE" --key fields="$FIELDS_KEY_FILE" \
+  --rows load.activity_feed_items=activity_feed_items.copy \
   --rows load.climb_attempts=climb_attempts.copy \
+  --rows load.climb_comments=climb_comments.copy \
   --rows load.climb_grade_proposals=climb_grade_proposals.copy \
   --rows load.climb_ratings=climb_ratings.copy \
   --rows load.climb_sessions=climb_sessions.copy \
   --rows load.climb_tags=climb_tags.copy \
   --rows load.climb_tags_climbs=climb_tags_climbs.copy \
   --rows load.climbs=climbs.copy \
+  --rows load.comment_replies=comment_replies.copy \
+  --rows load.fist_bumps=fist_bumps.copy \
   --rows load.gym_admins=gym_admins.copy \
   --rows load.gym_follows=gym_follows.copy \
   --rows load.gym_grades=gym_grades.copy \

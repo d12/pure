@@ -337,7 +337,7 @@
   (let d3 (case climb_attempts.saved (climb_attempts.save d2 (new climb_attempts (climb_attempts.next-id d2) (. climbs id c) uid (max 1 (if (> count 0) count (+ pending 1))) now now id sid (. climbs angle c)))
             (ok (x) x) (taken (i) d2))
   (let d4 (case climbs.saved (climbs.save d3 (with climbs c (sends_count (+ (nz (. climbs sends_count c)) 1)))) (ok (x) x) (taken (i) d3))
-    (new sent d4 id)))))))))))
+    (new sent (items-for-send d4 c uid id now) id)))))))))))
 (def day-of ((s bytes)) ; Date.parse: ISO dates, and the app's Date#toDateString ("Mon Dec 14 2026")
   (let t (time.parse-utc s (time.parse-date-string s (pg.none))) (if (== t (pg.none)) (pg.none) (time.days t))))
 (def api-send ((x cx)) http.tx ; POST /api/send_climb/:id {send_date, send_attempts_count}
@@ -353,7 +353,7 @@
   (let d (. cx db x) (let s (sends.get d (route.id (. cx q x) 3)) (let uid (. cx uid x)
     (if (not (and (sends.has d (. sends id s)) (== (. sends user_id s) uid))) (fail d 404 (bytes.concat "Could not find send " (route.seg (. cx q x) 3)))
       (let c (climbs.get d (. sends climb_id s))
-        (let d1 (case climbs.saved (climbs.save (sends.del d (. sends id s)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d))
+        (let d1 (case climbs.saved (climbs.save (drop-send-items (sends.del d (. sends id s)) (. sends id s) (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d))
           (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x))))))))))
 (def api-latest-climb ((x cx)) http.tx ; GET /api/gyms/:gym_slug/latest_custom_climb: the newest active custom climb the viewer can see
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
@@ -361,11 +361,8 @@
       (let rows (climbs.by-list.before d gid 1 "custom" 9223372036854775807 50)
         (let keep (search.compact (arr (len rows) i i) (arr (len rows) i (visible (get rows i (zero climbs)) (. cx uid x))))
           (ok-json d (json.obj (json.f "id" (if (> (len keep) 0) (json.int (. climbs id (get rows (get keep 0 0) (zero climbs)))) (json.null)))))))))))
-(def api-activity-feed ((x cx)) http.tx ; GET /api/gyms/:gym_slug/activity_feed: activity items are not ported yet, an empty feed
-  (let d (. cx db x) (if (== (find-gym d (route.seg (. cx q x) 3)) 0) (fail d 404 "Couldn't find that gym")
-    (ok-json d (json.obj (json.f+ (json.f "items" (json.empty-arr)) (json.f "has_more" (json.bool 0))))))))
-; ---- the climb page's other calls.  Comments, notes, ratings, grade proposals and climb lists are not ported yet: they
-; answer as Crux does for a climb that has none, so the page loads whole.
+; ---- the climb page's other calls (comments and fist bumps are in social.pure).  Climb lists and badges are not ported
+; yet: they answer as Crux does for a climb that has none, so the page loads whole.
 (def seen-climb ((x cx)) climbs ; the climb in the path when the viewer may see it, else a row with id 0
   (let c (climbs.get (. cx db x) (route.id (. cx q x) 3)) (if (and (climbs.has (. cx db x) (. climbs id c)) (visible c (. cx uid x))) c (zero climbs))))
 (def no-climb ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find climb " (route.seg (. cx q x) 3))))
@@ -488,10 +485,9 @@
     (if (route.get q "/api/climbs/:id/get_badge_list_that_climb_is_in") (on-climb x (json.empty-obj))
     (if (route.get q "/api/climbs/:id/get_rating") (api-get-rating x)
     (if (route.get q "/api/climbs/:id/get_grade_proposal") (api-get-proposal x)
-    (if (route.get q "/api/climb_comments/:id") (on-climb x (json.obj (json.f "comments" (json.empty-arr))))
     (if (route.get q "/api/gyms/:gym_slug/badged_climbs")
       (if (== (find-gym (. cx db x) (route.seg q 3)) 0) (fail (. cx db x) 404 "Couldn't find that gym") (ok-json (. cx db x) (json.empty-arr)))
-      (profile-calls x)))))))))))))))))
+      (social-calls x))))))))))))))))
 ; ---- the Profile tab.  Teams and user blocks are not ported yet: they answer as for a climber with none.
 (def api-user-outline ((x cx)) http.tx ; GET /api/user_outline/:id
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
@@ -654,7 +650,6 @@
     (if (route.get q "/api/gyms/:gym_slug/custom_climbs_paginated") (api-climbs-page x)
     (if (route.get q "/api/gyms/:gym_slug/gym_walls") (api-walls x)
     (if (route.get q "/api/gyms/:gym_slug/latest_custom_climb") (api-latest-climb x)
-    (if (route.get q "/api/gyms/:gym_slug/activity_feed") (api-activity-feed x)
     (if (route.get q "/api/climbs/:id") (api-climb x)
     (if (route.get q "/api/notifications") (api-notifications x)
     (if (route.post q "/api/select_gym") (api-select-gym x) ; guests may pick a gym too
@@ -663,7 +658,7 @@
     (if (route.post q "/api/gyms/:gym_slug/unfollow") (api-follow x 0)
     (if (route.post q "/api/send_climb/:id") (api-send x)
     (if (route.post q "/api/destroy_send/:id") (api-unsend x)
-      (climb-extras x)))))))))))))))))))
+      (climb-extras x))))))))))))))))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
     (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms/")))))))

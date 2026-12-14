@@ -20,7 +20,7 @@ Regenerate the generated files after Crux's schema or serializers change: `sh ap
 ## Running it
 
 ```
-L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/demo.pure"
+L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/demo.pure"
 build/pure test $L apps/crux/test.pure
 build/pure serve $L main --frame http.framer --trap http.trap --db DIR --tick work --config apps/crux/crux.conf \
   --files public=../crux-app/public --key session=KEYFILE \
@@ -46,9 +46,9 @@ build/pure serve $L main --frame http.framer --trap http.trap --db DIR --tick wo
 
 ## What works
 
-A climber can open `/app`, sign in with Google or Apple, search for a gym (accent-insensitive, `lib/search.pure`), pick it, see its walls and its climbs list (newest first, paged with Crux's cursor), open a climb, log a send (with the date, the attempts, the session, repeats and the gym's send count) and undo it, and follow or unfollow the gym. The React app boots with the props `app#show` gives it (`authedUser`, `gym`, `climbTags`, `configurations`, `sessionUserId`, ...).
+A climber can open `/app`, sign in with Google or Apple, search for a gym (accent-insensitive, `lib/search.pure`), pick it, see its walls and its climbs list (newest first, paged with Crux's cursor), open a climb, log a send (with the date, the attempts, the session, repeats and the gym's send count) and undo it, and follow or unfollow the gym. The climb page's comments (pins, attachments by Cloudflare id), replies and fist bumps work, and the gym's activity feed shows sends, comments and send milestones as Crux makes them (`social.pure`). The React app boots with the props `app#show` gives it (`authedUser`, `gym`, `climbTags`, `configurations`, `sessionUserId`, ...).
 
-Not yet, among the screens above: other sorts and filters of the climbs list, notifications (an empty list), gym plans and entitlements, the climber count, foot rules, beta videos, LED walls and angle grades, the climb renderer's signed image URLs, focus points and ratings (floats), and every side effect of a send (leaderboard points, activity feed, webhooks, push). `ROUTES.md` has the rest.
+Not yet, among the screens above: other sorts and filters of the climbs list, notifications (an empty list), gym plans and entitlements, the climber count, foot rules, beta videos, LED walls and angle grades, the climb renderer's signed image URLs, and the side effects of a send other than the feed (leaderboard points, webhooks, push), and notifications for comments, replies and fist bumps. `ROUTES.md` has the rest.
 
 ## Gaps found
 
