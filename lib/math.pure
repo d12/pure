@@ -32,14 +32,14 @@
 (def math.ushr (x k) (let s (band k 63) (if (== s 0) x (band (shr x s) (- (shl 1 (- 64 s)) 1)))))
 (def math.rotl (x k) (let s (band k 63) (if (== s 0) x (bor (shl x s) (math.ushr x (- 64 s))))))
 (def math.rotr (x k) (math.rotl x (- 64 (band k 63))))
-(def math.popcount (x) ; SWAR; arithmetic shr is safe because every mask clears the copied sign bits
-  (let a (- x (band (shr x 1) 6148914691236517205))
-    (let b (+ (band a 3689348814741910323) (band (shr a 2) 3689348814741910323))
-      (shr (* (band (+ b (shr b 4)) 1085102592571150095) 72340172838076673) 56))))
-(def math.ctz (x) (if (== x 0) 64 (math.popcount (- (band x (neg x)) 1)))) ; trailing zeros
+(def math.popcount (x) (popcount x)) ; set bits (one instruction: popcnt, cnt+addv, i64.popcnt)
+(def math.ctz (x) (ctz x)) ; trailing zeros, 64 for 0
+(def math.clz (x) (clz x)) ; leading zeros, 64 for 0
+(def math.popcount-ref (x) (for i 0 64 c 0 (+ c (band (shr x i) 1)))) ; the spec of popcount: its bits summed
+(def math.ctz-ref (x) (if (== x 0) 64 (math.popcount-ref (- (band x (neg x)) 1))))
 (def math.smear (x) (let a (bor x (shr x 1)) (let b (bor a (shr a 2)) (let c (bor b (shr b 4))
   (let d (bor c (shr c 8)) (let e (bor d (shr d 16)) (bor e (shr e 32))))))))
-(def math.clz (x) (if (< x 0) 0 (- 64 (math.popcount (math.smear x))))) ; leading zeros
+(def math.clz-ref (x) (if (< x 0) 0 (- 64 (math.popcount-ref (math.smear x)))))
 (def math.bit-len (x) (- 64 (math.clz x)))              ; bits needed for x as unsigned; 0 for 0
 (def math.is-pow2 (x) (and (> x 0) (== (band x (- x 1)) 0)))
 (def math.next-pow2 (x) (if (<= x 1) 1 (shl 1 (math.bit-len (- x 1))))) ; the least 2^k >= x (wraps past 2^62)
@@ -131,6 +131,10 @@
 (test math-floor-identity (== 0 (for a -40 41 bad 0 (bor bad (for b -9 10 e 0 (bor e (!= (+ (* (math.floor-div a b) b) (math.floor-mod a b)) a)))))))
 (prove math-euclid-range (a b) (or (or (== b 0) (== b (math.min-int))) (and (>= (math.euclid-mod a b) 0) (< (math.euclid-mod a b) (math.abs b)))))
 (prove math-add-ok-exact (a b) (== (math.add-ok a b) (== (< (+ a b) a) (< b 0))))
+(prove math-popcount-is-ref (x) (== (math.popcount x) (math.popcount-ref x)))
+(prove math-ctz-is-ref (x) (== (math.ctz x) (math.ctz-ref x)))
+(prove math-clz-is-ref (x) (== (math.clz x) (math.clz-ref x)))
+(test math-bits-ref (and (== (math.popcount-ref 255) 8) (and (== (math.ctz-ref 8) 3) (== (math.clz-ref 1) 63))))
 (prove math-popcount-range (x) (and (>= (math.popcount x) 0) (<= (math.popcount x) 64)))
 (prove math-popcount-complement (x) (== (+ (math.popcount x) (math.popcount (bxor x -1))) 64))
 (prove math-rotl-inverse (x k) (== (math.rotr (math.rotl x k) k) x))

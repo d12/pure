@@ -413,6 +413,12 @@ static int smt(Buf *b, Node *e) {
     case K_PRIM: {
         int p = e->op; static const char *bv[] = { [P_ADD] = "bvadd", [P_SUB] = "bvsub", [P_MUL] = "bvmul", [P_BAND] = "bvand", [P_BOR] = "bvor", [P_BXOR] = "bvxor", [P_MOD] = "bvsrem" };
         if (p == P_NEG) { bput(b, "(bvneg ", 7); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1; }
+        if (p >= P_CLZ) { /* no bit-count operator in QF_BV: popcount as a sum of bits, clz/ctz as a chain over bit positions */
+            int t = smt_tmp++; bprintf(b, "(let ((x%d ", t); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3);
+            if (p == P_POPC) { bput(b, "(bvadd", 6); for (int i = 0; i < 64; i++) bprintf(b, " ((_ zero_extend 63) ((_ extract %d %d) x%d))", i, i, t); bput(b, ")", 1); }
+            else { for (int i = 0; i < 64; i++) { int bit = p == P_CLZ ? 63 - i : i; bprintf(b, "(ite (= ((_ extract %d %d) x%d) #b1) (_ bv%d 64) ", bit, bit, t, i); }
+                bput(b, "(_ bv64 64)", 11); for (int i = 0; i < 64; i++) bput(b, ")", 1); }
+            bput(b, ")", 1); return 1; }
         if (p == P_NOT) { bput(b, "(ite (= ", 8); if (!smt(b, e->kid[0])) return 0; bprintf(b, " %s) %s %s)", ZERO, ONE, ZERO); return 1; }
         int t = smt_tmp++;
         bprintf(b, "(let ((x%d ", t); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (y%d ", t); if (!smt(b, e->kid[1])) return 0; bput(b, ")) ", 3);
