@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/binary.pure
 ; Pure standard library: compression (docs/compression.md).  Load it beside a program:
 ;   pure test lib/bytes.pure lib/binary.pure lib/zip.pure my.pure
 ; Raw DEFLATE (RFC 1951), gzip (RFC 1952), zlib (RFC 1950) and ZIP archives, over three native primitives:
