@@ -344,7 +344,7 @@ static void trapped(Conn *c, Flow *f) {
 /* call the entry while bytes are buffered and it consumes some; a call that consumes nothing waits for `need` */
 /* --frame FN: the framer sees every buffered byte and says how long the first message is; the entry then sees
  * exactly that message (and is not told about later ones), and the host consumes it.  0 if nothing to run yet */
-static int rl_want(const char *w, size_t n, Conn *c, char *why, size_t wn); static void rl_park_add(Conn *c); static H rl_live;
+static int rl_want(const char *w, size_t n, Conn *c, char *why, size_t wn); static void rl_park_add(Conn *c); static H rl_live; static Conn rl_wc; static void rl_watch(int ep);
 static int frame(Conn *c) {
     c->mlen = c->nin; if (!hst_f) return 1; i64 rs;
     for (int again = 0;; again++) {
@@ -513,7 +513,7 @@ static void *sy_main(void *a) { (void)a;
 static volatile sig_atomic_t hst_stop; static void hst_shutdown(void);
 static void serve_loop(int ls) {
     int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0); if (hst_health >= 0) ev_add(ep, hst_health, OS_IN, &hst_hc);
-    OsEvent evs[256]; if (lv_r) ev_add(ep, lv_pipe[dbs_w][0], OS_IN, &lv_pc);
+    OsEvent evs[256]; if (lv_r) ev_add(ep, lv_pipe[dbs_w][0], OS_IN, &lv_pc); rl_watch(ep);
     if (hst_o.db >= 0) { if (pipe(sy_pipe)) die("serve: pipe"); fcntl(sy_pipe[0], F_SETFL, O_NONBLOCK); ev_add(ep, sy_pipe[0], OS_IN, &hst_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
@@ -522,6 +522,7 @@ static void serve_loop(int ls) {
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
             if (c == &lv_pc) { char b[256]; while (read(lv_pipe[dbs_w][0], b, sizeof b) > 0) {} continue; } /* topics were published: drained below */
+            if (c == &rl_wc) continue; /* a file event: rl_turn below reads it */
             if (c == &hst_sc) { char b[256]; while (read(sy_pipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: the waiting answers are checked below */
             if (c == &hst_hc) { for (;;) { int fd = os_accept(hst_health); if (fd < 0) break; Conn *h = xcalloc(1, sizeof *h); h->kind = 2; h->fd = fd; ev_add(ep, fd, OS_IN, h); } continue; }
             if (!c) { for (;;) { int fd = os_accept(ls); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
