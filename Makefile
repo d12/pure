@@ -63,6 +63,10 @@ wasm-fuzz: $(PURE)
 # Run proofs (own solver; z3 on PATH is only a fallback for queries it leaves unknown). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
 # refuted; every other claim must be proved.
+# Proof-time sentinels (tests/proof-budget.sh): claims that once went from seconds to hours unnoticed, under budgets.
+proof-budget: $(PURE)
+	sh tests/proof-budget.sh
+
 prove: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
 	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \

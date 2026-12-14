@@ -186,7 +186,20 @@ static int sv_bsub(int t, int id, int r) {
 }
 
 /* the smart constructor for structured terms (sv_tmk hands over every structured op and every w = 255 term) */
+static int sv_smk_go(int op, int w, int a, int b, int c, u64 v);
+/* Reads and selectors are pushed through ite and store, so an unrolled loop's accumulator (each step an ite over the
+ * last step and a store into it) is a DAG whose paths double per step: without this memo a read walked every path
+ * (PR 247's json.quote: 3^8 walks per read, the feed's app-no-5xx stuck for hours). Keyed by the raw term, which is
+ * hash-consed, so each (array, index) pair is reduced once for the whole session. */
+static int *sv_red, sv_capred;
 static int sv_smk(int op, int w, int a, int b, int c, u64 v) {
+    if (op != O_ASEL && op != O_FSEL && op != O_ISC) return sv_smk_go(op, w, a, b, c, v);
+    int key = sv_traw(op, w, a, b, c, v); if (key < sv_capred && sv_red[key]) return sv_red[key] - 1;
+    int r = sv_smk_go(op, w, a, b, c, v);
+    if (key >= sv_capred) { int nc = 2 * key + 1024; sv_red = realloc(sv_red, nc * sizeof(int)); memset(sv_red + sv_capred, 0, (nc - sv_capred) * sizeof(int)); sv_capred = nc; }
+    sv_red[key] = r + 1; return r;
+}
+static int sv_smk_go(int op, int w, int a, int b, int c, u64 v) {
     SvTm *A = a >= 0 ? &sv_tm[a] : NULL;
     switch (op) {
     case O_ITE: {
