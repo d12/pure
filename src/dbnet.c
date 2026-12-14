@@ -371,22 +371,32 @@ static void dn_tables(void) {
 /* pure migrate FILES --db DIR --primary HOST:PORT: DIR is a local copy (made or caught up here).  The migration runs on the
  * copy at the version where it holds the primary's commit lock, so nothing commits between the version it read and its
  * own commit; it is still sent with a full read log, so a lock that expired (--lock-s) makes it conflict, not commit */
-static int dn_migrate(const char *dir, int check, int lock_s) {
+/* a local copy of the primary caught up to the version at which its commit lock was granted (held lock_s seconds):
+ * what pure migrate and pure query --write compute their one transaction on.  who names the tool in messages */
+static u64 dn_hold(const char *dir, int lock_s, const char *who) {
     dn_faddr = dn_paddr; char p[4200], err[600]; snprintf(p, sizeof p, "%s/data", dir); struct stat sb; signal(SIGPIPE, SIG_IGN);
     if (stat(p, &sb)) dn_bootstrap(dn_paddr, dir);
-    dbstore_open(dir, 0, 1, 0, 0); int fd = dn_subscribe(dn_paddr, err, sizeof err); if (fd == -2) dn_resync(dir, err); if (fd < 0) die("migrate: %s", err);
-    u64 ls; double t0 = now(); if (dn_lock_ms(&ls, (u64)lock_s * 1000)) die("migrate: %s: cannot take the commit lock", dn_paddr);
-    fprintf(stderr, "migrate: holding %s's commit lock at commit %llu (writes wait up to %d s)\n", dn_paddr, (unsigned long long)ls, lock_s);
+    dbstore_open(dir, 0, 1, 0, 0); int fd = dn_subscribe(dn_paddr, err, sizeof err); if (fd == -2) dn_resync(dir, err); if (fd < 0) die("%s: %s", who, err);
+    u64 ls; if (dn_lock_ms(&ls, (u64)lock_s * 1000)) die("%s: %s: cannot take the commit lock", who, dn_paddr);
+    fprintf(stderr, "%s: holding %s's commit lock at commit %llu (writes wait up to %d s)\n", who, dn_paddr, (unsigned long long)ls, lock_s);
     DnHdr h; Buf b = { 0 };
-    while (dbs->seq < ls) { if (dn_recv(fd, &h, &b)) die("migrate: lost %s at commit %llu", dn_paddr, (unsigned long long)dbs->seq);
-        if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n); } else if (h.type == DN_ERR || h.type == DN_BEHIND) die("migrate: %s refused the log", dn_paddr); }
-    dn_close(fd); free(b.p);
+    while (dbs->seq < ls) { if (dn_recv(fd, &h, &b)) die("%s: lost %s at commit %llu", who, dn_paddr, (unsigned long long)dbs->seq);
+        if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n); } else if (h.type == DN_ERR || h.type == DN_BEHIND) die("%s: %s refused the log", who, dn_paddr); }
+    dn_close(fd); free(b.p); return ls;
+}
+/* commit root -> nd (computed on the held version ls) through the primary; the sequence number it committed as */
+static u64 dn_put(u64 ls, i64 root, i64 nd, int lock_s, const char *who, int *nkeys) {
+    static DbWs w; dbs_ws(&w, root, nd); db_wlog_full = 1; u64 s; int c = dn_commit(ls, &w, &s, 0, 0); db_wlog_full = 0; if (nkeys) *nkeys = w.n;
+    if (c < 0) die("%s: the connection to %s broke during the commit: run %s again (it finds the change made or not)", who, dn_paddr, who);
+    if (!c) die("%s: writes reached %s after the lock expired (%d s): nothing was committed; run again with a larger --lock-s", who, dn_paddr, lock_s);
+    return s;
+}
+static int dn_migrate(const char *dir, int check, int lock_s) {
+    double t0 = now(); u64 ls = dn_hold(dir, lock_s, "migrate");
     arena_reset(); DbSnap v = dbs_cur(); i64 nd = 0; int r = tables_sync(v.root, 1, 0, &nd);
     if (r <= 0 || check) { dn_unlock(); if (r > 0) fprintf(stderr, "migrate: --check: the changes above were not committed\n"); else if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n"); return r < 0; }
-    static DbWs w; dbs_ws(&w, v.root, nd); db_wlog_full = 1; u64 s; int c = dn_commit(ls, &w, &s, 0, 0); db_wlog_full = 0;
-    if (c < 0) die("migrate: the connection to %s broke during the commit: run pure migrate again (it finds the migration done or pending)", dn_paddr);
-    if (!c) die("migrate: writes reached %s after the lock expired (%d s): nothing was committed; run again with a larger --lock-s", dn_paddr, lock_s);
-    fprintf(stderr, "migrate: committed as %llu on %s (%d keys written, %.1f s under the lock)\n", (unsigned long long)s, dn_paddr, w.n, now() - t0); return 0;
+    int nk; u64 s = dn_put(ls, v.root, nd, lock_s, "migrate", &nk);
+    fprintf(stderr, "migrate: committed as %llu on %s (%d keys written, %.1f s under the lock)\n", (unsigned long long)s, dn_paddr, nk, now() - t0); return 0;
 }
 /* ---- the server: the primary (commits) or a replica (follows its upstream); both send copies and logs */
 typedef struct { int fd, auth, sub, dead, wout, up, wlock, held, member, leasew, peer, pst, conning; double hold, lw_at; u64 acked, hbk; u8 *in; size_t nin, cap; Buf out; size_t sent; u64 need, next; u8 chal[32]; } DnC;
