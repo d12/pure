@@ -138,8 +138,14 @@
 (def ui.mount-hot ((wasm bytes) (flags bytes) now (view html)) html ; development: ui.js swaps in each rebuild of the module (hot reload)
   (html.el "div" (html.attrs+ (html.attrs3 (html.attr "id" "pure-root") (html.attr "data-wasm" wasm) (html.attr "data-flags" flags))
     (html.attrs+ (html.attr "data-now" (bytes.format-int now)) (html.attr "data-hot" "1"))) view))
+; on touch screens (pointer: coarse): fields at 16px so iOS Safari does not zoom into a focused one, and controls at
+; least 44 px tall (Apple's guideline, WCAG 2.5.5), check boxes 24 px (WCAG 2.5.8), links in a nav or alone in a list item padded to 44 px.  :where() gives these rules no
+; specificity, so any rule of the app's own wins.  Text size is not inflated on rotation.
+(def ui.base-css () bytes
+  ":where(html){-webkit-text-size-adjust:100%;text-size-adjust:100%}@media (pointer:coarse){:where(button,input,select,textarea){font-size:max(16px,1em)}:where(button,select,input:not([type=checkbox],[type=radio],[type=range],[type=file]),[role=option]){min-height:44px}:where(input[type=checkbox],input[type=radio]){width:24px;height:24px}:where(nav a,li a:only-child){display:inline-block;padding:12px 4px}}")
 (def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
-  (html.doc title (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
+  (html.doc title (html.cat4 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
+    (html.el "style" (html.no-attrs) (html.text (ui.base-css)))
     head (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
 (def ui.css ((href bytes)) html (html.void "link" (html.attrs+ (html.attr "rel" "stylesheet") (html.attr "href" href)))) ; for ui.doc's head
 
