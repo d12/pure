@@ -18,7 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compiler
       - uses: ./ci/github
-      - run: make test
+      # every example's tests, skipping the files whose inputs are as main last left them (tools/verify.py)
+      - run: python3 tools/verify.py --no-prove --no-browser
   feed:
     name: Feed app (examples/app)
     runs-on: ubuntu-latest
@@ -34,4 +35,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compiler
       - uses: ./ci/github
-      - run: make app-draw
+      # the app's tests and claims, and its browser checks when a change reaches what they run (docs/agent-loop.md);
+      # Chromium is installed only when a browser check has to run
+      - id: plan
+        run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw --dry | python3 -c 'import json,sys; print("browser=" + str(any(x["kind"] == "browser" for x in json.load(sys.stdin)["would_run"])).lower())' >> "$GITHUB_OUTPUT"
+      - if: steps.plan.outputs.browser == 'true'
+        run: npm install -g playwright@1.63.0 && npx -y playwright@1.63.0 install --with-deps chromium
+      - run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw

@@ -71,8 +71,11 @@ Several jobs in one workflow each keep their own entry: the key names the job (i
 `github.job`), because jobs of one run would otherwise race for one key and only the first job's results would be
 saved. `ci/github/example-workflow.yml` is a complete workflow to copy.
 
-**This repository's CI** (`.github/workflows/ci.yml`) has three jobs: `core` (`make test`: every example, library
-and framework file), `feed` (`make app-feed`) and `draw` (`make app-draw`: Pure Draw's tests and claims). Each first
+**This repository's CI** (`.github/workflows/ci.yml`) has three jobs: `core` (`tools/verify.py --no-prove
+--no-browser`: every example, library and framework file's tests, a file skipped when it and what it loads are as the
+last saved run left them), `feed` (`make app-feed`) and `draw` (`tools/verify.py` on Pure Draw: its tests and claims,
+and its three browser scripts when a change reaches what they run, with Chromium installed only then;
+`docs/agent-loop.md`). verify.py's records travel in the same cache entry (`verify.json`, `PURE_VERIFY_STATE`). Each first
 runs `.github/actions/compiler`, which restores `build/pure` keyed by a hash of `src/`, the `Makefile` and the AWS-LC
 pin (and AWS-LC keyed by its pin alone), so only a change to the compiler's sources compiles anything; then this
 action. Measurements are in the next section.
