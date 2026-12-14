@@ -1,0 +1,25 @@
+; load: lib/rx.pure
+; Driver for tests/rx.rb: Ruby writes the cases (rxc.data, rxc.classes) into a second file, this prints Pure's answers.
+(def rxt.field ((s bytes) i k) bytes ; field k of record i (records end in \x02, fields in \x01)
+  (bytes.split-nth (bytes.split-nth s 2 i) 1 k))
+(def rxt.ints ((a (arr int))) bytes (bytes.join (arr (len a) i (bytes.concat (if (== i 0) "" ",") (bytes.format-int (get a i 0))))))
+(def rxt.case ((s bytes) i) bytes
+  (let re (rx.make (rxt.field s i 0) (bytes.parse-int (rxt.field s i 1))) (let t (rxt.field s i 2)
+    (if (not (rx.ok re)) "error\n" (bytes.cat3 (rxt.ints (rx.match re t)) "|" (bytes.concat (bytes.format-int (rx.count re t)) "\n"))))))
+(def rxt.run () bytes (let s (rxc.data) (bytes.join (arr (- (bytes.split-count s 2) 1) i (rxt.case s i)))))
+(rec rxt.rg (out (arr int)) (n int) (prev int))
+(def rxt.ranges ((p bytes)) bytes ; the code points (surrogates left out) a one-class pattern matches, as "lo-hi lo-hi ..."
+  (let re (rx.compile p) (let cd (. rx.re code re) (let o (get cd 5 0) (let f (get cd 6 0) (let cl (. rx.re cls re)
+    (let r (for c 0 1114113 r (new rxt.rg (arr 20000 i 0) 0 0)
+        (let in (if (and (>= c 55296) (<= c 57343)) 0 (if (< c 1114112) (rx.cls cl o c f) 0))
+          (if (== in (. rxt.rg prev r)) r
+            (new rxt.rg (set (. rxt.rg out r) (. rxt.rg n r) c) (+ (. rxt.rg n r) 1) in))))
+      (bytes.join (arr (/ (. rxt.rg n r) 2) k (bytes.cat3 (bytes.format-int (get (. rxt.rg out r) (* 2 k) 0)) "-"
+        (bytes.concat (bytes.format-int (- (get (. rxt.rg out r) (+ (* 2 k) 1) 0) 1)) " ")))))))))))
+(def rxt.classes () bytes (let s (rxc.classes) (bytes.join (arr (- (bytes.split-count s 2) 1) i (bytes.concat (rxt.ranges (rxt.field s i 0)) "\n")))))
+(def rxt.word () bytes ; \b's word characters, as ranges
+  (let r (for c 0 1114113 r (new rxt.rg (arr 20000 i 0) 0 0)
+      (let in (if (and (>= c 55296) (<= c 57343)) 0 (if (< c 1114112) (rx.wordc c) 0))
+        (if (== in (. rxt.rg prev r)) r (new rxt.rg (set (. rxt.rg out r) (. rxt.rg n r) c) (+ (. rxt.rg n r) 1) in))))
+    (bytes.join (arr (/ (. rxt.rg n r) 2) k (bytes.cat3 (bytes.format-int (get (. rxt.rg out r) (* 2 k) 0)) "-"
+      (bytes.concat (bytes.format-int (- (get (. rxt.rg out r) (+ (* 2 k) 1) 0) 1)) " "))))))
