@@ -171,7 +171,8 @@
 (table notifications "notifications" (id int) (type bytes) (user_id int) (read_at int) (climb_comment_id int) (fist_bumper_id int) (created_at int) (updated_at int) (dismissed_at int) (generic_description bytes) (generic_notification_url bytes) (post_id int) (post_type bytes)
   (key id)
   (index by-user_id-dismissed_at user_id dismissed_at)
-  (index by-user_id-type user_id type))
+  (index by-user_id-type user_id type)
+  (index by-post post_type post_id))
 (def notifications.blank () notifications (new notifications 0 "" 0 (pg.none) 0 0 0 0 (pg.none) "" "" 0 ""))
 (def load.notifications ((d db) (l bytes)) pg.row
   (case notifications.saved (notifications.save d (new notifications (pg.id l 0) (pg.text l 1) (pg.id l 2) (pg.time l 3) (pg.id l 4) (pg.id l 5) (pg.time l 6) (pg.time l 7) (pg.time l 8) (pg.text l 9) (pg.text l 10) (pg.id l 11) (pg.text l 12))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "notifications: a unique index is taken"))))

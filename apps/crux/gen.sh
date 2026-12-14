@@ -16,6 +16,7 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'sends=(index by-user-climb user_id climb_id)' \
   --clause 'climb_sessions=(index by-user user_id)' \
   --clause 'climbs=(index by-poster poster_id climb_type)' \
+  --clause 'notifications=(index by-post post_type post_id)' \
   --clause 'private_comments=(index by-subject-user subject_type subject_id user_id)' \
   --clause 'private_comments=(index by-user-attachment user_id cloudflare_attachment_type)' \
   --clause 'fist_bumps=(index by-subject-user subject_type subject_id user_id)' \
