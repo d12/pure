@@ -10,7 +10,9 @@
   (rollup board (by gym user) (sum points) (order count))    ; all-time leaderboard per gym, ties by user id
   (rollup points (by gym user) (sum points) (order points))  ; the same climbers ranked by points
   (rollup daily (by gym day user))                           ; what a window of days sums
-  (rollup per-day (by gym day) (sum points)))                ; gym analytics: sends and points per day
+  (rollup per-day (by gym day) (sum points))                 ; gym analytics: sends and points per day
+  (rollup climbers (by gym) (distinct user))                 ; COUNT(DISTINCT user): climbers who sent at a gym
+  (rollup reach (by gym climb) (distinct user) (order distinct))) ; climbs of a gym ranked by how many climbers sent them
 
 (def mk (id gym user climb day) send (new send id gym user climb day (+ 1 (% (* id 7) 3))))
 (def put ((d db) (s send)) db (case send.saved (send.save d s) (ok (d2) d2) (taken (x) d)))
@@ -32,6 +34,16 @@
 (test rollup-delete-all (let d (for i 1 13 acc (sends) (send.del acc i)) (and (send.valid d) (and (== (send.board.groups d 1) 0) (== (len (send.board.top d 1 10)) 0)))))
 (test rollup-valid (send.valid (sends)))
 (test rollup-detects-drift (not (send.valid (db-del (sends) (send.board.key 1 2)))))
+
+; Distinct counts: a climber's repeat sends count once; the count drops only when their last send in the group goes.
+(def climbers ((d db) gym) (. send.climbers distinct (send.climbers.get d gym)))
+(def reach ((d db) gym climb) (. send.reach distinct (send.reach.get d gym climb)))
+(test rollup-distinct (let d (sends) (and (and (== (climbers d 1) 4) (== (climbers d 2) 1)) (and (== (. send.climbers count (send.climbers.get d 1)) 12) (== (reach d 1 20) 4)))))
+(test rollup-distinct-repeat (let d (put (sends) (mk 13 1 1 20 14)) (and (== (reach d 1 20) 4) (and (== (. send.reach count (send.reach.get d 1 20)) 5) (send.valid d)))))
+(test rollup-distinct-delete (let d (for i 1 13 acc (sends) (if (== (. send user (send.get acc i)) 2) (send.del acc i) acc))
+  (and (and (== (climbers d 1) 3) (send.valid d)) (== (climbers (send.del d 100) 2) 0))))
+(test rollup-distinct-order (let d (put (put (sends) (mk 13 1 1 22 14)) (mk 14 1 2 22 14)) (let t (send.reach.top d 1 3)
+  (and (send.valid d) (>= (. send.reach distinct (get t 0 (new send.reach 0 0 0))) (. send.reach distinct (get t 1 (new send.reach 0 0 0))))))))
 
 ; Analytics: sends and points per day, and their totals over a range of days.
 (test rollup-per-day (let d (sends) (let r (send.per-day.range d 1 11 14) (and (== (len r) 3) (and (== (. send.per-day key (get r 0 (new send.per-day 0 0 0))) 11)
