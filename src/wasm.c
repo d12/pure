@@ -221,6 +221,7 @@ static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, 
 static int w_need_fm;
 static void w_load_fm(int f) { /* lib/fm.pure, lib/zl.pure or lib/grp.pure beside the binary's build/ directory, or under $PURE_LIB */
     const char *nm = f == 2 ? "grp.pure" : f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
+    const char *mk = f == 2 ? "grp.ids" : f ? "zl.crc32" : "fm.fmt"; if (defs[intern(mk, strlen(mk))]) return; /* the program loaded it itself (lib/float.pure needs lib/fm.pure) */
     if (lib) snprintf(path, sizeof path, "%s/%s", lib, nm);
     else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/%s (set PURE_LIB)", nm); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
         snprintf(path, sizeof path, "%s/../lib/%s", exe, nm); }
