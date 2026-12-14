@@ -37,8 +37,23 @@ static void pack_flush(void) {
     }
     flock(fd, LOCK_UN); close(fi); close(fd); pack_out.n = 0; pack_idx.n = 0;
 }
+/* Marks for CI (docs/ci-cache.md): with $PURE_CACHE_MARK set, every result record this process read or wrote has its
+ * key appended to $PURE_CACHE/used (tag T test, P proof, U solver query; then the 16 key bytes as stored in that log).
+ * A CI store trims its logs to what the last full run marked: a record is a fact about one closure, so dropping it
+ * only costs a recomputation, never an answer. */
+static Buf pack_marks; static int pack_mark_on = -1; static volatile int pack_mark_lk;
+static void pack_mark(u8 tag, const void *k) {
+    if (pack_mark_on < 0) pack_mark_on = getenv("PURE_CACHE_MARK") != NULL;
+    if (!pack_on || !pack_mark_on) return;
+    while (__sync_lock_test_and_set(&pack_mark_lk, 1)) {} /* the session's proof thread marks too */
+    bput(&pack_marks, &tag, 1); bput(&pack_marks, k, 16); __sync_lock_release(&pack_mark_lk);
+}
+static void pack_mark_flush(void) {
+    if (!pack_marks.n) return; char p[1100]; pack_path(p, "used"); int fd = open(p, O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;
+    flock(fd, LOCK_EX); write_all(fd, (char *)pack_marks.p, pack_marks.n); flock(fd, LOCK_UN); close(fd); pack_marks.n = 0;
+}
 static void pack_close(void) {
-    if (!pack_on) return; pack_flush(); if (nsym == pack_nsym0) return;
+    if (!pack_on) return; pack_flush(); pack_mark_flush(); if (nsym == pack_nsym0) return;
     char p[1100]; pack_path(p, "syms"); int fd = open(p, O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;
     flock(fd, LOCK_EX); struct stat st;
     /* only extend the table if nobody else did since we read it, else ids would disagree */

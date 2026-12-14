@@ -84,12 +84,12 @@ static int tcx_restore(int ti) {
     for (int j = 0; j < n; j++) if (r[40 + j / 8] >> (j & 7) & 1) tr[m++] = tc_out[j];
     qsort(tr, m, sizeof(int), icmp); for (int j = 0; j < m; j++) { sh[j] = defs[tr[j]]->sh; rtest_add(tr[j], ti); }
     free(t->trace); free(t->trace_sh); t->trace = tr; t->trace_sh = sh; t->ntrace = m;
-    memcpy(&t->result, r + 16, 8); memcpy(&t->secs, r + 24, 8); t->ok = t->result != 0; db_rlog_reset(); db_reads_save(ti); tcx_hits++; return 1;
+    memcpy(&t->result, r + 16, 8); memcpy(&t->secs, r + 24, 8); t->ok = t->result != 0; db_rlog_reset(); db_reads_save(ti); tcx_hits++; pack_mark('T', &k); return 1;
 }
 static void tcx_put(int ti) {
     if (!tcx_open) tcx_load(); if (!tcx_on) return; Test *t = &tests[ti];
     if (!db_reads_empty(ti)) return; for (int j = 0; j < t->ntrace; j++) if (defs[t->trace[j]]->fix) return;
-    H k = tcx_key(t); u32 n = closure(t->sym), nb = (n + 7) / 8; 
+    H k = tcx_key(t); u32 n = closure(t->sym), nb = (n + 7) / 8; pack_mark('T', &k);
     bput(&tcx_new, &k, 16); bput(&tcx_new, &t->result, 8); bput(&tcx_new, &t->secs, 8); bput(&tcx_new, &n, 4); bput(&tcx_new, &nb, 4);
     u8 *bits = xcalloc(nb + 1, 1); for (u32 j = 0; j < n; j++) if (trace_has(t, tc_out[j]) >= 0) bits[j / 8] |= 1 << (j & 7);
     bput(&tcx_new, bits, nb); free(bits);

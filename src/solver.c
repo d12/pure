@@ -725,7 +725,7 @@ static void sv_uc_load(void) {
     close(fd);
 }
 static void sv_uc_put(u64 a, u64 b) {
-    sv_uc_ins(a, b); char p[1100]; pack_path(p, "unsat"); int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) return; u64 e[2] = { a, b };
+    sv_uc_ins(a, b); { u64 e[2] = { a, b }; pack_mark('U', e); } char p[1100]; pack_path(p, "unsat"); int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) return; u64 e[2] = { a, b };
     flock(fd, LOCK_EX); struct stat st; if (!fstat(fd, &st) && st.st_size > (64L << 20)) { if (ftruncate(fd, 0)) {} } if (write(fd, e, 16) != 16) {} flock(fd, LOCK_UN); close(fd);
 }
 static int sv_rkey(int root, u64 *ka, u64 *kb) { /* 0: the cone still holds a structured term */
@@ -755,14 +755,14 @@ static const char *sv_check_sat_once(void) {
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
     if (sv_uc_on < 0) sv_uc_load(); u64 uka = 0, ukb = 0; int uk = !TC(root) && sv_uc_on && sv_rkey(root, &uka, &ukb);
     if (uk && sv_uc_skip) uk = 0;
-    if (uk && sv_uc_has(uka, ukb)) { sv_uc_hits++; if (sv_stats) fprintf(stderr, "own solver: %d terms, unsat from the cache\n", sv_ntm); return "unsat"; }
+    if (uk && sv_uc_has(uka, ukb)) { sv_uc_hits++; { u64 e[2] = { uka, ukb }; pack_mark('U', e); } if (sv_stats) fprintf(stderr, "own solver: %d terms, unsat from the cache\n", sv_ntm); return "unsat"; }
     /* sat is kept only from a complete closure (then the root is equisatisfiable with the query) and used only by one:
      * the query is sat, whatever model this run would find; a model asked for later is found then (sv_lazy) */
     /* a model the structured terms refused (an incomplete closure, or an array equality the model cannot back): the
      * root is all the SAT core sees, so the same root gets the same retry; unknown never proves anything */
     /* (a recorded retry is not answered from here: the escalation after it (sv_ext_inc, sv_hidden, the Z3 fallback) needs
      * the state this run's attempt sets, and answering unknown early turned refutations into unknowns, docs/foreign.md) */
-    if (uk && !sv_th_incomplete && sv_uc_has(uka, ukb ^ 0x5A7)) { sv_uc_hits++; sv_lazy = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat from the cache\n", sv_ntm); return "sat"; }
+    if (uk && !sv_th_incomplete && sv_uc_has(uka, ukb ^ 0x5A7)) { sv_uc_hits++; { u64 e[2] = { uka, ukb ^ 0x5A7 }; pack_mark('U', e); } sv_lazy = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat from the cache\n", sv_ntm); return "sat"; }
     if (TC(root)) { if (sv_tm[root].v && sv_th_incomplete) { sv_retry = 1; return "unknown"; } return sv_tm[root].v ? "sat" : "unsat"; }
     if (sv_simulate(root) && (sv_th_model_fix(), sv_th_model_ok())) { /* a hit resting on an array equality goes to the SAT core */
         sv_sim_sat++; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat by simulation in %.3f ms\n", sv_ntm, (now() - t0) * 1e3); return "sat"; }
