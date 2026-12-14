@@ -21,7 +21,7 @@ runs:
       run: |
         case "${{ inputs.dir }}" in /*) d="${{ inputs.dir }}" ;; *) d="$GITHUB_WORKSPACE/${{ inputs.dir }}" ;; esac
         echo "PURE_CACHE=$d" >> "$GITHUB_ENV"; echo "PURE_CACHE_MARK=1" >> "$GITHUB_ENV"
-        echo "PURE_CACHE_DIR=$d" >> "$GITHUB_ENV"; echo "PURE_CACHE_SCOPE=${{ inputs.scope }}" >> "$GITHUB_ENV"
+        echo "PURE_CACHE_DIR=$d" >> "$GITHUB_ENV"; echo "PURE_VERIFY_STATE=$d/verify.json" >> "$GITHUB_ENV"; echo "PURE_CACHE_SCOPE=${{ inputs.scope }}" >> "$GITHUB_ENV"
     # Each run saves under a new key, and restore takes the newest with the prefix.  The key names the job (scope):
     # jobs of one run would otherwise race for one key, and every job but the first would lose its results.
     # actions/cache scopes entries by ref: a pull request reads its own, its base's and the default branch's, but writes only its own, so a fork can
@@ -35,6 +35,7 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/proofs
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
+          ${{ env.PURE_CACHE_DIR }}/verify.json
         key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: pure-results-v1-${{ inputs.scope }}-
     - if: "contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
@@ -45,6 +46,7 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/proofs
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
+          ${{ env.PURE_CACHE_DIR }}/verify.json
         key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: pure-results-v1-${{ inputs.scope }}-
     - shell: bash
