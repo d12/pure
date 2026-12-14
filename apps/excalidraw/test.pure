@@ -138,3 +138,8 @@
 (test xt-since-pages (let d (. xv.tx d (xv.put (db-empty) "r" (xs.unlines (arr 30 i (with xs.el (xs.t-el) (id (bytes.concat "e" (bytes.format-int i))))))))
   (let p (xv.since d "r" 10) (and (== (. xv.page n p) 20) (== (. xv.page upto p) 30)))))
 (test xt-static-page (let p (html.bytes (xp.doc)) (and (bytes.contains p "draw.wasm") (bytes.contains p "xd-canvas"))))
+; a move that sends the pointer also keeps the flush timer it starts: dropping it left sending at 1, and the room never
+; got the element's last position (a quick drag showed half its move on the other page)
+(test xt-room-move-keeps-flush-timer (let m (xt.from (xt.from (xa.init "\thttps://draw.example" 0) (xt.rect 100 100 200 150)) "xd.act\tshare\nxd.live\topen\nxd.flush\nxd.k\t\tEscape\nxd.p\tdown\t100 125 0 0")
+  (let s (xt.steps m "xd.p\tmove\t130 145 1 0") (let f (ui.out (html.empty) (. xa.step fx s))
+    (and (. xa.model sending (. xa.step m s)) (and (bytes.contains f "xd.flush") (bytes.contains f "put")))))))
