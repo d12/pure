@@ -47,6 +47,10 @@
         (get (get xs r (view.none)) (- k (get at r 0)) (view.z)))))))
 (def view.find ((t (arr view.node)) (id bytes)) (while k 0 (len t) r -1 (< r 0) (if (bytes-same (. view.node id (get t k (view.z))) id) k -1)))
 (def view.at ((t (arr view.node)) (id bytes)) view.node (get t (view.find t id) (view.z)))
+; claims about the whole page take a free position k: "every node with id X ..." reads (view.nth t k) and asks
+; (view.is n X); no search runs, so the claim proves however long the page's lists are (view.find's loop would not)
+(def view.nth ((t (arr view.node)) k) view.node (get t k (view.z)))
+(def view.is ((n view.node) (id bytes)) (bytes-same (. view.node id n) id))
 
 ; ---- markup.  From the last node to the first, each depth keeps the html of the siblings gathered so far: a node takes
 ; the level below it as its children, then joins its own level.  Nodes deeper than 63 levels are dropped.

@@ -59,6 +59,11 @@
 (prove su-posts-only-valid ((m su.model) (e form.event))
   (let s (su.update m e) (case su.fx (. su.step fx s) (post () (form.valid (su.fields) (. su.model form (. su.step model s)))) (none () 1) (focus (x) 1))))
 
+; while the form is sending, every node on the page with the button's id is disabled
+(prove su-page-sending-disables-submit ((m su.model) (e form.event) k)
+  (let m2 (. su.step model (su.update m e)) (let n (view.nth (su.tree m2) k)
+    (or (or (== (. form.state sending (. su.model form m2)) 0) (not (view.is n "su-submit"))) (. view.node disabled n)))))
+
 ; ---- the server: the page rendered by the first step, the module and shim as files, and a stand-in for the API
 (def su.handle ((q http.request)) http.response
   (case assets.hit (assets.try q "ui")
