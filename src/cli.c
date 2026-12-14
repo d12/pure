@@ -384,10 +384,7 @@ static int cli_http1(CliFx *f, Endp *e, Buf *req, CliPx *px, int up, const char 
         if (t) { if (t->st == 3 && !queued) { tls_send(t, req->p, req->n); queued = 1; }
             for (size_t o = 0; o < t->out.n;) { ssize_t w = send(fd, t->out.p + o, t->out.n - o, MSG_NOSIGNAL); if (w <= 0) { tr = queued ? 3 : 1; break; } o += w; if (queued) sent = 1; }
             t->out.n = 0; if (tr) break; }
-#ifdef TCP_QUICKACK
-        { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one); } /* a server writing head and body apart (Nagle) would wait out our delayed ACK, 40 ms a request on a kept connection */
-#endif
-        ssize_t n = recv(fd, b, sizeof b, 0);
+        os_quickack(fd); ssize_t n = recv(fd, b, sizeof b, 0);
         if (n < 0) { int ag = errno == EAGAIN || errno == EWOULDBLOCK; tr = ag ? (sent ? 2 : 1) : (sent ? 3 : 1); if (t && t->st != 3 && !sent) f->why = ag ? "timeout" : "tls: reset during the handshake"; break; }
         const u8 *p = b; size_t pn = n; int eof = n == 0;
         if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; snprintf(f->werr, sizeof f->werr, "tls: %s", t->err ? t->err : "failed"); f->why = f->werr; break; } eof |= t->st == 4; p = (const u8 *)t->app.p; pn = t->app.n; }

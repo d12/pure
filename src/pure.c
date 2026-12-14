@@ -45,6 +45,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <strings.h>
 #ifndef PURE_OWN_CRYPTO /* the vetted library behind src/foreign.c (docs/foreign.md); its headers before any of ours */
 #include <openssl/aead.h>
