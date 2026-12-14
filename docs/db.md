@@ -31,6 +31,7 @@ The same choice gives the other properties for free: a request can never see a h
 | `(db-prev d k x)` | `db bytes bytes -> bytes` | the greatest key `< k`, or `x` |
 | `(db-rank d k)` | `db bytes -> int` | number of keys `< k` |
 | `(db-nth d i x)` | `db int bytes -> bytes` | the key of rank `i` (from 0), or `x` |
+| `(db-fold d lo hi k v acc init body)` | a loop | `body` for every key `k` in `[lo, hi)` in order (`hi` = `""`: to the last key), `v` its value, `acc` the running result from `init`. A form, not a primitive: it is converted into `(for i (db-rank d lo) (db-rank d hi) acc init ...)` with `k = (db-nth d i "")` and `v = (db-get d k "")`, so it is an ordinary counted loop (traced, owned accumulators, proofs see a `for`), costs O(log n) per key, and its reads are one rank interval. `examples/fold.pure`. |
 
 Keys and values are bytes, ordered bytewise (shorter first on a tie). Typed tables are built on top, in the language and library, not in the database: a `(table ...)` form expands into a record codec, key prefix, indexes kept in step, lookups and pages over these primitives (`docs/tables.md`); `examples/db.pure` shows the same by hand with `user/` plus a big-endian id, so that keys sort numerically. A range scan is a bounded loop of seeks: the least key above `k` is `k` followed by one zero byte, so `(db-seek d (succ k) "")` steps forward. Loops need explicit bounds, and `(db-count d)` is always a sufficient one.
 
