@@ -106,8 +106,9 @@
 (test sys-env (let e (sys.split "HOME=/root,PATH=/bin:/usr/bin,X=" 44)
   (and (bytes.eq (sys.env-get e "PATH" "") "/bin:/usr/bin") (and (bytes.eq (sys.env-get e "X" "d") "") (bytes.eq (sys.env-get e "Y" "d") "d")))))
 (def sys.flatten ((a (arr (arr bytes)))) (arr bytes) ; all pieces in order
-  (let n (len a) (let pre (bytes.scan-sum (arr n i (len (get a i (arr 0 j ""))))) (let st (bytes.lg (+ n 1))
-    (arr (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (get (get a i (arr 0 j "")) (- k (get pre (- i 1) 0)) "")))))))
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (len (get a i (arr 0 j "")))))) ; ends of the pieces, then each piece copied in place: O(total)
+    (for i 0 n o (arr (get pre (- n 1) 0) j "") (let x (get a i (arr 0 j "")) (let at (- (get pre i 0) (len x))
+      (for j 0 (len x) o2 o (set o2 (+ at j) (get x j "")))))))))
 (def sys.path ((dir bytes) (name bytes)) bytes ; dir/name, without doubling a trailing /
   (if (== (bget dir (- (len dir) 1) 0) 47) (bytes.concat dir name) (bytes.cat3 dir "/" name)))
 (test sys-flatten (let f (sys.flatten (arr 3 i (sys.split (if (== i 0) "a,b" (if (== i 1) "" "c")) 44)))
