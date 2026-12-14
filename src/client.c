@@ -14,7 +14,7 @@
 typedef struct Out Out;
 typedef struct Endp {
     char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved;
-    int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own) */
+    int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own), 6 tokvar=tok appended to a form body */
     Out *idle[16]; int nidle; u64 opened, reused;
     int pub, dyn, refs; double dns_exp; struct Endp *tmpl; PKey *sa; char saemail[256], sascope[256], saaud[512]; /* pub: --endpoint NAME=public; dyn: one host reached through it; sa: gcp-sa key */
 } Endp;
@@ -189,6 +189,10 @@ static int aws_creds(void) {
 static int oauth_refresh(Endp *e);
 static int sa_refresh(Endp *e);
 static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, const u8 *query, size_t qn, Hdr *h, int nh, const u8 *body, size_t bn, Buf *o) {
+    Buf fb = { 0 }; if (e->auth == 6) { /* the secret as one more form field (Turnstile's secret=): appended here, so it never becomes a value */
+        bput(&fb, body, bn); if (bn) bput(&fb, "&", 1); bput(&fb, e->tokvar, strlen(e->tokvar)); bput(&fb, "=", 1);
+        for (const u8 *q = (u8 *)e->tok; *q; q++) if (isalnum(*q) || strchr("-._~", *q)) bput(&fb, q, 1); else bprintf(&fb, "%%%02X", *q);
+        body = (u8 *)fb.p; bn = fb.n; }
     Hdr all[80]; int na = 0; char hosth[300]; int hostn = (e->tls ? e->port == 443 : e->port == 80) ? snprintf(hosth, sizeof hosth, "%s", e->host) : snprintf(hosth, sizeof hosth, "%s:%d", e->host, e->port);
     all[na++] = (Hdr){ "host", 4, (u8 *)hosth, hostn };
     for (int i = 0; i < nh && na < 70; i++) all[na++] = h[i];
@@ -198,10 +202,10 @@ static void build_req(Endp *e, const char *method, const u8 *path, size_t pn, co
         all[na++] = (Hdr){ "x-amz-content-sha256", 20, (u8 *)ph, 64 }; all[na++] = (Hdr){ "x-amz-date", 10, (u8 *)amz, 16 };
         aws_creds(); if (aws_token[0]) all[na++] = (Hdr){ "x-amz-security-token", 20, (u8 *)aws_token, strlen(aws_token) };
         aws4_sign(aws_id, aws_secret, e->region, e->service, amz, method, pn ? path : (u8 *)"/", pn ? pn : 1, query, qn, all, na, ph, &auth); }
-    else if (e->auth >= 2) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->auth == 4 && now() > e->tokexp - 60) sa_refresh(e); if (e->auth == 5) bprintf(&auth, "%s: %s\r\n", e->tokvar, e->tok); else if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
+    else if (e->auth >= 2 && e->auth != 6) { if (e->auth == 3 && now() > e->tokexp - 60) oauth_refresh(e); if (e->auth == 4 && now() > e->tokexp - 60) sa_refresh(e); if (e->auth == 5) bprintf(&auth, "%s: %s\r\n", e->tokvar, e->tok); else if (e->tok[0]) bprintf(&auth, "authorization: Bearer %s\r\n", e->tok); }
     bput(o, method, strlen(method)); bput(o, " ", 1); if (pn) bput(o, path, pn); else bput(o, "/", 1); if (qn) { bput(o, "?", 1); bput(o, query, qn); } bput(o, " HTTP/1.1\r\n", 11);
     for (int i = 0; i < na; i++) { bput(o, all[i].n, all[i].nn); bput(o, ": ", 2); bput(o, all[i].v, all[i].vn); bput(o, "\r\n", 2); }
-    if (auth.n) bput(o, auth.p, auth.n); bput(o, "\r\n", 2); bput(o, body, bn); free(auth.p);
+    if (auth.n) bput(o, auth.p, auth.n); bput(o, "\r\n", 2); bput(o, body, bn); free(auth.p); free(fb.p);
 }
 
 /* ---- the blocking client (runtime calls only, never a flow's) */
@@ -283,8 +287,13 @@ static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | 
         for (const char *q = spec + 7; q < c; q++) if (!(isalnum((u8)*q) || *q == '-')) die("--sign %s=header: the header name may hold letters, digits and '-' only", e->name);
         if (!v || strlen(v) >= sizeof e->tok || strpbrk(v, "\r\n")) die("--sign %s=header:...:%s: the variable is not set (or holds a line break)", e->name, c + 1);
         memcpy(e->tokvar, spec + 7, c - spec - 7); e->tokvar[c - spec - 7] = 0; strcpy(e->tok, v); e->auth = 5; }
+    else if (!strncmp(spec, "form:", 5)) { const char *c = strchr(spec + 5, ':'), *v = c ? getenv(c + 1) : 0; /* a fixed secret as a form field of the body */
+        if (!c || c == spec + 5 || c - spec - 5 >= (long)sizeof e->tokvar) die("--sign NAME=form:FIELD:ENVVAR");
+        for (const char *q = spec + 5; q < c; q++) if (!(isalnum((u8)*q) || *q == '-' || *q == '_')) die("--sign %s=form: the field name may hold letters, digits, '-' and '_' only", e->name);
+        if (!v || strlen(v) >= sizeof e->tok) die("--sign %s=form:...:%s: the variable is not set", e->name, c + 1);
+        memcpy(e->tokvar, spec + 5, c - spec - 5); e->tokvar[c - spec - 5] = 0; strcpy(e->tok, v); e->auth = 6; }
     else if (!strncmp(spec, "oauth2:", 7)) { e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(spec + 7, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 3; }
-    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | header:HEADER:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
+    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | header:HEADER:ENVVAR | form:FIELD:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
 }
 
 /* ---- the non-blocking client */
