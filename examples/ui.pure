@@ -122,7 +122,7 @@
 ; and a stand-in for the API (a real app saves to its db; "fail" answers 500, for the error path)
 (def todo.saved () bytes "[\"bread\"]") ; what a real server would read from its database
 (def todo.first ((flags bytes)) html (todo.view (. todo.step model (todo.go (todo.init) (ui.init flags)))))
-(def todo.page-at ((flags bytes) now) html (ui.doc "Todo" "/ui.js" (ui.mount "/todo.wasm" flags now (todo.first flags))))
+(def todo.page-at ((flags bytes) now) html (ui.doc "Todo" (html.empty) "/ui.js" (ui.mount "/todo.wasm" flags now (todo.first flags))))
 (def todo.handle ((q http.request)) http.response
   (case assets.hit (assets.try q "ui")
     (hit (r) r)
