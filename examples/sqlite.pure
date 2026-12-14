@@ -1,5 +1,5 @@
 ; load: lib/bytes.pure lib/binary.pure lib/sys.pure lib/sqlite.pure
-; sqlite: what is in an SQLite database file, without SQLite: the tables, or one table's rows as tab-separated lines
+; sqlite: what is in an SQLite database file, without SQLite: the tables, or one table's rows (or an index's entries) as tab-separated lines
 ; (a header of column names first; NULL as \N, blobs as x'hex', tabs, newlines and backslashes in text escaped).
 ;   pure run lib/bytes.pure lib/binary.pure lib/sys.pure lib/sqlite.pure examples/sqlite.pure sq.main FILE [TABLE]
 (rec sq.st (s bytes) (lv (arr int)) (at int) (key int)) ; the file, the table's leaf pages, the next one, its INTEGER PRIMARY KEY column
@@ -23,10 +23,16 @@
   (let d (sqlite.open s)
     (if (not (. sqlite.db ok d)) (sq.stop "" "sqlite: not an SQLite 3 database (or UTF-16)\n" 1)
     (if (== (len table) 0) (let ts (sqlite.tables d) (sq.stop (bytes.join (arr (len ts) i (bytes.concat (get ts i "") "\n"))) "" 0))
-      (let t (sqlite.find d table)
-        (if (== (. sqlite.table root t) 0) (sq.stop "" (bytes.cat3 "sqlite: no table " table "\n") 1)
+      (let t (sqlite.find d table) (let ix (sqlite.find-kind d "index" table)
+        (if (> (. sqlite.table root ix) 0) (let es (sqlite.entries d (. sqlite.table root ix)) (sq.stop (flat (len es) i (sq.line (get es i (arr 0 k (make sqlite.v null))))) "" 0))
+        (if (== (. sqlite.table root t) 0) (sq.stop "" (bytes.cat3 "sqlite: no table or index " table "\n") 1)
+        (if (sqlite.norowid (. sqlite.table sql t)) (sq.stop (sq.dump (sqlite.read d table)) "" 0)
           (let cs (sqlite.cols (. sqlite.table sql t))
-            (sq.chunk (new sq.st s (sqlite.leaves d (. sqlite.table root t)) 0 (sqlite.key t)) (sq.line (arr (len cs) k (make sqlite.v text (get cs k ""))))))))))))
+            (sq.chunk (new sq.st s (sqlite.leaves d (. sqlite.table root t)) 0 (sqlite.key t)) (sq.line (arr (len cs) k (make sqlite.v text (get cs k "")))))))))))))))
+(def sq.dump ((t sqlite.data)) bytes ; a whole table: header and rows
+  (let cs (. sqlite.data cols t) (let rs (. sqlite.data rows t)
+    (bytes.concat (sq.line (arr (len cs) k (make sqlite.v text (get cs k ""))))
+      (flat (len rs) i (sq.line (. sqlite.row vals (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))))))))
 (def sq.main ((x sq.in)) sq.out
   (let a (. sq.in args x)
     (if (or (< (len a) 1) (> (len a) 2)) (sq.stop "" "usage: sqlite FILE [TABLE]\n" 2)

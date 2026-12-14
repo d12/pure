@@ -46,16 +46,41 @@
       (arr (get a LN 0) i (get a (+ n i) 0))))))))
 
 ; one table-leaf cell's payload, with its overflow pages
-(def sqlite.payload ((d sqlite.db) c) bytes ; c: where the cell starts in the file
-  (let s (. sqlite.db s d) (let u (. sqlite.db usable d) (let P (sqlite.var s c) (let h (+ c (+ (sqlite.vlen s c) (sqlite.vlen s (+ c (sqlite.vlen s c)))))
-    (let X (- u 35) (let M (- (/ (* (- u 12) 32) 255) 23) (let K (+ M (% (- P M) (- u 4)))
+(def sqlite.payload ((d sqlite.db) c) bytes ; a table-leaf cell's payload; c: where the cell starts in the file
+  (let s (. sqlite.db s d) (sqlite.spill d (+ c (+ (sqlite.vlen s c) (sqlite.vlen s (+ c (sqlite.vlen s c))))) (sqlite.var s c) (- (. sqlite.db usable d) 35))))
+(def sqlite.ipayload ((d sqlite.db) c) bytes ; an index cell's payload (leaf, or interior after its 4-byte child)
+  (let s (. sqlite.db s d) (sqlite.spill d (+ c (sqlite.vlen s c)) (sqlite.var s c) (- (/ (* (- (. sqlite.db usable d) 12) 64) 255) 23))))
+(def sqlite.spill ((d sqlite.db) h P X) bytes ; P payload bytes from h, the part past the first local ones on overflow pages
+  (let s (. sqlite.db s d) (let u (. sqlite.db usable d)
+    (let M (- (/ (* (- u 12) 32) 255) 23) (let K (+ M (% (- P M) (- u 4)))
       (let loc (if (<= P X) P (if (<= K X) K M))
         (if (or (< P 0) (> P (len s))) ""
         (if (== loc P) (bytes.slice s h (+ h P))
           (let no (/ (+ (- P loc) (- u 5)) (- u 4)) (let ovs (for k 0 no ov (arr (+ no 1) j (if (== j no) (bin.be s (+ h loc) 4) 0)) ; overflow pages in order
                                                             (let nx (get ov no 0) (set (set ov k nx) no (bin.be s (sqlite.at d nx) 4))))
             (bytes P k (if (< k loc) (bget s (+ h k) 0)
-              (let r (- k loc) (let pg (get ovs (/ r (- u 4)) 0) (if (or (< pg 1) (> pg (. sqlite.db pages d))) 0 (bget s (+ (+ (sqlite.at d pg) 4) (% r (- u 4))) 0)))))))))))))))))))
+              (let r (- k loc) (let pg (get ovs (/ r (- u 4)) 0) (if (or (< pg 1) (> pg (. sqlite.db pages d))) 0 (bget s (+ (+ (sqlite.at d pg) 4) (% r (- u 4))) 0))))))))))))))))
+
+;; index b-trees (indexes and WITHOUT ROWID tables) keep records in interior cells too, so a scan is in order over
+; children and cells: a stack of (page, i) frames, i = 2c to descend into cell c's child, 2c + 1 to take cell c, 2n for
+; the right-most child; at most 64 deep, and a bounded number of steps, so a damaged file only ends the walk early
+(def sqlite.walk ((d sqlite.db) root cap) (arr int) ; slots [0, cap): cells' payload positions; cap + 129: how many there are
+  (let s (. sqlite.db s d) (let n (. sqlite.db pages d) (let F cap (let DP (+ cap 128) (let CN (+ cap 129)
+    (while k 0 (+ (len s) 64) a (arr (+ cap 130) j (if (== j F) root (if (== j DP) 1 0))) (> (get a DP 0) 0)
+      (let dp (get a DP 0) (let fp (+ F (* 2 (- dp 1))) (let pg (get a fp 0) (let i (get a (+ fp 1) 0) (let h (sqlite.hdr d pg) (let t (bget s h 0)
+        (let nc (bin.be s (+ h 3) 2) (let base (sqlite.at d pg) (let cn (get a CN 0)
+          (if (or (or (< pg 1) (> pg n)) (and (!= t 2) (!= t 10))) (set a DP (- dp 1))
+          (if (== t 10)
+            (set (set (for c 0 nc a2 a (let o (+ cn c) (if (< o cap) (set a2 o (+ base (bin.be s (+ h (+ 8 (* 2 c))) 2))) a2))) CN (+ cn nc)) DP (- dp 1))
+          (if (>= i (* 2 nc)) (set (set (set a fp (bin.be s (+ h 8) 4)) (+ fp 1) 0) DP dp) ; the right-most child takes this frame's place
+          (let cp (+ base (bin.be s (+ h (+ 12 (* 2 (shr i 1)))) 2))
+            (if (band i 1) (set (set (if (< cn cap) (set a cn (+ cp 4)) a) CN (+ cn 1)) (+ fp 1) (+ i 1))
+            (if (>= dp 64) (set a (+ fp 1) (+ i 1))
+              (set (set (set (set a (+ fp 1) (+ i 1)) (+ fp 2) (bin.be s cp 4)) (+ fp 3) 0) DP (+ dp 1))))))))))))))))))))))))
+(def sqlite.cells ((d sqlite.db) root) (arr int) ; where each record of the index b-tree at root starts, in key order
+  (let n (get (sqlite.walk d root 0) 129 0) (let a (sqlite.walk d root n) (arr (min n (get a (+ n 129) 0)) i (get a i 0)))))
+(def sqlite.entries ((d sqlite.db) root) (arr (arr sqlite.v)) ; the records of an index (indexed columns, then the rowid), or a WITHOUT ROWID table's rows (key columns first), in key order
+  (let cs (sqlite.cells d root) (arr (len cs) i (sqlite.record (sqlite.ipayload d (get cs i 0))))))
 
 (def sqlite.size (t) (if (< t 5) t (if (== t 5) 6 (if (< t 8) 8 (if (< t 12) 0 (shr (- t (if (band t 1) 13 12)) 1)))))) ; bytes of serial type t
 (def sqlite.value ((r bytes) t p) sqlite.v ; serial type t at r[p]
@@ -103,11 +128,10 @@
     (let a (for i 0 (len sc) a (arr (+ n 1) j 0) (let k (get a n 0) (if (bytes.eq (. sqlite.table kind (get sc i (sqlite.notable))) "table") (set (set a k i) n (+ k 1)) a)))
       (arr n i (get a i 0)))))
 (def sqlite.find ((d sqlite.db) (name bytes)) sqlite.table ; the schema entry of a table by name (case-insensitive, as SQL), root 0 if none
-  (let sc (sqlite.schema d) (let k (while i 0 (len sc) k -1 (< k 0) (let t (get sc i (sqlite.notable)) (if (and (bytes.eq (. sqlite.table kind t) "table") (bytes.eq (bytes.to-lower (. sqlite.table name t)) (bytes.to-lower name))) i -1)))
+  (sqlite.find-kind d "table" name))
+(def sqlite.find-kind ((d sqlite.db) (kind bytes) (name bytes)) sqlite.table ; the schema entry of a "table" or "index" by name, root 0 if none
+  (let sc (sqlite.schema d) (let k (while i 0 (len sc) k -1 (< k 0) (let t (get sc i (sqlite.notable)) (if (and (bytes.eq (. sqlite.table kind t) kind) (bytes.eq (bytes.to-lower (. sqlite.table name t)) (bytes.to-lower name))) i -1)))
     (get sc k (sqlite.notable)))))
-
-; column names from CREATE TABLE: the definitions between the outer parentheses, split at commas outside parentheses
-; and quotes; table constraints (PRIMARY KEY (...), UNIQUE, CHECK, FOREIGN KEY, CONSTRAINT) are not columns
 (def sqlite.defs ((sql bytes)) (arr bytes)
   (let n (len sql) (let o (while i 0 n o -1 (< o 0) (if (== (bget sql i 0) 40) i -1))
     (let e (while i 0 n e -1 (< e 0) (let j (- (- n 1) i) (if (== (bget sql j 0) 41) j -1)))
@@ -136,10 +160,28 @@
   (if (< al 0) rs (arr (len rs) i (let r (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))) (let v (. sqlite.row vals r)
     (new sqlite.row (. sqlite.row rowid r) (arr (len v) j (if (== j al) (make sqlite.v int (. sqlite.row rowid r)) (get v j (make sqlite.v null))))))))))
 (def sqlite.key ((t sqlite.table)) (sqlite.alias (bytes.concat (. sqlite.table sql t) " "))) ; the INTEGER PRIMARY KEY column of a table, -1 if none
+;; WITHOUT ROWID tables: rows live in an index b-tree with the PRIMARY KEY columns first (in key order), then the others
+(def sqlite.norowid ((sql bytes)) ; 1 if the CREATE TABLE ends WITHOUT ROWID
+  (let e (while i 0 (len sql) e -1 (< e 0) (let j (- (- (len sql) 1) i) (if (== (bget sql j 0) 41) j -1)))
+    (bytes.contains (bytes.to-upper (bytes.slice sql (max 0 e) (len sql))) "WITHOUT ROWID")))
+(def sqlite.find-col ((cs (arr bytes)) (w bytes)) (let lw (bytes.to-lower w) (while i 0 (len cs) k -1 (< k 0) (if (bytes.eq (bytes.to-lower (get cs i "")) lw) i -1))))
+(def sqlite.pk ((sql bytes)) (arr int) ; the PRIMARY KEY's columns (declared positions) in key order
+  (let cs (sqlite.cols sql) (let ds (sqlite.defs sql) (let m (len cs)
+    (let ci (while i m (len ds) k -1 (< k 0) (if (bytes.contains (bytes.to-upper (get ds i "")) "PRIMARY KEY") i -1))
+      (if (>= ci 0) (let ns (sqlite.defs (get ds ci "")) (arr (len ns) i (sqlite.find-col cs (sqlite.word (get ns i "")))))
+        (let k (while i 0 m k -1 (< k 0) (if (bytes.contains (bytes.to-upper (bytes.concat (get ds i "") " ")) " PRIMARY KEY") i -1))
+          (if (< k 0) (arr 0 i 0) (arr 1 i k)))))))))
+(def sqlite.stored-at ((pk (arr int)) m j) ; where declared column j sits in a WITHOUT ROWID record
+  (let p (while i 0 (len pk) p -1 (< p 0) (if (== (get pk i -1) j) i -1))
+    (if (>= p 0) p (+ (len pk) (for i 0 j c 0 (+ c (== 0 (for q 0 (len pk) f 0 (bor f (== (get pk q -1) i))))))))))
 (def sqlite.read ((d sqlite.db) (name bytes)) sqlite.data ; a table's column names and rows, its INTEGER PRIMARY KEY filled from the rowid
-  (let t (sqlite.find d name)
-    (new sqlite.data (sqlite.cols (. sqlite.table sql t))
-      (sqlite.fill (sqlite.key t) (if (> (. sqlite.table root t) 0) (sqlite.rows d (. sqlite.table root t)) (arr 0 i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))))))
+  (let t (sqlite.find d name) (let sql (. sqlite.table sql t) (let cs (sqlite.cols sql) (let root (. sqlite.table root t)
+    (new sqlite.data cs
+      (if (<= root 0) (arr 0 i (new sqlite.row 0 (arr 0 k (make sqlite.v null))))
+      (if (sqlite.norowid sql)
+        (let pk (sqlite.pk sql) (let m (len cs) (let at (arr m j (sqlite.stored-at pk m j)) (let es (sqlite.entries d root)
+          (arr (len es) i (let v (get es i (arr 0 k (make sqlite.v null))) (new sqlite.row 0 (arr m j (get v (get at j 0) (make sqlite.v null))))))))))
+        (sqlite.fill (sqlite.key t) (sqlite.rows d root))))))))))
 
 ; a database written by SQLite 3.53 (page size 512): pets with an INTEGER PRIMARY KEY, a 700-byte name spilling into
 ; overflow pages, a NULL, reals and blobs; and an empty table e
@@ -169,3 +211,16 @@
 (test sqlite-alias (and (== (sqlite.alias "CREATE TABLE t (a TEXT, b INTEGER PRIMARY KEY )") 1) (== (sqlite.alias "CREATE TABLE t (a INT PRIMARY KEY )") -1)))
 (prove sqlite-vlen-bounded ((s bytes) p) (let n (sqlite.vlen s p) (and (>= n 1) (<= n 9))))
 (prove wrong-sqlite-vlen-one ((s bytes) p) (== (sqlite.vlen s p) 1))
+; a WITHOUT ROWID table kv (v, k TEXT PRIMARY KEY) of 40 rows with 66-byte keys over 512-byte pages (interior cells
+; hold keys too) and an index kv_v on v
+(def sqlite.t-db2 () sqlite.db (sqlite.open (bytes.slice (inflate (bytes.unhex "ed974b6f125114c7ef9d02e54da72da50fdadebea9690c0f9f3bd14e2db116c4316d57a6468c0dbed210c425893bd726c6cfe1a27e04777e04e327f1de53e4b0a8d1fa9f71e5590043667e30f77fce85dffd7b3b47ad867af2f2f8f9614b958425a41437941242bf142225b8cc7160e0588adf97252ebeff92302fe43b213feb87fff5abdab04299b42dcb472f1e373acdf6c376b31db95577caaea32abb9bcebe32efa9eaae7eceb5d71d19cad8b67cdd3a7cf4acd1d4e75abd73ddf2cd1d479fa372ed0dd554aeb3efaa5abd72b75c3f50779c8375b55771b7ab0f5c55afee55364da841f1d67c7e587e924f65567c3d3dfcdbba1de8dab2d97893cf5feefc59e98b86fb57954a1da016342bd46715af22ac19b334ccca23ac71333b7d5601ba47334e43bcca571056286a164cd4cd6c1ecb0be2bbf8a80fc4bfcdffcce295cf5f4238bcea7968d50756bc8870ac2dcd8910a780700c264c18a8314ff3af09f14d7c103579225fc99c37e95f47be568439d7104e9839d05ec0fb53014a3fce1c28fd1873b0f87dcbbf00ed4b23cc8176911473a05d24c91ca8afc79803f5f52873a0beb67dcbbf08edb619e640f336c11c68ded2cc81fa7a9a39505f4f3107eaebc9a88e3be847fe25685f9ae3fb83e66d9639d0bc65f5ad6d7bf1ff94d707ea6bc51ca8afe77fcebf4ebddf01dee40fed4b2bcc81e66d9939d0bc2d31079ab745e6407dbdc61ca8af5707fc2fe595ffc9ae1d3c8f00e88b9274d5023e609a9520d60c2e809a1527d6382e809a152356021740cd8a122b840ba01ffe77defccf2ee204700124ce102e80c4b17001dc0a44bab617fe17ee613cf13ffaddeffd02c0e9c770c1214e14171ce2447021254e181752e20ce3424a9c382ea4bee43f8a0b0e716c5c708833820b297152b8901227890b2971c67021f525ff295c708833890b0e7132b8901267021752e2a4712125ce342ea4511d77d0ebfc152e38c499c705873873b8901267161752e2647121353eeac5ffe5fefc9f7007c0f9afe182439c555c7088b3820b297196712125ce122ea4c459c485f407") 0 8192) 9 7689)))
+(test sqlite-without-rowid (let t (sqlite.read (sqlite.t-db2) "kv") (let rs (. sqlite.data rows t)
+  (and (== (len rs) 40) (and (bytes.eq (get (. sqlite.data cols t) 1 "") "k")
+    (for i 0 40 ok 1 (let v (. sqlite.row vals (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))
+      (and ok (and (== (sqlite.int (get v 0 (make sqlite.v null))) i) (bytes.eq (bytes.slice (sqlite.str (get v 1 (make sqlite.v null))) 0 6) (bytes.concat "key0" (bytes.slice (bytes.concat "0" (bytes.format-int i)) (- (len (bytes.format-int i)) 1) 3))))))))))))
+(test sqlite-index-entries (let d (sqlite.t-db2) (let es (sqlite.entries d (. sqlite.table root (sqlite.find-kind d "index" "kv_v")))
+  (and (== (len es) 40) (for i 0 40 ok 1 (let e (get es i (arr 0 k (make sqlite.v null))) (and ok (and (== (len e) 2) (and (== (sqlite.int (get e 0 (make sqlite.v null))) i) (== (len (sqlite.str (get e 1 (make sqlite.v null)))) 66))))))))))
+(test sqlite-pk-order (and (bytes.eq (sqlite.t-ints (sqlite.pk "CREATE TABLE w (k2 TEXT, a, k1 INT, b, PRIMARY KEY (k1, K2 DESC)) WITHOUT ROWID")) "2,0,")
+  (and (bytes.eq (sqlite.t-ints (arr 4 j (sqlite.stored-at (arr 2 i (if (== i 0) 2 0)) 4 j))) "1,2,0,3,")
+    (and (sqlite.norowid "CREATE TABLE a (x PRIMARY KEY) without rowid") (not (sqlite.norowid "CREATE TABLE a (x DEFAULT 'WITHOUT ROWID')"))))))
+(def sqlite.t-ints ((a (arr int))) bytes (bytes.join (arr (len a) i (bytes.concat (bytes.format-int (get a i 0)) ","))))
