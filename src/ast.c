@@ -192,6 +192,15 @@ static Node *conv(SX *x) {
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); int acc; conv_bind(x->kid[4], 0, &acc); e->v = acc;
         e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; own_loop(e); return e;
     }
+    static int S_chain, S_lets; if (!S_chain) { S_chain = intern("chain", 5); S_lets = intern("lets", 4); }
+    if (h == S_chain || h == S_lets) { /* flat lets: nesting depth was where missing parens hid (docs/design.md).
+        * (lets a e1 b e2 ... body) is (let a e1 (let b e2 ... body)); (chain x e0 e1 ... en) is (let x e0 (let x e1 ... en)):
+        * each step sees the previous value as x (a db threaded through handler calls, a builder) */
+        int c = h == S_chain; if (c ? x->n < 4 : x->n < 4 || (x->n - 2) % 2) die(c ? "(chain x e0 e1 ... en): at least two expressions" : "(lets name value ... body): names and values in pairs, then the body");
+        Node *top = 0, **slot = &top; int save = env_n, nb = c ? x->n - 3 : (x->n - 2) / 2;
+        for (int i = 0; i < nb; i++) { SX *nm = c ? x->kid[1] : x->kid[1 + 2 * i], *ex = c ? x->kid[2 + i] : x->kid[2 + 2 * i];
+            Node *e = mk(K_LET, 2); e->kid[0] = conv(ex); conv_bind(nm, 0, &e->a); *slot = e; slot = &e->kid[1]; }
+        *slot = conv(x->kid[x->n - 1]); env_n = save; return top; }
     static int S_dbfold; if (!S_dbfold) S_dbfold = intern("db-fold", 7);
     if (h == S_dbfold) { /* (db-fold d lo hi k v acc init body): body over the keys in [lo, hi) in order ("" hi: to the end),
         * as a counted loop over ranks, so it is an ordinary for (tests, proofs, ownership) and its reads are one rank interval */
