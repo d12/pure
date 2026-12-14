@@ -18,6 +18,8 @@
 (rec sys.done (code int) (out bytes) (err bytes) (timedout int)) ; as sys.ran, and 1 if the timeout killed it (code 137)
 (rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s)
 (rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)) ; ok = 0: no response (error says why); header names lower-cased
+(rec sys.dial (host bytes) (port int) (send bytes) (timeout int) (max int) (shut int)) ; one TCP exchange: connect, send, (shut: close the sending half), read until close, max bytes (0 = 32 MB) or timeout ms (0 = 10 s)
+(rec sys.dialed (ok int) (data bytes) (error bytes)) ; what arrived; error "" (peer closed), timeout, max, reset, send, connect, resolve, bad host, bad port; ok = 0: no answer
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
 (rec sys.out (out bytes) (err bytes) (code int))
 (def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
