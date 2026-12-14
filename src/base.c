@@ -2,6 +2,7 @@ typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint16_
 
 /* die_jmp: pure serve --reload parses a saved file under it, so a syntax error rejects the reload instead of ending the server */
 static jmp_buf *die_jmp; static char die_msg[512];
+static void (*die_hint)(const char *path); /* after an error in a file: where its indentation says a paren is misplaced (src/fmt.c) */
 /* diagnostics: while files load, rl_path names the file and diag_line the line being read or checked, so every
  * error says where it is (path:line: ...).  src_line counts newlines incrementally: reading moves forward. */
 static const char *rl_base, *rl_end, *rl_ptr, *rl_path; static int rl_line, rl_fixed, diag_line;
@@ -10,7 +11,8 @@ static int src_line(const char *p) { if (rl_fixed) return rl_fixed; if (!rl_base
 static void die(const char *f, ...) { va_list a; va_start(a, f); char pre[300] = "";
     if (rl_path && diag_line > 0) snprintf(pre, sizeof pre, "%s:%d: ", rl_path, diag_line);
     if (die_jmp) { int k = snprintf(die_msg, sizeof die_msg, "%s", pre); vsnprintf(die_msg + k, sizeof die_msg - k, f, a); va_end(a); jmp_buf *j = die_jmp; die_jmp = 0; longjmp(*j, 1); }
-    fputs(pre, stderr); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
+    fputs(pre, stderr); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr);
+    if (die_hint && rl_path && diag_line > 0) { void (*h)(const char *) = die_hint; die_hint = 0; h(rl_path); } exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die("oom"); return p; }
 static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s); if (!p) die("oom"); return p; }
