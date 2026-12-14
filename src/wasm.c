@@ -190,23 +190,26 @@ static void wh_body(int h) {
     }
 }
 
-/* ---- the float primitives that are not one IEEE operation: in Wasm they are their Pure definitions in lib/fm.pure
- * (bit-identical to src/float.c and src/db.c's decimal conversions, checked by that file's tests), loaded into the
- * store the first time a module reaches one; the primitive's call becomes a call of the definition. */
+/* ---- primitives written in Pure for Wasm: the float functions that are not one IEEE operation (lib/fm.pure,
+ * bit-identical to src/float.c and src/db.c's decimal conversions) and compression (lib/zl.pure, the same bytes,
+ * statuses and end offsets as src/deflate.c), each checked by its file's tests; a file is loaded into the store the
+ * first time a module reaches one of its primitives, and the primitive's call becomes a call of the definition. */
 static const char *w_fm_name(int p) {
     switch (p) { case DB_FSIN: return "fm.sin"; case DB_FCOS: return "fm.cos"; case DB_FTAN: return "fm.tan"; case DB_FATAN: return "fm.atan";
     case DB_FEXP: return "fm.exp"; case DB_FLOG: return "fm.log"; case DB_FATAN2: return "fm.atan2"; case DB_FPOW: return "fm.pow";
-    case DB_FTOS: return "fm.fmt"; case DB_STOF: return "fm.parse"; }
+    case DB_FTOS: return "fm.fmt"; case DB_STOF: return "fm.parse";
+    case DB_INFL: return "zl.inflate"; case DB_DEFL: return "zl.deflate"; case DB_CRC32: return "zl.crc32"; }
     return NULL;
 }
+static int w_fm_file(int p) { return p == DB_INFL || p == DB_DEFL || p == DB_CRC32; } /* 0: fm.pure, 1: zl.pure */
 static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, strlen(n)) : -1; }
 static int w_need_fm;
-static void w_load_fm(void) { /* lib/fm.pure beside the binary's build/ directory, or under $PURE_LIB */
-    char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
-    if (lib) snprintf(path, sizeof path, "%s/fm.pure", lib);
-    else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/fm.pure (set PURE_LIB)"); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
-        snprintf(path, sizeof path, "%s/../lib/fm.pure", exe); }
-    if (access(path, R_OK)) die("wasm: float functions need %s (set PURE_LIB to the directory holding fm.pure)", path);
+static void w_load_fm(int f) { /* lib/fm.pure or lib/zl.pure beside the binary's build/ directory, or under $PURE_LIB */
+    const char *nm = f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
+    if (lib) snprintf(path, sizeof path, "%s/%s", lib, nm);
+    else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/%s (set PURE_LIB)", nm); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
+        snprintf(path, sizeof path, "%s/../lib/%s", exe, nm); }
+    if (access(path, R_OK)) die("wasm: these primitives need %s (set PURE_LIB to the directory holding %s)", path, nm);
     size_t n; char *src = read_file(path, &n); load_text(src, n);
 }
 
@@ -440,7 +443,7 @@ static void wsec(Buf *m, int id, Buf *s) { wbyte(m, id); wuleb(m, s->n); bput(m,
 static void wname(Buf *b, const char *s) { wuleb(b, strlen(s)); bput(b, s, strlen(s)); }
 static int w_closure(int s, int *order, int n, u8 *seen) {
     if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
-    if (d && d->native && w_fm_name(d->native - 1)) { int f = w_fm_sym(d->native - 1); if (!defs[f]) { w_need_fm = 1; return n; } return w_closure(f, order, n, seen); }
+    if (d && d->native && w_fm_name(d->native - 1)) { int f = w_fm_sym(d->native - 1); if (!defs[f]) { w_need_fm |= 1 << w_fm_file(d->native - 1); return n; } return w_closure(f, order, n, seen); }
     if (!d || d->kind == D_REC || d->native || d->fix) return n;
     if (d->kind != D_FN && d->kind != D_TEST) die("%s: not a function", sym_name[s]);
     for (int i = 0; i < d->ncallees; i++) n = w_closure(d->callees[i], order, n, seen);
@@ -451,11 +454,11 @@ typedef struct { int nfn, code, data; } WStat;
 static int *w_fsz, *w_fsym, w_nfsz; /* --sizes: each function's code bytes, and its definition (-1: a helper or a copy) */
 static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
-    for (int pass = 0; pass < 2; pass++) { /* again after loading lib/fm.pure, when the first pass reached a primitive defined there */
+    for (int pass = 0; pass < 3; pass++) { /* again after loading lib/fm.pure or lib/zl.pure, when a pass reached a primitive defined there */
         n = 0; memset(seen, 0, MAXSYM); w_need_fm = 0;
         for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
         if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
-        if (!w_need_fm) break; w_load_fm();
+        if (!w_need_fm) break; for (int f = 0; f < 2; f++) if (w_need_fm >> f & 1) w_load_fm(f);
     }
     w_ntypes = 0; if (step) { w_collect(T_BYTES); w_collect(w_step_ty); }
     int nx = step ? w_ntypes + 2 : 0; w_copy0 = WH_N + n; /* copies, then pure_step and pure_in */

@@ -17,6 +17,10 @@ Both directions are total:
 
 The prover sees the three primitives as uninterpreted functions of their arguments. A proof about a program that compresses therefore holds for any compressor. It does not prove that inflate inverts deflate. The tests and the cross-checks below establish that.
 
+## In WebAssembly
+
+`lib/zl.pure` holds the same three primitives written in Pure: `zl.deflate`, `zl.inflate` and `zl.crc32`. Each follows `src/deflate.c` step by step, so the output is the same bytes. For `inflate` it also gives the same status and end offset on every input, including corrupt and truncated ones. `pure wasm` compiles a call to a primitive as a call to its definition there, and loads the file when a module reaches one (`docs/frontend-wasm.md`). The deflate side computes the hash chains up front. Positions are inserted in order, so the C's 32 KiB ring `prev[c & 32767]` equals a full `prev[c]` everywhere the search reads it. The file uses only primitives, and its tests compare it with the C natively.
+
 ## lib/zip.pure
 
 Every reader returns `zip.got`: `(ok (data bytes) (end int))`, `(corrupt)`, `(too-big)`, `(truncated)` or `(bad-check)`. `end` is where the input stopped being read, so a caller can find what follows a stream.

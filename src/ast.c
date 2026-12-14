@@ -133,9 +133,11 @@ static int own_rspine(Node *e, int fix) {
     default: return 0;
     }
 }
-static int own_find(Node *e) { /* in a record spine, a set whose base is (. R f acc): picks R and f */
+static int own_find(Node *e) { /* in a record spine, a set or an owning inner loop whose base is (. R f acc): picks R and f */
     if (!e) return 0;
-    if (e->k == K_CALL && e->n == 3 && (e->a == S_set || e->a == S_bset)) { Node *x = e->kid[0]; while (x->k == K_CALL && x->n == 3 && (x->a == S_set || x->a == S_bset)) x = x->kid[0];
+    int lp = e->k == K_FOR && e->kid[2]->k == K_CALL && e->kid[2]->n == 1 && (e->kid[2]->a == intern("copy arr", 8) || e->kid[2]->a == intern("copy bytes", 10));
+    if (lp || (e->k == K_CALL && e->n == 3 && (e->a == S_set || e->a == S_bset))) { Node *x = lp ? e->kid[2]->kid[0] : e->kid[0];
+        while (x->k == K_CALL && x->n == 3 && (x->a == S_set || x->a == S_bset)) x = x->kid[0];
         if (x->k == K_FIELD && !x->op && own_isacc(x->kid[0])) { own_R = x->a; own_f = (int)x->v; return 1; } }
     for (int i = 0; i < e->n; i++) if (own_find(e->kid[i])) return 1; return 0;
 }
