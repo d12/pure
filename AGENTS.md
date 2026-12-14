@@ -96,6 +96,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/deploy.md` | Running in production: stopping, takeover deploys, supervision, limits, health and metrics, the chaos and soak results, a first-node checklist and what still needs real accounts. |
 | `docs/tooling.md` | Developer tooling: `pure fmt`, the misplaced-paren hint, the language server, the debugger. |
 | `docs/logging.md` | Logging: the `(log bytes)` field of any result the host reads, `--log FILE`, `--log-rate N`, the framework's access line (`http.access-line`), `examples/logging.pure`. |
+| `docs/testing-vs-rails.md` | Tests and proofs against Rails' testing (Crux's spec suite as the reference): how each Rails technique maps, how the database takes part, test, edit-loop and proof times on the Crux port and the feed app, ranked gaps. |
 | `docs/modules.md` | Modules: `(module P)` as a file's first form makes `.x` mean `P.x` there and keeps every definition in `P`; a text rewrite before parsing (`mod_rewrite` in `src/store.c`), so hashes and selection are unchanged. |
 | `docs/float.md` | The float type: literals, primitives, determinism across machines (no libm, no fma contraction), accuracy measured against glibc, proofs. |
 | `docs/db-server.md` | The database as a network server: primary, replicas, application servers on local copies, commits validated by read logs, read rules, wire protocol, measurements. |
