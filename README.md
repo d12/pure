@@ -8,7 +8,7 @@ Pure is a programming language, toolchain and web framework designed for agents 
 4. **Speed.** Ruby is the upper bound to stay under. The target is C.
 5. **Size.** The binary, the deploy and each running process are small.
 
-Two usual goals are dropped on purpose. The syntax is an interchange format, not something tuned for human reading: s-expressions, plus a little sugar (`cond`, `str`, `arr-of`, `(. field e)`) that is pure spelling for core forms, so it costs nothing else. And Pure targets only the machines it runs on: AArch64 Linux in production (AWS Graviton4), Apple M2 for development, and x86-64 Linux for the agent sandbox.
+Two usual goals are dropped on purpose. The syntax is an interchange format for agents, not something tuned for human reading or writing, so there is no sugar: one spelling per construct. And Pure targets only the machines it runs on: AArch64 Linux in production (AWS Graviton4), Apple M2 for development, and x86-64 Linux for the agent sandbox.
 
 This README describes what exists today. [`docs/design.md`](docs/design.md) is the full reference. [`docs/PROMPTS.md`](docs/PROMPTS.md) holds the brief, verbatim. [`AGENTS.md`](AGENTS.md) explains how to work in this repository.
 
@@ -29,8 +29,6 @@ This README describes what exists today. [`docs/design.md`](docs/design.md) is t
 - [Repository map](#repository-map)
 
 ## Quick start
-
-New to Pure? [`docs/tutorial.md`](docs/tutorial.md) walks from a first function to a proof and a command-line program.
 
 You need a C compiler and cmake. The first `make` fetches AWS-LC, a pinned and hash-checked crypto library, and builds it, which takes about 35 s. `z3` is optional: Pure has its own solver, and Z3 is only a fallback (`pip install z3-solver`).
 
@@ -64,10 +62,10 @@ A program is a set of definitions. Each is an s-expression, and each is stored a
 (def clamp (x lo hi) (max lo (min x hi)))                 ; params default to int
 (def penalty (attempts) (clamp (* (- attempts 1) 10) 0 50))
 (def sum-to (n) (for i 0 n acc 0 (+ acc i)))              ; loops always have explicit bounds
-(def grade (score) bytes (cond (>= score 90) "A" (>= score 80) "B" "C"))
+(def grade (score) bytes (if (>= score 90) "A" (if (>= score 80) "B" "C")))
 
 (rec item (name bytes) (qty int) (cents int))             ; a record type
-(def line-total ((it item)) (* (. qty it) (. cents it)))  ; typed params; (. field e) reads a field
+(def line-total ((it item)) (* (. item qty it) (. item cents it)))  ; typed params; (. R field e) reads a field
 
 (test penalty-cap (== (penalty 9) 50))                    ; passes if the expression is nonzero
 (prove penalty-bounded (a)                                ; holds for EVERY 64-bit a

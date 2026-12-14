@@ -33,7 +33,7 @@ static Def *tc_d; /* the definition being checked */
 static void tc_unann(Node *k, int want) {
     if (!terr || !k || k->k != K_LOC || !tc_d || k->a >= tc_d->np || !(tc_d->unann >> k->a & 1) || want == T_INT) return;
     char t[128]; if (want >= 0) ty_str(t, sizeof t, want); else snprintf(t, sizeof t, "bytes");
-    char b[512]; snprintf(b, sizeof b, "%s (%s is a parameter written without a type, so it is an int: write (%s %s))", terr, sym_name[tc_d->psym[k->a]], sym_name[tc_d->psym[k->a]], t);
+    char b[512]; snprintf(b, sizeof b, "%s (parameter %d of %s is written without a type, so it is an int: write it as (name %s))", terr, k->a + 1, sym_name[tc_d->sym], t);
     snprintf(terr_buf, sizeof terr_buf, "%s", b); terr = terr_buf; }
 static int tc_line; /* the innermost expression whose check failed: its line goes with the error */
 static int tc_go(Node *e);
@@ -78,7 +78,7 @@ static int tc_go(Node *e) {
             t = at; break; }
         for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != c->pty[i]) { char x[128], y[128]; ty_str(x, sizeof x, c->pty[i]); ty_str(y, sizeof y, a);
             static int Sfl; if (!Sfl) Sfl = intern("flat link", 9);
-            if (c->sym == Sfl) snprintf(terr_buf, sizeof terr_buf, "a piece of (str ...) or (flat ...) must be bytes, got %s%s", y, a == T_INT ? " (write an int as text with bytes.format-int, lib/bytes.pure)" : "");
+            if (c->sym == Sfl) snprintf(terr_buf, sizeof terr_buf, "a piece of (flat ...) must be bytes, got %s%s", y, a == T_INT ? " (write an int as text with bytes.format-int, lib/bytes.pure)" : "");
             else snprintf(terr_buf, sizeof terr_buf, "argument %d of %s: expected %s, got %s", i + 1, sym_name[c->sym], x, y); terr = terr_buf; tc_unann(e->kid[i], c->pty[i]); return -1; } }
         t = c->rty; break; }
     case K_LEN: if (SUB(0) < 0) return -1; if (tkind[a] == 0 || tkind[a] == 4) { terr = "len takes an array or bytes"; tc_unann(e->kid[0], -1); return -1; } t = T_INT; break;
