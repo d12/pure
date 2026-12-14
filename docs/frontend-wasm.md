@@ -4,6 +4,15 @@ Nat asked (December 2026): with a front end written in Pure and compiled to WebA
 
 This document answers with measurements where they could be taken, and with estimates (marked as such) where they could not. The prototype is `examples/ui.pure`: a small todo front end written in the Elm architecture. Its tests and proofs pass today on the native back ends. The Wasm back end does not exist yet.
 
+## Status (December 2026)
+
+Nat approved building it. Stage 1 has landed: `src/wasm.c` is a third back end. `pure wasm FILES -o OUT.wasm FN...` writes one module with no imports. It uses the native block layout and ARM64 arithmetic, with division guarded where Wasm would trap. `pure wasm-check FILES` (and `make wasm-check`) runs every test natively and in Wasm under node and compares the results word for word.
+
+- **Differential run:** over every `examples/`, `lib/` and `framework/` file (83 files), 4,482 tests ran. 3,863 agree, 0 differ, and 619 trap in Wasm. Every trap is a test that reaches a primitive with no Wasm version: the database (`db-*`), blobs, `blake3`, and keyed crypto (`mac`, `sign`, `encrypt`). The keyed primitives are server-only by design, since their keys never leave the runtime. The array primitives the language needs are in the module as hand-written Wasm: `set`/`bset` (copying and in place), `flat`, `bytes-same`, and `order-ints`/`order-bytes` (a stable merge sort).
+- **Size, measured:** the todo app's module (`todo.update`, `todo.view`, `todo.decode`, `todo.init` and everything they reach) is 9,678 bytes, **3,938 bytes gzipped**. That beats the estimate below (6.9 KB of x86-64 code gzipped): Wasm is denser than Pure's x86-64 output.
+
+Stages 2 to 5 (framework and shim, server rendering, browser hot reload, Crux screens) follow this document's plan.
+
 ## The short answer
 
 - **Yes, front-end behaviour becomes testable like the rest of Pure.** "Type ' milk ', press Add → the list shows `milk`, the field is cleared, the Add button is disabled and exactly one POST goes out with body `milk`" is an ordinary `(test ...)` in `examples/ui.pure`. It needs no browser, no DOM and no mock, and it runs in microseconds. Test selection works unchanged. In `pure session`, an edit to the event decoder reran 1 of 71 tests and an edit to the view's attribute helper reran 4 of 71, and the full rerun agreed both times. Claims about *every* event in *every* state prove in milliseconds. One example is "at most one save is in flight", which by induction holds for every sequence of presses.

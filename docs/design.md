@@ -319,6 +319,10 @@ The same checks covered versioning, splitting and copies, with a new fuzzer mode
 
 Inlining, loop facts, constant division and range tests were checked the same way against the previous generator: 6,000 random programs on x86-64 and 1,400 under qemu-aarch64, with the fuzzer extended by counted loops over blocks (unchecked reads, counter products) and range tests, plus every `>=`/`>` × `<=`/`<` range over 13 edge constants on 16 inputs on both targets. The only disagreements were programs that exhaust memory or time out under both.
 
+### WebAssembly (`pure wasm`, `src/wasm.c`)
+
+A third back end for browser front ends (`docs/frontend-wasm.md`). It emits a stack-machine body straight from the AST, with no register allocation and no inlining, so a definition's code reads only its own body. Calls are direct function indices, and hot reload will move them behind a funcref table. Values and blocks are laid out as natively, in linear memory, with addresses wrapped to i32 at each access. String literals sit in the data segment, and the arena is the rest of memory, grown a page at a time and trapping past 4 GB. Division and remainder are guarded because Wasm traps where ARM64 defines a result. Primitives with C code natively are hand-written Wasm helpers where a front end needs them (array updates, `flat`, `bytes-same`, the sort permutations). The others (database, blobs, keyed crypto) make the module trap if reached. `pure wasm-check` is the differential check against the native code: 4,482 tests over all examples, libraries and framework files, 0 differences (sandbox, node 22).
+
 ## Measured so far
 
 From the native prototype, on this session's Xeon VM unless noted:
