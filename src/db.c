@@ -60,11 +60,18 @@ static int kcmp(i64 a, i64 b) {
     i64 la = *(i64 *)a, lb = *(i64 *)b; int c = memcmp((u8 *)a + 8, (u8 *)b + 8, la < lb ? la : lb);
     return c ? c : (la > lb) - (la < lb);
 }
+/* db_epoch: a loop that owns its db accumulator (src/ast.c own_loop) starts a new epoch ("copy db" on entry), and
+ * its in-place puts and deletes (db_inpl) tag the arena nodes they allocate with it.  A tagged node was made by this
+ * loop's own updates since entry, so the accumulator's current root is its only owner and it may change in place;
+ * any other node (the start value's, an earlier loop's, a kept or file node) is copied as usual.  Ordinary db-put
+ * and db-del never change a node in place, so a loop's result stays a persistent value once the loop ends. */
+static u32 db_epoch = 1; static int db_inpl, db_spent; /* db_spent: the epochs wrapped, so a tag may be stale: no more in-place updates in this process */
+#define DN_TAG (db_inpl ? db_epoch : 0)
 /* a node from entries whose keys may live anywhere; the keys are copied in */
 static u64 slice(const u8 *d, i64 l, i64 cp) { u64 v = 0; if (cp + 8 <= l) { memcpy(&v, d + cp, 8); return __builtin_bswap64(v); } for (int j = 0; j < 8; j++) v = v << 8 | (cp + j < l ? d[cp + j] : 0); return v; }
 static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the children (they may be cold) */
     size_t sz = sizeof(DN) + 24 * n; for (int i = 0; i < n; i++) sz += 16 + ((*(i64 *)e[2 * i] + 7) & ~7);
-    DN *x = db_alloc(sz); x->rc = 0; x->leaf = leaf; x->pad = 0; x->n = n; x->size = sz; x->pad2 = 0;
+    DN *x = db_alloc(sz); x->rc = DN_TAG; x->leaf = leaf; x->pad = 0; x->n = n; x->size = sz; x->pad2 = 0;
     i64 f = n ? e[0] : 0, g = n ? e[2 * n - 2] : 0, lf = n ? *(i64 *)f : 0, lg = n ? *(i64 *)g : 0, cp = 0;
     while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
     x->cp = cp; size_t off = sizeof(DN) + 24 * n;
@@ -149,9 +156,9 @@ static int db_added; /* did the last ins add a key (or replace a value)? */
 /* db_mut_lo: while one owner rebuilds a tree alone (recovery replay), nodes it allocated in the arena above this
  * mark are reachable only from its current root, so ins() may change them in place instead of copying the path */
 static u64 db_mut_lo;
-static int dn_mine(DN *x) { return db_mut_lo && (u64)x >= db_mut_lo && (u64)x < arena_ctl[0]; }
+static int dn_mine(DN *x) { return db_inpl ? !db_spent && db_young(x) && x->rc == db_epoch && (u64)x < arena_ctl[0] : db_mut_lo && (u64)x >= db_mut_lo && (u64)x < arena_ctl[0]; }
 /* a byte copy of x elsewhere: its self-relative children and values move by the distance it moved */
-static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = 0; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
+static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = DN_TAG; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     i64 s[2 * (DB_B + 1)]; int n = x->n;
     /* x->pad: a node packed for the file (src/dbstore.c, no zero word before its keys).  Its bytes are never
@@ -167,7 +174,7 @@ static DN *ins(DN *x, i64 k, i64 v, DN **split) {
         if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
         if (i > 0 && i < n && n < DB_B) { /* strictly inside, no split: the first and last keys, so the shared prefix and every slice, stay */
             i64 l = *(i64 *)k; size_t ka = x->size - sizeof(DN) - 24 * n, sz = x->size + 24 + 16 + ((l + 7) & ~7); DN *y = db_alloc(sz);
-            memcpy(y, x, sizeof(DN)); y->rc = 0; y->n = n + 1; y->size = sz; y->cnt = n + 1;
+            memcpy(y, x, sizeof(DN)); y->rc = DN_TAG; y->n = n + 1; y->size = sz; y->cnt = n + 1;
             memcpy((u8 *)y + sizeof(DN) + 24 * (n + 1), (u8 *)x + sizeof(DN) + 24 * n, ka);
             for (int j = 0, o = 0; j <= n; j++) { if (j == i) { o = 1; continue; } int q = j - o;
                 y->e[3 * j] = x->e[3 * q]; y->e[3 * j + 1] = x->e[3 * q + 1] + 24; dv_set(y, j, DV(x, q)); }
@@ -196,6 +203,7 @@ static DN *del(DN *x, i64 k) {
         entries(x, s); memmove(s + 2 * i, s + 2 * i + 2, 16 * (n - i - 1)); return dn_new(1, n - 1, s, n - 1);
     }
     int i = child_ix(x, k); DN *c0 = (DN *)DV(x, i), *c = del(c0, k); if (c == c0) return x;
+    if (c->n >= DB_B / 2 && !x->pad && !kcmp(DK(c, 0), DK(x, i))) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, (i64)c); y->cnt = x->cnt - 1; return y; } /* the separator stayed */
     entries(x, s);
     if (c->n >= DB_B / 2) { s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c; return dn_new(0, n, s, x->cnt - 1); }
     /* underfull: pool its entries with a sibling's and re-split, or merge when they fit in one node */
@@ -297,12 +305,18 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
 static i64 dbt_put(i64 d, i64 k, i64 v) { DB_MARK(DB_PUT); return db_put(d, k, v); }
 static i64 dbt_del(i64 d, i64 k) { DB_MARK(DB_DEL); return db_del(d, k); }
+static i64 dbi_put(i64 d, i64 k, i64 v) { db_inpl = 1; i64 r = db_put(d, k, v); db_inpl = 0; return r; }
+static i64 dbi_del(i64 d, i64 k) { db_inpl = 1; i64 r = db_del(d, k); db_inpl = 0; return r; }
+static i64 dbi_copy(i64 d) { if (++db_epoch == 0xFFFFFFFFu) { db_epoch = 1; db_spent = 1; } return d; }
+static i64 dbit_put(i64 d, i64 k, i64 v) { DB_MARK(DB_PUTI); return dbi_put(d, k, v); }
+static i64 dbit_del(i64 d, i64 k) { DB_MARK(DB_DELI); return dbi_del(d, k); }
+static i64 dbit_copy(i64 d) { DB_MARK(DB_DCOPY); return dbi_copy(d); }
 static i64 dbt_get(i64 d, i64 k, i64 x) { DB_MARK(DB_GET); db_read(k, k); return db_get(d, k, x); }
 static i64 dbt_has(i64 d, i64 k) { DB_MARK(DB_HAS); db_read(k, k); return db_has(d, k); }
 /* seek observes that no key lies in [k, result) and that result is one */
@@ -730,6 +744,9 @@ static void db_init(void) {
         [DB_BSETI] = { "bset in place", bseti_prim, bsetit_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_ACOPY] = { "copy arr", acopy_prim, acopyt_prim, 1, { T_INT }, T_INT },
         [DB_BCOPY] = { "copy bytes", bcopy_prim, bcopyt_prim, 1, { T_BYTES }, T_BYTES },
+        [DB_PUTI] = { "db-put in place", dbi_put, dbit_put, 3, { T_DB, T_BYTES, T_BYTES }, T_DB },
+        [DB_DELI] = { "db-del in place", dbi_del, dbit_del, 2, { T_DB, T_BYTES }, T_DB },
+        [DB_DCOPY] = { "copy db", dbi_copy, dbit_copy, 1, { T_DB }, T_DB },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
@@ -740,7 +757,7 @@ static void db_init(void) {
     }
 }
 static void db_serve_logged(void) { /* pure serve: production code logs what each handler reads and writes */
-    void *w[DB_NPRIM] = { [DB_EMPTY] = dbl_empty, [DB_PUT] = dbl_put, [DB_DEL] = dbl_del, [DB_GET] = dbl_get, [DB_HAS] = dbl_has, [DB_SEEK] = dbl_seek, [DB_COUNT] = dbl_count,
+    void *w[DB_NPRIM] = { [DB_EMPTY] = dbl_empty, [DB_PUT] = dbl_put, [DB_DEL] = dbl_del, [DB_PUTI] = dbl_put, [DB_DELI] = dbl_del, [DB_GET] = dbl_get, [DB_HAS] = dbl_has, [DB_SEEK] = dbl_seek, [DB_COUNT] = dbl_count,
                           [DB_NEXT] = dbl_next, [DB_PREV] = dbl_prev, [DB_RANK] = dbl_rank, [DB_NTH] = dbl_nth };
     for (int p = 0; p < DB_NPRIM; p++) if (w[p]) slots[0][db_sym[p]] = (u64)w[p];
 }
@@ -832,8 +849,8 @@ static int db_smt_call(Buf *b, Node *e) {
 #define K(i) do { if (!smt(b, e->kid[i])) return 0; } while (0)
     switch (p) {
     case DB_EMPTY: db_smt_dflt(b); return 1;
-    case DB_PUT: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " (dbsome ", 9); K(2); bput(b, "))", 2); return 1;
-    case DB_DEL: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " dbnone)", 8); return 1;
+    case DB_PUT: case DB_PUTI: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " (dbsome ", 9); K(2); bput(b, "))", 2); return 1;
+    case DB_DEL: case DB_DELI: bput(b, "(store ", 7); K(0); bput(b, " ", 1); K(1); bput(b, " dbnone)", 8); return 1;
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
@@ -859,7 +876,7 @@ static int db_smt_call(Buf *b, Node *e) {
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
     case DB_ORDI: case DB_ORDB: case DB_INFL: case DB_DEFL: case DB_CRC32: return smt_ufcall(b, defs[e->a], e);
-    case DB_ACOPY: case DB_BCOPY: K(0); return 1;
+    case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: K(0); return 1;
     case DB_FBITS: case DB_BITSF: K(0); return 1;
     default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */
     case DB_SET: case DB_BSET: case DB_SETI: case DB_BSETI: { int T = e->kid[0]->ty, by = p == DB_BSET || p == DB_BSETI;
