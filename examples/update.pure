@@ -24,6 +24,13 @@
   (for i 0 (len ws) m d (let w (get ws i "") (if (db-has m w) (db-del m w) (db-put m w (bytes.format-int i))))))
 (def upd.grid (n) db ; the inner loop takes the outer one's db over
   (for i 0 n m (db-empty) (for j 0 n t m (db-put t (bytes.concat (bytes.format-int (+ 1000 i)) (bytes.format-int (+ 1000 j))) "x"))))
+(def upd.key (i) bytes ; keys of mixed lengths and prefixes, so leaves grow at both ends and change their shared prefix
+  (let r (% (* i 2654435761) 1000003) (if (== (% r 3) 0) (bytes.format-int r) (if (== (% r 3) 1) (bytes.concat "k/" (bytes.format-int (% r 5000))) (bytes.concat "k/long/key/" (bytes.format-int r))))))
+(def upd.put ((m db) (k bytes) (v bytes)) db (db-put m k v)) ; a call: the loop below does not own its db
+(def upd.mix-owned (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (db-put m k (bytes.format-int i))))))
+(def upd.mix-copied (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (upd.put m k (bytes.format-int i))))))
+(def upd.same ((a db) (b db)) int
+  (and (== (db-count a) (db-count b)) (for i 0 (db-count a) ok 1 (let k (db-nth a i "") (and ok (and (bytes-same k (db-nth b i "")) (bytes-same (db-get a k "?") (db-get b k "!"))))))))
 (def upd.words (n) (arr bytes) (arr n i (bytes.format-int (% (* i 7919) 1009))))
 (def upd.primes-20m () int (upd.count-primes 20000000))
 (def upd.sort-20k () int (let a (upd.insertion-sort (arr 20000 i (% (* i 7919) 20011))) (get a 19999 0)))
@@ -42,6 +49,8 @@
 (test upd-db-result-shared (let d (upd.index (db-empty) (upd.words 1009)) (let e (db-put d "zz" "") (let f (db-del d "0")
   (and (== (db-count e) 1010) (and (== (db-count d) 1009) (and (== (db-count f) 1008) (db-has d "0"))))))))
 (test upd-db-grid (let g (upd.grid 60) (and (== (db-count g) 3600) (bytes-same (db-nth g 61 "") "10011001"))))
+(test upd-db-mixed-matches-copies (upd.same (upd.mix-owned 20000) (upd.mix-copied 20000)))
+(test upd-db-mixed-twice (let a (upd.mix-owned 3000) (let b (for i 0 3000 m a (db-put m (upd.key (+ i 5000)) "x")) (and (upd.same a (upd.mix-copied 3000)) (> (db-count b) (db-count a))))))
 (prove upd-db-index-put ((d db) (w bytes)) (if (db-has d w) 1 (db-has (upd.index d (arr 1 i w)) w)))
 (prove set-len ((xs (arr int)) i v) (== (len (set xs i v)) (len xs)))
 (prove set-reads-back ((xs (arr int)) i v) (if (and (>= i 0) (< i (len xs))) (== (get (set xs i v) i 0) v) 1))
