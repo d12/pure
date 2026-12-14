@@ -1,0 +1,106 @@
+; load: lib/bytes.pure lib/text.pure lib/codec.pure lib/password.pure lib/totp.pure framework/auth.pure
+; Two-factor sign-in (docs/passwords.md): authenticator-app codes (lib/totp.pure) and one-time recovery codes, as
+; Rails apps add with devise-two-factor or rotp.  Over framework/auth.pure's tokens and lockout.
+;
+; Keys:  ~tf/ be64 uid  -> be64 last step ++ (encrypt "totp" ("totp " ++ be64 uid) secret)
+;        ~rc/ be64 uid ++ blake3("mfa.recovery " ++ code) -> ""        one per unused recovery code
+; The secret is sealed with a runtime-held key (pure serve --key totp=FILE), bound to its account by the context,
+; so a database copy alone yields no codes.  The last step is -2 while enrolment waits for the first code, so a
+; secret the user never saw working is never required; then it is the step last used, and a code is accepted
+; once.  Recovery codes are 40 random bits each, stored only as hashes (BLAKE3: the codes are random, not
+; chosen, so a fast hash is enough, as GitHub stores them), and each works once.
+;
+; Flow: after the password (auth.sign-in answers ok) an account with (mfa.on d uid) gets no session yet but a
+; pending token, (mfa.pending-token uid stored-hash now), five minutes, signed, tied to the password hash; the
+; code form posts it back with the code, and (mfa.check-pending ...) then (mfa.check ...) decide.  Wrong codes
+; count toward a lock under "2fa " ++ uid (auth.policy), so 10^6 codes cannot be tried.
+
+(def mfa.key () bytes "totp")
+(def mfa.tkey (uid) bytes (bytes.concat "~tf/" (auth.be64 uid)))
+(def mfa.ctx (uid) bytes (bytes.concat "totp " (auth.be64 uid)))
+(def mfa.pending () -2)
+(def mfa.last ((d db) uid) (auth.at64 (db-get d (mfa.tkey uid) "") 0))
+(def mfa.on ((d db) uid) (and (db-has d (mfa.tkey uid)) (!= (mfa.last d uid) (mfa.pending))))
+(def mfa.secret ((d db) uid) bytes ; "" when there is none or it does not open
+  (let v (db-get d (mfa.tkey uid) "")
+    (if (< (len v) 9) "" (let p (decrypt (mfa.key) (mfa.ctx uid) (bytes.slice v 8 (len v))) (if (== (len p) 0) "" (bytes.slice p 1 (len p)))))))
+(def mfa.at-step ((d db) uid step) db ; record the step used, keeping the sealed secret
+  (let v (db-get d (mfa.tkey uid) "") (db-put d (mfa.tkey uid) (bytes.concat (auth.be64 step) (bytes.slice v 8 (len v))))))
+
+; ---- enrolment: begin shows the secret (as (totp.uri issuer account secret), a QR code); confirm turns it on
+(rec mfa.enrol (db db) (secret bytes))
+(def mfa.begin ((d db) uid (entropy bytes)) mfa.enrol ; refused ("" secret, d unchanged) while two-factor is on
+  (if (mfa.on d uid) (new mfa.enrol d "")
+    (let s (totp.secret entropy) (new mfa.enrol (db-put d (mfa.tkey uid) (bytes.concat (auth.be64 (mfa.pending)) (encrypt (mfa.key) (mfa.ctx uid) s))) s))))
+(sum mfa.confirmed (ok (db db)) (wrong))
+(def mfa.confirm ((d db) uid (code bytes) now) mfa.confirmed
+  (if (or (not (db-has d (mfa.tkey uid))) (mfa.on d uid)) (make mfa.confirmed wrong)
+    (let m (totp.match (mfa.secret d uid) code now -1) (if (< m 0) (make mfa.confirmed wrong) (make mfa.confirmed ok (mfa.at-step d uid m))))))
+
+; ---- recovery codes: XXXX-XXXX, base32
+(def mfa.count () 10)
+(def mfa.code ((entropy bytes) i) bytes
+  (let c (codec.b32 (bytes.slice (blake3 (bytes.cat3 "mfa.recovery-code " entropy (auth.be64 i))) 0 5)) (bytes.cat3 (bytes.slice c 0 4) "-" (bytes.slice c 4 8))))
+(def mfa.norm ((s bytes)) bytes (text.replace (text.replace (bytes.to-upper s) "-" "") " " ""))
+(def mfa.rprefix (uid) bytes (bytes.concat "~rc/" (auth.be64 uid)))
+(def mfa.rkey (uid (code bytes)) bytes (bytes.concat (mfa.rprefix uid) (blake3 (bytes.concat "mfa.recovery " (mfa.norm code)))))
+(def mfa.rnext ((d db) uid) bytes (let k (db-next d (mfa.rprefix uid) "") (if (bytes.starts-with k (mfa.rprefix uid)) k "")))
+(def mfa.recovery-clear ((d db) uid) db (for i 0 64 e d (let k (mfa.rnext e uid) (if (== (len k) 0) e (db-del e k)))))
+(def mfa.recovery-left ((d db) uid) (- (db-rank d (bytes.concat (mfa.rprefix uid) "\xff")) (db-rank d (mfa.rprefix uid))))
+(rec mfa.codes (db db) (codes (arr bytes)))
+(def mfa.recovery-new ((d db) uid (entropy bytes)) mfa.codes ; ten fresh codes to show once; the old ones stop working
+  (let cs (arr (mfa.count) i (mfa.code entropy i))
+    (new mfa.codes (for i 0 (mfa.count) e (mfa.recovery-clear d uid) (db-put e (mfa.rkey uid (get cs i "")) "")) cs)))
+(def mfa.off ((d db) uid) db (let e (mfa.recovery-clear d uid) (if (db-has e (mfa.tkey uid)) (db-del e (mfa.tkey uid)) e)))
+
+; ---- the second step
+(def mfa.pending-ttl () 300000)
+(def mfa.pending-token (uid (stored-hash bytes) now) bytes (auth.token "second factor" uid (+ now (mfa.pending-ttl)) stored-hash))
+(def mfa.check-pending ((t bytes) now (stored-hash bytes)) auth.found (auth.check "second factor" t now stored-hash))
+(def mfa.lock-name (uid) bytes (bytes.concat "2fa " (auth.be64 uid)))
+(sum mfa.verdict (ok (db db) (recovery int)) (wrong (db db) (left int)) (locked (retry-ms int)))
+(def mfa.decide ((d db) uid now (p auth.policy) step recovered) mfa.verdict ; step: the TOTP step matched or -1; recovered: a recovery code matched
+  (let a (mfa.lock-name uid)
+    (if (>= step 0) (make mfa.verdict ok (auth.cleared (mfa.at-step d uid step) a) 0)
+      (if recovered (make mfa.verdict ok (auth.cleared d a) 1)
+        (let e (auth.failed d a now p) (make mfa.verdict wrong e (if (> (auth.locked-until e a) now) 0 (- (. auth.policy max-failures p) (auth.failures e a now p)))))))))
+(def mfa.check ((d db) uid (given bytes) now (p auth.policy)) mfa.verdict ; a code from the app, or a recovery code (then used up)
+  (let until (auth.locked-until d (mfa.lock-name uid))
+    (if (> until now) (make mfa.verdict locked (- until now))
+      (let step (if (mfa.on d uid) (totp.match (mfa.secret d uid) given now (mfa.last d uid)) -1) (let rk (mfa.rkey uid given)
+        (if (and (< step 0) (and (mfa.on d uid) (db-has d rk))) (mfa.decide (db-del d rk) uid now p -1 1)
+          (mfa.decide d uid now p step 0)))))))
+
+; ---- tests
+(def mfa-p () auth.policy (new auth.policy 3 60000 300000))
+(def mfa-e () mfa.enrol (mfa.begin (db-empty) 7 "ent"))
+(def mfa-s () bytes (. mfa.enrol secret (mfa-e)))
+(def mfa-on () db (case mfa.confirmed (mfa.confirm (. mfa.enrol db (mfa-e)) 7 (totp.code (mfa-s) 60000) 60000) (ok (d) d) (wrong () (db-empty))))
+(def mfa-db ((v mfa.verdict)) db (case mfa.verdict v (ok (d r) d) (wrong (d l) d) (locked (r) (db-empty))))
+(def mfa-kind ((v mfa.verdict)) (case mfa.verdict v (ok (d r) (+ 1 r)) (wrong (d l) 3) (locked (r) 4))) ; 1 code, 2 recovery code
+(def mfa-codes () mfa.codes (mfa.recovery-new (mfa-on) 7 "rc-ent"))
+(test mfa-pending-not-on (let d (. mfa.enrol db (mfa-e)) (and (and (db-has d (mfa.tkey 7)) (not (mfa.on d 7))) (== (len (mfa-s)) 20))))
+(test mfa-secret-sealed (let v (db-get (. mfa.enrol db (mfa-e)) (mfa.tkey 7) "") (and (== (len v) 61) (not (bytes.contains v (mfa-s))))))
+(test mfa-secret-opens (bytes.eq (mfa.secret (mfa-on) 7) (mfa-s)))
+(test mfa-confirm-wrong (case mfa.confirmed (mfa.confirm (. mfa.enrol db (mfa-e)) 7 "000000" 60000) (ok (d) (bytes.eq (totp.code (mfa-s) 60000) "000000")) (wrong () 1)))
+(test mfa-on-after-confirm (mfa.on (mfa-on) 7))
+(test mfa-begin-refused-when-on (let e (mfa.begin (mfa-on) 7 "other") (and (== (len (. mfa.enrol secret e)) 0) (bytes.eq (mfa.secret (. mfa.enrol db e) 7) (mfa-s)))))
+(test mfa-code-once (and (== (mfa-kind (mfa.check (mfa-on) 7 (totp.code (mfa-s) 60000) 60000 (mfa-p))) 3) ; used to confirm
+  (let v (mfa.check (mfa-on) 7 (totp.code (mfa-s) 90000) 90000 (mfa-p)) (and (== (mfa-kind v) 1) (== (mfa-kind (mfa.check (mfa-db v) 7 (totp.code (mfa-s) 90000) 90000 (mfa-p))) 3)))))
+(test mfa-recovery (let c (mfa-codes) (let d (. mfa.codes db c) (let k (get (. mfa.codes codes c) 3 "")
+  (and (and (== (mfa.recovery-left d 7) 10) (== (len k) 9))
+    (let v (mfa.check d 7 (bytes.to-lower k) 90000 (mfa-p)) (and (and (== (mfa-kind v) 2) (== (mfa.recovery-left (mfa-db v) 7) 9))
+      (== (mfa-kind (mfa.check (mfa-db v) 7 k 90000 (mfa-p))) 3))))))))
+(test mfa-recovery-new-replaces (let d (. mfa.codes db (mfa.recovery-new (. mfa.codes db (mfa-codes)) 7 "again"))
+  (and (== (mfa.recovery-left d 7) 10) (== (mfa-kind (mfa.check d 7 (get (. mfa.codes codes (mfa-codes)) 0 "") 90000 (mfa-p))) 3))))
+(test mfa-lockout (let d (for i 0 3 e (mfa-on) (mfa-db (mfa.check e 7 "000001" 90000 (mfa-p))))
+  (and (== (mfa-kind (mfa.check d 7 (totp.code (mfa-s) 90000) 90000 (mfa-p))) 4) (== (mfa-kind (mfa.check d 7 (totp.code (mfa-s) 400000) 400000 (mfa-p))) 1))))
+(test mfa-off (let d (mfa.off (. mfa.codes db (mfa-codes)) 7) (and (and (not (mfa.on d 7)) (== (mfa.recovery-left d 7) 0)) (== (db-count d) 0))))
+(test mfa-other-account-codes (== (mfa-kind (mfa.check (. mfa.codes db (mfa-codes)) 8 (get (. mfa.codes codes (mfa-codes)) 0 "") 90000 (mfa-p))) 3))
+(test mfa-pending-token (let h (password.hash-with "pw" "e" (password.cheap)) (let t (mfa.pending-token 7 h 1000)
+  (and (auth.valid-for (mfa.check-pending t 2000 h) 7) (and (not (auth.valid-for (mfa.check-pending t 301000 h) 7)) (not (auth.valid-for (auth.check-reset t 2000 h) 7)))))))
+
+; ---- proofs
+(prove mfa-ok-needs-a-factor ((d db) uid now (p auth.policy) step recovered)
+  (or (or (>= step 0) recovered) (== (mfa-kind (mfa.decide d uid now p step recovered)) 3)))
+(prove wrong-mfa-anything-passes ((d db) uid now (p auth.policy) step recovered) (!= (mfa-kind (mfa.decide d uid now p step recovered)) 3))

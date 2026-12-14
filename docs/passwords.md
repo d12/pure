@@ -110,11 +110,36 @@ message to show, with mail queued in the same transaction through `framework/mai
 `accounts-reset-needs-token` proves that a reset that answers `done` had a valid token for the account it
 changed.
 
+## Two-factor sign-in
+
+**`lib/totp.pure`** (RFC 4226 HOTP, RFC 6238 TOTP: HMAC-SHA1, 6 digits, 30 s, the settings every authenticator
+app reads): `totp.secret`, `totp.uri` (the `otpauth://` URI for a QR code from `lib/qr.pure`), `totp.code`, and
+`(totp.match secret typed now last)`, which accepts the current step or one either side, only steps after `last`,
+so each code works once, and computes all three steps whatever matches. RFC 6238's and RFC 4226's vectors are its
+tests. Proved: a match is always after `last` and within one step of now.
+
+**`framework/mfa.pure`** (devise-two-factor): the secret is stored sealed with `(encrypt "totp" ...)` under a
+runtime-held key (`pure serve --key totp=FILE`), bound to its account; enrolment (`mfa.begin`, then
+`mfa.confirm` with a first code) leaves two-factor off until a code from the app has worked; ten recovery codes
+(`XXXX-XXXX`, 40 random bits, stored only as BLAKE3 hashes, any case and dashes accepted) each work once;
+`mfa.recovery-new` replaces them, `mfa.off` removes everything. After the password, an account with two-factor
+gets a pending token (`mfa.pending-token`: signed, five minutes, tied to the password hash) instead of a session,
+and `mfa.check` takes a code or a recovery code. Wrong codes count toward a lock of their own (`auth.policy`), so
+the 10^6 codes cannot be tried. Proved: `mfa-ok-needs-a-factor`; `wrong-mfa-anything-passes` is refuted. The
+accounts example asks for the code after the password and tests codes, reuse, recovery codes and expiry.
+
+## The feed app
+
+`examples/app/feed.pure` now stores scrypt hashes. Its old rows held 1,000 rounds of BLAKE3 and a salt; the
+migration `users-scrypt` (batched, 1,000 rows a step) cannot see passwords, so it wraps each old hash in scrypt
+(`"w"` ++ a scrypt hash of the old hash, OWASP's upgrade for legacy hashes): every row is memory-hard once the
+migration has run, and a sign-in that verifies through the wrap stores a plain scrypt hash. Login also locks a
+name after 10 failures in an hour (429), counting names with no account. The request record carries the cost
+for new hashes: `main` gives `password.cost`, tests a cheap one, as Rails sets `min_cost` in tests.
+
 ## Not done
 
 - Breached-password checks (k-anonymity range queries to a service such as Have I Been Pwned) and other blocklists.
-- Two-factor authentication (TOTP, WebAuthn), and remember-me tokens separate from the session.
+- WebAuthn passkeys, and remember-me tokens separate from the session.
 - Signing out other sessions on password change: the feed app's sessions are rows, so an app can delete them in
   the same transaction; cookie-only sessions need a per-user generation number in the session data.
-- `examples/app/feed.pure` still uses its own 1,000-round BLAKE3 stretch; moving it to `lib/password.pure` changes
-  its stored layout and needs a migration.

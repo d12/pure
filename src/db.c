@@ -70,11 +70,15 @@ static u32 db_epoch = 1; static int db_inpl, db_spent; /* db_spent: the epochs w
 /* a node from entries whose keys may live anywhere; the keys are copied in */
 static u64 slice(const u8 *d, i64 l, i64 cp) { u64 v = 0; if (cp + 8 <= l) { memcpy(&v, d + cp, 8); return __builtin_bswap64(v); } for (int j = 0; j < 8; j++) v = v << 8 | (cp + j < l ? d[cp + j] : 0); return v; }
 static DN *dn_new(int leaf, int n, const i64 *e, i64 cnt) { /* cnt < 0: sum the children (they may be cold) */
-    size_t sz = sizeof(DN) + 24 * n; for (int i = 0; i < n; i++) sz += 16 + ((*(i64 *)e[2 * i] + 7) & ~7);
-    DN *x = db_alloc(sz); x->rc = DN_TAG; x->leaf = leaf; x->pad = 0; x->n = n; x->size = sz; x->pad2 = 0;
+    size_t ka = 0; for (int i = 0; i < n; i++) ka += 16 + ((*(i64 *)e[2 * i] + 7) & ~7);
+    /* a leaf made by an in-place update gets room to grow in place (dn_room): entries for DB_B, keys for as many */
+    int room = db_inpl && leaf && n && n < DB_B; size_t h = sizeof(DN) + 24 * (room ? DB_B : n), sz = h + ka, cap = room ? sz + ka / n * (DB_B - n) : sz;
+    if (cap > 65535 * 8) { room = 0; h = sizeof(DN) + 24 * n; cap = sz = h + ka; }
+    DN *x = db_alloc(cap); x->rc = DN_TAG; x->leaf = leaf; x->pad = 0; x->n = n; x->size = sz; x->pad2 = room ? cap / 8 : 0;
+    if (room) memset(x->e + 3 * n, 0, 24 * (DB_B - n)); /* the gap is copied with the node (dn_copy, files): never arena garbage */
     i64 f = n ? e[0] : 0, g = n ? e[2 * n - 2] : 0, lf = n ? *(i64 *)f : 0, lg = n ? *(i64 *)g : 0, cp = 0;
     while (cp < lf && cp < lg && cp < 65535 && ((u8 *)f)[8 + cp] == ((u8 *)g)[8 + cp]) cp++;
-    x->cp = cp; size_t off = sizeof(DN) + 24 * n;
+    x->cp = cp; size_t off = h;
     for (int i = 0; i < n; i++) { i64 k = e[2 * i], l = *(i64 *)k; *(i64 *)((u8 *)x + off) = 0; memcpy((u8 *)x + off + 8, (void *)k, 8 + l);
         x->e[3 * i] = slice((u8 *)k + 8, l, cp); x->e[3 * i + 1] = off + 8; dv_set(x, i, e[2 * i + 1]); off += 16 + ((l + 7) & ~7); }
     if (leaf) x->cnt = n; else if (cnt >= 0) x->cnt = cnt; else { x->cnt = 0; for (int i = 0; i < n; i++) x->cnt += ((DN *)DV(x, i))->cnt; }
@@ -158,7 +162,32 @@ static int db_added; /* did the last ins add a key (or replace a value)? */
 static u64 db_mut_lo;
 static int dn_mine(DN *x) { return db_inpl ? !db_spent && db_young(x) && x->rc == db_epoch && (u64)x < arena_ctl[0] : db_mut_lo && (u64)x >= db_mut_lo && (u64)x < arena_ctl[0]; }
 /* a byte copy of x elsewhere: its self-relative children and values move by the distance it moved */
-static DN *dn_copy(DN *x, size_t sz) { DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = DN_TAG; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
+static size_t dn_kstart(DN *x);
+static DN *dn_copy(DN *x, size_t sz) {
+    if (!x->pad && x->pad2) { /* a leaf with room (dn_new): the copy has none, and no gap before its keys */
+        size_t h = sizeof(DN) + 24 * x->n, ks = dn_kstart(x), g = ks - h; DN *y = db_alloc(x->size - g); memcpy(y, x, h); memcpy((u8 *)y + h, (u8 *)x + ks, x->size - ks);
+        y->rc = DN_TAG; y->pad2 = 0; y->size = x->size - g; for (int j = 0; j < x->n; j++) { y->e[3 * j + 1] -= g; dv_set(y, j, DV(x, j)); } return y; }
+    DN *y = db_alloc(sz); memcpy(y, x, x->size); y->rc = DN_TAG; i64 d = (i64)x - (i64)y; for (int j = 0; j < x->n; j++) *DVP(y, j) += d; return y; }
+/* room in a leaf of this loop's (dn_mine) for one more entry before its first key and for k's block after its last */
+static size_t dn_kstart(DN *x) { size_t ks = x->size; for (int j = 0; j < x->n; j++) if ((size_t)x->e[3 * j + 1] - 8 < ks) ks = x->e[3 * j + 1] - 8; return ks; }
+static int dn_samecp(DN *x, i64 k) { i64 l = *(i64 *)k; return x->n && l >= x->cp && !memcmp((u8 *)k + 8, (u8 *)DK(x, 0) + 8, x->cp); }
+static int dn_room(DN *x, i64 k) {
+    i64 l = *(i64 *)k; if (!x->pad2 || x->pad || x->n >= DB_B || !dn_mine(x) || x->size + 16 + ((l + 7) & ~7) > (size_t)x->pad2 * 8) return 0;
+    return sizeof(DN) + 24 * (x->n + 1) <= dn_kstart(x);
+}
+/* x (an ordinary leaf with room for one more entry) with k at i, as a leaf of this loop with room: block copies, as
+ * the key keeps the shared prefix.  Then the next inserts into it are in place. */
+static DN *dn_grow(DN *x, int i, i64 k, i64 v) {
+    int n = x->n; i64 l = *(i64 *)k; size_t ks = dn_kstart(x), ka = x->size - ks, kb = 16 + ((l + 7) & ~7), H = sizeof(DN) + 24 * DB_B;
+    size_t sz = H + ka + kb, cap = sz + (ka + kb) / (n + 1) * (DB_B - n - 1); if (cap > 65535 * 8) return NULL;
+    DN *y = db_alloc(cap); memcpy(y, x, sizeof(DN)); y->rc = db_epoch; y->n = n + 1; y->size = sz; y->cnt = n + 1; y->pad2 = cap / 8;
+    memcpy((u8 *)y + H, (u8 *)x + ks, ka); i64 d = (i64)H - (i64)ks;
+    for (int j = 0, o = 0; j <= n; j++) { if (j == i) { o = 1; continue; } int q = j - o;
+        y->e[3 * j] = x->e[3 * q]; y->e[3 * j + 1] = x->e[3 * q + 1] + d; dv_set(y, j, DV(x, q)); }
+    memset(y->e + 3 * (n + 1), 0, 24 * (DB_B - n - 1));
+    i64 *q = (i64 *)((u8 *)y + H + ka); q[0] = 0; q[1 + ((l + 7) >> 3)] = 0; memcpy(q + 1, (void *)k, 8 + l);
+    y->e[3 * i] = slice((u8 *)k + 8, l, y->cp); y->e[3 * i + 1] = H + ka + 8; dv_set(y, i, v); return y;
+}
 static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     i64 s[2 * (DB_B + 1)]; int n = x->n;
     /* x->pad: a node packed for the file (src/dbstore.c, no zero word before its keys).  Its bytes are never
@@ -172,13 +201,19 @@ static DN *ins(DN *x, i64 k, i64 v, DN **split) {
     if (x->leaf) {
         int i = lower(x, k);
         if (i < n && !kcmp(DK(x, i), k)) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, v); *split = NULL; db_added = 0; return y; }
+        if (db_inpl && n < DB_B && dn_mine(x) && dn_samecp(x, k) && !dn_room(x, k)) { /* a second insert into a leaf this loop copied: room from now on */ DN *y = dn_grow(x, i, k, v); if (y) { *split = NULL; db_added = 1; return y; } }
+        if (db_inpl && dn_samecp(x, k) && dn_room(x, k)) { /* grown in place: a key that keeps the shared prefix leaves every other slice as it was */
+            i64 l = *(i64 *)k; size_t off = x->size; for (int j = n; j > i; j--) { x->e[3 * j] = x->e[3 * j - 3]; x->e[3 * j + 1] = x->e[3 * j - 2]; dv_set(x, j, DV(x, j - 1)); }
+            i64 *q = (i64 *)((u8 *)x + off); q[0] = 0; q[1 + ((l + 7) >> 3)] = 0; memcpy(q + 1, (void *)k, 8 + l);
+            x->e[3 * i] = slice((u8 *)k + 8, l, x->cp); x->e[3 * i + 1] = off + 8; dv_set(x, i, v); x->n = n + 1; x->cnt = n + 1; x->size = off + 16 + ((l + 7) & ~7);
+            *split = NULL; db_added = 1; return x; }
         if (i > 0 && i < n && n < DB_B) { /* strictly inside, no split: the first and last keys, so the shared prefix and every slice, stay */
-            i64 l = *(i64 *)k; size_t ka = x->size - sizeof(DN) - 24 * n, sz = x->size + 24 + 16 + ((l + 7) & ~7); DN *y = db_alloc(sz);
-            memcpy(y, x, sizeof(DN)); y->rc = DN_TAG; y->n = n + 1; y->size = sz; y->cnt = n + 1;
-            memcpy((u8 *)y + sizeof(DN) + 24 * (n + 1), (u8 *)x + sizeof(DN) + 24 * n, ka);
+            i64 l = *(i64 *)k; size_t ks = x->pad2 ? dn_kstart(x) : sizeof(DN) + 24 * n, ka = x->size - ks, H = sizeof(DN) + 24 * (n + 1), sz = H + ka + 16 + ((l + 7) & ~7); DN *y = db_alloc(sz);
+            memcpy(y, x, sizeof(DN)); y->rc = DN_TAG; y->pad2 = 0; y->n = n + 1; y->size = sz; y->cnt = n + 1;
+            memcpy((u8 *)y + H, (u8 *)x + ks, ka); i64 dd = (i64)H - (i64)ks; /* a leaf with room loses its gap */
             for (int j = 0, o = 0; j <= n; j++) { if (j == i) { o = 1; continue; } int q = j - o;
-                y->e[3 * j] = x->e[3 * q]; y->e[3 * j + 1] = x->e[3 * q + 1] + 24; dv_set(y, j, DV(x, q)); }
-            size_t off = x->size + 24; *(i64 *)((u8 *)y + off) = 0; memcpy((u8 *)y + off + 8, (void *)k, 8 + l);
+                y->e[3 * j] = x->e[3 * q]; y->e[3 * j + 1] = x->e[3 * q + 1] + dd; dv_set(y, j, DV(x, q)); }
+            size_t off = H + ka; *(i64 *)((u8 *)y + off) = 0; memcpy((u8 *)y + off + 8, (void *)k, 8 + l);
             y->e[3 * i] = slice((u8 *)k + 8, l, y->cp); y->e[3 * i + 1] = off + 8; dv_set(y, i, v);
             *split = NULL; db_added = 1; return y; }
         entries(x, s); memmove(s + 2 * i + 2, s + 2 * i, 16 * (n - i)); s[2 * i] = k; s[2 * i + 1] = v;
@@ -195,14 +230,16 @@ static i64 db_put(i64 d, i64 k, i64 v) {
     DN *sp, *a = ins(x, k, v, &sp); if (!sp) return (i64)a;
     i64 e[4] = { DK(a, 0), (i64)a, DK(sp, 0), (i64)sp }; return (i64)dn_new(0, 2, e, a->cnt + sp->cnt);
 }
-/* returns x itself when k is absent: an unchanged map shares every node */
+/* returns x itself when k is absent: an unchanged map shares every node.  db_gone says whether k was there: a node
+ * changed in place (dn_mine) is returned as itself too */
+static int db_gone;
 static DN *del(DN *x, i64 k) {
     i64 s[2 * (2 * DB_B)]; int n = x->n;
     if (x->leaf) {
-        int i = lower(x, k); if (i == n || (x->pad == 2 ? !cl_eq(x, i, k) : kcmp(DK(x, i), k))) return x;
+        int i = lower(x, k); if (i == n || (x->pad == 2 ? !cl_eq(x, i, k) : kcmp(DK(x, i), k))) { db_gone = 0; return x; } db_gone = 1;
         entries(x, s); memmove(s + 2 * i, s + 2 * i + 2, 16 * (n - i - 1)); return dn_new(1, n - 1, s, n - 1);
     }
-    int i = child_ix(x, k); DN *c0 = (DN *)DV(x, i), *c = del(c0, k); if (c == c0) return x;
+    int i = child_ix(x, k); DN *c0 = (DN *)DV(x, i), *c = del(c0, k); if (!db_gone) return x;
     if (c->n >= DB_B / 2 && !x->pad && !kcmp(DK(c, 0), DK(x, i))) { DN *y = dn_mine(x) ? x : dn_copy(x, x->size); dv_set(y, i, (i64)c); y->cnt = x->cnt - 1; return y; } /* the separator stayed */
     entries(x, s);
     if (c->n >= DB_B / 2) { s[2 * i] = DK(c, 0); s[2 * i + 1] = (i64)c; return dn_new(0, n, s, x->cnt - 1); }
@@ -216,7 +253,7 @@ static DN *del(DN *x, i64 k) {
     return dn_new(0, n, s, x->cnt - 1);
 }
 static i64 db_del(i64 d, i64 k) {
-    DN *x = (DN *)d; if (!x) return 0; DN *y = del(x, k); if (y == x) return d;
+    DN *x = (DN *)d; if (!x) return 0; DN *y = del(x, k); if (!db_gone) return d;
     while (!y->leaf && y->n == 1) y = (DN *)DV(y, 0); /* the root shrinks */
     return y->n ? (i64)y : 0;
 }
@@ -276,7 +313,10 @@ static void blob_release(i64 b) { if (db_ours((void *)b) && --((i64 *)b)[-1] == 
 static DN *dn_keep(DN *x) {
     if (!db_young(x)) { if (db_ours(x)) x->rc++; return x; } /* a node in a mapped file is immutable and uncounted */
     if (x->rc == 0xFFFFFFFFu) { DN *y = (DN *)x->cnt; y->rc++; return y; } /* already copied by this commit */
-    DN *y = heap_alloc(x->size); memcpy(y, x, x->size); y->rc = 1; db_nodes_kept++;
+    size_t h = sizeof(DN) + 24 * x->n, ks = x->pad2 ? dn_kstart(x) : h, gap = ks - h; /* a leaf's room is not kept */
+    DN *y = heap_alloc(x->size - gap); db_nodes_kept++;
+    if (!gap) memcpy(y, x, x->size); else { memcpy(y, x, h); memcpy((u8 *)y + h, (u8 *)x + ks, x->size - ks); y->size = x->size - gap; y->pad2 = 0; for (int i = 0; i < x->n; i++) y->e[3 * i + 1] -= gap; }
+    y->rc = 1;
     for (int i = 0; i < x->n; i++) dv_set(y, i, x->leaf ? blob_keep(DV(x, i)) : (i64)dn_keep((DN *)DV(x, i)));
     x->rc = 0xFFFFFFFFu; x->cnt = (i64)y; /* forwarding: the arena copy is dead once the call ends */
     return y;
