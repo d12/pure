@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -119,3 +119,19 @@
   (and (has (get-as (. http.tx db t) "/api/climbs/1/private_comments" "" 7) "\"body\":\"heel hook\"")
     (and (has (get-as (. http.tx db t) "/api/climbs/1/private_comments" "" 8) "[]")
       (has (get-as (. http.tx db (post-as (. http.tx db t) "/api/delete_climb_private_comment/1" "" 7)) "/api/climbs/1/private_comments" "" 7) "[]")))))
+; ---- comments, replies, fist bumps, the activity feed
+(def t-commented () db (. http.tx db (post-as (world) "/api/climbs/1/comments" "{\"body\":\"Nice crimps\"}" 8)))
+(test crux-comment-add (has (get-as (t-commented) "/api/climb_comments/1" "" 7) "\"body\":\"Nice crimps\""))
+(test crux-comment-empty (== (http.status (. http.tx res (post-as (world) "/api/climbs/1/comments" "{\"body\":\"\"}" 8))) 422))
+(test crux-comment-feed (has (get-as (t-commented) "/api/gyms/granite-hall/activity_feed" "" 0) "\"activity_feed_item_type\":\"climb_comment\""))
+(test crux-comment-bump (let d (. http.tx db (post-as (t-commented) "/api/fistbump/PublicClimbComment/1" "" 7))
+  (has (get-as d "/api/climb_comments/1" "" 7) "\"number_of_fistbumps\":1,\"pinned_at\":null,\"type\":\"PublicClimbComment\",\"user_has_fistbumped\":true")))
+(test crux-comment-reply (let d (. http.tx db (post-as (t-commented) "/api/comment_replies" "{\"parent_type\":\"ClimbComment\",\"parent_id\":1,\"body\":\"Thanks\"}" 7))
+  (has (get-as d "/api/climb_comments/1/replies" "" 0) "\"body\":\"Thanks\"")))
+(test crux-comment-delete-others (== (http.status (. http.tx res (post-as (t-commented) "/api/delete_comment/1" "" 7))) 403))
+(test crux-comment-delete (let d (. http.tx db (post-as (t-commented) "/api/delete_comment/1" "" 8))
+  (has (get-as d "/api/gyms/granite-hall/activity_feed" "" 0) "{\"items\":[],\"has_more\":false}")))
+(test crux-send-feed (let d (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 8))
+  (has (get-as d "/api/gyms/granite-hall/activity_feed" "" 0) "\"activity_feed_item_type\":\"climb_sent\"")))
+(test crux-unsend-feed (let d (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 8))
+  (let s (. http.tx db (post-as d "/api/destroy_send/1" "" 8)) (has (get-as s "/api/gyms/granite-hall/activity_feed" "" 0) "{\"items\":[],\"has_more\":false}"))))
