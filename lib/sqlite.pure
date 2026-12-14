@@ -152,14 +152,30 @@
 (def sqlite.cols ((sql bytes)) (arr bytes) ; the column names of a CREATE TABLE
   (let ds (sqlite.defs sql) (let n (while i 0 (len ds) n -1 (< n 0) (if (sqlite.constraint (sqlite.word (get ds i ""))) i -1))
     (let m (if (< n 0) (len ds) n) (arr m i (sqlite.word (get ds i "")))))))
+(def sqlite.rest ((d bytes)) bytes ; a column definition after its name, upper case, trimmed
+  (let b (bget d 0 0) (let e (if (or (== b 34) (or (== b 96) (== b 91)))
+      (let cl (if (== b 91) 93 b) (let z (while i 1 (len d) z -1 (< z 0) (if (== (bget d i 0) cl) i -1)) (if (< z 0) (len d) (+ z 1))))
+      (let z (while i 0 (len d) z -1 (< z 0) (let c (bget d i 0) (if (or (bytes.is-space c) (== c 40)) i -1))) (if (< z 0) (len d) z)))
+    (bytes.to-upper (bytes.trim (bytes.slice d e (len d)))))))
+(def sqlite.ends-type ((w bytes)) ; words that end a column's declared type
+  (or (bytes.eq w "CONSTRAINT") (or (bytes.eq w "PRIMARY") (or (bytes.eq w "NOT") (or (bytes.eq w "NULL") (or (bytes.eq w "UNIQUE")
+    (or (bytes.eq w "CHECK") (or (bytes.eq w "DEFAULT") (or (bytes.eq w "COLLATE") (or (bytes.eq w "REFERENCES") (or (bytes.eq w "GENERATED") (bytes.eq w "AS"))))))))))))
+(def sqlite.is-integer ((r bytes)) ; rest r (sqlite.rest) declares the type exactly INTEGER, which alone makes a primary key the rowid
+  (and (bytes.starts-with r "INTEGER") (or (== (len r) 7)
+    (and (bytes.is-space (bget r 7 0)) (sqlite.ends-type (sqlite.word (bytes.trim (bytes.slice r 8 (len r)))))))))
 (def sqlite.alias ((sql bytes)) ; the column that is the rowid (an INTEGER PRIMARY KEY), -1 if none
-  (let ds (sqlite.defs sql) (while i 0 (len ds) k -1 (< k 0)
-    (let u (bytes.to-upper (get ds i "")) (let w (sqlite.word (get ds i ""))
-      (if (and (not (sqlite.constraint w)) (and (bytes.contains u " INTEGER ") (bytes.contains u " PRIMARY KEY"))) i -1))))))
+  ; as SQLite: type exactly INTEGER, a one-column key, declared on the column (not DESC there) or as a table constraint
+  (if (sqlite.norowid sql) -1 (let ds (sqlite.defs sql) (let cs (sqlite.cols sql) (let m (len cs)
+    (let k (while i 0 m k -1 (< k 0) (let r (sqlite.rest (get ds i ""))
+              (if (and (sqlite.is-integer r) (and (bytes.contains r "PRIMARY KEY") (not (bytes.contains r "PRIMARY KEY DESC")))) i -1)))
+      (if (>= k 0) k
+        (let ci (while i m (len ds) k -1 (< k 0) (if (bytes.contains (bytes.to-upper (get ds i "")) "PRIMARY KEY") i -1))
+          (if (< ci 0) -1 (let ns (sqlite.defs (get ds ci "")) (if (!= (len ns) 1) -1
+            (let j (sqlite.find-col cs (sqlite.word (get ns 0 ""))) (if (and (>= j 0) (sqlite.is-integer (sqlite.rest (get ds j "")))) j -1)))))))))))))
 (def sqlite.fill (al (rs (arr sqlite.row))) (arr sqlite.row) ; column al (sqlite.alias) of each row set to its rowid
   (if (< al 0) rs (arr (len rs) i (let r (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))) (let v (. sqlite.row vals r)
     (new sqlite.row (. sqlite.row rowid r) (arr (len v) j (if (== j al) (make sqlite.v int (. sqlite.row rowid r)) (get v j (make sqlite.v null))))))))))
-(def sqlite.key ((t sqlite.table)) (sqlite.alias (bytes.concat (. sqlite.table sql t) " "))) ; the INTEGER PRIMARY KEY column of a table, -1 if none
+(def sqlite.key ((t sqlite.table)) (sqlite.alias (. sqlite.table sql t))) ; the INTEGER PRIMARY KEY column of a table, -1 if none
 ;; WITHOUT ROWID tables: rows live in an index b-tree with the PRIMARY KEY columns first (in key order), then the others
 (def sqlite.norowid ((sql bytes)) ; 1 if the CREATE TABLE ends WITHOUT ROWID
   (let e (while i 0 (len sql) e -1 (< e 0) (let j (- (- (len sql) 1) i) (if (== (bget sql j 0) 41) j -1)))
@@ -209,6 +225,10 @@
 (test sqlite-cols-quoted (let c (sqlite.cols "CREATE TABLE t (\"a b\" TEXT, [c] INT DEFAULT (1,2), `d`, CONSTRAINT k PRIMARY KEY (a))")
   (and (== (len c) 3) (and (bytes.eq (get c 0 "") "a b") (and (bytes.eq (get c 1 "") "c") (bytes.eq (get c 2 "") "d"))))))
 (test sqlite-alias (and (== (sqlite.alias "CREATE TABLE t (a TEXT, b INTEGER PRIMARY KEY )") 1) (== (sqlite.alias "CREATE TABLE t (a INT PRIMARY KEY )") -1)))
+(test sqlite-alias-rules (and (== (sqlite.alias "CREATE TABLE t (a TEXT, \"b c\" integer NOT NULL, PRIMARY KEY (\"b c\" DESC))") 1)
+  (and (== (sqlite.alias "CREATE TABLE t (a INTEGER PRIMARY KEY DESC, b)") -1) (and (== (sqlite.alias "CREATE TABLE t (a UNSIGNED INTEGER PRIMARY KEY)") -1)
+  (and (== (sqlite.alias "CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY (a, b))") -1) (and (== (sqlite.alias "CREATE TABLE t (a INTEGER PRIMARY KEY, b) WITHOUT ROWID") -1)
+  (and (== (sqlite.alias "CREATE TABLE t (x, a INTEGER\n PRIMARY KEY)") 1) (== (sqlite.alias "CREATE TABLE t (x, a INTEGER, CONSTRAINT pk PRIMARY KEY(a))") 1))))))))
 (prove sqlite-vlen-bounded ((s bytes) p) (let n (sqlite.vlen s p) (and (>= n 1) (<= n 9))))
 (prove wrong-sqlite-vlen-one ((s bytes) p) (== (sqlite.vlen s p) 1))
 ; a WITHOUT ROWID table kv (v, k TEXT PRIMARY KEY) of 40 rows with 66-byte keys over 512-byte pages (interior cells
