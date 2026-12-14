@@ -22,7 +22,7 @@
 ; call that is not idempotent (sending mail) it means "may have happened", so it must not be repeated.
 
 (rec jobs.job (id int) (due int) (kind int) (attempt int) (interrupted int) (args bytes))
-(sum jobs.picked (idle (wait int)) (run (j jobs.job) (db db)))
+(sum jobs.picked (idle (wait int) (db db)) (run (j jobs.job) (db db))) ; idle carries the database it was given, unchanged: committing it is always safe
 
 (def jobs.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
 (def jobs.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
@@ -53,9 +53,9 @@
 (def jobs.idle-max () 60000) ; with nothing queued, look again within a minute (the host also looks after every commit)
 (def jobs.pick ((d db) now lease) jobs.picked
   (let k (jobs.first d)
-    (if (== (len k) 0) (make jobs.picked idle (jobs.idle-max))
+    (if (== (len k) 0) (make jobs.picked idle (jobs.idle-max) d)
       (let due (jobs.at64 k 3)
-        (if (> due now) (make jobs.picked idle (min (jobs.idle-max) (- due now)))
+        (if (> due now) (make jobs.picked idle (min (jobs.idle-max) (- due now)) d)
           (let j (jobs.decode k (db-get d k ""))
             (let c (new jobs.job (. jobs.job id j) (+ now (max 1 lease)) (. jobs.job kind j) (+ (. jobs.job attempt j) 1) (. jobs.job interrupted j) (. jobs.job args j))
               (make jobs.picked run c (db-put (db-del d k) (jobs.key c) (jobs.enc (. jobs.job kind c) (. jobs.job attempt c) 1 (. jobs.job args c)))))))))))
@@ -85,9 +85,9 @@
 (def jobs.dead-job ((d db) id) jobs.job (jobs.decode (bytes.concat (bytes.concat "~q/" (jobs.be64 0)) (jobs.be64 id)) (db-get d (jobs.dead-key id) "")))
 
 ; ---- tests
-(def jobs.ran ((p jobs.picked)) jobs.job (case jobs.picked p (run (j d) j) (idle (w) (new jobs.job -1 0 0 0 0 ""))))
-(def jobs.after ((p jobs.picked)) db (case jobs.picked p (run (j d) d) (idle (w) (db-empty))))
-(def jobs.waits ((p jobs.picked)) (case jobs.picked p (run (j d) -1) (idle (w) w)))
+(def jobs.ran ((p jobs.picked)) jobs.job (case jobs.picked p (run (j d) j) (idle (w d) (new jobs.job -1 0 0 0 0 ""))))
+(def jobs.after ((p jobs.picked)) db (case jobs.picked p (run (j d) d) (idle (w d) d))) ; the db to commit: the claim, or the same db
+(def jobs.waits ((p jobs.picked)) (case jobs.picked p (run (j d) -1) (idle (w d) w)))
 (def jobs.two () db (jobs.enqueue (jobs.enqueue (db-empty) 1000 7 "a") 500 8 "b")) ; b is due first
 (test jobs-empty-idle (== (jobs.waits (jobs.pick (db-empty) 0 100)) 60000))
 (test jobs-not-yet-due (== (jobs.waits (jobs.pick (jobs.two) 400 100)) 100))
@@ -103,7 +103,7 @@
   (let b (jobs.backoff 1 1) (and (and (>= b 1000) (<= b 1250)) (and (== (jobs.waits (jobs.pick d 10 100)) b)
     (let j (jobs.ran (jobs.pick d (+ 10 b) 100)) (and (== (. jobs.job attempt j) 2) (== (. jobs.job interrupted j) 0)))))))))
 (test jobs-backoff-doubles (and (and (== (- (jobs.backoff 2 0) 0) 2000) (== (jobs.backoff 3 0) 4000)) (== (jobs.backoff 40 0) 3600000)))
-(def jobs.run-retry ((d db) now) db (let p (jobs.pick d now 100) (case jobs.picked p (run (j d2) (jobs.retry d2 j now 3)) (idle (w) d))))
+(def jobs.run-retry ((d db) now) db (let p (jobs.pick d now 100) (case jobs.picked p (run (j d2) (jobs.retry d2 j now 3)) (idle (w d1) d))))
 (test jobs-retry-to-dead (let d (jobs.run-retry (jobs.run-retry (jobs.run-retry (jobs.enqueue (db-empty) 0 5 "x") 0) 100000) 200000)
   (and (and (== (jobs.queued d) 0) (== (jobs.dead d) 1)) (let j (jobs.dead-job d 1) (and (== (. jobs.job kind j) 5) (and (== (. jobs.job attempt j) 3) (bytes.eq (. jobs.job args j) "x")))))))
 (test jobs-late-outcome-noop (let p (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 100) (let q (jobs.pick (jobs.after p) 200 100)
@@ -116,6 +116,9 @@
   (== (jobs.next-slot 100000000 86400000 10800000) 183600000)))
 
 ; ---- proofs
+; an idle pick hands back the database it was given: committing (jobs.after p) never loses a key
+(prove jobs-idle-keeps-db ((d db) now lease (k bytes))
+  (let p (jobs.pick d now lease) (or (< (jobs.waits p) 0) (bytes.eq (db-get (jobs.after p) k "?") (db-get d k "?")))))
 (prove jobs-done-removes ((d db) (j jobs.job)) (not (jobs.owned (jobs.done d j) j)))
 (prove jobs-backoff-range (a id) (let b (jobs.backoff a id) (and (>= b 1000) (<= b 4500000))))
 ; an outcome recorded after the lease was lost changes nothing at any key

@@ -149,7 +149,7 @@
     (nonconforming (s b) (note (jobs.fail d j) j "nonconforming"))))
 (def work ((d db) (ev work-ev) (c config)) work-out
   (case work-ev ev
-    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j c))))
+    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w di) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j c))))
     (stripe.write (j o x) (finished (after-write d j o (. tick.in now x))))
     (stripe.events (j o x) (finished (after-event d j o (. tick.in now x) c)))
     (postmark.send (j o x) (finished (email.after d j o (. tick.in now x))))))

@@ -102,7 +102,7 @@
 (def fcm-ok ((o fcm.out)) (case fcm.out o (sent (n) 1) (gone () 0) (rejected (s r) 0) (rate-limited (a) 0) (auth-expired () 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (nonconforming (s b) 0)))
 (def work ((d db) (ev work-ev)) work-out
   (case work-ev ev
-    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j x))))
+    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w di) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j x))))
     (webhooks.post (j o x) (finished (note (webhooks.after d j o (. tick.in now x)) j (webhooks.status o))))
     (webpush.send (j o x) (finished (note (after-push d j "w/" (verdict (wp-ok o) (wp-gone o) (webpush.retryable o)) (. tick.in now x)) j (wp-status o))))
     (fcm.send (j o x) (finished (note (after-push d j "f/" (verdict (fcm-ok o) (fcm-gone o) (fcm.retryable o)) (. tick.in now x)) j (fcm-status o))))))
