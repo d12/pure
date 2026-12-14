@@ -24,12 +24,13 @@
 #include <netdb.h>
 struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e); static void out_blob(struct Conn *c, i64 r); static void fs_index(void);
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
-    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; char peer[48]; double t0; Buf lq; char lim[48]; } Conn; /* peer: the client's address; t0: when its current message's first byte arrived; lq: log entries waiting for their answers to leave (src/hostlog.c) */ /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; char peer[48]; double t0; Buf lq; char lim[48]; struct Conn *nx, *pv; double last, at0; int served; } Conn; /* nx, pv: the open connections (hst_conns); last: its last byte in; at0: the first unanswered message's first byte, for the latency histogram */ /* peer: the client's address; t0: when its current message's first byte arrived; lq: log entries waiting for their answers to leave (src/hostlog.c) */ /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy, blob, state, version, stale, peer, error, limited; } InK;           /* field indices, -1 when the record lacks one */
 typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob, log, limit; } OutK;
 /* a slice of a --files mapping (src/blob.c, never unmapped) to send after the first `at` bytes of out: no copy */
 typedef struct Tail { size_t at; const u8 *p; size_t n; } Tail;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
+static int hst_draining; /* SIGTERM: finishing what was received (src/hostops.c) */
 static size_t hst_max_in = (size_t)64 << 20; /* a connection that buffers more unconsumed bytes is closed */
 static const u8 *hst_bref; /* the spooled body of the message being run (src/blob.c), or none */
 static Conn *hst_cur; /* the connection whose state the entry, framer or push sees */
@@ -375,6 +376,9 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     if (o != &hst_fo) { c->bready = 0; c->lim[0] = 0; } /* the message, and its spooled body, are done */
     if (used < 0) used = 0; if ((size_t)used > rem) used = rem;
     memmove(c->in, c->in + used, c->nin - used); c->nin -= used;
+    if (used && o != &hst_fo && !c->at0) c->at0 = c->t0;
+    if (used && o != &hst_fo) c->served = 1;
+    if (used && o != &hst_fo && hst_draining && c->nin == used) c->close = 1; /* stopping: the answer goes out with the end of the connection behind it, in the same flush */
     if (used) c->t0 = c->nin ? now() : 0; /* a pipelined message's time starts when the one before it is answered */
     if (o->close >= 0 && FLD(rs, o->close)) { c->close = 1; return 0; }
     if (!used) { c->need = need > 0 && (size_t)need > rem ? (size_t)need : rem + 1; return 0; }
@@ -523,9 +527,10 @@ static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) re
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
  * loop runs and, with a database, it can pin the current version. */
 static int hst_health = -1; static struct stat hst_st;
+static int hst_health_head(char *b, int cap);
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
-    int n = snprintf(b, 256, "ok pid %d calls %llu version %s", getpid(), (unsigned long long)hst_calls, rl_hex);
+    int n = hst_health_head(b, 1024); n += snprintf(b + n, 256, " worker %d calls %llu version %s", dbs_w, (unsigned long long)hst_calls, rl_hex);
     if (rl_on) n += snprintf(b + n, 128, " reloads %llu rejected %llu last-reload-ms %.3f%s", (unsigned long long)rl_reloads, (unsigned long long)rl_rejects, rl_last_ms, rl_bad ? " disk-rejected" : "");
     if (lv_r) n += snprintf(b + n, 160, " live %llu subs %llu pushes %llu published %llu overruns %llu", (unsigned long long)lv_conns, (unsigned long long)lv_nsubs, (unsigned long long)lv_pushes, (unsigned long long)lv_pubs, (unsigned long long)lv_overruns);
     if (lm_n) n += snprintf(b + n, 64, " limited %llu", (unsigned long long)lm_refused);
@@ -548,7 +553,8 @@ static int flush_out(Conn *c) { /* out, with each queued tail sent from its mapp
 static void spool_abort(struct Spool *s);
 static Conn **ready; static int *rdead, nready;
 static void rl_park_del(Conn *c);
-static void conn_free(int ep, Conn *c) { if (c->lq.n) lg_conn(&c->lq); free(c->lq.p); rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c->tl); free(c); }
+static void hst_unlink(Conn *c);
+static void conn_free(int ep, Conn *c) { hst_unlink(c); if (c->lq.n) lg_conn(&c->lq); free(c->lq.p); rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c->tl); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static int cready; static int srv_ep; /* grows: a push can make every connection ready at once */
@@ -589,23 +595,23 @@ static void *sy_main(void *a) { (void)a;
         dbs_sync_bg(t); sy_done = t; char one = 1; if (write(sy_pipe[1], &one, 1)) {} }
     return 0;
 }
-static volatile sig_atomic_t hst_stop; static void hst_shutdown(void);
+static volatile sig_atomic_t hst_stop;
+#include "hostops.c"
 static void serve_loop(int ls) {
-    int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0); if (hst_health >= 0) ev_add(ep, hst_health, OS_IN, &hst_hc);
+    int ep = ev_open(); srv_ep = cl_ep = ep; ev_add(ep, ls, OS_IN, 0); hst_tnow = now(); if (hst_health >= 0) ev_add(ep, hst_health, OS_IN, &hst_hc);
     OsEvent evs[256]; if (lv_r) ev_add(ep, lv_pipe[dbs_w][0], OS_IN, &lv_pc); rl_watch(ep);
     if (hst_dbon) { if (pipe(sy_pipe)) die("serve: pipe"); fcntl(sy_pipe[0], F_SETFL, O_NONBLOCK); ev_add(ep, sy_pipe[0], OS_IN, &hst_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
-    for (;;) { if (hst_stop) hst_shutdown(); hst_round++;
-        int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int rw = rl_wait_ms(); if (rw >= 0 && (tw < 0 || rw < tw)) tw = rw; int k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
+    for (;;) { hst_turn(ep); hst_round++;
+        int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int rw = rl_wait_ms(); if (rw >= 0 && (tw < 0 || rw < tw)) tw = rw; int k = ev_wait_ms(ep, evs, 256, hst_wait_cap(tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw)); hst_tnow = now(); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
             if (c == &lv_pc) { char b[256]; while (read(lv_pipe[dbs_w][0], b, sizeof b) > 0) {} continue; } /* topics were published: drained below */
             if (c == &rl_wc) continue; /* a file event: rl_turn below reads it */
             if (c == &hst_sc) { char b[256]; while (read(sy_pipe[0], b, sizeof b) > 0) {} continue; } /* a sync finished: the waiting answers are checked below */
             if (c == &hst_hc) { for (;;) { int fd = os_accept(hst_health); if (fd < 0) break; Conn *h = xcalloc(1, sizeof *h); h->kind = 2; h->fd = fd; ev_add(ep, fd, OS_IN, h); } continue; }
-            if (!c) { for (;;) { int fd = os_accept(ls); if (fd < 0) break; int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-                    c = xcalloc(1, sizeof *c); c->fd = fd; hst_peer(fd, c->peer, sizeof c->peer); ev_add(ep, fd, OS_IN, c); } continue; }
+            if (!c) { if (hst_ls >= 0 && !hst_acc_off) hst_accept(ep, hst_ls); continue; }
             if (c->kind == 2) { health(c); ev_del(ep, c->fd); close(c->fd); free(c); continue; }
             if (c->kind == 1) { out_event((Out *)c, ev_bits(&evs[i])); continue; }
             if (ev_out(&evs[i])) { int r = flush_out(c); if (r < 0 || (r == 0 && c->close && !c->flow)) { conn_free(ep, c); continue; }
@@ -613,7 +619,7 @@ static void serve_loop(int ls) {
             int dead = 0;
             for (;;) { if (c->capin - c->nin < 4096) { c->capin = c->capin ? c->capin * 2 : 8192; c->in = realloc(c->in, c->capin); }
                 ssize_t r = recv(c->fd, c->in + c->nin, c->capin - c->nin, 0);
-                if (r > 0) { size_t room = c->capin - c->nin; if (!c->nin && !c->t0) c->t0 = now(); c->nin += r; if (c->sp) spool_drain(c); if (c->nin > hst_max_in) { dead = 1; break; }
+                if (r > 0) { size_t room = c->capin - c->nin; c->last = hst_tnow; if (!c->nin && !c->t0) c->t0 = now(); c->nin += r; if (c->sp) spool_drain(c); if (c->nin > hst_max_in) { dead = 1; break; }
                     if ((size_t)r < room) break; continue; } /* a short read drained the socket; level-triggered epoll reports any more (or EOF) next turn */ if (r == 0 || errno != EAGAIN) dead = 1; break; }
             if (c->nin > hst_max_in) c->close = 1; else run_conn(c);
             if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
@@ -622,7 +628,7 @@ static void serve_loop(int ls) {
         while (dn_np) dn_collect(); /* pipelined commits: every answer of the turn before anything else uses the connection to the primary */
         if (fl_on || tk_h) fl_timeouts();
         blob_sweep();
-        if (tk_on()) tk_run();
+        if (tk_on() && !hst_draining) tk_run();
         if (lv_r) lv_run();
         rl_turn(); /* --reload: saved files become the code every later call runs */
         /* group commit: no response leaves before the commits it reports, or the versions it read, are durable */
@@ -633,9 +639,10 @@ static void serve_loop(int ls) {
         if (hst_dbon) { u64 mx = 0; for (int i = 0; i < nready; i++) if (ready[i]->dneed > mx) mx = ready[i]->dneed;
             if (mx > dur) { pthread_mutex_lock(&sy_m); int idle = sy_want <= sy_done; pthread_mutex_unlock(&sy_m);
                 if (idle) { dbs_sync(mx); dur = __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE); } } }
+        hst_tnow = now(); /* answers leave now: the latency histogram's clock */
         for (int i = 0; i < nready; i++) { Conn *c = ready[i]; int dead = rdead[i];
             if (c->dneed > dur) { ready[np] = c; rdead[np++] = dead; if (c->dneed > want) want = c->dneed; continue; }
-            c->dneed = 0; c->rdy = 0; if (c->lq.n) lg_conn(&c->lq); int r = flush_out(c);
+            c->dneed = 0; c->rdy = 0; if (c->lq.n) lg_conn(&c->lq); hst_answered(c); int r = flush_out(c);
             if (r < 0 || (r == 0 && ((c->close && !c->flow) || dead))) { conn_free(ep, c); continue; }
             if (r == 1) ev_mod(ep, c->fd, OS_OUT, c); else if (c->nsub && c->capout) { free(c->out); c->out = 0; c->capout = 0; }
         }
@@ -672,39 +679,38 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
     struct sigaction sa = { 0 }; sa.sa_handler = hst_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
 }
 static void hst_stop_sig(int sig) { (void)sig; hst_stop = 1; }
-static void hst_shutdown(void) { if ((hst_dbon || tk_on()) && !dn_paddr) dbs_shutdown(); _exit(0); } /* a copy's follower checkpoints nothing on stop: it catches up on start */
 static const char *hst_push_name; /* --push FN */
 static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname); lv_setup(hst_push_name, workers); lg_setup(); lm_setup();
     if (tick) { if (!dbdir) die("serve: --tick needs --db DIR: its work is kept in the database"); tk_setup(tick); }
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
-    if (hst_dbon || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
-        if (dn_paddr) { if (!dbdir) die("serve: --primary needs --db DIR for the local copy"); dn_open(dbdir); } else
-        dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
+    if ((hst_dbon || tick) && workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
+    if (dbdir && !hst_pidfile) { snprintf(hst_pidbuf, sizeof hst_pidbuf, "%s/serve.pid", dbdir); hst_pidfile = hst_pidbuf; }
+    if (hst_takeover) { if (!hst_pidfile) die("serve: --takeover needs --db DIR or --pid-file FILE to find the running server"); hst_takeover_fork(); }
+    signal(SIGPIPE, SIG_IGN);
+    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); } /* no SA_RESTART: the wait returns EINTR */
+    /* everything that can refuse the program happens before a running server is told to stop: compiling, the blob directory, endpoints */
+    if (dbdir) mkdir(dbdir, 0755);
     blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
     /* PURE_PERFMAP=1: compile_def has named every function in /tmp/perf-PID.map (src/runtime.c) */
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
+    hst_ops_setup(workers, port, hport); /* listening from here on: connections queue in the kernel while the database opens */
+    if (hst_takeover) { hst_takeover_stop_old(); dbs_lock_tries = (hst_drain_ms + 60000) / 50; }
+    if (hst_dbon || tick) {
+        if (dn_paddr) { if (!dbdir) die("serve: --primary needs --db DIR for the local copy"); dn_open(dbdir); } else
+        dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     if (dn_paddr) { dn_entry_add(hst_h); dn_entry_add(tk_h); dn_entry_add(hst_p); }
     if (dn_paddr) dn_follow_start();
     if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { dn_close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
     else if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_dbon) db_serve_logged();
     rl_setup(); /* the app version, and --reload's view of the files (src/reload.c) */
-    signal(SIGPIPE, SIG_IGN);
-    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); } /* no SA_RESTART: the wait returns EINTR */
-#if defined(__APPLE__)
-    int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
-    if (hport) hst_health = srv_listen(hport);
-    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
-    hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid();
-#else
-    for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
+    for (int w = 1; w < workers; w++) { pid_t p = fork(); if (p < 0) die("serve: fork"); if (p == 0) { dbs_w = w; break; } hst_pids[w] = p; }
     hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid(); /* each worker owns its arena copy and its own listening socket */
-    int ls = srv_listen(port); /* SO_REUSEPORT: the kernel balances connections over the workers' sockets */
-    if (hport) hst_health = srv_listen(hport);
-#endif
+    hst_ops_forked();
     if (tk_on()) { int nw = workers < tk_nw ? workers : tk_nw; tk_last = now_ms() - tk_poll + (double)tk_poll * (dbs_w + 1) / nw; } /* spread the workers' polls over --tick-ms */
     fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on ? ", reloading on save" : "");
-    serve_loop(ls); return 0;
+    if (!dbs_w) hst_ready();
+    serve_loop(hst_ls); return 0;
 }

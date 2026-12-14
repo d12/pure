@@ -142,7 +142,7 @@ The data directory lives on its own volume so it can be snapshotted, resized and
 
 ### Units (`deploy/`)
 
-- `pure.service` runs `pure serve /srv/pure/app/*.pure main --frame http.framer --trap http.trap --db /var/lib/pure --workers $PURE_WORKERS --health-port 8081 --port 8080` (install.sh copies `lib/bytes.pure` and `framework/http.pure` beside the app) as an unprivileged `pure` user with a hardened sandbox (no new privileges, read-only system, writes only to the data and cache directories). `Restart=always`; the database recovers on open, so a restart after a crash needs no step from anyone.
+- `pure.service` (now `Type=notify`, started through `deploy/pure-serve`; `docs/deploy.md`) runs `pure serve /srv/pure/app/*.pure main --frame http.framer --trap http.trap --db /var/lib/pure --workers $PURE_WORKERS --health-port 8081 --port 8080` (install.sh copies `lib/bytes.pure` and `framework/http.pure` beside the app) as an unprivileged `pure` user with a hardened sandbox (no new privileges, read-only system, writes only to the data and cache directories). `Restart=always`; the database recovers on open, so a restart after a crash needs no step from anyone.
 - `pure-backup.service` and `pure-backup.timer` run `pure backup export /var/lib/pure -d /var/lib/pure/backups --full-every 24 --keep-fulls 7` every 5 minutes, as a separate process at low CPU and IO priority. It only reads the database, so it never blocks or slows a commit beyond the IO it costs, and a failure of the backup never touches the server.
 
 ### Startup recovery
@@ -160,9 +160,9 @@ A restored database continues the backup's commit numbers, but its history start
 
 Because the log is append-only and recovers to its last complete commit, a crash-consistent EBS snapshot of the data volume is also a valid backup, and the cheapest one to restore on AWS (a new volume from the snapshot, mounted, opened). Logical backups remain the portable, verifiable copy that outlives the account, the volume and the engine's format.
 
-### Health
+### Health, stopping and deploys
 
-`pure serve ... --health-port N` opens a second port, the host's own operations port, separate from the program's: every connection to it gets one line, `ok pid P calls N commit C durable D keys K`, from whichever worker took it, and is closed: its event loop runs and it could pin the current version. The core speaks no protocol on it (docs/architecture.md), so read it with `curl --http0.9 -s localhost:8081` or `nc`; a load balancer uses a TCP check on the port, or an HTTP check on a route the app itself serves. Backup freshness is checked separately, from the newest file in `backups/` (`pure backup list`), so a backup problem raises an alert without taking the only node out of service.
+The health port, metrics, graceful stops, zero-downtime deploys (`deploy/deploy.sh`, `systemctl reload pure`), supervision and connection limits are in `docs/deploy.md`. Backup freshness is checked separately, from the newest file in `backups/` (`pure backup list`), so a backup problem raises an alert without taking the only node out of service.
 
 ## Shipping backups to object storage
 

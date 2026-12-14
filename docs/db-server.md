@@ -124,6 +124,17 @@ Checked on the sandbox (3 members on one machine, `--failover-ms 1000`, an appli
 - The same with TLS on every connection (members and application server).
 - Cost against a single primary (examples/db.pure, 4 workers, two interleaved pairs, req/s): write-1 3.7k vs 2.4k (p50 236 vs 379 µs: a second `fdatasync` and a hop), write-16 5.3k vs 3.1k, read-16 79-108k vs 78-88k. Three database processes, the application server and the load share 4 vCPUs here. Records go to members only after the primary's own `fdatasync`; sending them first and syncing in parallel would take one sync off the path (Not yet).
 
+### Under random faults (`tests/chaos-db.py`)
+
+`tests/chaos-db.py [SECONDS] [SEED]` runs the cluster above with an application server and inserts while it kills,
+stops and cuts off (iptables) the primary and followers and kills application workers, then checks that every
+acknowledged insert reads back, that no more rows exist than acknowledged plus unknown outcomes, and that the three
+members end on the same commit with the same rows. It found that a member re-executing itself to copy the database
+afresh (after coming back with a tail the others never acknowledged) inherited its listening socket and died with
+`cannot listen`, leaving the cluster on two members; fixed by marking every descriptor close-on-exec first. Members
+now dial each other from their `--bind` address. 120 s, 28 faults: 274,708 inserts acknowledged, 48 unknown,
+274,714 stored, none lost, members identical (`docs/deploy.md`).
+
 ## Commands
 
 ```

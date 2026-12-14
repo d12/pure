@@ -163,12 +163,15 @@ static Def *dn_ents[8]; static int dn_nents;
 static void dn_entry_add(Def *d) { if (d && dn_nents < 8 && dn_dbfield(d) >= 0) dn_ents[dn_nents++] = d; }
 static Def *dn_entry(void *code) { for (int i = 0; i < dn_nents; i++) if (dn_ents[i]->code[0] == code) return dn_ents[i]; return NULL; }
 /* ---- the client side: one blocking connection, the handshake */
+/* a cluster member that --bind names an address dials the others from it too, so firewall rules (and partitions) can name members by address */
+static struct sockaddr_in dn_src; static int dn_src_on;
+static void dn_src_bind(int fd, int fam) { if (dn_src_on && fam == AF_INET && bind(fd, (struct sockaddr *)&dn_src, sizeof dn_src)) {} }
 static int dn_dial1(const char *addr, char *err, size_t en) {
     char host[256]; const char *c = strrchr(addr, ':'); if (!c || c == addr || c - addr >= 255) { snprintf(err, en, "%s: expected HOST:PORT", addr); return -1; }
     memcpy(host, addr, c - addr); host[c - addr] = 0;
     struct addrinfo hi = { 0 }, *ai; hi.ai_family = AF_UNSPEC; hi.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, c + 1, &hi, &ai)) { snprintf(err, en, "%s: cannot resolve %s", addr, host); return -1; }
-    int fd = -1, e = 0; for (struct addrinfo *p = ai; p && fd < 0; p = p->ai_next) { fd = socket(p->ai_family, p->ai_socktype, 0); if (fd < 0) continue; os_nonblock(fd);
+    int fd = -1, e = 0; for (struct addrinfo *p = ai; p && fd < 0; p = p->ai_next) { fd = socket(p->ai_family, p->ai_socktype, 0); if (fd < 0) continue; os_nonblock(fd); if (dn_self >= 0) dn_src_bind(fd, p->ai_family);
         if (connect(fd, p->ai_addr, p->ai_addrlen) && errno != EINPROGRESS) { e = errno; close(fd); fd = -1; continue; }
         struct pollfd pf = { fd, POLLOUT, 0 }; int so = 0; socklen_t sl = sizeof so; /* a host that is down answers nothing: give up after dn_conn_ms */
         if (poll(&pf, 1, dn_conn_ms) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl) || so) { e = so ? so : ETIMEDOUT; close(fd); fd = -1; continue; }
@@ -231,6 +234,7 @@ static void dn_resync(const char *dir, const char *why) {
     char a[4200], b[4300]; snprintf(a, sizeof a, "%s/data", dir); snprintf(b, sizeof b, "%s/data.stale", dir);
     fprintf(stderr, "pure db: %s; moving %s aside and copying the database again\n", why, a);
     if (rename(a, b)) die("db: cannot move %s aside", a); char exe[4096]; if (os_self_exe(exe, sizeof exe)) die("db: cannot find this executable");
+    for (int fd = 3; fd < 65536; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC); /* the listening socket, the database's lock, the members' connections: the new image opens its own */
     execv(exe, dn_argv); die("db: cannot restart %s", exe);
 }
 /* the program's tables' layout keys and layouts: a record that moves one (pure migrate through the primary) makes this program out of date */
@@ -356,8 +360,9 @@ static void dn_open(const char *dir) {
     dn_sfd = dn_subscribe(dn_faddr, err, sizeof err); if (dn_sfd == -2) dn_resync(dir, err); if (dn_sfd < 0) die("db: %s", err);
 }
 /* once the program is compiled (the follower checks records against its tables' layouts) */
+static pid_t dn_fpid; /* the follower, watched by pure serve's first worker (src/hostops.c) */
 static void dn_follow_start(void) {
-    dn_layouts(); pid_t pid = fork(); if (pid < 0) die("db: fork"); if (!pid) { dbs_w = DBS_MAXW - 1; dn_follower(dn_sfd, 0); _exit(0); }
+    dn_layouts(); pid_t pid = fork(); if (pid < 0) die("db: fork"); dn_fpid = pid; if (!pid) { dbs_w = DBS_MAXW - 1; dn_follower(dn_sfd, 0); _exit(0); }
     dn_close(dn_sfd); dn_sfd = -1;
 }
 /* the tables' layout stamps, written through the primary like any transaction (pure serve checks them at start) */
@@ -524,7 +529,7 @@ static DnC *dn_dial_async(const char *addr, int kind) {
     char host[256]; const char *c = strrchr(addr, ':'); if (!c || c == addr || c - addr >= 255) return 0; memcpy(host, addr, c - addr); host[c - addr] = 0;
     struct addrinfo hi = { 0 }, *ai; hi.ai_family = AF_UNSPEC; hi.ai_socktype = SOCK_STREAM; if (getaddrinfo(host, c + 1, &hi, &ai)) return 0;
     int fd = socket(ai->ai_family, ai->ai_socktype, 0); if (fd < 0 || fd >= DN_MAXFD) { if (fd >= 0) close(fd); freeaddrinfo(ai); return 0; }
-    os_nonblock(fd); int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);
+    os_nonblock(fd); int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd); dn_src_bind(fd, ai->ai_family);
     if (connect(fd, ai->ai_addr, ai->ai_addrlen) && errno != EINPROGRESS) { close(fd); freeaddrinfo(ai); return 0; } freeaddrinfo(ai);
     if (dbtls_on_client()) dn_ssl[fd] = dbtls_connect_nb(fd, host);
     DnC *n = dn_add(fd); n->peer = kind; n->auth = 1; n->conning = 1; ev_mod(dn_ep, fd, OS_IN | OS_OUT, n); n->wout = 1; return n;
@@ -694,6 +699,7 @@ static int dbnet_main(int argc, char **argv) {
     if (!bind_a) bind_a = dn_haskey ? "0.0.0.0" : "127.0.0.1";
     struct in_addr ba; if (inet_pton(AF_INET, bind_a, &ba) != 1) die("db: --bind %s: an IPv4 address", bind_a);
     if (!dn_haskey && (ntohl(ba.s_addr) >> 24) != 127) die("db: listening beyond loopback needs --key FILE (a shared secret every client presents)");
+    if (dn_ncl && ba.s_addr != htonl(INADDR_ANY)) { dn_src.sin_family = AF_INET; dn_src.sin_addr = ba; dn_src_on = 1; }
     signal(SIGPIPE, SIG_IGN); struct sigaction st = { 0 }; st.sa_handler = dn_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0);
     if (rep && !dn_ncl) { char p[4200]; struct stat sb; snprintf(p, sizeof p, "%s/data", dir); if (stat(p, &sb)) dn_bootstrap(dn_faddr, dir); }
     if (dn_ncl) { char p[4200], q[4200], l[1024] = "", err[600]; size_t o = 0; struct stat sb; snprintf(p, sizeof p, "%s/data", dir); snprintf(q, sizeof q, "%s/data.stale", dir);
