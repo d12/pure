@@ -59,6 +59,9 @@ static void arena_init(void) {
     arena_ctl[1] = (u64)arena_base + arena_size; signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);
 }
 static void arena_reset(void) { arena_ctl[0] = (u64)arena_base; }
+/* ARENA[2]: loops whose steps leave nothing behind return the arena to where it was each step (codegen.c rc_scalar).
+ * Off unless a driver turns it on: pure serve keeps pointers into the arena in its read and write logs. */
+static int rc_allowed(void) { const char *v = getenv("PURE_RECLAIM"); return !(v && *v == '0'); }
 static u64 *slots[2];
 static void pack_put(H k, const u8 *code, int len);
 /* machine code for d in mode trc, from the cache (memory or pack) or freshly generated */

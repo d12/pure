@@ -25,10 +25,11 @@ static int closure(int root) {
 }
 static int icmp(const void *a, const void *b) { int x = *(int *)a, y = *(int *)b; return (x > y) - (x < y); }
 /* run test t traced; executed definitions go to tc_hit[0..*nhit), sorted */
+static int prod_tests; /* PURE_TEST_PROD=1: tests run production code (inlined, owned, reclaiming) to check it against the traced results; no traces, nothing recorded */
 static i64 exec_traced(Test *t, int *nhit) {
     volatile u8 *tr = (u8 *)TRACE; int n = closure(t->sym);
     for (int i = 0; i < n; i++) tr[tc_out[i]] = 0;
-    arena_reset(); db_rlog_reset(); blob_reset(); i64 r = ((fn0)defs[t->sym]->code[1])();
+    arena_reset(); db_rlog_reset(); blob_reset(); i64 r = ((fn0)defs[t->sym]->code[prod_tests ? 0 : 1])();
     int h = 0; for (int i = 0; i < n; i++) if (tr[tc_out[i]]) tc_hit[h++] = tc_out[i];
     trace_bytes_scanned += n; qsort(tc_hit, h, sizeof(int), icmp); *nhit = h; return r;
 }
@@ -100,7 +101,7 @@ static void tcx_flush(void) { /* append what this process ran; past 256 MB the f
     if (write(fd, tcx_new.p, tcx_new.n) != (ssize_t)tcx_new.n) {} flock(fd, LOCK_UN); close(fd); tcx_new.n = 0;
 }
 /* a test's result: recorded, or run (and recorded) */
-static void run_or_restore(int ti) { if (!tcx_restore(ti)) { run_test(ti); tcx_put(ti); } }
+static void run_or_restore(int ti) { if (prod_tests) { run_test(ti); return; } if (!tcx_restore(ti)) { run_test(ti); tcx_put(ti); } }
 /* the selection rule: a test may change only if a definition it executed changed */
 static int stale(Test *t) {
     for (int k = 0; k < t->ntrace; k++) { Def *d = defs[t->trace[k]]; if (!d || !heq(d->sh, t->trace_sh[k])) return 1; }

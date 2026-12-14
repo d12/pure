@@ -154,6 +154,7 @@ make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recov
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
 make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
 make verify        # CBMC memory-safety proofs of the shipped C (tests/verify/, docs/verify.md)
+PURE_TEST_PROD=1 build/pure test FILES  # the tests on production code (inlined, owning loops found after inlining, loops reclaiming garbage): check for any production-only codegen change
 make asan          # build/pure-asan: ASan + UBSan, for the tests you touch in parsers, recovery, allocator, arenas
 make fuzz          # coverage-guided fuzzing under ASan: the host with the framework's HTTP framer, node log, dbstore, backup restore (docs/fuzz.md)
 ```
