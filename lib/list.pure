@@ -18,6 +18,10 @@
   (let k (max 0 (min i (len a))) (arr (+ (len a) 1) j (if (< j k) (get a j (zero T)) (if (== j k) x (get a (- j 1) (zero T))))))))
 (generic (T) (def list.remove ((a (arr T)) i) (arr T) ; without element i; unchanged if i is out of range
   (if (or (< i 0) (>= i (len a))) a (arr (- (len a) 1) j (get a (if (< j i) j (+ j 1)) (zero T))))))
+(generic (T) (def list.move ((a (arr T)) from to) (arr T) ; element from moved to index to (clamped), the rest in order; unchanged if from is out of range
+  (let n (len a) (let t (max 0 (min to (- n 1)))
+    (if (or (< from 0) (>= from n)) a
+      (arr n i (get a (if (== i t) from (if (and (< from t) (and (>= i from) (< i t))) (+ i 1) (if (and (> from t) (and (> i t) (<= i from))) (- i 1) i))) (zero T))))))))
 (generic (T) (def list.repeat ((x T) n) (arr T) (arr n i x)))
 (generic (T) (def list.first ((a (arr T)) (d T)) T (get a 0 d)))
 (generic (T) (def list.last ((a (arr T)) (d T)) T (get a (- (len a) 1) d)))
@@ -59,4 +63,12 @@
 (prove list-reverse-twice ((a (arr int)) i) (== (get (list.reverse<int> (list.reverse<int> a)) i 0) (get a i 0)))
 (prove list-concat-len ((a (arr int)) (b (arr int))) (== (len (list.concat<int> a b)) (+ (len a) (len b))))
 (prove list-insert-at ((a (arr int)) i x) (or (or (< i 0) (> i (len a))) (== (get (list.insert<int> a i x) i 0) x)))
+(test list-move-ways (let a (arr 5 i i) (and (and (bytes.eq (bytes 5 i (+ 48 (get (list.move<int> a 1 3) i 0))) "02314") (bytes.eq (bytes 5 i (+ 48 (get (list.move<int> a 3 0) i 0))) "30124"))
+  (and (bytes.eq (bytes 5 i (+ 48 (get (list.move<int> a 4 99) i 0))) "01234") (bytes.eq (bytes 5 i (+ 48 (get (list.move<int> a 7 0) i 0))) "01234")))))
+; a move keeps the length, puts the element where it was asked (clamped), and every other element keeps its order
+(prove list-move-lands ((a (arr int)) from to) (let b (list.move<int> a from to)
+  (and (== (len b) (len a)) (or (or (< from 0) (>= from (len a))) (== (get b (max 0 (min to (- (len a) 1))) 0) (get a from 0))))))
+(prove list-move-keeps-order ((a (arr int)) from to i) ; i-th of the others before the move is the i-th of the others after
+  (let n (len a) (let t (max 0 (min to (- n 1))) (or (or (or (< from 0) (>= from n)) (or (< i 0) (>= i (- n 1))))
+    (== (get (list.move<int> a from to) (if (< i t) i (+ i 1)) 0) (get a (if (< i from) i (+ i 1)) 0))))))
 (prove list-remove-len ((a (arr int)) i) (== (len (list.remove<int> a i)) (if (or (< i 0) (>= i (len a))) (len a) (- (len a) 1))))

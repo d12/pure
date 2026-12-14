@@ -182,6 +182,32 @@ export async function start(root, url, flags = "", now, hot = false) {
   root.addEventListener("dragover", e => { if (zone(e) && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
   root.addEventListener("drop", e => { const t = zone(e); if (!t || !e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); send(t.dataset.drop, t.dataset.arg || "", lines(e.dataTransfer.files)); });
   root.addEventListener("compositionend", e => field({ type: "compositionend", target: e.target }));
+  // data-drag=KIND on a row's handle (the row: the nearest element with data-key): drag the row among its keyed
+  // siblings with a mouse, pen or finger.  It follows the pointer (class "dragging"); on release the app gets event
+  // KIND with arg = the row's key and value = the index it was dropped at among the others, and decides.  A drag of
+  // under 5 px is a click.  The keyboard's way is the app's: data-keys on the handle (view.keys).
+  let held = null;
+  const unhold = () => { if (held && held.moved) { held.row.classList.remove("dragging"); held.row.style.transform = ""; } held = null; };
+  root.addEventListener("pointerdown", e => {
+    const h = e.target.closest && e.target.closest("[data-drag]"), row = h && h.closest("[data-key]");
+    if (!row || !root.contains(h) || e.button !== 0) return;
+    held = { h, row, kind: h.dataset.drag, y0: e.clientY, id: e.pointerId, moved: false, at: -1 };
+    try { h.setPointerCapture(e.pointerId); } catch (x) {}
+  });
+  root.addEventListener("pointermove", e => {
+    if (!held || e.pointerId !== held.id) return;
+    const dy = e.clientY - held.y0; if (!held.moved && Math.abs(dy) < 5) return;
+    held.moved = true; held.row.classList.add("dragging"); held.row.style.transform = "translateY(" + dy + "px)";
+    const others = [...held.row.parentElement.children].filter(n => n !== held.row && n.hasAttribute("data-key") && !going.has(n));
+    held.at = others.filter(n => { const b = n.getBoundingClientRect(); return b.top + b.height / 2 < e.clientY; }).length;
+    e.preventDefault();
+  });
+  root.addEventListener("pointerup", e => {
+    if (!held || e.pointerId !== held.id) return;
+    const d = held; unhold();
+    if (d.moved) { const eat = x => { x.stopPropagation(); x.preventDefault(); }; addEventListener("click", eat, { capture: true, once: true }); setTimeout(() => removeEventListener("click", eat, { capture: true }), 0); send(d.kind, d.row.getAttribute("data-key"), String(d.at)); }
+  });
+  root.addEventListener("pointercancel", unhold);
   // data-blur: the event a field sends when focus leaves it (forms show a field's errors from then on)
   root.addEventListener("focusout", e => { const t = e.target; if (t.dataset && t.dataset.blur && root.contains(t)) send(t.dataset.blur, t.dataset.arg || "", t.value); });
   addEventListener("popstate", () => send("url", 0, location.pathname + location.search));

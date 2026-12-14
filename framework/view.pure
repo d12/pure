@@ -39,6 +39,10 @@
 (def view.modal ((n view.node) (cancel bytes) (labelled bytes)) view.node
   (view.attr (view.attr (view.attr (view.attr n "data-modal" "") "data-cancel" cancel) "aria-labelledby" labelled) "aria-modal" "true"))
 
+; a drag handle: the row it is in (the nearest node with a key) can be dragged among its keyed siblings, and on release
+; the shim sends event kind with arg = the row's key and value = the index it was dropped at among the others (feed it
+; to lib/list.pure's list.move).  Give the handle keys too (view.keys), so the keyboard can do what the pointer does
+(def view.drag ((n view.node) (kind bytes)) view.node (view.attr n "data-drag" kind))
 ; motion: a node that comes into the view starts with class `enter`, taken off two frames later, so a CSS transition
 ; runs from it (".fade{opacity:0}" with "li{transition:opacity .2s}"); a node that leaves the view gets class `leave`
 ; and stays, inert and hidden from screen readers, until its transition or animation has run.  The shim skips both
