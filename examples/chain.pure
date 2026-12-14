@@ -1,0 +1,11 @@
+; Flat lets: (lets a e1 b e2 ... body) is (let a e1 (let b e2 ... body)), and (chain x e0 e1 ... en) is
+; (let x e0 (let x e1 ... en)), each step seeing the previous value as x.  Converted to nested lets (src/ast.c), so code,
+; hashes, tests and proofs are those of the nested form; they exist because paren mistakes in deep let nests were the
+; commonest error while porting Crux (docs/crux-gaps.md).  examples/db.pure threads a request sequence with chain.
+(def lets-demo () (lets a 1 b (+ a 1) c (* b 10) (+ a c)))
+(def chain-demo () (chain x 1 (+ x 1) (* x 10) (- x 3)))
+(test lets-binds-in-order (== (lets-demo) 21))
+(test chain-steps (== (chain-demo) 17))
+(test chain-threads-a-db (== 2 (db-count (chain d (db-empty) (db-put d "a" "1") (db-put d "b" "2") (db-put d "a" "3")))))
+(prove chain-is-nested-lets (y) (== (chain x y (+ x 1) (* x 2)) (* 2 (+ y 1))))
+(prove wrong-chain-is-first (y) (== (chain x y (+ x 1) (* x 2)) y))

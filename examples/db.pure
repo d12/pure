@@ -103,3 +103,8 @@
 (test rank-nth-many ; 1000 users: the 500th user by rank, and a range count, without a scan
   (let d (for i 0 1000 d (seed) (db-put d (user-key (+ 100 i)) "x"))
     (and (== (users-in-range d) 1002) (eq (db-nth d (+ 1 (db-rank d (user-key 600))) "") (user-key 601)))))
+; A request sequence threads the database with (chain t ...): each step sees the previous step's result as t, so a
+; scenario is one flat list of requests instead of a let per request.
+(test scenario-create-delete-list
+  (let t (chain t (handle (seed) (new req 2 0 "cy")) (handle (after t) (new req 3 1 "")) (handle (after t) (new req 3 2 "")) (handle (after t) (new req 4 0 "")))
+    (and (== (status t) 200) (== (unbe64 (body t)) 1))))
