@@ -1,0 +1,56 @@
+; load: lib/bytes.pure lib/codec.pure
+; Pure standard library: one-time passwords (RFC 4226 HOTP, RFC 6238 TOTP), as authenticator apps show them
+; (docs/passwords.md).  HMAC-SHA1, 6 digits, 30-second steps: the defaults every app understands.
+;   (totp.secret entropy)              a fresh 20-byte secret
+;   (totp.uri issuer account secret)   the otpauth:// URI to show as a QR code (lib/qr.pure)
+;   (totp.code secret now)             the code at time now (ms)
+;   (totp.match secret given now last) the step a typed code is valid for, -1 if none: the current step or one
+;                                      either side (clock drift), and only steps after `last`, the step last used,
+;                                      so a code is accepted once (RFC 6238 section 5.2)
+; The secret is a secret: store it encrypted ((encrypt ...), docs/encryption.md), as framework/auth.pure does.
+
+(def totp.step () 30000)
+(def totp.pow10 (n) (for i 0 n p 1 (* p 10)))
+(def totp.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def totp.hotp ((key bytes) counter digits) ; RFC 4226 section 5.3: dynamic truncation
+  (let h (hmac-sha1 key (totp.be64 counter)) (let o (band (bget h 19 0) 15)
+    (% (bor (shl (band (bget h o 0) 127) 24) (bor (shl (bget h (+ o 1) 0) 16) (bor (shl (bget h (+ o 2) 0) 8) (bget h (+ o 3) 0))))
+       (totp.pow10 digits)))))
+(def totp.text (code digits) bytes (bytes digits i (+ 48 (% (/ code (totp.pow10 (- (- digits 1) i))) 10))))
+(def totp.counter (now) (if (< now 0) 0 (/ now (totp.step))))
+(def totp.code ((key bytes) now) bytes (totp.text (totp.hotp key (totp.counter now) 6) 6))
+(def totp.digit (c) (and (>= c 48) (<= c 57)))
+(def totp.parse ((s bytes)) ; the typed code as an int, -1 unless six digits (spaces ignored: "123 456")
+  (let n (for i 0 (len s) n 0 (+ n (totp.digit (bget s i 0))))
+    (if (or (!= n 6) (< 0 (for i 0 (len s) bad 0 (bor bad (not (or (totp.digit (bget s i 0)) (== (bget s i 0) 32))))))) -1
+      (for i 0 (len s) v 0 (if (totp.digit (bget s i 0)) (+ (* v 10) (- (bget s i 0) 48)) v)))))
+(def totp.match ((key bytes) (given bytes) now last)
+  (let g (totp.parse given) (let c (totp.counter now)
+    ; all three steps are computed whatever matches, so the time says nothing about which one did
+    (let a (== g (totp.hotp key (- c 1) 6)) (let b (== g (totp.hotp key c 6)) (let e (== g (totp.hotp key (+ c 1) 6))
+      (if (< g 0) -1
+        (if (and b (> c last)) c (if (and a (> (- c 1) last)) (- c 1) (if (and e (> (+ c 1) last)) (+ c 1) -1))))))))))
+(def totp.secret ((entropy bytes)) bytes (bytes.slice (blake3 (bytes.concat "totp.secret " entropy)) 0 20))
+(def totp.b32 ((secret bytes)) bytes (let e (codec.b32 secret) (bytes.slice e 0 (bytes.index-of-byte (bytes.concat e "=") 61))))
+(def totp.uri ((issuer bytes) (account bytes) (secret bytes)) bytes
+  (bytes.cat3 (bytes.cat3 "otpauth://totp/" (codec.pct-encode issuer 0) (bytes.concat ":" (codec.pct-encode account 0)))
+    (bytes.concat "?secret=" (totp.b32 secret))
+    (bytes.cat3 "&issuer=" (codec.pct-encode issuer 0) "&algorithm=SHA1&digits=6&period=30")))
+
+; ---- tests: RFC 6238 appendix B (SHA-1, 8 digits) and RFC 4226 appendix D
+(def totp.k () bytes "12345678901234567890")
+(def totp-at (t) bytes (totp.text (totp.hotp (totp.k) (/ t 30) 8) 8))
+(test totp-rfc6238 (and (and (bytes.eq (totp-at 59) "94287082") (bytes.eq (totp-at 1111111109) "07081804"))
+  (and (and (bytes.eq (totp-at 1111111111) "14050471") (bytes.eq (totp-at 1234567890) "89005924")) (and (bytes.eq (totp-at 2000000000) "69279037") (bytes.eq (totp-at 20000000000) "65353130")))))
+(test totp-rfc4226 (and (and (== (totp.hotp (totp.k) 0 6) 755224) (== (totp.hotp (totp.k) 1 6) 287082)) (== (totp.hotp (totp.k) 9 6) 520489)))
+(test totp-code (bytes.eq (totp.code (totp.k) 59000) "287082"))
+(test totp-parse (and (and (== (totp.parse "287 082") 287082) (== (totp.parse "012345") 12345)) (and (== (totp.parse "28708") -1) (== (totp.parse "28708a") -1))))
+(test totp-match-window (and (and (== (totp.match (totp.k) "287082" 59000 0) 1) (== (totp.match (totp.k) "287082" 89000 0) 1))
+  (and (== (totp.match (totp.k) "287082" 29000 -1) 1) (== (totp.match (totp.k) "287082" 119000 0) -1))))
+(test totp-match-once (== (totp.match (totp.k) "287082" 59000 1) -1))
+(test totp-uri (bytes.eq (totp.uri "Feed App" "ada@x" (totp.k)) "otpauth://totp/Feed%20App:ada%40x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Feed%20App&algorithm=SHA1&digits=6&period=30"))
+
+; ---- proofs
+(prove totp-match-after-last ((key bytes) (given bytes) now last) (let m (totp.match key given now last) (or (== m -1) (> m last))))
+(prove totp-match-near-now ((key bytes) (given bytes) now last) (let m (totp.match key given now last) (or (== m -1) (and (>= m (- (totp.counter now) 1)) (<= m (+ (totp.counter now) 1))))))
+(prove wrong-totp-match-any ((key bytes) (given bytes) now last) (>= (totp.match key given now last) 0))
