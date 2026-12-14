@@ -16,10 +16,10 @@ Mapping (the conventions are lib/pgcopy.pure's):
                                binary as its bytes); NULL is ""
   NAME_ciphertext        bytes NAME, decrypted from Lockbox at load (lib/lockbox.pure) and stored in an
                                (encrypted KEY ...) field: encrypted again under the runtime's key KEY
-With --options, a nullable column (other than ids, booleans, Lockbox and indexed or clause-named ones) is an
+With --options, a nullable column (other than ids, booleans, Lockbox and clause-named ones) is an
 option<int> or option<bytes> field instead (docs/tables.md, Optional fields): NULL is none, not a sentinel.
 
-Indexes: a unique index over NOT NULL plain columns becomes (unique ...); any other index over plain columns (partial,
+Indexes: a unique index over NOT NULL (or, with --options, optional) columns becomes (unique ...); any other index (partial,
 nullable, more than the table allows as unique) becomes a non-unique (index ...); expression indexes are left out.
 Tables without an id get a composite key from a unique index over NOT NULL integer columns, or are left out.
 """
@@ -148,12 +148,20 @@ def gen(tables, a):
             t2, _, cl = c.partition("=")
             extra.setdefault(t2, []).append(cl)
         keyf = [fnames[k]["f"] for k in key]
+        # --options: nullable columns become option<int>/option<bytes>, except where a clause needs a plain field.  Indexes
+        # take options (none sorts first; a unique index lets many rows hold none, as Postgres does with NULL)
+        if a.options:
+            used_f = {w for x in extra.get(T, []) for w in re.findall(r"[\w.-]+", x)}
+            for f in fields:
+                if f["null"] and not f["lock"] and f["rd"] not in ("id", "bool") and f["f"] not in keyf and f["f"] not in used_f:
+                    f["opt"] = "option<int>" if f["ty"] == "int" else "option<bytes>"
+                    f["ty"] = f["opt"]
         idx, names = [], set()
         for ix in t["idx"]:
             fs = [fnames.get(n) for n in ix["cols"]]
             if not fs or any(f is None or f["lock"] for f in fs) or [f["f"] for f in fs] == keyf:
                 continue
-            uniq = ix["unique"] and not ix["partial"] and all(not f["null"] for f in fs) and len(fs) <= 4
+            uniq = ix["unique"] and not ix["partial"] and all(not f["null"] or f.get("opt") for f in fs) and len(fs) <= 4
             if not uniq and len(fs) + len(key) > 6 or len(fs) > 4:
                 continue
             nm = "by-" + "-".join(f["f"] for f in fs)
@@ -162,13 +170,6 @@ def gen(tables, a):
                 continue
             names.add(nm)
             idx.append(f"({'unique' if uniq else 'index'} {nm} {' '.join(f['f'] for f in fs)})")
-        # --options: nullable columns become option<int>/option<bytes>, except where a clause needs a plain field
-        if a.options:
-            used_f = {w for x in idx + extra.get(T, []) for w in re.findall(r"[\w.-]+", x)}
-            for f in fields:
-                if f["null"] and not f["lock"] and f["rd"] not in ("id", "bool") and f["f"] not in keyf and f["f"] not in used_f:
-                    f["opt"] = "option<int>" if f["ty"] == "int" else "option<bytes>"
-                    f["ty"] = f["opt"]
         p = prefix(T, used)
         out.append("")
         out.append(f"(table {T} \"{p}\" " + " ".join(f"({f['f']} {f['ty']})" for f in fields))
