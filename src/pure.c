@@ -73,6 +73,7 @@
 #include "solver.c"
 #include "smt.c"
 #include "float.c"
+#include "deflate.c"
 #include "db.c"
 #include "dbfile.c"
 #include "dbstore.c"
