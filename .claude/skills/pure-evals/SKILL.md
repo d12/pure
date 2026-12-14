@@ -36,7 +36,7 @@ For each app in turn, start its builders **in one message** (parallel), one `Age
 
 Do not run apps in parallel with each other: builders of one app share the machine fairly; more at once distorts time.
 
-When each builder returns, copy from its result's usage line the `duration_ms`, `total_tokens` and `tool_uses` into
+When each builder returns, copy from its result's `<usage>` block the `duration_ms`, `subagent_tokens` (store it as `total_tokens`) and `tool_uses` into
 `RUN_DIR/metrics.json` as `{"APP-LANG": {"duration_ms": .., "total_tokens": .., "tool_uses": .., "status": "finished"}}`
 (`"failed"` if it errored, `"stopped"` if you stopped it). Keep its final report text for step 5. Then kill anything
 it left running: `pkill -f RUN_DIR` (and check `ss -ltnp` for stray servers).
