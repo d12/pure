@@ -22,7 +22,7 @@ The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables
 - `(encrypted "KEY" f...)`: `bytes` fields stored encrypted under the runtime's key `KEY`, bound to their table, field and row; reads give the plaintext (`docs/encryption.md`). Not indexable.
 - `(search IX s... f...)`: a text search index: `int` scope fields, then the `bytes` fields searched; ranked substring search, every-word search and trigram similarity, kept in step by `save` and `del` (`docs/search.md`). Load `lib/search.pure` and what it loads.
 
-Fields are `int` or `bytes`; nested records, sums and arrays are not stored (encode them as bytes, or use another table).
+Fields are `int`, `bytes`, `option<int>` or `option<bytes>` (Optional fields, below); nested records, other sums and arrays are not stored (encode them as bytes, or use another table).
 
 Loading the form is pure text expansion (`PURE_SHOW_TABLES=1` prints it): the generated definitions are type checked, compiled, traced, selected and proved exactly like hand-written ones, so tables add no new trusted machinery below the reader. Load `lib/table.pure` with any program that declares a table. Names are global, so a table cannot share a name with a function (the feed app's join table is `follows` because `follow` is a handler, and its sessions table is `token` because `framework/session.pure` owns the `session.` names).
 
@@ -176,6 +176,19 @@ Keys, inside the table's index range: `P \1 x \0 by...` → `be64 count, be64 su
 The dependent rows are handled first and the row's own delete comes last, so `T.del-removes` is still proved (with `restrict`, as "blocked, or removed"). `T.del-stays-inside` is not generated for a table with `cascade` or `nullify`, since its delete now writes other tables. A table cannot cascade into itself (that would be recursion): a tree of rows (replies to comments) uses `nullify` or `restrict` and deletes level by level in the app. Neither clause changes the bytes rows and entries occupy except for the reference's index, which is part of the layout like any index.
 
 `examples/references.pure` (teams, people, posts and notes) tests each mode and proves every generated claim: 27 claims in 12 s (with the libraries it loads) on the sandbox Xeon, the longest `person.del-removes` (5.4 s, two cascades and a nullify as opaque summaries).
+
+## Optional fields
+
+A nullable column is `(f option<int>)` or `(f option<bytes>)`, the `option<T>` sum of `lib/list.pure` (load it before the table). `none` is its own value, so a height of 0, an empty bio or a `MIN` timestamp is never mistaken for "no value", and every reader has to say what none means: `case`, or `option.get` with a default.
+
+```
+(table climber "c" (id int) (name bytes) (height option<int>) (bio option<bytes>) (gym int) (key id) (index by-gym gym))
+(case option<int> (. climber height r) (none () "-") (some (h) (bytes.concat (bytes.format-int h) " cm")))
+```
+
+An optional field is stored like a `bytes` field: empty for none; for `option<int>` the 8-byte value, for `option<bytes>` a 1 byte and then the value. The zero row (`T.get` of an absent key) has every optional field none. Its codec claim (`bounded-T.codec-f`) states that none comes back as none and some as the same value; on `examples/optional.pure` the `option<int>` one is proved and the `option<bytes>` one is proved for values up to 8 bytes, like every bytes field after the first.
+
+An optional field cannot be a key, nor be named by an index, search, rollup, reference, encryption or one of the built-in checks (each wants a plain `int` or `bytes`); a `(check NAME (fn F))` sees the whole record and can test it. Changing a field between `int` and `option<int>` changes the layout, so it takes a migration. `examples/optional.pure` has the tests and claims.
 
 ## Migrations
 
