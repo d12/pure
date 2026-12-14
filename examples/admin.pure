@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/text.pure lib/list.pure lib/table.pure lib/folddata.pure lib/search.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure framework/admin.pure examples/admin/tables.pure examples/admin/admin.gen.pure
+; load: lib/bytes.pure lib/ints.pure lib/text.pure lib/list.pure lib/table.pure lib/folddata.pure lib/search.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure framework/admin.pure lib/codec.pure lib/svg.pure lib/chart.pure examples/admin/tables.pure examples/admin/admin.gen.pure
 ; Admin screens generated from table declarations (docs/admin.md): list, show, new, edit and delete for every table in
 ; examples/admin/tables.pure, each write committed with its audit entry.  The app decides who is staff and checks
 ; CSRF (session.check), then hands the request to the generated adm.handle.
@@ -14,7 +14,8 @@
 ; figures (--dashboard figures)
 (def publish ((d db) (r post)) post (with post r (rank (make option<int> some 1))))
 (def figures ((d db) (c admin.ctx)) (arr admin.stat)
-  (arr 2 i (if (== i 0) (admin.stat-of "Content" "posts" (post.count d) (admin.url c "post" "")) (admin.stat-of "Content" "authors" (author.count d) ""))))
+  (arr 3 i (if (== i 0) (admin.stat-of "Content" "posts" (post.count d) (admin.url c "post" "")) (if (== i 1) (admin.stat-of "Content" "authors" (author.count d) "")
+    (admin.chart-of "Content" "rows by table" (chart.bars (arr 2 k (if (== k 0) "posts" "authors")) (arr 2 k (if (== k 0) (post.count d) (author.count d))) 320 160 "#2563eb"))))))
 
 ; ---- tests: the generated handler on a small database
 (def ok-a ((s author.saved)) db (case author.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
@@ -100,4 +101,4 @@
 
 ; the dashboard: the app's figures, the tables, the latest changes
 (test admin-dashboard (let t (visit (. http.tx db (post-to (shop) "/admin/author/2/edit" "name=bea&why=ticket+12")) "/admin")
-  (and (has t "<th colspan=\"2\">Content</th>") (and (has t "href=\"/admin/post\">1</a>") (and (has t "Recent changes") (has t "why=ticket 12"))))))
+  (and (has t "<th colspan=\"2\">Content</th>") (and (and (has t "href=\"/admin/post\">1</a>") (has t "<img src=\"data:image/svg+xml,%3Csvg")) (and (has t "Recent changes") (has t "why=ticket 12"))))))

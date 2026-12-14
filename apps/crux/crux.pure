@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure framework/multipart.pure framework/params.pure apps/crux/schema.pure apps/crux/shapes.pure
 ; Crux (d12/crux-app) on Pure: the server the React app talks to, over Crux's own tables (apps/crux/README.md).
 ; The front end is Crux's build, served as files; this file answers the pages and the JSON it asks for, in the
 ; shapes its TypeScript types name (apps/crux/shapes.pure).  apps/crux/ROUTES.md lists every Crux route and which
@@ -390,8 +390,8 @@
 (def suggestion ((g bytes) uid) json (json.obj (json.f+ (json.f "grade" (json.str g)) (json.f "user_id" (json.int uid)))))
 ; ratings (ClimbRating: 1..5, the climb's average and count kept with it) and grade proposals (the climb's grade is the
 ; rounded average position of the setter's grade and every proposal, ClimbGradeProposal#recalculate_calculated_grade)
-(def body-int ((q http.request) (name bytes)) (let b (. http.request body q) (if (> (len b) 0) (json.get-int b name 0) (let v (http.query q name) (if (bytes.is-int v) (bytes.parse-int v) 0)))))
-(def body-str ((q http.request) (name bytes)) bytes (let b (. http.request body q) (if (and (> (len b) 0) (json.valid b)) (json.get-str b name) (http.query q name))))
+(def body-int ((q http.request) (name bytes)) (params.int q name 0)) ; params as Rails reads them: JSON, form or query (framework/params.pure)
+(def body-str ((q http.request) (name bytes)) bytes (params.str q name))
 (def ratings-ok ((s climb_ratings.saved) (d db)) db (case climb_ratings.saved s (ok (d2) d2) (taken (i) d)))
 (def avg-text (sum n) bytes ; sum/n as Ruby prints a Float: up to 15 decimals, trailing zeros dropped, at least one
   (if (== n 0) "" (let w (/ sum n) (let r (- sum (* w n))

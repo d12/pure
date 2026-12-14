@@ -93,7 +93,7 @@ rows, more than a page (50) of rows.
 ## Dashboard
 
 The first page shows, above the tables and their row counts, the app's figures and below them the last five audit
-entries. `--dashboard figures` names a function returning `(arr admin.stat)`, each `(panel label value link)`;
+entries. `--dashboard figures` names a function returning `(arr admin.stat)`, each `(panel label value link)`; A figure may be a chart instead: `(admin.chart-of panel label (chart.bars labels values w h color))` (or `chart.line`), an SVG document shown as an image under its label (`html.svg-img`: percent-encoded into a `data:` URL, so it can neither end the attribute nor run script).
 consecutive figures with the same panel share a heading, and a figure with a link is one:
 
 ```
@@ -140,7 +140,7 @@ writes 331 KB that loads, type-checks and renders the dashboard in 0.26 s (`pure
 
 ## Limits
 
-- The dashboard shows figures, not charts.
+- Charts on the dashboard are bar and line charts of the app's own series (`admin.chart-of` over `lib/chart.pure`), drawn on the server as SVG; there is no interactive charting.
 - A search box lists every match of the query before paging (`T.IX.hits`); a query matching most of a large table
   costs a read per match.
 - Filters cover indexes over int fields or one bytes field; indexes naming option fields are not offered.
