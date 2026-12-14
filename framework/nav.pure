@@ -1,0 +1,36 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/route.pure
+; Moving between screens in one front end (docs/frontend-wasm.md, "Routing").  Links are real <a href> elements, so
+; they work before the module loads, open in a new tab with a modifier key or middle click (framework/ui.js lets those
+; through), and are what crawlers see.  A plain click is a message instead of a page load:
+;
+;   (nav.link node href)        an <a href> the shim turns into event "nav" (value = href)
+;   (nav.decode e)              "nav" -> (follow href), "url" (back/forward, or after a follow) -> (arrived path)
+;   (nav.go href)               the effect for a follow: history.pushState, then event "url" with the new path
+;   (nav.arrive title)          the effects for arriving on a screen: the tab's title, and focus on its heading, so a
+;                               screen reader announces the new screen as it would a page load
+;   (nav.heading text)          that heading: an <h1 tabindex=-1> (focusable by script, not in the tab order)
+;   (nav.match pat path) (nav.seg path k) (nav.id path k) (nav.query path name)
+;                               route patterns over a path ("/notes/:id", framework/route.pure's rules)
+; An app parses the path into its own route sum in decode, so update decides on parsed routes (no parser in a claim),
+; and keeps each screen's state in its model, so moving away and back loses nothing typed.  The server renders any
+; path by the same first step (the flags carry the path), so a deep link or a reload shows the right screen at once.
+(sum nav.event (none) (follow (href bytes)) (arrived (path bytes)))
+(def nav.decode ((e ui.ev)) nav.event
+  (if (ui.is e "nav") (make nav.event follow (. ui.ev value e)) (if (ui.is e "url") (make nav.event arrived (. ui.ev value e)) (make nav.event none))))
+(def nav.link ((n view.node) (href bytes)) view.node (view.on (view.attr n "href" href) "nav"))
+(def nav.a ((href bytes) (text bytes)) (arr view.node) (view.leaf (view.text (nav.link (view.n "a") href) text)))
+(def nav.go ((href bytes)) ui.fx (make ui.fx go href))
+(def nav.heading ((text bytes)) (arr view.node) (view.leaf (view.text (view.attr (view.n "h1") "tabindex" "-1") text)))
+(def nav.arrive ((title bytes)) (arr ui.fx) (arr 2 i (if (== i 0) (make ui.fx title title) (make ui.fx focus "h1"))))
+(def nav.path ((href bytes)) bytes (let q (bytes.index-of-byte href 63) (route.trim (if (< q 0) href (bytes.slice href 0 q)))))
+(def nav.match ((pat bytes) (href bytes)) (route.match pat (nav.path href)))
+(def nav.seg ((href bytes) k) bytes (http.pct-decode (bytes.split-nth (nav.path href) 47 k)))
+(def nav.id ((href bytes) k) (let s (nav.seg href k) (if (and (bytes.is-int s) (> (len s) 0)) (bytes.parse-int s) -1)))
+(def nav.query ((href bytes) (name bytes)) bytes
+  (let q (bytes.index-of-byte href 63) (if (< q 0) "" (http.form (bytes.slice href (+ q 1) (len href)) name))))
+
+(test nav-decodes (and (case nav.event (nav.decode (ui.event (ui.msg "nav" "" "/notes/3"))) (follow (h) (bytes.eq h "/notes/3")) (arrived (p) 0) (none () 0))
+  (case nav.event (nav.decode (ui.event (ui.msg "url" "0" "/about"))) (arrived (p) (bytes.eq p "/about")) (follow (h) 0) (none () 0))))
+(test nav-parses (and (and (nav.match "/notes/:id" "/notes/12/?q=a") (== (nav.id "/notes/12?x=1" 2) 12))
+  (and (bytes.eq (nav.query "/?q=caf%C3%A9&n=2" "q") "café") (and (not (nav.match "/notes/:id" "/notes")) (== (nav.id "/notes/x" 2) -1)))))
+(test nav-link-markup (bytes.eq (html.bytes (view.html (nav.a "/about" "About"))) "<a data-ev=\"nav\" href=\"/about\">About</a>"))

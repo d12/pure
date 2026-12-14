@@ -60,7 +60,7 @@ export async function start(root, url, flags = "", now, hot = false) {
         fetch(url, init).then(async r => send(tag, r.status, await r.text()), () => send(tag, 0, ""));
         break;
       }
-      case "go": history.pushState(null, "", f[1]); send("url", 0, location.pathname + location.search); break;
+      case "go": history.pushState(null, "", f[1]); scrollTo(0, 0); send("url", 0, location.pathname + location.search); break; // a new screen starts at its top, as a page load would
       case "replace": history.replaceState(null, "", f[1]); break;
       case "after": setTimeout(() => send(f[2], 0, ""), f[1]); break;
       case "focus": { const el = root.querySelector(f[1]); if (el) el.focus(); break; }
@@ -72,6 +72,8 @@ export async function start(root, url, flags = "", now, hot = false) {
   root.addEventListener("click", e => {
     const t = target(e); if (!t || t.tagName === "FORM" || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
     if (t.tagName === "BUTTON" && t.type === "submit" && t.form && t.form.dataset.ev && !t.dataset.ev) return;
+    // a link opened in a new tab or window, or downloaded, is the browser's: only a plain left click is a message
+    if (t.tagName === "A" && (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0 || t.target === "_blank" || t.hasAttribute("download"))) return;
     e.preventDefault(); send(t.dataset.ev, t.dataset.arg || "", t.getAttribute("href") || "");
   });
   root.addEventListener("submit", e => {
