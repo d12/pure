@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure fmt [--check] FILES | pure lsp | pure dap | pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] | pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure map FILES [NAME | PREFIX. ...] | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] [--watch] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]] | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...] [--write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--log FILE] [--log-rate N] [--log-format FN] [--limit NAME=N/MS]... [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=form:FIELD:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--drain-ms N] [--max-conns N] [--idle-ms N] [--read-ms N] [--metrics FILE] [--pid-file FILE] [--takeover] (docs/deploy.md) | pure backup (export|verify|restore|list) ... | pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--key FILE] [--tls-ca FILE] (pure serve ... --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads]: docs/db-server.md)\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure fmt [--check] FILES | pure lsp | pure dap | pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] | pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure map FILES [NAME | PREFIX. ...] | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] [--watch] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure merkle FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]] | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...] [--write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--log FILE] [--log-rate N] [--log-format FN] [--limit NAME=N/MS]... [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=form:FIELD:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] [--drain-ms N] [--max-conns N] [--idle-ms N] [--read-ms N] [--metrics FILE] [--pid-file FILE] [--takeover] (docs/deploy.md) | pure backup (export|verify|restore|list) ... | pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--key FILE] [--tls-ca FILE] (pure serve ... --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads]: docs/db-server.md)\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 /* Why a test failed: its body is read again and walked down the path that made it 0: the first false operand of an
  * and, the branch an if took, the body of a let (kept as a prefix, so every subexpression evaluated is closed).  At the
  * first expression that is none of those, it and each operand that is not a literal are evaluated, each as a
@@ -38,6 +38,25 @@ static void test_why(int sym) {
 }
 /* pure watch: the explanation adds definitions, so it runs in a child and the watched store stays as it was */
 static void test_why_fork(int sym) { fflush(stdout); pid_t p = fork(); if (p == 0) { why_ind = "  "; test_why(sym); fflush(stdout); _exit(0); } if (p > 0) waitpid(p, NULL, 0); }
+/* PURE_TRACE=FILE (tools/verify.py, docs/agent-loop.md): what this run's output can depend on, for selecting browser checks.
+ * One block, appended in one write beside the lines tools/deptrace.c logs: P and the files loaded, then D NAME MERKLE for
+ * each definition used, then E.  A Merkle hash covers the definition and everything it calls, so a block still matches
+ * after an edit that touched only tests, claims, comments or definitions this run never used. */
+static void trace_note(int *syms, int n, char **extra, int nextra) {
+    const char *p = getenv("PURE_TRACE"); if (!p || !*p) return;
+    Buf b = { 0 }; bprintf(&b, "P");
+    for (int i = 0; i < ld_n + nextra; i++) { const char *f = i < ld_n ? ld_paths[i] : extra[i - ld_n]; char r[PATH_MAX]; bprintf(&b, " %s", realpath(f, r) ? r : f); }
+    bprintf(&b, "\n");
+    for (int i = 0; i < n; i++) { Def *d = defs[syms[i]]; if (!d) continue; merkle(d); bprintf(&b, "D %s %016llx%016llx\n", sym_name[d->sym], (unsigned long long)d->mk.a, (unsigned long long)d->mk.b); }
+    bprintf(&b, "E\n"); int fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) { if (write(fd, b.p, b.n) != (ssize_t)b.n) {} close(fd); } free(b.p);
+}
+static void trace_all(const char *cmd) { /* a run's definitions: serve, run and build execute no test or claim */
+    if (!getenv("PURE_TRACE") || !strcmp(cmd, "wasm") || !strcmp(cmd, "merkle")) return;
+    int code = !strcmp(cmd, "serve") || !strcmp(cmd, "run") || !strcmp(cmd, "build"), *s = xmalloc((nall + 1) * sizeof(int)), n = 0;
+    for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d && !(code && (d->kind == D_TEST || d->kind == D_PROVE))) s[n++] = all_syms[i]; }
+    trace_note(s, n, 0, 0); free(s);
+}
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 /* ---- claims the solver leaves open (unknown, bounded, outside the fragment) are run on random inputs, on the claim's
  * own compiled code: a sample where it is false is a real counterexample (no encoding stands between it and the
@@ -142,7 +161,9 @@ int main(int argc, char **argv) {
         H *fh = xmalloc(nf * sizeof(H)); for (int i = 0; i < nf; i++) { size_t n; char *s = read_file(files[i], &n); fh[i] = hbytes(s, n); free(s); }
         char hx[33]; hex_h(files_version(fh, nf), hx); printf("%s\n", hx); return 0; }
     if (!strcmp(argv[1], "wasm")) for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--watch")) { wasm_watch(files, nf, argc > 4 ? argv[4] : "out.wasm"); break; } /* src/wasm.c: returns in each build's child */
-    double t0 = now(); load_files(files, nf); double tload = now() - t0;
+    double t0 = now(); load_files(files, nf); double tload = now() - t0; trace_all(argv[1]);
+    if (!strcmp(argv[1], "merkle")) { for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (!d) continue; merkle(d); /* tools/verify.py compares these with a trace */
+            printf("%s %016llx%016llx\n", sym_name[d->sym], (unsigned long long)d->mk.a, (unsigned long long)d->mk.b); } return 0; }
     if (!strcmp(argv[1], "map")) return map_main(argc, argv, named, nnamed); /* src/map.c */
     if (!strcmp(argv[1], "watch")) { int proofs = 1; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); } return watch_main(proofs); } /* src/watch.c */
     if (!strcmp(argv[1], "wasm")) return wasm_main(argc, argv); /* src/wasm.c */
@@ -169,7 +190,7 @@ int main(int argc, char **argv) {
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
         if (reads) tcx_open = 1; /* read sets are only known from a run */
         const char *only = getenv("PURE_TEST_ONLY"); int nrun = 0; /* names or prefixes, comma-separated: run only those tests */
-        for (int i = 0; i < ntests; i++) { if (only && !name_in_prefixes(sym_name[tests[i].sym], only)) continue; nrun++; run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); test_why(tests[i].sym); } }
+        for (int i = 0; i < ntests; i++) { if (only && !name_in_prefixes(sym_name[tests[i].sym], only)) continue; nrun++; run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; char w[600]; printf("FAIL %s => %lld%s\n", sym_name[tests[i].sym], (long long)tests[i].result, wt_where(tests[i].sym, w, sizeof w)); test_why(tests[i].sym); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) if (!only || name_in_prefixes(sym_name[tests[i].sym], only)) avg += tests[i].ntrace;
         tcx_flush();
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", nrun, fail, tc * 1e3, tr * 1e3, nrun ? avg / nrun : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
@@ -180,14 +201,15 @@ int main(int argc, char **argv) {
             char cex[4096] = ""; double t1 = now(); char note[200] = ""; const char *e = getenv("PURE_SAMPLES"); int ns = e ? atoi(e) : 1000, r, ran = 0;
             /* first a short run of random inputs (at most 200, 1 s): a false claim the solvers cannot settle would otherwise wait
              * for their timeouts (minutes on whole-page view claims) before the same samples refute it */
-            if (sample_claim(d, ns < 200 ? ns : 200, 1, cex, sizeof cex, &ran) == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
+            if (prove_cached(d) != 1 && sample_claim(d, ns < 200 ? ns : 200, 1, cex, sizeof cex, &ran) == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
             else { cex[0] = 0; r = prove(d, cex, sizeof cex); }
             if (!note[0] && (r == 2 || r == -1 || r == -2)) { /* open: random inputs on the compiled claim (PURE_SAMPLES, default 1000; 0: off) */
                 int sr = sample_claim(d, ns, 20, cex, sizeof cex, &ran);
                 if (sr == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
                 else if (sr == 0) snprintf(note, sizeof note, "; %d random samples hold", ran);
                 else if (sr == -2) snprintf(note, sizeof note, "; %d random samples held, then one ran past 20 s", ran > 0 ? ran - 1 : 0); }
-            printf("%-28s %s%s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", note, (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
+            char w[600]; if (r == 1) w[0] = 0; else wt_where(d->sym, w, sizeof w);
+            printf("%-28s %s%s %s (%.1f ms)%s\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", note, (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3, w);
             bad += r != 1; }
         if (pcx_hits) fprintf(stderr, "%llu verdicts reused from the proof cache\n", (unsigned long long)pcx_hits);
         if (sv_uc_hits) fprintf(stderr, "%llu solver queries answered from the query cache\n", (unsigned long long)sv_uc_hits);

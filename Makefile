@@ -25,7 +25,12 @@ LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 .PHONY: all draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
-all: $(PURE)
+all: $(PURE) $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
+
+# What browser checks read, for tools/verify.py's selection (LD_PRELOAD, Linux only; docs/agent-loop.md)
+build/deptrace.so: tools/deptrace.c
+	@mkdir -p build
+	$(CC) -O2 -shared -fPIC -o $@ tools/deptrace.c -ldl
 
 $(PURE): $(SRCS) build/aws-lc/host/libcrypto.a build/pure-rt build/pure-rt-lite
 	@mkdir -p build

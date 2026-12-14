@@ -238,7 +238,8 @@ static const char *w_fm_name(int p) {
 }
 static int w_fm_file(int p) { return p == DB_INFL || p == DB_DEFL || p == DB_CRC32 ? 1 : p == DB_GRPI || p == DB_GRPB ? 2 : 0; } /* fm.pure, zl.pure, grp.pure */
 static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, strlen(n)) : -1; }
-static int w_need_fm;
+static int w_need_fm; static char *w_fm_paths[3]; static int w_nfm, w_trace; /* loaded here, for trace_note */
+static void trace_note(int *syms, int n, char **extra, int nextra); /* src/drivers.c */
 static void w_load_fm(int f) { /* lib/fm.pure, lib/zl.pure or lib/grp.pure beside the binary's build/ directory, or under $PURE_LIB */
     const char *nm = f == 2 ? "grp.pure" : f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
     const char *mk = f == 2 ? "grp.ids" : f ? "zl.crc32" : "fm.fmt"; if (defs[intern(mk, strlen(mk))]) return; /* the program loaded it itself (lib/float.pure needs lib/fm.pure) */
@@ -246,7 +247,7 @@ static void w_load_fm(int f) { /* lib/fm.pure, lib/zl.pure or lib/grp.pure besid
     else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/%s (set PURE_LIB)", nm); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
         snprintf(path, sizeof path, "%s/../lib/%s", exe, nm); }
     if (access(path, R_OK)) die("wasm: these primitives need %s (set PURE_LIB to the directory holding %s)", path, nm);
-    size_t n; char *src = read_file(path, &n); load_text(src, n);
+    size_t n; char *src = read_file(path, &n); load_text(src, n); if (w_nfm < 3) w_fm_paths[w_nfm++] = strdup(path);
 }
 
 /* ---- definitions */
@@ -586,6 +587,7 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
         wuleb(&ns, cnt); for (int f = 0; f < w_nfsz; f++) if (w_fsym[f] >= 0) { wuleb(&ns, f); wname(&ns, sym_name[w_fsym[f]]); } /* no imports: code index = function index */
         wname(&s, "name"); wbyte(&s, 1); wuleb(&s, ns.n); bput(&s, ns.p, ns.n); free(ns.p); wsec(&m, 0, &s); }
     if (st) { st->nfn = n; st->code = codebytes; st->data = (int)w_data.n; }
+    if (w_trace) trace_note(order, n, w_fm_paths, w_nfm); /* what the module was built from: tools/verify.py */
     free(order); free(seen); return m;
 }
 static int w_bysz(const void *a, const void *b) { return w_fsz[*(const int *)b] - w_fsz[*(const int *)a]; }
@@ -607,7 +609,7 @@ static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... 
         if (!strcmp(argv[i], "--watch") || !strcmp(argv[i], "--names")) { w_names = 1; continue; }
         if (!strcmp(argv[i], "--sizes") || !strcmp(argv[i], "--gzip")) continue;
         int s = intern(argv[i], strlen(argv[i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[i]); roots[nr++] = s; }
-    double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0, step);
+    double t0 = now(); WStat st; w_trace = 1; Buf m = w_module(roots, nr, NULL, &st, 0, step); w_trace = 0;
     /* written beside and renamed over: pure serve --files maps the old file, which must not change under it (src/blob.c) */
     char tp[4200]; snprintf(tp, sizeof tp, "%s.%d.tmp", argv[4], (int)getpid());
     FILE *f = fopen(tp, "wb"); if (!f || fwrite(m.p, 1, m.n, f) != m.n || fclose(f) || rename(tp, argv[4])) { unlink(tp); die("cannot write %s", argv[4]); }
