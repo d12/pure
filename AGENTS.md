@@ -26,7 +26,7 @@ Optimise, in this order of concern:
 
 Two conventional concessions are deliberately dropped:
 
-- **Human ergonomics.** The surface syntax is an interchange format for agents. Do not add sugar, readability features or convenience syntax that costs any of the goals above. Documentation, not syntax, is what makes the language usable.
+- **Human ergonomics.** The surface syntax is an interchange format for agents. Do not add sugar, readability features or convenience syntax that costs any of the goals above. Documentation, not syntax, is what makes the language usable. The sugar that exists (`src/sugar.c`) is spelling only: it becomes core forms before hashing, so it costs nothing; keep any addition to that rule.
 - **Portability.** Target only these machines, and hyper-optimise for them:
   - Production: AWS Graviton4 (Neoverse V2, Armv9.0-A), AArch64 Linux.
   - Developer: Apple M2 Pro, arm64-apple-darwin.
@@ -42,6 +42,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/base.c` | Utilities, buffers, hashing, symbol table, s-expression reader. |
 | `src/os.c` | The only place Linux and macOS differ (apart from the `MAP_JIT` path in `runtime.c`/`pack.c`): epoll/kqueue, `fdatasync`/`F_FULLFSYNC`, `fallocate`, `accept4`. |
 | `src/blake3.c` | In-tree BLAKE3 (`hbytes`, the 128-bit content hash); checked by `make blake3-check`. |
+| `src/sugar.c` | Sugar for writing by hand (`cond`, variadic `+ * and or min max band bor bxor`, `arr-of`, `str`), rewritten as core s-expressions before conversion so hashes and proofs never see it; the hints for common mistakes (`word_hint`, `near_name`). `(. field e)` is resolved in `src/ast.c` (`sx_ty`). `docs/tutorial.md`, `examples/sugar.pure`. |
 | `src/ast.c` | AST, types, definitions, conversion from s-expressions, Merkle hashing. |
 | `src/types.c` | Local type check (int, bytes, (arr T), records, sums); codegen only uses the field indices and tags it resolves. |
 | `src/codegen.c` | x86-64 and ARM64 code generators (register allocation, emission). |
@@ -93,6 +94,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `apps/crux/` | The port of Crux (`d12/crux-app`) to Pure: tables and JSON shapes generated from Crux's repository (`gen.sh`), the app (`crux.pure`), its tests, and `ROUTES.md`, the checklist of Crux's routes (`routes.py`). `apps/crux/README.md`. |
 | `apps/crux/wasm/` | Crux's screens as Pure front ends compiled to WebAssembly (`docs/frontend-wasm.md`, stage 5): `climbs.pure` (the climbs list), `climb.pure` (the climb page, Mark as sent, comments), `gyms.pure` (gym search), `gym.pure` (the gym page), `serve.pure` (`cw.main`: the port's `handle` plus the server-rendered screens), `strings.py` (writes `strings.pure` and `strings.LANG.pure`, Crux's words in its 10 languages: generated, never edit), `crux.css`; `tests/crux-wasm.cjs` runs them in Chromium on the demo database. `apps/crux/wasm/README.md`. |
 | `docs/deploy.md` | Running in production: stopping, takeover deploys, supervision, limits, health and metrics, the chaos and soak results, a first-node checklist and what still needs real accounts. |
+| `docs/tutorial.md` | Getting started by hand: a first file, types, `cond`, loops, arrays and bytes, records and sums, proofs, a program, the errors you will meet. Its code is `examples/tutorial.pure`. |
 | `docs/tooling.md` | Developer tooling: `pure fmt`, the misplaced-paren hint, the language server, the debugger. |
 | `docs/logging.md` | Logging: the `(log bytes)` field of any result the host reads, `--log FILE`, `--log-rate N`, the framework's access line (`http.access-line`), `examples/logging.pure`. |
 | `docs/modules.md` | Modules: `(module P)` as a file's first form makes `.x` mean `P.x` there and keeps every definition in `P`; a text rewrite before parsing (`mod_rewrite` in `src/store.c`), so hashes and selection are unchanged. |

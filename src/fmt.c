@@ -47,7 +47,7 @@ static int fmt_header(FN *l, int nparts) {
     FN *h = l->kid[0]; if (h->k != 0) return 0;
     static const struct { const char *s; int n; } tb[] = { { "def", 2 }, { "prove", 2 }, { "test", 1 }, { "summary", 4 }, { "rec", 1 }, { "sum", 1 }, { "table", 1 }, { "migration", 1 }, { "codec", 1 },
         { "cached", 2 }, { "contract", 4 }, { "generic", 1 }, { "module", 1 }, { "fixture", 2 }, { "let", 2 }, { "lets", 0 }, { "chain", 1 }, { "if", 1 }, { "and", 1 }, { "or", 1 },
-        { "for", 5 }, { "while", 5 }, { "arr", 2 }, { "bytes", 2 }, { "flat", 2 }, { "case", 2 }, { "with", 2 }, { "new", 1 }, { "make", 2 }, { ".", 2 }, { "db-fold", 7 }, { "get", 1 }, { "bget", 1 } };
+        { "for", 5 }, { "while", 5 }, { "arr", 2 }, { "bytes", 2 }, { "flat", 2 }, { "case", 2 }, { "with", 2 }, { "new", 1 }, { "make", 2 }, { ".", 2 }, { "db-fold", 7 }, { "get", 1 }, { "bget", 1 }, { "cond", 0 }, { "arr-of", 0 }, { "str", 0 } };
     for (size_t i = 0; i < sizeof tb / sizeof *tb; i++) if (fmt_is(h, tb[i].s)) { int n = tb[i].n; if (fmt_is(h, "def") && nparts == 4) n = 3; return n; } /* (def f params T body) */
     if (l->nk >= 2 && l->kid[1]->k == 0) return 1; /* a call: a short first argument stays with the name */
     return 0;
@@ -93,7 +93,7 @@ static FN *fmt_sus_at, *fmt_sus_in;
 static void fmt_suspect(FN *l) {
     if (l->k != 1) return; int co = fmt_lind(l->t); /* the indentation of the line the form opens on: chains of lets on one line are common */
     int last = l->nk - 1; while (last > 0 && l->kid[last]->k == 2) last--; FN *h = l->nk ? l->kid[0] : 0;
-    if (!(fmt_is(h, "let") || fmt_is(h, "lets") || fmt_is(h, "chain") || fmt_is(h, "if") || fmt_is(h, "and") || fmt_is(h, "or") || fmt_is(h, "with") || fmt_is(h, "case"))) last = l->nk;
+    if (!(fmt_is(h, "let") || fmt_is(h, "lets") || fmt_is(h, "chain") || fmt_is(h, "if") || fmt_is(h, "and") || fmt_is(h, "or") || fmt_is(h, "with") || fmt_is(h, "case") || fmt_is(h, "cond"))) last = l->nk;
     for (int i = 1; i < last; i++) { FN *k = l->kid[i]; if (k->k == 2 || k->line <= l->line || !fmt_first_on_line(k->t)) continue; /* the continuation of a let or if may sit flush: chains */
         if (fmt_col(k->t) <= co && (!fmt_sus_at || k->line < fmt_sus_at->line)) { fmt_sus_at = k; fmt_sus_in = l; } } /* the earliest line: where it went wrong */
     for (int i = 0; i < l->nk; i++) fmt_suspect(l->kid[i]);
