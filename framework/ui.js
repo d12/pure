@@ -19,6 +19,13 @@ const LOG = 5000; // messages kept for hot reload; past that a new module reload
 export async function start(root, url, flags = "", now, hot = false) {
   let app = await load(url);
   let busy = false; const queue = [], log = [];
+  // Files the user picked or dropped stay here; the module gets "id TAB name TAB size TAB type TAB preview" lines
+  // (ui.files) and names a file by its id in an upload effect.  A preview URL is made only for raster images: shown
+  // by an <img>, such a blob runs nothing (framework/html.pure lets blob: through in src only).
+  const files = new Map(), xhrs = new Map(); let nfile = 0;
+  const RASTER = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"], clean = s => String(s).split("\t").join(" ").split("\n").join(" ").split("\r").join(" ");
+  const lines = list => [...(list || [])].map(f => { const id = "f" + ++nfile; files.set(id, f);
+    return [id, clean(f.name), f.size, clean(f.type), RASTER.includes(f.type) ? URL.createObjectURL(f) : ""].join("\t"); }).join("\n");
   function send(kind, arg, value) {
     queue.push(kind + "\t" + arg + "\t" + value); drain();
   }
@@ -26,10 +33,11 @@ export async function start(root, url, flags = "", now, hot = false) {
     if (busy) return; busy = true; // effects that finish while a step runs (or a module is swapped in) wait their turn
     while (queue.length) {
       let out; const m = queue.shift(), t = now ?? Date.now();
-      try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
+      try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e);
+        if (hot) shout("The step trapped; the state is unchanged.", "message: " + m.split("\t").join(" | ") + "\n\n" + (e && e.stack || e)); continue; }
       if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
       const [view, fx] = split(out);
-      morph(root, view);
+      morph(root, view); dialogs(); watch();
       for (const f of fx) effect(f);
     }
     busy = false;
@@ -44,18 +52,49 @@ export async function start(root, url, flags = "", now, hot = false) {
     if (log.length > LOG) { location.reload(); return; }
     const x = await load(next); busy = true; let out;
     try { for (const [m, t] of log) out = x.step(m, t); }
-    catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e); busy = false; drain(); return; }
-    app = x; swaps++; if (out) morph(root, split(out)[0]); busy = false;
+    catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e);
+      shout("The new module trapped replaying this page's messages; the old one keeps running.", String(e && e.stack || e)); busy = false; drain(); return; }
+    app = x; swaps++; shout(); if (out) { morph(root, split(out)[0]); dialogs(); watch(); } busy = false;
     drain();
   }
-  if (hot) { // ask for the module's ETag; a new one is a rebuild (pure wasm --watch, pure serve --reload --files)
-    let tag = null, n = 0, looking = false;
+  // Development only (hot): problems shown over the page, in a box outside the app's root that the patcher never
+  // touches.  shout() with no arguments takes it away.
+  let box = null;
+  function shout(title, text) {
+    if (!hot) return; if (box) { box.remove(); box = null; } if (!title) return;
+    box = document.createElement("div"); box.id = "pure-dev-error"; box.setAttribute("role", "alert");
+    box.style.cssText = "position:fixed;inset:auto 0 0 0;max-height:60vh;overflow:auto;z-index:2147483647;background:#1d1f21;color:#f5f5f5;border-top:4px solid #e5484d;padding:12px 16px;font:13px/1.45 ui-monospace,Menlo,monospace";
+    const h = document.createElement("strong"), pre = document.createElement("pre"), x = document.createElement("button");
+    h.textContent = title; pre.textContent = text || ""; pre.style.cssText = "margin:8px 0 0;white-space:pre-wrap"; x.textContent = "Dismiss"; x.style.cssText = "float:right"; x.onclick = () => shout();
+    box.append(x, h, pre); document.body.appendChild(box);
+  }
+  if (hot) { // ask for the module's ETag; a new one is a rebuild (pure wasm --watch, pure serve --reload --files); OUT.err is a failed one
+    let tag = null, n = 0, looking = false, failing = "";
     setInterval(async () => {
       if (looking) return; looking = true;
       try { const r = await fetch(url, { method: "HEAD", cache: "no-store" }), t = r.headers.get("etag") || r.headers.get("last-modified");
-        if (r.ok && t) { if (tag !== null && t !== tag) await swap(url + (url.includes("?") ? "&" : "?") + "hot=" + ++n); tag = t; } }
+        if (r.ok && t) { if (tag !== null && t !== tag) await swap(url + (url.includes("?") ? "&" : "?") + "hot=" + ++n); tag = t; }
+        const e = await fetch(url.split("?")[0] + ".err", { cache: "no-store" }), txt = e.ok ? await e.text() : "";
+        if (txt !== failing) { failing = txt; if (txt) shout("The last save did not build; the page runs the module before it.", txt); else if (box && box.dataset.build) shout(); }
+        if (txt && box) box.dataset.build = "1"; }
       catch (e) {} finally { looking = false; }
     }, 300);
+  }
+  // WebSockets (ui.fx socket): each named by its tag, opened again after a drop with a growing delay (1 s doubling to
+  // 30 s, back to 1 s once one stays open); every open is an "open" event, on which the app resumes what it follows
+  const socks = new Map();
+  function sock(tag, url) {
+    const o = { url, ws: null, wait: 1000, timer: 0, done: false };
+    const href = new URL(url, location.href); if (href.protocol === "http:" || href.protocol === "https:") href.protocol = href.protocol === "https:" ? "wss:" : "ws:";
+    const connect = () => {
+      const ws = o.ws = new WebSocket(href.href); let opened = 0;
+      ws.onopen = () => { opened = Date.now(); send(tag, "open", ""); };
+      ws.onmessage = e => { if (typeof e.data === "string") send(tag, "message", e.data); };
+      ws.onclose = e => { if (o.done || o.ws !== ws) return; if (opened && Date.now() - opened > 10000) o.wait = 1000; send(tag, "closed", String(e.code));
+        o.timer = setTimeout(connect, o.wait); o.wait = Math.min(o.wait * 2, 30000); };
+    };
+    o.stop = () => { o.done = true; clearTimeout(o.timer); if (o.ws) o.ws.close(1000); };
+    connect(); return o;
   }
   function effect(f) {
     switch (f[0]) {
@@ -71,8 +110,52 @@ export async function start(root, url, flags = "", now, hot = false) {
       case "focus": { const el = root.querySelector(f[1]); if (el) el.focus(); break; }
       case "title": if (f[1]) document.title = f[1]; break;
       case "store": try { localStorage.setItem(f[1], f[2]); } catch (e) {} break;
+      case "upload": { // XMLHttpRequest, not fetch: only it reports upload progress
+        const [, tag, prog, method, url, id, name] = f, file = files.get(id);
+        if (!file) { send(tag, 0, ""); break; }
+        const x = new XMLHttpRequest(); let pct = -1; xhrs.set(tag, x); x.open(method, url);
+        if (prog) x.upload.onprogress = e => { const p = e.total ? Math.floor(e.loaded * 100 / e.total) : 0; if (p !== pct) { pct = p; send(prog, e.loaded, String(e.total)); } };
+        x.onload = () => { xhrs.delete(tag); send(tag, x.status, x.responseText); };
+        x.onerror = x.onabort = () => { xhrs.delete(tag); send(tag, 0, ""); };
+        if (name) { const d = new FormData(); d.append(name, file, file.name); x.send(d); }
+        else { if (file.type) x.setRequestHeader("content-type", file.type); x.send(file); } // a direct upload: the file is the body
+        break;
+      }
+      case "abort": { const x = xhrs.get(f[1]); if (x) x.abort(); break; }
+      case "socket": { const [, tag, url] = f, o = socks.get(tag); if (o && o.url === url) break; if (o) o.stop(); socks.set(tag, sock(tag, url)); break; }
+      case "say": { const o = socks.get(f[1]); if (o && o.ws && o.ws.readyState === 1) o.ws.send(f[2]); break; }
+      case "scroll": { const el = root.querySelector(f[1]); if (el) el.scrollTop = +f[2]; break; }
+      case "hangup": { const o = socks.get(f[1]); if (o) { o.stop(); socks.delete(f[1]); } break; }
     }
   }
+  // Modal dialogs (view.modal): one that appears is opened with showModal(), so focus moves in and stays in and the
+  // page behind it is inert; Escape or a click on the backdrop closes it natively and sends its data-cancel event (the
+  // app then stops rendering it; one still rendered is opened again: the model decides).  When it leaves, focus goes
+  // back to where it was when the dialog opened.
+  const openers = new Map();
+  function dialogs() {
+    for (const [d, o] of openers) if (!d.isConnected || !d.open) { openers.delete(d); if (!d.isConnected && o && o.isConnected) o.focus(); }
+    for (const d of root.querySelectorAll("dialog[data-modal]")) if (!d.open) { openers.set(d, document.activeElement); try { d.showModal(); } catch (e) {} }
+  }
+  root.addEventListener("close", e => { const d = e.target; if (d.tagName === "DIALOG" && d.isConnected && d.dataset.cancel) send(d.dataset.cancel, d.dataset.arg || "", ""); }, true);
+  root.addEventListener("click", e => { const d = e.target; if (d.tagName !== "DIALOG" || !d.open || !d.dataset.cancel) return;
+    const r = d.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) d.close(); });
+  // data-keydown=KIND data-keys="Escape ArrowDown ctrl+s": those keys, pressed on the element or inside it, are sent
+  // as KIND with the key as value, and the browser's own action for them is prevented.  The nearest such element wins.
+  root.addEventListener("keydown", e => {
+    if (e.isComposing || !e.key) return;
+    const k = (e.ctrlKey ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.metaKey ? "meta+" : "") + (e.shiftKey && e.key.length > 1 ? "shift+" : "") + e.key;
+    for (let t = e.target; t && t.nodeType === 1; t = t === root ? null : t.parentNode)
+      if (t.dataset.keydown && (t.dataset.keys || "").split(" ").includes(k)) { e.preventDefault(); send(t.dataset.keydown, t.dataset.arg || "", k); return; }
+  });
+  // data-scroll=KIND: where the element is scrolled to and how tall it is, sent as KIND "top height" once per frame
+  // while it scrolls, and whenever its size changes (a ResizeObserver reports each new element once at the start, so
+  // the app learns its viewport without asking)
+  const frame = new Set(), seen = new WeakSet();
+  const where = t => { if (frame.has(t)) return; frame.add(t); requestAnimationFrame(() => { frame.delete(t); if (t.isConnected) send(t.dataset.scroll, t.dataset.arg || "", Math.round(t.scrollTop) + " " + t.clientHeight); }); };
+  const sizes = typeof ResizeObserver !== "undefined" ? new ResizeObserver(es => { for (const e of es) if (e.target.dataset.scroll) where(e.target); }) : null;
+  function watch() { if (sizes) for (const t of root.querySelectorAll("[data-scroll]")) if (!seen.has(t)) { seen.add(t); sizes.observe(t); } }
+  root.addEventListener("scroll", e => { const t = e.target; if (t.dataset && t.dataset.scroll && root.contains(t)) where(t); }, true);
   const target = e => { const t = e.target.closest && e.target.closest("[data-ev]"); return t && root.contains(t) ? t : null; };
   root.addEventListener("click", e => {
     const t = target(e); if (!t || t.tagName === "FORM" || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
@@ -87,11 +170,16 @@ export async function start(root, url, flags = "", now, hot = false) {
   });
   const field = e => {
     const t = target(e); if (!t || !("value" in t) || t.tagName === "BUTTON" || t.tagName === "FORM") return;
+    if (t.type === "file") { if (e.type !== "input") send(t.dataset.ev, t.dataset.arg || "", lines(t.files)); return; }
     if (e.type === "input" && (e.isComposing || t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT")) return; // IME: wait for compositionend
     send(t.dataset.ev, t.dataset.arg || "", t.type === "checkbox" ? (t.checked ? "1" : "") : t.value);
   };
   root.addEventListener("input", field);
-  root.addEventListener("change", e => { const t = e.target; if (t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT") field(e); });
+  root.addEventListener("change", e => { const t = e.target; if (t.type === "checkbox" || t.type === "radio" || t.type === "file" || t.tagName === "SELECT") field(e); });
+  // data-drop=KIND: files dropped on the element are sent as event KIND, as a file input's are
+  const zone = e => { const t = e.target.closest && e.target.closest("[data-drop]"); return t && root.contains(t) ? t : null; };
+  root.addEventListener("dragover", e => { if (zone(e) && e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
+  root.addEventListener("drop", e => { const t = zone(e); if (!t || !e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); send(t.dataset.drop, t.dataset.arg || "", lines(e.dataTransfer.files)); });
   root.addEventListener("compositionend", e => field({ type: "compositionend", target: e.target }));
   // data-blur: the event a field sends when focus leaves it (forms show a field's errors from then on)
   root.addEventListener("focusout", e => { const t = e.target; if (t.dataset && t.dataset.blur && root.contains(t)) send(t.dataset.blur, t.dataset.arg || "", t.value); });
@@ -99,11 +187,11 @@ export async function start(root, url, flags = "", now, hot = false) {
   // A server-rendered page was usable before the module ran: keep what was typed meanwhile.  The first step shows
   // the server's view again (its patch changes nothing), then each changed field is replayed as its input event.
   const typed = [...root.querySelectorAll("input,textarea,select")].filter(t => t.dataset.ev &&
-    (t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
-    .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.value]);
-  send("init", "", flags);
+    (t.type === "file" ? t.files && t.files.length > 0 : t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
+    .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.type === "file" ? null : t.value]);
+  send("init", "", flags); watch();
   for (const [t, v] of typed) if (root.contains(t)) {
-    if (typeof v === "boolean") t.checked = v; else t.value = v;
+    if (typeof v === "boolean") t.checked = v; else if (v !== null) t.value = v; // a file input keeps its files
     field({ type: "change", target: t });
   }
   return { send, swap, get swaps() { return swaps; } };
@@ -141,9 +229,9 @@ function kids(a, b) {
 function patch(x, y) {
   if (x.nodeType === 3 || x.nodeType === 8) { if (x.data !== y.data) x.data = y.data; return; }
   for (const { name, value } of y.attributes) if (x.getAttribute(name) !== value) x.setAttribute(name, value);
-  for (const { name } of [...x.attributes]) if (!y.hasAttribute(name)) x.removeAttribute(name);
+  for (const { name } of [...x.attributes]) if (!y.hasAttribute(name) && !(name === "open" && x.tagName === "DIALOG")) x.removeAttribute(name); // showModal's open is the shim's
   if (x.tagName === "SELECT") kids(x, y); // its options first: the value below picks one of them
-  if (x.tagName === "INPUT" || x.tagName === "TEXTAREA" || x.tagName === "SELECT") {
+  if ((x.tagName === "INPUT" && x.type !== "file") || x.tagName === "TEXTAREA" || x.tagName === "SELECT") { // a file input's files are the user's: the page cannot set them
     // every keystroke is a step, so the model already holds what the field shows: a difference is the app's own
     // change (clearing a field after a submit) and is applied.  Mid-composition (IME) the field is left alone.
     if (!composing.has(x) && "value" in x) { const v = x.tagName === "TEXTAREA" ? y.textContent : x.tagName === "SELECT" ? ((y.querySelector("option[selected]") || y.querySelector("option") || {}).value ?? "") : y.getAttribute("value") || ""; if (x.value !== v) x.value = v; }

@@ -1,7 +1,7 @@
 // examples/signup.pure end to end (framework/form.pure): `pure serve` renders the form with the app's first step,
 // Chromium resumes it in Wasm.  Checks that errors appear only once a field is left, that they are tied to their field
 // for screen readers, that a bad submit focuses the first invalid field and posts nothing, that a good one posts JSON
-// once with the button disabled meanwhile, and the server's "taken" answer.
+// once with the button disabled meanwhile, the server checks a post with the same specs (its codes shown on the fields), and the "taken" answer.
 // Usage: node tests/form-browser.cjs   (needs playwright and its Chromium; run from the repository root after make)
 const { chromium } = require("playwright");
 const fs = require("fs"), path = require("path"), os = require("os"), { execFileSync, spawn } = require("child_process");
@@ -36,8 +36,10 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   check("fixed fields lose their errors", await page.locator(".error").count() === 0, await page.locator(".error").allTextContents());
   await button.click();
   check("while sending, the button is disabled", await button.isDisabled(), "enabled");
-  await page.waitForFunction(() => document.querySelector("[role=status]").textContent !== "", null, { timeout: 3000 });
-  check("taken: says so and focuses the email", await page.textContent("[role=status]") === "That email already has an account." && await page.evaluate(() => document.activeElement.id) === "su-email", await page.textContent("[role=status]"));
+  await page.waitForFunction(() => document.querySelector("#su-email-err"), null, { timeout: 3000 });
+  check("taken: the server's code shows on the email field and focuses it", await page.textContent("#su-email-err") === "That email already has an account." && await page.evaluate(() => document.activeElement.id) === "su-email", await page.locator(".error").allTextContents());
+  { let t; const r = await fetch(url + "signup", { method: "POST", headers: { "content-type": "application/json" }, body: '{"name":"","email":"ann","terms":false}' });
+    check("the server refuses what the page would, with the same codes", r.status === 422 && (t = await r.text()) === '{"errors":[1,4,0,1]}', t); }
   check("one POST with the values as JSON", posts.length === 1 && posts[0] === '{"name":"Ann","email":"taken@example.com","age":null,"terms":true}', posts);
   await email.fill("ann@example.com"); await page.getByLabel("Age (optional)").fill("40");
   await page.keyboard.press("Enter");

@@ -12,6 +12,10 @@
 ;                                                                      now; nothing invalid is ever sent), focus
 ;   (form.post fid specs st url)                                       the ui.fx that posts the values as JSON; the
 ;                                                                      reply comes back as event "fid.sent"
+;   (form.read specs body) (form.codes specs vs) (form.refuse codes)   the server: the posted values, every field's
+;                                                                      code by the same specs, a 422 the form shows by
+;                                                                      its fields (codes from 8 are the app's own, such
+;                                                                      as "taken", with their words in msgs)
 ;   (form.view fid specs st submit msgs)                               the form as view nodes: labels tied to fields,
 ;                                                                      errors tied by aria-describedby and aria-invalid,
 ;                                                                      the button disabled while sending
@@ -45,12 +49,12 @@
           (let n (form.chars v) (if (and (> lo 0) (< n lo)) 2 (if (and (> hi 0) (> n hi)) 3
             (if (and (== k 1) (not (form.email-ok t))) 4 0))))))))))))
 
-(rec form.state (values (arr bytes)) (left (arr int)) (tried int) (sending int) (note int)) ; note: 0, 1 sent, 2 failed
-(def form.new ((specs (arr form.spec))) form.state (new form.state (arr (len specs) i "") (arr (len specs) i 0) 0 0 0))
+(rec form.state (values (arr bytes)) (left (arr int)) (tried int) (sending int) (note int) (server (arr int))) ; note: 0, 1 sent, 2 failed; server: the codes of the last refusal
+(def form.new ((specs (arr form.spec))) form.state (new form.state (arr (len specs) i "") (arr (len specs) i 0) 0 0 0 (arr (len specs) i 0)))
 (def form.spec-at ((specs (arr form.spec)) i) form.spec (get specs i (form.text "" "")))
 (def form.value ((st form.state) i) bytes (get (. form.state values st) i ""))
-(def form.fill ((st form.state) i (v bytes)) form.state ; set a field's value (an app filling in what it loaded)
-  (let a (. form.state values st) (if (or (< i 0) (>= i (len a))) st (with form.state st (values (set a i v))))))
+(def form.fill ((st form.state) i (v bytes)) form.state ; set a field's value (an app filling in what it loaded); the server's code for it goes
+  (with form.state st (values (set (. form.state values st) i v)) (server (set (. form.state server st) i 0)))) ; set: a copy, unchanged when i is outside
 (def form.err ((specs (arr form.spec)) (st form.state) i) (form.error (form.spec-at specs i) (form.value st i)))
 ; over the values alone (not the whole state), so a claim sees that a step which keeps the values keeps the verdict
 (def form.bad ((specs (arr form.spec)) (vs (arr bytes))) ; the first invalid field, or -1
@@ -58,11 +62,16 @@
 ; opaque to claims (a summary with post 1): a claim about steps sees one verdict per values array, not the parsers inside
 (summary form-bad-opaque form.bad ((specs (arr form.spec)) (vs (arr bytes))) r 1)
 (def form.valid ((specs (arr form.spec)) (st form.state)) (< (form.bad specs (. form.state values st)) 0))
-(def form.shown ((specs (arr form.spec)) (st form.state) i) ; the error on the page: only once the field was left or a submit tried
-  (if (or (. form.state tried st) (get (. form.state left st) i 0)) (form.err specs st i) 0))
+(def form.shown ((specs (arr form.spec)) (st form.state) i) ; the error on the page: the server's until the field changes, else only once the field was left or a submit tried
+  (let sv (get (. form.state server st) i 0) (if (!= sv 0) sv (if (or (. form.state tried st) (get (. form.state left st) i 0)) (form.err specs st i) 0))))
 
 ; ---- events
-(sum form.event (none) (input (i int) (v bytes)) (leave (i int)) (submit) (reply (ok int)))
+(sum form.event (none) (input (i int) (v bytes)) (leave (i int)) (submit) (reply (ok int)) (refused (codes (arr int))))
+; a 422 whose body is {"errors":[c0,c1,...]} (form.refuse) is the server's verdict per field; any other reply is ok or failed
+(def form.refusal ((body bytes)) (arr int) ; the codes in a refusal, empty when the body is not one
+  (if (not (json.valid body)) (arr 0 i 0)
+    (let at (json.field body 0 "errors") (if (!= (json.kind body at) 5) (arr 0 i 0)
+      (arr (min (json.length body at) 1000) k (json.int-at body (json.at body at k) 0))))))
 (def form.decode ((fid bytes) (e ui.ev)) form.event
   (let k (. ui.ev kind e) (let n (len fid)
     (if (not (and (bytes.starts-with k fid) (== (bget k n 0) 46))) (make form.event none)
@@ -70,7 +79,8 @@
         (if (bytes.eq w "input") (make form.event input (ui.arg e) (. ui.ev value e))
           (if (bytes.eq w "blur") (make form.event leave (ui.arg e))
             (if (bytes.eq w "submit") (make form.event submit)
-              (if (bytes.eq w "sent") (make form.event reply (ui.ok e)) (make form.event none))))))))))
+              (if (bytes.eq w "sent") (let c (if (== (ui.arg e) 422) (form.refusal (. ui.ev value e)) (arr 0 i 0))
+                (if (> (len c) 0) (make form.event refused c) (make form.event reply (ui.ok e)))) (make form.event none))))))))))
 (rec form.step (state form.state) (send int) (focus bytes))
 (def form.stay ((st form.state)) form.step (new form.step st 0 ""))
 (def form.id ((fid bytes) (s form.spec)) bytes (bytes.cat3 fid "-" (. form.spec name s)))
@@ -82,9 +92,11 @@
     (submit () (if (. form.state sending st) (form.stay st)
       (let b (form.bad specs (. form.state values st)) (if (< b 0) (new form.step (with form.state st (tried 1) (sending 1) (note 0)) 1 "")
         (new form.step (with form.state st (tried 1) (note 0)) 0 (bytes.concat "#" (form.id fid (form.spec-at specs b))))))))
-    (reply (ok) (form.stay (with form.state st (sending 0) (note (if ok 1 2)))))))
+    (reply (ok) (form.stay (with form.state st (sending 0) (note (if ok 1 2)))))
+    (refused (c) (let n (len (. form.state values st)) (let sv (arr n i (get c i 0)) (let b (while i 0 n r -1 (< r 0) (if (!= (get sv i 0) 0) i -1))
+      (new form.step (with form.state st (sending 0) (note 2) (tried 1) (server sv)) 0 (if (< b 0) "" (bytes.concat "#" (form.id fid (form.spec-at specs b)))))))))))
 (def form.reset ((st form.state)) form.state ; after a successful save: empty fields, nothing left or tried, the note kept
-  (with form.state st (values (arr (len (. form.state values st)) i "")) (left (arr (len (. form.state left st)) i 0)) (tried 0)))
+  (with form.state st (values (arr (len (. form.state values st)) i "")) (left (arr (len (. form.state left st)) i 0)) (tried 0) (server (arr (len (. form.state values st)) i 0))))
 
 ; ---- the request: values as a JSON object (whole numbers as numbers, boxes as booleans, the rest as strings)
 (def form.json ((specs (arr form.spec)) (st form.state)) bytes
@@ -93,6 +105,14 @@
       (json.f+ f (json.f (. form.spec name s)
         (if (== k 2) (if (bytes.is-int (bytes.trim v)) (json.int (bytes.parse-int (bytes.trim v))) (json.num "")) ; null when left empty
           (if (== k 5) (json.bool (> (len v) 0)) (json.str (if (or (== k 3) (== k 4)) v (bytes.trim v))))))))))))))
+; ---- the server: the same specs check what was posted (a client that skips the page's checks gets the same verdict)
+(def form.read ((specs (arr form.spec)) (body bytes)) (arr bytes) ; each field's value in a body of form.json's shape ("" when absent or of another shape)
+  (let ok (json.valid body)
+    (arr (len specs) i (let at (if ok (json.field body 0 (. form.spec name (form.spec-at specs i))) -1) (let k (if (< at 0) 0 (json.kind body at))
+      (if (== k 4) (json.str-at body at) (if (== k 3) (json.num-at body at) (if (and (== k 2) (== (json.bool-at body at 0) 1)) "1" ""))))))))
+(def form.codes ((specs (arr form.spec)) (vs (arr bytes))) (arr int) (arr (len specs) i (form.error (form.spec-at specs i) (get vs i ""))))
+(def form.ok ((codes (arr int))) (== (for i 0 (len codes) n 0 (+ n (!= (get codes i 0) 0))) 0))
+(def form.refuse ((codes (arr int))) http.response (http.json 422 (json.bytes (json.obj (json.f "errors" (json.ints codes))))))
 (def form.post ((fid bytes) (specs (arr form.spec)) (st form.state) (url bytes)) ui.fx
   (ui.post-json (bytes.concat fid ".sent") url (form.json specs st)))
 
@@ -163,7 +183,18 @@
 (test form-reply-unlocks (let st (form.t-run (arr 4 i (if (== i 0) (ui.msg "f.input" "0" "Ann") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (if (== i 2) (ui.msg "f.submit" "" "") (ui.msg "f.sent" "500" ""))))))
   (and (== (. form.state sending (. form.step state st)) 0) (== (. form.state note (. form.step state st)) 2))))
 (test form-is-accessible (bytes.eq (view.a11y (form.view "f" (form.t-specs) (form.new (form.t-specs)) "Save" (form.en))) ""))
-(test form-other-forms-ignored (case form.event (form.decode "f" (ui.event "fx.submit\t\t")) (none () 1) (input (i v) 0) (leave (i) 0) (submit () 0) (reply (ok) 0)))
+(test form-server-reads-what-the-page-posts (let st (. form.step state (form.t-run (arr 3 i (if (== i 0) (ui.msg "f.input" "0" " Ann ") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (ui.msg "f.input" "2" "40"))))))
+  (let vs (form.read (form.t-specs) (form.json (form.t-specs) st)) (and (form.ok (form.codes (form.t-specs) vs))
+    (and (bytes.eq (get vs 0 "") "Ann") (bytes.eq (get vs 2 "") "40"))))))
+(test form-server-refuses-what-the-page-would (let c (form.codes (form.t-specs) (form.read (form.t-specs) "{\"name\":\"A\",\"age\":\"x\"}"))
+  (and (bytes.eq (. http.response body (form.refuse c)) "{\"errors\":[2,1,5]}") (== (. http.response status (form.refuse c)) 422))))
+(test form-refusal-shown-by-field (let st (form.t-run (arr 5 i (if (== i 0) (ui.msg "f.input" "0" "Ann") (if (== i 1) (ui.msg "f.input" "1" "a@b.co") (if (== i 2) (ui.msg "f.submit" "" "")
+    (if (== i 3) (ui.msg "f.sent" "422" "{\"errors\":[0,8,0]}") (ui.msg "f.input" "0" "Anne")))))))
+  (let p (html.bytes (view.html (form.view "f" (form.t-specs) (. form.step state st) "Save" (arr 9 i (if (== i 8) "Taken." "")))))
+    (and (bytes.contains p "<p id=\"f-email-err\" class=\"error\">Taken.</p>") (== (. form.state sending (. form.step state st)) 0)))))
+(test form-refusal-focuses-and-clears (let r (form.update "f" (form.t-specs) (form.new (form.t-specs)) (form.decode "f" (ui.event (ui.msg "f.sent" "422" "{\"errors\":[0,8]}"))))
+  (and (bytes.eq (. form.step focus r) "#f-email") (== (form.shown (form.t-specs) (. form.step state (form.update "f" (form.t-specs) (. form.step state r) (make form.event input 1 "b@c.de"))) 1) 0))))
+(test form-other-forms-ignored (case form.event (form.decode "f" (ui.event "fx.submit\t\t")) (none () 1) (input (i v) 0) (leave (i) 0) (submit () 0) (reply (ok) 0) (refused (c) 0)))
 
 ; nothing invalid is ever sent: a step that says send has a state in which every field is valid
 (prove form-sends-only-valid ((st form.state) (e form.event))

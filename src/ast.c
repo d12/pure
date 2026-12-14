@@ -87,14 +87,23 @@ static Node *conv_bind(SX *name, SX *rest, int *idx) {
  * before the write, nothing keeps it past the step, and the next step sees only the result.  Then the sets become
  * in-place primitives users cannot name and the initial value is copied once on entry (unless it is a fresh
  * arr/bytes), which is the only reference.  Both primitives mean the same in proofs, so nothing else changes. */
-static int own_acc, own_byte, own_sets, S_set, S_bset, own_R, own_f, own_pos; /* own_R: the accumulator is a record R whose field own_f (position own_pos) is owned */
+static int own_acc, own_byte, own_sets, S_set, S_bset, S_dput, S_ddel, own_R, own_f, own_pos; /* own_R: the accumulator is a record R whose field own_f (position own_pos) is owned */
 static int own_isacc(Node *e) { return e->k == K_LOC && e->a == own_acc; }
 static int own_base(Node *e) { return own_R ? e->k == K_FIELD && !e->op && e->a == own_R && (int)e->v == own_f && own_isacc(e->kid[0]) : own_isacc(e); } /* the owned block */
 static int own_other(Node *e) { return own_R && e->k == K_FIELD && own_isacc(e->kid[0]) && !own_base(e); } /* another field of the record: never written */
 static int own_free(Node *e) { if (!e || own_other(e)) return 1; if (own_isacc(e) || own_base(e)) return 0; for (int i = 0; i < e->n; i++) if (!own_free(e->kid[i])) return 0; return 1; }
+/* a db accumulator (own_byte 2) is read by the db queries that take it first: they return keys and values, which
+ * the in-place updates never change (src/db.c dn_mine: only child and value pointers and counts move) */
+static int own_dbread(Node *e) {
+    static int q[8]; if (!q[0]) { const char *n[8] = { "db-has", "db-get", "db-count", "db-rank", "db-nth", "db-next", "db-prev", "db-seek" };
+        for (int i = 0; i < 8; i++) q[i] = intern(n[i], strlen(n[i])); }
+    if (e->k != K_CALL || e->n < 1) return 0; for (int i = 0; i < 8; i++) if (e->a == q[i]) return 1; return 0;
+}
+static const char *own_copy[3] = { "copy arr", "copy bytes", "copy db" }, *own_inpl[3] = { "set in place", "bset in place", "db-put in place" };
+static int own_copyk(Node *c) { if (c->k != K_CALL || c->n != 1) return -1; for (int i = 0; i < 3; i++) if (c->a == intern(own_copy[i], strlen(own_copy[i]))) return i; return -1; }
 static int own_reads(Node *e) {
     if (!e || own_other(e)) return 1; if (own_isacc(e) || own_base(e)) return 0;
-    int from = (e->k == K_LEN || e->k == K_GET || e->k == K_BGET) && own_base(e->kid[0]);
+    int from = (e->k == K_LEN || e->k == K_GET || e->k == K_BGET || own_dbread(e)) && own_base(e->kid[0]);
     for (int i = from; i < e->n; i++) if (!own_reads(e->kid[i])) return 0; return 1;
 }
 static int own_spine(Node *e, int fix) { /* the owned block's spine; fix: rewrite the sets on a spine already checked */
@@ -102,17 +111,18 @@ static int own_spine(Node *e, int fix) { /* the owned block's spine; fix: rewrit
     switch (e->k) {
     case K_IF: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix) && own_spine(e->kid[2], fix);
     case K_LET: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix);
-    case K_CALL: { int byte = e->a == S_bset;
-        if (e->n != 3 || (e->a != S_set && e->a != S_bset)) return 0;
-        if (fix) { e->a = intern(byte ? "bset in place" : "set in place", byte ? 13 : 12); add_dep(e->a); return own_spine(e->kid[0], 1); }
-        if (own_byte >= 0 && own_byte != byte) return 0; own_byte = byte; own_sets++;
-        Node *x = e->kid[0]; if (own_base(x)) return own_reads(e->kid[1]) && own_reads(e->kid[2]);
-        return own_free(e->kid[1]) && own_free(e->kid[2]) && own_spine(x, 0); } /* evaluated after an inner write: may not read it */
+    case K_CALL: { int kind = e->n == 3 && e->a == S_set ? 0 : e->n == 3 && e->a == S_bset ? 1 : (e->n == 3 && e->a == S_dput) || (e->n == 2 && e->a == S_ddel) ? 2 : -1;
+        if (kind < 0) return 0;
+        if (fix) { const char *nm = e->a == S_ddel ? "db-del in place" : own_inpl[kind]; e->a = intern(nm, strlen(nm)); add_dep(e->a); return own_spine(e->kid[0], 1); }
+        if (own_byte >= 0 && own_byte != kind) return 0; own_byte = kind; own_sets++;
+        Node *x = e->kid[0]; int bare = own_base(x); /* evaluated after an inner write: may not read it */
+        for (int i = 1; i < e->n; i++) if (!(bare ? own_reads(e->kid[i]) : own_free(e->kid[i]))) return 0;
+        return bare || own_spine(x, 0); }
     case K_FOR: { /* an inner loop that owns its accumulator, started from this one: hand the block over, no copy */
-        Node *c = e->kid[2]; int ca = intern("copy arr", 8), cb = intern("copy bytes", 10);
-        if (c->k != K_CALL || (c->a != ca && c->a != cb)) return 0;
+        Node *c = e->kid[2]; int kind = own_copyk(c);
+        if (kind < 0) return 0;
         if (fix) { e->kid[2] = c->kid[0]; return own_spine(c->kid[0], 1); }
-        if (own_byte >= 0 && own_byte != (c->a == cb)) return 0; own_byte = c->a == cb;
+        if (own_byte >= 0 && own_byte != kind) return 0; own_byte = kind;
         own_sets++; int bare = own_base(c->kid[0]); /* the bounds may run after a write in the start value: then they may not read it */
         return (bare ? own_reads(e->kid[0]) && own_reads(e->kid[1]) : own_free(e->kid[0]) && own_free(e->kid[1])) && own_free(e->kid[3]) && own_free(e->kid[4]) && own_spine(c->kid[0], 0); }
     default: return 0;
@@ -135,26 +145,26 @@ static int own_rspine(Node *e, int fix) {
 }
 static int own_find(Node *e) { /* in a record spine, a set or an owning inner loop whose base is (. R f acc): picks R and f */
     if (!e) return 0;
-    int lp = e->k == K_FOR && e->kid[2]->k == K_CALL && e->kid[2]->n == 1 && (e->kid[2]->a == intern("copy arr", 8) || e->kid[2]->a == intern("copy bytes", 10));
+    int lp = e->k == K_FOR && (own_copyk(e->kid[2]) == 0 || own_copyk(e->kid[2]) == 1);
     if (lp || (e->k == K_CALL && e->n == 3 && (e->a == S_set || e->a == S_bset))) { Node *x = lp ? e->kid[2]->kid[0] : e->kid[0];
         while (x->k == K_CALL && x->n == 3 && (x->a == S_set || x->a == S_bset)) x = x->kid[0];
         if (x->k == K_FIELD && !x->op && own_isacc(x->kid[0])) { own_R = x->a; own_f = (int)x->v; return 1; } }
     for (int i = 0; i < e->n; i++) if (own_find(e->kid[i])) return 1; return 0;
 }
 static void own_loop(Node *f) {
-    if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); }
+    if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); S_dput = intern("db-put", 6); S_ddel = intern("db-del", 6); }
     own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0;
     if (!own_free(f->kid[0]) || !own_free(f->kid[1]) || !own_free(f->kid[2])) return;
     if (own_reads(f->kid[3]) && own_spine(f->kid[4], 0) && own_sets) {
         own_spine(f->kid[4], 1);
-        if (f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return;
-        Node *c = mk(K_CALL, 1); c->a = intern(own_byte ? "copy bytes" : "copy arr", own_byte ? 10 : 8); add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c; return; }
+        if (own_byte < 2 && f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return; /* a db always gets "copy db": it starts the epoch */
+        Node *c = mk(K_CALL, 1); c->a = intern(own_copy[own_byte], strlen(own_copy[own_byte])); add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c; return; }
     /* a record accumulator: R must be known here (its field order), its start value a (new R ...) with a fresh block in the owned field */
     own_byte = -1; own_sets = 0; if (!own_find(f->kid[4])) { own_R = 0; return; }
     Def *r = own_R < MAXSYM ? defs[own_R] : NULL; Node *in = f->kid[2]; own_pos = -1;
     if (r && r->kind == D_REC && !r->nv) for (int i = 0; i < r->nf; i++) if (r->fname[i] == own_f) own_pos = i;
     if (own_pos < 0 || in->k != K_NEW || in->op || in->a != own_R || in->n <= own_pos || !own_rspine(f->kid[4], 0) || !own_sets
-        || in->kid[own_pos]->k != (own_byte ? K_BYTES : K_ARR) || !own_reads(f->kid[3])) { own_R = 0; return; }
+        || own_byte > 1 || in->kid[own_pos]->k != (own_byte ? K_BYTES : K_ARR) || !own_reads(f->kid[3])) { own_R = 0; return; }
     own_rspine(f->kid[4], 1); in->aux = 1 + own_pos; in->v = own_f; own_R = 0;
 }
 /* a float literal: -?D+.D+([eE][+-]?D+)? or -?D+[eE][+-]?D+ (a point or an exponent, digits on both sides of the point),
