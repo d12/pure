@@ -7,17 +7,22 @@ description: Restore or build build/pure and AWS-LC
 runs:
   using: composite
   steps:
-    - uses: actions/cache@v4
-      with:
-        path: build/aws-lc/host
-        key: aws-lc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/aws-lc.sh') }}
-    - uses: actions/cache@v4
+    # one entry holds the binaries and the AWS-LC they link (make's build/pure depends on it): one download when warm
+    - id: bin
+      uses: actions/cache@v4
       with:
         path: |
           build/pure
           build/pure-rt
           build/pure-rt-lite
-        key: pure-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'Makefile', 'tools/aws-lc.sh') }}
+          build/aws-lc/host
+        key: pure-bin-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'Makefile', 'tools/aws-lc.sh') }}
+    # AWS-LC alone, for builds of a new compiler: it changes only with its pin
+    - if: steps.bin.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: build/aws-lc/host
+        key: aws-lc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/aws-lc.sh') }}
     - shell: bash
       run: |
         if [ -d build/aws-lc/host ]; then touch build/aws-lc/host/*.a; fi
