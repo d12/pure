@@ -212,6 +212,19 @@
 ; ---- answering the host
 (def http.send ((r http.response)) http.out (new http.out (http.render r 0) 0 (http.out-blob r)))
 (def http.send-tx ((t http.tx)) http.dbout (new http.dbout (. http.tx db t) (http.render (. http.tx res t) 0) (http.out-blob (. http.tx res t))))
+;; request logs (docs/logging.md): a log field in the result is written by the host, one line per request
+(rec http.lout (out bytes) (close int) (out-blob bytes) (log bytes))
+(rec http.dblout (db db) (out bytes) (out-blob bytes) (log bytes))
+(def http.log-value ((v bytes)) bytes ; a logfmt value: control bytes become spaces (no line can be forged), quoted when needed
+  (let c (bytes (len v) i (let b (bget v i 0) (if (or (< b 32) (== b 127)) 32 b)))
+    (if (and (> (len c) 0) (== (for i 0 (len c) q 0 (or q (let b (bget c i 0) (or (or (== b 32) (== b 34)) (or (== b 61) (== b 92)))))) 0)) c
+      (bytes.cat3 "\"" (bytes.join (arr (len c) i (let b (bget c i 0) (if (or (== b 34) (== b 92)) (bytes 2 j (if (== j 0) 92 b)) (bytes 1 j b))))) "\""))))
+(def http.access-line ((req http.request) (r http.response)) bytes ; method=GET path=/a status=200 bytes=12, as Lograge writes
+  (bytes.join (arr 8 i (if (== i 0) "method=" (if (== i 1) (http.log-value (. http.request method req)) (if (== i 2) " path=" (if (== i 3) (http.log-value (. http.request path req))
+    (if (== i 4) " status=" (if (== i 5) (bytes.format-int (http.status-code (. http.response status r))) (if (== i 6) " bytes=" (bytes.format-int (len (. http.response body r)))))))))))))
+(def http.send-logged ((req http.request) (r http.response) (log bytes)) http.lout (let o (http.send r) (new http.lout (. http.out out o) (. http.out close o) (. http.out out-blob o) log)))
+(def http.send-tx-logged ((req http.request) (t http.tx) (log bytes)) http.dblout (let o (http.send-tx t) (new http.dblout (. http.dbout db o) (. http.dbout out o) (. http.dbout out-blob o) log)))
+(test http-access-line (bytes.eq (http.access-line (new http.request "GET" "/a b\n\"x" "" "" "" 0 "" "") (http.respond 404 "nope")) "method=GET path=\"/a b \\\"x\" status=404 bytes=4"))
 (def http.trap ((x http.in)) http.out ; --trap http.trap: a trap is a 500; a request whose wanted version cannot run is a 409 saying why
   (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n")) (http.text 500 "resource trap\n")) 1) 1 "")))
 ; the response with "pure-version: V" after its status line, V the app version that answered (docs/reload.md)

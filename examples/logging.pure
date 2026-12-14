@@ -1,0 +1,18 @@
+; load: lib/bytes.pure framework/http.pure
+; Request logs (docs/logging.md): the entry's result has a (log bytes) field, and the host writes it, one line per
+; request, to --log FILE (default stderr).  The program decides what a line says and which requests stay quiet.
+;   pure serve lib/bytes.pure framework/http.pure examples/logging.pure lg.main --frame http.framer --trap http.trap --port 8080 --log /tmp/requests.log
+;   curl localhost:8080/climbs/12   -> the log gets: method=GET path=/climbs/12 status=200 bytes=9 user=anonymous
+;   curl localhost:8080/poll        -> nothing logged: polled every few seconds by every open app (Lograge's ignore_actions)
+(def lg.handle ((r http.request)) http.response
+  (let p (. http.request path r)
+    (if (bytes.eq p "/poll") (http.text 200 "[]\n") (if (bytes.starts-with p "/climbs/") (http.text 200 "a climb\n") (http.text 404 "no route\n")))))
+(def lg.line ((r http.request) (res http.response)) bytes ; "" for requests not worth a line
+  (if (bytes.eq (. http.request path r) "/poll") ""
+    (bytes.concat (http.access-line r res) (bytes.concat " user=" (http.log-value (let u (http.header r "x-user") (if (== (len u) 0) "anonymous" u)))))))
+(def lg.main ((x http.in)) http.lout (let r (http.parse x) (let res (lg.handle r) (http.send-logged r res (lg.line r res)))))
+
+(def lg.req ((p bytes)) http.request (new http.request "GET" p "" "" "" 0 "" ""))
+(test lg-access (bytes.eq (lg.line (lg.req "/climbs/12") (lg.handle (lg.req "/climbs/12"))) "method=GET path=/climbs/12 status=200 bytes=8 user=anonymous"))
+(test lg-quiet-poll (== (len (lg.line (lg.req "/poll") (lg.handle (lg.req "/poll")))) 0))
+(test lg-no-forged-lines (== (bytes.count-byte (lg.line (lg.req "/x\nmethod=POST") (http.text 404 "")) 10) 0))
