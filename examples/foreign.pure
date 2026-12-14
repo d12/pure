@@ -29,3 +29,7 @@
 (test hmac-rfc4231-2 (bytes.eq (bytes.hex (hmac-sha256 "Jefe" "what do ya want for nothing?")) "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
 (test gcm-spec-2 (bytes.eq (bytes.hex (aes128gcm (bytes.unhex "00000000000000000000000000000000") (bytes.unhex "000000000000000000000000") (bytes.unhex "00000000000000000000000000000000")))
   "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"))
+(prove sha256-is-32 ((m bytes)) (== (len (sha256 m)) 32))
+(prove wrong-sha256-is-zero ((m bytes)) (== (bget (sha256 m) 0 0) 0))
+(test sha256-fips-abc (bytes.eq (bytes.hex (sha256 "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+(test sha256-fips-two-blocks (bytes.eq (bytes.hex (sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))

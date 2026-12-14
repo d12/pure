@@ -1,0 +1,262 @@
+; Crux on Pure: the signed-in climber's settings and account (Api::UsersController's settings actions, user blocks,
+; API keys, account deletion requests).  Not ported: minors' privacy locks (teams), Instagram share consents (only the
+; switch is kept), the deletion job that anonymizes an account when its 14 days are up, and the climb appearance's
+; unknown hold types are dropped rather than refused.
+
+(def blocks ((d db) blocker blocked) ; UserBlock.blocking?: blocker hid blocked (guests block nobody)
+  (and (> blocker 0) (and (!= blocker blocked) (user_blocks.has-by-blocker_id-blocked_id d blocker blocked))))
+(def me-json ((x cx) (d db)) http.tx (ok-json d (S.SerializedCurrentUser.json (current-user d (user-row d (. cx uid x)) (imgs x)))))
+(def save-me ((x cx) (u users)) http.tx (me-json x (users-ok (users.save (. cx db x) (with users u (updated_at (. http.request now (. cx q x))))) (. cx db x))))
+(def me ((x cx)) users (user-row (. cx db x) (. cx uid x)))
+(def has-key ((q http.request) (name bytes)) (let b (. http.request body q) (if (> (len b) 0) (>= (json.field b 0 name) 0) (> (len (http.query q name)) 0))))
+(def flag ((q http.request) (name bytes) old) (if (body-null q name) old (cast-bool q name))) ; params[:x] unless nil
+(def themes-ok ((u users)) (and (perks u) (>= (perks-tier u) 2)))
+(def theme-refused ((x cx)) ; theme_allowed?: no theme, the default, or a supporter on Granite or higher
+  (let t (body-str (. cx q x) "theme") (and (> (len t) 0) (and (not (bytes.eq t "classic")) (not (themes-ok (me x)))))))
+(def no-themes ((d db)) http.tx (fail d 403 "Themes are for Patreon supporters on the Granite tier or higher"))
+
+; ---- privacy, other and display settings
+(def api-privacy ((x cx)) http.tx ; POST /api/update_privacy_settings
+  (let q (. cx q x) (let u (me x) (let now (. http.request now q)
+    (save-me x (with users u (profile_hidden (flag q "profile_hidden" (. users profile_hidden u)))
+      (posts_hidden_from_social_feed (flag q "posts_hidden_from_social_feed" (. users posts_hidden_from_social_feed u)))
+      (hidden_from_community_leaderboards (flag q "hidden_from_community_leaderboards" (. users hidden_from_community_leaderboards u)))
+      (instagram_share_always_allowed_at (if (body-null q "instagram_share_always_allowed") (. users instagram_share_always_allowed_at u)
+        (if (cast-bool q "instagram_share_always_allowed") (if (== (. users instagram_share_always_allowed_at u) (pg.none)) now (. users instagram_share_always_allowed_at u)) (pg.none)))))))))) ; allow_instagram_sharing_always! keeps the first consent
+(def api-other ((x cx)) http.tx ; POST /api/update_other_settings
+  (let q (. cx q x) (let u (me x)
+    (save-me x (with users u (swipe_animations_enabled (flag q "swipe_animations_enabled" (. users swipe_animations_enabled u)))
+      (send_animations_enabled (flag q "send_animations_enabled" (. users send_animations_enabled u))) (compact_mode (flag q "compact_mode" (. users compact_mode u))))))))
+(def layout-ok ((s bytes)) (in-csv "gallery,standard,compact" s))
+(def theme-ok ((s bytes)) (in-csv "classic,moss,ember,dusk" s))
+(def invalid ((d db) (msg bytes)) http.tx (fail d 400 msg))
+(def api-display ((x cx)) http.tx ; POST /api/update_display_settings
+  (let q (. cx q x) (let d (. cx db x) (let u (me x) (let ol (body-str q "official_climbs_layout") (let cl (body-str q "custom_climbs_layout") (let th (body-str q "theme")
+    (if (and (not (body-null q "dark_mode")) (not (perks u))) (fail d 403 "Dark mode is for Patreon supporters")
+    (if (theme-refused x) (no-themes d)
+    (if (and (> (len ol) 0) (not (layout-ok ol))) (invalid d "Official climbs layout is not included in the list")
+    (if (and (> (len cl) 0) (not (layout-ok cl))) (invalid d "Custom climbs layout is not included in the list")
+    (if (and (> (len th) 0) (not (theme-ok th))) (invalid d "Theme is not included in the list")
+      (save-me x (with users u (official_climbs_layout (if (> (len ol) 0) ol (. users official_climbs_layout u)))
+        (custom_climbs_layout (if (> (len cl) 0) cl (. users custom_climbs_layout u)))
+        (compact_mode (if (> (len cl) 0) (bytes.eq cl "compact") (. users compact_mode u))) ; older apps only know compact_mode
+        (dark_mode (flag q "dark_mode" (. users dark_mode u))) (theme (if (> (len th) 0) th (. users theme u)))))))))))))))))
+
+; ---- climb appearance (ClimbAppearance.normalize): checked, then stored in a fixed key order
+(def csv-arr ((s bytes)) (arr bytes) (arr (bytes.split-count s 44) i (bytes.split-nth s 44 i)))
+(def hold-types () (arr bytes) (csv-arr "hand,hand_l,hand_r,foot,foot_l,foot_r,start,finish,zone"))
+(def style-keys () (arr bytes) (csv-arr "line_thickness,background_darkness,gap_between_outline_and_hold"))
+(def style-lo (i) (get (arr 3 k (if (== k 0) 250 (if (== k 1) 0 200))) i 0)) ; thousandths
+(def style-hi (i) (if (== i 1) 800 2000))
+(def style-range (i) bytes (if (== i 0) "0.25 and 2.0" (if (== i 1) "0.0 and 0.8" "0.2 and 2.0")))
+(def num-text ((b bytes) at) bytes ; a number, or a string holding one (Float(value)); "" if neither
+  (let k (json.kind b at) (if (== k 3) (json.num-at b at) (if (== k 4) (let s (json.str-at b at) (if (json.is-num s) s "")) ""))))
+(def milli ((s bytes)) (if (bytes.starts-with s "-") (- 0 (+ 1 (rating-milli (bytes.slice s 1 (len s))))) (rating-milli s))) ; negatives are below every range
+(def float-text ((s bytes)) bytes (if (or (bytes.contains s ".") (bytes.contains s "e")) s (bytes.concat s ".0"))) ; Ruby prints Floats with a point
+(def bool-ok ((b bytes) at) (let k (json.kind b at) (or (== k 2) (and (== k 4) (in-csv "true,false" (json.str-at b at))))))
+(def bool-of ((b bytes) at) (if (== (json.kind b at) 2) (json.bool-at b at 0) (bytes.eq (json.str-at b at) "true")))
+(def is-hex6 ((s bytes)) (and (== (len s) 7) (and (== (bget s 0 0) 35) (== 0 (for i 1 7 bad 0 (bor bad (if (< (bytes.hex-val (bget s i 0)) 0) 1 0)))))))
+(def lower-ascii ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (and (>= c 65) (<= c 90)) (+ c 32) c))))
+(def hold-error ((b bytes) at (ty bytes)) bytes ; "" when the hold at at is fine
+  (if (!= (json.kind b at) 6) (bytes.concat ty " must be an object")
+    (let e (json.field b at "enabled") (let dl (json.field b at "double_line") (let c (json.field b at "color") (let l (json.field b at "label")
+      (if (and (>= e 0) (not (bool-ok b e))) (bytes.cat3 ty ".enabled" " must be true or false")
+      (if (and (>= dl 0) (not (bool-ok b dl))) (bytes.cat3 ty ".double_line" " must be true or false")
+      (if (and (>= c 0) (not (is-hex6 (json.str-at b c)))) (bytes.cat3 ty ".color" " must be a colour like #ff0505")
+      (if (and (>= l 0) (> (chars (bytes.trim (json.str-at b l))) 12)) (bytes.cat3 ty ".label" " can be at most 12 characters") ""))))))))))
+(def style-error ((b bytes) at) bytes
+  (if (!= (json.kind b at) 6) "style must be an object"
+    (let ks (style-keys) (let bad (for i 0 3 r -1 (if (>= r 0) r (let f (json.field b at (get ks i "")) (if (< f 0) r
+                                    (let t (num-text b f) (if (or (== (len t) 0) (or (< (milli t) (style-lo i)) (> (milli t) (style-hi i)))) i r))))))
+      (if (>= bad 0) (let t (num-text b (json.field b at (get ks bad ""))) (if (== (len t) 0) (bytes.concat (get ks bad "") " must be a number")
+                         (bytes.concat (get ks bad "") (bytes.concat " must be between " (style-range bad)))))
+      (let lm (json.field b at "labels_mode") (let os (json.field b at "outline_style") (let ls (json.field b at "label_style")
+        (if (and (>= lm 0) (== (len (num-text b lm)) 0)) "labels_mode must be a number"
+        (if (and (>= lm 0) (not (in-csv "0,1,2,0.0,1.0,2.0" (num-text b lm)))) "labels_mode must be 0, 1 or 2"
+        (if (and (>= os 0) (not (in-csv "default,solid,dashed,marker" (json.str-at b os)))) "outline_style must be one of default, solid, dashed, marker"
+        (if (and (>= ls 0) (not (in-csv "default,chips,text,none" (json.str-at b ls)))) "label_style must be one of default, chips, text, none" ""))))))))))))
+(def look-error ((b bytes) at) bytes
+  (if (!= (json.kind b at) 6) "Climb appearance must be an object"
+    (let e (json.field b at "enabled") (let st (json.field b at "style") (let h (json.field b at "holds")
+      (if (not (and (>= e 0) (bool-ok b e))) "enabled must be true or false"
+      (if (>= st 0) (let s (style-error b st) (if (> (len s) 0) s (holds-error b h))) (holds-error b h))))))))
+(def holds-error ((b bytes) h) bytes
+  (if (< h 0) "" (if (!= (json.kind b h) 6) "holds must be an object"
+    (let ts (hold-types) (for i 0 9 r "" (if (> (len r) 0) r (let f (json.field b h (get ts i "")) (if (< f 0) r (hold-error b f (get ts i ""))))))))))
+(def hold-json ((b bytes) at) json
+  (let e (json.field b at "enabled") (let dl (json.field b at "double_line") (let c (json.field b at "color") (let l (json.field b at "label")
+    (json.obj (json.f+ (json.f+ (if (< e 0) (json.nofields) (json.f "enabled" (json.bool (bool-of b e)))) (if (< dl 0) (json.nofields) (json.f "double_line" (json.bool (bool-of b dl)))))
+      (json.f+ (if (< c 0) (json.nofields) (json.f "color" (json.str (lower-ascii (json.str-at b c))))) (if (< l 0) (json.nofields) (json.f "label" (json.str (bytes.trim (json.str-at b l)))))))))))))
+(def style-json ((b bytes) at) json
+  (let ks (style-keys) (let lm (json.field b at "labels_mode") (let os (json.field b at "outline_style") (let ls (json.field b at "label_style")
+    (json.obj (json.f+ (for i 0 3 f (json.nofields) (let v (json.field b at (get ks i "")) (if (< v 0) f (json.f+ f (json.f (get ks i "") (json.num (float-text (num-text b v))))))))
+      (json.f+ (if (< lm 0) (json.nofields) (json.f "labels_mode" (json.int (/ (milli (num-text b lm)) 1000))))
+        (json.f+ (if (< os 0) (json.nofields) (json.f "outline_style" (json.str (json.str-at b os)))) (if (< ls 0) (json.nofields) (json.f "label_style" (json.str (json.str-at b ls)))))))))))))
+(def look-json ((b bytes) at) json
+  (let st (json.field b at "style") (let h (json.field b at "holds") (let ts (hold-types)
+    (json.obj (json.f+ (json.f+ (json.f "enabled" (json.bool (bool-of b (json.field b at "enabled")))) (if (< st 0) (json.nofields) (json.f "style" (style-json b st))))
+      (if (< h 0) (json.nofields) (json.f "holds" (json.obj (for i 0 9 f (json.nofields) (let v (json.field b h (get ts i "")) (if (< v 0) f (json.f+ f (json.f (get ts i "") (hold-json b v)))))))))))))))
+(def api-appearance ((x cx)) http.tx ; POST /api/update_climb_appearance {climb_appearance}
+  (let d (. cx db x) (let b (. http.request body (. cx q x)) (let at (if (json.valid b) (json.field b 0 "climb_appearance") -1)
+    (if (< at 0) (invalid d "param is missing or the value is empty: climb_appearance")
+      (let e (look-error b at) (if (> (len e) 0) (invalid d e)
+        (save-me x (with users (me x) (climb_appearance (json.bytes (look-json b at))))))))))))
+(def sample-score ((c climbs)) ; ClimbAppearanceSample.best_in, roughly: a drawn climb with holds, then active, then newest
+  (+ (* (if (bytes.contains (. climbs render_spec c) "\"holds\"") 4 0) 1) (if (. climbs active c) 2 0)))
+(def sample-in ((d db) gid uid) climbs ; the best gym_public climb the viewer may see with a photo, id 0 if none
+  (let n (min (climbs.by-gym.count d gid) 2000) (let cs (arr n i (climbs.by-gym.nth d gid i))
+    (for i 0 n best (zero climbs) (let c (get cs i (zero climbs))
+      (if (not (and (and (gym-climb c) (visible c uid)) (and (not (. climbs draft c)) (or (> (len (. climbs original_image_cloudflare_id c)) 0) (> (. climbs wall_photo_id c) 0))))) best
+        (if (or (== (. climbs id best) 0) (or (> (sample-score c) (sample-score best)) (and (== (sample-score c) (sample-score best)) (> (. climbs created_at c) (. climbs created_at best))))) c best)))))))
+(def api-sample-climb ((x cx)) http.tx ; GET /api/climb_appearance/sample_climb[?gym=slug]: the selected gym, the climber's gyms, then any public gym
+  (let d (. cx db x) (let uid (. cx uid x) (let g (find-gym d (http.query (. cx q x) "gym"))
+    (let c1 (if (and (> g 0) (sees-gym d uid (gyms.get d g))) (sample-in d g uid) (zero climbs))
+    (let nf (if (== uid (guest-id)) 0 (min (gym_follows.by-user_id.count d uid) 50))
+    (let c2 (if (> (. climbs id c1) 0) c1 (for i 0 nf b (zero climbs) (if (> (. climbs id b) 0) b (sample-in d (. gym_follows gym_id (gym_follows.by-user_id.nth d uid i)) uid))))
+    (let ng (min (gyms.count d) 200)
+    (let c3 (if (> (. climbs id c2) 0) c2 (for i 0 ng b (zero climbs) (if (> (. climbs id b) 0) b (let gr (gyms.nth d i) (if (and (. gyms public gr) (not (retired gr))) (sample-in d (. gyms id gr) uid) b)))))
+      (ok-json d (json.obj (json.f "climb" (if (> (. climbs id c3) 0) (climb-json d c3 uid (imgs x)) (json.null))))))))))))))
+
+; ---- personal info, Patreon, notifications
+(def api-personal ((x cx)) http.tx ; POST /api/update_personal_settings {name, avatar_attachment_id}
+  (let q (. cx q x) (let d (. cx db x) (let u (me x) (let nm (body-str q "name") (let av (body-str q "avatar_attachment_id")
+    (if (and (not (body-null q "name")) (or (< (chars nm) 1) (> (chars nm) 30))) (invalid d "Name must be between 1 and 30 characters long")
+      (let u1 (with users u (name (if (body-null q "name") (. users name u) nm))
+                (custom_profile_picture_cloudflare_id (if (body-null q "avatar_attachment_id") (. users custom_profile_picture_cloudflare_id u) av)) (updated_at (. http.request now q)))
+        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (S.SerializedUser.json (user-shape (users.get d1 (. users id u)) (imgs x)))))))))))))
+(def squish ((s bytes)) bytes ; whitespace runs to one space, none at the ends
+  (let n (bytes.split-count s 32) (let ws (arr n i (bytes.split-nth s 32 i)) (let k (search.compact (arr n i i) (arr n i (> (len (get ws i "")) 0)))
+    (bytes.join (arr (max 0 (- (* 2 (len k)) 1)) j (if (== (band j 1) 1) " " (get ws (get k (shr j 1) 0) "")))))))) 
+(def alnum-at ((s bytes) i) (let c (bget s i 0) (or (>= c 128) (or (and (>= c 48) (<= c 57)) (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)))))))
+(def tld-at ((s bytes) i) ; a domain: an alphanumeric, a dot (spaces allowed around it), a common TLD not followed by a letter or digit
+  (let t (lower-ascii s) (let tlds (csv-arr "com,net,org,io,co,ca,us,uk,au,nz,de,fr,es,it,nl,eu,ch,be,se,no,dk,fi,pl,ru,jp,cn,in,br,mx,app,dev,me,xyz,gg,tv,ly,info,biz,shop,store,site,online,link,ai,club,live,page,fun,cc,to,tk,website,space,tech,blog")
+    (let j (for k (+ i 1) (len t) p (+ i 1) (if (and (== p k) (== (bget t k 0) 32)) (+ k 1) p))
+      (and (alnum-at t i) (and (== (bget t j 0) 46) (let a (for k (+ j 1) (len t) p (+ j 1) (if (and (== p k) (== (bget t k 0) 32)) (+ k 1) p))
+        (for k 0 (len tlds) hit 0 (or hit (let w (get tlds k "") (and (bytes.match-at t w a) (not (alnum-at t (+ a (len w)))))))))))))))
+(def name-error ((s bytes)) bytes ; SupportersPage.name_error on a normalized name
+  (let t (lower-ascii s)
+    (if (> (chars s) 40) "must be 40 characters or fewer"
+    (if (or (< (chars s) 2) (== 0 (for i 0 (len s) h 0 (or h (alnum-at s i))))) "must have at least 2 characters, including a letter or number"
+    (if (or (or (bytes.contains t "://") (bytes.contains t "@")) (or (or (bytes.contains t "http:") (bytes.contains t "https:")) (or (bytes.contains t "www.") (for i 0 (len t) h 0 (or h (tld-at t i))))))
+      "can't include links, email addresses or @handles"
+    (if (for i 0 (len s) h 0 (or h (bytes.contains "<>{}[]\\|`" (bytes.slice s i (+ i 1))))) "can't include the characters < > { } [ ] \\ | `" ""))))))
+(def api-patreon ((x cx)) http.tx ; POST /api/update_patreon_settings {display_patreon_badge, dark_mode, theme, supporters_page_name}
+  (let q (. cx q x) (let d (. cx db x) (let u (me x) (let named (has-key q "supporters_page_name") (let nm (squish (body-str q "supporters_page_name"))
+    (let only-removing (and named (and (== (len nm) 0) (and (body-null q "display_patreon_badge") (and (body-null q "dark_mode") (== (len (body-str q "theme")) 0)))))
+    (if (not (or (perks u) only-removing)) (invalid d "User has no Patreon account")
+    (if (theme-refused x) (no-themes d)
+    (if (and named (and (> (len nm) 0) (not (and (. users patreon u) (>= (. users patreon_tier u) 1)))))
+      (tx d (http.json 403 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i "The Supporters page is for Patreon supporters"))) (json.f "error_code" (json.str "not_eligible")))))))
+    (if (and named (and (> (len nm) 0) (and (not (bytes.eq nm (. users supporters_page_name u))) (> (len (name-error nm)) 0))))
+      (tx d (http.json 400 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i (bytes.concat "Supporters page name " (name-error nm))))) (json.f "error_code" (json.str "invalid")))))))
+    (if (and (> (len (body-str q "theme")) 0) (not (theme-ok (body-str q "theme")))) (invalid d "Theme is not included in the list")
+      (save-me x (with users u (display_patreon_badge (flag q "display_patreon_badge" (. users display_patreon_badge u))) (dark_mode (flag q "dark_mode" (. users dark_mode u)))
+        (theme (if (> (len (body-str q "theme")) 0) (body-str q "theme") (. users theme u)))
+        (supporters_page_name (if named nm (. users supporters_page_name u)))))))))))))))))
+(def notif-names () (arr bytes) (csv-arr "gym_announcements,new_sets,climb_comment_mentions,new_beta_on_followed_climb,new_replies_on_comments,comments_on_custom_climbs,sends_on_custom_climbs,fistbumps_on_sends,new_replies_on_sends,competitions"))
+(def notif-values ((u users)) (arr int)
+  (let v (arr 10 i i) (arr 10 i (let k (get v i 0)
+    (if (== k 0) (. users notification_settings_gym_announcements u) (if (== k 1) (. users notification_settings_new_sets u)
+    (if (== k 2) (. users notification_settings_climb_comment_mentions u) (if (== k 3) (. users notification_settings_new_beta_on_followed_climb u)
+    (if (== k 4) (. users notification_settings_new_replies_on_comments u) (if (== k 5) (. users notification_settings_comments_on_custom_climbs u)
+    (if (== k 6) (. users notification_settings_sends_on_custom_climbs u) (if (== k 7) (. users notification_settings_fistbumps_on_sends u)
+    (if (== k 8) (. users notification_settings_new_replies_on_sends u) (. users notification_settings_competitions u))))))))))))))
+(def notif-json ((u users)) json ; NotificationSettingsBlueprint (teams are not ported, so teams and team_reminders are left out)
+  (let ns (notif-names) (let vs (notif-values u) (json.obj (for i 0 10 f (json.nofields) (json.f+ f (json.f (get ns i "") (json.nbool (let v (get vs i 0) (if (== v (pg.none)) (json.none) v))))))))))
+(def api-notif-settings ((x cx)) http.tx ; GET /api/notifications_settings
+  (let d (. cx db x) (if (== (. cx uid x) (guest-id)) (fail d 403 "Guests cannot set privacy settings") (ok-json d (notif-json (me x))))))
+(def api-update-notif ((x cx)) http.tx ; POST /api/update_notifications_settings
+  (let q (. cx q x) (let d (. cx db x) (let u (me x)
+    (let u1 (with users u (notification_settings_gym_announcements (flag q "gym_announcements" (. users notification_settings_gym_announcements u)))
+              (notification_settings_new_sets (flag q "new_sets" (. users notification_settings_new_sets u)))
+              (notification_settings_climb_comment_mentions (flag q "climb_comment_mentions" (. users notification_settings_climb_comment_mentions u)))
+              (notification_settings_new_beta_on_followed_climb (flag q "new_beta_on_followed_climb" (. users notification_settings_new_beta_on_followed_climb u)))
+              (notification_settings_new_replies_on_comments (flag q "new_replies_on_comments" (. users notification_settings_new_replies_on_comments u)))
+              (notification_settings_comments_on_custom_climbs (flag q "comments_on_custom_climbs" (. users notification_settings_comments_on_custom_climbs u)))
+              (notification_settings_sends_on_custom_climbs (flag q "sends_on_custom_climbs" (. users notification_settings_sends_on_custom_climbs u)))
+              (notification_settings_fistbumps_on_sends (flag q "fistbumps_on_sends" (. users notification_settings_fistbumps_on_sends u)))
+              (notification_settings_new_replies_on_sends (flag q "new_replies_on_sends" (. users notification_settings_new_replies_on_sends u)))
+              (notification_settings_competitions (flag q "competitions" (. users notification_settings_competitions u)))
+              (notification_settings_teams (flag q "teams" (. users notification_settings_teams u))) (updated_at (. http.request now q)))
+      (let d1 (users-ok (users.save d u1) d) (ok-json d1 (notif-json (users.get d1 (. users id u))))))))))
+
+; ---- account deletion (AccountDeletionRequest): scheduled 14 days ahead, cancellable until then
+(def grace-ms () 1209600000)
+(def deletions-ok ((s account_deletion_requests.saved) (d db)) db (case account_deletion_requests.saved s (ok (d2) d2) (taken (i) d)))
+(def scheduled-deletion ((d db) uid) account_deletion_requests ; the user's scheduled request, id 0 if none
+  (let n (min (account_deletion_requests.by-user_id.count d uid) 100)
+    (for i 0 n r (zero account_deletion_requests) (let a (account_deletion_requests.by-user_id.nth d uid i) (if (bytes.eq (. account_deletion_requests status a) "scheduled") a r)))))
+(def deletion-at ((d db) uid) bytes ; User#account_deletion_scheduled_for, "" when none
+  (if (== uid (guest-id)) "" (let a (scheduled-deletion d uid) (if (== (. account_deletion_requests id a) 0) "" (iso (. account_deletion_requests scheduled_for a))))))
+(def api-delete-account ((x cx)) http.tx ; POST /api/account/delete
+  (let d (. cx db x) (let uid (. cx uid x) (let now (. http.request now (. cx q x))
+    (if (> (. account_deletion_requests id (scheduled-deletion d uid)) 0) (me-json x d)
+      (me-json x (deletions-ok (account_deletion_requests.save d (with account_deletion_requests (account_deletion_requests.blank) (id (account_deletion_requests.next-id d))
+        (user_id uid) (status "scheduled") (scheduled_for (+ now (grace-ms))) (created_at now) (updated_at now))) d)))))))
+(def api-cancel-deletion ((x cx)) http.tx ; POST /api/account/cancel_deletion
+  (let d (. cx db x) (let a (scheduled-deletion d (. cx uid x)) (let now (. http.request now (. cx q x))
+    (me-json x (if (== (. account_deletion_requests id a) 0) d
+      (deletions-ok (account_deletion_requests.save d (with account_deletion_requests a (status "cancelled") (cancelled_at now) (held_reason "") (updated_at now))) d)))))))
+
+; ---- user blocks
+(def blocks-ok ((s user_blocks.saved) (d db)) db (case user_blocks.saved s (ok (d2) d2) (taken (i) d)))
+(def api-blocks ((x cx)) http.tx ; GET /api/user_blocks: most recent first
+  (let d (. cx db x) (let uid (. cx uid x) (if (== uid (guest-id)) (ok-json d (json.empty-arr))
+    (let n (min (user_blocks.by-blocker.count d uid) 5000) (let bs (arr n i (user_blocks.by-blocker.nth d uid i))
+      (let o (sort.order-ints-desc (arr n i (. user_blocks created_at (get bs i (zero user_blocks)))))
+        (ok-json d (json.list (arr n i (S.SerializedUser.json (user-shape (user-row d (. user_blocks blocked_id (get bs (get o i 0) (zero user_blocks)))) (imgs x)))))))))))))
+(def ok-message ((d db)) http.tx (tx d (http.json 200 "{\"message\":\"OK\"}")))
+(def api-block ((x cx)) http.tx ; POST /api/user_blocks {blocked_id}
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let who (body-num q "blocked_id" 0) (let now (. http.request now q)
+    (if (not (users.has d who)) (fail d 404 (bytes.concat "Couldn't find User with 'id'=" (bytes.format-int who)))
+    (if (== who uid) (tx d (http.json 422 (errors "Blocked can't be yourself")))
+    (if (user_blocks.has-by-blocker_id-blocked_id d uid who) (ok-message d)
+      (ok-message (blocks-ok (user_blocks.save d (with user_blocks (user_blocks.blank) (id (user_blocks.next-id d)) (blocker_id uid) (blocked_id who) (created_at now) (updated_at now))) d)))))))))))
+(def api-unblock ((x cx)) http.tx ; POST /api/user_blocks/:blocked_id/destroy
+  (let d (. cx db x) (let uid (. cx uid x) (let who (route.id (. cx q x) 3)
+    (ok-message (if (user_blocks.has-by-blocker_id-blocked_id d uid who) (user_blocks.del d (. user_blocks id (user_blocks.by-blocker_id-blocked_id d uid who))) d))))))
+
+; ---- the public API key: only a SHA-256 digest and the last 4 characters are kept
+(def key-of ((d db) uid) api_keys (if (> (api_keys.by-user_id.count d uid) 0) (api_keys.by-user_id.nth d uid 0) (zero api_keys)))
+(def own-user ((x cx)) (let id (route.id (. cx q x) 3) (and (== id (. cx uid x)) (users.has (. cx db x) id))))
+(def no-user ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find user " (route.seg (. cx q x) 3))))
+(def api-key ((x cx)) http.tx ; GET /api/users/:id/api_key
+  (let d (. cx db x) (if (not (own-user x)) (no-user x)
+    (let k (key-of d (. cx uid x)) (ok-json d (json.obj (json.f+ (json.f "key" (json.null))
+      (json.f+ (json.f "has_key" (json.bool (> (. api_keys id k) 0))) (json.f "key_hint" (json.nstr (. api_keys key_hint k)))))))))))
+(def keys-ok ((s api_keys.saved) (d db)) db (case api_keys.saved s (ok (d2) d2) (taken (i) d)))
+(def api-new-key ((x cx)) http.tx ; POST /api/users/:id/regenerate_api_key: the only time the whole key is shown
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let now (. http.request now q)
+    (if (not (own-user x)) (no-user x)
+      (let token (bytes.concat "crux_v1_" (bytes.hex (sha256 (bytes.concat (. http.request entropy q) (bytes.format-int now))))) (let old (key-of d uid)
+        (let k (with api_keys (if (> (. api_keys id old) 0) old (with api_keys (api_keys.blank) (id (api_keys.next-id d)) (user_id uid) (created_at now)))
+                  (key_digest (bytes.hex (sha256 token))) (key_hint (bytes.slice token (- (len token) 4) (len token))) (updated_at now))
+          (ok-json (keys-ok (api_keys.save d k) d) (json.obj (json.f+ (json.f "key" (json.str token))
+            (json.f+ (json.f "has_key" (json.bool 1)) (json.f "key_hint" (json.str (. api_keys key_hint k))))))))))))))))
+
+; ---- one-time prompts
+(def stamp ((x cx) (u users)) http.tx (tx (users-ok (users.save (. cx db x) u) (. cx db x)) (http.json 200 "{}")))
+(def account-calls ((x cx)) http.tx
+  (let q (. cx q x) (let u (me x) (let now (. http.request now q)
+    (if (route.get q "/api/user_blocks") (api-blocks x)
+    (if (route.get q "/api/climb_appearance/sample_climb") (api-sample-climb x)
+    (if (route.get q "/api/notifications_settings") (api-notif-settings x)
+    (if (route.get q "/api/users/:id/api_key") (api-key x)
+    (if (route.post q "/api/update_privacy_settings") (api-privacy x)
+    (if (route.post q "/api/update_other_settings") (api-other x)
+    (if (route.post q "/api/update_display_settings") (api-display x)
+    (if (route.post q "/api/update_climb_appearance") (api-appearance x)
+    (if (route.post q "/api/update_personal_settings") (api-personal x)
+    (if (route.post q "/api/update_patreon_settings") (api-patreon x)
+    (if (route.post q "/api/update_notifications_settings") (api-update-notif x)
+    (if (route.post q "/api/reject_notifications_popup") (save-me x (with users u (denied_notifications_permissions_popup 1)))
+    (if (route.post q "/api/opt_out_of_onboarding") (stamp x (with users u (have_declined_onboarding 1)))
+    (if (route.post q "/api/update_user_patreon_popup_time") (stamp x (with users u (last_pestered_about_patreon_at now)))
+    (if (route.post q "/api/notify_about_sticker_giveaway") (stamp x (with users u (notified_about_sticker_giveaway_at now)))
+    (if (route.post q "/api/supporters_page_announced") (stamp x (if (== (. users supporters_page_announced_at u) (pg.none)) (with users u (supporters_page_announced_at now)) u))
+    (if (route.post q "/api/account/delete") (api-delete-account x)
+    (if (route.post q "/api/account/cancel_deletion") (api-cancel-deletion x)
+    (if (route.post q "/api/user_blocks") (api-block x)
+    (if (route.post q "/api/user_blocks/:blocked_id/destroy") (api-unblock x)
+    (if (route.post q "/api/users/:id/regenerate_api_key") (api-new-key x)
+      (profile-calls x))))))))))))))))))))))))))
