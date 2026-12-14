@@ -63,6 +63,14 @@
 (def html.attr ((name bytes) (value bytes)) html.attrs
   (let n (html.attr-name name)
     (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) n (if (== i 2) "=\"" (if (== i 3) (html.esc (if (and (html.url-attr n) (not (html.blob-ok n value))) (html.url value) value)) "\"")))))))))
+; (html.data-image name url): an attribute holding an image's data URL, for an <img> src or an SVG <image> href: only
+; data:image/png, jpeg, gif or webp in base64 (raster data: nothing in it runs), else "#"
+(def html.b64-byte (c) (or (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))) (or (and (>= c 48) (<= c 57)) (or (or (== c 43) (== c 47)) (== c 61)))))
+(def html.data-image-ok ((u bytes))
+  (let c (bytes.index-of-byte u 44) (and (> c 0) (and (let h (bytes.slice u 0 c) (or (or (bytes.eq h "data:image/png;base64") (bytes.eq h "data:image/jpeg;base64")) (or (bytes.eq h "data:image/gif;base64") (bytes.eq h "data:image/webp;base64"))))
+    (== 0 (for i (+ c 1) (len u) bad 0 (bor bad (not (html.b64-byte (bget u i 0))))))))))
+(def html.data-image ((name bytes) (u bytes)) html.attrs
+  (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) (html.attr-name name) (if (== i 2) "=\"" (if (== i 3) (if (html.data-image-ok u) u "#") "\""))))))))
 (def html.flag ((name bytes)) html.attrs (new html.attrs (bytes.concat " " (html.attr-name name)))) ; a boolean attribute: disabled, required
 (def html.no-attrs () html.attrs (new html.attrs ""))
 (def html.attrs+ ((a html.attrs) (b html.attrs)) html.attrs (new html.attrs (bytes.concat (. html.attrs _b a) (. html.attrs _b b))))
@@ -133,6 +141,9 @@
   (and (and (bytes.eq (html.url "data:text/html,x") "#") (bytes.eq (html.url "a/b:c") "a/b:c")) (and (bytes.eq (html.url "mailto:a@b.c") "mailto:a@b.c") (bytes.eq (html.url "java\tscript:x") "#")))))
 (test html-blob-src-only (and (bytes.eq (html.bytes (html.void "img" (html.attr "src" "blob:http://a/1"))) "<img src=\"blob:http://a/1\">")
   (bytes.eq (html.bytes (html.el "a" (html.attr "href" "blob:http://a/1") (html.text "x"))) "<a href=\"#\">x</a>")))
+(test html-data-image (and (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/png;base64,iVBO+/="))) "<img src=\"data:image/png;base64,iVBO+/=\">")
+  (and (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/svg+xml;base64,PHN2"))) "<img src=\"#\">")
+    (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/png;base64,a\"b"))) "<img src=\"#\">"))))
 (test html-url-attr (bytes.eq (html.bytes (html.el "a" (html.attr "HREF" "javascript:alert(1)") (html.text "x"))) "<a href=\"#\">x</a>"))
 (test html-form (bytes.eq (html.bytes (html.form "/web/posts" "tok" (html.button "Go")))
   "<form method=\"post\" action=\"/web/posts\"><input type=\"hidden\" name=\"authenticity_token\" value=\"tok\"><button type=\"submit\">Go</button></form>"))
