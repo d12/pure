@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <sys/mman.h>
 #include <sys/stat.h>

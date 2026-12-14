@@ -3,6 +3,7 @@
 ; The sending half is closed after stdin (--keep: left open), and the answer is read until the server closes, or
 ; --timeout=MS passes (what arrived is printed either way).  Exit status 1 if nothing could be exchanged.
 ;   printf 'GET / HTTP/1.0\r\n\r\n' | pure run lib/bytes.pure lib/sys.pure examples/nc.pure nc.main example.com 80
+;   printf 'GET /version HTTP/1.0\r\n\r\n' | pure run ... nc.main /var/run/docker.sock 0   # a path: a Unix socket
 (rec nc.in (args (arr bytes)) (stdin bytes) (step int) (dialed (arr sys.dialed)))
 (rec nc.out (out bytes) (err bytes) (code int) (again int) (dial (arr sys.dial)))
 (def nc.pos ((x nc.in) k) bytes (get (sys.positional (. nc.in args x) (arr 0 i "")) k ""))
