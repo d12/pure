@@ -295,14 +295,14 @@ Sandbox Xeon (Intel Xeon @ 2.10 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13 -O2, `m
 |---|---:|
 | put, committed transactions of 1,000 puts | 3.6 µs/put (of which commit 1.3 µs) |
 | put, one transaction of 1M puts entirely in the arena | 4.9 µs/put (5.3 GB of arena: every put copies a path) |
-| get, present keys in random order | 1.0 µs (1.25 µs before the node search below) |
+| get, present keys in random order | 0.78 µs (1.25 µs before the node search below, 1.0 µs before prefetching) |
 | get, absent keys (ascending, so cache-friendly) | 0.12 µs |
 | range: full ordered scan by successor seeks | 0.21 µs/key |
 | range: 10,000 scans of 100 keys from random starts | 0.26 µs/key |
 | delete half the keys, committed transactions of 1,000 | 4.2 µs/delete |
 | height of the tree | 5 |
 
-A node's search (`rank`) compares the keys' shared prefix inline (no libc call for a short prefix), finds the first slice not below the key's by a binary search that moves with a conditional move instead of a branch per level, and settles tied slices by length alone when neither key goes past the slice (`kcmp_tail`); a found key is checked by length first. On the same run, present gets went from 1,240 to 1,020 ns (two runs each); absent ones, which stop at the root's prefix, from about 80 to 110 ns.
+A node's search (`rank`) compares the keys' shared prefix inline (no libc call for a short prefix), finds the first slice not below the key's by a binary search that moves with a conditional move instead of a branch per level, and settles tied slices by length alone when neither key goes past the slice (`kcmp_tail`); a found key is checked by length first. On the same run, present gets went from 1,240 to 1,020 ns (two runs each); absent ones, which stop at the root's prefix, from about 80 to 110 ns. The search then requests every cache line of a node's entries before its first probe (`__builtin_prefetch`): the probes of a binary search depend on each other, so in a cold node they were one miss after another, and requested together they overlap. Present gets went from 1,036 to 782 ns, puts in committed transactions from 2,893 to 2,637 ns, and `examples/uniq.pure` on 10^6 lines of 32 bytes (940k distinct) from 2.3 to 2.1 s.
 
 For context on the same machine and keys: `std::map<std::string, std::string>` (a mutable red-black tree, g++ -O2) takes 1.8 µs per put and 1.75 µs per random get; SQLite 3.53 in memory through Python's `sqlite3` (a `WITHOUT ROWID` table, transactions of 1,000) takes 4.3 µs per insert, 4.5 µs per point select and 0.44 µs per key scanned; those include Python's per-call overhead, which was not separated out. The Pure tree's gets are faster than `std::map`'s while also keeping every old version; its puts are about 2x slower, because each copies about five 1.2 KB nodes.
 
