@@ -746,6 +746,15 @@ static int prove(Def *p, char *cex, int cexcap) {
     if (p->sumof) { p->sum_state = r == 1 ? 2 : 3; if (r == 1) smt_axiom(p); }
     return r;
 }
+/* the recorded verdict for p's closure as it is now, or -9: pure prove skips its random samples for a claim already
+ * proved (they could only cost time; samples are for refuting quickly what the solvers cannot settle) */
+static int prove_cached(Def *p) {
+    if (p->sumof && sum_trivial(p)) return 1; if (pcx_on < 0) pcx_load();
+    int ss = p->sum_state; if (p->sumof) p->sum_state = 1; /* the key prove computes: a summary does not assume itself */
+    H full, k = pcx_key(prove_deps(p, &full)), kf = pcx_key(full); p->sum_state = ss;
+    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) return (signed char)(pv[i].r & 0xff);
+    return -9;
+}
 static int has_blocks(Def *p) { for (int i = 0; i < p->np; i++) if (tkind[p->pty[i]] != 0) return 1; return 0; }
 /* 1 proved for every input, 2 proved for every input whose blocks are at most smt_unroll_sym long
  * (no loop over a length is abstracted there, so short counterexamples are exact), 0 refuted (and
