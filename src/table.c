@@ -36,7 +36,9 @@ static int tb_ispk(Table *t, int f) { for (int i = 0; i < t->npk; i++) if (t->pk
 static const char *tn(Table *t) { return sym_name[t->sym]; }
 /* (table.cat (table.cat a b) c)... over n parts emitted by part(i) */
 static void tb_enc_val(Buf *b, Table *t, int f, const char *x) { /* order-preserving key encoding of field f's value x */
-    bprintf(b, t->fty[f] == T_INT ? "(table.key-int %s)" : "(table.key-bytes %s)", x);
+    /* an optional value: none is \0, a value is \1 and its key: none sorts first, and the first byte tells how the rest reads */
+    if (t->fopt[f]) bprintf(b, "(case %s %s (none () \"\\x00\") (some (v) (table.cat \"\\x01\" (table.key-%s v))))", t->fopt[f] == 1 ? "option<int>" : "option<bytes>", x, t->fopt[f] == 1 ? "int" : "bytes");
+    else bprintf(b, t->fty[f] == T_INT ? "(table.key-int %s)" : "(table.key-bytes %s)", x);
 }
 static void bputs_(Buf *b, const char *s) { bput(b, s, strlen(s)); }
 static void tb_cats(Buf *b, int n) { for (int i = 1; i < n; i++) bprintf(b, "(table.cat "); }
@@ -116,7 +118,7 @@ static void tb_parse(SX *f, Table *t) {
             for (int j = 0; j < x; j++) if (t->isym[j] == t->isym[x]) die("table %s: index %s repeated", tn(t), sym_name[t->isym[x]]);
             t->inf[x] = c->n - 2; if (t->inf[x] > 4) die("table %s: at most 4 fields per index", tn(t));
             for (int j = 2; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0) die("table %s: index %s names an unknown field", tn(t), sym_name[t->isym[x]]);
-                if (t->fty[fi] < 0) die("table %s: index %s names optional field %s (index an int or bytes field)", tn(t), sym_name[t->isym[x]], sym_name[t->fsym[fi]]); t->ifl[x][j - 2] = fi; } }
+                if (t->fty[fi] < 0 && t->isrch[x]) die("table %s: search %s names optional field %s (search an int or bytes field)", tn(t), sym_name[t->isym[x]], sym_name[t->fsym[fi]]); t->ifl[x][j - 2] = fi; } }
         else { if (c->n != 2 || c->kid[1]->k != 1) die("table %s: field (name int) or (name bytes)", tn(t));
             if (t->npk || t->ni || t->nc || t->nek) die("table %s: fields come before the key, index and check clauses", tn(t));
             /* option<int> / option<bytes> (lib/list.pure): a value or none, no sentinel.  Parsed as TB_OI/TB_OB so that every clause
@@ -150,13 +152,19 @@ static void tb_parse(SX *f, Table *t) {
 }
 /* parameter lists and argument lists naming the key fields / an index's fields */
 static void tb_names(Buf *b, Table *t, const int *fl, int n, const char *pfx) { for (int i = 0; i < n; i++) bprintf(b, " %s%s", pfx, sym_name[t->fsym[fl[i]]]); }
-static void tb_params(Buf *b, Table *t, const int *fl, int n) { for (int i = 0; i < n; i++) bprintf(b, t->fty[fl[i]] == T_INT ? " %s" : " (%s bytes)", sym_name[t->fsym[fl[i]]]); }
+static void tb_params(Buf *b, Table *t, const int *fl, int n) { for (int i = 0; i < n; i++) bprintf(b, t->fopt[fl[i]] ? " (%s %s)" : t->fty[fl[i]] == T_INT ? " %s" : " (%s bytes)", sym_name[t->fsym[fl[i]]], t->fopt[fl[i]] == 1 ? "option<int>" : "option<bytes>"); }
+static int tb_hasopt(Table *t, const int *fl, int n) { for (int i = 0; i < n; i++) if (t->fopt[fl[i]]) return 1; return 0; }
+static void tb_anynone(Buf *b, Table *t, const int *fl, int n) { /* some optional field of r among fl is none */
+    int k = 0; for (int i = 0; i < n; i++) if (t->fopt[fl[i]]) k++; for (int i = 1; i < k; i++) bprintf(b, "(or ");
+    k = 0; for (int i = 0; i < n; i++) if (t->fopt[fl[i]]) { bprintf(b, "(not (option.is-some<%s> (. %s %s r)))", t->fopt[fl[i]] == 1 ? "int" : "bytes", tn(t), sym_name[t->fsym[fl[i]]]); if (k++) bput(b, ")", 1); }
+}
 static void tb_fields_of(Buf *b, Table *t, const int *fl, int n, const char *r) { for (int i = 0; i < n; i++) bprintf(b, " (. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); }
 /* encoding of values named by args (each a printf %s of the field name): cat of key encodings */
 static void tb_encs_raw(Buf *b, Table *t, const int *fl, int n, const char *r, int rawlast) { /* rawlast: a bytes value that ends the key needs no length */
     if (!n) { bput(b, "\"\"", 2); return; }
     tb_cats(b, n); for (int i = 0; i < n; i++) { char x[512]; if (r) snprintf(x, sizeof x, "(. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); else snprintf(x, sizeof x, "%s", sym_name[t->fsym[fl[i]]]);
-        if (rawlast && i == n - 1 && t->fty[fl[i]] == T_BYTES) bputs_(b, x); else tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
+        if (rawlast && i == n - 1 && t->fopt[fl[i]] == 2) bprintf(b, "(case option<bytes> %s (none () \"\\x00\") (some (v) (table.cat \"\\x01\" v)))", x);
+        else if (rawlast && i == n - 1 && t->fty[fl[i]] == T_BYTES && !t->fopt[fl[i]]) bputs_(b, x); else tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
 }
 static void tb_encs(Buf *b, Table *t, const int *fl, int n, const char *r) { tb_encs_raw(b, t, fl, n, r, 0); }
 /* validations: T.rule (one variant per check, in declaration order), T.ok.NAME per check, T.ok all of them */
@@ -386,7 +394,10 @@ static void table_expand(SX *f, Buf *o) {
         /* a unique entry's key ends with its values, so a bytes value last needs no length (shorter keys, easier proofs) */
         bprintf(o, "(def %s.%s.prefix (", T, I); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat "); tb_ixp(o, t, x); bput(o, " ", 1); tb_encs_raw(o, t, fl, n, NULL, t->iuniq[x]); bprintf(o, "))\n");
         if (t->iuniq[x]) {
-            bprintf(o, "(def %s.%s.of ((r %s)) bytes (%s.%s.prefix", T, I, T, T, I); tb_fields_of(o, t, fl, n, "r"); bprintf(o, "))\n");
+            /* as in SQL, a none never clashes: a row with a none among the index's fields gets an entry of its own (its key
+             * follows), and looking up a none finds nothing */
+            if (tb_hasopt(t, fl, n)) { bprintf(o, "(def %s.%s.of ((r %s)) bytes (let p (%s.%s.prefix", T, I, T, T, I); tb_fields_of(o, t, fl, n, "r"); bprintf(o, ") (if "); tb_anynone(o, t, fl, n); bprintf(o, " (table.cat p (%s.pk-of r)) p)))\n", T); }
+            else { bprintf(o, "(def %s.%s.of ((r %s)) bytes (%s.%s.prefix", T, I, T, T, I); tb_fields_of(o, t, fl, n, "r"); bprintf(o, "))\n"); }
             bprintf(o, "(def %s.has-%s ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") (db-has d (%s.%s.prefix", T, I); tb_names(o, t, fl, n, ""); bprintf(o, ")))\n");
             bprintf(o, "(def %s.%s ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") %s (%s.at d (let v (db-get d (%s.%s.prefix", T, T, T, I); tb_names(o, t, fl, n, ""); bprintf(o, ") \"\") (if (== (len v) %d) (table.cat (%s.rows) v) \"\"))))\n", kb, T);
             /* r's value of this index is held by another key (checking that its row exists too made save-finds time out) */
@@ -474,7 +485,9 @@ static void table_expand(SX *f, Buf *o) {
          * a concatenation of equal values), but as equalities given outright they cost the solver no extensionality */
         bprintf(o, "(and (and (bytes-same (%s.key", T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ") k) 1) ", T);
         for (int i = 1; i < n; i++) bprintf(o, "(and ");
-        for (int i = 0; i < n; i++) { const char *fn = sym_name[t->fsym[fl[i]]]; bprintf(o, t->fty[fl[i]] == T_INT ? "(== (. %s %s r) %s)" : "(bytes-same (. %s %s r) %s)", T, fn, fn); if (i) bput(o, ")", 1); }
+        for (int i = 0; i < n; i++) { const char *fn = sym_name[t->fsym[fl[i]]]; char x[256]; snprintf(x, sizeof x, "(. %s %s r)", T, fn);
+            if (t->fopt[fl[i]]) { bprintf(o, "(bytes-same "); tb_enc_val(o, t, fl[i], x); bput(o, " ", 1); tb_enc_val(o, t, fl[i], fn); bput(o, ")", 1); } /* options are equal when their keys are */
+            else bprintf(o, t->fty[fl[i]] == T_INT ? "(== (. %s %s r) %s)" : "(bytes-same (. %s %s r) %s)", T, fn, fn); if (i) bput(o, ")", 1); }
         bprintf(o, ")))))))))\n"); }
     if (onepk) bprintf(o, "(def %s.fresh ((d db)) (not (%s.has d (%s.next-id d))))\n", T, T, T);
     /* claims, for every database (no invariant assumed): a save that succeeds stores the row and its unique entries, a
@@ -492,9 +505,10 @@ static void table_expand(SX *f, Buf *o) {
      * both sides the solver often gives up past length 8, so those claims (not the last unique index's) are bounded- */
     int lastu = -1; for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) lastu = x;
     for (int x = 0; x < t->ni; x++) if (t->iuniq[x]) { const char *I = sym_name[t->isym[x]];
-        bprintf(o, "(prove %s%s.save-finds-%s ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (let f (%s.%s d2", x == lastu ? "" : "bounded-", T, I, T, T, T, T, I); tb_fields_of(o, t, t->ifl[x], t->inf[x], "r"); bprintf(o, ") ");
+        int ho = tb_hasopt(t, t->ifl[x], t->inf[x]);
+        bprintf(o, "(prove %s%s.save-finds-%s ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) %s(let f (%s.%s d2", x == lastu ? "" : "bounded-", T, I, T, T, T, ho ? "(or " : "", T, I); tb_fields_of(o, t, t->ifl[x], t->inf[x], "r"); bprintf(o, ") ");
         for (int i = 1; i < npk; i++) bprintf(o, "(and "); for (int i = 0; i < npk; i++) { const char *kf = sym_name[t->fsym[t->pk[i]]]; bprintf(o, "(== (. %s %s f) (. %s %s r))", T, kf, T, kf); if (i) bput(o, ")", 1); }
-        bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : ""); }
+        bprintf(o, ")"); if (ho) { bput(o, " ", 1); tb_anynone(o, t, t->ifl[x], t->inf[x]); bput(o, ")", 1); } bprintf(o, ") (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : ""); }
     bprintf(o, "(prove %s.del-removes ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") ");
     if (nrs) bprintf(o, "(or (!= (%s.blocked d %s) 0) ", T, pkn);
     bprintf(o, "(not (%s.has (%s.del d", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")"); tb_names(o, t, t->pk, npk, ""); bprintf(o, "))%s)\n", nrs ? ")" : "");
