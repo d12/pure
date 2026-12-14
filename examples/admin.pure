@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/text.pure lib/list.pure lib/table.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure framework/admin.pure examples/admin/tables.pure examples/admin/admin.gen.pure
+; load: lib/bytes.pure lib/ints.pure lib/text.pure lib/list.pure lib/table.pure lib/folddata.pure lib/search.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure framework/admin.pure examples/admin/tables.pure examples/admin/admin.gen.pure
 ; Admin screens generated from table declarations (docs/admin.md): list, show, new, edit and delete for every table in
 ; examples/admin/tables.pure, each write committed with its audit entry.  The app decides who is staff and checks
 ; CSRF (session.check), then hands the request to the generated adm.handle.
@@ -10,10 +10,18 @@
       (anon () (http.send-tx (new http.tx d (http.text 403 "staff only\n"))))
       (user (s) (http.send-tx (adm.handle d q (new admin.ctx (staff a) (csrf.token s (. http.request entropy q)) "/admin" (. http.request now q)))))))))
 
+; the app's half of the admin: one batch action (tools/admingen.py --action post.publish=publish) and the dashboard's
+; figures (--dashboard figures)
+(def publish ((d db) (r post)) post (with post r (rank (make option<int> some 1))))
+(def figures ((d db) (c admin.ctx)) (arr admin.stat)
+  (arr 2 i (if (== i 0) (admin.stat-of "Content" "posts" (post.count d) (admin.url c "post" "")) (admin.stat-of "Content" "authors" (author.count d) ""))))
+
 ; ---- tests: the generated handler on a small database
 (def ok-a ((s author.saved)) db (case author.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
 (def ok-p ((s post.saved)) db (case post.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
-(def shop () db (ok-p (post.save (ok-a (author.save (ok-a (author.save (db-empty) (new author 1 "ada" "ada@x.org" (make option<bytes> none)))) (new author 2 "bob" "bob@x.org" (make option<bytes> some "hi"))))
+(def ok-n ((s note.saved)) db (case note.saved s (ok (d) d) (taken (x) (db-empty))))
+(def shop () db (ok-n (note.save (shop0) (new note 1 1 "allergic to penicillin"))))
+(def shop0 () db (ok-p (post.save (ok-a (author.save (ok-a (author.save (db-empty) (new author 1 "ada" "ada@x.org" (make option<bytes> none)))) (new author 2 "bob" "bob@x.org" (make option<bytes> some "hi"))))
   (new post 1 1 "hello" "first\npost" (make option<int> some 3)))))
 (def cx () admin.ctx (new admin.ctx "nat" "tok" "/admin" 1700000000000))
 (def rq ((m bytes) (p bytes) (body bytes)) http.request (new http.request m (bytes.split-nth p 63 0) (bytes.split-nth p 63 1) "" body 1700000000000 "" ""))
@@ -53,3 +61,43 @@
   (and (bytes.eq (. http.response headers (. http.tx res t)) "location: /admin/tag/1,2\r\n") (and (has (visit d "/admin/tag/1,2") "news") (has (visit d "/admin/tag?post=1") "1 rows"))))))
 (test admin-audit-page (let d (. http.tx db (post-to (shop) "/admin/author/2/edit" "name=bea&why=ticket+12")) (has (visit d "/admin/audit") "why=ticket 12")))
 (test admin-tables-valid (let d (. http.tx db (post-to (shop) "/admin/post/new" "id=2&author=2&title=again&body=b&rank=5&why=x")) (and (author.valid d) (post.valid d))))
+
+; encrypted fields: masked on every page and in the audit log, shown only by an audited reveal
+(def newest ((d db)) bytes (admin.audit-entry d 0))
+(test admin-secret-masked (let t (visit (shop) "/admin/note/1") (and (has t "[encrypted]") (and (not (has t "penicillin")) (has t "Reveal text")))))
+(test admin-secret-masked-list-form (and (not (has (visit (shop) "/admin/note") "penicillin")) (let t (visit (shop) "/admin/note/1/edit") (and (not (has t "penicillin")) (has t "leave empty to keep it")))))
+(test admin-secret-reveal (let t (post-to (shop) "/admin/note/1/reveal" "field=text&why=ticket+9") (let d (. http.tx db t)
+  (and (== (status-of t) 200) (and (has t "allergic to penicillin") (and (has t "this view is in the audit log")
+    (and (bytes.contains (newest d) "why=ticket 9\nbase=admin\nexpr=(admin reveal note 1 text)\nchange=text\n") (not (bytes.contains (newest d) "penicillin")))))))))
+(test admin-secret-reveal-needs-why (let t (post-to (shop) "/admin/note/1/reveal" "field=text") (and (== (status-of t) 422) (and (not (has t "penicillin")) (== (admin.audit-count (. http.tx db t)) 0)))))
+(test admin-secret-reveal-plain-field (== (status-of (post-to (shop) "/admin/note/1/reveal" "field=author&why=x")) 404))
+(test admin-secret-reveal-get (== (status-of (visit (shop) "/admin/note/1/reveal?field=text&why=x")) 404))
+(test admin-secret-empty-keeps (let d (. http.tx db (post-to (shop) "/admin/note/1/edit" "author=2&text=&why=x"))
+  (and (bytes.eq (. note text (note.get d 1)) "allergic to penicillin") (and (== (. note author (note.get d 1)) 2) (bytes.contains (newest d) "change=author: 1 -> 2\n")))))
+(test admin-secret-update (let d (. http.tx db (post-to (shop) "/admin/note/1/edit" "text=none+known&why=x"))
+  (and (bytes.eq (. note text (note.get d 1)) "none known") (and (bytes.contains (newest d) "change=text: changed (encrypted)\n") (not (bytes.contains (newest d) "none known"))))))
+(test admin-secret-delete-masked (let d (. http.tx db (post-to (shop) "/admin/note/1/delete" "why=x")) (and (not (note.has d 1)) (bytes.contains (newest d) "change=id=1; author=1; text=[encrypted]\n"))))
+
+; search boxes from (search ...) indexes, scoped ones with a field per scope value
+(test admin-search (let t (visit (shop) "/admin/author?by-name=BOB") (and (has t "1 rows") (and (has t "bob@x.org") (and (not (has t "ada@x.org")) (has t "name=\"by-name\" value=\"BOB\""))))))
+(test admin-search-scoped (and (has (visit (shop) "/admin/post?by-title=hel&by-title.author=1") "1 rows") (has (visit (shop) "/admin/post?by-title=hel&by-title.author=2") "0 rows")))
+(test admin-page-keeps-filter (let q (rq "GET" "/admin/author?by-name=a&page=1" "") (bytes.eq (admin.page-url (cx) "author" q 2) "/admin/author?by-name=a&page=2")))
+
+; batch actions: every ticked row or none, an audit entry per row
+(def shop2 () db (ok-p (post.save (shop) (new post 2 2 "again" "b" (make option<int> none)))))
+(test admin-form-all (let v (admin.form-all "k=1&why=x&k=2%2C3&kk=4&k=" "k") (and (== (len v) 3) (and (bytes.eq (get v 1 "") "2,3") (bytes.eq (get v 2 "x") "")))))
+(test admin-list-boxes (let t (visit (shop2) "/admin/post") (and (has t "name=\"k\" value=\"2\"") (and (has t "value=\"publish\"") (has t "Delete selected")))))
+(test admin-batch-action (let t (post-to (shop2) "/admin/post/batch" "k=1&k=2&do=publish&why=launch") (let d (. http.tx db t)
+  (and (== (status-of t) 303) (and (== (admin.audit-count d) 2) (and (bytes.contains (newest d) "expr=(admin publish post 2)\nchange=rank: none -> 1\n")
+    (case option<int> (. post rank (post.get d 1)) (none () 0) (some (v) (== v 1)))))))))
+(test admin-batch-delete (let d (. http.tx db (post-to (shop2) "/admin/post/batch" "k=1&k=2&do=delete&why=spam")) (and (== (post.count d) 0) (== (admin.audit-count d) 2))))
+(test admin-batch-all-or-nothing (let t (post-to (shop2) "/admin/author/batch" "k=2&k=1&do=delete&why=x") (let d (. http.tx db t)
+  (and (== (status-of t) 422) (and (has t "row 2: rows of post still name it") (and (author.has d 1) (== (admin.audit-count d) 0)))))))
+(test admin-batch-refusals (and (has (post-to (shop2) "/admin/post/batch" "k=1&do=publish") "give a reason")
+  (and (has (post-to (shop2) "/admin/post/batch" "k=1&do=drop&why=x") "no such action: drop") (and (has (post-to (shop2) "/admin/author/batch" "k=1&do=publish&why=x") "no such action")
+    (has (post-to (shop2) "/admin/post/batch" "do=delete&why=x") "no rows selected")))))
+(test admin-show-action (let t (visit (shop2) "/admin/post/2") (and (has t "name=\"do\" value=\"publish\"") (has t "name=\"k\" value=\"2\""))))
+
+; the dashboard: the app's figures, the tables, the latest changes
+(test admin-dashboard (let t (visit (. http.tx db (post-to (shop) "/admin/author/2/edit" "name=bea&why=ticket+12")) "/admin")
+  (and (has t "<th colspan=\"2\">Content</th>") (and (has t "href=\"/admin/post\">1</a>") (and (has t "Recent changes") (has t "why=ticket 12"))))))
