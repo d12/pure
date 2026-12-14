@@ -1,0 +1,126 @@
+; load: lib/bytes.pure lib/password.pure
+; Accounts with passwords for the web framework (docs/passwords.md): what Rails' has_secure_password,
+; generates_token_for and Devise's lockable give, over lib/password.pure (scrypt, constant-time verify).
+;
+; Tokens for links in mail (password reset, email confirmation): Rails' generates_token_for.  A token is
+; hex(be64 uid ++ be64 expiry ++ tag), tag = (mac "auth" (blake3 purpose ++ be64 uid ++ be64 expiry ++ blake3 fp)),
+; HMAC-SHA256 under a key the runtime holds (pure serve --key auth=FILE; tests use a public test key).  Nothing is
+; stored.  fp, the fingerprint, is what the token must still match when it is used: the stored password hash for
+; a reset (so a reset token works once: the reset changes the hash, and with it every older token), the email
+; address for a confirmation (a token sent to an old address stops working when the address changes).  The
+; account behind a token is an auth.who, sealed: only auth.check makes one, after the tag matched in constant time
+; and before the expiry, so a handler that takes an auth.who can trust its id and purpose.
+;
+; Lockout (Devise's lockable): failed sign-ins per account are counted in the database under ~al/ ACCOUNT ->
+; be64 failures ++ be64 locked-until ++ be64 last failure.  max-failures consecutive failures within window-ms
+; lock the account for lock-ms; while locked a sign-in is refused without running the hash (and writes nothing);
+; a success clears the count.  Count by what the user typed (the normalized email), whether or not the account
+; exists, so a lock says nothing about existence.  A lock can be used to keep someone out, so it is short and
+; goes with a per-address limit in front of it (lib/ratelimit.pure or pure serve --limit), as Rails 8's
+; authentication generator rate-limits sign-ins per IP.
+
+(rec auth.who (_uid int) (_purpose bytes))
+(def auth.uid ((w auth.who)) (. auth.who _uid w))
+(def auth.purpose ((w auth.who)) bytes (. auth.who _purpose w))
+(sum auth.found (bad) (expired (uid int)) (valid (w auth.who)))
+
+(def auth.key () bytes "auth") ; the runtime-held key: pure serve --key auth=FILE (head -c 64 /dev/urandom > FILE)
+(def auth.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def auth.at64 ((s bytes) off) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ off i) 0))))
+(def auth.tag ((purpose bytes) (payload bytes) (fp bytes)) bytes (mac (auth.key) (bytes.cat3 (blake3 purpose) payload (blake3 fp))))
+(def auth.token ((purpose bytes) uid exp (fp bytes)) bytes
+  (let p (bytes.concat (auth.be64 uid) (auth.be64 exp)) (bytes.hex (bytes.concat p (auth.tag purpose p fp)))))
+(def auth.token-uid ((t bytes)) ; the account a token names, NOT verified: to look up the fingerprint; -1 if malformed
+  (let b (bytes.unhex t) (if (== (len b) 48) (auth.at64 b 0) -1)))
+(def auth.check ((purpose bytes) (t bytes) now (fp bytes)) auth.found
+  (let b (bytes.unhex t)
+    (if (!= (len b) 48) (make auth.found bad)
+      (let p (bytes.slice b 0 16)
+        (if (not (password.eq32 (bytes.slice b 16 48) (auth.tag purpose p fp))) (make auth.found bad)
+          (if (<= (auth.at64 p 8) now) (make auth.found expired (auth.at64 p 0))
+            (make auth.found valid (new auth.who (auth.at64 p 0) purpose))))))))
+
+; the two tokens every password app needs (Rails: 15 minutes for a reset; confirmation links live a day)
+(def auth.reset-ttl () 900000)
+(def auth.confirm-ttl () 86400000)
+(def auth.reset-token (uid (stored-hash bytes) now) bytes (auth.token "password reset" uid (+ now (auth.reset-ttl)) stored-hash))
+(def auth.check-reset ((t bytes) now (stored-hash bytes)) auth.found (auth.check "password reset" t now stored-hash))
+(def auth.confirm-token (uid (email bytes) now) bytes (auth.token "confirm email" uid (+ now (auth.confirm-ttl)) email))
+(def auth.check-confirm ((t bytes) now (email bytes)) auth.found (auth.check "confirm email" t now email))
+(def auth.valid-for ((f auth.found) uid) (case auth.found f (bad () 0) (expired (u) 0) (valid (w) (== (auth.uid w) uid))))
+
+; ---- lockout
+(rec auth.policy (max-failures int) (window-ms int) (lock-ms int))
+(def auth.policy-default () auth.policy (new auth.policy 10 3600000 900000)) ; 10 failures within an hour lock for 15 minutes
+(def auth.lock-key ((acct bytes)) bytes (bytes.concat "~al/" acct))
+(def auth.locked-until ((d db) (acct bytes)) (auth.at64 (db-get d (auth.lock-key acct) "") 8))
+(def auth.failures ((d db) (acct bytes) now (p auth.policy)) ; consecutive failures still counted at now
+  (let v (db-get d (auth.lock-key acct) "") (if (> (- now (auth.at64 v 16)) (. auth.policy window-ms p)) 0 (auth.at64 v 0))))
+(def auth.failed ((d db) (acct bytes) now (p auth.policy)) db
+  (let n (+ (auth.failures d acct now p) 1)
+    (db-put d (auth.lock-key acct)
+      (if (>= n (. auth.policy max-failures p)) (bytes.cat3 (auth.be64 0) (auth.be64 (+ now (. auth.policy lock-ms p))) (auth.be64 now))
+        (bytes.cat3 (auth.be64 n) (auth.be64 0) (auth.be64 now))))))
+(def auth.cleared ((d db) (acct bytes)) db (if (db-has d (auth.lock-key acct)) (db-del d (auth.lock-key acct)) d))
+
+; A sign-in attempt: acct is the name typed, stored the account's password hash ("" when there is none).
+;   (ok db rehash)   the password matched; db clears the failures; rehash: store (password.hash pw entropy) now
+;   (wrong db left)  it did not (or there is no account); db counts the failure; left: attempts before a lock
+;   (locked retry-ms) refused without checking; nothing to commit
+(sum auth.signin (ok (db db) (rehash int)) (wrong (db db) (left int)) (locked (retry-ms int)))
+(def auth.decide ((d db) (acct bytes) (stored bytes) now (p auth.policy) matched) auth.signin
+  (if matched (make auth.signin ok (auth.cleared d acct) (password.stale stored))
+    (let e (auth.failed d acct now p) (make auth.signin wrong e (if (> (auth.locked-until e acct) now) 0 (- (. auth.policy max-failures p) (auth.failures e acct now p)))))))
+(def auth.sign-in ((d db) (acct bytes) (stored bytes) (pw bytes) now (p auth.policy)) auth.signin
+  (let until (auth.locked-until d acct)
+    (if (> until now) (make auth.signin locked (- until now))
+      (auth.decide d acct stored now p (password.verify stored pw)))))
+(rec auth.swept (db db) (after bytes) (n int))
+(def auth.sweep ((d db) now (p auth.policy) max) db ; delete up to max records that no longer count or lock (a recurring job)
+  (. auth.swept db (for i 0 max s (new auth.swept d "~al/" 0)
+    (let k (db-next (. auth.swept db s) (. auth.swept after s) "")
+      (if (not (bytes.starts-with k "~al/")) s
+        (let v (db-get (. auth.swept db s) k "")
+          (new auth.swept (if (and (<= (auth.at64 v 8) now) (> (- now (auth.at64 v 16)) (. auth.policy window-ms p))) (db-del (. auth.swept db s) k) (. auth.swept db s)) k (+ (. auth.swept n s) 1))))))))
+
+; ---- tests (password hashes at a cheap cost; an unknown account costs one hash at the default cost)
+(def auth-h () bytes (password.hash-with "correct horse" "e1" (password.cheap)))
+(def auth-p () auth.policy (new auth.policy 3 60000 300000))
+(def auth-db ((s auth.signin)) db (case auth.signin s (ok (d r) d) (wrong (d l) d) (locked (r) (db-empty))))
+(def auth-kind ((s auth.signin)) (case auth.signin s (ok (d r) 1) (wrong (d l) 2) (locked (r) 3)))
+(def auth-left ((s auth.signin)) (case auth.signin s (ok (d r) -1) (wrong (d l) l) (locked (r) r)))
+(def auth.purpose-of ((f auth.found)) (case auth.found f (bad () 0) (expired (u) 0) (valid (w) (bytes.eq (auth.purpose w) "password reset"))))
+(def auth-fails ((d db) n now) db (for i 0 n e d (auth-db (auth.sign-in e "ada@x" (auth-h) "nope" now (auth-p)))))
+(test auth-signin-ok (let s (auth.sign-in (db-empty) "ada@x" (auth-h) "correct horse" 1000 (auth-p)) (and (== (auth-kind s) 1) (== (db-count (auth-db s)) 0))))
+(test auth-signin-rehash (case auth.signin (auth.sign-in (db-empty) "ada@x" (auth-h) "correct horse" 1000 (auth-p)) (ok (d r) r) (wrong (d l) 0) (locked (r) 0)))
+(test auth-signin-wrong-counts (let s (auth.sign-in (auth-fails (db-empty) 1 1000) "ada@x" (auth-h) "nope" 2000 (auth-p))
+  (and (== (auth-kind s) 2) (and (== (auth-left s) 1) (== (auth.failures (auth-db s) "ada@x" 2000 (auth-p)) 2)))))
+(test auth-locks-after-max (let d (auth-fails (db-empty) 3 1000) (let s (auth.sign-in d "ada@x" (auth-h) "correct horse" 5000 (auth-p))
+  (and (and (== (auth-kind s) 3) (== (auth-left s) 296000)) (== (auth.locked-until d "ada@x") 301000)))))
+(test auth-lock-ends (let d (auth-fails (db-empty) 3 1000) (== (auth-kind (auth.sign-in d "ada@x" (auth-h) "correct horse" 301000 (auth-p))) 1)))
+(test auth-success-clears (let d (auth-fails (db-empty) 2 1000) (let e (auth-db (auth.sign-in d "ada@x" (auth-h) "correct horse" 2000 (auth-p)))
+  (and (== (auth.failures e "ada@x" 2000 (auth-p)) 0) (== (db-count e) 0)))))
+(test auth-window-forgets (let d (auth-fails (db-empty) 2 1000) (== (auth.failures d "ada@x" 70000 (auth-p)) 0)))
+(test auth-unknown-account-counts (let s (auth.sign-in (db-empty) "nobody@x" "" "anything" 1000 (auth-p)) (and (== (auth-kind s) 2) (== (auth-left s) 2))))
+(test auth-sweep (let d (auth-fails (db-empty) 1 1000) (and (== (db-count (auth.sweep d 70000 (auth-p) 10)) 0) (== (db-count (auth.sweep d 2000 (auth-p) 10)) 1))))
+(test auth-reset-token (let t (auth.reset-token 7 (auth-h) 1000) (and (and (auth.valid-for (auth.check-reset t 2000 (auth-h)) 7) (== (auth.token-uid t) 7))
+  (and (== (len t) 96) (== (auth.purpose-of (auth.check-reset t 2000 (auth-h))) 1)))))
+(test auth-reset-once (let t (auth.reset-token 7 (auth-h) 1000) (not (auth.valid-for (auth.check-reset t 2000 (password.hash-with "new one!" "e2" (password.cheap))) 7))))
+(test auth-reset-expires (let t (auth.reset-token 7 (auth-h) 1000) (case auth.found (auth.check-reset t 901000 (auth-h)) (bad () 0) (expired (u) (== u 7)) (valid (w) 0))))
+(test auth-purposes-apart (let t (auth.reset-token 7 "ada@x" 1000) (not (auth.valid-for (auth.check-confirm t 2000 "ada@x") 7))))
+(test auth-confirm-email (let t (auth.confirm-token 7 "ada@x" 1000) (and (auth.valid-for (auth.check-confirm t 2000 "ada@x") 7) (not (auth.valid-for (auth.check-confirm t 2000 "ada@y") 7)))))
+(test auth-token-tampered (let t (auth.confirm-token 7 "ada@x" 1000) (and (not (auth.valid-for (auth.check-confirm (bytes.concat "00000000000000080" (bytes.slice t 17 96)) 2000 "ada@x") 8))
+  (and (== (auth.token-uid "zz") -1) (not (auth.valid-for (auth.check-confirm "" 2000 "ada@x") 0))))))
+
+; ---- proofs, for every database, account, stored hash, password, time and policy
+(prove auth-locked-never-signs-in ((d db) (acct bytes) (stored bytes) (pw bytes) now (p auth.policy))
+  (or (<= (auth.locked-until d acct) now) (== (auth-kind (auth.sign-in d acct stored pw now p)) 3)))
+(prove auth-ok-only-when-matched ((d db) (acct bytes) (stored bytes) now (p auth.policy) matched)
+  (or matched (!= (auth-kind (auth.decide d acct stored now p matched)) 1)))
+(prove auth-touches-only-its-key ((d db) (acct bytes) (stored bytes) now (p auth.policy) matched (k bytes))
+  (or (bytes.eq k (auth.lock-key acct)) (bytes.eq (db-get (auth-db (auth.decide d acct stored now p matched)) k "?") (db-get d k "?"))))
+(prove auth-max-failures-lock ((d db) (acct bytes) now (p auth.policy))
+  (or (or (or (< (. auth.policy lock-ms p) 1) (> (. auth.policy lock-ms p) 4611686018427387903)) (or (< now 0) (> now 4611686018427387903))) (or (< (+ (auth.failures d acct now p) 1) (. auth.policy max-failures p)) (> (auth.locked-until (auth.failed d acct now p) acct) now))))
+(prove auth-be64-roundtrip (n) (== (auth.at64 (auth.be64 n) 0) n))
+(prove wrong-auth-wrong-password-signs-in ((d db) (acct bytes) (stored bytes) now (p auth.policy))
+  (== (auth-kind (auth.decide d acct stored now p 0)) 1))

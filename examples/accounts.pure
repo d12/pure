@@ -1,0 +1,97 @@
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/gmail.pure lib/jobs.pure framework/mailer.pure lib/password.pure framework/auth.pure
+; Accounts with passwords (docs/passwords.md): sign up with a confirmation mail, confirm, sign in with lockout,
+; forgot password, reset.  Each flow is a function of the database and the request's values, answering the
+; database to commit and the message to show; mails are queued in the same transaction (framework/mailer.pure).
+; An HTTP app calls these from its routes, with a session cookie after acct.signin (framework/session.pure) and a
+; per-IP limit in front of signin and forgot (pure serve --limit, framework/ops.pure).
+;
+; Nothing here says whether an email has an account: signup and forgot answer the same either way (the owner of
+; the address learns what happened by mail), and signin with an unknown email costs the same hash and counts
+; toward the same lockout as a wrong password.
+
+(table user "u" (id int) (email bytes) (pw bytes) (confirmed int) (key id) (unique by-email email))
+(sum acct.out (done (db db) (msg bytes)) (refused (msg bytes)))
+(def acct.base () bytes "https://app.example")
+(def acct.policy () auth.policy (auth.policy-default))
+(def acct.cost () (password.cost)) ; examples' tests use a cheap cost: acct.cost-for
+(def acct.saved ((s user.saved) (d db)) db (case user.saved s (ok (e) e) (taken (x) d)))
+(def acct.mail ((d db) now (to bytes) (subject bytes) (text bytes)) db (mailer.deliver-later d now (new mail to subject text)))
+(def acct.check-mail () bytes "Check your email to continue.")
+
+(def acct.signup-with ((d db) (email bytes) (pw bytes) (entropy bytes) now cost) acct.out
+  (if (not (password.acceptable pw)) (make acct.out refused "Passwords are 8 to 1024 bytes.")
+    (if (user.has-by-email d email)
+      (make acct.out done (acct.mail d now email "Your account" "Someone tried to sign up with this address. You already have an account: sign in, or reset your password.") (acct.check-mail))
+      (let id (user.next-id d)
+        (let e (acct.saved (user.save d (new user id email (password.hash-with pw entropy cost) 0)) d)
+          (make acct.out done (acct.mail e now email "Confirm your email" (bytes.concat "Confirm: " (bytes.concat (acct.base) (bytes.concat "/confirm?t=" (auth.confirm-token id email now))))) (acct.check-mail)))))))
+(def acct.signup ((d db) (email bytes) (pw bytes) (entropy bytes) now) acct.out (acct.signup-with d email pw entropy now (acct.cost)))
+
+(def acct.confirm ((d db) (t bytes) now) acct.out
+  (let u (user.get d (auth.token-uid t))
+    (case auth.found (auth.check-confirm t now (. user email u))
+      (bad () (make acct.out refused "That link is not valid."))
+      (expired (id) (make acct.out refused "That link has expired: sign in to get a new one."))
+      (valid (w) (make acct.out done (acct.saved (user.save d (new user (auth.uid w) (. user email u) (. user pw u) 1)) d) "Email confirmed.")))))
+
+(def acct.signin-with ((d db) (email bytes) (pw bytes) (entropy bytes) now cost) acct.out ; done: start a session for (user.by-email d email)
+  (let u (user.by-email d email) (let stored (if (user.has-by-email d email) (. user pw u) "")
+    (case auth.signin (auth.sign-in d email stored pw now (acct.policy))
+      (locked (ms) (make acct.out refused "Too many attempts: try again later."))
+      (wrong (e left) (make acct.out done e "Wrong email or password.")) ; commit the count, answer 401
+      (ok (e rehash)
+        (if (not (. user confirmed u)) (make acct.out refused "Confirm your email first.")
+          (make acct.out done (if rehash (acct.saved (user.save e (new user (. user id u) email (password.hash-with pw entropy cost) 1)) e) e) "Signed in.")))))))
+(def acct.signin ((d db) (email bytes) (pw bytes) (entropy bytes) now) acct.out (acct.signin-with d email pw entropy now (acct.cost)))
+
+(def acct.forgot ((d db) (email bytes) now) acct.out
+  (if (not (user.has-by-email d email)) (make acct.out done d (acct.check-mail))
+    (let u (user.by-email d email)
+      (make acct.out done (acct.mail d now email "Reset your password" (bytes.concat "Reset: " (bytes.concat (acct.base) (bytes.concat "/reset?t=" (auth.reset-token (. user id u) (. user pw u) now))))) (acct.check-mail)))))
+
+(def acct.reset-with ((d db) (t bytes) (pw bytes) (entropy bytes) now cost) acct.out
+  (let u (user.get d (auth.token-uid t))
+    (if (not (password.acceptable pw)) (make acct.out refused "Passwords are 8 to 1024 bytes.")
+      (case auth.found (auth.check-reset t now (. user pw u))
+        (bad () (make acct.out refused "That link is not valid or was already used."))
+        (expired (id) (make acct.out refused "That link has expired: ask for a new one."))
+        (valid (w) (let e (acct.saved (user.save d (new user (auth.uid w) (. user email u) (password.hash-with pw entropy cost) 1)) d) ; the link proved the address
+          (make acct.out done (auth.cleared e (. user email u)) "Password changed: sign in.")))))))
+(def acct.reset ((d db) (t bytes) (pw bytes) (entropy bytes) now) acct.out (acct.reset-with d t pw entropy now (acct.cost)))
+
+; ---- tests, at a cheap cost
+(def c () (password.cheap))
+(def out-db ((o acct.out)) db (case acct.out o (done (d m) d) (refused (m) (db-empty))))
+(def out-msg ((o acct.out)) bytes (case acct.out o (done (d m) m) (refused (m) m)))
+(def ok ((o acct.out)) (case acct.out o (done (d m) 1) (refused (m) 0)))
+(def mails ((d db)) (for i 0 10 n 0 (+ n (db-has d (jobs.qkey 1000 (+ i 1)))))) ; queued at now = 1000
+(def ada () db (out-db (acct.signup-with (db-empty) "ada@x" "correct horse" "e1" 1000 (c))))
+(def ada-pw () bytes (. user pw (user.by-email (ada) "ada@x")))
+(def confirmed () db (out-db (acct.confirm (ada) (auth.confirm-token 1 "ada@x" 1000) 2000)))
+(def signin ((d db) (pw bytes) now) acct.out (acct.signin-with d "ada@x" pw "e9" now (c)))
+(test accounts-signup-mails (let d (ada) (and (and (user.has-by-email d "ada@x") (not (. user confirmed (user.get d 1)))) (== (mails d) 1))))
+(test accounts-signup-same-answer (let o (acct.signup-with (ada) "ada@x" "another one" "e2" 1000 (c))
+  (and (and (bytes.eq (out-msg o) (acct.check-mail)) (== (mails (out-db o)) 2)) (password.verify (. user pw (user.get (out-db o) 1)) "correct horse"))))
+(test accounts-short-password (not (ok (acct.signup-with (db-empty) "ada@x" "short" "e1" 1000 (c)))))
+(test accounts-unconfirmed-cannot-sign-in (bytes.eq (out-msg (signin (ada) "correct horse" 3000)) "Confirm your email first."))
+(test accounts-confirm-then-sign-in (let d (confirmed) (and (. user confirmed (user.get d 1)) (bytes.eq (out-msg (signin d "correct horse" 3000)) "Signed in."))))
+(test accounts-confirm-wrong-email (not (ok (acct.confirm (ada) (auth.confirm-token 1 "eve@x" 1000) 2000))))
+(test accounts-wrong-password (let o (signin (confirmed) "nope" 3000) (and (bytes.eq (out-msg o) "Wrong email or password.") (== (auth.failures (out-db o) "ada@x" 3000 (acct.policy)) 1))))
+(test accounts-unknown-email-same-answer (bytes.eq (out-msg (acct.signin-with (confirmed) "bob@x" "nope" "e9" 3000 (c))) "Wrong email or password."))
+(test accounts-lockout (let d (for i 0 10 e (confirmed) (out-db (signin e "nope" 3000)))
+  (and (bytes.eq (out-msg (signin d "correct horse" 4000)) "Too many attempts: try again later.") (bytes.eq (out-msg (signin d "correct horse" 903001)) "Signed in."))))
+(test accounts-rehash-on-sign-in (let d (out-db (acct.signin-with (confirmed) "ada@x" "correct horse" "e9" 3000 (password.cost-of 5 1 1)))
+  (== (password.cost-in (. user pw (user.get d 1))) (password.cost-of 5 1 1))))
+(test accounts-forgot-same-answer (and (bytes.eq (out-msg (acct.forgot (confirmed) "bob@x" 1000)) (out-msg (acct.forgot (confirmed) "ada@x" 1000)))
+  (and (== (mails (out-db (acct.forgot (ada) "ada@x" 1000))) 2) (== (mails (out-db (acct.forgot (ada) "bob@x" 1000))) 1))))
+(test accounts-reset (let t (auth.reset-token 1 (ada-pw) 5000) (let d (out-db (acct.reset-with (ada) t "brand new pw" "e3" 6000 (c)))
+  (and (and (bytes.eq (out-msg (signin d "brand new pw" 7000)) "Signed in.") (bytes.eq (out-msg (signin d "correct horse" 7000)) "Wrong email or password."))
+    (not (ok (acct.reset-with d t "third one!" "e4" 7000 (c)))))))) ; the link worked once
+(test accounts-reset-expired (not (ok (acct.reset-with (ada) (auth.reset-token 1 (ada-pw) 5000) "brand new pw" "e3" 905000 (c)))))
+(test accounts-reset-clears-lockout (let d (for i 0 10 e (confirmed) (out-db (signin e "nope" 3000)))
+  (bytes.eq (out-msg (signin (out-db (acct.reset-with d (auth.reset-token 1 (ada-pw) 5000) "brand new pw" "e3" 6000 (c))) "brand new pw" 7000)) "Signed in.")))
+
+; ---- proofs
+(prove accounts-reset-needs-token ((d db) (t bytes) (pw bytes) (entropy bytes) now cost)
+  (or (not (ok (acct.reset-with d t pw entropy now cost)))
+    (auth.valid-for (auth.check-reset t now (. user pw (user.get d (auth.token-uid t)))) (auth.token-uid t))))

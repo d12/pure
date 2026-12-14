@@ -297,7 +297,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -541,6 +541,13 @@ static i64 hmd5_prim(i64 k, i64 m) { return hmd_prim(16, k, m); }
 static i64 hmd5t_prim(i64 k, i64 m) { DB_MARK(DB_HMD5); return hmd_prim(16, k, m); }
 static i64 hsha1_prim(i64 k, i64 m) { return hmd_prim(20, k, m); }
 static i64 hsha1t_prim(i64 k, i64 m) { DB_MARK(DB_HSHA1); return hmd_prim(20, k, m); }
+/* (scrypt password salt cost): 32 bytes of scrypt (RFC 7914) for password hashes, cost = ln | r << 8 | p << 16 (N = 2^ln).
+ * Memory-hard: argon2id is not in AWS-LC, and scrypt is the memory-hard function it carries (OWASP lists both).
+ * Parameters outside 1 <= ln <= 20, 1 <= r <= 32, 1 <= p <= 16, r 2^ln <= 2^21 (256 MiB) and p r 2^ln <= 2^23 answer "",
+ * so the primitive is total and its cost bounded; the same test is the contract's length (fx_uf). */
+static int scrypt_ok(i64 c) { i64 ln = c & 255, r = (c >> 8) & 255, p = (c >> 16) & 255; return !(c >> 24) && ln >= 1 && ln <= 20 && r >= 1 && r <= 32 && p >= 1 && p <= 16 && (r << ln) <= (1 << 21) && p * (r << ln) <= (1 << 23); }
+static i64 scrypt_prim(i64 pw, i64 sa, i64 c) { u8 o[32]; if (!scrypt_ok(c)) return bytes_new(o, 0); scrypt_kdf((u8 *)pw + 8, *(i64 *)pw, (u8 *)sa + 8, *(i64 *)sa, c & 255, (c >> 8) & 255, (c >> 16) & 255, o, 32); i64 r = bytes_new(o, 32); memset(o, 0, 32); return r; }
+static i64 scryptt_prim(i64 pw, i64 sa, i64 c) { DB_MARK(DB_SCRYPT); return scrypt_prim(pw, sa, c); }
 static i64 inflt_prim(i64 s, i64 o, i64 m) { DB_MARK(DB_INFL); return inflate_prim(s, o, m); }
 static i64 deflt_prim(i64 s, i64 l) { DB_MARK(DB_DEFL); return deflate_prim(s, l); }
 static i64 crc32t_prim(i64 c, i64 s) { DB_MARK(DB_CRC32); return crc32_prim(c, s); }
@@ -674,6 +681,7 @@ static void db_init(void) {
         [DB_HMD5] = { "hmac-md5", hmd5_prim, hmd5t_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
         [DB_SHA1] = { "sha1", sha1_prim, sha1t_prim, 1, { T_BYTES }, T_BYTES },
         [DB_HSHA1] = { "hmac-sha1", hsha1_prim, hsha1t_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_SCRYPT] = { "scrypt", scrypt_prim, scryptt_prim, 3, { T_BYTES, T_BYTES, T_INT }, T_BYTES },
         [DB_ECDH] = { "p256-ecdh", ecdh_prim, ecdht_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
         [DB_ECPUB] = { "p256-public", ecpub_prim, ecpubt_prim, 1, { T_BYTES }, T_BYTES },
         [DB_GCM] = { "aes128gcm", gcm_prim, gcmt_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
@@ -783,6 +791,12 @@ static int fx_uf(Buf *b, int p, const char *args) { /* the canonical value of pr
     case DB_B3: case DB_MAC: case DB_HMAC: case DB_SHA256: bprintf(&n, "%s", c32); break;
     case DB_MD5: case DB_HMD5: bprintf(&n, "%s", c16); break;
     case DB_SHA1: case DB_HSHA1: bprintf(&n, "%s", c20); break;
+    case DB_SCRYPT: { const char *c = args; while (*c == ' ') c++; for (int i = 0; i < 2; i++) { while (*c && *c != ' ') c++; while (*c == ' ') c++; } /* the cost: scrypt_ok in bit-vectors */
+        char C[48], ln[96], r[96], p[96]; snprintf(C, sizeof C, "%s", c);
+        snprintf(ln, sizeof ln, "(bvand %s #x00000000000000ff)", C); snprintf(r, sizeof r, "(bvand (bvlshr %s #x0000000000000008) #x00000000000000ff)", C); snprintf(p, sizeof p, "(bvand (bvlshr %s #x0000000000000010) #x00000000000000ff)", C);
+        bprintf(&n, "(ite (and (= (bvlshr %s #x0000000000000018) %s) (bvuge %s %s) (bvule %s #x0000000000000014) (bvuge %s %s) (bvule %s #x0000000000000020) (bvuge %s %s) (bvule %s #x0000000000000010)"
+            " (bvule (bvshl %s %s) #x0000000000200000) (bvule (bvmul %s (bvshl %s %s)) #x0000000000800000)) %s %s)",
+            C, ZERO, ln, ONE, ln, r, ONE, r, p, ONE, p, r, ln, p, r, ln, c32, ZERO); break; }
     case DB_SIGN: bprintf(&n, "%s", c64); break;
     case DB_PUBKEY: bprintf(&n, "%s", c65); first = "#x04"; break;
     case DB_ECDH: bprintf(&n, "(ite (and (= %s %s) (= %s %s)) %s %s)", L[0], c32, LC, c32, c32, ZERO); break;
@@ -823,7 +837,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_ENC: case DB_DEC: case DB_DECH: case DB_SHA256: case DB_MD5: case DB_HMD5: case DB_SHA1: case DB_HSHA1: return fx_smt_call(b, e);
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_ENC: case DB_DEC: case DB_DECH: case DB_SHA256: case DB_MD5: case DB_HMD5: case DB_SHA1: case DB_HSHA1: case DB_SCRYPT: return fx_smt_call(b, e);
     case DB_FILE_REF: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;

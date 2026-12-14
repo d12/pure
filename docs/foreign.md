@@ -76,6 +76,7 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 |---|---|---|
 | `hmac-sha256`, `sha256`, `mac`, `blake3` | 32 bytes | the wrapper (HMAC length) |
 | `md5`, `hmac-md5` / `sha1`, `hmac-sha1` | 16 / 20 bytes | the wrapper (HMAC length) |
+| `scrypt` | 32 bytes when the cost is in range (`scrypt_ok`), else `""` | the range is checked before the call; the library refusing an in-range cost breaks the contract (`docs/passwords.md`) |
 | `sign` | 64 bytes; `(sig-verify (++ "E" (public-key n)) m (sign n m)) = 1` | p256_sign verifies every signature it makes under the key's public key |
 | `public-key`, `p256-public` | 65 bytes starting 04 (`p256-public`: or "" unless a 32-byte scalar) | the wrapper (point encoding) |
 | `sig-verify` | 0 or 1 | by construction |
