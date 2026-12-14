@@ -1,0 +1,40 @@
+; load: lib/bytes.pure framework/http.pure
+; Route patterns for the web framework (docs/architecture.md): match a request's path against "/api/gyms/:gym/follow"
+; and read its segments, so an app with hundreds of routes writes each as one line instead of a hand-made parser.
+;
+;   (route.is q "POST" "/api/gyms/:gym/follow")   method and path match: literal segments equal, :name any non-empty
+;                                                  segment, a last segment * one or more segments (Rails' *glob)
+;   (route.get q "/api/climbs/:id")               the same with GET or HEAD
+;   (route.seg q 3)                               segment 3 of the path, from 1 ("/api/gyms/x/follow": 1 api, 3 x),
+;                                                  percent-decoded; "" if there is none
+;   (route.id q 3)                                that segment as a decimal int, -1 if it is not one
+; A trailing slash is ignored, as Rails does ("/app/" is "/app").  Patterns are data, so a route table is a list of
+; (route.is ...) tests in the order Rails would try them: the first match wins.
+
+(def route.trim ((p bytes)) bytes (if (and (> (len p) 1) (== (bget p (- (len p) 1) 0) 47)) (bytes.slice p 0 (- (len p) 1)) p))
+(def route.part-ok ((a bytes) (b bytes) last star) ; does pattern segment a accept path segment b?
+  (or (and last star) (if (== (bget a 0 0) 58) (> (len b) 0) (bytes.eq a b))))
+(def route.match ((pat bytes) (path bytes))
+  (let p (route.trim path) (let n (bytes.split-count pat 47) (let m (bytes.split-count p 47) (let star (bytes.ends-with pat "/*")
+    (and (if star (>= m n) (== m n))
+      (while i 0 n ok 1 ok (route.part-ok (bytes.split-nth pat 47 i) (bytes.split-nth p 47 i) (== i (- n 1)) star))))))))
+(def route.method-ok ((m bytes) (want bytes)) (or (bytes.eq m want) (and (bytes.eq want "GET") (bytes.eq m "HEAD"))))
+(def route.is ((q http.request) (m bytes) (pat bytes)) (and (route.method-ok (. http.request method q) m) (route.match pat (. http.request path q))))
+(def route.get ((q http.request) (pat bytes)) (route.is q "GET" pat))
+(def route.post ((q http.request) (pat bytes)) (route.is q "POST" pat))
+(def route.seg ((q http.request) k) bytes (http.pct-decode (bytes.split-nth (route.trim (. http.request path q)) 47 k)))
+(def route.id ((q http.request) k) (let s (route.seg q k) (if (and (bytes.is-int s) (> (len s) 0)) (bytes.parse-int s) -1)))
+(def route.rest ((q http.request) k) bytes ; segments k.. joined by "/": what a * matched
+  (let p (route.trim (. http.request path q)) (bytes.slice p (+ 1 (bytes.nth-byte-pos p 47 k)) (len p))))
+
+(def route-req ((m bytes) (p bytes)) http.request (new http.request m p "" "" "" 0 "" ""))
+(test route-literal (and (route.is (route-req "GET" "/up") "GET" "/up") (not (route.is (route-req "POST" "/up") "GET" "/up"))))
+(test route-head-is-get (route.get (route-req "HEAD" "/up") "/up"))
+(test route-params (let q (route-req "POST" "/api/gyms/granite-hall/follow")
+  (and (route.post q "/api/gyms/:gym/follow") (and (bytes.eq (route.seg q 3) "granite-hall") (and (not (route.post q "/api/gyms/:gym")) (not (route.post q "/api/gyms/:gym/unfollow")))))))
+(test route-empty-param (not (route.get (route-req "GET" "/api/gyms//follow") "/api/gyms/:gym/follow")))
+(test route-trailing-slash (and (route.get (route-req "GET" "/app/") "/app") (route.get (route-req "GET" "/") "/")))
+(test route-glob (let q (route-req "GET" "/app/gyms/arc/teams/t1/roster/42")
+  (and (route.get q "/app/gyms/:gym/teams/:team/*") (and (bytes.eq (route.rest q 6) "roster/42") (not (route.get (route-req "GET" "/app/gyms/arc/teams/t1") "/app/gyms/:gym/teams/:team/*"))))))
+(test route-id (let q (route-req "GET" "/api/climbs/1234") (and (== (route.id q 3) 1234) (== (route.id (route-req "GET" "/api/climbs/x") 3) -1))))
+(test route-decoded (bytes.eq (route.seg (route-req "GET" "/api/gym_by_slug/caf%C3%A9") 3) "café"))

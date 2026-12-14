@@ -122,6 +122,25 @@ static Node *conv(SX *x) {
     if (h == S_new) { /* (new R field-values...) */
         if (x->n < 2 || x->kid[1]->k != 1) die("(new R values...)"); Node *e = mk(K_NEW, x->n - 2); e->a = x->kid[1]->sym; add_dep(e->a);
         for (int i = 2; i < x->n; i++) e->kid[i - 2] = conv(x->kid[i]); return e; }
+    static int S_with; if (!S_with) S_with = intern("with", 4);
+    if (h == S_with) { /* (with R e (field v)...): R as e with the fields named replaced; desugars to (let t e (new R ...)),
+                          so like (zero R) it reads R's field list here and an edit that changes it re-checks this body */
+        if (x->n < 4 || x->kid[1]->k != 1) die("(with R record (field value)...)");
+        int R = x->kid[1]->sym; Def *r = defs[R];
+        if (!r || r->kind != D_REC || r->nv) die("(with %s ...): %s must be a record defined before this form", sym_name[R], sym_name[R]);
+        int nu = x->n - 3; SX **val = xcalloc(r->nf, sizeof *val);
+        for (int k = 0; k < nu; k++) { SX *u = x->kid[3 + k]; int i;
+            if (u->k != 2 || u->n != 2 || u->kid[0]->k != 1) die("(with %s ...): each update is (field value)", sym_name[R]);
+            for (i = 0; i < r->nf && r->fname[i] != u->kid[0]->sym; i++);
+            if (i == r->nf) die("(with %s ...): %s has no field %s", sym_name[R], sym_name[R], sym_name[u->kid[0]->sym]);
+            if (val[i]) die("(with %s ...): field %s given twice", sym_name[R], sym_name[u->kid[0]->sym]);
+            val[i] = u->kid[1]; }
+        add_dep(R); Node *let = mk(K_LET, 2); let->kid[0] = conv(x->kid[2]);
+        Node *e = mk(K_NEW, r->nf); e->a = R;
+        for (int i = 0; i < r->nf; i++) if (val[i]) e->kid[i] = conv(val[i]); /* values see the scope outside the form */
+        int save = env_n; SX tmpname = { .k = 1, .sym = intern("$with", 5) }; conv_bind(&tmpname, 0, &let->a); env_n = save;
+        for (int i = 0; i < r->nf; i++) if (!val[i]) { Node *f = mk(K_FIELD, 1); f->a = R; f->v = r->fname[i]; f->kid[0] = mk(K_LOC, 0); f->kid[0]->a = let->a; e->kid[i] = f; }
+        let->kid[1] = e; free(val); return let; }
     if (h == S_make) { /* (make S variant field-values...) */
         if (x->n < 3 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(make S variant values...)");
         Node *e = mk(K_NEW, x->n - 2); e->op = 1; e->a = x->kid[1]->sym; add_dep(e->a);
