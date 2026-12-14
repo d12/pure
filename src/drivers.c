@@ -39,6 +39,55 @@ static void test_why(int sym) {
 /* pure watch: the explanation adds definitions, so it runs in a child and the watched store stays as it was */
 static void test_why_fork(int sym) { fflush(stdout); pid_t p = fork(); if (p == 0) { why_ind = "  "; test_why(sym); fflush(stdout); _exit(0); } if (p > 0) waitpid(p, NULL, 0); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
+/* ---- claims the solver leaves open (unknown, bounded, outside the fragment) are run on random inputs, on the claim's
+ * own compiled code: a sample where it is false is a real counterexample (no encoding stands between it and the
+ * machine), and samples that hold are evidence, reported as such, never as a proof.  Inputs lean to the edges: 0, +-1,
+ * MIN, MAX, powers of two, short and empty blocks, bytes from a small alphabet (so equal strings and prefixes occur).
+ * Deterministic: the generator is seeded by the claim's name. */
+static u64 smp_s;
+static u64 smp_r(void) { smp_s ^= smp_s << 13; smp_s ^= smp_s >> 7; smp_s ^= smp_s << 17; return smp_s; }
+static i64 smp_int(int t) {
+    u64 k = smp_r() % 16, r = smp_r();
+    if (t == T_F64) { static const double fv[] = { 0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e300, -1e-300, 3.141592653589793, 1e16 }; double x = k < 10 ? fv[k] : (double)(i64)(r % 2001) - 1000.0 + (k & 1) * 0.25; i64 b; memcpy(&b, &x, 8); return b; }
+    switch (k) { case 0: return 0; case 1: return 1; case 2: return -1; case 3: return INT64_MIN; case 4: return INT64_MAX; case 5: return (i64)1 << (r % 63);
+    case 6: return ((i64)1 << (r % 63)) - 1; case 7: return (i64)r; default: return (i64)(r % 17) - 8; }
+}
+static i64 smp_blk(i64 n) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * n; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = n; return p; }
+static int smp_len(int big) { u64 k = smp_r() % 10; return k < 2 ? 0 : k < 7 ? 1 + smp_r() % 4 : k < 9 ? smp_r() % 9 : smp_r() % (big ? 40 : 12); }
+static int smp_val(int t, int depth, i64 *out) {
+    if (depth > 6) return 0;
+    if (tkind[t] == 0) { *out = smp_int(t); return 1; }
+    if (t == T_BYTES) { static const u8 al[] = "aab\0\xff\n\" A0"; int n = smp_len(1); u64 *c = arena_ctl; i64 p = c[0]; c[0] += (n + 15) & ~7; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = n;
+        int wide = smp_r() % 4 == 0; for (int j = 0; j < n; j++) ((u8 *)p)[8 + j] = wide ? (u8)smp_r() : al[smp_r() % 10]; *out = p; return 1; }
+    if (tkind[t] == 4) { i64 d = db_empty(); int n = smp_r() % 5; for (int j = 0; j < n; j++) { i64 k, v; if (!smp_val(T_BYTES, depth + 1, &k) || !smp_val(T_BYTES, depth + 1, &v)) return 0; d = db_put(d, k, v); } *out = d; return 1; }
+    if (tkind[t] == 3) { Def *r = defs[telem[t]];
+        if (r->nv) { int v = smp_r() % r->nv; i64 p = smp_blk(1 + r->vnf[v]); ((i64 *)p)[1] = v; for (int i = 0; i < r->vnf[v]; i++) { i64 x; if (!smp_val(r->vfty[v][i], depth + 1, &x)) return 0; ((i64 *)p)[2 + i] = x; } *out = p; return 1; }
+        i64 p = smp_blk(r->nf); for (int i = 0; i < r->nf; i++) { i64 x; if (!smp_val(r->fty[i], depth + 1, &x)) return 0; ((i64 *)p)[1 + i] = x; } *out = p; return 1; }
+    if (tkind[t] == 1 || tkind[t] == 2) { int n = depth > 2 ? smp_r() % 3 : smp_len(0); i64 p = smp_blk(n); for (int j = 0; j < n; j++) { i64 x; if (!smp_val(telem[t], depth + 1, &x)) return 0; ((i64 *)p)[1 + j] = x; } *out = p; return 1; }
+    return 0;
+}
+/* -> 1 a counterexample (printed into cex), 0 every sample held, -1 the parameters cannot be generated, -2 a sample ran
+ * past the deadline (a loop bound the inputs made huge); *ran: samples run */
+static int sample_claim(Def *p, int n, char *cex, int cexcap, int *ran) {
+    *ran = 0; if (n <= 0) return -1;
+    if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
+    prod_sync(); code_for(p, 0);
+    int pn[6] = { 0 }; if (p->src) { const char *srp = rp, *srend = rend; rp = p->src; rend = p->src + strlen(p->src); SX *x = readx(); rp = srp; rend = srend; /* parameter names, for the report */
+        if (x && x->k == 2 && x->n > 2 && x->kid[2]->k == 2) for (int i = 0; i < x->kid[2]->n && i < 6; i++) { SX *q = x->kid[2]->kid[i]; pn[i] = q->k == 1 ? q->sym : q->k == 2 && q->n && q->kid[0]->k == 1 ? q->kid[0]->sym : 0; } }
+    int fd[2]; if (pipe(fd)) return -1; fflush(stdout); fflush(stderr); pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { close(fd[0]); alarm(20); u64 h = 1469598103934665603ULL; for (const char *q = sym_name[p->sym]; *q; q++) h = (h ^ (u8)*q) * 1099511628211ULL; smp_s = h | 1;
+        for (int k = 0; k < n; k++) { arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < p->np; i++) if (!smp_val(p->pty[i], 0, &a[i])) _exit(12);
+            if (write(fd[1], "+", 1) < 0) _exit(13);
+            if (call_fn(p, a, 0) == 0) { char *m = 0; size_t mn = 0; FILE *f = open_memstream(&m, &mn);
+                for (int i = 0; i < p->np; i++) { if (pn[i]) fprintf(f, "%s%s=", i ? " " : "", sym_name[pn[i]]); else fprintf(f, "%sp%d=", i ? " " : "", i); print_val(f, a[i], p->pty[i]); } fclose(f);
+                if (write(fd[1], "!", 1) < 0 || write(fd[1], m, mn) < 0) _exit(13); _exit(10); } }
+        _exit(11); }
+    close(fd[1]); Buf b = { 0 }; char tmp[4096]; ssize_t k; while ((k = read(fd[0], tmp, sizeof tmp)) > 0) bput(&b, tmp, k); close(fd[0]);
+    int st; waitpid(pid, &st, 0); size_t i = 0; while (i < b.n && b.p[i] == '+') i++; *ran = (int)i;
+    int r = WIFEXITED(st) && WEXITSTATUS(st) == 10 ? 1 : WIFEXITED(st) && WEXITSTATUS(st) == 11 ? 0 : WIFEXITED(st) && WEXITSTATUS(st) == 12 ? -1 : -2;
+    if (r == 1) { size_t m = b.n - i - 1; if (m >= (size_t)cexcap) m = cexcap - 1; memcpy(cex, b.p + i + 1, m); cex[m] = 0; }
+    free(b.p); return r;
+}
 int main(int argc, char **argv) {
     { int r = bundle_main(argc, argv); if (r >= 0) return r; } /* a program built by pure build (src/cli.c) */
     if (argc >= 2 && !strcmp(argv[1], "fmt")) return fmt_main(argc, argv); /* src/fmt.c: no program is loaded */
@@ -89,8 +138,13 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "prove")) {
         z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */
         for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && strncmp(sym_name[d->sym], only, strlen(only)))) continue;
-            char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex);
-            printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
+            char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex); char note[200] = "";
+            if (r == 2 || r == -1 || r == -2) { /* open: random inputs on the compiled claim (PURE_SAMPLES, default 1000; 0: off) */
+                const char *e = getenv("PURE_SAMPLES"); int ran, sr = sample_claim(d, e ? atoi(e) : 1000, cex, sizeof cex, &ran);
+                if (sr == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
+                else if (sr == 0) snprintf(note, sizeof note, "; %d random samples hold", ran);
+                else if (sr == -2) snprintf(note, sizeof note, "; %d random samples held, then one ran past 20 s", ran > 0 ? ran - 1 : 0); }
+            printf("%-28s %s%s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", note, (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
         if (pcx_hits) fprintf(stderr, "%llu verdicts reused from the proof cache\n", (unsigned long long)pcx_hits);
         if (sv_uc_hits) fprintf(stderr, "%llu solver queries answered from the query cache\n", (unsigned long long)sv_uc_hits);
