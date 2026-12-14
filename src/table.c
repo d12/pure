@@ -484,11 +484,15 @@ static void table_expand(SX *f, Buf *o) {
         /* the row's own key and entry are stated as well as its fields: each follows from the others (an 8-byte round trip,
          * a concatenation of equal values), but as equalities given outright they cost the solver no extensionality */
         bprintf(o, "(and (and (bytes-same (%s.key", T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ") k) 1) ", T);
+        /* and the entry's key as del rebuilds it (the row found through the index, read back by its key) is p: a del
+         * after a lookup (logout) then removes p itself, without extensionality over two concatenations (9 s to 0.1 s) */
+        if (onepk) { bprintf(o, "(and (and (bytes-same (let o (%s.at d (%s.key (. %s %s (%s.%s d", T, T, T, sym_name[t->fsym[t->pk[0]]], T, I); tb_names(o, t, fl, n, "");
+            bprintf(o, ")))) (%s.%s.prefix", T, I); tb_fields_of(o, t, fl, n, "o"); bprintf(o, ")) p) 1) "); }
         for (int i = 1; i < n; i++) bprintf(o, "(and ");
         for (int i = 0; i < n; i++) { const char *fn = sym_name[t->fsym[fl[i]]]; char x[256]; snprintf(x, sizeof x, "(. %s %s r)", T, fn);
             if (t->fopt[fl[i]]) { bprintf(o, "(bytes-same "); tb_enc_val(o, t, fl[i], x); bput(o, " ", 1); tb_enc_val(o, t, fl[i], fn); bput(o, ")", 1); } /* options are equal when their keys are */
             else bprintf(o, t->fty[fl[i]] == T_INT ? "(== (. %s %s r) %s)" : "(bytes-same (. %s %s r) %s)", T, fn, fn); if (i) bput(o, ")", 1); }
-        bprintf(o, ")))))))))\n"); }
+        bprintf(o, onepk ? "))))))))))\n" : ")))))))))\n"); }
     if (onepk) bprintf(o, "(def %s.fresh ((d db)) (not (%s.has d (%s.next-id d))))\n", T, T, T);
     /* claims, for every database (no invariant assumed): a save that succeeds stores the row and its unique entries, a
      * delete removes the row, neither touches a key outside the table's prefix, and the codec gives back every field */
