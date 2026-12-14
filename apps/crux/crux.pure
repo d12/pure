@@ -15,7 +15,7 @@
 (def guest-id () -1)
 (def cookie-name () bytes "_crux_session")
 (def gym-cookie () bytes "gym_url_slug")
-(def cf-images () bytes "https://imagedelivery.net/6AOsI3ukInId8El8sSekmQ/")
+(def cf-images () bytes "https://imagedelivery.net/ACCOUNT_HASH/") ; placeholder: the real account hash is deployment config, not repository content
 (def iso (t) bytes (if (== t (pg.none)) "" (time.iso t)))
 (def nz (n) (if (== n (pg.none)) 0 n)) ; a NULL count is 0
 (def deleted-name () bytes "__DELETED__")
@@ -359,7 +359,7 @@
   (let p (provider-name w) (let found (login-id d p (oidc.sub w))
     (if (> found 0) (new account d found)
       (let id (users.next-id d) (let nm (oidc.name w)
-        (new account (users-ok (users.save d (with users (users.blank) (id id) (email (or-default (oidc.email w) "nat+1@cruxapp.ca"))
+        (new account (users-ok (users.save d (with users (users.blank) (id id) (email (oidc.email w))
             (name (if (or (== (len nm) 0) (bytes.eq nm (oidc.email w))) "Unknown" nm)) (created_at now) (updated_at now) (provider p) (uid (oidc.sub w))
             (theme "classic") (mentionable 1))) d) id)))))))
 (def signed-in ((d db) (w oidc.identity) (back bytes) now (entropy bytes)) http.tx
