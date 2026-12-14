@@ -490,7 +490,7 @@ Current limitations, stated plainly:
 
 | Path | What |
 |---|---|
-| [`src/`](src/) | The compiler, runtime, host, database, solver and back ends, in C (a unity build rooted at `src/pure.c`). Per-file map in [`AGENTS.md`](AGENTS.md). |
+| [`src/`](src/) | The compiler, runtime, host, database, solver and back ends, in C (a unity build rooted at `src/pure.c`). Per-file map in [`docs/repo-map.md`](docs/repo-map.md). |
 | [`lib/`](lib/) | The standard library, in Pure, with tests and proofs. |
 | [`framework/`](framework/) | The web framework, in Pure: HTTP, HTML, sessions, live updates, UI for Wasm, and more. |
 | [`examples/`](examples/) | Programs with tests, proofs and `.edits` walkthroughs. `examples/app/feed.pure` is the largest app. |
