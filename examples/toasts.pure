@@ -1,0 +1,77 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure
+; Notices that slide in and fade out (docs/frontend-wasm.md, "Motion"): view.motion marks each notice with a class it
+; starts with (data-enter) and one it leaves with (data-leave); the shim runs the CSS transitions and keeps a leaving
+; notice on the page, inert, until its fade is over.  With reduced motion they come and go at once.  At most three show:
+; a fourth pushes out the oldest (tn-at-most-three).  Each goes by itself after 4 s (an `after` effect per notice;
+; they come back in the order they were set, so the n-th one names notice n) or with its Dismiss button.  In the browser:
+;   pure wasm FILES -o toasts.wasm --step tn.main;  pure serve FILES tn.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/toasts-browser.cjs runs it in Chromium, with and without reduced motion.
+(rec tn.note (id int) (text bytes))
+(rec tn.model (notes (arr tn.note)) (next int) (expired int))
+(def tn.init () tn.model (new tn.model (arr 0 i (zero tn.note)) 1 0))
+(sum tn.event (none) (say (text bytes)) (dismiss (id int)) (expire))
+(def tn.decode ((e ui.ev)) tn.event
+  (if (ui.is e "tn.say") (make tn.event say (. ui.ev arg e)) (if (ui.is e "tn.dismiss") (make tn.event dismiss (ui.arg e))
+    (if (ui.is e "tn.expire") (make tn.event expire) (make tn.event none)))))
+(def tn.without ((xs (arr tn.note)) id) (arr tn.note) ; the notes but the one with that id
+  (let at (while k 0 (len xs) r -1 (< r 0) (if (== (. tn.note id (get xs k (zero tn.note))) id) k -1))
+    (if (< at 0) xs (arr (- (len xs) 1) i (get xs (if (< i at) i (+ i 1)) (zero tn.note))))))
+(rec tn.step (model tn.model) (timer int)) ; timer: set a 4 s expiry for the note just said
+(def tn.update ((m tn.model) (e tn.event)) tn.step
+  (let xs (. tn.model notes m) (let n (len xs)
+    (case tn.event e
+      (none () (new tn.step m 0))
+      (say (t) (let k (if (>= n 3) 1 0) (let id (. tn.model next m)
+        (new tn.step (with tn.model m (next (+ id 1))
+          (notes (arr (+ (- (min n 3) k) 1) i (if (< i (- (min n 3) k)) (get xs (+ i k) (zero tn.note)) (new tn.note id t))))) 1))))
+      (dismiss (id) (new tn.step (with tn.model m (notes (tn.without xs id))) 0))
+      (expire () (let c (+ (. tn.model expired m) 1) (new tn.step (with tn.model m (expired c) (notes (tn.without xs c))) 0)))))))
+
+(def tn.button ((id bytes) (text bytes)) (arr view.node) (view.leaf (view.text (view.on-arg (view.id (view.n "button") id) "tn.say" text) text)))
+(def tn.tree ((m tn.model)) (arr view.node)
+  (let xs (. tn.model notes m)
+    (view.cat3
+      (view.leaf (view.text (view.n "h1") "Notices"))
+      (view.cat (tn.button "tn-saved" "Saved") (tn.button "tn-sent" "Message sent"))
+      (view.el (view.label (view.attr (view.id (view.n "ul") "tn-list") "role" "status") "Notices")
+        (view.flat (arr (len xs) i (let x (get xs i (zero tn.note)) (let id (bytes.format-int (. tn.note id x))
+          (view.el (view.motion (view.key (view.n "li") id) "tn-enter" "tn-leave")
+            (view.cat (view.leaf (view.t (. tn.note text x)))
+              (view.leaf (view.text (view.label (view.on-arg (view.n "button") "tn.dismiss" id) "Dismiss") "×"))))))))))))
+
+(rec tn.in (state tn.model) (in bytes))
+(rec tn.out (state tn.model) (out bytes))
+(def tn.go ((m tn.model) (msg bytes)) tn.step (let e (ui.event msg) (if (ui.is e "init") (new tn.step (tn.init) 0) (tn.update m (tn.decode e)))))
+(def tn.main ((x tn.in)) tn.out
+  (let s (tn.go (. tn.in state x) (. tn.in in x)) (let m (. tn.step model s)
+    (new tn.out m (ui.out (view.html (tn.tree m)) (if (. tn.step timer s) (ui.one (make ui.fx after 4000 "tn.expire")) (ui.none)))))))
+
+(def tn.run ((msgs (arr bytes))) tn.model (for i 0 (len msgs) m (tn.init) (. tn.step model (tn.go m (get msgs i "")))))
+(def tn.texts ((m tn.model)) bytes (let xs (. tn.model notes m) (bytes.join (arr (len xs) i (. tn.note text (get xs i (zero tn.note)))))))
+(def tn.page ((m tn.model)) bytes (html.bytes (view.html (tn.tree m))))
+(test tn-say-shows-and-times (let s (tn.go (tn.init) (ui.msg "tn.say" "Saved" "")) (and (bytes.eq (tn.texts (. tn.step model s)) "Saved") (. tn.step timer s))))
+(test tn-marks-motion (bytes.contains (tn.page (tn.run (arr 1 i (ui.msg "tn.say" "Saved" "")))) "<li data-key=\"1\" data-enter=\"tn-enter\" data-leave=\"tn-leave\">Saved<button data-ev=\"tn.dismiss\" data-arg=\"1\" aria-label=\"Dismiss\">×</button></li>"))
+(test tn-fourth-pushes-oldest (bytes.eq (tn.texts (tn.run (arr 4 i (ui.msg "tn.say" (bytes.format-int i) "")))) "123"))
+(test tn-dismiss (bytes.eq (tn.texts (tn.run (arr 3 i (if (< i 2) (ui.msg "tn.say" (bytes.format-int i) "") (ui.msg "tn.dismiss" "1" ""))))) "1"))
+; notice 1 dismissed by hand: the first expiry names it and changes nothing, the second takes notice 2
+(test tn-expire-in-order (let m (tn.run (arr 4 i (if (< i 2) (ui.msg "tn.say" (bytes.format-int i) "") (if (== i 2) (ui.msg "tn.dismiss" "1" "") (ui.msg "tn.expire" "" "")))))
+  (and (bytes.eq (tn.texts m) "1") (bytes.eq (tn.texts (. tn.step model (tn.go m (ui.msg "tn.expire" "" "")))) ""))))
+(test tn-accessible (bytes.eq (view.a11y (tn.tree (tn.run (arr 2 i (ui.msg "tn.say" "x" ""))))) ""))
+; never more than three notices, whatever comes
+(prove tn-at-most-three ((m tn.model) (e tn.event))
+  (or (> (len (. tn.model notes m)) 3) (<= (len (. tn.model notes (. tn.step model (tn.update m e)))) 3)))
+; a notice just said is always on show
+(prove tn-said-shows ((m tn.model) (t bytes))
+  (let xs (. tn.model notes (. tn.step model (tn.update m (make tn.event say t)))) (bytes-same (. tn.note text (get xs (- (len xs) 1) (zero tn.note))) t)))
+(prove wrong-tn-dismiss-always-removes ((m tn.model) id)
+  (< (len (. tn.model notes (. tn.step model (tn.update m (make tn.event dismiss id))))) (len (. tn.model notes m))))
+
+(def tn.css () bytes
+  "#tn-list{list-style:none;padding:0}#tn-list li{margin:4px 0;padding:8px 12px;background:#223;color:#fff;border-radius:6px;transition:opacity .3s,transform .3s}#tn-list li.tn-enter{opacity:0;transform:translateY(-8px)}#tn-list li.tn-leave{opacity:0;transform:translateX(24px)}#tn-list button{margin-left:8px}")
+(def tn.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (html.page 200 (ui.doc "Notices" (html.el "style" (html.no-attrs) (html.text (tn.css))) "/ui.js" (ui.mount "/toasts.wasm" "" (. http.request now q) (view.html (tn.tree (tn.init))))))
+      (http.respond 404 "not found\n")))))
+(def tn.serve ((x http.in)) http.out (http.send (tn.handle (http.parse x))))

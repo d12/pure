@@ -39,6 +39,13 @@
 (def view.modal ((n view.node) (cancel bytes) (labelled bytes)) view.node
   (view.attr (view.attr (view.attr (view.attr n "data-modal" "") "data-cancel" cancel) "aria-labelledby" labelled) "aria-modal" "true"))
 
+; motion: a node that comes into the view starts with class `enter`, taken off two frames later, so a CSS transition
+; runs from it (".fade{opacity:0}" with "li{transition:opacity .2s}"); a node that leaves the view gets class `leave`
+; and stays, inert and hidden from screen readers, until its transition or animation has run.  The shim skips both
+; when the user asks for reduced motion.  "" for either: no class that way
+(def view.motion ((n view.node) (enter bytes) (leave bytes)) view.node
+  (let m (if (> (len enter) 0) (view.attr n "data-enter" enter) n) (if (> (len leave) 0) (view.attr m "data-leave" leave) m)))
+
 ; ---- trees
 (def view.none () (arr view.node) (arr 0 i (view.z)))
 (def view.leaf ((n view.node)) (arr view.node) (arr 1 i n))
