@@ -12,6 +12,8 @@
 (rec sys.move (from bytes) (to bytes))                       ; one rename
 (rec sys.cmd (argv (arr bytes)) (stdin bytes))               ; one process to run (argv[0] searched in PATH)
 (rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr
+(rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s)
+(rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)) ; ok = 0: no response (error says why); header names lower-cased
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
 (rec sys.out (out bytes) (err bytes) (code int))
 (def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
@@ -60,6 +62,10 @@
           (and (not (sys.is-opt a)) (not (and (and (> i 0) (< (- i 1) e)) (>= (sys.index-of vals prev) 0)))))))))))))
 
 ; The environment arrives as NAME=value entries sorted bytewise.
+(def sys.get ((url bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0))
+(def sys.header ((r sys.resp) (name bytes)) bytes ; the first header with this lower-case name, "" if none
+  (let h (. sys.resp headers r) (let n (len name) (let k (while i 0 (len h) f -1 (< f 0) (let l (get h i "") (if (and (> (len l) n) (and (== (bget l n 0) 58) (bytes.starts-with l name))) i -1)))
+    (if (< k 0) "" (let l (get h k "") (bytes.trim (bytes.slice l (+ n 1) (len l)))))))))
 (def sys.env-get ((env (arr bytes)) (name bytes) (d bytes)) bytes
   (let p (bytes.concat name "=") (let r (while i 0 (len env) r -1 (< r 0) (if (bytes.starts-with (get env i "") p) i -1))
     (if (< r 0) d (let v (get env r "") (bytes.slice v (len p) (len v)))))))
