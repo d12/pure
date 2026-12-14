@@ -1,0 +1,40 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure
+; Claims about what an endpoint answers, proved for every request: POST /items takes a JSON body with a title and
+; a count, and answers 200 exactly when the title is 1..200 bytes and the count 0..100, 422 otherwise; any other
+; request is a 404.  Nothing it can be sent makes it answer 5xx.  "In bounds" is what the server reads from the body
+; (json.get-str, json.get-int), so the claims hold for every body, well-formed or not: no generator, no sampling.
+;   F="$(head -1 examples/bounded.pure | cut -d' ' -f3-) examples/bounded.pure"
+;   pure serve $F bd.main --frame http.framer
+;   curl -d '{"title":"chalk","count":3}' localhost:8080/items    -> 200 {"title":"chalk","count":3}
+;   curl -d '{"title":"","count":3}' localhost:8080/items         -> 422
+(def bd.title-ok ((t bytes)) (and (>= (len t) 1) (<= (len t) 200)))
+(def bd.count-ok (c) (and (>= c 0) (<= c 100)))
+(def bd.create ((body bytes)) http.response
+  (let t (json.get-str body "title") (let c (json.get-int body "count" -1)
+    (if (and (bd.title-ok t) (bd.count-ok c))
+      (http.json 200 (json.bytes (json.obj (json.f+ (json.f "title" (json.str t)) (json.f "count" (json.int c))))))
+      (http.json 422 "{\"error\":\"title must be 1..200 bytes and count 0..100\"}\n")))))
+(def bd.items ((q http.request)) (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/items")))
+(def bd.handle ((q http.request)) http.response (if (bd.items q) (bd.create (. http.request body q)) (http.text 404 "not found\n")))
+(def bd.main ((x http.in)) http.out (http.send (bd.handle (http.parse x))))
+(def bd.status ((q http.request)) (http.status-code (. http.response status (bd.handle q))))
+
+; ---- claims, over every request q
+(prove bd-never-5xx ((q http.request)) (< (bd.status q) 500))
+(prove bd-in-bounds-200 ((q http.request))
+  (let b (. http.request body q)
+    (or (not (and (bd.items q) (and (bd.title-ok (json.get-str b "title")) (bd.count-ok (json.get-int b "count" -1)))))
+      (== (bd.status q) 200))))
+(prove bd-out-of-bounds-422 ((q http.request))
+  (let b (. http.request body q)
+    (or (not (and (bd.items q) (not (and (bd.title-ok (json.get-str b "title")) (bd.count-ok (json.get-int b "count" -1))))))
+      (== (bd.status q) 422))))
+(prove wrong-bd-always-200 ((q http.request)) (== (bd.status q) 200))
+
+; ---- tests
+(def bd.post ((body bytes)) http.request (http.parse (http.input (bytes.concat (bytes.concat "POST /items HTTP/1.1\r\nhost: x\r\ncontent-length: " (bytes.format-int (len body))) (bytes.concat "\r\n\r\n" body)))))
+(test bd-ok (let r (bd.handle (bd.post "{\"title\":\"chalk\",\"count\":3}")) (and (== (http.status r) 200) (bytes.eq (http.body r) "{\"title\":\"chalk\",\"count\":3}"))))
+(test bd-empty-title (== (bd.status (bd.post "{\"title\":\"\",\"count\":3}")) 422))
+(test bd-count-high (== (bd.status (bd.post "{\"title\":\"a\",\"count\":101}")) 422))
+(test bd-garbage (== (bd.status (bd.post "not json")) 422))
+(test bd-other-path (== (bd.status (http.parse (http.input "GET / HTTP/1.1\r\nhost: x\r\n\r\n"))) 404))
