@@ -22,17 +22,17 @@ const EXTRA_IN = ["data-drag=", "data-pointer=", "data-keydown=", "data-scroll="
 let X = null; // ui-x.js once attached: the patcher below calls its enter/drop
 const going = new WeakSet(); // nodes leaving with a transition (ui-x.js): the patcher skips them
 export async function start(root, url, flags = "", now, hot = false) {
+  let app = null, busy = false, shown = null; const queue = [], log = []; // ui-x.js may report sizes before the module is loaded: they wait for init
   let xp = null; const need = () => xp || (xp = import("./ui-x.js").then(m => { X = m.attach({ root, send, going, hot, url, swap }); X.after(); }));
   const shout = (a, b) => { if (hot) need().then(() => X.shout(a, b)); };
   const after = () => { if (X) X.after(); else if (root.querySelector(EXTRA)) need(); };
   if (hot || root.querySelector(EXTRA) || document.querySelector('meta[name="pure-sw"]')) need(); // while the module loads
-  let app = await load(url);
-  let busy = false, shown = null; const queue = [], log = [];
+  app = await load(url);
   function send(kind, arg, value) {
     queue.push(kind + "\t" + arg + "\t" + value); drain();
   }
   function drain() {
-    if (busy) return; busy = true; // effects that finish while a step runs (or a module is swapped in) wait their turn
+    if (busy || !app) return; busy = true; // effects that finish while a step runs (or a module is swapped in) wait their turn
     while (queue.length) {
       let out; const m = queue.shift(), t = now ?? Date.now();
       try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e);
@@ -110,7 +110,7 @@ export async function start(root, url, flags = "", now, hot = false) {
   const typed = [...root.querySelectorAll("input,textarea,select")].filter(t => t.dataset.ev &&
     (t.type === "file" ? t.files && t.files.length > 0 : t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
     .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.type === "file" ? null : t.value]);
-  send("init", "", flags); send("net", navigator.onLine === false ? "0" : "1", "");
+  const early = queue.splice(0); send("init", "", flags); queue.push(...early); send("net", navigator.onLine === false ? "0" : "1", "");
   let tzName = ""; try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
   send("env", tzName, (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ""]).join(","));
   for (const [t, v] of typed) if (root.contains(t)) {

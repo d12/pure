@@ -67,17 +67,17 @@ sh apps/excalidraw/build.sh build/draw
 build/pure serve $(sh apps/excalidraw/build.sh --files) xv.main --frame live.framer --trap live.trap \
   --push xv.push --db /tmp/draw-db --files ui=build/draw --port 8080
 # open http://localhost:8080 ; Share makes a room
-build/pure test $(sh apps/excalidraw/build.sh --files)          # 230 tests
+build/pure test $(sh apps/excalidraw/build.sh --files)          # 232 tests
 node tests/excalidraw-browser.cjs                                  # the real server in Chromium (23 checks)
 ```
 
-`pure wasm-check` of the app's files agrees with the native results on every test. ARM64: all 230 tests pass on
+`pure wasm-check` of the app's files agrees with the native results on every test. ARM64: all tests pass on
 `build/pure-a64` under qemu, also with `PURE_TEST_PROD=1`.
 
 ## Sizes
 
-The editor module is 89.9 KB (36.1 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` + `wasm-host.js`)
-and the Virgil font (61 KB).
+The editor module is 87.5 KB (35.1 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` 3.6 KB and
+`ui-x.js` 4.7 KB gzipped) and the Virgil font (61 KB).
 
 ## Not ported
 
