@@ -20,13 +20,13 @@ const F = "id kind x y w h stroke bg fill sw rough op size seed ver nonce del z 
   const browser = await chromium.launch(), errors = [];
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 760 } }), p = await ctx.newPage();
   p.on("pageerror", e => errors.push(String(e))); p.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
-  const drag = async (x1, y1, x2, y2, n = 8) => { await p.mouse.move(x1, y1); await p.mouse.down(); for (let i = 1; i <= n; i++) { await p.mouse.move(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n); await sleep(16); } await p.mouse.up(); await sleep(60); };
+  const drag = async (x1, y1, x2, y2, n = 8) => { await p.mouse.move(x1, y1); await p.mouse.down(); for (let i = 1; i <= n; i++) { await p.mouse.move(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n); } await p.mouse.up(); await sleep(60); };
   const scene = () => p.evaluate(F => (localStorage.getItem("xd.scene") || "").split("\n").filter(l => l).map(l => Object.fromEntries(l.split("\t").map((v, i) => [F[i], v]))), F);
   const els = async () => (await scene()).filter(e => e.del === "0");
   const count = () => p.evaluate(() => document.querySelectorAll("#xd-els > g").length);
   const until = n => p.waitForFunction(n => document.querySelectorAll("#xd-els > g").length === n, n, { timeout: 5000 });
   const fresh = async () => { await p.evaluate(() => localStorage.clear()); await p.reload(); await p.waitForFunction(() => window.pure); await sleep(50); };
-  const key = async k => { await p.keyboard.press(k); await sleep(40); };
+  const key = async k => { await p.keyboard.press(k); await p.evaluate(() => new Promise(r => requestAnimationFrame(() => r()))); };
   await p.goto(url); await p.waitForFunction(() => window.pure, null, { timeout: 15000 }); await fresh();
 
   // styles of a new rectangle: round edges by default, then dashed, sharp

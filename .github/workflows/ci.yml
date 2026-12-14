@@ -39,6 +39,15 @@ jobs:
       # Chromium is installed only when a browser check has to run
       - id: plan
         run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw --dry | python3 -c 'import json,sys; print("browser=" + str(any(x["kind"] == "browser" for x in json.load(sys.stdin)["would_run"])).lower())' >> "$GITHUB_OUTPUT"
+      # Chromium from the cache when this playwright fetched it before (the runner image has its system libraries)
       - if: steps.plan.outputs.browser == 'true'
-        run: npm install -g playwright@1.63.0 && npx -y playwright@1.63.0 install --with-deps chromium
+        id: chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: chromium-${{ runner.os }}-playwright-1.63.0
+      - if: steps.plan.outputs.browser == 'true'
+        run: npm install -g playwright@1.63.0
+      - if: steps.plan.outputs.browser == 'true' && steps.chromium.outputs.cache-hit != 'true'
+        run: npx -y playwright@1.63.0 install --with-deps chromium
       - run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw

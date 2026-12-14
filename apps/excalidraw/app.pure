@@ -363,7 +363,7 @@
 (def xa.ptr-fx ((m xa.model)) xa.step ; after a move: send the pointer (at most every 40 ms) and the changes
   (let s (xa.flush-later m) (let m1 (. xa.step m s)
     (if (or (or (== (len (. xa.model room m1)) 0) (not (. xa.model online m1))) (< (- (. xa.model now m1) (. xa.model sent m1)) 40)) s
-      (xa.plus (new xa.step (with xa.model m1 (sent (. xa.model now m1))) (ui.none)) (ui.one (xa.say m1 "put" (xa.me-line m1))))))))
+      (xa.plus (new xa.step (with xa.model m1 (sent (. xa.model now m1))) (. xa.step fx s)) (ui.one (xa.say m1 "put" (xa.me-line m1)))))))) ; s's flush timer too: dropped, sending stayed 1 and the room never got the rest
 (def xa.pointer-moved ((m xa.model) x y) xa.model (with xa.model m (mx x) (my y)))
 (def xa.me-line ((m xa.model)) bytes (xs.encode (with xs.el (zero xs.el) (id (. xa.model me m)) (x (. xa.model mx m)) (y (. xa.model my m)) (stroke "#000000") (bg "transparent") (sw 1) (op 100) (text (. xa.model name m)) (size 20) (ver (. xa.model now m)))))
 (def xa.say ((m xa.model) (cmd bytes) (lines bytes)) ui.fx

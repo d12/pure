@@ -19,7 +19,7 @@ const check = (name, ok, got) => { console.log(`${ok ? "ok  " : "FAIL"} ${name}$
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 760 }, acceptDownloads: true }), p = await ctx.newPage();
   const watch = q => { q.on("pageerror", e => errors.push(String(e))); q.on("console", m => { if (m.type() === "error") errors.push(m.text()); }); };
   watch(p);
-  const drag = async (q, x1, y1, x2, y2, steps = 8) => { await q.mouse.move(x1, y1); await q.mouse.down(); for (let i = 1; i <= steps; i++) { await q.mouse.move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps); await sleep(16); } await q.mouse.up(); await sleep(40); };
+  const drag = async (q, x1, y1, x2, y2, steps = 8) => { await q.mouse.move(x1, y1); await q.mouse.down(); for (let i = 1; i <= steps; i++) { await q.mouse.move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps); } await q.mouse.up(); await sleep(40); };
   const count = q => q.evaluate(() => document.querySelectorAll("#xd-els > g").length);
   const until = (q, n) => q.waitForFunction(n => document.querySelectorAll("#xd-els > g").length === n, n, { timeout: 5000 });
   await p.goto(url); await p.waitForFunction(() => window.pure);
