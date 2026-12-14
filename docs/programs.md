@@ -21,6 +21,7 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `entropy` | `bytes` | 32 random bytes, per step |
 | `tty` | `int` | which of stdin, stdout and stderr are terminals: bits 1, 2 and 4 (`sys.color-ok tty env`: stdout is one and `NO_COLOR` is unset; `sys.paint sgr s on` wraps `s` in an ANSI style) |
 | `cols`, `rows` | `int` | the terminal's size (stdout's, else stderr's or stdin's), asked each step so a resize shows; 0 without a terminal (`examples/columns.pure`) |
+| `signals` | `int` | the signals received since the last step: SIGINT 1, SIGTERM 2, SIGHUP 4, SIGWINCH 8, SIGUSR1 16, SIGUSR2 32 (`sys.sig-int` ..., `sys.stopping`: 1 or 2). With this field a signal no longer kills the program: it ends the step's wait (`sleep`, `pull`, `wait`) at once, so the next step can stop children, answer connections and save its work. The same SIGINT, SIGTERM or SIGHUP again before a step has seen the first kills as usual (terminal restored), so a second ^C still stops a program stuck in a long step. Children share the terminal's process group, so ^C at a terminal reaches them too (`examples/ticker.pure`; `examples/echo.pure` stops on ^C) |
 | `step` | `int` | 0, 1, 2, ... |
 | `state` | any `T` | the previous step's `state`; the zero value of `T` on step 0 (0, `""`, `[]`, every field zero, a sum's first variant) |
 | `files` | `(arr F)` | one entry per path in the previous step's `read` |
@@ -129,7 +130,8 @@ pure run lib/bytes.pure lib/sys.pure examples/waitfor.pure wf.main PATH [--timeo
 pure run lib/bytes.pure lib/sys.pure examples/calc.pure calc.main   # interactive: each typed line answered at once (partial pulls)
 pure run lib/bytes.pure lib/sys.pure examples/stamp.pure stamp.main CMD ARGS...   # a long-lived child's lines as they arrive, timestamped
 pure run lib/bytes.pure lib/sys.pure examples/converse.pure cv.main 'cd /tmp' pwd   # one shell, a command per answer (start, feed, kids, wait)
-pure run lib/bytes.pure lib/sys.pure examples/echo.pure echo.main [PORT] [--max N]   # a line server: listen, conns, reply
+pure run lib/bytes.pure lib/sys.pure examples/echo.pure echo.main [PORT] [--max N]   # a line server: listen, conns, reply; ^C answers, closes, stops
+pure run lib/bytes.pure lib/sys.pure examples/ticker.pure tk.main [--every MS]   # ticks until ^C/SIGTERM (signals); SIGHUP restarts, SIGUSR1 reports
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
 printf 'widget,3,19.99\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825   # exact money
 pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE   # the most frequent words

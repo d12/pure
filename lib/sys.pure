@@ -95,6 +95,10 @@
 (def sys.color-ok (tty (env (arr bytes))) (and (band tty 2) (bytes.eq (sys.env-get env "NO_COLOR" "") "")))
 (def sys.paint ((sgr bytes) (s bytes) on) bytes ; s in an ANSI style ("1" bold, "31" red, "1;32" ...) when on
   (if on (bytes.join (arr 5 i (if (== i 0) "\x1b[" (if (== i 1) sgr (if (== i 2) "m" (if (== i 3) s "\x1b[0m")))))) s))
+; signals: the (signals int) input's bits, the signals received since the last step (docs/programs.md)
+(def sys.sig-int () 1) (def sys.sig-term () 2) (def sys.sig-hup () 4) (def sys.sig-winch () 8) (def sys.sig-usr1 () 16) (def sys.sig-usr2 () 32)
+(def sys.stopping (sigs) (!= 0 (band sigs 3))) ; ^C or SIGTERM: time to finish up
+(test sys-stopping (and (sys.stopping 1) (and (sys.stopping 2) (and (sys.stopping 6) (not (sys.stopping 12))))))
 (test sys-split (let a (sys.split "a,,bc," 44) (and (== (len a) 4) (and (bytes.eq (get a 2 "") "bc") (== (len (get a 3 "x")) 0)))))
 (test sys-split-empty (== (len (sys.split "" 44)) 1))
 (test sys-lines (let a (sys.lines "one\r\ntwo\n\nfour\n") (and (== (len a) 4) (and (bytes.eq (get a 0 "") "one") (and (== (len (get a 2 "x")) 0) (bytes.eq (get a 3 "") "four"))))))
