@@ -192,6 +192,19 @@ static Node *conv(SX *x) {
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); int acc; conv_bind(x->kid[4], 0, &acc); e->v = acc;
         e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; own_loop(e); return e;
     }
+    static int S_dbfold; if (!S_dbfold) S_dbfold = intern("db-fold", 7);
+    if (h == S_dbfold) { /* (db-fold d lo hi k v acc init body): body over the keys in [lo, hi) in order ("" hi: to the end),
+        * as a counted loop over ranks, so it is an ordinary for (tests, proofs, ownership) and its reads are one rank interval */
+        if (x->n != 9) die("(db-fold d lo hi k v acc init body): db-fold takes 8, given %d", x->n - 1);
+        for (int i = 4; i <= 6; i++) if (x->kid[i]->k != 1) die("db-fold: k, v and acc are names");
+        static int nf; int u = nf++; Buf t = { 0 }; SX **k = x->kid;
+#define SRC(i) (int)k[i]->srclen, k[i]->src
+        bprintf(&t, "(let %%dfd%d %.*s (let %%dfh%d %.*s (for %%dfi%d (db-rank %%dfd%d %.*s) (if (== (len %%dfh%d) 0) (db-count %%dfd%d) (db-rank %%dfd%d %%dfh%d)) %.*s %.*s "
+            "(let %.*s (db-nth %%dfd%d %%dfi%d \"\") (let %.*s (db-get %%dfd%d %.*s \"\") %.*s))))))",
+            u, SRC(1), u, SRC(3), u, u, SRC(2), u, u, u, u, SRC(6), SRC(7), SRC(4), u, u, SRC(5), u, SRC(4), SRC(8));
+#undef SRC
+        const char *srp = rp, *srend = rend; rp = t.p; rend = t.p + t.n; SX *y = readx_go(); rp = srp; rend = srend;
+        if (!y) die("db-fold: cannot read its parts"); y->line = x->line; Node *e = conv(y); free(t.p); return e; }
     static int S_flat; if (!S_flat) S_flat = intern("flat", 4);
     if (h == S_flat) { /* (flat n i piece): pieces concatenated in one pass; a fold over primitives users cannot name (db.c) */
         if (x->n != 4) die("(flat n i piece)");
