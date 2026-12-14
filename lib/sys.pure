@@ -23,8 +23,8 @@
 (rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr
 (rec sys.job (argv (arr bytes)) (stdin bytes) (env (arr bytes)) (dir bytes) (timeout int)) ; a process with env changes ("N=V" sets, "N" unsets), working dir ("" = here), timeout ms (0 = none)
 (rec sys.done (code int) (out bytes) (err bytes) (timedout int)) ; as sys.ran, and 1 if the timeout killed it (code 137)
-(rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s)
-(rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)) ; ok = 0: no response (error says why); header names lower-cased
+(rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int) (save bytes)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s), save: a path the body streams to instead of memory ("" = keep it in body)
+(rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes) (size int)) ; ok = 0: no response (error says why); header names lower-cased; size = body bytes received (also when saved)
 (rec sys.dial (host bytes) (port int) (send bytes) (timeout int) (max int) (shut int) (tls int)) ; one TCP exchange (host "/path": a Unix socket; tls 1: inside TLS, host's certificate checked): connect, send, (shut: close the sending half), read until close, max bytes (0 = 32 MB) or timeout ms (0 = 10 s)
 (rec sys.dialed (ok int) (data bytes) (error bytes)) ; what arrived; error "" (peer closed), timeout, max, reset, send, connect, resolve, bad host, bad port; ok = 0: no answer
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
@@ -82,7 +82,8 @@
           (and (not (sys.is-opt a)) (not (and (and (> i 0) (< (- i 1) e)) (>= (sys.index-of vals prev) 0)))))))))))))
 
 ; The environment arrives as NAME=value entries sorted bytewise.
-(def sys.get ((url bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0))
+(def sys.get ((url bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0 ""))
+(def sys.download ((url bytes) (path bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0 path)) ; a GET whose body streams to path (written as path.part, renamed when complete)
 (def sys.header ((r sys.resp) (name bytes)) bytes ; the first header with this lower-case name, "" if none
   (let h (. sys.resp headers r) (let n (len name) (let k (while i 0 (len h) f -1 (< f 0) (let l (get h i "") (if (and (> (len l) n) (and (== (bget l n 0) 58) (bytes.starts-with l name))) i -1)))
     (if (< k 0) "" (let l (get h k "") (bytes.trim (bytes.slice l (+ n 1) (len l)))))))))
