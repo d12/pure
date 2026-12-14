@@ -623,6 +623,7 @@ static u64 dbs_commit_mark(void) {
 }
 /* a clean stop (SIGTERM, SIGINT): checkpoint what the log holds after the newest checkpoint, so the next start
  * replays nothing.  Under the commit lock, from the event loop (never from the handler: the lock may be held). */
+static int dbs_lock_tries = 200;
 static void dbs_shutdown(void) { if (!dbs || !dbs_file) return; dbs_lock(); if (dbs->nsince) dbs_checkpoint(); dbs_unlock(); }
 static DbWs dbs_ws1;
 static u64 dbs_commit(i64 start, i64 nd) { dbs_ws(&dbs_ws1, start, nd); return dbs_commit_ws(start, nd, &dbs_ws1); }
@@ -708,8 +709,8 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     if (writable) mkdir(dir, 0755);
     char path[4096]; snprintf(path, sizeof path, "%s/data", dir);
     dbsf.fd = open(path, writable ? O_RDWR | O_CREAT : O_RDONLY, 0644); if (dbsf.fd < 0) die("cannot open database %s", path);
-    if (writable) for (int i = 0; flock(dbsf.fd, LOCK_EX | LOCK_NB); i++) { /* after kill -9 the dying workers hold it while they unmap: wait up to 10 s */
-        if (i == 200) die("database %s is in use by another process", path); usleep(50000); }
+    if (writable) for (int i = 0; flock(dbsf.fd, LOCK_EX | LOCK_NB); i++) { /* after kill -9 the dying workers hold it while they unmap: wait up to 10 s (pure serve --takeover: while the old server drains) */
+        if (i == dbs_lock_tries) die("database %s is in use by another process", path); usleep(50000); }
     struct stat st; fstat(dbsf.fd, &st); u64 size = st.st_size;
     if (!size && writable) { dbs_header(dbsf.fd, dbs_sh_new); if (os_datasync(dbsf.fd)) die("cannot write %s", path);
         int dfd = open(dir, O_RDONLY); if (dfd >= 0) { fsync(dfd); close(dfd); } size = DBS_HDR; }
