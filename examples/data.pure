@@ -49,3 +49,13 @@
 (prove wrong-upper-identity ((s bytes)) (bytes-eq (upper s) s))
 (prove wrong-few-x ((s bytes)) (< (count-byte s 120) 3))
 (prove wrong-sum-nonneg ((a (arr int))) (>= (sum a) 0))
+
+; Arrays of blocks and records as claim parameters: a free array whose elements are made canonical where they are
+; read (src/smt.c, smt_canon_term), so a claim ranges over every list of strings or records.
+(rec data.item (name bytes) (qty int))
+(def data.blanks ((xs (arr bytes))) (for i 0 (len xs) c 0 (+ c (== (len (get xs i "")) 0))))
+(prove blanks-at-most-all ((xs (arr bytes))) (<= (data.blanks xs) (len xs)))
+(def data.rename ((xs (arr data.item)) i (n bytes)) (arr data.item) (set xs i (with data.item (get xs i (new data.item "" 0)) (name n))))
+(prove rename-keeps-qty ((xs (arr data.item)) i (n bytes) j)
+  (== (. data.item qty (get (data.rename xs i n) j (new data.item "" 0))) (. data.item qty (get xs j (new data.item "" 0)))))
+(prove wrong-items-unnamed ((xs (arr data.item))) (== (len (. data.item name (get xs 0 (new data.item "" 0)))) 0))
