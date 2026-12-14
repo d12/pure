@@ -44,6 +44,7 @@ static u8 dn_key[256]; static int dn_keyn, dn_haskey; static volatile sig_atomic
 static const char *dn_paddr, *dn_faddr; static int dn_linear = 1; static u64 hst_round, dn_rv_round = ~0ULL;
 static char **dn_argv; /* the command line, for the re-exec after a resync */
 static pid_t *dn_pids; /* the server's workers, which a follower that fell behind stops (shared, written after the fork) */
+static int dn_stale(void) { return dn_pids && dn_pids[DBS_MAXW]; } /* the follower saw a migration move one of this program's tables */
 static void dn_stop_all(void) { for (int i = 0; dn_pids && i < DBS_MAXW; i++) if (dn_pids[i] > 0) kill(dn_pids[i], SIGTERM); }
 static void dn_load_key(const char *path) { size_t n; char *s = read_file(path, &n); while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) n--;
     if (!n || n > sizeof dn_key) die("db: --key %s must hold 1 to 256 bytes", path); memcpy(dn_key, s, n); dn_keyn = (int)n; dn_haskey = 1; free(s); }
@@ -199,9 +200,24 @@ static void dn_resync(const char *dir, const char *why) {
     if (rename(a, b)) die("db: cannot move %s aside", a); char exe[4096]; if (os_self_exe(exe, sizeof exe)) die("db: cannot find this executable");
     execv(exe, dn_argv); die("db: cannot restart %s", exe);
 }
+/* the program's tables' layout keys and layouts: a record that moves one (pure migrate through the primary) makes this program out of date */
+#define DN_MAXLK 256
+static Buf dn_lk[DN_MAXLK]; static u8 dn_lv[DN_MAXLK][16]; static int dn_nlk; static char dn_stale_t[128];
+static void dn_layouts(void) { /* each table's stamp on an empty database is exactly its layout key and layout */
+    static DbWs w; for (int i = 0; i < ntbls && dn_nlk < DN_MAXLK; i++) { Table *t = &tbls[i]; if (t->retired) continue; arena_reset();
+        dbs_ws(&w, 0, mg_call1(mg_fn(sym_name[t->sym], ".stamp"), 0)); if (w.n != 1 || !w.p[1] || *(i64 *)w.p[1] != 16) continue;
+        Buf *b = &dn_lk[dn_nlk]; *b = (Buf){ 0 }; bput(b, (void *)w.p[0], 8 + *(i64 *)w.p[0]); memcpy(dn_lv[dn_nlk++], (u8 *)w.p[1] + 8, 16); }
+    arena_reset();
+}
+static void dn_layout_check(const u8 *p, const u8 *e) {
+    for (const u8 *o = p; o < e;) { i64 k, v; o = dn_op(o, &k, &v);
+        for (int i = 0; i < dn_nlk; i++) if ((size_t)(8 + *(i64 *)k) == dn_lk[i].n && !memcmp((void *)k, dn_lk[i].p, dn_lk[i].n) && (!v || *(i64 *)v != 16 || memcmp((u8 *)v + 8, dn_lv[i], 16))) {
+            if (dn_pids) dn_pids[DBS_MAXW] = 1; snprintf(dn_stale_t, sizeof dn_stale_t, "%.*s", (int)*(i64 *)k, (char *)k + 8); } }
+}
 /* one TXN record from upstream, replayed through the commit path under the next sequence number */
 static void dn_apply(u64 seq, const u8 *p, u32 n) {
     if (!dn_ops_ok(p, p + n)) die("db: a malformed commit %llu from upstream", (unsigned long long)seq);
+    if (dn_nlk) dn_layout_check(p, p + n); /* before the copy holds it: a worker that reruns on it will not commit */
     static DbWs w; dbs_lock(); DbSnap cur = dbs_cur(); if (seq != cur.seq + 1) die("db: commit %llu arrived after %llu", (unsigned long long)seq, (unsigned long long)cur.seq);
     u64 mark = arena_ctl[0]; i64 x = dn_apply_ops(cur.root, p, p + n, &w); u64 s = dbs_commit_ws(cur.root, x, &w);
     if (s != seq) die("db: commit %llu changed nothing here: this copy has diverged", (unsigned long long)seq);
@@ -222,9 +238,10 @@ static void dn_follower(int fd, const char *dir) {
             if (fd == -2) { fprintf(stderr, "pure db: %s; stopping so that a restart copies the database again\n", err); dn_stop_all(); _exit(75); }
             if (fd < 0) { if (!quiet++) fprintf(stderr, "pure db: %s; retrying\n", err); usleep(200000); continue; }
             if (quiet) fprintf(stderr, "pure db: following %s again from commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); quiet = 0; }
-        if (!dn_pending(fd)) { struct pollfd pf = { fd, POLLIN, 0 }; if (poll(&pf, 1, 1000) == 0) continue; } /* idle: look at the parent again */
+        if (!dn_pending(fd)) { struct pollfd pf = { fd, POLLIN, 0 }; if (poll(&pf, 1, 1000) <= 0) continue; } /* EINTR: the stop signal */ /* idle: look at the parent again */
         if (dn_recv(fd, &h, &b)) { dn_close(fd); fd = -1; if (!dn_stop) fprintf(stderr, "pure db: lost %s at commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); continue; }
-        if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n); }
+        if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n);
+            if (dn_stale()) { fprintf(stderr, "pure db: commit %llu moved a table of this program to another layout (pure migrate, key %s): this program is out of date; stopping its workers, start the migrated program\n", (unsigned long long)h.a, dn_stale_t); dn_stop_all(); _exit(76); } }
         else if (h.type == DN_BEHIND) { fprintf(stderr, "pure db: fell behind %s's log; stopping so that a restart copies the database again\n", dn_faddr); dn_stop_all(); _exit(75); }
         else if (h.type == DN_ERR) { fprintf(stderr, "pure db: %s: %.*s\n", dn_faddr, (int)strnlen(b.p, b.n), b.p); dn_close(fd); fd = -1; usleep(200000); } }
     (void)dir;
@@ -261,6 +278,7 @@ static int dn_body(Buf *b, DbWs *w, Def *ent, i64 x) { /* 2 when the commit carr
 /* the commit of a handler that wrote: DONE n (then the copy holds n), CONFLICT n (rerun once it holds n), or -1 */
 static i64 dn_out; /* the output record of a rerun on the primary, decoded into the arena, or 0 */
 static int dn_commit(u64 snap, DbWs *w, u64 *seq, Def *ent, i64 x) {
+    if (dn_stale()) return -1; /* never write rows in a layout the database left */
     if (dn_fd < 0 || ent) { DnHdr h0; if (dn_fd < 0 && dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return -1; } /* dialled: the handshake says whether the primary can rerun */
     if (ent && !dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = ent && heq(dn_fp, dn_fp_srv);
     int rr = dn_body(&dn_cb, w, ent, x); DnHdr h; dn_out = 0; if (dn_rpc(DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n, &h)) return -1;
@@ -268,13 +286,15 @@ static int dn_commit(u64 snap, DbWs *w, u64 *seq, Def *ent, i64 x) {
     if (h.type == DN_DONE && (h.b & 1)) { const u8 *p = (u8 *)dn_rb.p; if (dn_dec(&p, p + dn_rb.n, ent->rty, &dn_out, 0)) return -1; }
     return h.type == DN_DONE;
 }
-static int dn_lock(u64 *seq) { DnHdr h; if (dn_rpc(DN_LOCK, 0, 0, 0, 0, &h) || h.type != DN_LOCKED) return -1; *seq = h.a; return 0; }
+static int dn_lock_ms(u64 *seq, u64 ms) { DnHdr h; if (dn_rpc(DN_LOCK, ms, 0, 0, 0, &h) || h.type != DN_LOCKED) return -1; *seq = h.a; return 0; }
+static int dn_lock(u64 *seq) { return dn_lock_ms(seq, 0); }
 static void dn_unlock(void) { DnHdr h; dn_rpc(DN_UNLOCK, 0, 0, 0, 0, &h); }
 /* pipelined: send the commit and return; dn_collect reads the answer at the end of the turn.  Only when the primary
  * can rerun it (so the answer never needs this worker to rerun mid-turn); 0 means use the blocking path */
 #define DN_NP 256
 typedef struct { struct Conn *c; Buf enc; } DnP; static DnP dn_pq[DN_NP]; static int dn_np, dn_pipe, dn_pend_new;
 static int dn_send_commit(u64 snap, Def *ent, i64 x, i64 a, i64 b) {
+    if (dn_stale()) return 0;
     if (dn_fd < 0) { DnHdr h0; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return 0; }
     if (!dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = heq(dn_fp, dn_fp_srv); if (!dn_fp_ok) return 0;
     static DbWs w; dbs_ws_keys(&w, a, b); int rr = dn_body(&dn_cb, &w, ent, x); if (!rr) return 0;
@@ -291,14 +311,18 @@ static int dn_read_version(void) {
     dn_rv_round = hst_round; return 0;
 }
 /* pure serve --primary: copy or open the local database, catch it up, start the follower; before the workers fork */
+static int dn_sfd = -1;
 static void dn_open(const char *dir) {
     if (!dn_faddr) dn_faddr = dn_paddr; char p[4200], err[600]; snprintf(p, sizeof p, "%s/data", dir); struct stat sb;
     if (stat(p, &sb)) dn_bootstrap(dn_faddr, dir);
     dbstore_open(dir, 1, 1, 0, 0); signal(SIGPIPE, SIG_IGN);
-    dn_pids = mmap(NULL, DBS_MAXW * sizeof(pid_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dn_pids == MAP_FAILED) die("db: mmap"); dn_pids[0] = getpid();
-    int fd = dn_subscribe(dn_faddr, err, sizeof err); if (fd == -2) dn_resync(dir, err); if (fd < 0) die("db: %s", err);
-    pid_t pid = fork(); if (pid < 0) die("db: fork"); if (!pid) { dbs_w = DBS_MAXW - 1; dn_follower(fd, dir); _exit(0); }
-    dn_close(fd);
+    dn_pids = mmap(NULL, (DBS_MAXW + 1) * sizeof(pid_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (dn_pids == MAP_FAILED) die("db: mmap"); dn_pids[0] = getpid();
+    dn_sfd = dn_subscribe(dn_faddr, err, sizeof err); if (dn_sfd == -2) dn_resync(dir, err); if (dn_sfd < 0) die("db: %s", err);
+}
+/* once the program is compiled (the follower checks records against its tables' layouts) */
+static void dn_follow_start(void) {
+    dn_layouts(); pid_t pid = fork(); if (pid < 0) die("db: fork"); if (!pid) { dbs_w = DBS_MAXW - 1; dn_follower(dn_sfd, 0); _exit(0); }
+    dn_close(dn_sfd); dn_sfd = -1;
 }
 /* the tables' layout stamps, written through the primary like any transaction (pure serve checks them at start) */
 static void dn_tables(void) {
@@ -308,10 +332,30 @@ static void dn_tables(void) {
         if (c < 0 || dn_wait(s)) die("serve: cannot write the tables' layout through the primary"); if (c) return; }
     die("serve: the tables' layout kept conflicting");
 }
+/* pure migrate FILES --db DIR --primary HOST:PORT: DIR is a local copy (made or caught up here).  The migration runs on the
+ * copy at the version where it holds the primary's commit lock, so nothing commits between the version it read and its
+ * own commit; it is still sent with a full read log, so a lock that expired (--lock-s) makes it conflict, not commit */
+static int dn_migrate(const char *dir, int check, int lock_s) {
+    dn_faddr = dn_paddr; char p[4200], err[600]; snprintf(p, sizeof p, "%s/data", dir); struct stat sb; signal(SIGPIPE, SIG_IGN);
+    if (stat(p, &sb)) dn_bootstrap(dn_paddr, dir);
+    dbstore_open(dir, 0, 1, 0, 0); int fd = dn_subscribe(dn_paddr, err, sizeof err); if (fd == -2) dn_resync(dir, err); if (fd < 0) die("migrate: %s", err);
+    u64 ls; double t0 = now(); if (dn_lock_ms(&ls, (u64)lock_s * 1000)) die("migrate: %s: cannot take the commit lock", dn_paddr);
+    fprintf(stderr, "migrate: holding %s's commit lock at commit %llu (writes wait up to %d s)\n", dn_paddr, (unsigned long long)ls, lock_s);
+    DnHdr h; Buf b = { 0 };
+    while (dbs->seq < ls) { if (dn_recv(fd, &h, &b)) die("migrate: lost %s at commit %llu", dn_paddr, (unsigned long long)dbs->seq);
+        if (h.type == DN_REC) { arena_reset(); dn_apply(h.a, (u8 *)b.p, b.n); } else if (h.type == DN_ERR || h.type == DN_BEHIND) die("migrate: %s refused the log", dn_paddr); }
+    dn_close(fd); free(b.p);
+    arena_reset(); DbSnap v = dbs_cur(); i64 nd = 0; int r = tables_sync(v.root, 1, 0, &nd);
+    if (r <= 0 || check) { dn_unlock(); if (r > 0) fprintf(stderr, "migrate: --check: the changes above were not committed\n"); else if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n"); return r < 0; }
+    static DbWs w; dbs_ws(&w, v.root, nd); db_wlog_full = 1; u64 s; int c = dn_commit(ls, &w, &s, 0, 0); db_wlog_full = 0;
+    if (c < 0) die("migrate: the connection to %s broke during the commit: run pure migrate again (it finds the migration done or pending)", dn_paddr);
+    if (!c) die("migrate: writes reached %s after the lock expired (%d s): nothing was committed; run again with a larger --lock-s", dn_paddr, lock_s);
+    fprintf(stderr, "migrate: committed as %llu on %s (%d keys written, %.1f s under the lock)\n", (unsigned long long)s, dn_paddr, w.n, now() - t0); return 0;
+}
 /* ---- the server: the primary (commits) or a replica (follows its upstream); both send copies and logs */
-typedef struct { int fd, auth, sub, dead, wout, up, wlock, held; u8 *in; size_t nin, cap; Buf out; size_t sent; u64 need, next; u8 chal[32]; } DnC;
+typedef struct { int fd, auth, sub, dead, wout, up, wlock, held; double hold; u8 *in; size_t nin, cap; Buf out; size_t sent; u64 need, next; u8 chal[32]; } DnC;
 static DnC **dn_cs; static int dn_nc, dn_ep, dn_ls, dn_rep; static DnC *dn_upc; static u64 dn_ncommit, dn_nconflict;
-static void *dn_holder; static double dn_held_at; /* the connection holding the commit lock, since when */
+static void *dn_holder; static double dn_held_at, dn_hold_lim; /* the connection holding the commit lock, since when */
 static u64 dn_top(void) { return dn_rep ? dbs->seq : __atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE); }
 static void dn_answer(DnC *c, int type, u64 a, u64 b, const void *p, u32 n) { dn_hdr(&c->out, type, a, b, (n + 7) & ~7u); if (n) bput(&c->out, p, n); dn_pad(&c->out); }
 static void dn_err(DnC *c, const char *m) { dn_answer(c, DN_ERR, 0, 0, m, (u32)strlen(m) + 1); c->dead = 2; } /* 2: close once the answer is out */
@@ -381,7 +425,7 @@ static void dn_snap(DnC *c) {
     if (pid > 0) waitpid(pid, 0, 0); if (rfd >= 0) close(rfd);
     if (pid < 0) dn_err(c, "cannot fork the copy"); else { c->out.n = c->sent = 0; c->dead = 1; }
 }
-static void dn_grant(DnC *c) { DbSnap v = dbs_cur(); dn_holder = c; dn_held_at = now(); c->wlock = 0; dn_answer(c, DN_LOCKED, v.seq, 0, 0, 0); if (v.seq > c->need) c->need = v.seq; }
+static void dn_grant(DnC *c) { DbSnap v = dbs_cur(); dn_holder = c; dn_held_at = now(); dn_hold_lim = c->hold; c->wlock = 0; dn_answer(c, DN_LOCKED, v.seq, 0, 0, 0); if (v.seq > c->need) c->need = v.seq; }
 static void dn_release(void *c) { if (dn_holder == c) dn_holder = 0; }
 static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
     if (!c->auth) { u8 m[32]; hmac256(dn_key, dn_keyn, c->chal, 32, m);
@@ -390,7 +434,8 @@ static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
         c->auth = 1; dn_answer(c, DN_OK, dbs->seq, 0, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; }
     switch (h->type) {
     case DN_COMMIT: dn_commit_srv(c, h, p); dn_release(c); return;
-    case DN_LOCK: if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; } if (!dn_holder) dn_grant(c); else c->wlock = 1; return;
+    case DN_LOCK: if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; } c->hold = h->a ? (h->a > 3600000 ? 3600 : h->a / 1e3) : 0.1; /* a: how long the holder may stay quiet, in ms (pure migrate) */
+        if (!dn_holder) dn_grant(c); else c->wlock = 1; return;
     case DN_UNLOCK: dn_release(c); dn_answer(c, DN_OK, 0, 0, 0, 0); return;
     case DN_SEQ: dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); return;
     case DN_SNAP: dn_snap(c); return;
@@ -484,7 +529,7 @@ static int dbnet_main(int argc, char **argv) {
             if (ev_out(&evs[i]) && dn_flush(c) < 0) { c->dead = 1; continue; }
             if (!(ev_bits(&evs[i]) & (EV_IN | EV_HUP))) continue;
             int r = dn_read(c); dn_frames(c); if (r < 0 && !c->dead) c->dead = 1; }
-        if (dn_holder && now() - dn_held_at > 0.1) dn_holder = 0; /* a holder that went quiet */
+        if (dn_holder && now() - dn_held_at > dn_hold_lim) dn_holder = 0; /* a holder that went quiet */
         for (int pass = 0; pass < 2 && !dn_holder; pass++) for (int i = 0; i < dn_nc && !dn_holder; i++) { DnC *c = dn_cs[i]; /* waiters in order, then held commits */
             if (c->dead) continue; if (!pass && c->wlock) { dn_grant(c); dn_frames(c); } else if (pass && c->held) dn_frames(c); }
         /* group commit: one fdatasync for every commit this turn answers, before any answer leaves */

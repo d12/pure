@@ -683,6 +683,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     /* PURE_PERFMAP=1: compile_def has named every function in /tmp/perf-PID.map (src/runtime.c) */
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (dn_paddr) { dn_entry_add(hst_h); dn_entry_add(tk_h); dn_entry_add(hst_p); }
+    if (dn_paddr) dn_follow_start();
     if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
     else if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_dbon) db_serve_logged();
