@@ -58,6 +58,8 @@ build/pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure 
 curl localhost:8080/users/42                       # {"id":42,"name":"user-42"}
 ```
 
+**A missing close paren** is reported where it happens. Every top-level form in a file starts in column 0 and nothing nested does (true of every `.pure` file in the repository), so a `(` in column 0 inside an open form stops the load with `FILE:LINE: a form starts in column 0 inside the form opened at line M, (def name...: that form is missing a close paren before this line`, rather than the error the swallowed forms would cause later (a wrong arity, a type error, a duplicate name). Generated expansions are not checked. One close paren too many was already reported at its line.
+
 **Why a test failed.** `pure test` and `pure watch` follow each `FAIL` line with the path to the falsehood: the first false operand of an `and`, the branch an `if` took, the body of a `let`, down to the first expression that is none of those; that expression and each operand that is not a literal are printed with their values (records with field names, bytes quoted, long values cut at 300 characters):
 
 ```

@@ -172,7 +172,7 @@ What writing 112 routes found about the language itself, for the hardening track
 | Found | Effect | Fix |
 |---|---|---|
 | Definition names are global across every loaded file | Collisions between app files (`chars`, `mine`, `abs`) caught only at load; libraries prefix by hand (`json.`, `bytes.`) | **Done:** `(module P)` per file, `.x` for its own names, every definition in it inside `P` (`docs/modules.md`) |
-| Parenthesis mistakes in long nested forms | The commonest error while porting; a script that checks balance per top-level form found them faster than the compiler | A checker or formatter in `pure` itself that names the form and the line |
+| Parenthesis mistakes in long nested forms | The commonest error while porting; a script that checks balance per top-level form found them faster than the compiler | **Done:** the reader stops at a `(` in column 0 inside an open form and names the unclosed form and its line (`docs/design.md`) |
 | Dispatch is a chain of `if (route.get ...)` across files (`api` → `climb-extras` → ... → `profile-calls`) | Each new file edits the previous one's fallthrough; order matters silently | The route table form (`docs/dogfood.md` rank 8) |
 | Optional ints share a sentinel (`json.none`, `pg.none` = MIN) with real values | A nullable count or id can be confused with a value; easy to print `null` where Crux prints 0 | A typed optional in shapes and tables (`option<T>` exists in `lib/list.pure`, not used by generated code) |
 | `COUNT(DISTINCT ...)` (climbers at a gym, setters' distinct senders) | Needs a side table of distinct pairs kept by hand | A distinct-count rollup |

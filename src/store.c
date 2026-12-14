@@ -108,6 +108,7 @@ static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
     const char *o_base = rl_base, *o_end = rl_end, *o_ptr = rl_ptr, *o_path = rl_path; int o_line = rl_line;
     if (path && !ld_depth) { rl_base = rl_ptr = text; rl_end = text + n; rl_line = 1; rl_path = path; } /* a table's expansion keeps its form's line (rl_fixed) */
+    const char *o_lo = rd_lo, *o_hi = rd_hi; if (path && !ld_depth) rd_lo = text, rd_hi = text + n;
     for (;;) { skipws(); if (rp >= rend) break; const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0;
         if (gen_is(x)) { gen_register(x); if (!ld_depth && ld_fi >= 0 && ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, -1); continue; } /* a template: instances load when a form names them (src/generic.c) */
         if (gen_pending(x, path)) { rp = s0; x = readx(); } /* instances loaded first; their reading dropped this form's tree */
@@ -124,7 +125,7 @@ static void load_forms(const char *text, size_t n, const char *path) {
         if (!put_def(d, 0)) { diag_line = err_line; die("%s: %s", sym_name[d->sym], err); }
         if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1;
         if (!ld_depth && ld_fi >= 0 && ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, d->sym); }
-    if (path && !ld_depth) { rl_base = o_base; rl_end = o_end; rl_ptr = o_ptr; rl_line = o_line; rl_path = o_path; }
+    if (path && !ld_depth) { rl_base = o_base; rl_end = o_end; rl_ptr = o_ptr; rl_line = o_line; rl_path = o_path; } rd_lo = o_lo; rd_hi = o_hi;
 }
 /* Merkle hashes are only needed by the solver (definition names, proof caches), so they are computed
  * lazily by merkle(); load only has to reject cycles, which merkle() used to find.  Colour DFS over the
