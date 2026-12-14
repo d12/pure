@@ -19,7 +19,7 @@ enum { HAS_CASCADE, HAS_NULLIFY, HAS_RESTRICT };
 typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
     int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32];
     int fenc[TB_MAXF], nek; char ekey[4][64]; int nh, hch[8], hnm[8], hmode[8]; } Table; /* fenc: 0, or 1 + the index in ekey of the key an encrypted field is under */
-typedef struct { int sym, from, to, via, vnp; } Migr;
+typedef struct { int sym, from, to, via, vnp; long batch; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
 static int tb_editing, tb_pending = -1; /* pure session: a (table ...) edit expands into a scratch slot, kept by tb_commit only if the edit is accepted */
 static Table *table_named(int sym) { for (int i = 0; i < ntbls; i++) if (tbls[i].sym == sym) return &tbls[i]; return NULL; }
@@ -494,8 +494,10 @@ static void table_expand(SX *f, Buf *o) {
  * before the migration.  M : db -> M.result rewrites every row of A as a row of B (A's keys, indexes and stamp removed
  * first, so A and B may share a prefix), stops at the first unique clash, and stamps B's layout. */
 static void migration_expand(SX *f, Buf *o) {
-    if (f->n != 5 || f->kid[1]->k != 1) die("(migration name (from table) (to table) (via fn))");
+    if ((f->n != 5 && f->n != 6) || f->kid[1]->k != 1) die("(migration name (from table) (to table) (via fn) [(batch N)])");
     Migr *m = &migrs[nmigrs]; memset(m, 0, sizeof *m); m->sym = f->kid[1]->sym; m->vnp = -1;
+    if (f->n == 6) { SX *c = f->kid[5]; if (c->k != 2 || c->n != 2 || c->kid[0]->k != 1 || strcmp(sym_name[c->kid[0]->sym], "batch") || c->kid[1]->k != 0 || c->kid[1]->v < 1)
+            die("migration %s: (batch N) with N >= 1 rows per transaction", sym_name[m->sym]); m->batch = c->kid[1]->v; }
     for (int i = 2; i < 5; i++) { SX *c = f->kid[i]; if (c->k != 2 || c->n != 2 || c->kid[0]->k != 1 || c->kid[1]->k != 1) die("migration %s: (from table) (to table) (via fn)", sym_name[m->sym]);
         const char *h = sym_name[c->kid[0]->sym]; int s = c->kid[1]->sym;
         if (!strcmp(h, "from")) m->from = s; else if (!strcmp(h, "to")) m->to = s; else if (!strcmp(h, "via")) m->via = s; else die("migration %s: unknown clause %s", sym_name[m->sym], h); }
@@ -506,6 +508,8 @@ static void migration_expand(SX *f, Buf *o) {
     if (!(F->np == 1 && F->pty[0] == rec_of(A->sym)) && !(F->np == 2 && F->pty[0] == T_DB && F->pty[1] == rec_of(A->sym)) || F->rty != rec_of(B->sym))
         die("migration %s: via %s must be ((r %s)) %s or ((d db) (r %s)) %s", sym_name[m->sym], sym_name[m->via], tn(A), tn(B), tn(A), tn(B));
     m->vnp = F->np; nmigrs++; A->retired = 1;
+    /* batched: A stays whole while B fills (so the old program can still read it), which needs B's keys apart from A's */
+    if (m->batch && !strcmp(A->pre, B->pre)) die("migration %s: (batch N) needs %s and %s under different prefixes (the old rows stay until the switch)", sym_name[m->sym], tn(A), tn(B));
     const char *M = sym_name[m->sym], *a = tn(A), *b = tn(B);
     int vc = B->nc > 0; /* B has checks: a row F maps to an invalid one refuses the migration too (bad < 0: minus the check's number) */
     bprintf(o, "(rec %s.st (d db) (bad int) (at int))\n(sum %s.result (ok (d db)) (taken (index int) (row int))%s)\n", M, M, vc ? " (invalid (check int) (row int))" : "");
@@ -520,6 +524,24 @@ static void migration_expand(SX *f, Buf *o) {
     bprintf(o, "(def %s ((d db)) %s.result (let s (for i 0 (%s.count d) s (new %s.st (%s.clear d) 0 0) (%s.step d s i))\n  (if (> (. %s.st bad s) 0) (make %s.result taken (. %s.st bad s) (. %s.st at s)) ", M, M, a, M, M, M, M, M, M, M);
     if (vc) bprintf(o, "(if (< (. %s.st bad s) 0) (make %s.result invalid (- 0 (. %s.st bad s)) (. %s.st at s)) ", M, M, M, M);
     bprintf(o, "(make %s.result ok (%s.finish d (. %s.st d s))))))%s\n", M, M, M, vc ? ")" : "");
+    if (!m->batch) return;
+    /* batched (pure migrate commits after each call; docs/tables.md, Batched migrations): M.next copies rows [c, c+n) of A
+     * into B, c the cursor kept under A's prefix; A is untouched until M.switch stamps B and unstamps A in one small
+     * transaction; M.sweep-from / M.sweep-to delete up to n keys of A's or B's range (A's leftovers after the switch,
+     * B's partial copy after a refusal) */
+    bprintf(o, "(def %s.cursor-key () bytes ", M); tb_pre(o, A, 2, "m", 1); bprintf(o, ")\n");
+    bprintf(o, "(def %s.cursor ((d db)) (table.at64 (db-get d (%s.cursor-key) \"\") 0))\n", M, M);
+    bprintf(o, "(def %s.left ((d db)) (- (%s.count d) (%s.cursor d)))\n", M, a, M);
+    bprintf(o, "(def %s.next ((d db) n) %s.result (let lo (%s.cursor d) (let hi (min (%s.count d) (+ lo (max 1 n))) (let s (for i lo hi s (new %s.st d 0 0) (%s.step d s i))\n", M, M, M, a, M, M);
+    bprintf(o, "  (if (> (. %s.st bad s) 0) (make %s.result taken (. %s.st bad s) (. %s.st at s)) ", M, M, M, M);
+    if (vc) bprintf(o, "(if (< (. %s.st bad s) 0) (make %s.result invalid (- 0 (. %s.st bad s)) (. %s.st at s)) ", M, M, M, M);
+    bprintf(o, "(make %s.result ok (db-put (. %s.st d s) (%s.cursor-key) (table.be64 hi))))))))%s\n", M, M, M, vc ? ")" : "");
+    bprintf(o, "(def %s.forget ((d db)) db (db-del d (%s.cursor-key)))\n", M, M);
+    bprintf(o, "(def %s.switch ((d db)) db (%s.finish d (db-del (db-del d (%s.cursor-key)) (%s.layout-key))))\n", M, M, M, a);
+    for (int w = 0; w < 2; w++) { Table *X = w ? B : A;
+        bprintf(o, "(def %s.sweep-%s ((d db) n) db (let a (db-rank d ", M, w ? "to" : "from"); tb_pre(o, X, 0, "", 0); bprintf(o, ") (let b (min (db-rank d "); tb_pre(o, X, 3, "", 0);
+        bprintf(o, ") (+ a (max 1 n))) (for i a b acc d (db-del acc (db-nth d i \"\"))))))\n"); }
+    bprintf(o, "(def %s.swept ((d db)) (== (db-rank d ", M); tb_pre(o, A, 0, "", 0); bprintf(o, ") (db-rank d "); tb_pre(o, A, 3, "", 0); bprintf(o, ")))\n");
 }
 /* (codec S): a stable, versioned encoding of a sum whose variant fields are int or bytes (docs/tables.md, Codecs), for
  * values that outlive the program that wrote them: queued jobs (lib/jobs.pure), a sum kept in a bytes column.
