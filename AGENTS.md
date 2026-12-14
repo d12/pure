@@ -57,6 +57,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `examples/` | Programs with tests and claims; `examples/app/feed.pure` is the dogfood web app (`NOTES.md` beside it). |
 | `apps/` | `excalidraw/` (Pure Draw, `NOTES.md`), `crux/` (Crux port). |
 | `docs/` | One file per subsystem: `language.md` (start), `design.md` (reference, measurements), `architecture.md` (language/framework line), `tables.md`, `web.md`, `live.md`, `frontend-wasm.md`, `agent-loop.md`, `tooling.md`, `PROMPTS.md` (Nat's briefs), `repo-map.md` (everything else). |
+| `evals/` | Agent evals: Pure vs Rust vs Python building the same specified apps. "Run the Pure evals" = follow `.claude/skills/pure-evals/SKILL.md`. |
 | `tests/`, `tools/`, `bench/`, `ci/`, `deploy/` | Check harnesses and browser scripts, generators and `verify.py`, benchmarks, CI cache, deployment. |
 
 ## Commands
