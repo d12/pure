@@ -9,6 +9,8 @@
 (rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
 (rec sys.dir (path bytes) (ok int) (names (arr bytes)) (kinds (arr int))) ; one listing: names sorted bytewise, no . or ..; kind 1 = directory (symlinks are 0)
 (rec sys.stat (path bytes) (ok int) (kind int) (size int) (mtime int)) ; lstat: kind 0 file, 1 directory, 2 symlink, 3 other; mtime in ms
+(rec sys.lstat (path bytes) (ok int) (kind int) (size int) (mtime int) (mode int) (target bytes)) ; as sys.stat, with the permission bits (07777) and a symlink's target ("" otherwise)
+(rec sys.mode (path bytes) (mode int))                      ; one chmod: permission bits, 0 to 07777
 (rec sys.move (from bytes) (to bytes))                       ; one rename
 (rec sys.cmd (argv (arr bytes)) (stdin bytes))               ; one process to run (argv[0] searched in PATH)
 (rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr

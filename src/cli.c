@@ -6,7 +6,7 @@
  *      (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int)
  *   O: (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes))
  *      (mkdir remove stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)), with (fetched (arr R)) in;
- *      (work (arr W)), mapped by ENTRY.work, with (done (arr R)) in;
+ *      (work (arr W)), mapped by ENTRY.work, with (done (arr R)) in; (symlink (arr M)) (chmod (arr C)), with (linked chmodded (arr int)) in;
  *      field lists in docs/programs.md
  *   F: (path bytes) (ok int) (data bytes)     W: (path bytes) (data bytes) (append int)
  *   D: (path bytes) (ok int) (names (arr bytes)) (kinds (arr int)): 1 for a directory, 0 for anything else
@@ -15,8 +15,8 @@
  * test calls it on a literal record and every effect is a value a test can inspect.  Between steps the state is
  * copied out of the arena by its type (sharing kept) and the arena is reset, so memory is bounded by one step's
  * work plus the state. */
-typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done; } CliIn;
-typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work; } CliOut;
+typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked; } CliIn;
+typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink; } CliOut;
 static int cli_ty_arr_bytes(int t) { return tkind[t] == 2 && telem[t] == T_BYTES; }
 static Def *cli_rec(int t) { return tkind[t] == 3 && defs[telem[t]] && !defs[telem[t]]->nv ? defs[telem[t]] : NULL; }
 /* the element record of an (arr R) field: each field must be one of names[] with types tys[]; idx[k] = its position */
@@ -247,14 +247,14 @@ static i64 cli_work(i64 a, Def *wk, int Rt, int jobs) {
 static int cli_main(Def *d, int argc, char **argv) {
     CliIn I = { 0 }; CliOut O = { 0 }; I.r = cli_rec(d->pty[0]); O.r = cli_rec(d->rty);
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
-    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = -1;
-    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = -1;
-    int fidx[3], widx[3], didx[4], midx[2], sidx[5], pidx[5], qidx[4], hidx[5], ridx[5];
+    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = -1;
+    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = -1;
+    int fidx[3], widx[3], didx[4], midx[2], lidx[2], cidx[2], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
     static const char *hn5[] = { "url", "method", "headers", "body", "timeout" }, *rn5[] = { "ok", "status", "headers", "body", "error" };
     static const char *fn[] = { "path", "ok", "data" }, *wn[] = { "path", "data", "append" }, *dn[] = { "path", "ok", "names", "kinds" };
     static const int ft[] = { T_BYTES, T_INT, T_BYTES }, wt[] = { T_BYTES, T_BYTES, T_INT };
-    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
-    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
+    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime", "mode", "target" }, *cn[] = { "path", "mode" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
+    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT, T_INT, T_BYTES }, ct[] = { T_BYTES, T_INT }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
     for (int i = 0; i < I.r->nf; i++) { const char *n = sym_name[I.r->fname[i]]; int t = I.r->fty[i];
         if (!strcmp(n, "args") && cli_ty_arr_bytes(t)) I.args = i; else if (!strcmp(n, "env") && cli_ty_arr_bytes(t)) I.env = i;
         else if (!strcmp(n, "stdin") && t == T_BYTES) I.in = i; else if (!strcmp(n, "now") && t == T_INT) I.now = i;
@@ -263,12 +263,13 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "wrote") && tkind[t] == 2 && telem[t] == T_INT) I.wrote = i;
         else if (!strcmp(n, "dirs")) { int dt[] = { T_BYTES, T_INT, arr_of(T_BYTES), arr_of(T_INT) }; I.dirs = i; cli_elem(t, n, dn, dt, 4, didx); }
         else if ((!strcmp(n, "removed") || !strcmp(n, "made") || !strcmp(n, "renamed")) && tkind[t] == 2 && telem[t] == T_INT) *(n[0] == 'r' ? n[2] == 'm' ? &I.removed : &I.renamed : &I.made) = i;
-        else if (!strcmp(n, "stats")) { I.stats = i; cli_elem(t, n, sn, st5, 5, sidx); }
+        else if (!strcmp(n, "stats")) { I.stats = i; cli_elem(t, n, sn, st5, 7, sidx); }
         else if (!strcmp(n, "ran")) { I.ran = i; cli_elem(t, n, qn, qt, 4, qidx); }
         else if (!strcmp(n, "chunk") && t == T_BYTES) I.chunk = i; else if (!strcmp(n, "eof") && t == T_INT) I.eof = i;
         else if (!strcmp(n, "fetched")) { int rt[] = { T_INT, T_INT, arr_of(T_BYTES), T_BYTES, T_BYTES }; I.fetched = i; cli_elem(t, n, rn5, rt, 5, ridx); }
         else if (!strcmp(n, "done") && tkind[t] == 2) I.done = i;
-        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R))", sym_name[I.r->sym], n); }
+        else if ((!strcmp(n, "chmodded") || !strcmp(n, "linked")) && tkind[t] == 2 && telem[t] == T_INT) *(n[0] == 'c' ? &I.chmodded : &I.linked) = i;
+        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int))", sym_name[I.r->sym], n); }
     for (int i = 0; i < O.r->nf; i++) { const char *n = sym_name[O.r->fname[i]]; int t = O.r->fty[i];
         if (!strcmp(n, "out") && t == T_BYTES) O.out = i; else if (!strcmp(n, "err") && t == T_BYTES) O.err = i;
         else if (!strcmp(n, "code") && t == T_INT) O.code = i; else if (!strcmp(n, "again") && t == T_INT) O.again = i;
@@ -280,7 +281,8 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "pull") && t == T_INT) O.pull = i; else if (!strcmp(n, "jobs") && t == T_INT) O.jobs = i;
         else if (!strcmp(n, "fetch")) { int ht[] = { T_BYTES, T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.fetch = i; cli_elem(t, n, hn5, ht, 5, hidx); }
         else if (!strcmp(n, "work") && tkind[t] == 2) O.work = i;
-        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W))", sym_name[O.r->sym], n); }
+        else if (!strcmp(n, "chmod")) { O.chmod = i; cli_elem(t, n, cn, ct, 2, cidx); } else if (!strcmp(n, "symlink")) { O.symlink = i; cli_elem(t, n, mn, mt, 2, lidx); }
+        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M))", sym_name[O.r->sym], n); }
     int sty = -1;
     if (I.state >= 0 || O.state >= 0) { if (I.state < 0 || O.state < 0 || I.r->fty[I.state] != O.r->fty[O.state]) die("run: state must be a field of both records, of the same type");
         sty = I.r->fty[I.state]; if (cli_has_db(sty, 0)) die("run: the state cannot hold a db"); }
@@ -288,7 +290,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         die("run: files goes with read, wrote with write and dirs with list: name both or neither");
     if ((I.removed >= 0) != (O.remove >= 0) || (I.made >= 0) != (O.mkdir >= 0) || (I.renamed >= 0) != (O.rename >= 0) || (I.stats >= 0) != (O.stat >= 0) || (I.ran >= 0) != (O.exec >= 0) || (I.chunk >= 0) != (O.pull >= 0) || (I.fetched >= 0) != (O.fetch >= 0))
         die("run: removed goes with remove, made with mkdir, renamed with rename, stats with stat, ran with exec, chunk with pull and fetched with fetch: name both or neither");
-    if ((I.done >= 0) != (O.work >= 0)) die("run: done goes with work: name both or neither");
+    if ((I.done >= 0) != (O.work >= 0) || (I.chmodded >= 0) != (O.chmod >= 0) || (I.linked >= 0) != (O.symlink >= 0)) die("run: done goes with work, chmodded with chmod and linked with symlink: name both or neither");
     Def *wk = NULL; if (O.work >= 0) { char wn[512]; snprintf(wn, sizeof wn, "%s.work", sym_name[d->sym]); int ws = intern(wn, strlen(wn)); wk = ws >= 0 ? defs[ws] : NULL;
         int Wt = telem[O.r->fty[O.work]], Rt = telem[I.r->fty[I.done]];
         if (!wk || wk->kind != D_FN || wk->np != 1 || wk->pty[0] != Wt || wk->rty != Rt) die("run: work needs a worker (def %s ((w W)) R ...), W the element of work and R of done", wn);
@@ -300,7 +302,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         qsort(e, n, sizeof(char *), cli_namecmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
     if (I.in >= 0) { size_t n = 0; char *s = cli_slurp(0, NULL, &n); in = cli_bytes(s ? s : "", s ? n : 0, 1); free(s); }
     cli_ng[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
-    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0; int eof = 0;
+    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0; int eof = 0;
     const char *ms = getenv("PURE_MAX_STEPS"); i64 max = ms ? atoll(ms) : 100000000; int Fty = I.files >= 0 ? telem[I.r->fty[I.files]] : 0, Dty = I.dirs >= 0 ? telem[I.r->fty[I.dirs]] : 0;
     for (i64 step = 0;; step++) {
         if (step >= max) { fprintf(stderr, "pure: program ran %lld steps (PURE_MAX_STEPS)\n", (long long)max); return 4; }
@@ -316,6 +318,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (I.renamed >= 0) FLD(x, I.renamed) = renamed ? renamed : arena_block(0, 0); if (I.stats >= 0) FLD(x, I.stats) = stats ? stats : arena_block(0, 0);
         if (I.ran >= 0) FLD(x, I.ran) = ran ? ran : arena_block(0, 0); if (I.chunk >= 0) FLD(x, I.chunk) = chunk ? chunk : arena_block(0, 1); if (I.eof >= 0) FLD(x, I.eof) = eof;
         if (I.fetched >= 0) FLD(x, I.fetched) = fetched ? fetched : arena_block(0, 0); if (I.done >= 0) FLD(x, I.done) = done ? done : arena_block(0, 0);
+        if (I.chmodded >= 0) FLD(x, I.chmodded) = chmodded ? chmodded : arena_block(0, 0); if (I.linked >= 0) FLD(x, I.linked) = linked ? linked : arena_block(0, 0);
         if (dbg_rec) dbg_record(d, 0, x, 0); /* PURE_RECORD: each step's input, for pure debug --replay */
         i64 o = call_fn(d, &x, 0);
         if (O.out >= 0) cli_put(1, FLD(o, O.out)); if (O.err >= 0) cli_put(2, FLD(o, O.err));
@@ -334,6 +337,12 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (O.rename >= 0) { i64 a = FLD(o, O.rename), n = *(i64 *)a; rnm = arena_block(n, 0);
             for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; char f[4096], t[4096]; ((i64 *)rnm)[1 + i] = midx[0] >= 0 && midx[1] >= 0 && cli_cpath(FLD(e, midx[0]), f) && cli_cpath(FLD(e, midx[1]), t) && !rename(f, t); } }
         rmv = cli_each(o, O.remove, cli_remove);
+        i64 lnk = 0, chm = 0; /* after the removes, so a link can replace an old one; symlink(from, to): a link at to whose target is from, as ln -s from to */
+        if (O.symlink >= 0) { i64 a = FLD(o, O.symlink), n = *(i64 *)a; lnk = arena_block(n, 0);
+            for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; char f[4096], t[4096]; ((i64 *)lnk)[1 + i] = lidx[0] >= 0 && lidx[1] >= 0 && cli_cpath(FLD(e, lidx[0]), f) && cli_cpath(FLD(e, lidx[1]), t) && !symlink(f, t); } }
+        if (O.chmod >= 0) { i64 a = FLD(o, O.chmod), n = *(i64 *)a; chm = arena_block(n, 0);
+            for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; char f[4096]; i64 m = cidx[1] >= 0 ? FLD(e, cidx[1]) : 0;
+                ((i64 *)chm)[1 + i] = cidx[0] >= 0 && m >= 0 && m <= 07777 && cli_cpath(FLD(e, cidx[0]), f) && !chmod(f, (mode_t)m); } }
         i64 rn = 0; if (O.exec >= 0) rn = cli_execs(FLD(o, O.exec), pidx, defs[telem[telem[I.r->fty[I.ran]]]], qidx, O.jobs >= 0 ? (int)FLD(o, O.jobs) : 1);
         i64 fe = O.fetch >= 0 ? cli_fetch(FLD(o, O.fetch), hidx, defs[telem[telem[I.r->fty[I.fetched]]]], ridx) : 0;
         i64 wd = wk ? cli_work(FLD(o, O.work), wk, telem[I.r->fty[I.done]], O.jobs >= 0 ? (int)FLD(o, O.jobs) : 0) : 0;
@@ -356,13 +365,14 @@ static int cli_main(Def *d, int argc, char **argv) {
                 if (didx[0] >= 0) FLD(e, didx[0]) = p; if (didx[1] >= 0) FLD(e, didx[1]) = dr != NULL; if (didx[2] >= 0) FLD(e, didx[2]) = a; if (didx[3] >= 0) FLD(e, didx[3]) = kd; ((i64 *)ds)[1 + i] = e; } }
         i64 sts = 0; if (O.stat >= 0) { i64 a = FLD(o, O.stat), n = *(i64 *)a; Def *S = defs[telem[telem[I.r->fty[I.stats]]]]; sts = arena_block(n, 0);
             for (i64 i = 0; i < n; i++) { i64 p = ((i64 *)a)[1 + i], e = arena_block(S->nf, 0); char path[4096]; struct stat st; int ok = cli_cpath(p, path) && !lstat(path, &st);
-                i64 v[5] = { p, ok, !ok ? 0 : S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3, ok ? st.st_size : 0, 0 };
+                i64 v[7] = { p, ok, !ok ? 0 : S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3, ok ? st.st_size : 0, 0, ok ? st.st_mode & 07777 : 0, 0 };
+                if (sidx[6] >= 0) { char tg[4096]; ssize_t k = ok && S_ISLNK(st.st_mode) ? readlink(path, tg, sizeof tg) : -1; v[6] = cli_bytes(tg, k > 0 ? (size_t)k : 0, 0); }
 #if defined(__APPLE__)
                 if (ok) v[4] = (i64)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000;
 #else
                 if (ok) v[4] = (i64)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
 #endif
-                for (int k = 0; k < 5; k++) if (sidx[k] >= 0) FLD(e, sidx[k]) = v[k]; ((i64 *)sts)[1 + i] = e; } }
+                for (int k = 0; k < 7; k++) if (sidx[k] >= 0) FLD(e, sidx[k]) = v[k]; ((i64 *)sts)[1 + i] = e; } }
         i64 ck = 0; if (O.pull >= 0) { i64 want = FLD(o, O.pull); if (want < 0) want = 0; if (want > (1 << 30)) want = 1 << 30; ck = arena_block(want, 1); i64 got = 0;
             while (got < want && !eof) { ssize_t r = read(0, (char *)ck + 8 + got, want - got); if (r < 0 && errno == EINTR) continue; if (r <= 0) { eof = 1; break; } got += r; }
             *(i64 *)ck = got; }
@@ -375,6 +385,7 @@ static int cli_main(Def *d, int argc, char **argv) {
             removed = I.removed >= 0 ? cli_copy(rmv, I.r->fty[I.removed]) : 0; made = I.made >= 0 ? cli_copy(mk, I.r->fty[I.made]) : 0;
             renamed = I.renamed >= 0 ? cli_copy(rnm, I.r->fty[I.renamed]) : 0; stats = I.stats >= 0 ? cli_copy(sts, I.r->fty[I.stats]) : 0;
             ran = I.ran >= 0 ? cli_copy(rn, I.r->fty[I.ran]) : 0; chunk = I.chunk >= 0 ? cli_copy(ck, T_BYTES) : 0; fetched = I.fetched >= 0 ? cli_copy(fe, I.r->fty[I.fetched]) : 0; done = I.done >= 0 ? cli_copy(wd, I.r->fty[I.done]) : 0;
+            chmodded = I.chmodded >= 0 ? cli_copy(chm, I.r->fty[I.chmodded]) : 0; linked = I.linked >= 0 ? cli_copy(lnk, I.r->fty[I.linked]) : 0;
             free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0; }
     }
 }
