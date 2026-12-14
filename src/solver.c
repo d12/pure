@@ -1071,7 +1071,10 @@ static const char *sv_check_sat_once(void) {
 static const char *sv_check_sat_go(void) {
     static int maxr = -1; if (maxr < 0) { const char *v = getenv("PURE_SOLVER_EXT_ROUNDS"); maxr = v ? atoi(v) : 2; }
     const char *r = "unknown";
-    sv_shift = sv_hidden = 0; for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; }
+    /* between the witnesses and instances at every read: instances at constant indices only (a key that is known not
+     * to start with a table's prefix differs from every key built from it there; 571 reads x 12 equalities was 5M AIG nodes) */
+    sv_shift = sv_hidden = 0; for (sv_xr = 0; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break;
+        if (sv_xr == 0 && !sv_late) { sv_xconst = 1; sv_xr = 1; r = sv_check_sat_once(); sv_xconst = 0; sv_xr = 0; if (strcmp(r, "unknown") || !sv_retry || !sv_ext_inc) break; } }
     /* still resting on an array equality: once more with instances at the shifted indices concatenations read at
      * (they help key comparisons and cost others, so they come last) */
     if (!strcmp(r, "unknown") && sv_retry && !sv_late && sv_ext_inc) { sv_shift = 1; for (sv_xr = 1; sv_xr <= maxr; sv_xr++) { r = sv_check_sat_once(); if (strcmp(r, "unknown") || !sv_retry) break; } sv_shift = 0; }
