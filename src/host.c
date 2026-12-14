@@ -24,7 +24,7 @@
 #include <netdb.h>
 struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e); static void out_blob(struct Conn *c, i64 r); static void fs_index(void);
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
-    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy, blob, state, version, stale; } InK;           /* field indices, -1 when the record lacks one */
 typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob; } OutK;
 /* a slice of a --files mapping (src/blob.c, never unmapped) to send after the first `at` bytes of out: no copy */
@@ -316,10 +316,12 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
         typedef i64 (*hfn)(i64, i64, i64); if (dn_read_version()) siglongjmp(hst_jmp, 1);
         DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
         hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
-        for (int t = 0; nd != v.root; t++) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); u64 s; int c = dn_commit(v.seq, &ws, &s);
+        Def *ent = dn_entry(code);
+        if (nd != v.root && dn_pipe && ent && dn_send_commit(v.seq, ent, x, v.root, nd)) { dbs_unpin(); dn_pend_new = 1; return rs; } /* answered later in the turn (dn_collect) */
+        for (int t = 0; nd != v.root; t++) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); u64 s; int c = dn_commit(v.seq, &ws, &s, ent, x);
             if (c < 0 || t == 1000) siglongjmp(hst_jmp, 1); /* the outcome is unknown, as with any database whose connection breaks during a commit */
             dbs_unpin(); if (c == 0 && t >= 1 && dn_lock(&s)) siglongjmp(hst_jmp, 1); /* conflicted twice: rerun holding the commit lock */
-            if (dn_wait(s)) siglongjmp(hst_jmp, 1); if (c) break; /* read your writes: the copy holds the commit before the answer leaves */
+            if (dn_wait(s)) siglongjmp(hst_jmp, 1); if (c) { if (dn_out) { rs = dn_out; FLD(rs, dbf) = dbs->root; } break; } /* read your writes: the copy holds the commit before the answer leaves; a rerun on the primary answers with its output */
             __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
             hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
             if (nd == v.root && t >= 1) dn_unlock(); }
@@ -401,7 +403,7 @@ static int frame(Conn *c) {
 }
 /* call the entry while bytes are buffered and it consumes some; a call that consumes nothing waits for `need` */
 static void process(Conn *c) {
-    while (!c->close && !c->flow && !c->sp && (c->bready || (c->nin && c->nin >= c->need))) { /* a parked flow holds the connection's later bytes until it answers, keeping replies in order */
+    while (!c->close && !c->flow && !c->sp && !c->dnwait && (c->bready || (c->nin && c->nin >= c->need))) { /* a parked flow holds the connection's later bytes until it answers, keeping replies in order */
         if (!c->bready) { hst_bref = 0; if (!frame(c)) return; } /* a spooled body that just completed: its head is still framed */
         hst_calls++; hst_bref = c->bready ? c->bref : 0;
         if (fl_on) { if (!fl_nfree) { fl_busy++; c->close = 1; return; } /* every slice holds a parked flow */
@@ -409,7 +411,8 @@ static void process(Conn *c) {
             i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = mk_input(c->in, c->mlen); hst_bref = 0; fl->ev = ev; fl_leave(fl); c->flow = fl; fl->insync = 1;
             fl_advance(fl); /* runs until it replies or parks on a call; a parked flow answers later, through conn_resume */
             if (c->flow) { c->flow->insync = 0; return; } continue; }
-        hst_plain(); i64 rs = guarded(mk_input(c->in, c->mlen)); hst_bref = 0;
+        hst_plain(); dn_pipe = dn_paddr && dn_np < DN_NP && hst_cur == c; dn_pend_new = 0; i64 rs = guarded(mk_input(c->in, c->mlen)); hst_bref = 0; dn_pipe = 0;
+        if (rs && dn_pend_new) { DnP *q = &dn_pq[dn_np++]; q->c = c; q->enc.n = 0; dn_enc(&q->enc, rs, hst_h->rty, 0); c->dnwait = 1; return; } /* its commit is in flight: the connection waits */
         if (!rs) { trapped(c, 0); continue; }
         if (!apply_out(c, rs, &hst_o, c->mlen)) return;
     }
@@ -522,6 +525,26 @@ static void conn_free(int ep, Conn *c) { rl_park_del(c); if (c->flow) c->flow->c
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static int cready; static int srv_ep; /* grows: a push can make every connection ready at once */
+/* the answers to a turn's pipelined commits, in order: our own result stands (DONE), or the primary's rerun of it
+ * (DONE with its output), or it reruns here the blocking way (CONFLICT: the primary could not run it).  Then the copy
+ * catches up once, the answers are applied in order, and each connection goes on with its next message */
+static void ready_add(Conn *c, int dead);
+static void dn_collect(void) {
+    int n = dn_np; dn_np = 0; u64 mx = 0; DnHdr h; static u64 seqs[DN_NP]; static int kind[DN_NP]; static Buf outs[DN_NP], encs[DN_NP]; static Conn *cs[DN_NP];
+    for (int i = 0; i < n; i++) { cs[i] = dn_pq[i].c; Buf t = encs[i]; encs[i] = dn_pq[i].enc; dn_pq[i].enc = t; } /* run_conn below queues the next turn's commits */
+    for (int i = 0; i < n; i++) { kind[i] = -1;
+        if (dn_fd < 0 || dn_recv(dn_fd, &h, &dn_rb)) { if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; fprintf(stderr, "pure db: lost the primary %s\n", dn_paddr); } continue; }
+        if (h.type == DN_DONE) { seqs[i] = h.a; kind[i] = h.b & 1; if (h.a > mx) mx = h.a; if (kind[i]) { outs[i].n = 0; bput(&outs[i], dn_rb.p, dn_rb.n); } }
+        else if (h.type == DN_CONFLICT) kind[i] = 2;
+        else { close(dn_fd); dn_fd = -1; } }
+    int waited = !mx || !dn_wait(mx);
+    for (int i = 0; i < n; i++) { Conn *c = cs[i]; c->dnwait = 0; hst_cur = c; hst_plain(); i64 rs = 0;
+        if (kind[i] == 2) rs = guarded(mk_input(c->in, c->mlen)); /* dn_pipe is 0: the blocking path, which reruns or locks */
+        else if (kind[i] >= 0 && waited) { const u8 *p = (u8 *)(kind[i] ? outs[i].p : encs[i].p), *e = p + (kind[i] ? outs[i].n : encs[i].n);
+            if (dn_dec(&p, e, hst_h->rty, &rs, 0)) rs = 0; else FLD(rs, hst_o.db) = dbs->root; }
+        if (!rs) trapped(c, 0); else apply_out(c, rs, &hst_o, c->mlen);
+        hst_cur = 0; run_conn(c); ready_add(c, 0); }
+}
 static void ready_add(Conn *c, int dead) { if (c->rdy) { for (int i = nready - 1; i >= 0; i--) if (ready[i] == c) { rdead[i] |= dead; return; } }
     if (nready == cready) { cready = cready ? cready * 2 : 1024; ready = realloc(ready, cready * sizeof *ready); rdead = realloc(rdead, cready * sizeof *rdead); if (!ready || !rdead) die("oom"); }
     c->rdy = 1; ready[nready] = c; rdead[nready++] = dead; }
@@ -569,6 +592,7 @@ static void serve_loop(int ls) {
             if (dead) ev_del(ep, c->fd); /* no more readiness reports while its answer may wait for a sync */
             ready_add(c, dead);
         }
+        while (dn_np) dn_collect(); /* pipelined commits: every answer of the turn before anything else uses the connection to the primary */
         if (fl_on || tk_h) fl_timeouts();
         blob_sweep();
         if (tk_on()) tk_run();
@@ -632,6 +656,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     double tc; compile_all(0, &tc); pack_flush();
     /* PURE_PERFMAP=1: compile_def has named every function in /tmp/perf-PID.map (src/runtime.c) */
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
+    if (dn_paddr) { dn_entry_add(hst_h); dn_entry_add(tk_h); dn_entry_add(hst_p); }
     if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
     else if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_dbon) db_serve_logged();

@@ -86,6 +86,54 @@ static DbRec *dn_find(u64 s) {
     return NULL;
 }
 static H dn_rec_hash(DbRec *r) { return hbytes((u8 *)(r + 1), r->len - r->pad); }
+/* ---- transactions the primary can run itself.  `pure db serve --app FILES` loads the application's code; when its
+ * fingerprint (the files' version, the --config files' bytes, the --key material) equals a worker's, the worker's
+ * commits carry the entry's name and its input record, and a commit that conflicts is rerun on the primary under its
+ * lock, as the single-node server reruns, instead of going back to the worker: a hot key (a counter, a table's id
+ * sequence) then costs one round trip and joins the group commit.  The answer carries the rerun's output record,
+ * which is what the worker would compute on the version the primary ran it on, because the entry is a pure function
+ * of (db, input, config) and both sides run the same code with the same config and keys. */
+static H rl_live; /* src/reload.c: the live app version */
+static H dn_fp; static int dn_fp_ok, dn_app; static H dn_fp_srv; /* ours; whether the server's (from the handshake) is ours */
+static H dn_fingerprint(H files) {
+    Buf b = { 0 }; bput(&b, &files, sizeof files);
+    for (int i = 0; i < cf_n; i++) { size_t n; char *t = read_file(cf_files[i], &n); H h = hbytes(t, n); free(t); bput(&b, &h, sizeof h); }
+    for (int i = 0; i < mac_nkeys; i++) { bput(&b, mac_keys[i].name, strlen(mac_keys[i].name) + 1); bput(&b, &mac_keys[i].n, sizeof mac_keys[i].n); bput(&b, mac_keys[i].key, mac_keys[i].n); }
+    H h = hbytes(b.p, b.n); free(b.p); return h;
+}
+/* a value of type t as words: int and float as one, bytes as [len][bytes] padded to 8, an array as [n] and its
+ * elements, a record as its fields, a sum as [tag] and its variant's fields, a db as 0 */
+static int dn_enc(Buf *b, i64 v, int t, int depth) {
+    if (depth > 64) return -1; int k = tkind[t]; i64 z = 0;
+    if (k == 0) { bput(b, &v, 8); return 0; } if (k == 4) { bput(b, &z, 8); return 0; }
+    if (k == 1) { bput(b, (void *)v, 8 + *(i64 *)v); dn_pad(b); return 0; }
+    i64 *w = (i64 *)v;
+    if (k == 2) { bput(b, w, 8); for (i64 i = 0; i < w[0]; i++) if (dn_enc(b, w[1 + i], telem[t], depth + 1)) return -1; return 0; }
+    Def *r = defs[telem[t]];
+    if (r->nv) { i64 tag = w[1]; bput(b, &tag, 8); for (int i = 0; i < r->vnf[tag]; i++) if (dn_enc(b, w[2 + i], r->vfty[tag][i], depth + 1)) return -1; return 0; }
+    for (int i = 0; i < r->nf; i++) if (dn_enc(b, w[1 + i], r->fty[i], depth + 1)) return -1;
+    return 0;
+}
+static int dn_dec(const u8 **p, const u8 *e, int t, i64 *out, int depth) { /* into the arena; -1 if malformed */
+    if (depth > 64 || e - *p < 8) return -1; int k = tkind[t]; i64 x = *(i64 *)*p;
+    if (k == 0 || k == 4) { *out = k ? 0 : x; *p += 8; return 0; }
+    if (k == 1) { if (x < 0 || (u64)x > (u64)(e - *p) - 8) return -1; i64 *q = db_alloc(8 + ((x + 7) & ~7)); memcpy(q, *p, 8 + ((x + 7) & ~7)); *p += 8 + ((x + 7) & ~7); *out = (i64)q; return 0; }
+    *p += 8;
+    if (k == 2) { if (x < 0 || (u64)x > (u64)(e - *p) / 8 + 1) return -1; i64 *q = db_alloc(8 + 8 * x); q[0] = x; for (i64 i = 0; i < x; i++) if (dn_dec(p, e, telem[t], &q[1 + i], depth + 1)) return -1; *out = (i64)q; return 0; }
+    Def *r = defs[telem[t]];
+    if (r->nv) { if (x < 0 || x >= r->nv) return -1; i64 *q = db_alloc(16 + 8 * r->vnf[x]); q[0] = 1 + r->vnf[x]; q[1] = x;
+        for (int i = 0; i < r->vnf[x]; i++) if (dn_dec(p, e, r->vfty[x][i], &q[2 + i], depth + 1)) return -1; *out = (i64)q; return 0; }
+    *p -= 8; i64 *q = db_alloc(8 + 8 * r->nf); q[0] = r->nf; for (int i = 0; i < r->nf; i++) if (dn_dec(p, e, r->fty[i], &q[1 + i], depth + 1)) return -1;
+    *out = (i64)q; return 0;
+}
+/* an entry the primary can rerun: (def E ((d db) (x I) [config]) O ...) with O a record holding one db field */
+static int dn_dbfield(Def *d) {
+    if (!d || d->kind != D_FN || d->np < 2 || d->np > 3 || d->pty[0] != T_DB || tkind[d->rty] != 3) return -1; Def *r = defs[telem[d->rty]]; if (r->nv) return -1;
+    int f = -1; for (int i = 0; i < r->nf; i++) if (r->fty[i] == T_DB) { if (f >= 0) return -1; f = i; } return f;
+}
+static Def *dn_ents[8]; static int dn_nents;
+static void dn_entry_add(Def *d) { if (d && dn_nents < 8 && dn_dbfield(d) >= 0) dn_ents[dn_nents++] = d; }
+static Def *dn_entry(void *code) { for (int i = 0; i < dn_nents; i++) if (dn_ents[i]->code[0] == code) return dn_ents[i]; return NULL; }
 /* ---- the client side: one blocking connection, the handshake */
 static int dn_dial(const char *addr, char *err, size_t en) {
     char host[256]; const char *c = strrchr(addr, ':'); if (!c || c == addr || c - addr >= 255) { snprintf(err, en, "%s: expected HOST:PORT", addr); return -1; }
@@ -100,6 +148,7 @@ static int dn_dial(const char *addr, char *err, size_t en) {
     hmac256(dn_key, dn_keyn, b.p, 32, mac);
     if (dn_send(fd, DN_AUTH, DN_VER, 0, mac, 32) || dn_recv(fd, &h, &b)) { snprintf(err, en, "%s: connection lost in the handshake", addr); goto bad; }
     if (h.type != DN_OK) { snprintf(err, en, "%s: %.*s", addr, h.type == DN_ERR ? (int)strnlen(b.p, b.n) : 7, h.type == DN_ERR ? b.p : "refused"); goto bad; }
+    if (b.n == 16) memcpy(&dn_fp_srv, b.p, 16); else dn_fp_srv = (H){ 0, 0 };
     free(b.p); return fd;
 bad: free(b.p); close(fd); return -1;
 }
@@ -188,18 +237,39 @@ static int dn_wait(u64 s) { /* until the local copy holds commit s: the follower
 }
 /* the read log and the write set as a COMMIT payload: [n] n x ([lo][hi], a bound being a key block or -1 for none), then ops */
 static void dn_bound(Buf *b, i64 k) { if (!k) { i64 t = -1; bput(b, &t, 8); return; } bput(b, (void *)k, 8 + *(i64 *)k); dn_pad(b); }
-static void dn_body(Buf *b, DbWs *w) {
-    b->n = 0; u64 n = db_wlog_full ? 0 : (u64)db_wlog_n; bput(b, &n, 8);
+static int dn_body(Buf *b, DbWs *w, Def *ent, i64 x) { /* 2 when the commit carries what the primary needs to rerun it */
+    b->n = 0; int rr = 0;
+    if (ent && dn_fp_ok) { u64 z = 0; bput(b, &z, 8); bput(b, &dn_fp, 16); const char *nm = sym_name[ent->sym]; i64 l = (i64)strlen(nm); bput(b, &l, 8); bput(b, nm, l); dn_pad(b);
+        if (!dn_enc(b, x, ent->pty[1], 0)) { *(u64 *)b->p = b->n - 8; rr = 2; } else b->n = 0; }
+    if (!rr) { u64 z = 0; bput(b, &z, 8); }
+    u64 n = db_wlog_full ? 0 : (u64)db_wlog_n; bput(b, &n, 8);
     for (u64 i = 0; i < n; i++) { dn_bound(b, db_wlog[2 * i]); dn_bound(b, db_wlog[2 * i + 1]); }
     for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
+    return rr;
 }
 /* the commit of a handler that wrote: DONE n (then the copy holds n), CONFLICT n (rerun once it holds n), or -1 */
-static int dn_commit(u64 snap, DbWs *w, u64 *seq) {
-    dn_body(&dn_cb, w); DnHdr h; if (dn_rpc(DN_COMMIT, snap, db_wlog_full, dn_cb.p, (u32)dn_cb.n, &h)) return -1;
-    if (h.type != DN_DONE && h.type != DN_CONFLICT) return -1; *seq = h.a; return h.type == DN_DONE;
+static i64 dn_out; /* the output record of a rerun on the primary, decoded into the arena, or 0 */
+static int dn_commit(u64 snap, DbWs *w, u64 *seq, Def *ent, i64 x) {
+    if (dn_fd < 0 || ent) { DnHdr h0; if (dn_fd < 0 && dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return -1; } /* dialled: the handshake says whether the primary can rerun */
+    if (ent && !dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = ent && heq(dn_fp, dn_fp_srv);
+    int rr = dn_body(&dn_cb, w, ent, x); DnHdr h; dn_out = 0; if (dn_rpc(DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n, &h)) return -1;
+    if (h.type != DN_DONE && h.type != DN_CONFLICT) return -1; *seq = h.a;
+    if (h.type == DN_DONE && (h.b & 1)) { const u8 *p = (u8 *)dn_rb.p; if (dn_dec(&p, p + dn_rb.n, ent->rty, &dn_out, 0)) return -1; }
+    return h.type == DN_DONE;
 }
 static int dn_lock(u64 *seq) { DnHdr h; if (dn_rpc(DN_LOCK, 0, 0, 0, 0, &h) || h.type != DN_LOCKED) return -1; *seq = h.a; return 0; }
 static void dn_unlock(void) { DnHdr h; dn_rpc(DN_UNLOCK, 0, 0, 0, 0, &h); }
+/* pipelined: send the commit and return; dn_collect reads the answer at the end of the turn.  Only when the primary
+ * can rerun it (so the answer never needs this worker to rerun mid-turn); 0 means use the blocking path */
+#define DN_NP 256
+typedef struct { struct Conn *c; Buf enc; } DnP; static DnP dn_pq[DN_NP]; static int dn_np, dn_pipe, dn_pend_new;
+static int dn_send_commit(u64 snap, Def *ent, i64 x, i64 a, i64 b) {
+    if (dn_fd < 0) { DnHdr h0; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return 0; }
+    if (!dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = heq(dn_fp, dn_fp_srv); if (!dn_fp_ok) return 0;
+    static DbWs w; dbs_ws_keys(&w, a, b); int rr = dn_body(&dn_cb, &w, ent, x); if (!rr) return 0;
+    if (dn_send(dn_fd, DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n)) { close(dn_fd); dn_fd = -1; return 0; } /* nothing was sent whole: the blocking path dials again */
+    return 1;
+}
 static int dn_read_version(void) { /* once per loop turn: every commit acknowledged before the turn's requests arrived */
     if (!dn_linear || dn_rv_round == hst_round) return 0; DnHdr h; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h) || h.type != DN_SEQ || dn_wait(h.a)) return -1;
     dn_rv_round = hst_round; return 0;
@@ -218,7 +288,7 @@ static void dn_open(const char *dir) {
 static void dn_tables(void) {
     for (int t = 0; t < 100; t++) { arena_reset(); DbSnap v = dbs_cur(); i64 nd = 0; int r = tables_sync(v.root, 0, 1, &nd);
         if (r < 0) die("serve: the database does not match the program's tables (docs/tables.md)"); if (r == 0 || nd == v.root) return;
-        static DbWs w; dbs_ws(&w, v.root, nd); db_wlog_full = 1; u64 s; int c = dn_commit(v.seq, &w, &s); db_wlog_full = 0;
+        static DbWs w; dbs_ws(&w, v.root, nd); db_wlog_full = 1; u64 s; int c = dn_commit(v.seq, &w, &s, 0, 0); db_wlog_full = 0;
         if (c < 0 || dn_wait(s)) die("serve: cannot write the tables' layout through the primary"); if (c) return; }
     die("serve: the tables' layout kept conflicting");
 }
@@ -244,9 +314,25 @@ static int dn_meets(u64 from, u64 to) {
         while (q < e) { i64 k, v; q = dn_op(q, &k, &v); if (db_wlog_meets(k)) return 1; } }
     return 0;
 }
+static sigjmp_buf dn_jmp; static volatile sig_atomic_t dn_in_run; static u64 dn_nrerun;
+static void dn_trap_sig(int sig) { if (dn_in_run) siglongjmp(dn_jmp, sig); _exit(3); }
+/* under the commit lock, on the current version: the entry run on the worker's input; 0 if it cannot be (then CONFLICT) */
+static int dn_rerun(DnC *c, const u8 *p, const u8 *e, DbSnap cur) {
+    arena_reset(); if (e - p < 24 || !heq(*(H *)p, dn_fp)) return 0; p += 16; i64 l = *(i64 *)p; /* the same code, config and keys */ if (l <= 0 || l > 200 || (u64)l > (u64)(e - p) - 8) return 0;
+    int sym = intern((const char *)p + 8, l); p += (8 + l + 7) & ~7UL; Def *d = defs[sym]; int f = dn_dbfield(d); if (f < 0) return 0;
+    i64 x; if (dn_dec(&p, e, d->pty[1], &x, 0) || p != e) return 0;
+    if (d->np == 3) { if (!is_cfg(d->pty[2])) return 0; if (!hst_cfr) cf_bind(d->pty[2], sym_name[d->sym]); else if (hst_cfr != defs[telem[d->pty[2]]]) return 0; }
+    if (sigsetjmp(dn_jmp, 0)) { dn_in_run = 0; arena_reset(); return 0; } /* a trap: the worker reruns it, and traps there too */
+    dn_in_run = 1; i64 rs = ((i64(*)(i64, i64, i64))d->code[0])(cur.root, x, hst_cfg); dn_in_run = 0; i64 nd = FLD(rs, f);
+    static DbWs w; dbs_ws(&w, cur.root, nd); u64 s = dbs_commit_ws(cur.root, nd, &w); if (s) { dn_note(s); dn_ncommit++; }
+    static Buf ob; ob.n = 0; if (dn_enc(&ob, rs, d->rty, 0)) return 0; /* cannot fail after the commit: the types are the program's */
+    u64 at = s ? s : cur.seq; dn_nrerun++; dn_answer(c, DN_DONE, at, 1, ob.p, (u32)ob.n); if (at > c->need) c->need = at; arena_reset(); return 1;
+}
 static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
     if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; }
     const u8 *q = p, *e = p + h->len; u64 snap = h->a; if (e - q < 8) { dn_err(c, "malformed commit"); return; }
+    u64 rl = *(u64 *)q; q += 8; if (rl > (u64)(e - q)) { dn_err(c, "malformed commit"); return; } const u8 *rq = q, *re = q + rl; q = re;
+    if (e - q < 8) { dn_err(c, "malformed commit"); return; }
     u64 nr = *(u64 *)q; q += 8; db_wlog_n = 0; db_wlog_full = (h->b & 1) || nr > DB_WLOG;
     for (u64 i = 0; i < nr; i++) { i64 lo, hi; if (dn_bnd(&q, e, &lo) || dn_bnd(&q, e, &hi)) { dn_err(c, "malformed commit"); return; }
         if (!db_wlog_full) { db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; } }
@@ -254,7 +340,9 @@ static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
     dbs_lock(); DbSnap cur = dbs_cur();
     if (snap > cur.seq) { dbs_unlock(); dn_err(c, "a commit from a version this database never had"); return; }
     /* serializable: no commit since the snapshot wrote what the handler read or wrote, so it would compute the same here */
-    if (snap != cur.seq && (db_wlog_full || cur.seq - snap > DN_RING || dn_meets(snap, cur.seq))) { dbs_unlock(); dn_nconflict++; dn_answer(c, DN_CONFLICT, cur.seq, 0, 0, 0); return; }
+    if (snap != cur.seq && (db_wlog_full || cur.seq - snap > DN_RING || dn_meets(snap, cur.seq))) {
+        if ((h->b & 2) && dn_app && dn_rerun(c, rq, re, cur)) { dbs_unlock(); return; }
+        dbs_unlock(); dn_nconflict++; dn_answer(c, DN_CONFLICT, cur.seq, 0, 0, 0); return; }
     if (snap != cur.seq) dbs->rebases++;
     static DbWs w; arena_reset(); i64 x = dn_apply_ops(cur.root, q, e, &w); u64 s = dbs_commit_ws(cur.root, x, &w); if (s) { dn_note(s); dn_ncommit++; }
     dbs_unlock(); arena_reset(); u64 at = s ? s : cur.seq; dn_answer(c, DN_DONE, at, 0, 0, 0); if (at > c->need) c->need = at;
@@ -282,7 +370,7 @@ static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
     if (!c->auth) { u8 m[32]; hmac256(dn_key, dn_keyn, c->chal, 32, m);
         if (h->type != DN_AUTH || h->len != 32 || h->a != DN_VER) { dn_err(c, "handshake: another protocol or version"); return; }
         if (dn_haskey && !dn_eq(m, p, 32)) { dn_err(c, "authentication failed (--key)"); return; }
-        c->auth = 1; dn_answer(c, DN_OK, dbs->seq, 0, 0, 0); return; }
+        c->auth = 1; dn_answer(c, DN_OK, dbs->seq, 0, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; }
     switch (h->type) {
     case DN_COMMIT: dn_commit_srv(c, h, p); dn_release(c); return;
     case DN_LOCK: if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; } if (!dn_holder) dn_grant(c); else c->wlock = 1; return;
@@ -326,13 +414,18 @@ static void dn_upstream(void) { /* (re)connect a replica to what it follows */
         if (fd >= 0) { os_nonblock(fd); dn_upc = dn_add(fd); dn_upc->up = dn_upc->auth = 1; if (i) fprintf(stderr, "pure db: following %s again from commit %llu\n", dn_faddr, (unsigned long long)dbs->seq); return; }
         if (!i) fprintf(stderr, "pure db: %s; retrying\n", err); usleep(200000); }
 }
-static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
+static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
 static int dbnet_main(int argc, char **argv) {
     if (argc < 3) dn_usage(); int rep = !strcmp(argv[2], "replica"); if (!rep && strcmp(argv[2], "serve")) dn_usage();
-    const char *dir = 0, *bind_a = 0; int port = 5433;
-    for (int i = 3; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+    const char *dir = 0, *bind_a = 0; int port = 5433; char *app[64]; int napp = 0;
+    { int k = 3; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--app")) { while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) && napp < 64) app[napp++] = argv[++i]; } else argv[k++] = argv[i]; } argc = k; }
+    for (int i = 3; i + 1 < argc; i += 2) { if (!strcmp(argv[i], "--config")) { if (cf_n == 16) die("at most 16 --config files"); cf_files[cf_n++] = argv[i + 1]; continue; }
+        if (!strcmp(argv[i], "--app-key")) { mac_add_key(argv[i + 1]); continue; } if (!strcmp(argv[i], "--db")) dir = argv[i + 1]; else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--bind")) bind_a = argv[i + 1]; else if (!strcmp(argv[i], "--key")) dn_load_key(argv[i + 1]); else if (!strcmp(argv[i], "--follow")) dn_faddr = argv[i + 1]; else dn_usage(); }
-    if (!dir || (rep && !dn_faddr)) dn_usage(); dn_rep = rep;
+    if (!dir || (rep && !dn_faddr) || (rep && napp)) dn_usage(); dn_rep = rep;
+    if (napp) { load_files(app, napp); double tc; compile_all(0, &tc); pack_flush(); mac_serving = 1; dn_app = 1; dn_fp = dn_fingerprint(files_version(ld_fh, ld_n));
+        struct sigaction sa = { 0 }; sa.sa_handler = dn_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
+        fprintf(stderr, "pure db: runs conflicting transactions of %d files itself (%d defs compiled in %.1f ms)\n", napp, nall, tc * 1e3); }
     if (!bind_a) bind_a = dn_haskey ? "0.0.0.0" : "127.0.0.1";
     struct in_addr ba; if (inet_pton(AF_INET, bind_a, &ba) != 1) die("db: --bind %s: an IPv4 address", bind_a);
     if (!dn_haskey && (ntohl(ba.s_addr) >> 24) != 127) die("db: listening beyond loopback needs --key FILE (a shared secret every client presents)");
@@ -346,7 +439,7 @@ static int dbnet_main(int argc, char **argv) {
     if (rep) dn_upstream();
     fprintf(stderr, "pure db: %s %s on %s:%d at commit %llu%s\n", rep ? "replica of" : "primary", rep ? dn_faddr : dir, bind_a, port, (unsigned long long)dbs->seq, dn_haskey ? ", clients authenticate with --key" : "");
     OsEvent evs[256];
-    for (;;) { if (dn_stop) { dbs_shutdown(); fprintf(stderr, "pure db: stopped at commit %llu (%llu commits, %llu conflicts)\n", (unsigned long long)dbs->seq, (unsigned long long)dn_ncommit, (unsigned long long)dn_nconflict); return 0; }
+    for (;;) { if (dn_stop) { dbs_shutdown(); fprintf(stderr, "pure db: stopped at commit %llu (%llu commits, %llu conflicts, %llu rerun here)\n", (unsigned long long)dbs->seq, (unsigned long long)dn_ncommit, (unsigned long long)dn_nconflict, (unsigned long long)dn_nrerun); return 0; }
         int k = ev_wait_ms(dn_ep, evs, 256, dn_holder ? 10 : -1); if (k < 0) { if (errno == EINTR) continue; die("db: waiting for events"); }
         for (int i = 0; i < k; i++) { DnC *c = ev_ptr(&evs[i]);
             if (!c) { for (;;) { int fd = os_accept(dn_ls); if (fd < 0) break; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); os_nosigpipe(fd);

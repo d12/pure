@@ -1,6 +1,6 @@
 # The database over the network: a primary, replicas and application servers
 
-Status: stage 1 is built (`src/dbnet.c`): `pure db serve` runs a database as a network server (the primary), `pure db replica` keeps a copy of it, and `pure serve ... --primary HOST:PORT` runs an application on its own local copy, committing through the primary. Connections are authenticated with a shared key; every worker keeps one connection to the primary. Measurements and what is not built yet are at the end.
+Status: built (`src/dbnet.c`). Stage 1: `pure db serve` runs a database as a network server (the primary), `pure db replica` keeps a copy of it, and `pure serve ... --primary HOST:PORT` runs an application on its own local copy, committing through the primary; connections are authenticated with a shared key, and every worker keeps one connection to the primary. Stage 2: the primary can run conflicting transactions itself (`--app`), and workers pipeline the commits of a loop turn. Measurements and what is not built yet are at the end.
 
 Until now the database lived inside the application process: `pure serve --db DIR` workers share one durable B+tree in memory and on disk (`docs/db.md`). That keeps every guarantee but ties the application to one machine. Nat (2026-12-14) asked for a database server that works over a network, with connections, connection pooling and read replicas, in a way that keeps the project's goals. This document is the design and the state of the build.
 
@@ -39,7 +39,19 @@ The single-node server already logs, for each production handler, the key interv
 
 This is serializable: every committed transaction read exactly the state it would have read in the serial order the primary's log defines. It is the scheme FoundationDB uses (read versions, read conflict ranges checked by resolvers), with the read set coming for free from the language: no handler declares anything.
 
-**Hot keys.** When every transaction writes one key (a counter, a table's id sequence), the copy with the most replication delay always loses: its snapshot is a little older, so its commit always conflicts. With one application server behind a replica and two on the primary, that server ran 73 commits/s while the others ran 2,400 and 3,000. So a worker whose commit conflicts twice asks for the commit lock (`LOCK`): the primary grants it when no other connection holds it, answering with its current commit `n`, and holds every other connection's commits until the holder commits, unlocks, disconnects or goes quiet for 100 ms. The holder reruns on its copy at `n`, which nothing can overtake, so its commit validates at once. The same run gave 2,400, 1,500 and 1,100 commits/s. This bounds unfairness; it does not make a hot key fast (see Measurements and Not yet).
+**Hot keys.** When every transaction writes one key (a counter, a table's id sequence), the copy with the most replication delay always loses: its snapshot is a little older, so its commit always conflicts. With one application server behind a replica and two on the primary, that server ran 73 commits/s while the others ran 2,400 and 3,000. So a worker whose commit conflicts twice asks for the commit lock (`LOCK`): the primary grants it when no other connection holds it, answering with its current commit `n`, and holds every other connection's commits until the holder commits, unlocks, disconnects or goes quiet for 100 ms. The holder reruns on its copy at `n`, which nothing can overtake, so its commit validates at once. The same run gave 2,400, 1,500 and 1,100 commits/s. This bounds unfairness; it does not make a hot key fast. The next two sections do.
+
+### Hot keys: the primary reruns the transaction
+
+The single-node server makes a hot key cheap by rerunning a raced handler under its commit lock, in shared memory, where many reruns join one group commit. Every typed table has such a key (its id sequence, `T.seq-key`, which each insert bumps), so this is the common case for inserts, not a corner.
+
+`pure db serve --db DIR --app FILES... [--config FILE]... [--app-key NAME=FILE]...` loads the application's own code. Both sides compute a fingerprint: the BLAKE3 of the files' version (the hash `pure version FILES` prints, so the same files in the same order), of the `--config` files' bytes, and of the key material (`--key NAME=FILE` on the application server, `--app-key` on the primary). The primary sends its fingerprint in the handshake. When it equals the worker's, the worker's commits also carry the fingerprint, the entry's name and its input record (a word encoding of the typed value: ints as words, bytes length-prefixed, arrays, records and sums field by field). A commit whose read log conflicts is then not sent back: the primary runs the entry on its current version under its lock, commits the result (it joins the turn's group commit), and answers `DONE` with the rerun's output record. That output is exactly what the worker would have computed on the version the primary ran it on, because the entry is a pure function of `(db, input, config)` and both sides run the same code with the same configuration and keys; the input record already carries the request's clock and entropy. A trap on the primary (a missing key, an exhausted arena) answers `CONFLICT`, and the worker reruns as before. Without `--app`, or after a deploy that changed the code on one side only, fingerprints differ and commits fall back to stage 1's path.
+
+What the primary runs is limited to entries of the shape `(def E ((d db) (x I) [config]) O ...)` whose output record `O` holds one `db` field: request handlers (measured below), and `--tick` steps and `--push` entries of that shape (wired the same way, not exercised yet). Flow entries (sums) keep the stage 1 path.
+
+### Pipelined commits
+
+A worker no longer waits for each commit before running the next message. When the primary can rerun its transactions (the fingerprints match), a handler that wrote sends its commit and the worker goes on with the next ready connection; the connection that wrote waits (its later pipelined messages stay unread, so they see their own writes). After the turn's events, the worker reads every answer in order, waits once for its copy to reach the highest commit, and applies each answer: its own encoded result if the commit stood, the primary's output if the primary reran it, or a blocking rerun if the answer was `CONFLICT`. Then each connection goes on with its next message. One worker thus keeps as many commits in flight as it has connections with a ready request, and they share one round trip and one `fdatasync`.
 
 ### Durability and what a client can see
 
@@ -73,7 +85,7 @@ The server opens every connection with 32 random bytes; the client answers with 
 ## Commands
 
 ```
-pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE]
+pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...]
 pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]
 pure serve FILES ENTRY --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--stale-reads] [--workers N] ...
 ```
@@ -91,8 +103,8 @@ Frames are a 24-byte header `[len u32][type u8][3 pad][a u64][b u64]` and `len` 
 | `CHAL` | server | version | 32 random bytes |
 | `AUTH` | client | version | HMAC-SHA256(key, challenge) |
 | `OK` / `ERR` | server | commit | `ERR`: a message |
-| `COMMIT` | worker | snapshot, 1 if the read log overflowed | read log as `n` then `n` x (lo, hi) bounds (a key, or -1 for open), then ops |
-| `DONE` / `CONFLICT` | primary | the commit, or the commit to rerun on | |
+| `COMMIT` | worker | snapshot; bit 0: the read log overflowed, bit 1: rerunnable | `[len]` and, if rerunnable, the fingerprint, the entry's name and the encoded input record; then the read log as `n` and `n` x (lo, hi) bounds (a key, or -1 for open); then ops |
+| `DONE` / `CONFLICT` | primary | the commit, or the commit to rerun on; `DONE` b = 1: the primary reran it | `DONE` b = 1: the encoded output record |
 | `LOCK` / `LOCKED` / `UNLOCK` | worker / primary | `LOCKED`: the commit to rerun on | |
 | `SEQ` | worker, both | the durable commit (a replica: its own) | |
 | `SUB` | copy | from commit | hash of the copy's last TXN payload |
@@ -109,11 +121,16 @@ Sandbox Xeon, 4 vCPUs shared by everything (primary, application server, its fol
 | read, 1 connection, 1 worker | 22,900/s (p50 40 µs) | 12,200/s (p50 75 µs) | 22,600/s (p50 41 µs) |
 | write, 1 connection, 1 worker | 6,400/s (p50 108 µs) | 3,500/s (p50 247 µs) | 5,000/s (p50 177 µs) |
 | read, 16 connections, 4 workers | 213,000/s | 73,000/s | 239,000/s |
-| write, 16 connections, 4 workers (one hot key) | 29,600/s | 5,500/s | |
+| write, 16 connections, 4 workers (one hot key), stage 1 | 29,600/s | 5,500/s | |
+| the same, primary with `--app` (reruns there), no pipelining | | 8,400/s | |
+| the same, `--app` and 16 workers | | 14,400/s | |
+| the same, `--app` and pipelining, 1 worker | | 15,600/s (p50 920 µs) | |
+| the same, `--app` and pipelining, 4 workers | 26,900/s | 14,800/s | |
+| two application servers of 4 workers, 16 connections each, one hot key | | 18,600/s together (9,500 + 9,100) | |
 
 - **Reads from a copy cost what local reads cost**; the price of linearizable reads is the one `SEQ` round trip per loop turn, which at 16 connections on 4 shared cores is most of the work.
 - **A write costs about 70 µs more than in-process** at one connection (stale reads, 177 against 108 µs): the round trip to the primary, then the record's trip back through the follower to the copy before the answer leaves. Workers wait on a futex the follower wakes (a 10 µs sleep loop cost 30 to 50 µs more).
-- **A hot key serializes writes across the network.** Each commit of the counter must be on a copy before the next can be computed, so throughput is one over (round trip + `fdatasync` + replication), about 5,500/s here, against 29,600/s in-process where the rerun happens under a shared-memory lock. Writes to different keys pass validation without a rerun; they are bounded instead by each worker waiting for its own commit (not measured separately yet). Stage 2 is about both.
+- **A hot key serialized writes across the network in stage 1.** Each commit of the counter had to be on a copy before the next could be computed, so throughput was one over (round trip + `fdatasync` + replication), about 5,500/s here, against 29,600/s in-process where the rerun happens under a shared-memory lock. With the primary rerunning conflicts (0 of 100,274 commits went back to a worker in the two-server run; 93,503 were rerun on the primary) and commits pipelined, one hot key reaches about half the in-process rate on these 4 shared cores, where the primary, two application servers with their followers and the load generator compete; on separate machines the primary's share is its own.
 
 Correctness runs (all on the sandbox): three application servers, one behind a replica, 8 connections of hot-counter writes each for 3 s: every server then reports the same count, equal to the number of acknowledged writes (14,883). An application server stopped, written past, and restarted resumes from its own commit; one stopped while the primary compacted (records gone) is told `BEHIND`, moves its file aside and copies afresh; a primary restart costs no request (each worker dials again before sending). A wrong `--key` is refused; `--bind 0.0.0.0` without a key is refused.
 
@@ -121,8 +138,8 @@ Correctness runs (all on the sandbox): three application servers, one behind a r
 
 In order of value:
 
-1. **Pipelined commits.** A worker waits for each commit before running the next request, so writes per worker are bounded by one commit's latency. Sending every commit of a loop turn before waiting for any, and holding each answer as the single-node host holds answers for its group commit, would let one worker keep many commits in flight.
-2. **Hot keys rerun on the primary.** The primary could load the application's code (the app version, `pure version FILES`, must match) and rerun a conflicting transaction itself under its lock, as the single-node server does, with no extra round trip; the worker would recompute its response on its copy at the version the primary ran it on, which purity makes identical. The id sequence of every typed table is such a key, so this matters for inserts.
+1. **Code on the primary follows deploys.** The primary loads `--app` files at start; after a deploy, commits fall back to stage 1 (correct, slower on hot keys) until the primary restarts with the new files. Shipping the program to the primary by content hash (definitions are already content-addressed) would remove the restart.
+2. **Pipelining without `--app`**, which needs a worker to rerun a conflicting message mid-turn and splice its answer.
 3. **TLS** between copies and the primary, server side on AWS-LC behind the foreign boundary (`docs/foreign.md`).
 4. **Failover**: synchronous replicas (`--sync-replicas N`: answer a commit once N replicas hold it), promotion that fences the old primary, copies that roll back to the new primary's history instead of copying afresh.
 5. **Migrations through the primary.** `pure serve --primary` writes the tables' layout stamps through the primary at start; `pure migrate` still needs the database directory, so it runs against a stopped primary.
