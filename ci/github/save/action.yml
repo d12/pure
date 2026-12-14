@@ -1,0 +1,18 @@
+# Optional: save results even when the job fails (a failing test's or refuted claim's result is still a fact).
+#   - if: always()
+#     uses: d12/pure/ci/github/save@main
+# The main action's own save then finds the key taken and skips.
+name: Pure result cache (save)
+description: Save Pure's test and proof results now, whatever the job's outcome
+runs:
+  using: composite
+  steps:
+    - if: "!contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ${{ env.PURE_CACHE_DIR }}/tests
+          ${{ env.PURE_CACHE_DIR }}/proofs
+          ${{ env.PURE_CACHE_DIR }}/unsat
+          ${{ env.PURE_CACHE_DIR }}/used
+        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}

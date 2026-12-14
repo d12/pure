@@ -1,0 +1,47 @@
+# Warm Pure test and proof results on every GitHub Actions runner (docs/ci-cache.md).
+#   - uses: d12/pure/ci/github@main
+# Put it before the first `pure test` or `pure prove`; it restores the newest results this branch, the pull request's
+# base or the default branch saved, and saves this run's (when the job succeeds) for the next run.
+name: Pure result cache
+description: Restore and save Pure's content-addressed test and proof results with actions/cache
+inputs:
+  dir:
+    description: The cache directory (exported as PURE_CACHE)
+    default: .pure-cache
+  trim-mb:
+    description: A log larger than this is trimmed to the records the last saved run used
+    default: "32"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        case "${{ inputs.dir }}" in /*) d="${{ inputs.dir }}" ;; *) d="$GITHUB_WORKSPACE/${{ inputs.dir }}" ;; esac
+        echo "PURE_CACHE=$d" >> "$GITHUB_ENV"; echo "PURE_CACHE_MARK=1" >> "$GITHUB_ENV"
+        echo "PURE_CACHE_DIR=$d" >> "$GITHUB_ENV"
+    # Each run saves under a new key, and restore takes the newest with the prefix.  actions/cache scopes entries by
+    # ref: a pull request reads its own, its base's and the default branch's, but writes only its own, so a fork can
+    # never put a verdict in front of main.  pull_request_target and workflow_run run in the default branch's
+    # scope, often on a pull request's code, so there results are only restored.
+    - if: "!contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ env.PURE_CACHE_DIR }}/tests
+          ${{ env.PURE_CACHE_DIR }}/proofs
+          ${{ env.PURE_CACHE_DIR }}/unsat
+          ${{ env.PURE_CACHE_DIR }}/used
+        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: pure-results-v1-
+    - if: "contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ env.PURE_CACHE_DIR }}/tests
+          ${{ env.PURE_CACHE_DIR }}/proofs
+          ${{ env.PURE_CACHE_DIR }}/unsat
+          ${{ env.PURE_CACHE_DIR }}/used
+        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: pure-results-v1-
+    - shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/../pure-cache.py" prepare --dir "$PURE_CACHE_DIR" --trim-mb "${{ inputs.trim-mb }}"
