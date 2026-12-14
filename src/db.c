@@ -159,6 +159,9 @@ static int rank(DN *x, i64 k, int up) {
      * level: a mispredicted branch per level cost more than the compares), then the entries whose slice ties */
     u64 q = slice(kd, lk, cp); const i64 *e = x->e; int n = x->n, b = 0, len = n;
     if (!n) return 0;
+    /* every line of the entries requested at once: the search's probes depend on each other, so a cold node would
+     * otherwise cost one miss after another; this way they overlap */
+    for (const u8 *p = (const u8 *)e + 64, *z = (const u8 *)(e + 3 * n); p < z; p += 64) __builtin_prefetch(p);
     while (len > 1) { int h = len >> 1; b = (u64)e[3 * (b + h - 1)] < q ? b + h : b; len -= h; }
     b += (u64)e[3 * b] < q;
     while (b < n && (u64)e[3 * b] == q) { int r = kcmp_tail(DK(x, b), k, cp + 8); if (r < 0 || (up && !r)) b++; else break; }
