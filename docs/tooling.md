@@ -67,3 +67,36 @@ the compiler says `2: (let x value body): let takes 3, given 2`, and now adds
 The hint is printed after any error while loading a file (`die_hint` in `src/base.c`); `pure fmt --parens`
 runs only the check. For an unclosed form it points inside the form, at the first line that went wrong, not at
 the end of the file.
+
+## `pure lsp`: the language server
+
+`pure lsp` speaks the Language Server Protocol over stdio. `editors/vscode/` is a VS Code client of about ten
+lines (`npm install`, then link or package it); any other editor runs `pure lsp` for `*.pure` files. Open the
+repository root as the workspace: `; load:` lines resolve from it (then from the file's own directory), and the
+code cache lives there.
+
+| Feature | How |
+|---|---|
+| Diagnostics while typing | 250 ms after an edit, a forked child loads the document's files (its `; load:` line, then itself) with the editor's unsaved text: the first reader, conversion or type error, with its line, in whichever file it is |
+| Paren hint while typing | the `pure fmt --parens` check on the open text, as a warning at the line that went wrong |
+| Diagnostics on open and save | the same load, then the document's tests (a failure carries the explanation `pure test` prints: the false subexpression and its operands' values), then in a second child the document's claims: refuted (with the counterexample), unknown, outside the fragment, by `make prove`'s rules (`wrong-*` must be refuted, `bounded-*` may be bounded) |
+| Go to definition | the defining form, in any file of the workspace; a name made by an expanding form (`T.save` of a `(table T ...)`) goes to that form |
+| Hover | a definition's signature with parameter and result types, the comment above it (or after it on its line), and its file and line; a local's type |
+| Completion | locals in scope, every definition the compiler loaded and every one written in the workspace, the special forms; in a `(module P)` file `.x` completes P's names in short form |
+| Find references | every use in every `.pure` file of the workspace |
+| Rename | definitions and locals; refused for a name made by an expanding form, a primitive, a name already taken, and a new name outside the module of a `(module P)` file that defines it |
+| Document symbols, formatting | the top-level forms; `pure fmt` |
+
+Two halves (`src/lsp.c`). What the text says is computed in the server from the formatter's tree, so it works
+on a file that does not load: every name with its position, resolved as the compiler resolves it (the innermost
+binder, else a global; `.x` in a module file is `P.x`; a generic instance `list.map<.item>` is the names
+`list.map` and `P.item`). Because names are global and every call resolves statically by name, a textual
+reference *is* a reference: find-references and rename are exact, not a search. Record fields and sum variants
+are a separate namespace and are never matched. What the compiler says comes from a forked child per check,
+killed when a newer edit supersedes it; tests and claims reuse the code, test-result and proof caches in
+`$PURE_CACHE`, so a save reruns only what changed. The server writes the protocol with `write(2)`, never stdio,
+so a forked child cannot flush a copy of it.
+
+Measured in the sandbox (x86-64): `examples/app/feed.pure` with its 20 library files loads and runs its 330
+tests in 0.43 s from a cold test cache; references to `bytes.concat` across the repository's 167 files (490
+uses) take 95 ms the first time (every file read and resolved) and 3 ms after; hover and definition about 1 ms.

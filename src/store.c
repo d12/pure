@@ -149,7 +149,9 @@ static void load_finish(void) {
 }
 /* reloads replace definitions in place (bench/scale.c re-reads the whole program into the live store) */
 static void load_text(const char *text, size_t n) { load_forms(text, n, NULL); load_finish(); }
+static char *(*read_file_hook)(const char *path, size_t *n); /* src/lsp.c: an editor's unsaved text */
 static char *read_file(const char *path, size_t *n) {
+    if (read_file_hook) { char *s = read_file_hook(path, n); if (s) return s; }
     FILE *f = fopen(path, "rb"); if (!f) die("cannot open %s", path); fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
     char *s = xmalloc(*n + 1); if (fread(s, 1, *n, f) != *n) die("read"); s[*n] = 0; fclose(f); return s;
 }
