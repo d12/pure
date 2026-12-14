@@ -31,6 +31,14 @@ static int os_map_fixed(u64 a, u64 n) { mach_vm_address_t x = a; return mach_vm_
 static int os_datasync(int fd) { return fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0; }
 #include <mach-o/dyld.h>
 static int os_self_exe(char *b, u32 n) { return _NSGetExecutablePath(b, &n) ? -1 : 0; } /* this executable's path (pure build bundles) */
+#include <sys/ucontext.h>
+#ifdef __darwin_arm_thread_state64_get_pc
+static u64 os_trap_pc(void *uc) { return (u64)__darwin_arm_thread_state64_get_pc(((ucontext_t *)uc)->uc_mcontext->__ss); } /* where a trap happened */
+#else
+static u64 os_trap_pc(void *uc) { return (u64)((ucontext_t *)uc)->uc_mcontext->__ss.__pc; }
+#endif
+#include <sys/sysctl.h>
+static u64 os_memory(void) { u64 m = 0; size_t n = sizeof m; return sysctlbyname("hw.memsize", &m, &n, 0, 0) ? 0 : m; } /* bytes this process may use, 0 if unknown */
 static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
 static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
 static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
@@ -54,6 +62,19 @@ static void *ev_ptr(OsEvent *e) { return e->udata; }
 static int ev_out(OsEvent *e) { return e->filter == EVFILT_WRITE; }
 #else
 static int os_self_exe(char *b, u32 n) { ssize_t k = readlink("/proc/self/exe", b, n - 1); if (k < 0) return -1; b[k] = 0; return 0; }
+#include <ucontext.h>
+#if defined(__aarch64__)
+static u64 os_trap_pc(void *uc) { return (u64)((ucontext_t *)uc)->uc_mcontext.pc; }
+#else
+static u64 os_trap_pc(void *uc) { return (u64)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP]; }
+#endif
+/* the memory this process may use: the cgroup's limit (what the OOM killer enforces) or else physical memory; 0 if unknown */
+static u64 os_memory(void) {
+    u64 m = (u64)sysconf(_SC_PHYS_PAGES) * (u64)sysconf(_SC_PAGESIZE); const char *f[2] = { "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes" };
+    for (int i = 0; i < 2; i++) { int fd = open(f[i], O_RDONLY); if (fd < 0) continue; char b[32]; ssize_t k = read(fd, b, sizeof b - 1); close(fd);
+        if (k > 0) { b[k] = 0; u64 c = strtoull(b, 0, 10); if (c && c < m) m = c; } break; }
+    return m;
+}
 #include <sys/epoll.h>
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000

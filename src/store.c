@@ -93,6 +93,14 @@ static void set_fix_dir(const char *path) { static char b[4096]; const char *s =
  * definition, and the text of each top-level form that expands (table, codec, migration, cached) with the
  * definitions it expanded to, since those forms register state outside the store and load only once. */
 static int ld_fi = -1, ld_depth; static u16 *def_file; /* file index + 1; 0: not from a file */
+static int trap_where(u64 pc, char *b, int n) { /* in a signal handler: no allocation */
+    for (int s = 0; s < nsym; s++) { Def *d = defs[s]; if (!d) continue;
+        for (int t = 0; t < 2; t++) if (d->code[t] && pc >= (u64)d->code[t] && pc < (u64)d->code[t] + d->codelen[t]) {
+            int f = def_file ? def_file[s] : 0;
+            if (f && ld_paths) return snprintf(b, n, " in %s (%s:%d)", sym_name[s], ld_paths[f - 1], d->line);
+            return snprintf(b, n, " in %s", sym_name[s]); } }
+    return snprintf(b, n, " in a primitive");
+}
 /* Where each top-level form of each file sits in the text that is loaded, and what it made: a definition (its symbol),
  * a template (-1), or an expanding form (-2 - its ld_forms index).  A reload diffs the saved text against this one and
  * parses only the forms in the bytes that changed (src/reload.c): a form with the same text makes the same definition. */
