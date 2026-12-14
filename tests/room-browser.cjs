@@ -1,49 +1,54 @@
-// examples/room.pure end to end (the ui.fx socket effect in framework/ui.js) against a stand-in WebSocket server
-// (Playwright's routeWebSocket, standing in for framework/live.pure).  Checks the socket opens and subscribes from
-// cursor 0, messages show, a send goes out and its echo shows, a drop says "Reconnecting…" and disables Send, the
-// shim reconnects by itself, the app resubscribes from its cursor, and an overlapping resume shows nothing twice.
+// examples/room.pure end to end against its real server (framework/live.pure under `pure serve --db --push`): the ui.fx
+// socket effect, broadcast through the database, and resume after the server restarts.  Two pages: what one says
+// shows on both; the server is killed (both say "Reconnecting…" and disable Send) and started again on the same
+// database; the first page comes back by itself and gets the history; the second is kept offline, misses a message
+// said meanwhile, and on coming back gets it through its cursor, with nothing shown twice.
 // Usage: node tests/room-browser.cjs   (needs playwright and its Chromium; run from the repository root after make)
 const { chromium } = require("playwright");
 const fs = require("fs"), path = require("path"), os = require("os"), { execFileSync, spawn } = require("child_process");
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-room-"));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-room-")), files = path.join(dir, "ui"), db = path.join(dir, "db");
+fs.mkdirSync(files);
 const L = fs.readFileSync("examples/room.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/room.pure"]);
-execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "room.wasm"), "--step", "rm.main", "--gzip"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js"));
-const port = 20000 + Math.floor(Math.random() * 20000);
-const srv = spawn("build/pure", ["serve", ...L, "rm.serve", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
+execFileSync("build/pure", ["wasm", ...L, "-o", path.join(files, "room.wasm"), "--step", "rm.main"], { stdio: "inherit" });
+fs.copyFileSync("framework/ui.min.js", path.join(files, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(files, "wasm-host.js"));
+const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}/`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+let srv = null;
+const start = async () => {
+  srv = spawn("build/pure", ["serve", ...L, "rm.live", "--frame", "live.framer", "--trap", "live.trap", "--push", "rm.push", "--db", db, "--port", String(port), "--files", "ui=" + files], { stdio: ["ignore", "ignore", "inherit"] });
+  for (let i = 0; ; i++) { try { await fetch(url); return; } catch (e) { if (i > 200) throw e; await sleep(25); } }
+};
+const stop = () => new Promise(r => { srv.once("exit", r); srv.kill("SIGKILL"); });
 let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : "  got " + JSON.stringify(got)}`); if (!ok) failed++; };
 (async () => {
-  const url = `http://127.0.0.1:${port}/`;
-  for (let i = 0; ; i++) { try { await fetch(url); break; } catch (e) { if (i > 100) throw e; await sleep(50); } }
-  const browser = await chromium.launch(), errors = [], page = await browser.newPage(); page.on("pageerror", e => errors.push(String(e)));
-  // the stand-in: a room of messages with ids; subscribe {after} sends everything after it, again from one earlier to
-  // test that the page drops repeats; {say} appends and broadcasts
-  const room = [{ id: 1, text: "welcome" }, { id: 2, text: "first!" }], conns = [], heard = [];
-  await page.routeWebSocket("**/live", ws => {
-    conns.push(ws);
-    ws.onMessage(m => { const x = JSON.parse(m); heard.push(x);
-      if (x.subscribe) for (const r of room) if (r.id >= x.after) ws.send(JSON.stringify(r)); // >=: overlaps by one
-      if (x.say) { const r = { id: room.length + 1, text: x.say }; room.push(r); ws.send(JSON.stringify(r)); } });
-  });
-  await page.goto(url); await page.waitForFunction(() => window.pure);
-  const log = async () => (await page.locator("#rm-log li").allTextContents()).join("|");
-  await page.waitForFunction(() => document.querySelectorAll("#rm-log li").length === 2, null, { timeout: 3000 });
-  check("opens, subscribes from 0, shows the room", heard[0] && heard[0].subscribe === "room" && heard[0].after === 0 && await log() === "welcome|first!" && await page.textContent("#rm-status") === "Live", [heard, await log()]);
-  await page.fill("#rm-draft", "hello"); await page.press("#rm-draft", "Enter");
-  await page.waitForFunction(() => document.querySelectorAll("#rm-log li").length === 3, null, { timeout: 3000 });
-  check("a send goes out and its echo shows; the field clears", heard.some(x => x.say === "hello") && await log() === "welcome|first!|hello" && await page.inputValue("#rm-draft") === "", [heard, await log()]);
-  room.push({ id: 4, text: "missed while away" });
-  const t0 = Date.now(); await conns[0].close({ code: 1012, reason: "restart" });
-  await page.waitForFunction(() => document.querySelector("#rm-status").textContent !== "Live", null, { timeout: 2000 });
-  check("a drop: says Reconnecting… and Send is disabled", await page.textContent("#rm-status") === "Reconnecting…" && await page.isDisabled("#rm-send"), await page.textContent("#rm-status"));
-  await page.waitForFunction(() => document.querySelector("#rm-status").textContent === "Live", null, { timeout: 5000 });
-  const ms = Date.now() - t0;
-  await page.waitForFunction(() => document.querySelectorAll("#rm-log li").length === 4, null, { timeout: 3000 }).catch(() => {});
-  check("reconnects by itself after about a second", conns.length === 2 && ms >= 900 && ms < 3000, [conns.length, ms]);
-  check("resubscribes from its cursor (3), gets what it missed, shows nothing twice", heard.filter(x => x.subscribe).map(x => x.after).join(",") === "0,3" && await log() === "welcome|first!|hello|missed while away", [heard.filter(x => x.subscribe), await log()]);
+  await start();
+  const browser = await chromium.launch(), errors = [];
+  const ctxA = await browser.newContext(), ctxB = await browser.newContext(), a = await ctxA.newPage(), b = await ctxB.newPage();
+  for (const p of [a, b]) { p.on("pageerror", e => errors.push(String(e))); await p.goto(url); await p.waitForFunction(() => window.pure); }
+  const log = p => p.locator("#rm-log li").allTextContents().then(x => x.join("|"));
+  const count = (p, n, timeout = 5000) => p.waitForFunction(n => document.querySelectorAll("#rm-log li").length === n, n, { timeout });
+  const status = p => p.textContent("#rm-status");
+  await a.waitForFunction(() => document.querySelector("#rm-status").textContent === "Live"); await b.waitForFunction(() => document.querySelector("#rm-status").textContent === "Live");
+  check("both pages connect to the real server", await status(a) === "Live" && await status(b) === "Live", [await status(a), await status(b)]);
+  await a.fill("#rm-draft", "hello from A"); await a.press("#rm-draft", "Enter");
+  await count(b, 1); await count(a, 1);
+  check("what A says reaches B through a commit and a push, and A too", await log(b) === "hello from A" && await log(a) === "hello from A", [await log(a), await log(b)]);
+  await b.fill("#rm-draft", "hi A"); await b.press("#rm-draft", "Enter"); await count(a, 2); await count(b, 2);
+  check("and back", await log(a) === "hello from A|hi A", await log(a));
+  await stop();
+  await a.waitForFunction(() => document.querySelector("#rm-status").textContent !== "Live", null, { timeout: 3000 });
+  check("the server goes down: both say Reconnecting… and Send is disabled", await status(a) === "Reconnecting…" && await status(b) === "Reconnecting…" && await a.isDisabled("#rm-send"), [await status(a), await status(b)]);
+  await ctxB.setOffline(true);
+  const t0 = Date.now(); await start();
+  await a.waitForFunction(() => document.querySelector("#rm-status").textContent === "Live", null, { timeout: 8000 });
+  check("restarted on the same database: A comes back by itself, nothing shown twice", await log(a) === "hello from A|hi A", [await log(a), Date.now() - t0]);
+  await a.fill("#rm-draft", "while B was away"); await a.press("#rm-draft", "Enter"); await count(a, 3);
+  await sleep(300);
+  check("B, offline, has not seen it", await log(b) === "hello from A|hi A" && await status(b) === "Reconnecting…", [await log(b), await status(b)]);
+  await ctxB.setOffline(false);
+  await b.waitForFunction(() => document.querySelector("#rm-status").textContent === "Live", null, { timeout: 40000 });
+  await count(b, 3);
+  check("B comes back, resumes from its cursor and gets what it missed, once", await log(b) === "hello from A|hi A|while B was away", await log(b));
   check("no page errors", errors.length === 0, errors);
-  console.log(`drop to live again: ${ms} ms`);
-  await browser.close(); srv.kill(); fs.rmSync(dir, { recursive: true, force: true });
-  console.log(failed ? `${failed} failed` : "all passed"); process.exit(failed ? 1 : 0);
-})().catch(e => { console.error(e); srv.kill(); process.exit(1); });
+  await browser.close();
+})().catch(e => { console.error(e); failed++; }).finally(async () => { if (srv) srv.kill("SIGKILL"); fs.rmSync(dir, { recursive: true, force: true }); console.log(failed ? `${failed} failed` : "all passed"); process.exit(failed ? 1 : 0); });
