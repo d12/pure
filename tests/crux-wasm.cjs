@@ -10,7 +10,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "crux-wasm-")), files = path.j
 fs.mkdirSync(w, { recursive: true });
 // the port's files, as apps/crux/README.md lists them (the port adds files as it grows)
 const L = fs.readFileSync("apps/crux/README.md", "utf8").match(/^L="([^"]+)"/m)[1].split(" ");
-const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure".split(" ");
+const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/serve.pure".split(" ");
 const C = "lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure".split(" ");
 const port = 20000 + Math.floor(Math.random() * 20000), base = `http://127.0.0.1:${port}`;
 for (const k of ["skey", "fkey"]) fs.writeFileSync(path.join(dir, k), require("crypto").randomBytes(32));
@@ -20,6 +20,7 @@ const q = { stdio: ["ignore", "ignore", "inherit"] };
 execFileSync("build/pure", ["load", ...L, "--db", path.join(dir, "db"), "--rows", "demo.load=" + path.join(dir, "one.txt"), "--key", "fields=" + path.join(dir, "fkey")], q);
 execFileSync("build/pure", ["wasm", ...C, "-o", path.join(w, "climbs.wasm"), "--step", "cl.main"], { stdio: "inherit" });
 execFileSync("build/pure", ["wasm", "lib/time.pure", ...C, "apps/crux/wasm/climb.pure", "-o", path.join(w, "climb.wasm"), "--step", "cp.main"], { stdio: "inherit" });
+execFileSync("build/pure", ["wasm", ...C, "apps/crux/wasm/gyms.pure", "-o", path.join(w, "gyms.wasm"), "--step", "gs.main"], { stdio: "inherit" });
 for (const f of ["framework/ui.js", "src/wasm-host.js", "apps/crux/wasm/crux.css"]) fs.copyFileSync(f, path.join(w, path.basename(f)));
 const srv = spawn("build/pure", ["serve", ...L, ...W, "cw.main", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--db", path.join(dir, "db"),
   "--config", "apps/crux/crux.conf", "--config", "apps/crux/dev.conf", "--config", path.join(dir, "test.conf"), "--key", "session=" + path.join(dir, "skey"),
@@ -34,6 +35,15 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   await page.goto(base + "/dev/sign_in/7", { waitUntil: "commit" }); // sets the session cookie; /app itself needs Crux's packs
   await page.addInitScript(() => { window.muts = 0; document.addEventListener("DOMContentLoaded", () =>
     new MutationObserver(ms => { if (!window.pure) window.muts += ms.length; }).observe(document.getElementById("pure-root"), { subtree: true, childList: true, attributes: true, characterData: true })); });
+  // gym search: type, wait for the pause, the API's answer (accent-insensitive), open the gym's climbs
+  await page.goto(base + "/w/gyms"); await page.waitForFunction(() => window.pure);
+  await page.locator("input[type=search]").click(); await page.keyboard.type("elan", { delay: 30 });
+  await page.waitForSelector(".cw-gym", { timeout: 3000 });
+  check("gym search: typing finds Élan Boulders, accent-insensitive", (await page.locator(".cw-gym strong").allTextContents()).join("|") === "Élan Boulders" && page.url().endsWith("/w/gyms?query=elan"), await page.locator(".cw-gym strong").allTextContents());
+  await page.locator("input[type=search]").fill("gran"); await page.locator("input[type=search]").dispatchEvent("input");
+  await page.waitForFunction(() => document.querySelector(".cw-gym strong")?.textContent === "Granite Hall", null, { timeout: 3000 });
+  await page.click(".cw-gym"); await page.waitForURL(/granite-hall\/climbs$/);
+  check("gym search: a gym opens its climbs", page.url().endsWith("/w/gyms/granite-hall/climbs"), page.url());
   const list = base + "/w/gyms/granite-hall/climbs";
   const t0 = Date.now(); await page.goto(list); await page.waitForFunction(() => window.pure); const boot = Date.now() - t0;
   check("server-rendered list, newest first, no one else's draft", (await names(page)).join("|") === "Roof|Crux|Warmup", await names(page));

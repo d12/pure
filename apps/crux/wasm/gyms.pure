@@ -1,0 +1,106 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure
+; Crux's gym search as a Pure front end (apps/crux/wasm/README.md): type a gym's name, see the gyms Crux's API finds
+; (GET /api/search_gym_by_name?query=, accent-insensitive on the server), open one's climbs.  Typing waits 250 ms
+; for a pause before asking, and a reply is shown only if it answers what the field says now and no later request
+; is still out, so a slow early reply never overwrites a later one.  The reply's JSON is kept as it came and read
+; by the view: update holds no parser, so its claims are cheap.  Browser entry: gs.main.
+(rec gs.model (query bytes) (waiting int) (out int) (asked bytes) (raw bytes) (shown bytes) (failed int))
+; waiting: pauses not yet over (one per keystroke); out: requests not yet answered; asked: the query of the latest
+; request; raw: the last reply shown, for the query `shown`
+(sum gs.event (ignore) (find (q bytes)) (pause) (found (ok int) (body bytes)))
+(sum gs.req (none) (wait) (ask (q bytes)))
+(rec gs.step (model gs.model) (req gs.req))
+
+(def gs.stay ((m gs.model)) gs.step (new gs.step m (make gs.req none)))
+(def gs.update ((m gs.model) (e gs.event)) gs.step
+  (case gs.event e
+    (ignore () (gs.stay m))
+    (find (q) (new gs.step (with gs.model m (query q) (waiting (+ (. gs.model waiting m) 1))) (make gs.req wait)))
+    (pause () (let w (max 0 (- (. gs.model waiting m) 1))
+      (if (> w 0) (gs.stay (with gs.model m (waiting w))) ; another keystroke came since: its own pause asks
+        (if (bytes.eq (. gs.model query m) (. gs.model asked m)) (gs.stay (with gs.model m (waiting 0)))
+          (new gs.step (with gs.model m (waiting 0) (out (+ (. gs.model out m) 1)) (asked (. gs.model query m))) (make gs.req ask (. gs.model query m)))))))
+    (found (ok b) (let o (max 0 (- (. gs.model out m) 1))
+      (if (> o 0) (gs.stay (with gs.model m (out o))) ; a later request is still out: this reply is stale
+        (if (not ok) (gs.stay (with gs.model m (out 0) (failed 1)))
+          (gs.stay (with gs.model m (out 0) (failed 0) (raw b) (shown (. gs.model asked m))))))))))
+(def gs.decode ((e ui.ev)) gs.event
+  (if (ui.is e "find") (make gs.event find (. ui.ev value e)) (if (ui.is e "pause") (make gs.event pause)
+    (if (ui.is e "found") (make gs.event found (ui.ok e) (. ui.ev value e)) (make gs.event ignore)))))
+(def gs.wire ((m gs.model) (r gs.req)) (arr ui.fx)
+  (case gs.req r
+    (none () (ui.none))
+    (wait () (ui.one (make ui.fx after 250 "pause")))
+    (ask (q) (arr 2 i (if (== i 0) (ui.fetch "found" (bytes.concat "/api/search_gym_by_name?query=" (http.pct-encode q)))
+      (make ui.fx replace (bytes.concat "/w/gyms" (http.qjoin (arr 1 k (http.qparam "query" q))))))))))
+
+; ---- view: reads the reply's JSON ({"totalCount": n, "gyms": [{id, name, location, url_slug, icon_url}]})
+(def gs.row ((s bytes) at) html
+  (let slug (cl.str s at "url_slug") (let icon (cl.str s at "icon_url")
+    (html.el "li" (ui.key slug)
+      (html.el "a" (html.attrs+ (html.attr "class" "cw-gym") (html.attr "href" (bytes.cat3 "/w/gyms/" (http.pct-encode slug) "/climbs")))
+        (html.cat3 (html.void "img" (html.attrs3 (html.attr "src" (if (> (len icon) 0) icon "/gym-icons/default.png")) (html.attr "alt" "") (html.attr "loading" "lazy")))
+          (html.el "strong" (html.no-attrs) (html.text (cl.str s at "name")))
+          (html.el "span" (html.attr "class" "cw-muted") (html.text (cl.str s at "location")))))))))
+(def gs.results ((m gs.model)) html
+  (let s (. gs.model raw m) (let st (cl.starts s (json.field s 0 "gyms")) (let n (json.int-at s (json.field s 0 "totalCount") 0)
+    (if (. gs.model failed m) (html.el "p" (html.attr "class" "cw-muted") (html.text "Couldn't search right now. Check your connection and try again."))
+      (if (and (== (len st) 0) (> (len (. gs.model shown m)) 0)) (html.el "p" (html.attr "class" "cw-muted") (html.text (bytes.cat3 "No gyms found for “" (. gs.model shown m) "”.")))
+        (html.cat (html.el "ul" (html.attr "class" "cw-gyms") (html.join (arr (len st) i (gs.row s (get st i -1)))))
+          (if (> n (len st)) (html.el "p" (html.attr "class" "cw-muted") (html.text (bytes.cat3 "Showing " (bytes.format-int (len st)) (bytes.cat3 " of " (bytes.format-int n) " gyms. Keep typing to narrow it down."))))
+            (html.empty)))))))))
+(def gs.view ((m gs.model)) html
+  (html.el "div" (html.attr "class" "cw-app") (html.cat4
+    (html.el "header" (html.attr "class" "cw-bar") (html.el "div" (html.no-attrs) (html.el "h1" (html.no-attrs) (html.text "Find your gym"))))
+    (html.void "input" (html.attrs+ (html.attrs3 (html.attr "type" "search") (ui.on "find") (html.attr "value" (. gs.model query m)))
+      (html.attrs+ (html.attr "placeholder" "Gym name or city") (html.attr "aria-label" "Search gyms"))))
+    (html.el "p" (html.attrs+ (html.attr "class" "cw-count") (html.attr "role" "status")) (html.text (if (> (+ (. gs.model out m) (. gs.model waiting m)) 0) "Searching…" "")))
+    (gs.results m))))
+
+; ---- the browser entry; flags: {"query": q, "found": the API's reply for q}
+(rec gs.in (state gs.model) (in bytes))
+(rec gs.out (state gs.model) (out bytes))
+(def gs.boot ((s bytes)) gs.model
+  (let q (cl.str s 0 "query") (let f (json.field s 0 "found")
+    (new gs.model q 0 0 q (if (< f 0) "" (bytes.slice s f (json.end s f))) q 0))))
+(def gs.go ((m gs.model) (msg bytes)) gs.step
+  (let e (ui.event msg) (if (ui.is e "init") (gs.stay (gs.boot (. ui.ev value e))) (gs.update m (gs.decode e)))))
+(def gs.main ((x gs.in)) gs.out
+  (let st (gs.go (. gs.in state x) (. gs.in in x))
+    (new gs.out (. gs.step model st) (ui.out (gs.view (. gs.step model st)) (gs.wire (. gs.step model st) (. gs.step req st))))))
+
+; ---- tests
+(def gs.reply () bytes "{\"totalCount\":7,\"gyms\":[{\"id\":1,\"name\":\"Granite Hall\",\"location\":\"Testville\",\"url_slug\":\"granite-hall\",\"icon_url\":\"/gym-icons/default.png\"},{\"id\":2,\"name\":\"Élan <Boulders>\",\"location\":null,\"url_slug\":\"elan-boulders\",\"icon_url\":\"\"}]}")
+(def gs.m0 () gs.model (gs.boot "{\"query\":\"\"}"))
+(def gs.run ((m gs.model) (msg bytes)) gs.model (. gs.step model (gs.go m msg)))
+(def gs.req-of ((m gs.model) (msg bytes)) gs.req (. gs.step req (gs.go m msg)))
+(def gs.asks ((r gs.req) (q bytes)) (case gs.req r (none () 0) (wait () 0) (ask (x) (bytes.eq x q))))
+(def gs.page ((m gs.model)) bytes (html.bytes (gs.view m)))
+(test gs-typing-waits-for-a-pause (let m (gs.run (gs.run (gs.m0) (ui.msg "find" "" "gr")) (ui.msg "find" "" "gra"))
+  (and (not (gs.asks (gs.req-of m (ui.msg "pause" "" "")) "gr")) (gs.asks (gs.req-of (gs.run m (ui.msg "pause" "" "")) (ui.msg "pause" "" "")) "gra"))))
+(test gs-reply-shows-gyms (let p (gs.page (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "gra")) (ui.msg "pause" "" "")) (ui.msg "found" "200" (gs.reply))))
+  (and (and (bytes.contains p "href=\"/w/gyms/granite-hall/climbs\"") (bytes.contains p "Élan &lt;Boulders&gt;"))
+    (bytes.contains p "Showing 2 of 7 gyms."))))
+(test gs-stale-reply-dropped (let m (gs.run (gs.run (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "g")) (ui.msg "pause" "" "")) (ui.msg "find" "" "gx")) (ui.msg "pause" "" ""))
+    (ui.msg "found" "200" (gs.reply))) ; the reply to "g" arrives while "gx" is out
+  (and (== (len (. gs.model raw m)) 0) (bytes.contains (gs.page m) "Searching…"))))
+(test gs-nothing-found (bytes.contains (gs.page (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "zz")) (ui.msg "pause" "" "")) (ui.msg "found" "200" "{\"totalCount\":0,\"gyms\":[]}")))
+  "No gyms found for “zz”."))
+(test gs-failure-says-so (bytes.contains (gs.page (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "zz")) (ui.msg "pause" "" "")) (ui.msg "found" "0" "")))
+  "Couldn&#39;t search right now."))
+(test gs-ask-is-the-api-and-the-address (let o (gs.main (new gs.in (gs.run (gs.m0) (ui.msg "find" "" "é b")) (ui.msg "pause" "" "")))
+  (bytes.eq (ui.fx-of (. gs.out out o)) "[[\"fetch\",\"found\",\"GET\",\"/api/search_gym_by_name?query=%C3%A9%20b\",\"\",\"\"],[\"replace\",\"/w/gyms?query=%C3%A9%20b\"]]")))
+(test gs-boot-shows-the-servers-reply (bytes.contains (gs.page (gs.boot (bytes.concat "{\"query\":\"gra\",\"found\":" (bytes.concat (gs.reply) "}")))) "Granite Hall"))
+
+; ---- claims over every model and event
+(def gs.m (w o (q bytes) (a bytes)) gs.model (new gs.model q w o a "" a 0))
+; a request always asks for what the field says at that moment
+(prove gs-asks-for-the-field (w o (q bytes) (a bytes) (e gs.event))
+  (let st (gs.update (gs.m w o q a) e) (case gs.req (. gs.step req st) (none () 1) (wait () 1) (ask (x) (bytes-same x (. gs.model query (. gs.step model st)))))))
+; a reply is only shown while no later request is out, and is labelled with the query that was asked last (out starts
+; at 0 and update keeps it there or above)
+(prove gs-shows-only-the-latest (w o (q bytes) (a bytes) (ok int) (b bytes))
+  (let m2 (. gs.step model (gs.update (gs.m w o q a) (make gs.event found ok b)))
+    (or (or (not ok) (or (< o 0) (> o 1))) (and (bytes-same (. gs.model raw m2) b) (bytes-same (. gs.model shown m2) a)))))
+(prove wrong-gs-every-reply-shows (w o (q bytes) (a bytes) (b bytes))
+  (bytes-same (. gs.model raw (. gs.step model (gs.update (gs.m w o q a) (make gs.event found 1 b)))) b))
