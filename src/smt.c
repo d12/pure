@@ -736,9 +736,9 @@ static int prove(Def *p, char *cex, int cexcap) {
     if (p->sumof) p->sum_state = 1; /* a summary does not assume itself */
     if (pcx_on < 0) pcx_load();
     H full, k = pcx_key(prove_deps(p, &full)), kf = pcx_key(full); int r = -2, hit = 0;
-    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
+    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; pack_mark('P', &pv[i].k); if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
     if (!hit) { char c0[4096] = ""; r = prove_go(p, c0, sizeof c0); if (cex) snprintf(cex, cexcap, "%s", c0); if (r == 0) k = kf; /* a refutation ran the hidden bodies */
-        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); }
+        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); if (r == 1 || r == 2 || r == 0) pack_mark('P', &k); }
     if (p->sumof) { p->sum_state = r == 1 ? 2 : 3; if (r == 1) smt_axiom(p); }
     return r;
 }
