@@ -166,6 +166,10 @@
   (case time.parsed (time.parse-iso s) (at (t) t) (wall (w) w) (bad () bad)))
 (def time.month-of ((s bytes)) ; "Jan" .. "Dec" -> 1 .. 12, else -1
   (let i (bytes.find "JanFebMarAprMayJunJulAugSepOctNovDec" s) (if (or (!= (len s) 3) (or (< i 0) (!= (% i 3) 0))) -1 (+ 1 (/ i 3)))))
+(def time.parse-date-string ((s bytes) bad) ; JavaScript's Date#toDateString, "Mon Dec 14 2026": midnight UTC of that day, or bad
+  (let mo (time.month-of (bytes.slice s 4 7)) (let d (time.digits s 8 2) (let y (time.digits s 11 4)
+    (if (or (or (!= (len s) 15) (or (!= (bget s 3 0) 32) (!= (bget s 10 0) 32))) (or (or (< y 0) (< mo 0)) (or (< d 0) (not (time.valid-date y mo d)))))
+      bad (time.at y mo d 0 0 0))))))
 (def time.parse-http-date ((s bytes) bad) ; IMF-fixdate, as in If-Modified-Since: an instant, or bad
   (let d (time.digits s 5 2) (let mo (time.month-of (bytes.slice s 8 11)) (let y (time.digits s 12 4)
     (let h (time.digits s 17 2) (let mi (time.digits s 20 2) (let sec (time.digits s 23 2)
@@ -200,6 +204,8 @@
 (test time-iso (and (and (bytes.eq (time.iso (+ (time.at 2026 12 13 21 27 26) 5)) "2026-12-13T21:27:26.005Z") (bytes.eq (time.iso -1) "1969-12-31T23:59:59.999Z"))
   (and (bytes.eq (time.iso-at (time.at 2026 12 13 21 27 26) -18000) "2026-12-13T16:27:26.000-05:00") (bytes.eq (time.iso-date (time.days-from-civil 33 2 1)) "0033-02-01"))))
 (test time-offsets (and (and (bytes.eq (time.offset 19800 1) "+05:30") (bytes.eq (time.offset -12600 0) "-0330")) (bytes.eq (time.offset 0 1) "+00:00")))
+(test time-date-string (and (== (time.parse-date-string "Mon Dec 14 2026" -1) (time.at 2026 12 14 0 0 0))
+  (and (== (time.parse-date-string "Mon Feb 30 2026" -1) -1) (== (time.parse-date-string "2026-12-14" -1) -1))))
 (test time-http-date (and (bytes.eq (time.http-date (time.at 1994 11 6 8 49 37)) "Sun, 06 Nov 1994 08:49:37 GMT")
   (and (== (time.parse-http-date "Sun, 06 Nov 1994 08:49:37 GMT" -1) (time.at 1994 11 6 8 49 37)) (== (time.parse-http-date "Sun, 06 Nov 1994 08:49:37 UTC" -1) -1))))
 (test time-strftime (let t (+ (time.at 2026 3 8 7 5 9) 42) (and (and

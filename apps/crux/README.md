@@ -20,12 +20,19 @@ Regenerate the generated files after Crux's schema or serializers change: `sh ap
 ## Running it
 
 ```
-L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure"
+L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/demo.pure"
 build/pure test $L apps/crux/test.pure
 build/pure serve $L main --frame http.framer --trap http.trap --db DIR --tick work --config apps/crux/crux.conf \
   --files public=../crux-app/public --key session=KEYFILE \
   --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
 ```
+
+### The real React app in development
+
+1. Build Crux's packs outside this repository: copy `package.json`, `yarn.lock`, `babel.config.js`, `postcss.config.js`, `tsconfig.json`, `config/shakapacker.yml`, `config/rspack/` and `app/javascript`, `app/assets` to a scratch directory, `yarn install --frozen-lockfile --ignore-scripts --ignore-engines`, then `NODE_ENV=production RAILS_ENV=production CRUX_SKIP_PACK_COMPRESSION=1 npx rspack build -c config/rspack/rspack.config.js` (about 7 s). Copy Crux's `public/` plus the new `public/packs/` to one directory.
+2. Fill a database with the fictional demo (`demo.pure`): `echo x > one.txt; build/pure load $L --db DIR --rows demo.load=one.txt --key fields=FKEY`.
+3. Serve with `--config apps/crux/crux.conf --config apps/crux/dev.conf --key fields=FKEY` and the packs directory as `--files public=...`. `dev.conf` turns on `/dev/sign_in/:id` (sign in as that user without Google or Apple; 404 otherwise).
+4. Open `/dev/sign_in/7`. Search for "gran", pick Granite Hall, open Climbs, a climb, Mark as sent: every API call on that path answers 200.
 
 `public` is Crux's `public/` after `bin/shakapacker` (or `rspack build`): the shell reads `packs/manifest.json` for the `application` entry's scripts and styles. The data comes from Crux's Postgres with `schema.sh` (`docs/import.md`); an empty `--db` serves an empty Crux.
 

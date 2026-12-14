@@ -1,28 +1,8 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
-(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" ""))
-(def put-gym ((d db) (g gyms)) db (case gyms.saved (gyms.save d g) (ok (x) x) (taken (i) d)))
-(def put-user ((d db) (u users)) db (case users.saved (users.save d u) (ok (x) x) (taken (i) d)))
-(def put-climb ((d db) (c climbs)) db (case climbs.saved (climbs.save d c) (ok (x) x) (taken (i) d)))
-(def put-grade ((d db) id (name bytes) pos) db (case gym_grades.saved (gym_grades.save d (new gym_grades id 1 name pos pos "#fff" pos)) (ok (x) x) (taken (i) d)))
-(def put-wall ((d db) id (name bytes)) db (case gym_walls.saved (gym_walls.save d (with gym_walls (zero gym_walls) (id id) (name name) (gym_id 1) (cloudflare_image_id "w1") (deleted_at (pg.none)))) (ok (x) x) (taken (i) d)))
-(def put-tag ((d db)) db (case climb_tags.saved (climb_tags.save d (new climb_tags 1 "Crimpy" 0 0 "#f00" 0)) (ok (x) (case climb_tags_climbs.saved (climb_tags_climbs.save x (new climb_tags_climbs 1 1)) (ok (y) y) (taken (i) x))) (taken (i) d)))
-(def put-redirect ((d db)) db (case gym_slug_redirects.saved (gym_slug_redirects.save d (new gym_slug_redirects 1 "granite-old" 1 0 0)) (ok (x) x) (taken (i) d)))
-(def granite () gyms (with gyms (zero gyms) (id 1) (name "Granite Hall") (url_slug "granite-hall") (public 1) (location "Testville") (gym_type "partnered")))
-(def climb-row (id (name bytes) (grade bytes) poster draft) climbs
-  (with climbs (zero climbs) (id id) (gym_id 1) (poster_id poster) (active 1) (grade grade) (name name) (climb_type "custom") (gym_wall_id 1)
-    (cloudflare_image_id "img") (original_image_cloudflare_id "photo") (draft draft) (created_at (* id 1000)) (angle (pg.none))))
-(def world () db
-  (let d (put-gym (put-gym (db-empty) (granite)) (with gyms (zero gyms) (id 2) (name "Élan Boulders") (url_slug "elan-boulders") (public 1)))
-  (let d (put-gym d (with gyms (zero gyms) (id 3) (name "Hidden Wall") (url_slug "hidden") (public 0)))
-  (let d (put-user (put-user d (with users (zero users) (id 7) (name "Ada") (provider "google_oauth2") (uid "g-7"))) (with users (zero users) (id 8) (name "Bo")))
-  (let d (put-grade (put-grade (put-grade d 1 "V0" 0) 2 "V1" 1) 3 "V2" 2)
-  (let d (put-tag (put-redirect (put-wall d 1 "Cave")))
-    (put-climb (put-climb (put-climb (put-climb d (climb-row 1 "Warmup" "V0" 7 0)) (climb-row 2 "Crux" "V2" 8 0)) (climb-row 3 "Roof" "V1" 7 0))
-      (climb-row 4 "Secret" "V1" 8 1))))))))
-
+(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0))
 (def cookie-for (uid) bytes (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n")))
 (def call ((d db) (m bytes) (path bytes) (query bytes) (headers bytes) (body bytes)) http.tx
   (handle d (new http.request m path query headers body 1765000000000 "0123456789abcdef0123456789abcdef" "") (t-cfg)))
@@ -107,3 +87,13 @@
   (has (get-as (. http.tx db t) "/app/gyms/granite-hall" "" 7) "&quot;name&quot;:&quot;Ada&quot;"))))
 (test crux-tables-valid (let d (. http.tx db (post-as (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7)) "/api/gyms/granite-hall/follow" "" 7))
   (and (and (climbs.valid d) (sends.valid d)) (and (gym_follows.valid d) (and (climb_sessions.valid d) (climb_attempts.valid d))))))
+
+(test crux-dev-sign-in-off (== (http.status (get-as (world) "/dev/sign_in/7" "" 0)) 404))
+(test crux-send-date-string (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"Sat Dec 06 2025\"}" 7))) 200))
+(test crux-latest-climb (and (has (get-as (world) "/api/gyms/granite-hall/latest_custom_climb" "" 7) "{\"id\":3}")
+  (has (get-as (world) "/api/gyms/granite-hall/latest_custom_climb" "" 8) "{\"id\":4}")))
+(test crux-activity-feed (has (get-as (world) "/api/gyms/granite-hall/activity_feed" "" 0) "{\"items\":[],\"has_more\":false}"))
+(test crux-climb-sends (let d (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7))
+  (let r (get-as d "/api/climbs/2/sends" "" 0) (and (has r "\"send_date\":\"2025-12-06\"") (has r "\"name\":\"Ada\"")))))
+(test crux-climb-extras (and (has (get-as (world) "/api/climb_comments/1" "" 0) "{\"comments\":[]}")
+  (and (== (http.status (get-as (world) "/api/climbs/4/private_comments" "" 7)) 404) (== (http.status (. http.tx res (post-as (world) "/api/climbs/1/viewed" "" 0))) 401))))
