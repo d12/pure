@@ -10,6 +10,9 @@
 ;                   field's value; checkboxes "1" or ""), with arg = its data-arg
 ;          TAG      a fetch's reply (arg = the HTTP status, 0 if the network failed; value = the body), a timer
 ;          "url"    the back and forward buttons (value = path and query)
+;          KIND     files chosen in an <input type=file> with data-ev, or dropped on an element with data-drop=KIND:
+;                   value = one line per file, "id TAB name TAB size TAB type TAB preview" (ui.files).  The files stay
+;                   in the page; the module only ever holds their id, and an upload effect sends one by its id.
 ;   out  the new view and the effects (ui.out): the view's length in decimal, ":", the view's markup, then the
 ;        effects as a JSON array [[name, args...], ...].  The markup goes as it is, not as a JSON string, which
 ;        would escape every < and > again.
@@ -25,7 +28,12 @@
   (after (ms int) (tag bytes)) ; event TAG after ms milliseconds
   (focus (selector bytes))
   (title (text bytes))
-  (store (key bytes) (value bytes))) ; localStorage
+  (store (key bytes) (value bytes)) ; localStorage
+  ; send a file the page holds (ui.file id) to url: as the whole body (field "": a direct upload, content type the
+  ; file's), or as the multipart part FIELD (framework/multipart.pure reads it).  The reply comes back as event TAG,
+  ; and, when progress is not "", event PROGRESS with arg = bytes sent and value = the total, at each whole percent
+  (upload (tag bytes) (progress bytes) (method bytes) (url bytes) (file bytes) (field bytes))
+  (abort (tag bytes))) ; stop the upload whose reply is TAG: its reply comes back with status 0
 (def ui.event ((in bytes)) ui.ev
   (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
     (let b (bytes.index-of-byte rest 9)
@@ -34,6 +42,16 @@
 (def ui.arg ((e ui.ev)) (bytes.parse-int (. ui.ev arg e)))
 (def ui.ok ((e ui.ev)) (let s (ui.arg e) (and (>= s 200) (< s 300)))) ; a fetch reply with a 2xx status
 (def ui.msg ((kind bytes) (arg bytes) (value bytes)) bytes (bytes.join (arr 5 i (if (== i 0) kind (if (== i 1) "\t" (if (== i 2) arg (if (== i 3) "\t" value))))))) ; what the shim sends: for tests
+
+; ---- files the page holds.  preview is a blob: URL for a raster image (png, jpeg, gif, webp, avif), else "": an
+; <img src> may show it before anything is uploaded (framework/html.pure lets blob: through in src only)
+(rec ui.file (id bytes) (name bytes) (size int) (type bytes) (preview bytes))
+(def ui.files ((value bytes)) (arr ui.file)
+  (if (== (len value) 0) (arr 0 i (zero ui.file))
+    (arr (min (bytes.split-count value 10) 1000) i (let l (bytes.split-nth value 10 i)
+      (new ui.file (bytes.split-nth l 9 0) (bytes.split-nth l 9 1) (bytes.parse-int (bytes.split-nth l 9 2)) (bytes.split-nth l 9 3) (bytes.split-nth l 9 4))))))
+(def ui.file-line ((id bytes) (name bytes) size (type bytes)) bytes ; what the shim sends for one file (for tests)
+  (bytes.join (arr 7 i (if (== i 0) id (if (== i 2) name (if (== i 4) (bytes.format-int size) (if (== i 6) type "\t")))))))
 
 ; ---- effects
 (def ui.fetch ((tag bytes) (url bytes)) ui.fx (make ui.fx fetch tag "GET" url "" ""))
@@ -47,7 +65,9 @@
     (after (ms t) (arr 3 i (if (== i 0) "after" (if (== i 1) (bytes.format-int ms) t))))
     (focus (s) (arr 2 i (if (== i 0) "focus" s)))
     (title (s) (arr 2 i (if (== i 0) "title" s)))
-    (store (k v) (arr 3 i (if (== i 0) "store" (if (== i 1) k v))))))
+    (store (k v) (arr 3 i (if (== i 0) "store" (if (== i 1) k v))))
+    (upload (t p m u f fl) (arr 7 i (if (== i 0) "upload" (if (== i 1) t (if (== i 2) p (if (== i 3) m (if (== i 4) u (if (== i 5) f fl))))))))
+    (abort (t) (arr 2 i (if (== i 0) "abort" t)))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes
@@ -108,6 +128,12 @@
 (test ui-out-no-fx (and (bytes.eq (ui.out (html.empty) (ui.none)) "0:") (bytes.eq (ui.fx-of "0:") "[]")))
 (test ui-fx-of-json (bytes.eq (ui.fx-of (ui.out (html.text "\xc3\xa9") (arr 2 i (if (== i 0) (make ui.fx after 300 "t\"ick") (make ui.fx title "a:b")))))
   "[[\"after\",300,\"t\\\"ick\"],[\"title\",\"a:b\"]]"))
+(test ui-files-lines (let fs (ui.files (bytes.cat3 (ui.file-line "f1" "a.png" 2048 "image/png") "\tblob:x\n" (ui.file-line "f2" "b c.pdf" 9 "application/pdf")))
+  (and (== (len fs) 2) (and (bytes.eq (. ui.file preview (get fs 0 (zero ui.file))) "blob:x")
+    (let b (get fs 1 (zero ui.file)) (and (bytes.eq (. ui.file name b) "b c.pdf") (and (== (. ui.file size b) 9) (bytes.eq (. ui.file preview b) ""))))))))
+(test ui-files-none (== (len (ui.files "")) 0))
+(test ui-upload-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx upload "p.sent" "p.progress" "POST" "/photos" "f1" "photo"))))
+  "[[\"upload\",\"p.sent\",\"p.progress\",\"POST\",\"/photos\",\"f1\",\"photo\"]]"))
 (prove bounded-ui-event-kind-has-no-tab ((in bytes)) (< (bytes.index-of-byte (. ui.ev kind (ui.event in)) 9) 0))
 (test ui-mount-carries-the-boot (bytes.eq (html.bytes (ui.mount "/a.wasm" "[\"x\"]" 7 (html.text "<b>")))
   "<div id=\"pure-root\" data-wasm=\"/a.wasm\" data-flags=\"[&quot;x&quot;]\" data-now=\"7\">&lt;b&gt;</div>"))

@@ -46,9 +46,12 @@
 (def html.url ((u bytes)) bytes (if (html.url-ok u) u "#"))
 (def html.attr-name ((name bytes)) bytes
   (let n (html.name name) (if (or (bytes.starts-with n "on") (bytes.eq n "srcdoc")) (bytes.concat "x-" n) n)))
+; blob: only in src: the shim makes blob: URLs only for raster images the user picked (framework/ui.js), which an
+; <img> shows and nothing runs; as a link one could open an HTML file in the page's origin
+(def html.blob-ok ((n bytes) (u bytes)) (and (bytes.eq n "src") (bytes.starts-with u "blob:")))
 (def html.attr ((name bytes) (value bytes)) html.attrs
   (let n (html.attr-name name)
-    (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) n (if (== i 2) "=\"" (if (== i 3) (html.esc (if (html.url-attr n) (html.url value) value)) "\"")))))))))
+    (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) n (if (== i 2) "=\"" (if (== i 3) (html.esc (if (and (html.url-attr n) (not (html.blob-ok n value))) (html.url value) value)) "\"")))))))))
 (def html.flag ((name bytes)) html.attrs (new html.attrs (bytes.concat " " (html.attr-name name)))) ; a boolean attribute: disabled, required
 (def html.no-attrs () html.attrs (new html.attrs ""))
 (def html.attrs+ ((a html.attrs) (b html.attrs)) html.attrs (new html.attrs (bytes.concat (. html.attrs _b a) (. html.attrs _b b))))
@@ -92,6 +95,8 @@
 (test html-urls (and (and (and (bytes.eq (html.url "/users/ada?x=1") "/users/ada?x=1") (bytes.eq (html.url "https://e.com/a:b") "https://e.com/a:b"))
     (and (bytes.eq (html.url "JavaScript:alert(1)") "#") (bytes.eq (html.url " javascript:x") "#")))
   (and (and (bytes.eq (html.url "data:text/html,x") "#") (bytes.eq (html.url "a/b:c") "a/b:c")) (and (bytes.eq (html.url "mailto:a@b.c") "mailto:a@b.c") (bytes.eq (html.url "java\tscript:x") "#")))))
+(test html-blob-src-only (and (bytes.eq (html.bytes (html.void "img" (html.attr "src" "blob:http://a/1"))) "<img src=\"blob:http://a/1\">")
+  (bytes.eq (html.bytes (html.el "a" (html.attr "href" "blob:http://a/1") (html.text "x"))) "<a href=\"#\">x</a>")))
 (test html-url-attr (bytes.eq (html.bytes (html.el "a" (html.attr "HREF" "javascript:alert(1)") (html.text "x"))) "<a href=\"#\">x</a>"))
 (test html-form (bytes.eq (html.bytes (html.form "/web/posts" "tok" (html.button "Go")))
   "<form method=\"post\" action=\"/web/posts\"><input type=\"hidden\" name=\"authenticity_token\" value=\"tok\"><button type=\"submit\">Go</button></form>"))
