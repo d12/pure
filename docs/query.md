@@ -90,6 +90,8 @@ expr=(shop.rename d 2 "Bea")
   (`docs/db-server.md`): `DIR` is a local copy (made by a snapshot the first time, caught up from the log after),
   the primary's commit lock is held for at most `--lock-s` seconds (default 10) while the expression runs, and the
   commit carries the full read log, so if the lock expired and something else committed, nothing is written.
+- The generated admin screens (`docs/admin.md`) write entries of the same format (`base=admin`), so `--audit`
+  lists changes made through either.
 - An expression that does not type as `db`, a trap or no change at all commits nothing. A dry run (no `--commit`)
   never writes, not even the audit entry.
 
