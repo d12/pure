@@ -21,7 +21,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   page.on("pageerror", e => errors.push(String(e)));
   await page.goto(url); await page.waitForFunction(() => window.pure);
   const kept = () => page.evaluate(async () => { const c = await caches.open("pure-pages"); return (await c.keys()).map(r => new URL(r.url).pathname).sort().join(" "); });
-  await page.waitForFunction(async () => { const c = await caches.open("pure-pages"); return (await c.keys()).length >= 5; }, null, { timeout: 5000 }).catch(() => {});
+  for (let i = 0; i < 100 && (await kept()).split(" ").length < 5; i++) await sleep(50); // waitForFunction takes an async predicate's promise as truthy
   check("the worker registers and keeps the page, module and shim", await kept() === "/ /jot.wasm /ui-x.js /ui-y.js /ui.js", await kept());
   const items = () => page.locator("#jot-list li").allTextContents().then(x => x.join("|"));
   const add = async t => { await page.fill("#jot-draft", t); await page.press("#jot-draft", "Enter"); };
