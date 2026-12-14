@@ -16,7 +16,7 @@
 #define TB_MAXC 32
 enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB, CK_REF };
 enum { HAS_CASCADE, HAS_NULLIFY, HAS_RESTRICT };
-typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
+typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], rdis[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
     int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32];
     int fenc[TB_MAXF], nek; char ekey[4][64]; int nh, hch[8], hnm[8], hmode[8]; } Table; /* fenc: 0, or 1 + the index in ekey of the key an encrypted field is under */
 typedef struct { int sym, from, to, via, vnp; long batch; } Migr;
@@ -138,7 +138,7 @@ static void tb_parse(SX *f, Table *t) {
     for (int i = 0; i < t->nf; i++) bprintf(&l, "f %s %d;", sym_name[t->fsym[i]], t->fty[i]);
     for (int i = 0; i < t->npk; i++) bprintf(&l, "k %d;", t->pk[i]);
     for (int x = 0; x < t->ni; x++) { bprintf(&l, "%c %s", t->irol[x] ? 'r' : t->isrch[x] ? 's' : t->iuniq[x] ? 'u' : 'i', sym_name[t->isym[x]]); for (int j = 0; j < t->inf[x]; j++) bprintf(&l, " %d", t->ifl[x][j]);
-        if (t->irol[x]) { bprintf(&l, " s"); for (int j = 0; j < t->rns[x]; j++) bprintf(&l, " %d", t->rsum[x][j]); bprintf(&l, " o %d", t->rord[x]); } bput(&l, ";", 1); }
+        if (t->irol[x]) { bprintf(&l, " s"); for (int j = 0; j < t->rns[x]; j++) bprintf(&l, " %d", t->rsum[x][j]); bprintf(&l, " o %d", t->rord[x]); if (t->rdis[x]) bprintf(&l, " d %d", t->rdis[x] - 1); } bput(&l, ";", 1); }
     for (int i = 0; i < t->nf; i++) if (t->fenc[i]) bprintf(&l, "e %d %s;", i, t->ekey[t->fenc[i] - 1]); /* only when present: earlier layouts keep their hashes */
     t->layout = hbytes(l.p, l.n); free(l.p);
 }
@@ -214,47 +214,59 @@ static void tb_rollup(Table *t, SX *c) {
     for (int i = 2; i < c->n; i++) { SX *k = c->kid[i]; if (k->k != 2 || k->n < 2 || k->kid[0]->k != 1) die("table %s: rollup %s: (by f...), (sum g...) or (order count|g)", tn(t), R);
         const char *h = sym_name[k->kid[0]->sym];
         if (!strcmp(h, "order")) { if (k->n != 2 || k->kid[1]->k != 1) die("table %s: rollup %s: (order count) or (order g)", tn(t), R); ord = k->kid[1]; continue; }
+        if (!strcmp(h, "distinct")) { int fi = k->n == 2 && k->kid[1]->k == 1 ? tb_field(t, k->kid[1]->sym) : -1; /* COUNT(DISTINCT g) per group */
+            if (fi < 0 || t->fty[fi] != T_INT || t->rdis[x]) die("table %s: rollup %s: one (distinct g) with g an int field", tn(t), R); t->rdis[x] = fi + 1; continue; }
         int by = !strcmp(h, "by"); if (!by && strcmp(h, "sum")) die("table %s: rollup %s: unknown clause %s", tn(t), R, h);
         for (int j = 1; j < k->n; j++) { int fi = k->kid[j]->k == 1 ? tb_field(t, k->kid[j]->sym) : -1;
             if (fi < 0 || t->fty[fi] != T_INT) die("table %s: rollup %s: %s names int fields", tn(t), R, h);
-            const char *fn = sym_name[t->fsym[fi]]; if (!by && (!strcmp(fn, "key") || !strcmp(fn, "count"))) die("table %s: rollup %s: a summed field cannot be named key or count", tn(t), R);
+            const char *fn = sym_name[t->fsym[fi]]; if (!by && (!strcmp(fn, "key") || !strcmp(fn, "count") || !strcmp(fn, "distinct"))) die("table %s: rollup %s: a summed field cannot be named key, count or distinct", tn(t), R);
             if (by) { if (t->inf[x] == 4) die("table %s: rollup %s: at most 4 by fields", tn(t), R); t->ifl[x][t->inf[x]++] = fi; }
             else { if (t->rns[x] == 8) die("table %s: rollup %s: at most 8 sums", tn(t), R); t->rsum[x][t->rns[x]++] = fi; } } }
     if (!t->inf[x]) die("table %s: rollup %s: needs (by f...)", tn(t), R);
-    if (ord) { const char *o = sym_name[ord->sym]; if (!strcmp(o, "count")) t->rord[x] = 0;
+    if (ord) { const char *o = sym_name[ord->sym]; if (!strcmp(o, "count")) t->rord[x] = 0; else if (!strcmp(o, "distinct") && t->rdis[x]) t->rord[x] = t->rns[x] + 1;
         else { for (int j = 0; j < t->rns[x]; j++) if (!strcmp(o, sym_name[t->fsym[t->rsum[x][j]]])) t->rord[x] = j + 1;
-            if (t->rord[x] < 0) die("table %s: rollup %s: order by count or by one of its sums", tn(t), R); } }
+            if (t->rord[x] < 0) die("table %s: rollup %s: order by count, distinct or one of its sums", tn(t), R); } }
 }
 /* Keys, inside the index range P \1 x:  P \1 x \0 by... -> be64 count, be64 sum...  (a group with no rows has no key)
- * and with order:  P \1 x \1 by-but-last desc(value) last -> ""  (desc(v) = key-int(~v): larger values sort first). */
+ * and with order:  P \1 x \1 by-but-last desc(value) last -> ""  (desc(v) = key-int(~v): larger values sort first),
+ * and with (distinct g):  P \1 x \2 by... g -> be64 rows of the group with that g. */
+#define RS(j) ((j) < ns ? sym_name[t->fsym[t->rsum[x][j]]] : "distinct") /* the group's j-th value after count: a sum, or the distinct count */
 static void tb_rollup_gen(Buf *o, Table *t, int x) {
-    const char *T = tn(t), *R = sym_name[t->isym[x]]; int n = t->inf[x], np = n - 1, ns = t->rns[x]; const int *fl = t->ifl[x]; const char *L = sym_name[t->fsym[fl[n - 1]]];
+    const char *T = tn(t), *R = sym_name[t->isym[x]]; int n = t->inf[x], np = n - 1, ns = t->rns[x], dis = t->rdis[x] - 1, NS = ns + (dis >= 0); const int *fl = t->ifl[x]; const char *L = sym_name[t->fsym[fl[n - 1]]];
     char k0[2] = { (char)(x + 1), 0 }, k1[2] = { (char)(x + 1), 1 }, k2[1] = { (char)(x + 2) };
-    bprintf(o, "(rec %s.%s (key int) (count int)", T, R); for (int j = 0; j < ns; j++) bprintf(o, " (%s int)", sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, ")\n");
+    bprintf(o, "(rec %s.%s (key int) (count int)", T, R); for (int j = 0; j < NS; j++) bprintf(o, " (%s int)", RS(j)); bprintf(o, ")\n");
     bprintf(o, "(def %s.%s.gpre (", T, R); tb_params(o, t, fl, np); bprintf(o, ") bytes (table.cat "); tb_pre(o, t, 1, k0, 2); bput(o, " ", 1); tb_encs(o, t, fl, np, NULL); bprintf(o, "))\n");
     bprintf(o, "(def %s.%s.opre (", T, R); tb_params(o, t, fl, np); bprintf(o, ") bytes (table.cat "); tb_pre(o, t, 1, k1, 2); bput(o, " ", 1); tb_encs(o, t, fl, np, NULL); bprintf(o, "))\n");
     bprintf(o, "(def %s.%s.key (", T, R); tb_params(o, t, fl, n); bprintf(o, ") bytes (table.cat (%s.%s.gpre", T, R); tb_names(o, t, fl, np, ""); bprintf(o, ") (table.key-int %s)))\n", L);
     /* a row's contribution: 1, then each summed field */
-    bprintf(o, "(def %s.%s.vals ((r %s) sign) (arr int) (arr %d i (* sign ", T, R, T, ns + 1);
-    for (int j = 0; j < ns; j++) bprintf(o, "(if (== i %d) (. %s %s r) ", j + 1, T, sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, "1"); for (int j = 0; j < ns; j++) bput(o, ")", 1); bprintf(o, ")))\n");
-    bprintf(o, "(def %s.%s.apply ((d db) (r %s) sign) db (table.roll d (%s.%s.key", T, R, T, T, R); tb_fields_of(o, t, fl, n, "r");
-    bprintf(o, ") (%s.%s.opre", T, R); tb_fields_of(o, t, fl, np, "r"); bprintf(o, ") (table.key-int (. %s %s r)) (%s.%s.vals r sign) %d))\n", T, L, T, R, t->rord[x]);
+    if (dis < 0) { bprintf(o, "(def %s.%s.vals ((r %s) sign) (arr int) (arr %d i (* sign ", T, R, T, ns + 1);
+        for (int j = 0; j < ns; j++) bprintf(o, "(if (== i %d) (. %s %s r) ", j + 1, T, sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, "1"); for (int j = 0; j < ns; j++) bput(o, ")", 1); bprintf(o, ")))\n");
+        bprintf(o, "(def %s.%s.apply ((d db) (r %s) sign) db (table.roll d (%s.%s.key", T, R, T, T, R); tb_fields_of(o, t, fl, n, "r");
+        bprintf(o, ") (%s.%s.opre", T, R); tb_fields_of(o, t, fl, np, "r"); bprintf(o, ") (table.key-int (. %s %s r)) (%s.%s.vals r sign) %d))\n", T, L, T, R, t->rord[x]); }
+    else { /* distinct: P \1 x \2 by... g -> be64 rows with that g in the group; the distinct count moves when one appears or goes */
+        char k2d[2] = { (char)(x + 1), 2 }; const char *D = sym_name[t->fsym[dis]];
+        bprintf(o, "(def %s.%s.pair (", T, R); tb_params(o, t, fl, n); bprintf(o, " (%s%s int)) bytes (table.cat (table.cat ", "g%", D); tb_pre(o, t, 1, k2d, 2); bput(o, " ", 1); tb_encs(o, t, fl, n, NULL); bprintf(o, ") (table.key-int g%%%s)))\n", D);
+        bprintf(o, "(def %s.%s.vals ((r %s) sign dd) (arr int) (arr %d i (if (== i %d) dd (* sign ", T, R, T, ns + 2, ns + 1);
+        for (int j = 0; j < ns; j++) bprintf(o, "(if (== i %d) (. %s %s r) ", j + 1, T, sym_name[t->fsym[t->rsum[x][j]]]); bprintf(o, "1"); for (int j = 0; j < ns; j++) bput(o, ")", 1); bprintf(o, "))))\n");
+        bprintf(o, "(def %s.%s.apply ((d db) (r %s) sign) db (let pk (%s.%s.pair", T, R, T, T, R); tb_fields_of(o, t, fl, n, "r"); bprintf(o, " (. %s %s r)) (let was (table.at64 (db-get d pk \"\") 0) (let now (+ was sign)\n", T, D);
+        bprintf(o, "  (table.roll (if (<= now 0) (db-del d pk) (db-put d pk (table.be64 now))) (%s.%s.key", T, R); tb_fields_of(o, t, fl, n, "r");
+        bprintf(o, ") (%s.%s.opre", T, R); tb_fields_of(o, t, fl, np, "r"); bprintf(o, ") (table.key-int (. %s %s r)) (%s.%s.vals r sign (if (and (<= was 0) (> now 0)) 1 (if (and (> was 0) (<= now 0)) -1 0))) %d)))))\n", T, L, T, R, t->rord[x]); }
     bprintf(o, "(def %s.%s.reindex ((d db) had (o %s) (r %s)) db (%s.%s.apply (if had (%s.%s.apply d o -1) d) r 1))\n", T, R, T, T, T, R, T, R);
     bprintf(o, "(def %s.%s.drop ((d db) (o %s)) db (%s.%s.apply d o -1))\n", T, R, T, T, R);
     /* T.valid: the groups are exactly what the rows give, rebuilt from scratch and compared key by key */
     bprintf(o, "(def %s.%s.counts ((d db) n) (let lo (db-rank d (%s.rows)) (let e (for i 0 n acc (db-empty) (%s.%s.apply acc (%s.at d (db-nth d (+ lo i) \"\")) 1))\n  (table.same-range d e ", T, R, T, T, R, T);
     tb_pre(o, t, 1, k0, 1); bput(o, " ", 1); tb_pre(o, t, 1, k2, 1); bprintf(o, "))))\n");
-    bprintf(o, "(def %s.%s.dec ((k bytes) (v bytes) at) %s.%s (new %s.%s (table.at-key-int k at) (table.at64 v 0)", T, R, T, R, T, R); for (int j = 0; j < ns; j++) bprintf(o, " (table.at64 v %d)", 8 * (j + 1)); bprintf(o, "))\n");
+    bprintf(o, "(def %s.%s.dec ((k bytes) (v bytes) at) %s.%s (new %s.%s (table.at-key-int k at) (table.at64 v 0)", T, R, T, R, T, R); for (int j = 0; j < NS; j++) bprintf(o, " (table.at64 v %d)", 8 * (j + 1)); bprintf(o, "))\n");
     bprintf(o, "(def %s.%s.get ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") %s.%s (let k (%s.%s.key", T, R, T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (%s.%s.dec k (db-get d k \"\") (- (len k) 8))))\n", T, R);
     /* the groups whose last by field is in [lo, hi), in order (days of a window), and their totals */
     bprintf(o, "(def %s.%s.range ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) (arr %s.%s) (let p (%s.%s.gpre", T, R, T, R); tb_names(o, t, fl, np, "");
     bprintf(o, ") (let a (db-rank d (table.cat p (table.key-int lo))) (let b (db-rank d (table.cat p (table.key-int (max lo hi))))\n  (arr (- b a) i (let k (db-nth d (+ a i) \"\") (%s.%s.dec k (db-get d k \"\") (len p))))))))\n", T, R);
     bprintf(o, "(def %s.%s.total ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) %s.%s (let g (%s.%s.range d", T, R, T, R); tb_names(o, t, fl, np, ""); bprintf(o, " lo hi) (new %s.%s (len g)", T, R);
-    bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s count (get g i (new %s.%s 0 0", T, R, T, R); for (int j = 0; j < ns; j++) bprintf(o, " 0"); bprintf(o, ")))))");
-    for (int j = 0; j < ns; j++) { const char *G = sym_name[t->fsym[t->rsum[x][j]]]; bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s %s (get g i (new %s.%s 0 0", T, R, G, T, R); for (int q = 0; q < ns; q++) bprintf(o, " 0"); bprintf(o, ")))))"); }
+    bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s count (get g i (new %s.%s 0 0", T, R, T, R); for (int j = 0; j < NS; j++) bprintf(o, " 0"); bprintf(o, ")))))");
+    for (int j = 0; j < NS; j++) { const char *G = RS(j); bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s %s (get g i (new %s.%s 0 0", T, R, G, T, R); for (int q = 0; q < NS; q++) bprintf(o, " 0"); bprintf(o, ")))))"); }
     bprintf(o, ")))\n");
     bprintf(o, "(def %s.%s.groups ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, ") (table.span d (%s.%s.gpre", T, R); tb_names(o, t, fl, np, ""); bprintf(o, ") 8))\n");
-    if (t->rord[x] >= 0) { const char *V = t->rord[x] ? sym_name[t->fsym[t->rsum[x][t->rord[x] - 1]]] : "count";
+    if (t->rord[x] >= 0) { const char *V = t->rord[x] ? RS(t->rord[x] - 1) : "count";
         /* the leaderboard: the top limit groups, and one group's place (1 = first; 0 if it has no rows) */
         bprintf(o, "(def %s.%s.top ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " limit) (arr %s.%s) (let p (%s.%s.opre", T, R, T, R); tb_names(o, t, fl, np, "");
         bprintf(o, ") (let a (db-rank d p) (arr (min (max 0 limit) (table.span d p 16)) i (%s.%s.get d", T, R); tb_names(o, t, fl, np, ""); bprintf(o, " (table.at-key-int (db-nth d (+ a i) \"\") (+ (len p) 8)))))))\n");

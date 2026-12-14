@@ -132,7 +132,7 @@ Crux's leaderboards, analytics and counter caches are SQL `GROUP BY`s and `count
   (rollup per-day (by gym day) (sum points)))                ; analytics: sends and points per day
 ```
 
-`(by f...)`: one to four `int` fields, the group. `(sum g...)`: up to eight `int` fields summed per group (the row count is always kept). `(order count)` or `(order g)`: the groups sharing all but the last `by` field are also kept sorted by that aggregate, largest first, ties by the last `by` field ascending. Each rollup generates:
+`(by f...)`: one to four `int` fields, the group. `(sum g...)`: up to eight `int` fields summed per group (the row count is always kept). `(distinct g)`: also the number of distinct values of the `int` field `g` among the group's rows (SQL's `COUNT(DISTINCT g)`), in the group's `distinct` field. `(order count)`, `(order distinct)` or `(order g)`: the groups sharing all but the last `by` field are also kept sorted by that aggregate, largest first, ties by the last `by` field ascending. Each rollup generates:
 
 | Definition | Meaning |
 |---|---|
@@ -150,7 +150,9 @@ Keys, inside the table's index range: `P \1 x \0 by...` → `be64 count, be64 su
 
 **Cost.** Sandbox Xeon, `pure run`, one arena transaction, 100,000 sends over 50 gyms and 5,000 users: saving a row with three rollups (counter, ordered board, daily) takes 20.8 µs against 4.0 µs for the same table without them (about 5.5 µs per rollup, mostly the order entry's delete and put); `top 10` plus one user's `place` takes 6.8 µs.
 
-**Not covered.** `COUNT DISTINCT` (Crux counts a climber's repeat sends of a climb once): keep a table keyed by the distinct pair and roll that up. Minimum and maximum are not maintainable by adding and subtracting; use an ordered index. Aggregates over fields of other tables (a setter's likes, through the climb) need the value copied onto the row, or a job.
+**Distinct counts.** `(rollup climbers (by gym) (distinct user))` counts the climbers who sent at a gym, a repeat send counting once. It keeps one more key per (group, value), `P \1 x \2 by... g` → `be64` rows with that value, and moves the group's `distinct` by one when a value's first row arrives or its last row goes; `T.valid` rebuilds these too. `(rollup reach (by gym climb) (distinct user) (order distinct))` ranks a gym's climbs by how many climbers sent them (`examples/rollup.pure`). `total` sums `distinct` over the groups in the range, which is not the distinct count of the range.
+
+**Not covered.** Minimum and maximum are not maintainable by adding and subtracting; use an ordered index. Aggregates over fields of other tables (a setter's likes, through the climb) need the value copied onto the row, or a job.
 
 ## References and cascades
 
