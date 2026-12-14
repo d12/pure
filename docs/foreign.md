@@ -59,7 +59,7 @@ The AVX-512 AES-GCM code alone is 700 KB on x86-64. `-ffunction-sections` plus `
 
 ## The boundary (`src/foreign.c`, `src/foreign_tls.c`)
 
-The functions the rest of the runtime calls (`sha256*`, `hash_n`, `hmac256`, `hkdf_n`, `gcm_*`, `ecdsa_verify`,
+The functions the rest of the runtime calls (`sha256*`, `hash_n`, `hmac256`, `md_hash`, `hmac_md`, `hkdf_n`, `gcm_*`, `ecdsa_verify`,
 `rsa_pkcs1_verify`, `p256_pub`, `p256_ecdh`, `p256_sign`, `rsa_sign256`, and `tls_*`) are defined in
 `src/foreign.c` and `src/foreign_tls.c`. The in-tree versions in `src/crypto.c` and `src/tls.c` are renamed
 `own_*`. `PURE_CRYPTO` chooses the mode at run time:
@@ -75,6 +75,7 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 | Primitive | Contract (what proofs may assume) | Checked at run time by |
 |---|---|---|
 | `hmac-sha256`, `sha256`, `mac`, `blake3` | 32 bytes | the wrapper (HMAC length) |
+| `md5`, `hmac-md5` / `sha1`, `hmac-sha1` | 16 / 20 bytes | the wrapper (HMAC length) |
 | `sign` | 64 bytes; `(sig-verify (++ "E" (public-key n)) m (sign n m)) = 1` | p256_sign verifies every signature it makes under the key's public key |
 | `public-key`, `p256-public` | 65 bytes starting 04 (`p256-public`: or "" unless a 32-byte scalar) | the wrapper (point encoding) |
 | `sig-verify` | 0 or 1 | by construction |

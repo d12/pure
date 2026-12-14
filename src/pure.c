@@ -48,6 +48,7 @@
 #include <openssl/err.h>
 #include <openssl/hkdf.h>
 #include <openssl/hmac.h>
+#include <openssl/md5.h>
 #include <openssl/nid.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>

@@ -21,6 +21,8 @@ typedef OwnSha256 Sha256; typedef OwnGcm Gcm;
 #define hash_n own_hash_n
 #define hmac256 own_hmac256
 #define hkdf_n own_hkdf_n
+#define md_hash own_md
+#define hmac_md own_hmac_md
 #define gcm_init own_gcm_init
 #define gcm_init256 own_gcm_init256
 #define gcm_seal own_gcm_seal
@@ -73,6 +75,18 @@ static void hmac256(const u8 *key, size_t kn, const void *msg, size_t mn, u8 *ou
     u8 o[32]; if (m == 2) own_hmac256(key, kn, msg, mn, o); /* first: out may be the key or the message */
     unsigned ol = 0; if (!HMAC(EVP_sha256(), key, kn, msg, mn, out, &ol) || ol != 32) fx_broke("HMAC-SHA256", "no 32-byte tag");
     if (m == 2 && memcmp(o, out, 32)) fx_differ("HMAC-SHA256");
+}
+static void md_hash(int alg, const void *p, size_t n, u8 *out) { /* MD5 (alg 16) or SHA-1 (20) */
+    int m = fxm(); if (m == 1) { own_md(alg, p, n, out); return; }
+    u8 o[20]; if (m == 2) own_md(alg, p, n, o);
+    if (alg == 16) MD5(p, n, out); else if (alg == 20) SHA1(p, n, out); else fx_broke("hash", "no MD5/SHA-1 of that length");
+    if (m == 2 && memcmp(o, out, alg)) fx_differ(alg == 16 ? "MD5" : "SHA-1");
+}
+static void hmac_md(int alg, const u8 *key, size_t kn, const void *msg, size_t mn, u8 *out) {
+    int m = fxm(); if (m == 1) { own_hmac_md(alg, key, kn, msg, mn, out); return; }
+    u8 o[20]; if (m == 2) own_hmac_md(alg, key, kn, msg, mn, o);
+    unsigned ol = 0; if (!HMAC(alg == 16 ? EVP_md5() : EVP_sha1(), key, kn, msg, mn, out, &ol) || ol != (unsigned)alg) fx_broke(alg == 16 ? "HMAC-MD5" : "HMAC-SHA1", "a tag of the wrong length");
+    if (m == 2 && memcmp(o, out, alg)) fx_differ(alg == 16 ? "HMAC-MD5" : "HMAC-SHA1");
 }
 static void hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t sn, const u8 *info, size_t inn, u8 *out, size_t on) { /* RFC 5869 */
     int m = fxm(); if (m == 1) { own_hkdf_n(hl, ikm, in, salt, sn, info, inn, out, on); return; }
