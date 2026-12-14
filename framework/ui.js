@@ -36,7 +36,7 @@ export async function start(root, url, flags = "", now, hot = false) {
       try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
       if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
       const [view, fx] = split(out);
-      morph(root, view);
+      morph(root, view); dialogs();
       for (const f of fx) effect(f);
     }
     busy = false;
@@ -52,7 +52,7 @@ export async function start(root, url, flags = "", now, hot = false) {
     const x = await load(next); busy = true; let out;
     try { for (const [m, t] of log) out = x.step(m, t); }
     catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e); busy = false; drain(); return; }
-    app = x; swaps++; if (out) morph(root, split(out)[0]); busy = false;
+    app = x; swaps++; if (out) { morph(root, split(out)[0]); dialogs(); } busy = false;
     drain();
   }
   if (hot) { // ask for the module's ETag; a new one is a rebuild (pure wasm --watch, pure serve --reload --files)
@@ -92,6 +92,26 @@ export async function start(root, url, flags = "", now, hot = false) {
       case "abort": { const x = xhrs.get(f[1]); if (x) x.abort(); break; }
     }
   }
+  // Modal dialogs (view.modal): one that appears is opened with showModal(), so focus moves in and stays in and the
+  // page behind it is inert; Escape or a click on the backdrop closes it natively and sends its data-cancel event (the
+  // app then stops rendering it; one still rendered is opened again: the model decides).  When it leaves, focus goes
+  // back to where it was when the dialog opened.
+  const openers = new Map();
+  function dialogs() {
+    for (const [d, o] of openers) if (!d.isConnected || !d.open) { openers.delete(d); if (!d.isConnected && o && o.isConnected) o.focus(); }
+    for (const d of root.querySelectorAll("dialog[data-modal]")) if (!d.open) { openers.set(d, document.activeElement); try { d.showModal(); } catch (e) {} }
+  }
+  root.addEventListener("close", e => { const d = e.target; if (d.tagName === "DIALOG" && d.isConnected && d.dataset.cancel) send(d.dataset.cancel, d.dataset.arg || "", ""); }, true);
+  root.addEventListener("click", e => { const d = e.target; if (d.tagName !== "DIALOG" || !d.open || !d.dataset.cancel) return;
+    const r = d.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) d.close(); });
+  // data-keydown=KIND data-keys="Escape ArrowDown ctrl+s": those keys, pressed on the element or inside it, are sent
+  // as KIND with the key as value, and the browser's own action for them is prevented.  The nearest such element wins.
+  root.addEventListener("keydown", e => {
+    if (e.isComposing || !e.key) return;
+    const k = (e.ctrlKey ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.metaKey ? "meta+" : "") + (e.shiftKey && e.key.length > 1 ? "shift+" : "") + e.key;
+    for (let t = e.target; t && t.nodeType === 1; t = t === root ? null : t.parentNode)
+      if (t.dataset.keydown && (t.dataset.keys || "").split(" ").includes(k)) { e.preventDefault(); send(t.dataset.keydown, t.dataset.arg || "", k); return; }
+  });
   const target = e => { const t = e.target.closest && e.target.closest("[data-ev]"); return t && root.contains(t) ? t : null; };
   root.addEventListener("click", e => {
     const t = target(e); if (!t || t.tagName === "FORM" || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
@@ -165,7 +185,7 @@ function kids(a, b) {
 function patch(x, y) {
   if (x.nodeType === 3 || x.nodeType === 8) { if (x.data !== y.data) x.data = y.data; return; }
   for (const { name, value } of y.attributes) if (x.getAttribute(name) !== value) x.setAttribute(name, value);
-  for (const { name } of [...x.attributes]) if (!y.hasAttribute(name)) x.removeAttribute(name);
+  for (const { name } of [...x.attributes]) if (!y.hasAttribute(name) && !(name === "open" && x.tagName === "DIALOG")) x.removeAttribute(name); // showModal's open is the shim's
   if (x.tagName === "SELECT") kids(x, y); // its options first: the value below picks one of them
   if ((x.tagName === "INPUT" && x.type !== "file") || x.tagName === "TEXTAREA" || x.tagName === "SELECT") { // a file input's files are the user's: the page cannot set them
     // every keystroke is a step, so the model already holds what the field shows: a difference is the app's own

@@ -1,0 +1,91 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure
+; Keyboard and dialogs (docs/frontend-wasm.md, "Keyboard and dialogs"): a list a keyboard drives (a listbox: arrows,
+; Home, End, Delete, with aria-activedescendant), and a modal dialog that confirms a delete.  The dialog is
+; view.modal: the shim opens it with showModal(), so focus moves in (to Cancel, the safe answer) and stays in, Escape or
+; a click outside cancels, and focus returns to the list when it closes.  Nothing is deleted without the dialog's yes
+; (kb-deletes-only-after-asking).  In the browser:
+;   pure wasm FILES -o keys.wasm --step kb.main;  pure serve FILES kb.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/keys-browser.cjs runs it in Chromium.
+(rec kb.model (items (arr bytes)) (sel int) (asking int) (note bytes))
+(def kb.init () kb.model
+  (new kb.model (arr 5 i (if (== i 0) "Apples" (if (== i 1) "Bread" (if (== i 2) "Coffee" (if (== i 3) "Dates" "Eggs"))))) 0 0 ""))
+(def kb.clamp (i n) (max 0 (min i (- n 1))))
+(def kb.ask ((m kb.model)) kb.model (if (> (len (. kb.model items m)) 0) (with kb.model m (asking 1) (note "")) m))
+(def kb.key ((m kb.model) (k bytes)) kb.model
+  (let n (len (. kb.model items m)) (let s (. kb.model sel m)
+    (if (bytes.eq k "ArrowDown") (with kb.model m (sel (kb.clamp (+ s 1) n)))
+      (if (bytes.eq k "ArrowUp") (with kb.model m (sel (kb.clamp (- s 1) n)))
+        (if (bytes.eq k "Home") (with kb.model m (sel 0))
+          (if (bytes.eq k "End") (with kb.model m (sel (kb.clamp n n)))
+            (if (bytes.eq k "Delete") (kb.ask m) m))))))))
+(def kb.confirm ((m kb.model)) kb.model ; delete the selected item: only once the dialog said yes
+  (if (not (. kb.model asking m)) m
+    (let xs (. kb.model items m) (let s (. kb.model sel m) (let n (len xs)
+      (if (or (< s 0) (>= s n)) (with kb.model m (asking 0))
+        (new kb.model (arr (- n 1) i (get xs (if (< i s) i (+ i 1)) "")) (kb.clamp s (- n 1)) 0 (bytes.cat3 "Deleted " (get xs s "") "."))))))))
+(sum kb.event (none) (key (k bytes)) (pick (i int)) (delete) (confirm) (cancel))
+(def kb.decode ((e ui.ev)) kb.event
+  (if (ui.is e "kb.key") (make kb.event key (. ui.ev value e)) (if (ui.is e "kb.pick") (make kb.event pick (ui.arg e))
+    (if (ui.is e "kb.delete") (make kb.event delete) (if (ui.is e "kb.confirm") (make kb.event confirm)
+      (if (ui.is e "kb.cancel") (make kb.event cancel) (make kb.event none)))))))
+(def kb.update ((m kb.model) (e kb.event)) kb.model
+  (case kb.event e
+    (none () m)
+    (key (k) (if (. kb.model asking m) m (kb.key m k)))
+    (pick (i) (if (. kb.model asking m) m (with kb.model m (sel (kb.clamp i (len (. kb.model items m)))))))
+    (delete () (kb.ask m))
+    (confirm () (kb.confirm m))
+    (cancel () (with kb.model m (asking 0)))))
+
+(def kb.option-id (i) bytes (bytes.concat "kb-i" (bytes.format-int i)))
+(def kb.tree ((m kb.model)) (arr view.node)
+  (let xs (. kb.model items m) (let s (. kb.model sel m)
+    (view.cat4
+      (view.leaf (view.text (view.n "h1") "Shopping list"))
+      (view.el (view.label (view.keys (view.attr (view.attr (view.attr (view.id (view.n "ul") "kb-list") "role" "listbox") "tabindex" "0")
+                  "aria-activedescendant" (if (> (len xs) 0) (kb.option-id s) "")) "kb.key" "ArrowUp ArrowDown Home End Delete") "Items")
+        (view.flat (arr (len xs) i (view.leaf (view.text (view.attr (view.attr (view.attr (view.key (view.on-arg (view.id (view.n "li") (kb.option-id i)) "kb.pick" (bytes.format-int i)) (get xs i ""))
+          "role" "option") "aria-selected" (if (== i s) "true" "false")) "tabindex" "-1") (get xs i ""))))))
+      (view.cat
+        (view.leaf (view.text (view.disabled (view.on (view.id (view.n "button") "kb-delete") "kb.delete") (== (len xs) 0)) "Delete selected"))
+        (view.leaf (view.text (view.attr (view.id (view.n "p") "kb-note") "role" "status") (. kb.model note m))))
+      (if (not (. kb.model asking m)) (view.none)
+        (view.el (view.modal (view.id (view.n "dialog") "kb-ask") "kb.cancel" "kb-ask-h")
+          (view.cat3
+            (view.leaf (view.text (view.id (view.n "h2") "kb-ask-h") (bytes.cat3 "Delete " (get xs s "") "?")))
+            (view.leaf (view.text (view.attr (view.on (view.id (view.n "button") "kb-no") "kb.cancel") "autofocus" "") "Cancel"))
+            (view.leaf (view.text (view.on (view.id (view.n "button") "kb-yes") "kb.confirm") "Delete")))))))))
+
+(rec kb.in (state kb.model) (in bytes))
+(rec kb.out (state kb.model) (out bytes))
+(def kb.go ((m kb.model) (msg bytes)) kb.model (let e (ui.event msg) (if (ui.is e "init") (kb.init) (kb.update m (kb.decode e)))))
+(def kb.main ((x kb.in)) kb.out (let m (kb.go (. kb.in state x) (. kb.in in x)) (new kb.out m (ui.out (view.html (kb.tree m)) (ui.none)))))
+
+(def kb.run ((msgs (arr bytes))) kb.model (for i 0 (len msgs) m (kb.init) (kb.go m (get msgs i ""))))
+(def kb.page ((m kb.model)) bytes (html.bytes (view.html (kb.tree m))))
+(test kb-arrows-move (let m (kb.run (arr 3 i (if (== i 2) (ui.msg "kb.key" "" "ArrowUp") (ui.msg "kb.key" "" "ArrowDown"))))
+  (and (== (. kb.model sel m) 1) (bytes.contains (kb.page m) "aria-activedescendant=\"kb-i1\""))))
+(test kb-end-and-clamp (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.key" "" "End") (ui.msg "kb.key" "" "ArrowDown")))) (== (. kb.model sel m) 4)))
+(test kb-delete-asks-first (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.key" "" "ArrowDown") (ui.msg "kb.key" "" "Delete"))))
+  (and (== (len (. kb.model items m)) 5) (bytes.contains (kb.page m) "<dialog id=\"kb-ask\" data-modal=\"\" data-cancel=\"kb.cancel\" aria-labelledby=\"kb-ask-h\" aria-modal=\"true\"><h2 id=\"kb-ask-h\">Delete Bread?</h2>"))))
+(test kb-confirm-deletes (let m (kb.run (arr 3 i (if (== i 0) (ui.msg "kb.key" "" "ArrowDown") (if (== i 1) (ui.msg "kb.delete" "" "") (ui.msg "kb.confirm" "" "")))))
+  (and (bytes.eq (bytes.join (. kb.model items m)) "ApplesCoffeeDatesEggs") (and (bytes.eq (. kb.model note m) "Deleted Bread.") (not (bytes.contains (kb.page m) "<dialog"))))))
+(test kb-cancel-keeps (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.delete" "" "") (ui.msg "kb.cancel" "" "")))) (and (== (len (. kb.model items m)) 5) (not (. kb.model asking m)))))
+(test kb-keys-wait-while-asking (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.delete" "" "") (ui.msg "kb.key" "" "ArrowDown")))) (== (. kb.model sel m) 0)))
+(test kb-accessible (and (bytes.eq (view.a11y (kb.tree (kb.init))) "") (bytes.eq (view.a11y (kb.tree (kb.run (arr 1 i (ui.msg "kb.delete" "" ""))))) "")))
+; nothing is deleted unless the dialog was showing when the yes came
+(prove kb-deletes-only-after-asking ((m kb.model) (e kb.event))
+  (or (== (len (. kb.model items (kb.update m e))) (len (. kb.model items m))) (. kb.model asking m)))
+; the selection stays on an item
+(prove kb-selection-in-range ((m kb.model) (e kb.event))
+  (let n (len (. kb.model items m)) (let m2 (kb.update m e) (let s (. kb.model sel m2)
+    (or (or (< (. kb.model sel m) 0) (>= (. kb.model sel m) n)) (or (== (len (. kb.model items m2)) 0) (and (>= s 0) (< s (len (. kb.model items m2))))))))))
+(prove wrong-kb-delete-key-deletes ((m kb.model) (e kb.event)) (== (len (. kb.model items (kb.update m e))) (len (. kb.model items m))))
+
+(def kb.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (html.page 200 (ui.doc "Shopping list" (html.empty) "/ui.js" (ui.mount "/keys.wasm" "" (. http.request now q) (view.html (kb.tree (kb.init))))))
+      (http.respond 404 "not found\n")))))
+(def kb.serve ((x http.in)) http.out (http.send (kb.handle (http.parse x))))
