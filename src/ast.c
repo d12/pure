@@ -43,6 +43,8 @@ enum { D_FN, D_TEST, D_PROVE, D_REC, D_CONTRACT }; /* a contract's callees are [
 typedef struct Def {
     int sym; u8 kind; int np, nloc, line; Node *body; /* line: where the form starts in its file (diagnostics only, never hashed) */
     int pty[6], rty; int *lty;   /* parameter, result and local types */
+    int psym[6];          /* parameter names, for messages (never hashed) */
+    u8 unann;             /* params written without a type (so int): a type error on one says so (never hashed) */
     int nf, *fname, *fty;        /* records: field names and types */
     int nv, *vname, *vnf, **vfname, **vfty; /* sums (kind D_REC, nv > 0): variants and their fields */
     H sh;                 /* shallow hash: body with callees by name */
@@ -71,14 +73,14 @@ static void db_smt_sort(Buf *b); static void db_smt_dflt(Buf *b); static int db_
 static Node *fx_lv[4096]; static int fx_lg[4096], fx_gen, fx_gens; /* let-bound values of the frame smt.c is encoding, for the foreign laws (db.c) */
 static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* static callers */
 
-static int env_sym[4096], env_idx[4096], env_n, cur_nloc;
+static int env_sym[4096], env_idx[4096], env_ty[4096], env_n, cur_nloc, cb_ty = -1; /* env_ty: the local's type when this form's text tells it (sx_ty), else -1 */
 static int *cl_buf; static int cl_n, cl_cap;
 static Node *conv(SX *x); static Node *zero_node(int t, int depth);
 static int lsp_locals, lsp_lname[4096], lsp_lline[4096]; /* src/lsp.c: hover shows a local's type */
 static Node *conv_bind(SX *name, SX *rest, int *idx) {
     if (name->k != 1) die("binder must be a name");
     if (lsp_locals && cur_nloc < 4096) { lsp_lname[cur_nloc] = name->sym; lsp_lline[cur_nloc] = name->line; }
-    *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_n++; (void)rest; return NULL;
+    *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_ty[env_n] = cb_ty; cb_ty = -1; env_n++; (void)rest; return NULL;
 }
 /* A loop that owns its accumulator updates it in place.  (set a i v) and (bset s i v) are functional (a copy with
  * one element changed), so a fold that writes one element a step is O(n) a step.  When a for/while accumulator is
@@ -271,8 +273,44 @@ static int float_lit(const char *s, double *out) {
     if (*p == 'e' || *p == 'E') { ex = 1; p++; if (*p == '+' || *p == '-') p++; const char *e0 = p; while (*p >= '0' && *p <= '9') p++; if (p == e0) return 0; }
     if (*p || (!pt && !ex)) return 0; *out = strtod(s, 0); return 1;
 }
+/* The type of an expression as far as this form's own text and the definitions read before it tell, or -1.  Used only
+ * to resolve (. field e) to (. R field e): the node conv makes names R, so the definition's hash, code key and proofs are
+ * those of the explicit form, and the type check still confirms e is an R.  A later edit that changes what e is (a
+ * callee's result type) is refused by that check, exactly as with R written out. */
+static int sx_rec_ty(int R) { Def *r = R < MAXSYM ? defs[R] : NULL; return r && r->kind == D_REC ? rec_of(R) : -1; }
+static int sx_ty(SX *x) {
+    if (x->k == 0) return T_INT; if (x->k == 3) return T_BYTES;
+    if (x->k == 1) { for (int i = env_n - 1; i >= 0; i--) if (env_sym[i] == x->sym) return env_ty[i]; double d; return float_lit(sym_name[x->sym], &d) ? T_F64 : -1; }
+    x = sugar(x); if (x->k != 2) return sx_ty(x); if (!x->n || x->kid[0]->k != 1) return -1;
+    int h = x->kid[0]->sym; const char *hn = sym_name[h];
+    if ((h == S_new || h == S_make || !strcmp(hn, "with")) && x->n >= 2 && x->kid[1]->k == 1) return sx_rec_ty(x->kid[1]->sym);
+    if (!strcmp(hn, "zero") && x->n == 2) { SX *t = x->kid[1]; if (t->k == 1) { if (t->sym == S_int) return T_INT; if (t->sym == S_bytes) return T_BYTES; if (t->sym == S_db) return T_DB; return sx_rec_ty(t->sym); } return -1; }
+    if (h == S_dot && (x->n == 3 || x->n == 4)) { int R = -1, f = x->kid[x->n - 2]->k == 1 ? x->kid[x->n - 2]->sym : -1;
+        if (x->n == 4) R = x->kid[1]->k == 1 ? x->kid[1]->sym : -1; else { int t = sx_ty(x->kid[2]); R = t >= 0 && tkind[t] == 3 ? telem[t] : -1; }
+        Def *r = R >= 0 && R < MAXSYM ? defs[R] : NULL; if (!r || r->kind != D_REC || r->nv) return -1;
+        for (int i = 0; i < r->nf; i++) if (r->fname[i] == f) return r->fty[i]; return -1; }
+    if (h == S_get && x->n == 4) { int t = sx_ty(x->kid[1]); return t >= 0 && tkind[t] == 2 ? telem[t] : sx_ty(x->kid[3]); }
+    if (h == S_if && x->n == 4) { int t = sx_ty(x->kid[2]); return t >= 0 ? t : sx_ty(x->kid[3]); }
+    if (h == S_len || h == S_bget) return T_INT;
+    if (!strcmp(hn, "flat") || h == S_bytes) return T_BYTES;
+    for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) return T_INT;
+    Def *c = h < MAXSYM ? defs[h] : NULL; if (c && c->kind == D_FN) return c->rty; /* a callee read before this form: its declared result */
+    return -1;
+}
+static void unknown_var(SX *x) { /* an unbound name: say what was probably meant */
+    const char *s = sym_name[x->sym], *w = word_hint(s); char near[200] = ""; int m = 0;
+    for (int i = env_n - 1; i >= 0 && m < 150; i--) { const char *c = sym_name[env_sym[i]]; if (c[0] != '%' && c[0] != '$' && near_name(s, c) && !strstr(near, c)) m += snprintf(near + m, sizeof near - m, "%s%s", m ? ", " : "", c); }
+    Def *d = defs[x->sym];
+    if (strpbrk(s, "[]{}")) die("unknown variable %s: only ( and ) group in Pure; [ ] and { } are not syntax", s);
+    if (d && d->kind == D_FN) die("%s is a function, not a value: call it as (%s ...); there are no function values", s, s);
+    if (d && d->kind == D_REC) die("%s is a type, not a value: build one with (%s %s ...)", s, d->nv ? "make" : "new", s);
+    if (w) die("unknown variable %s: %s", s, w);
+    if (m) die("unknown variable %s (did you mean %s?)", s, near);
+    die("unknown variable %s (locals are bound by the parameters, let, lets, chain, for, while, arr, bytes, flat and case arms)", s);
+}
 static Node *conv(SX *x) {
     if (x->line) diag_line = x->line;
+    if (x->k == 2) { x = sugar(x); if (x->k != 2) return conv(x); }
     if (x->k == 0) { Node *e = mk(K_INT, 0); e->v = x->v; return e; }
     if (x->k == 3) { Node *e = mk(K_STR, 0); e->v = x->v; e->str = x->str; return e; }
     if (x->k == 1) {
@@ -280,27 +318,32 @@ static Node *conv(SX *x) {
         if (!strcmp(sym_name[x->sym], "true")) { Node *e = mk(K_INT, 0); e->v = 1; return e; }
         if (!strcmp(sym_name[x->sym], "false")) { Node *e = mk(K_INT, 0); e->v = 0; return e; }
         { const char *t = sym_name[x->sym]; double d; if (float_lit(t, &d)) { Node *e = mk(K_INT, 0); e->op = 2; memcpy(&e->v, &d, 8); return e; } } /* 1.5, -2.0e-3: a float */
-        die("unknown variable %s", sym_name[x->sym]);
+        unknown_var(x);
     }
-    if (!x->n || x->kid[0]->k != 1) die("bad form");
+    if (!x->n) die("() is not an expression: every form is (name parts...)");
+    if (x->kid[0]->k != 1) die("a form starts with a name, as in (f x) or (if c a b); here it starts with %s (there are no function values, and a value is never called)", x->kid[0]->k == 2 ? "another form" : x->kid[0]->k == 3 ? "a string" : "a number");
     int h = x->kid[0]->sym;
-    if (h == S_if) { if (x->n != 4) die("(if cond then else): if takes 3, given %d", x->n - 1); Node *e = mk(K_IF, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
+    if (h == S_if) { if (x->n != 4) { int el = 0; for (int i = 1; i < x->n; i++) el |= x->kid[i]->k == 1 && !strcmp(sym_name[x->kid[i]->sym], "else");
+            die("(if cond then else): if takes 3, given %d%s", x->n - 1, el ? "; there is no else keyword: the third part is the else" : x->n < 4 ? "; every if has an else (an expression always has a value)" : "; for several tests, (cond t1 v1 t2 v2 default)"); } Node *e = mk(K_IF, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
     if (h == S_and || h == S_or) { if (x->n != 3) die("(%s a b) takes 2, given %d", sym_name[h], x->n - 1); Node *e = mk(h == S_and ? K_AND : K_OR, 2); e->kid[0] = conv(x->kid[1]); e->kid[1] = conv(x->kid[2]); return e; }
     if (h == S_let) {
-        if (x->n != 4) die("(let x value body): let takes 3, given %d", x->n - 1); Node *e = mk(K_LET, 2); e->kid[0] = conv(x->kid[2]);
-        int save = env_n; conv_bind(x->kid[1], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e;
+        if (x->n > 1 && x->kid[1]->k == 2) die("(let x value body): let binds one bare name, not a list; for several, (lets a 1 b 2 body)");
+        if (x->n != 4) die("(let x value body): let takes 3, given %d%s", x->n - 1, x->n > 4 && (x->n - 2) % 2 == 0 ? "; for several bindings, (lets a 1 b 2 body)" : "");
+        Node *e = mk(K_LET, 2); int t = sx_ty(x->kid[2]); e->kid[0] = conv(x->kid[2]);
+        int save = env_n; cb_ty = t; conv_bind(x->kid[1], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e;
     }
-    if (h == S_len) { if (x->n != 2) die("(len a)"); Node *e = mk(K_LEN, 1); e->kid[0] = conv(x->kid[1]); return e; }
+    if (h == S_len) { if (x->n != 2) die("(len a): len takes 1, given %d", x->n - 1); Node *e = mk(K_LEN, 1); e->kid[0] = conv(x->kid[1]); return e; }
     if (!strcmp(sym_name[h], "zero")) { if (x->n != 2) die("(zero T): the zero value of type T"); return zero_node(parse_type(x->kid[1]), 0); }
-    if (h == S_get || h == S_bget) { if (x->n != 4) die("(get a i default)"); Node *e = mk(h == S_get ? K_GET : K_BGET, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
+    if (h == S_get || h == S_bget) { if (x->n != 4) die("(%s a i default): %s takes 3, given %d (the default is what an index out of range reads)", sym_name[h], sym_name[h], x->n - 1); Node *e = mk(h == S_get ? K_GET : K_BGET, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
     if (h == S_arr || h == S_bytes) { /* (arr n i body): element i is body, for i in [0, max(n,0)) */
-        if (x->n != 4) die("(arr n i body)"); Node *e = mk(h == S_arr ? K_ARR : K_BYTES, 2); e->kid[0] = conv(x->kid[1]);
-        int save = env_n; conv_bind(x->kid[2], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e; }
+        if (x->n != 4) die("(%s n i body): %s takes 3, given %d%s", sym_name[h], sym_name[h], x->n - 1, h == S_arr ? "; a literal array is (arr-of a b c)" : "");
+        Node *e = mk(h == S_arr ? K_ARR : K_BYTES, 2); e->kid[0] = conv(x->kid[1]);
+        int save = env_n; cb_ty = T_INT; conv_bind(x->kid[2], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e; }
     if (h == S_for || h == S_while) {
-        int w = h == S_while; if (x->n != 7 + w) die("for/while arity");
-        Node *e = mk(K_FOR, 5);
+        int w = h == S_while; if (x->n != 7 + w) die(w ? "(while i lo hi acc init cond body): while takes 7, given %d" : "(for i lo hi acc init body): for takes 6, given %d", x->n - 1);
+        Node *e = mk(K_FOR, 5); int at = sx_ty(x->kid[5]);
         e->kid[0] = conv(x->kid[2]); e->kid[1] = conv(x->kid[3]); e->kid[2] = conv(x->kid[5]);
-        int save = env_n; conv_bind(x->kid[1], 0, &e->a); int acc; conv_bind(x->kid[4], 0, &acc); e->v = acc;
+        int save = env_n; cb_ty = T_INT; conv_bind(x->kid[1], 0, &e->a); int acc; cb_ty = at; conv_bind(x->kid[4], 0, &acc); e->v = acc;
         e->kid[3] = w ? conv(x->kid[6]) : NULL; e->kid[4] = conv(x->kid[6 + w]); env_n = save; own_loop(e); return e;
     }
     static int S_chain, S_lets; if (!S_chain) { S_chain = intern("chain", 5); S_lets = intern("lets", 4); }
@@ -310,7 +353,7 @@ static Node *conv(SX *x) {
         int c = h == S_chain; if (c ? x->n < 4 : x->n < 4 || (x->n - 2) % 2) die(c ? "(chain x e0 e1 ... en): at least two expressions" : "(lets name value ... body): names and values in pairs, then the body");
         Node *top = 0, **slot = &top; int save = env_n, nb = c ? x->n - 3 : (x->n - 2) / 2;
         for (int i = 0; i < nb; i++) { SX *nm = c ? x->kid[1] : x->kid[1 + 2 * i], *ex = c ? x->kid[2 + i] : x->kid[2 + 2 * i];
-            Node *e = mk(K_LET, 2); e->kid[0] = conv(ex); conv_bind(nm, 0, &e->a); *slot = e; slot = &e->kid[1]; }
+            Node *e = mk(K_LET, 2); int t = sx_ty(ex); e->kid[0] = conv(ex); cb_ty = t; conv_bind(nm, 0, &e->a); *slot = e; slot = &e->kid[1]; }
         *slot = conv(x->kid[x->n - 1]); env_n = save; return top; }
     static int S_dbfold; if (!S_dbfold) S_dbfold = intern("db-fold", 7);
     if (h == S_dbfold) { /* (db-fold d lo hi k v acc init body): body over the keys in [lo, hi) in order ("" hi: to the end),
@@ -327,15 +370,15 @@ static Node *conv(SX *x) {
         if (!y) die("db-fold: cannot read its parts"); y->line = x->line; Node *e = conv(y); free(t.p); return e; }
     static int S_flat; if (!S_flat) S_flat = intern("flat", 4);
     if (h == S_flat) { /* (flat n i piece): pieces concatenated in one pass; a fold over primitives users cannot name (db.c) */
-        if (x->n != 4) die("(flat n i piece)");
+        if (x->n != 4) die("(flat n i piece): flat takes 3, given %d; to join a few pieces, (str a b c)", x->n - 1);
         int Sn = intern("flat nil", 8), Sl = intern("flat link", 9), Sj = intern("flat join", 9);
         Node *f = mk(K_FOR, 5); f->kid[0] = mk(K_INT, 0); f->kid[1] = conv(x->kid[1]);
         f->kid[2] = mk(K_CALL, 0); f->kid[2]->a = Sn; add_dep(Sn);
-        int save = env_n, a; conv_bind(x->kid[2], 0, &f->a); SX acc = { .k = 1, .sym = intern("flat acc", 8) }; conv_bind(&acc, 0, &a); f->v = a;
+        int save = env_n, a; cb_ty = T_INT; conv_bind(x->kid[2], 0, &f->a); SX acc = { .k = 1, .sym = intern("flat acc", 8) }; conv_bind(&acc, 0, &a); f->v = a;
         Node *ln = mk(K_CALL, 2); ln->a = Sl; add_dep(Sl); ln->kid[0] = mk(K_LOC, 0); ln->kid[0]->a = a; ln->kid[1] = conv(x->kid[3]); f->kid[4] = ln; env_n = save;
         Node *j = mk(K_CALL, 1); j->a = Sj; add_dep(Sj); j->kid[0] = f; return j; }
     for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) {
-        int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d", prim_names[p], ar, x->n - 1);
+        int ar = (p == P_NEG || p == P_NOT) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d%s%s", prim_names[p], ar, x->n - 1, word_hint(prim_names[p]) ? ": " : "", word_hint(prim_names[p]) ? word_hint(prim_names[p]) : "");
         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
     }
     if (h == S_new) { /* (new R field-values...) */
@@ -357,7 +400,7 @@ static Node *conv(SX *x) {
         add_dep(R); Node *let = mk(K_LET, 2); let->kid[0] = conv(x->kid[2]);
         Node *e = mk(K_NEW, r->nf); e->a = R;
         for (int i = 0; i < r->nf; i++) if (val[i]) e->kid[i] = conv(val[i]); /* values see the scope outside the form */
-        int save = env_n; SX tmpname = { .k = 1, .sym = intern("$with", 5) }; conv_bind(&tmpname, 0, &let->a); env_n = save;
+        int save = env_n; SX tmpname = { .k = 1, .sym = intern("$with", 5) }; cb_ty = rec_of(R); conv_bind(&tmpname, 0, &let->a); env_n = save;
         for (int i = 0; i < r->nf; i++) if (!val[i]) { Node *f = mk(K_FIELD, 1); f->a = R; f->v = r->fname[i]; f->kid[0] = mk(K_LOC, 0); f->kid[0]->a = let->a; e->kid[i] = f; }
         let->kid[1] = e; free(val); return let; }
     if (h == S_make) { /* (make S variant field-values...) */
@@ -371,11 +414,12 @@ static Node *conv(SX *x) {
         Node *let = mk(K_LET, 2); let->a = tv; let->kid[0] = scr; Node **hole = &let->kid[1];
         int narms = x->n - 3; let->arms = xmalloc(narms * sizeof(int)); let->aux = narms;
         for (int k = 0; k < narms; k++) { SX *arm = x->kid[3 + k];
-            if (arm->k != 2 || arm->n != 3 || arm->kid[0]->k != 1 || arm->kid[1]->k != 2) die("case arm: (variant (x...) body)");
+            if (arm->k != 2 || arm->n != 3 || arm->kid[0]->k != 1 || arm->kid[1]->k != 2) die("(case %s e ...): each arm is (variant (x ...) body), with () for a variant without fields", sym_name[S]);
             int vsym = arm->kid[0]->sym, s2 = env_n; Node *body = NULL, **bh = &body;
+            Def *sd = S < MAXSYM ? defs[S] : NULL; int vi = -1; if (sd && sd->kind == D_REC) for (int v = 0; v < sd->nv; v++) if (sd->vname[v] == vsym) vi = v;
             for (int i = 0; i < arm->kid[1]->n; i++) { /* (let x (field i of variant) ...) */
                 Node *f = mk(K_FIELD, 1); f->op = 2; f->a = S; f->v = vsym; f->aux = i; f->kid[0] = mk(K_LOC, 0); f->kid[0]->a = tv;
-                Node *l = mk(K_LET, 2); l->kid[0] = f; conv_bind(arm->kid[1]->kid[i], 0, &l->a); *bh = l; bh = &l->kid[1]; }
+                Node *l = mk(K_LET, 2); l->kid[0] = f; if (vi >= 0 && i < sd->vnf[vi]) cb_ty = sd->vfty[vi][i]; conv_bind(arm->kid[1]->kid[i], 0, &l->a); *bh = l; bh = &l->kid[1]; }
             *bh = conv(arm->kid[2]); env_n = s2; let->arms[k] = vsym;
             if (k == narms - 1) { *hole = body; break; } /* exhaustive (the type check insists), so the last arm needs no test */
             Node *c = mk(K_IF, 3), *eq = mk(K_PRIM, 2); eq->op = P_EQ; c->kid[0] = eq;
@@ -384,7 +428,11 @@ static Node *conv(SX *x) {
             c->kid[1] = body; *hole = c; hole = &c->kid[2]; }
         env_n = save; return let; } /* a K_LET with aux arms: the type check verifies exhaustiveness */
     if (h == S_dot) { /* (. R field e): naming R keeps the field offset a function of this body and R alone */
-        if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e)"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
+        if (x->n == 3 && x->kid[1]->k == 1) { /* (. field e): R from what this form says e is (sx_ty); the node is the explicit form's */
+            int t = sx_ty(x->kid[2]);
+            if (t < 0 || tkind[t] != 3) die("(. %s e): cannot tell which record e is from this definition (%s); write (. R %s e)", sym_name[x->kid[1]->sym], t < 0 ? "it is known from a typed parameter, a let of new, with, a field, get or a call to a function loaded before this one, a loop's start value or a case binder" : "it is not a record", sym_name[x->kid[1]->sym]);
+            Node *e = mk(K_FIELD, 1); e->a = telem[t]; e->v = x->kid[1]->sym; add_dep(e->a); e->kid[0] = conv(x->kid[2]); return e; }
+        if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e), or (. field e) when e's record type is known here"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
         add_dep(e->a); e->kid[0] = conv(x->kid[3]); return e; }
     if (x->n - 1 > 6) { /* a call of a def with more than 6 parameters: the rest go in its NAME%args record (table.c, wide_def) */
         char nb[512]; snprintf(nb, sizeof nb, "%s%%args", sym_name[h]); int R = intern(nb, strlen(nb));
@@ -448,14 +496,14 @@ static Def *parse_def(SX *f) {
         d->kind = D_PROVE; d->sumof = 1 + f->kid[2]->sym; d->np = np; if (np > 6) die("max 6 params");
         for (int i = 0; i < np; i++) { SX *p = f->kid[3]->kid[i]; int ix;
             if (p->k == 2) { if (p->n != 2) die("param: x or (x T)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; }
-            conv_bind(p, 0, &ix); }
+            cb_ty = d->pty[i]; conv_bind(p, 0, &ix); }
         d->rty = T_INT; body = let;
     } else if (h == S_def || h == S_prove) { /* params: x (an int) or (x T); (def f params T body) gives a result type, default int */
         if ((f->n != 4 && !(h == S_def && f->n == 5)) || f->kid[2]->k != 2) die("(def name (params) [type] body)");
         d->kind = h == S_def ? D_FN : D_PROVE; d->np = f->kid[2]->n; if (d->np > 6) die("more than 6 parameters: restart to change this definition (it loads as a record of the rest; edits and reloads take 6 at most)");
         for (int i = 0; i < d->np; i++) { SX *p = f->kid[2]->kid[i]; int ix;
-            if (p->k == 2) { if (p->n != 2) die("param: x or (x T)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; }
-            conv_bind(p, 0, &ix); }
+            if (p->k == 2) { if (p->n != 2) die("param: x or (x T), as in (def f (n (s bytes)) ...)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; } else d->unann |= 1u << i;
+            if (p->k == 1) d->psym[i] = p->sym; cb_ty = d->pty[i]; conv_bind(p, 0, &ix); }
         d->rty = f->n == 5 ? parse_type(f->kid[3]) : T_INT;
         body = f->kid[f->n - 1];
     } else if (h == S_rec) { /* (rec R (field T) ...): a fixed-layout immutable block [nfields][fields] */

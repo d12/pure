@@ -67,6 +67,7 @@
 #include "blake3.c"
 #include "crypto.c"
 #include "foreign.c"
+#include "sugar.c"
 #include "ast.c"
 #include "types.c"
 #include "generic.c"

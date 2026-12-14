@@ -24,7 +24,8 @@ static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
         static char eb[256];
         if (e->line) err_line = e->line;
-        if (!c) { snprintf(eb, sizeof eb, "call to undefined function %s", sym_name[e->a]); err = eb; return 0; }
+        if (!c) { const char *w = word_hint(sym_name[e->a]); char nr[300]; int k = near_defs(sym_name[e->a], -1, nr, sizeof nr);
+            snprintf(eb, sizeof eb, "call to undefined function %s%s%s%s", sym_name[e->a], k ? " (did you mean " : w ? ": " : " (is the file that defines it loaded? list it on the command line, or in an example's ; load: line)", k ? nr : w ? w : "", k ? "?)" : ""); err = eb; return 0; }
         if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
         if (c->np == 6 || e->n == 6) { /* count a wide def's NAME%args record (table.c, wide_def) as the parameters it carries */
             char nb[512]; snprintf(nb, sizeof nb, "%s%%args", sym_name[e->a]); int R = intern(nb, strlen(nb)), want = c->np, given = e->n;
@@ -34,7 +35,9 @@ static int check_calls(Node *e) {
         if (c->np != e->n) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], c->np, e->n); err = eb; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a]; if (e->line) err_line = e->line;
         if (!r || r->kind != D_REC) { static char rb[256]; snprintf(rb, sizeof rb, "unknown record or sum %s", sym_name[e->a]); err = rb; return 0; }
-        if (e->k == K_NEW && !r->nv && r->nf != e->n) { err = "new: wrong number of fields"; return 0; } }
+        if (e->k == K_NEW && !r->nv && r->nf != e->n) { static char nb[512]; int m = snprintf(nb, sizeof nb, "(new %s ...) takes %d values, one per field in order (", sym_name[e->a], r->nf);
+            for (int i = 0; i < r->nf && m < (int)sizeof nb - 80; i++) m += snprintf(nb + m, sizeof nb - m, "%s%s", i ? " " : "", sym_name[r->fname[i]]);
+            snprintf(nb + m, sizeof nb - m, "), given %d; to change a few fields of an existing one, (with %s r (field value) ...)", e->n, sym_name[e->a]); err = nb; return 0; } }
     for (int i = 0; i < e->n; i++) if (e->kid[i] && !check_calls(e->kid[i])) return 0;
     return 1;
 }
@@ -127,6 +130,7 @@ static void load_forms(const char *text, size_t n, const char *path) {
             if (!ld_depth && ld_fi >= 0) { ld_note(ld_fi, s0, sn, all_syms + a, nall - a); if (ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, -2 - (ld_nforms - 1)); }
             continue; } } /* g.p stays: defs point into it */
         Def *d = parse_def(x);
+        if (path && defs[d->sym] && defs[d->sym]->native) { diag_line = d->line; die("%s is a primitive (docs/design.md): choose another name, or give yours a prefix (app.%s)", sym_name[d->sym], sym_name[d->sym]); }
         if (path && defs[d->sym]) { diag_line = d->line; die("%s is already defined%s%s (names are global across the files loaded)", sym_name[d->sym],
             def_file && def_file[d->sym] && ld_paths ? " in " : "", def_file && def_file[d->sym] && ld_paths ? ld_paths[def_file[d->sym] - 1] : ""); }
         if (!ld_depth) { diag_line = d->line; mod_check(ld_fi, d->sym); }
