@@ -34,6 +34,7 @@
 #include <sys/un.h>
 #include <termios.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>

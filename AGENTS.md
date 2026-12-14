@@ -163,6 +163,7 @@ make backup-check  # src/backup.c: export -> restore round trips on 1M keys, dam
 python3 tests/takeover.py      # stop and takeover under load, acknowledged writes read back (docs/deploy.md)
 python3 tests/chaos-db.py [S] [SEED]  # the 3-member cluster under kill -9, SIGSTOP and iptables partitions (root)
 python3 tests/soak.py [MIN]   # the feed app under mixed load: memory and descriptors over time
+sudo python3 tests/diskfull.py  # a full disk under pure serve --db: writes 503, reads go on, writes resume (docs/deploy.md)
 make verify        # CBMC memory-safety proofs of the shipped C (tests/verify/, docs/verify.md)
 PURE_TEST_PROD=1 build/pure test FILES  # the tests on production code (inlined, owning loops found after inlining, loops reclaiming garbage): check for any production-only codegen change
 make asan          # build/pure-asan: ASan + UBSan, for the tests you touch in parsers, recovery, allocator, arenas

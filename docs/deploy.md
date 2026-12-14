@@ -93,6 +93,12 @@ copy gives up after 10 s first, so that case takes up to 10 s.
 
 `0` turns `--idle-ms`, `--read-ms` and `--max-conns` off.
 
+## A full disk: `tests/diskfull.py`
+
+When the disk fills, `pure serve --db` refuses commits and keeps serving reads (`src/dbstore.c`, `dbs_full_check`). A commit goes ahead only if the data file already holds, allocated with `fallocate`, its record, two segments of padding and `PURE_DB_RESERVE_MB` (default 64) for the checkpoint after it. Otherwise nothing is written, the call ends as a database trap and `http.trap` answers `503` with `retry-after: 1`. A checkpoint allocates room for what it writes before it starts: without room for cleaning it only checkpoints, and without room for that it is put off (the log holds every commit). A compaction starts only if the free space holds a copy of the live data. Once space is freed, the next commit allocates it and writes resume, without a restart. The health line shows `full N`, the count of refused commits, and stderr notes it at most every 10 s. Replicas cannot skip a commit, so a full copy stops with a message and catches up after a restart. `pure query --write`, `pure migrate` and `pure load` stop with "disk full" and commit nothing more. A failed `fdatasync` still stops the server: after it, the page cache may have dropped dirty pages, so only recovery from the log is safe.
+
+`sudo python3 tests/diskfull.py` (needs root to mount a 160 MB tmpfs) fills the disk with 512 KB writes. Last run (sandbox Xeon): 149 writes acknowledged, then 503; a read and a count still answered 200; after the tmpfs grew, writes answered 201 again; a restart recovered all 150 acknowledged writes.
+
 ## Health and metrics
 
 The health port (`--health-port N`) answers one line, now with the server's totals first:

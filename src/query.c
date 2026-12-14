@@ -71,7 +71,7 @@ static int q_write(const char *dir, const char *expr, int commit, const char *wh
       for (int i = 0; i < 8; i++) kb[7 + i] = (u8)(us >> (56 - 8 * i)); const char *by = getenv("PURE_AUDIT_BY"); if (!by || !*by) by = getenv("USER"); if (!by) by = "unknown";
       Buf a = { 0 }; bprintf(&a, "at=%llu\nby=%s\nwhy=%s\nbase=%llu\nkeys=%d\nexpr=%s\n", (unsigned long long)us, by, why, (unsigned long long)v.seq, n, expr);
       nd = db_put(nd, bytes_new(kb, 15), bytes_new((u8 *)a.p, a.n)); free(a.p); }
-    u64 c; if (dn_paddr) c = dn_put(ls, v.root, nd, lock_s, "query", 0); else { c = dbs_commit(v.root, nd); if (c) dbs_sync(c); dbs_unlock(); }
+    u64 c; if (dn_paddr) c = dn_put(ls, v.root, nd, lock_s, "query", 0); else { c = dbs_commit(v.root, nd); if (c == DBS_FULL) die("query: disk full: nothing committed"); if (c) dbs_sync(c); dbs_unlock(); }
     fprintf(stderr, "query: committed as %llu (%d key%s and the audit entry)\n", (unsigned long long)c, n, n == 1 ? "" : "s"); return 0;
 }
 static int q_audit(void) { /* the audit log, oldest first */
