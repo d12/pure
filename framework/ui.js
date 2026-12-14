@@ -109,7 +109,8 @@ export async function start(root, url, flags = "", now, hot = false) {
       case "after": setTimeout(() => send(f[2], 0, ""), +f[1]); break;
       case "focus": { const el = root.querySelector(f[1]); if (el) el.focus(); break; }
       case "title": if (f[1]) document.title = f[1]; break;
-      case "store": try { localStorage.setItem(f[1], f[2]); } catch (e) {} break;
+      case "store": try { if (f[2]) localStorage.setItem(f[1], f[2]); else localStorage.removeItem(f[1]); } catch (e) {} break;
+      case "recall": { let v = ""; try { v = localStorage.getItem(f[1]) || ""; } catch (e) {} send(f[2], "", v); break; }
       case "upload": { // XMLHttpRequest, not fetch: only it reports upload progress
         const [, tag, prog, method, url, id, name] = f, file = files.get(id);
         if (!file) { send(tag, 0, ""); break; }
@@ -184,12 +185,15 @@ export async function start(root, url, flags = "", now, hot = false) {
   // data-blur: the event a field sends when focus leaves it (forms show a field's errors from then on)
   root.addEventListener("focusout", e => { const t = e.target; if (t.dataset && t.dataset.blur && root.contains(t)) send(t.dataset.blur, t.dataset.arg || "", t.value); });
   addEventListener("popstate", () => send("url", 0, location.pathname + location.search));
+  // "net": the browser's view of the network, 1 online or 0 offline, at start and on each change (a hint only: a
+  // fetch that fails is the real answer, and framework/outbox.pure treats it so)
+  addEventListener("online", () => send("net", "1", "")); addEventListener("offline", () => send("net", "0", ""));
   // A server-rendered page was usable before the module ran: keep what was typed meanwhile.  The first step shows
   // the server's view again (its patch changes nothing), then each changed field is replayed as its input event.
   const typed = [...root.querySelectorAll("input,textarea,select")].filter(t => t.dataset.ev &&
     (t.type === "file" ? t.files && t.files.length > 0 : t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
     .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.type === "file" ? null : t.value]);
-  send("init", "", flags); watch();
+  send("init", "", flags); watch(); send("net", navigator.onLine === false ? "0" : "1", "");
   for (const [t, v] of typed) if (root.contains(t)) {
     if (typeof v === "boolean") t.checked = v; else if (v !== null) t.value = v; // a file input keeps its files
     field({ type: "change", target: t });
