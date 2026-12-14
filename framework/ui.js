@@ -209,6 +209,13 @@ export const ready = mount && mount.dataset.wasm
   ? start(mount, mount.dataset.wasm, mount.dataset.flags || "", mount.dataset.now ? +mount.dataset.now : undefined, "hot" in mount.dataset)
       .then(app => (window.pure = app), e => console.error("pure: the module did not start; the page stays as served", e))
   : null;
+// ui.offline in the head (<meta name="pure-sw">): register framework/sw.js, which keeps the last copy of the page and
+// its files for when there is no network; not in development (hot reload wants every build fresh)
+const swMeta = typeof document !== "undefined" && document.querySelector('meta[name="pure-sw"]');
+if (swMeta && mount && !("hot" in mount.dataset) && typeof navigator !== "undefined" && "serviceWorker" in navigator)
+  navigator.serviceWorker.register(swMeta.content).then(() => navigator.serviceWorker.ready)
+    .then(r => r.active && r.active.postMessage({ keep: [location.pathname + location.search, new URL(mount.dataset.wasm, location.href).href, import.meta.url, new URL("wasm-host.js", import.meta.url).href] }))
+    .catch(e => console.warn("pure: no service worker, so no offline copy", e));
 
 // ---- patching: walk old and new children in step, keyed by data-key where given
 const composing = new WeakSet();

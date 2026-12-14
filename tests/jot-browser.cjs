@@ -16,7 +16,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
 const serverNotes = async () => { const h = await (await fetch(url)).text(); const m = h.match(/data-flags="([^"]*)"/); return JSON.parse(m[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")).notes; };
 (async () => {
   for (let i = 0; ; i++) { try { await fetch(url); break; } catch (e) { if (i > 100) throw e; await sleep(50); } }
-  const browser = await chromium.launch(), errors = [], ctx = await browser.newContext(), page = await ctx.newPage();
+  const browser = await chromium.launch(), errors = [], ctx = await browser.newContext({ serviceWorkers: "block" }), page = await ctx.newPage(); // the routes below must see every request: tests/offline-browser.cjs runs the worker
   page.on("pageerror", e => errors.push(String(e)));
   await page.goto(url); await page.waitForFunction(() => window.pure);
   const items = () => page.locator("#jot-list li").allTextContents().then(x => x.join("|"));
