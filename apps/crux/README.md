@@ -13,6 +13,7 @@ It is an app on the two layers below it, like `examples/app/feed.pure`: the lang
 | `crux.pure` | The app: routing, the SPA shell and its boot props, sign-in, the API handlers | by hand |
 | `test.pure` | A small gym, two climbers and requests through `handle` as the React app makes them | by hand |
 | `crux.conf` | Settings for `pure serve --config` | by hand |
+| `replay.pure` | The adapter `tools/replay.py` calls: a request recorded from Crux's request specs, replayed through `handle` as the recorded user (`docs/porting-equivalence.md`) | by hand |
 | `routes.py`, `ROUTES.md` | The route checklist, from `config/routes.rb` and the routes `crux.pure` matches | `python3 apps/crux/routes.py` |
 
 Regenerate the generated files after Crux's schema or serializers change: `sh apps/crux/gen.sh` (`CRUX=path/to/crux-app`, default `../crux-app`).

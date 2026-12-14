@@ -40,6 +40,8 @@ Still missing:
 
 - Whole-document scripting from the Wasm front end. The page's JS sets cookies, sends a beacon and closes `<details>` menus anywhere on the page. `framework/ui` owns one mounted region and has none of those effects. Compiling this page's view to Wasm gives a 96 KB module (26.6 KB gzip) to replace about 3 KB of gzipped JS, so a page like this keeps its small script (`html.script`).
 
+For a single-page app on both servers with the same data, `PORTCHECK_FIRST_ORIG`/`PORTCHECK_FIRST_PORT` open a URL first in the same browser context (sign in as the same user) and `PORTCHECK_LOCAL_ONLY=1` refuses requests to other origins on both sides, so an error reporter never leaves the machine (`docs/porting-equivalence.md`).
+
 ## Limits of the check
 
 - Pages must be deterministic. Content that changes between requests (rotating logos, counters, dates) has to be pinned on both sides first, or it shows up as a difference.

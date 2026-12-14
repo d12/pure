@@ -38,6 +38,41 @@
 ; bytea in hex output (\x...): the bytes; COPY writes the leading backslash doubled
 (def pg.bytea ((l bytes) i) bytes (let s (pg.unescape (pg.raw l i)) (if (bytes.starts-with s "\\x") (bytes.unhex (bytes.slice s 2 (len s))) "")))
 
+; a one-dimensional array as Postgres writes it ({Red,"Light blue","a\\"b"}, after pg.text): its elements.  The state
+; of the scan is one int: bit 0 after a backslash in quotes, bit 1 in quotes, bits 2.. commas seen outside quotes, and
+; from bit 40 the position reached.
+(def pg.arr-st (st c) (if (== (band st 1) 1) (- st 1) (if (== (band st 2) 2) (if (== c 92) (+ st 1) (if (== c 34) (- st 2) st))
+  (if (== c 34) (+ st 2) (if (== c 44) (+ st 4) st)))))
+(def pg.arr-low () (- (shl 1 40) 1))
+(def pg.arr-at ((s bytes) n) (shr (while i 1 (- (len s) 1) a (shl 1 40) (< (band (shr a 2) 4294967295) n)
+  (bor (shl (+ i 1) 40) (pg.arr-st (band a (pg.arr-low)) (bget s i 0)))) 40))
+(def pg.arr-count ((s bytes)) (if (<= (len s) 2) 0 (+ 1 (band (shr (for i 1 (- (len s) 1) a 0 (pg.arr-st a (bget s i 0))) 2) 4294967295))))
+(def pg.arr-unbs ((s bytes)) bytes (flat (len s) i (if (== (band (pg.run s i) 1) 1) "" (let c (bget s i 0) (bytes 1 k (if (== c 92) (bget s (+ i 1) 0) c))))))
+(def pg.arr-item ((r bytes)) bytes (if (and (>= (len r) 2) (== (bget r 0 0) 34)) (pg.arr-unbs (bytes.slice r 1 (- (len r) 1))) r))
+(def pg.array ((s bytes)) (arr bytes) (let n (pg.arr-count s)
+  (arr n k (pg.arr-item (bytes.slice s (pg.arr-at s k) (if (< (+ k 1) n) (- (pg.arr-at s (+ k 1)) 1) (- (len s) 1)))))))
+
+; ---- the other way: one column of a COPY text line from a field, so a row read with the readers above is written back
+; as Postgres wrote it (dump.T, made by tools/railsschema.py).  Where a reader folds two values into one (NULL and ""
+; for text, NULL and false for booleans, NULL and 0 for ids, microseconds into milliseconds) the writer gives the
+; first; tools/replay.py compares rows only after both sides went through the same reader (docs/porting-equivalence.md).
+(def pg.nul () bytes "\\N")
+(def pg.esc-out (c) bytes (if (== c 92) "\\\\" (if (== c 9) "\\t" (if (== c 10) "\\n" (if (== c 13) "\\r"
+  (if (== c 8) "\\b" (if (== c 12) "\\f" (if (== c 11) "\\v" (bytes 1 k c)))))))))
+(def pg.w-text ((s bytes)) bytes (flat (len s) i (pg.esc-out (bget s i 0))))
+(def pg.w-int (n) bytes (if (== n (pg.none)) (pg.nul) (bytes.format-int n)))
+(def pg.w-id (n) bytes (if (== n 0) (pg.nul) (bytes.format-int n)))
+(def pg.w-bool (n) bytes (if (== n 0) "f" "t"))
+(def pg.w-date (n) bytes (if (== n (pg.none)) (pg.nul) (time.iso-date n)))
+(def pg.w-frac (ms) bytes (if (== ms 0) "" (if (== (% ms 100) 0) (bytes.concat "." (bytes.format-int (/ ms 100)))
+  (if (== (% ms 10) 0) (bytes.concat "." (time.pad (/ ms 10) 2)) (bytes.concat "." (time.pad ms 3))))))
+(def pg.w-time (t) bytes (if (== t (pg.none)) (pg.nul) (let w (time.iso-wall t)
+  (bytes.cat3 (bytes.slice w 0 10) " " (bytes.concat (bytes.slice w 11 19) (pg.w-frac (% (+ (% t 1000) 1000) 1000)))))))
+(def pg.w-fixed (n p) bytes (if (== n (pg.none)) (pg.nul) (if (== p 0) (bytes.format-int n)
+  (let a (if (< n 0) (neg n) n) (let q (bytes.pow10 p)
+    (bytes.cat3 (if (< n 0) "-" "") (bytes.format-int (/ a q)) (bytes.concat "." (time.pad (% a q) p))))))))
+(def pg.w-bytea ((s bytes)) bytes (bytes.concat "\\\\x" (bytes.hex s)))
+
 (test pg-columns (let l "7\tAda \\\\ \\tB\t\\N\tt\t2026-12-13 23:44:01.123456\t2026-02-28\t-12.5"
   (and (and (and (== (pg.cols l) 7) (== (pg.int l 0) 7)) (and (bytes.eq (pg.text l 1) "Ada \\ \tB") (pg.null l 2)))
        (and (and (bytes.eq (pg.text l 2) "") (== (pg.int l 2) (pg.none))) (and (== (pg.id l 2) 0) (pg.bool l 3))))))
@@ -47,3 +82,14 @@
 (test pg-fixed (and (and (== (pg.fixed "-12.5" 0 2) -1250) (== (pg.fixed "3" 0 2) 300)) (and (== (pg.fixed "0.129" 0 2) 12) (== (pg.fixed "x" 0 2) (pg.none)))))
 (test pg-unescape (and (and (bytes.eq (pg.unescape "a\\\\nb") "a\\nb") (bytes.eq (pg.unescape "a\\nb\\\\") "a\nb\\")) (bytes.eq (pg.unescape "\\r\\v\\b\\f") "\r\x0b\x08\x0c")))
 (test pg-bytea (bytes.eq (pg.bytea "\\\\x00ff41" 0) "\x00\xffA"))
+(test pg-write (and (and (bytes.eq (pg.w-text "a\\b\tc\n") "a\\\\b\\tc\\n") (bytes.eq (pg.w-int (pg.none)) "\\N"))
+  (and (and (bytes.eq (pg.w-time 1797205441123) "2026-12-13 23:44:01.123") (bytes.eq (pg.w-time 1797205441100) "2026-12-13 23:44:01.1"))
+    (and (and (bytes.eq (pg.w-time 1797205441000) "2026-12-13 23:44:01") (bytes.eq (pg.w-date 1) "1970-01-02"))
+      (and (and (bytes.eq (pg.w-fixed -1250 2) "-12.50") (bytes.eq (pg.w-fixed 5 2) "0.05")) (bytes.eq (pg.w-bytea "\x00\xffA") "\\\\x00ff41"))))))
+(def pg.t-col ((l bytes) i) bytes (if (== i 0) (pg.w-int (pg.int l 0)) (if (== i 1) (pg.w-text (pg.text l 1)) (if (== i 2) (pg.w-int (pg.int l 2))
+  (if (== i 3) (pg.w-bool (pg.bool l 3)) (if (== i 4) (pg.w-time (pg.time l 4)) (if (== i 5) (pg.w-date (pg.date l 5)) (pg.w-fixed (pg.fixed l 6 2) 2))))))))
+(test pg-roundtrip (let l "7\tAda \\\\ \\tB\t\\N\tt\t2026-12-13 23:44:01.12\t2026-02-28\t-12.50"
+  (bytes.eq (bytes.join (arr 7 i (bytes.concat (pg.t-col l i) (if (== i 6) "" "\t")))) l)))
+(test pg-array-elements (let a (pg.array "{Red,\"Light, blue\",\"a\\\\\\\"b\"}")
+  (and (and (== (len a) 3) (bytes.eq (get a 0 "") "Red")) (and (and (bytes.eq (get a 1 "") "Light, blue") (bytes.eq (get a 2 "") "a\\\"b"))
+    (and (== (len (pg.array "{}")) 0) (== (len (pg.array "")) 0))))))
