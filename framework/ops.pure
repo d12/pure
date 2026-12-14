@@ -43,6 +43,24 @@
 (def ops.too-many ((v rate.verdict)) http.response
   (http.with-header (http.text 429 "too many requests\n") "retry-after" (bytes.format-int (max 1 (/ (+ (. rate.verdict retry-ms v) 999) 1000)))))
 
+; ---- limits in memory (pure serve --limit NAME=N/MS): the framer names what each request counts against and the host
+; counts it without a database write, telling the entry through the input's `limited` ("" or "NAME MS").  Per machine;
+; lib/ratelimit.pure is the global, transactional one.  An app's framer, counting each client against --limit ip=...:
+;   (def app.framer ((x http.in)) ops.framing (ops.frame-by-ip x (ip.ranges "10.0.0.0/8") "x-forwarded-for" "ip"))
+(rec ops.framing (len int) (need int) (close int) (out bytes) (spool int) (want bytes) (limit bytes)) ; http.framing with limit lines
+(def ops.with-limit ((f http.framing) (limit bytes)) ops.framing
+  (new ops.framing (. http.framing len f) (. http.framing need f) (. http.framing close f) (. http.framing out f) (. http.framing spool f) (. http.framing want f)
+    (if (> (. http.framing len f) 0) limit "")))
+(def ops.message ((x http.in) n) http.in ; the first n bytes as the message the entry will see
+  (new http.in (bytes.slice (. http.in in x) 0 n) (. http.in now x) (. http.in entropy x) (. http.in blob x) (. http.in version x) (. http.in stale x) (. http.in peer x) (. http.in error x) (. http.in limited x)))
+(def ops.frame-by-ip ((x http.in) (trusted (arr bytes)) (header bytes) (name bytes)) ops.framing
+  (let f (http.framer x) (let m (ops.message x (max 0 (. http.framing len f)))
+    (ops.with-limit f (bytes.cat3 name " " (ops.client-ip m (http.parse m) trusted header))))))
+(def ops.limited ((x http.in)) (> (len (. http.in limited x)) 0))
+(def ops.limited-response ((x http.in)) http.response ; 429, retry-after in whole seconds, rounded up
+  (let l (. http.in limited x) (let ms (bytes.parse-int (bytes.slice l (+ 1 (bytes.index-of-byte l 32)) (len l)))
+    (http.with-header (http.text 429 "too many requests\n") "retry-after" (bytes.format-int (max 1 (/ (+ ms 999) 1000)))))))
+
 ; ---- traps: --trap ops.trap answers 500 (409 for a version that cannot run, as http.trap) and logs the reason
 (def ops.trap-line ((x http.in)) bytes
   (let r (http.parse x) (log.line (arr 6 i (if (== i 0) "level=error" (if (== i 1) (log.kv "error" (if (== (len (. http.in error x)) 0) "stale" (. http.in error x)))
@@ -50,7 +68,7 @@
 (def ops.trap ((x http.in)) http.lout (let o (http.trap x) (new http.lout (. http.out out o) (. http.out close o) "" (ops.trap-line x))))
 
 ; ---- tests
-(def ops.in ((req bytes) (peer bytes)) http.in (new http.in req 1765000000000 (bytes 32 i i) "" "" "" peer ""))
+(def ops.in ((req bytes) (peer bytes)) http.in (new http.in req 1765000000000 (bytes 32 i i) "" "" "" peer "" ""))
 (def ops.cf () (arr bytes) (ip.ranges "173.245.48.0/20 2400:cb00::/32 10.0.0.0/8"))
 (def ops.ip ((req bytes) (peer bytes) (h bytes)) bytes (let x (ops.in req peer) (ops.client-ip x (http.parse x) (ops.cf) h)))
 (test ops-direct-peer (bytes.eq (ops.ip "GET / HTTP/1.1\r\nx-forwarded-for: 1.1.1.1\r\n\r\n" "203.0.113.7" "x-forwarded-for") "203.0.113.7"))
@@ -66,8 +84,14 @@
   (bytes.contains (ops.access x (http.parse x) "1.2.3.4" (http.text 404 "")) "path=\"/a\\\"b=c\"")))
 (test ops-too-many (let o (http.render (ops.too-many (new rate.verdict 0 300 1500 (db-empty))) 0)
   (and (bytes.starts-with o "HTTP/1.1 429 Too Many Requests\r\n") (bytes.contains o "retry-after: 2\r\n"))))
-(test ops-trap-logs (let o (ops.trap (new http.in "POST /x HTTP/1.1\r\n\r\n" 0 (bytes 32 i 0) "" "" "" "1.2.3.4" "arena"))
+(test ops-trap-logs (let o (ops.trap (new http.in "POST /x HTTP/1.1\r\n\r\n" 0 (bytes 32 i 0) "" "" "" "1.2.3.4" "arena" ""))
   (and (bytes.starts-with (. http.lout out o) "HTTP/1.1 500 ") (bytes.eq (. http.lout log o) "level=error error=arena method=POST path=/x ip=1.2.3.4 req=0000000000000000"))))
+
+(test ops-frame-by-ip (let f (ops.frame-by-ip (ops.in "GET /a HTTP/1.1\r\nx-forwarded-for: 198.51.100.4\r\n\r\nGET /b HTTP/1.1\r\n\r\n" "10.0.0.1") (ip.ranges "10.0.0.0/8") "x-forwarded-for" "ip")
+  (and (bytes.eq (. ops.framing limit f) "ip 198.51.100.4") (== (. ops.framing len f) 50))))
+(test ops-frame-partial-no-limit (bytes.eq (. ops.framing limit (ops.frame-by-ip (ops.in "GET /a HTTP/1.1\r\n" "1.2.3.4") (ip.ranges "") "x-forwarded-for" "ip")) ""))
+(test ops-limited-429 (let o (http.render (ops.limited-response (new http.in "" 0 "" "" "" "" "" "" "ip 1500")) 0)
+  (and (bytes.starts-with o "HTTP/1.1 429 ") (bytes.contains o "retry-after: 2\r\n"))))
 
 ; ---- proofs
 ; a client that connects directly gets its own address, whatever headers it sends

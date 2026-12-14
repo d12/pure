@@ -67,6 +67,14 @@ The input record may have `(peer bytes)`: the connection's peer address as text 
 
 Together: a window admits at most `limit` hits however they interleave. A fixed window lets 2 × limit through across a boundary; halve the period for a tighter bound.
 
+### In memory, for busy endpoints (`--limit NAME=N/MS`)
+
+A limit in the database costs a commit per admitted request. For hot endpoints the host also counts in memory: `pure serve ... --limit ip=300/60000` declares a limit, the framer's result names what each message counts against in a `(limit bytes)` field (lines `NAME KEY`), and the entry's input gets `(limited bytes)`: "" when every limit admitted it, else `NAME MS` with the time until that window ends. The entry decides the answer, so it stays a function of its input and a test passes `"ip 1500"`. `framework/ops.pure` has the pieces: `ops.frame-by-ip` (`http.framer` plus `ip CLIENT`, the address from `ops.client-ip`), `ops.limited`, `ops.limited-response` (429 with `retry-after`). The health port counts refusals (`limited N`).
+
+Counters are a 65,536-slot table mapped before the fork and updated by compare-and-swap, so workers never lock. A key probes 8 slots; when all hold other live keys it evicts the one with the oldest window, which can only admit more, never refuse a client under its limit. Counts are per machine: with several servers each counts its own share, and `lib/ratelimit.pure` remains the global, transactional limiter.
+
+Sandbox Xeon, one worker, `build/http_load PORT /x 16 5`, a handler that returns `hi` after the check, every request from one client: the db limiter (a commit per request, group-committed) 44,700 req/s, p50 328 µs; the in-memory limiter 65,900 req/s, p50 225 µs.
+
 ## CORS
 
 `framework/cors.pure`: a `cors.policy` (exact origins or `*`, methods, headers, max-age, credentials, exposed headers); `cors.preflight r`, `cors.answer` (the 204 for a preflight), `cors.apply` (an actual response). A disallowed origin gets no CORS headers, only `vary: origin`. Proved over the decision: `*` never goes out with credentials (such a policy allows nothing), an origin is echoed only when listed, no `Origin` means no headers.
@@ -91,5 +99,4 @@ Together: a window admits at most `limit` hits however they interleave. A fixed 
 
 ## Not yet
 
-- Per-connection limits without a database write (an in-memory counter shared by workers) for very hot endpoints; today every admitted limited request is a commit.
 - IP-to-country (an MMDB reader), sign-in event records, job failures reported automatically (a job that goes to the dead set could call `errors.record`; apps do it by hand now).
