@@ -248,10 +248,11 @@ static void own_loop(Node *f) {
         if (!r || r->kind != D_REC || r->nv) return;
         for (int i = 0; i < r->nf && i < in->n; i++) {
             own_R = in->a; own_f = r->fname[i]; own_pos = i; own_byte = -1; own_sets = 0; own_app = 0; own_nal = 0;
-            if (!own_rspine(f->kid[4], 0) || !own_sets || own_byte > 1 || !own_reads(f->kid[3])) continue;
-            if (!own_app && in->kid[i]->k != (own_byte ? K_BYTES : K_ARR)) continue; /* sets alone need a fresh block, as in conversion */
+            if (!own_rspine(f->kid[4], 0) || !own_sets || !own_reads(f->kid[3])) continue;
+            if (own_byte < 2 && !own_app && in->kid[i]->k != (own_byte ? K_BYTES : K_ARR)) continue; /* sets alone need a fresh block, as in conversion */
             own_rspine(f->kid[4], 1);
-            if (own_app) { const char *cn = own_copy[4 - own_byte]; Node *c = own_mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); c->kid[0] = in->kid[i]; in->kid[i] = c; }
+            if (own_byte == 2) { Node *c = own_mk(K_CALL, 1); c->a = intern(own_copy[2], strlen(own_copy[2])); c->kid[0] = in->kid[i]; in->kid[i] = c; } /* a db field: "copy db" starts the epoch whose nodes the updates may change */
+            else if (own_app) { const char *cn = own_copy[4 - own_byte]; Node *c = own_mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); c->kid[0] = in->kid[i]; in->kid[i] = c; }
             } /* every field that passes is owned: each one's analysis forbids the other fields from reading it */
         own_R = 0; own_nal = 0;
         if (in->n == r->nf && own_rwhole(f->kid[0], r->sym) && own_rwhole(f->kid[1], r->sym) && (!f->kid[3] || own_rwhole(f->kid[3], r->sym)) && own_rtail(f->kid[4], r, 0)) own_rtail(f->kid[4], r, 1);
