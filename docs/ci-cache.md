@@ -73,7 +73,7 @@ saved. `ci/github/example-workflow.yml` is a complete workflow to copy.
 
 **This repository's CI** (`.github/workflows/ci.yml`) has three jobs: `core` (`make test`: every example, library
 and framework file), `feed` (`make app-feed`) and `draw` (`make app-draw`: Pure Draw's tests and claims). Each first
-runs `.github/actions/build`, which restores `build/pure` keyed by a hash of `src/`, the `Makefile` and the AWS-LC
+runs `.github/actions/compiler`, which restores `build/pure` keyed by a hash of `src/`, the `Makefile` and the AWS-LC
 pin (and AWS-LC keyed by its pin alone), so only a change to the compiler's sources compiles anything; then this
 action. Measurements are in the next section.
 
