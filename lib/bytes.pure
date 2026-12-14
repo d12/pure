@@ -83,9 +83,7 @@
         (arr (get bp (- nb 1) 0) j (let b (bytes.locate bp st j) (let lo (shl b 4)
           (- -1 (while t lo (min n (+ lo 16)) r (- j (get bp (- b 1) 0)) (>= r 0)
                   (if (!= (get f t 0) 0) (if (== r 0) (- -1 t) (- r 1)) r)))))))))))
-(def bytes.join ((parts (arr bytes))) bytes ; all parts in order: ceil(log4 n) rounds of 4-way concatenation, each piece a block copy
-  (get (for p 0 (shr (+ (bytes.lg (len parts)) 1) 1) a parts
-         (arr (shr (+ (len a) 3) 2) j (let k (* 4 j) (bytes.cat4 (get a k "") (get a (+ k 1) "") (get a (+ k 2) "") (get a (+ k 3) ""))))) 0 ""))
+(def bytes.join ((parts (arr bytes))) bytes (flat (len parts) i (get parts i ""))) ; all parts in order, each copied once (flat)
 (def bytes.cat3 ((a bytes) (b bytes) (c bytes)) bytes
   (let x (len a) (let y (+ x (len b))
     (bytes (+ y (len c)) i (if (< i x) (bget a i 0) (if (< i y) (bget b (- i x) 0) (bget c (- i y) 0)))))))
