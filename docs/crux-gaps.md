@@ -176,7 +176,7 @@ What writing 112 routes found about the language itself, for the hardening track
 | Dispatch is a chain of `if (route.get ...)` across files (`api` → `climb-extras` → ... → `profile-calls`) | Each new file edits the previous one's fallthrough; order matters silently | The route table form (`docs/dogfood.md` rank 8) |
 | Optional ints share a sentinel (`json.none`, `pg.none` = MIN) with real values | A nullable count or id can be confused with a value; easy to print `null` where Crux prints 0 | A typed optional in shapes and tables (`option<T>` exists in `lib/list.pure`, not used by generated code) |
 | `COUNT(DISTINCT ...)` (climbers at a gym, setters' distinct senders) | Needs a side table of distinct pairs kept by hand | A distinct-count rollup |
-| Tests answer only pass or fail | Debugging a failing `and` chain means a separate `pure run` | Show the failing conjunct and its values (`docs/dogfood.md` rank 6) |
+| Tests answer only pass or fail | Debugging a failing `and` chain means a separate `pure run` | **Done:** `pure test` and `pure watch` print the failing conjunct and its operands' values (`docs/design.md`, Why a test failed) |
 
 ## Missing pieces, ranked (2026-12-13)
 

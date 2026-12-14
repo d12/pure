@@ -58,6 +58,16 @@ build/pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure 
 curl localhost:8080/users/42                       # {"id":42,"name":"user-42"}
 ```
 
+**Why a test failed.** `pure test` and `pure watch` follow each `FAIL` line with the path to the falsehood: the first false operand of an `and`, the branch an `if` took, the body of a `let`, down to the first expression that is none of those; that expression and each operand that is not a literal are printed with their values (records with field names, bytes quoted, long values cut at 300 characters):
+
+```
+FAIL refs-cascade => 0
+  false: (== (. note by (note.get d 2)) 5) = 0
+    (. note by (note.get d 2)) = 0
+```
+
+Each value is the subexpression evaluated alone, inside the enclosing `let`s, as a zero-parameter definition of the type the checker infers (`test_why` in `src/drivers.c`). It runs only after a failure and outside the test, so traces, recorded results and selection are unchanged; `pure watch` runs it in a child so the watched store is untouched. `PURE_WHY=off` prints only the `FAIL` lines.
+
 On Linux the JIT maps code read-write-execute. On macOS (arm64 only) `install()` maps the code region with `MAP_JIT`, toggles `pthread_jit_write_protect_np` around each write and calls `sys_icache_invalidate`. macOS reserves the low 4 GB (`__PAGEZERO`), so there the slot and trace tables sit at the first free 64 GB step from `0x10_0000_0000` (`runtime_init` probes with `mach_vm_allocate(VM_FLAGS_FIXED)`; the first M2 run found that address taken on macOS 26), and code keys include the address; ARM64 codegen materialises the address with `a_movimm`, so the same code works for both. Every other OS difference is in `src/os.c`: kqueue for epoll, `F_FULLFSYNC` for `fdatasync` (on macOS `fsync` stops at the drive's cache), no `fallocate` (the log appends), one listening socket shared by the `serve` workers (BSD `SO_REUSEPORT` does not balance). The whole tree, including the `tests/*-check.c` drivers, compiles and links against the real Darwin headers and libSystem with `zig cc -target aarch64-macos` (`make macos`), and on Nat's M2 (macOS 26) `tests/macos-smoke.sh` passes every step (`docs/macos.md`).
 
 ### The edit loop (`pure session`)
