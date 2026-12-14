@@ -75,7 +75,11 @@ The primary is one event loop: a connection costs a buffer, not a process or a t
 
 ### Security
 
-The server opens every connection with 32 random bytes; the client answers with HMAC-SHA256 of them under the shared key (`pure db serve --key FILE`, `pure serve --db-key FILE`), and the server compares in constant time. Without a key the server listens on loopback only and refuses `--bind` to anything else. Frames are not encrypted yet: run the primary and its copies on a private network (a VPC, or WireGuard between hosts) until TLS lands (Not yet). The key never becomes a value a program can see, like the keys of `mac` and `presign`.
+The server opens every connection with 32 random bytes; the client answers with HMAC-SHA256 of them under the shared key (`pure db serve --key FILE`, `pure serve --db-key FILE`), and the server compares in constant time. Without a key the server listens on loopback only and refuses `--bind` to anything else. The key never becomes a value a program can see, like the keys of `mac` and `presign`.
+
+**TLS.** `pure db serve --tls-cert FILE --tls-key FILE` (PEM; a replica takes the same pair for the copies that follow it) wraps every connection in TLS 1.3, and a client that names a CA bundle (`pure serve --db-ca FILE`, `pure db replica --tls-ca FILE`) dials every database connection over TLS and checks the server's chain and its name (the `HOST` of `HOST:PORT`, an IP address against the certificate's IP SANs). Both ends are AWS-LC behind the foreign boundary (`docs/foreign.md`), in `src/foreign_tls.c` next to the outgoing client: TLS 1.3 only, no session tickets, the handshake blocking on the client (a dial happens off the request path, or once per broken connection) and non-blocking on the primary (`SSL_accept` under the epoll loop; a read that needs a write and the reverse are both retried on readability). The key challenge still runs inside the tunnel, so TLS adds privacy and server identity, and the key still decides who may commit. A client and server in different modes fail at the handshake with a message that names the missing flag (a plain client gives up after 10 s of silence). There are no client certificates: the shared key does that job.
+
+Cost (sandbox, `examples/db.pure`, 4 workers, two interleaved pairs, req/s): write-1 4.0k plain vs 3.4k TLS, write-16 5.3k vs 4.9k, read-16 76k vs 69k. A write turn is two small round trips (SEQ, COMMIT), so a record per frame is most of it; reads touch the primary once per loop turn.
 
 ### What did not change
 
@@ -87,9 +91,9 @@ The server opens every connection with 32 random bytes; the client answers with 
 ## Commands
 
 ```
-pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...]
-pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]
-pure serve FILES ENTRY --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--stale-reads] [--workers N] ...
+pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...]
+pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE] [--tls-ca FILE] [--tls-cert FILE --tls-key FILE]
+pure serve FILES ENTRY --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--db-ca FILE] [--stale-reads] [--workers N] ...
 ```
 
 `--bind` defaults to `0.0.0.0` with a key and `127.0.0.1` without. The `PURE_DB_*` settings of `docs/db.md` apply to every store, primary or copy.
@@ -155,9 +159,8 @@ In order of value:
 
 1. **Code on the primary follows deploys.** The primary loads `--app` files at start; after a deploy, commits fall back to stage 1 (correct, slower on hot keys) until the primary restarts with the new files. Shipping the program to the primary by content hash (definitions are already content-addressed) would remove the restart.
 2. **Pipelining without `--app`**, which needs a worker to rerun a conflicting message mid-turn and splice its answer.
-3. **TLS** between copies and the primary, server side on AWS-LC behind the foreign boundary (`docs/foreign.md`).
-4. **Failover**: synchronous replicas (`--sync-replicas N`: answer a commit once N replicas hold it), promotion that fences the old primary, copies that roll back to the new primary's history instead of copying afresh.
-5. **Migrations through the primary.** `pure serve --primary` writes the tables' layout stamps through the primary at start; `pure migrate` still needs the database directory, so it runs against a stopped primary.
-6. **Streaming copies.** A new copy is built in memory (the whole database) before it is written; a streaming bottom-up build would bound that.
-7. **One read version per server**, not per worker (a worker reuses a read version another worker asked for after its own turn began), which takes most of the second round trip out of a write turn under load; and a futex wait on macOS (it sleeps 20 µs there).
-8. **A like-for-like comparison** with Postgres behind an application tier, and on separate machines (primary, application servers, load generator), which the 4-vCPU sandbox cannot give.
+3. **Failover**: synchronous replicas (`--sync-replicas N`: answer a commit once N replicas hold it), promotion that fences the old primary, copies that roll back to the new primary's history instead of copying afresh.
+4. **Migrations through the primary.** `pure serve --primary` writes the tables' layout stamps through the primary at start; `pure migrate` still needs the database directory, so it runs against a stopped primary.
+5. **Streaming copies.** A new copy is built in memory (the whole database) before it is written; a streaming bottom-up build would bound that.
+6. **One read version per server**, not per worker (a worker reuses a read version another worker asked for after its own turn began), which takes most of the second round trip out of a write turn under load; and a futex wait on macOS (it sleeps 20 µs there).
+7. **A like-for-like comparison** with Postgres behind an application tier, and on separate machines (primary, application servers, load generator), which the 4-vCPU sandbox cannot give.
