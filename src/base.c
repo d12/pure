@@ -79,14 +79,23 @@ static void sx_release(SxMark m) { while (sx_ar != m.ar) { char *nx = *(char **)
 static void sx_reset(void) { while (sx_ar && *(char **)sx_ar) { char *nx = *(char **)sx_ar; free(sx_ar); sx_ar = nx; } sx_arn = 16; sx_arcap = sx_ar ? *(size_t *)(sx_ar + 8) : 0; }
 static u8 sx_delim[256];
 static void skipws(void) { for (;;) { while (rp < rend && (*rp == ' ' || *rp == '\n' || *rp == '\t' || *rp == '\r')) rp++; if (rp < rend && *rp == ';') { while (rp < rend && *rp != '\n') rp++; continue; } return; } }
+/* A missing close paren makes a form swallow the forms after it, and the error then surfaces far away (a wrong arity, a
+ * type error, a duplicate).  In a file every top-level form starts in column 0 and nothing nested does (true of every
+ * .pure file in the repository), so a ( in column 0 inside an open form is reported where it happens, naming the
+ * form that is not closed.  rd_lo..rd_hi: the file text being loaded (load_forms), not generated expansions. */
+static const char *rd_lo, *rd_hi, *rd_top; static int rd_depth, rd_topline;
 static SX *readx_go(void) {
     skipws(); if (rp >= rend) { diag_line = src_line(rp); die("unexpected end of input"); }
     SX *x = sx_alloc(sizeof *x); memset(x, 0, sizeof *x); x->src = rp; x->line = src_line(rp);
+    if (*rp == '(' && rd_depth && rp >= rd_lo && rp < rd_hi && (rp == rd_lo || rp[-1] == '\n')) {
+        int n = 0, sp = 0; while (rd_top + n < rend && n < 60 && rd_top[n] != '\n' && !(rd_top[n] == ' ' && ++sp == 2)) n++; /* "(def name" */
+        diag_line = x->line; die("a form starts in column 0 inside the form opened at line %d, %.*s...: that form is missing a close paren before this line", rd_topline, n, rd_top); }
     if (*rp == '(') {
+        if (!rd_depth) { rd_top = rp; rd_topline = x->line; } rd_depth++;
         rp++; x->k = 2; int base = sx_nstk;
         for (;;) { skipws(); if (rp >= rend) { diag_line = x->line; die("unclosed ( (this one has no matching ))"); } if (*rp == ')') { rp++; break; }
             SX *k = readx_go(); if (sx_nstk == sx_capstk) { sx_capstk = sx_capstk ? 2 * sx_capstk : 1024; sx_stk = realloc(sx_stk, sx_capstk * sizeof(SX *)); } sx_stk[sx_nstk++] = k; }
-        x->n = sx_nstk - base; x->kid = sx_alloc(x->n * sizeof(SX *) + 1); memcpy(x->kid, sx_stk + base, x->n * sizeof(SX *)); sx_nstk = base;
+        x->n = sx_nstk - base; x->kid = sx_alloc(x->n * sizeof(SX *) + 1); memcpy(x->kid, sx_stk + base, x->n * sizeof(SX *)); sx_nstk = base; rd_depth--;
     } else if (*rp == ')') { diag_line = x->line; die("unexpected ) (one too many closes the form above it)"); }
     else if (*rp == '"') { /* "..." with escapes \\ \" \n \t \r \0 \xHH; any byte is representable */
         rp++; Buf b = { 0 }; diag_line = x->line;
@@ -110,4 +119,4 @@ static SX *readx_go(void) {
     x->srclen = rp - x->src; return x;
 }
 /* one top-level form: the previous form's tree is dropped */
-static SX *readx(void) { sx_reset(); return readx_go(); }
+static SX *readx(void) { sx_reset(); rd_depth = 0; return readx_go(); }
