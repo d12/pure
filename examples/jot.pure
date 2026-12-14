@@ -88,7 +88,7 @@
     (hit (r) (new http.tx d r))
     (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
       (let flags (json.bytes (json.obj (json.f+ (json.f "device" (json.str (bytes.hex (bytes.slice (. http.request entropy q) 0 8)))) (json.f "notes" (json.strs (jot.notes d))))))
-        (new http.tx d (html.page 200 (ui.doc "Notes" (html.empty) "/ui.js" (ui.mount "/jot.wasm" flags (. http.request now q) (view.html (jot.tree (jot.boot flags))))))))
+        (new http.tx d (html.page 200 (ui.doc "Notes" (ui.offline "/sw.js") "/ui.js" (ui.mount "/jot.wasm" flags (. http.request now q) (view.html (jot.tree (jot.boot flags))))))))
       (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/api/notes")) (jot.save d (. http.request body q))
         (new http.tx d (http.respond 404 "not found\n")))))))
 (def jot.serve ((d db) (x http.in)) http.dbout (http.send-tx (jot.handle d (http.parse x))))

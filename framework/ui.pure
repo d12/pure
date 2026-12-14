@@ -147,6 +147,9 @@
   (html.doc title (html.cat4 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
     (html.el "style" (html.no-attrs) (html.text (ui.base-css)))
     head (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
+; for ui.doc's head: pages that open with no network.  framework/sw.js, served at sw (from the site's root), keeps the
+; last copy of every page and file the browser fetched; framework/ui.js registers it (not in hot mode)
+(def ui.offline ((sw bytes)) html (html.void "meta" (html.attrs+ (html.attr "name" "pure-sw") (html.attr "content" sw))))
 (def ui.css ((href bytes)) html (html.void "link" (html.attrs+ (html.attr "rel" "stylesheet") (html.attr "href" href)))) ; for ui.doc's head
 
 (test ui-event-splits (let e (ui.event "remove\t2\thello\tworld") (and (ui.is e "remove") (and (== (ui.arg e) 2) (bytes.eq (. ui.ev value e) "hello\tworld")))))
