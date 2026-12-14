@@ -1,0 +1,66 @@
+; load: lib/bytes.pure lib/utf8.pure lib/graphemedata.pure
+; Pure standard library: grapheme clusters, what a reader sees as one character (UAX #29, extended clusters), for the
+; Unicode version of lib/graphemedata.pure (tools/graphemegen.py).  "e" + U+0301 is one cluster, so is a flag (two
+; regional indicators), a family emoji joined by ZWJs, a Hangul syllable written as jamo, or a Devanagari conjunct.
+;   (grapheme.count s)         clusters in s
+;   (grapheme.split s)         the clusters, in order
+;   (grapheme.starts s)        byte offset where each cluster starts
+;   (grapheme.take s n)        the first n clusters
+;   (grapheme.truncate s n t)  at most n clusters; if cut, the last ones make room for t ("..."), as Rails' truncate
+; Checked on every line of GraphemeBreakTest.txt (python3 -I tests/unicode.py: 1,187 cases).  Bytes are read as UTF-8 (utf8.decode).
+
+(def grapheme.u24 ((t bytes) o) (bor (shl (bget t o 0) 16) (bor (shl (bget t (+ o 1) 0) 8) (bget t (+ o 2) 0))))
+(def grapheme.prop (cp) ; a | b << 8 from the range entry covering cp (5-byte entries)
+  (let t (graphemedata.props) (let n (bor (shl (grapheme.u24 t 0) 8) (bget t 3 0))
+    (let k (for s 0 13 k 0 (let w (shl 1 (- 12 s)) (if (and (< (+ k w) n) (<= (grapheme.u24 t (+ 4 (* 5 (+ k w)))) cp)) (+ k w) k)))
+      (let o (+ 4 (* 5 k)) (bor (bget t (+ o 3) 0) (shl (bget t (+ o 4) 0) 8)))))))
+(def grapheme.ascii-prop (cp) (if (== cp 13) 1 (if (== cp 10) 2 (if (or (< cp 32) (== cp 127)) 3 0))))
+(def grapheme.p (cp) (if (< cp 127) (grapheme.ascii-prop cp) (grapheme.prop cp)))
+
+; State after a code point, packed: bits 0-3 its break class, 4 an odd run of regional indicators ends here, 5-6 emoji
+; (1: ExtPict Extend*, 2: ExtPict Extend* ZWJ), 7-8 conjunct (1: Consonant [Extend|Linker]*, 2: the same with a Linker),
+; bit 9 a cluster starts at this code point.
+(def grapheme.joins (st p) ; no break between the code point of state st and the next one, of properties p (GB3-GB13)
+  (let prev (band st 15) (let c (band p 15) (let k (band (shr p 8) 3)
+    (if (and (== prev 1) (== c 2)) 1
+      (if (or (and (>= prev 1) (<= prev 3)) (and (>= c 1) (<= c 3))) 0
+        (if (and (== prev 9) (or (or (== c 9) (== c 10)) (or (== c 12) (== c 13)))) 1
+          (if (and (or (== prev 12) (== prev 10)) (or (== c 10) (== c 11))) 1
+            (if (and (or (== prev 13) (== prev 11)) (== c 11)) 1
+              (if (or (or (== c 4) (== c 5)) (== c 8)) 1
+                (if (== prev 7) 1
+                  (if (and (== (band (shr st 7) 3) 2) (== k 1)) 1
+                    (if (and (== (band (shr st 5) 3) 2) (band p 16)) 1
+                      (and (and (== prev 6) (== c 6)) (band (shr st 4) 1)))))))))))))))
+(def grapheme.next (st p brk) ; the state after a code point of properties p
+  (let c (band p 15) (let k (band (shr p 8) 3) (let emo (band (shr st 5) 3) (let cj (band (shr st 7) 3)
+    (let ri (if (== c 6) (if (and (not brk) (== (band st 15) 6)) (bxor (band (shr st 4) 1) 1) 1) 0)
+      (let e2 (if (band p 16) 1 (if (and (== c 4) (== emo 1)) 1 (if (and (== c 5) (== emo 1)) 2 0)))
+        (let j2 (if (== k 1) 1 (if (and (> cj 0) (== k 2)) cj (if (and (> cj 0) (== k 3)) 2 0)))
+          (bor (bor c (shl ri 4)) (bor (bor (shl e2 5) (shl j2 7)) (shl brk 9)))))))))))
+(def grapheme.states ((cps (arr int))) (arr int) ; one state per code point; bit 9 marks cluster starts
+  (let n (len cps) (for i 0 n a (arr n j 0)
+    (let p (grapheme.p (get cps i 0)) (if (== i 0) (set a 0 (grapheme.next 0 p 1))
+      (let st (get a (- i 1) 0) (set a i (grapheme.next st p (not (grapheme.joins st p))))))))))
+(def grapheme.breaks ((cps (arr int))) (arr int) (let s (grapheme.states cps) (arr (len s) i (band (shr (get s i 0) 9) 1))))
+
+(def grapheme.ascii ((s bytes)) (== 0 (for i 0 (len s) h 0 (bor h (shr (bget s i 0) 7)))))
+(def grapheme.crlf ((s bytes)) (for i 1 (len s) c 0 (+ c (and (== (bget s (- i 1) 0) 13) (== (bget s i 0) 10)))))
+(def grapheme.starts ((s bytes)) (arr int) ; byte offset of each cluster
+  (if (and (grapheme.ascii s) (== 0 (grapheme.crlf s))) (arr (len s) i i)
+    (let o (utf8.offsets s) (let b (grapheme.breaks (utf8.decode s)) (let n (for i 0 (len b) c 0 (+ c (get b i 0)))
+      (let pos (for i 0 (len b) a (arr (+ (len b) 1) j 0) (set a (+ i 1) (+ (get a i 0) (get b i 0))))
+        (for i 0 (len b) a (arr n j 0) (if (get b i 0) (set a (get pos i 0) (get o i 0)) a))))))))
+(def grapheme.count ((s bytes)) (len (grapheme.starts s)))
+(def grapheme.split ((s bytes)) (arr bytes) (let st (grapheme.starts s) (let n (len st)
+  (arr n i (bytes.slice s (get st i 0) (get st (+ i 1) (len s)))))))
+(def grapheme.take ((s bytes) n) bytes (let st (grapheme.starts s) (if (>= n (len st)) s (bytes.slice s 0 (get st (max n 0) 0)))))
+(def grapheme.truncate ((s bytes) n (tail bytes)) bytes (if (<= (grapheme.count s) n) s
+  (bytes.concat (grapheme.take s (- n (grapheme.count tail))) tail)))
+
+(test grapheme-ascii (and (== (grapheme.count "hello") 5) (== (grapheme.count "a\r\nb") 3)))
+(test grapheme-combining (== (grapheme.count "cafe\xcc\x81") 4))
+(test grapheme-flag-pairs (== (grapheme.count "\xf0\x9f\x87\xa8\xf0\x9f\x87\xa6\xf0\x9f\x87\xab\xf0\x9f\x87\xb7\xf0\x9f\x87\xa8") 3)) ; CA FR C
+(test grapheme-zwj-family (== (grapheme.count "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7x") 2))
+(test grapheme-split (let p (grapheme.split "a\xcc\x81b\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd") (and (== (len p) 3) (bytes.eq (get p 2 "") "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd"))))
+(test grapheme-truncate (bytes.eq (grapheme.truncate "e\xcc\x81e\xcc\x81e\xcc\x81e\xcc\x81" 3 ".") "e\xcc\x81e\xcc\x81."))
