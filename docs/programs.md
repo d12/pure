@@ -135,6 +135,7 @@ pure run lib/bytes.pure lib/sys.pure examples/ticker.pure tk.main [--every MS]  
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
 printf 'widget,3,19.99\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825   # exact money
 pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE   # the most frequent words
+seq 1 1000 | pure run lib/bytes.pure lib/sys.pure lib/sort.pure lib/stats.pure lib/fm.pure lib/float.pure examples/summary.pure sm.main   # count, mean, stdev, percentiles
 ```
 
 `wc` matches coreutils' line and byte counts on every file in `src/` and `docs/` and its word counts except where a "word" has no printable ASCII byte (a lone `≠`: coreutils does not count those), reports `wc: FILE: cannot read` with status 1 for a missing file, and counts stdin when no file is named. `tail` reads a file backwards 64 KB at a time and matches coreutils' `tail -n` byte for byte (on a 22 MB file, N from 0 to all 150,520 lines); the last 20 lines of a 32 MB file take 20 ms at 20 MB peak, the last 200,000 lines 0.12 s. `tree` lists `/usr/share` (29,728 paths, one listing step per level) in 0.19 s including load and compile, against 0.03 s for `find` (sandbox Xeon; `time (pure run ... tree.main /usr/share | wc -l)`).

@@ -1,0 +1,23 @@
+; load: lib/bytes.pure lib/sys.pure lib/sort.pure lib/stats.pure lib/fm.pure lib/float.pure
+; summary: reads numbers (any whitespace between them) from stdin and prints count, mean, standard deviation, minimum,
+; median, the 90th and 99th percentiles and maximum, each with --places decimals (default 3).  Words that are not
+; numbers are counted as skipped.
+;   seq 1 1000 | pure run lib/bytes.pure lib/sys.pure lib/sort.pure lib/stats.pure lib/fm.pure lib/float.pure examples/summary.pure sm.main
+(rec sm.in (args (arr bytes)) (stdin bytes))
+(rec sm.out (out bytes) (err bytes) (code int))
+(def sm.line ((name bytes) (v float) p) bytes (bytes.cat3 name (float.fixed v p) "\n"))
+(def sm.report ((ws (arr bytes)) p) bytes
+  (let ok (arr (len ws) i (fnan (bytes->f (get ws i "") (f/ 0.0 0.0)))) ; 1: not a number
+    (let xs (let keep (sys.where (arr (len ws) i (not (get ok i 1)))) (arr (len keep) i (bytes->f (get ws (get keep i 0) "") 0.0)))
+      (let s (sort.floats xs)
+        (bytes.join (arr 9 k
+          (if (== k 0) (bytes.cat3 "count   " (bytes.format-int (len xs)) (if (== (len xs) (len ws)) "\n" (bytes.cat3 " (skipped " (bytes.format-int (- (len ws) (len xs))) ")\n")))
+          (if (== k 1) (sm.line "mean    " (stats.mean xs) p) (if (== k 2) (sm.line "stdev   " (stats.stdev xs) p)
+          (if (== k 3) (sm.line "min     " (stats.quantile-of s 0.0) p) (if (== k 4) (sm.line "median  " (stats.quantile-of s 0.5) p)
+          (if (== k 5) (sm.line "p90     " (stats.quantile-of s 0.9) p) (if (== k 6) (sm.line "p99     " (stats.quantile-of s 0.99) p)
+          (if (== k 7) (sm.line "max     " (stats.quantile-of s 1.0) p) ""))))))))))))))
+(def sm.main ((x sm.in)) sm.out
+  (new sm.out (sm.report (sys.words (. sm.in stdin x)) (sys.option-int (. sm.in args x) "--places" 3)) "" 0))
+
+(test sm-report (bytes-same (sm.report (sys.words "1 2 3 4 x 100") 1)
+  "count   5 (skipped 1)\nmean    22.0\nstdev   43.6\nmin     1.0\nmedian  3.0\np90     61.6\np99     96.2\nmax     100.0\n"))
