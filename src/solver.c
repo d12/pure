@@ -1169,6 +1169,7 @@ static void sv_cmd(SV *x, Buf *o) {
 static Buf sv_in, sv_out, sv_log; static size_t sv_outpos;
 static FILE *sv_zout; static int sv_zfd = -1;
 static FILE *sv_trace; /* PURE_SOLVER_LOG=file: the transcript smt.c sent */
+static size_t sv_zsent, *sv_lpush; static int sv_nlpush, sv_caplpush, sv_lpush_bad;
 static int sv_zlive, sv_from_z3, sv_disagree, sv_queries, sv_fallbacks;
 static void sv_zline(char *b, int cap) { if (!fgets(b, cap, sv_zout)) sv_die("z3 died"); b[strcspn(b, "\n")] = 0; }
 static pid_t sv_zpid; static int sv_zgone;
@@ -1196,9 +1197,14 @@ static int sv_zspawn(void) {
     if (!pid) { dup2(a[0], 0); dup2(b[1], 1); close(a[1]); close(b[0]); execlp("z3", "z3", "-in", "-smt2", NULL); _exit(127); }
     sv_zpid = pid;
     close(a[0]); close(b[1]); sv_zfd = a[1]; if (sv_mode == 3) fcntl(sv_zfd, F_SETFL, fcntl(sv_zfd, F_GETFL) | O_NONBLOCK); sv_zout = fdopen(b[0], "r"); setvbuf(sv_zout, NULL, _IONBF, 0); sv_zlive = 1;
-    sv_zs("(set-option :print-success false)\n(set-option :timeout 10000)\n"); sv_zw(sv_log.p, sv_log.n);
+    sv_zs("(set-option :print-success false)\n(set-option :timeout 10000)\n"); sv_zw(sv_log.p, sv_log.n); sv_zsent = sv_log.n;
     return sv_zlive;
 }
+/* In auto mode a live Z3 is sent the log only when a fallback needs it (what it has not seen yet), and a push...pop
+ * that Z3 never saw is dropped from the log at its pop (it has no effect after the pop).  Forwarding every command as
+ * it came made the prover wait on Z3's parsing of each large definition after the first fallback: 2 s claims took 34 s
+ * in the feed app's run. */
+static void sv_zsync(void) { if (sv_zlive && sv_log.n > sv_zsent) { sv_zw(sv_log.p + sv_zsent, sv_log.n - sv_zsent); sv_zsent = sv_log.n; } }
 static int sv_nofb;
 static void sv_run(SV *x, const char *txt, size_t len) {
     const char *c = x->n > 0 && x->kid[0]->n < 0 ? sv_name[x->kid[0]->sym] : "";
@@ -1206,15 +1212,19 @@ static void sv_run(SV *x, const char *txt, size_t len) {
     if (!strcmp(c, "set-option") && x->n == 3 && x->kid[1]->n < 0 && !strcmp(sv_name[x->kid[1]->sym], ":pure-fallback")) { sv_nofb = x->kid[2]->n < 0 && !strcmp(sv_name[x->kid[2]->sym], "false"); return; }
     int query = !strcmp(c, "check-sat") || !strcmp(c, "get-value");
     if (sv_trace) { fwrite(txt, 1, len, sv_trace); fputc('\n', sv_trace); fflush(sv_trace); }
-    if (!query) { bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive) { sv_zw(txt, len); sv_zs("\n"); } }
+    if (!query) { int bare = x->n == 1;
+        if (sv_mode == 3 && !strcmp(c, "pop") && bare && !sv_lpush_bad && sv_nlpush && sv_lpush[sv_nlpush - 1] >= sv_zsent) sv_log.n = sv_lpush[--sv_nlpush];
+        else { if (!strcmp(c, "push")) { if (!bare) sv_lpush_bad = 1; if (sv_nlpush == sv_caplpush) { sv_caplpush = 2 * sv_caplpush + 16; sv_lpush = realloc(sv_lpush, sv_caplpush * sizeof(size_t)); } sv_lpush[sv_nlpush++] = sv_log.n; }
+            else if (!strcmp(c, "pop")) { if (!bare) sv_lpush_bad = 1; else if (sv_nlpush) sv_nlpush--; }
+            bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive && sv_mode != 3) { sv_zw(txt, len); sv_zs("\n"); sv_zsent = sv_log.n; } } }
     if (sv_mode == 3 && !strcmp(c, "get-value") && sv_from_z3) { /* the model is Z3's */
-        Buf zb = { 0 }; sv_zw(txt, len); sv_zs("\n"); if (!sv_zlive) { bput(&sv_out, "()\n", 3); return; } sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
+        Buf zb = { 0 }; sv_zsync(); sv_zw(txt, len); sv_zs("\n"); if (!sv_zlive) { bput(&sv_out, "()\n", 3); return; } sv_zsexp(&zb); bput(&sv_out, zb.p, zb.n); bput(&sv_out, "\n", 1); free(zb.p); return; }
     if (sv_lazy && !strcmp(c, "get-value")) { sv_uc_skip = 1; const char *r = sv_check_sat_go(); sv_uc_skip = 0; sv_last_sat = !strcmp(r, "sat"); } /* the cached sat's model */
     if (!strcmp(c, "check-sat") || !strcmp(c, "get-value")) sv_lazy = 0;
     size_t before = sv_out.n; sv_cmd(x, &sv_out);
     if (!strcmp(c, "check-sat")) sv_from_z3 = 0;
     if (sv_mode == 3 && !sv_nofb && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
-        char z[256]; sv_zs("(check-sat)\n"); sv_fallbacks++;
+        char z[256]; sv_zsync(); sv_zs("(check-sat)\n"); sv_fallbacks++;
         if (!sv_zlive || !sv_zline_by(z, sizeof z, 20000)) { if (sv_stats) fprintf(stderr, "own solver: z3 gave no answer in 20 s, stopped\n"); return; }
         sv_out.n = before; bprintf(&sv_out, "%s\n", z); sv_from_z3 = 1; return; }
     if (sv_mode != 2 || !query) return;
