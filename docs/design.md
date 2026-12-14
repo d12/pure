@@ -562,6 +562,13 @@ Keep-alive requests/s with `bench/http_load.c` (in-tree; no wrk or ab in the san
 
 The 1-worker rows are from December 2026, after the host stopped making three system calls per request it did not need and the framer stopped re-scanning the head (`docs/architecture.md`, "Won back"; 58,000–63,000 req/s before, interleaved runs). One Pure worker doing real routing serves 8× single-process Puma's constant hello-world, and 10× with two of each. WEBrick's 44 ms is a delayed-ACK stall per request (it writes headers and body separately), not compute. Two runs agreed within 10% except Puma 1-process (8.5k–9.1k). Not yet measured: Puma under YJIT, Graviton, and a load generator on a separate machine.
 
+## Tooling
+
+`pure fmt` (canonical layout, the misplaced-paren hint after load errors), `pure lsp` (language server: diagnostics,
+tests and claims on save, definition, hover with types, completion, exact references, module-aware rename;
+`editors/vscode/`) and `pure debug` (replay of an expression, a test or a recorded input with every call, binding,
+branch and loop iteration shown; `PURE_RECORD=DIR`). Details and measurements in `docs/tooling.md`.
+
 ## Next steps (the plan when this was handed off)
 
 1. **Benchmarks and an edit-loop driver**:

@@ -129,6 +129,7 @@ static void print_val(FILE *f, i64 v, int ty) {
     if (ty == T_BYTES) { fputc('"', f); for (i64 i = 0; i < n; i++) { u8 c = ((u8 *)v)[8 + i]; if (c == '"' || c == '\\') fprintf(f, "\\%c", c); else if (c >= 32 && c < 127) fputc(c, f); else fprintf(f, "\\x%02x", c); } fputc('"', f); return; }
     fputc('[', f); for (i64 i = 0; i < n; i++) { if (i) fputc(' ', f); print_val(f, ((i64 *)v)[1 + i], telem[ty]); } fputc(']', f);
 }
+static const char *dbg_rec; static void dbg_record(Def *e, int ix, i64 v); /* src/debug.c: PURE_RECORD=DIR */
 #include "session.c"
 #include "tls.c"
 #include "foreign_tls.c"
@@ -139,7 +140,7 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "watch.c"
 #include "blob.c"
 #include "cli.c"
-static void usage(void);
+static void usage(void); static int dbg_main(int argc, char **argv);
 #include "query.c"
 #include "wasm.c"
 #include "fmt.c"
@@ -147,3 +148,4 @@ static int is_pure(const char *s);
 static void test_why(int sym);
 #include "lsp.c"
 #include "drivers.c"
+#include "debug.c"
