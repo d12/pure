@@ -332,7 +332,24 @@ static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
 #else
 #define CLI_NOSIG 0 /* macOS: SO_NOSIGPIPE below */
 #endif
-typedef struct { char host[256]; int port, tmo, shut; size_t max; Buf send, got; const char *why; } CliDial;
+typedef struct { char host[256]; int port, tmo, shut, tls; size_t max; Buf send, got; const char *why; char werr[160]; } CliDial;
+/* tls: the exchange inside TLS (AWS-LC, or the in-tree client in lite builds) to host, its chain checked against the
+ * trust store ($SSL_CERT_FILE or the system's) and its name; shut sends close_notify after the bytes; a handshake or record
+ * failure is the error, as fetch reports it */
+static void cli_dial_tls(CliDial *d, int fd, double end) {
+    Tls *t = tls_new(d->host); size_t wo = 0; int queued = 0; char buf[65536];
+    for (;;) {
+        if (t->st < 0) { snprintf(d->werr, sizeof d->werr, "tls: %s", t->err ? t->err : "failed"); d->why = d->werr; break; }
+        if (t->st == 3 && !queued) { if (d->send.n) tls_send(t, d->send.p, d->send.n); queued = 1; if (d->shut) tls_close(t); }
+        if (t->app.n) { size_t take = d->got.n + t->app.n > d->max ? d->max - d->got.n : t->app.n; bput(&d->got, t->app.p, take); t->app.n = 0; if (d->got.n >= d->max) { d->why = "max"; break; } }
+        if (t->st == 4) break;
+        int ms = (int)((end - now()) * 1e3); if (ms <= 0) { d->why = "timeout"; break; }
+        struct pollfd p = { fd, (short)(POLLIN | (wo < t->out.n ? POLLOUT : 0)), 0 }; int k = poll(&p, 1, ms); if (k < 0 && errno == EINTR) continue; if (k <= 0) { d->why = "timeout"; break; }
+        if ((p.revents & POLLOUT) && wo < t->out.n) { ssize_t w = send(fd, t->out.p + wo, t->out.n - wo, CLI_NOSIG); if (w < 0 && errno != EAGAIN && errno != EINTR) { d->why = "send"; break; }
+            if (w > 0) wo += w; if (wo == t->out.n) wo = t->out.n = 0; }
+        if (p.revents & (POLLIN | POLLHUP | POLLERR)) { ssize_t g = recv(fd, buf, sizeof buf, 0); if (g < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (g < 0) { d->why = "reset"; break; } if (g == 0) break; tls_feed(t, (const u8 *)buf, g); } }
+    tls_free(t); }
 static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *ai = NULL; char ps[16]; snprintf(ps, sizeof ps, "%d", d->port); hi.ai_socktype = SOCK_STREAM;
     double end = now() + d->tmo / 1e3; struct sockaddr_un su = { 0 }; struct addrinfo ua = { 0 }; int ux = d->host[0] == '/'; /* a path: a Unix socket */
     if (ux) { su.sun_family = AF_UNIX; strcpy(su.sun_path, d->host); ua.ai_family = AF_UNIX; ua.ai_addr = (struct sockaddr *)&su; ua.ai_addrlen = sizeof su; ai = &ua; }
@@ -346,6 +363,7 @@ static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *a
         struct pollfd p = { fd, POLLOUT, 0 }; int ms = (int)((end - now()) * 1e3); int e = 0; socklen_t el = sizeof e;
         if (ms <= 0 || poll(&p, 1, ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) { close(fd); fd = -1; if (ms <= 0 || now() >= end) break; } }
     if (!ux) freeaddrinfo(ai); if (fd < 0) { d->why = now() >= end ? "timeout" : "connect"; return 0; }
+    if (d->tls) { cli_dial_tls(d, fd, end); close(fd); return 0; }
     size_t off = 0; char buf[65536]; int wdone = !d->send.n;
     if (wdone && d->shut) shutdown(fd, SHUT_WR);
     for (;;) { int ms = (int)((end - now()) * 1e3); if (ms <= 0) { d->why = "timeout"; break; }
@@ -364,7 +382,9 @@ static i64 cli_dial(i64 a, const int *tidx, Def *X, const int *xidx) {
         if (d->host[0] == '/' && strlen(d->host) >= sizeof ((struct sockaddr_un *)0)->sun_path) d->why = "bad host";
         if (tidx[2] >= 0) { i64 b = FLD(e, tidx[2]); bput(&d->send, (char *)b + 8, *(i64 *)b); }
         if (tidx[3] >= 0 && FLD(e, tidx[3]) > 0) d->tmo = FLD(e, tidx[3]) > 600000 ? 600000 : (int)FLD(e, tidx[3]);
-        if (tidx[4] >= 0 && FLD(e, tidx[4]) > 0 && FLD(e, tidx[4]) < (i64)d->max) d->max = FLD(e, tidx[4]); d->shut = tidx[5] >= 0 && FLD(e, tidx[5]); }
+        if (tidx[4] >= 0 && FLD(e, tidx[4]) > 0 && FLD(e, tidx[4]) < (i64)d->max) d->max = FLD(e, tidx[4]); d->shut = tidx[5] >= 0 && FLD(e, tidx[5]);
+        d->tls = tidx[6] >= 0 && FLD(e, tidx[6]); if (d->tls && d->host[0] == '/') d->why = "bad host"; }
+    for (i64 i = 0; i < n; i++) if (dx[i].tls && !dx[i].why) { cl_ca_load(); break; } /* once, before the threads share the trust store */
     for (i64 i0 = 0; i0 < n; i0 += 64) { pthread_t th[64]; int on[64] = { 0 };
         for (i64 i = i0; i < n && i < i0 + 64; i++) if (!dx[i].why) on[i - i0] = !pthread_create(&th[i - i0], NULL, cli_dial1, &dx[i]) || (cli_dial1(&dx[i]), 0);
         for (i64 i = i0; i < n && i < i0 + 64; i++) if (on[i - i0]) pthread_join(th[i - i0], NULL); }
@@ -460,12 +480,12 @@ static int cli_main(Def *d, int argc, char **argv) {
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
     I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.tty = I.cols = I.rows = I.sigs = I.clock = I.pid = I.listening = I.conns = -1;
     O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = O.listen = O.reply = O.raw = -1;
-    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[6], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
+    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[7], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
     static const char *hn5[] = { "url", "method", "headers", "body", "timeout" }, *rn5[] = { "ok", "status", "headers", "body", "error" };
     static const char *fn[] = { "path", "ok", "data" }, *wn[] = { "path", "data", "append" }, *dn[] = { "path", "ok", "names", "kinds" };
     static const int ft[] = { T_BYTES, T_INT, T_BYTES }, wt[] = { T_BYTES, T_BYTES, T_INT };
-    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime", "mode", "target" }, *cn[] = { "path", "mode" }, *tn6[] = { "host", "port", "send", "timeout", "max", "shut" }, *xn[] = { "ok", "data", "error" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
-    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT, T_INT, T_BYTES }, ct[] = { T_BYTES, T_INT }, tt6[] = { T_BYTES, T_INT, T_BYTES, T_INT, T_INT, T_INT }, xt[] = { T_INT, T_BYTES, T_BYTES }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
+    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime", "mode", "target" }, *cn[] = { "path", "mode" }, *tn6[] = { "host", "port", "send", "timeout", "max", "shut", "tls" }, *xn[] = { "ok", "data", "error" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
+    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT, T_INT, T_BYTES }, ct[] = { T_BYTES, T_INT }, tt6[] = { T_BYTES, T_INT, T_BYTES, T_INT, T_INT, T_INT, T_INT }, xt[] = { T_INT, T_BYTES, T_BYTES }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
     for (int i = 0; i < I.r->nf; i++) { const char *n = sym_name[I.r->fname[i]]; int t = I.r->fty[i];
         if (!strcmp(n, "args") && cli_ty_arr_bytes(t)) I.args = i; else if (!strcmp(n, "env") && cli_ty_arr_bytes(t)) I.env = i;
         else if (!strcmp(n, "stdin") && t == T_BYTES) I.in = i; else if (!strcmp(n, "now") && t == T_INT) I.now = i;
@@ -501,7 +521,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "fetch")) { int ht[] = { T_BYTES, T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.fetch = i; cli_elem(t, n, hn5, ht, 5, hidx); }
         else if (!strcmp(n, "work") && tkind[t] == 2) O.work = i;
         else if (!strcmp(n, "chmod")) { O.chmod = i; cli_elem(t, n, cn, ct, 2, cidx); } else if (!strcmp(n, "symlink")) { O.symlink = i; cli_elem(t, n, mn, mt, 2, lidx); }
-        else if (!strcmp(n, "dial")) { O.dial = i; cli_elem(t, n, tn6, tt6, 6, tidx); }
+        else if (!strcmp(n, "dial")) { O.dial = i; cli_elem(t, n, tn6, tt6, 7, tidx); }
         else if (!strcmp(n, "start")) { int ptys[] = { arr_of(T_BYTES), T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.start = i; cli_elem(t, n, pn, ptys, 5, sidx2); }
         else if (!strcmp(n, "feed")) { static const char *en[] = { "id", "data", "close" }; static const int et[] = { T_INT, T_BYTES, T_INT }; O.feed = i; cli_elem(t, n, en, et, 3, eidx); }
         else if (!strcmp(n, "kill") && tkind[t] == 2 && telem[t] == T_INT) O.kill = i; else if (!strcmp(n, "wait") && t == T_INT) O.wait = i;
