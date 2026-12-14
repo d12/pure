@@ -361,7 +361,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -406,16 +406,65 @@ static i64 ordi_prim(i64 k) {
     for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); free(kk); return r;
 }
 static int ordb_le(i64 x, i64 y) { i64 m = *(i64 *)x, n = *(i64 *)y; int c = memcmp((u8 *)x + 8, (u8 *)y + 8, m < n ? m : n); return c ? c < 0 : m <= n; }
+/* Bytes: an LSD radix sort of 64-bit keys (the first 7 bytes, zero-padded, then min(len, 8) as 255 for 8 or more), which
+ * is stable and orders exactly as bytes.compare except inside runs of equal keys whose strings are 8 bytes or longer:
+ * shorter keys are equal only when the strings are (zero padding equal to real zeros means the shorter is a prefix,
+ * and the length byte puts it first).  Those runs are finished by the stable merge sort on the whole strings. */
 static i64 ordb_prim(i64 k) {
     i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n); if (!n) return r;
-    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); for (i64 i = 0; i < n; i++) a[i] = i;
-    for (i64 w = 1; w < n; w *= 2) { /* bottom-up merge sort, stable: ties take the left run */
-        for (i64 s = 0; s < n; s += 2 * w) { i64 m = s + w < n ? s + w : n, e = s + 2 * w < n ? s + 2 * w : n, i = s, j = m, o = s;
-            while (i < m && j < e) b[o++] = ordb_le(key[a[i]], key[a[j]]) ? a[i++] : a[j++];
-            while (i < m) b[o++] = a[i++]; while (j < e) b[o++] = a[j++]; }
-        u32 *t = a; a = b; b = t; }
-    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); return r;
+    u32 *a = xmalloc(n * 4), *b = xmalloc(n * 4); u64 *kk = xmalloc(n * 8);
+    for (i64 i = 0; i < n; i++) { u8 *p = (u8 *)key[i] + 8; i64 l = *(i64 *)key[i]; u64 x = 0;
+        for (int j = 0; j < 7; j++) x = x << 8 | (j < l ? p[j] : 0);
+        kk[i] = x << 8 | (l >= 8 ? 255 : (u64)l); a[i] = i; }
+    for (int sh = 0; sh < 64; sh += 16) {
+        static i64 cnt[65537]; memset(cnt, 0, sizeof cnt); for (i64 i = 0; i < n; i++) cnt[1 + ((kk[i] >> sh) & 0xffff)]++;
+        int same = 0; for (int d = 1; d <= 65536; d++) if (cnt[d] == n) same = 1; if (same) continue;
+        for (int d = 1; d <= 65536; d++) cnt[d] += cnt[d - 1];
+        for (i64 i = 0; i < n; i++) { u32 x = a[i]; b[cnt[(kk[x] >> sh) & 0xffff]++] = x; } u32 *t = a; a = b; b = t; }
+    for (i64 s = 0, e; s < n; s = e) { /* runs of equal long keys: the merge sort, on a copy so the result lands in a */
+        for (e = s + 1; e < n && kk[a[e]] == kk[a[s]]; e++) ;
+        if (e - s > 1 && (kk[a[s]] & 255) == 255) { i64 g = e - s; u32 *x = b, *y = b + g; if (2 * g > n) { x = xmalloc(g * 4); y = xmalloc(g * 4); }
+            memcpy(x, a + s, g * 4); u32 *p = x, *q = y;
+            for (i64 w = 1; w < g; w *= 2) { for (i64 t = 0; t < g; t += 2 * w) { i64 m = t + w < g ? t + w : g, f = t + 2 * w < g ? t + 2 * w : g, i = t, j = m, o = t;
+                    while (i < m && j < f) q[o++] = ordb_le(key[p[i]], key[p[j]]) ? p[i++] : p[j++];
+                    while (i < m) q[o++] = p[i++]; while (j < f) q[o++] = p[j++]; }
+                u32 *t2 = p; p = q; q = t2; }
+            memcpy(a + s, p, g * 4); if (x != b) { free(x); free(y); } } }
+    for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = a[i]; free(a); free(b); free(kk); return r;
 }
+/* (group-ints keys), (group-bytes keys): for each key, the number of distinct keys whose first occurrence comes
+ * before its own first occurrence: equal keys get equal ids, ids count up from 0 in order of first appearance.  So
+ * counting, removing duplicates in order and grouping are one pass over the ids.  An open-addressing hash table in C
+ * (the answer does not depend on the hash); lib/sort.pure's sort.group-*-ref is the specification in Pure, and for
+ * proofs it is an uninterpreted function of the keys like order-ints. */
+static u64 grp_hash(const u8 *p, i64 l) {
+    u64 h = 0x9E3779B97F4A7C15ULL ^ (u64)l; i64 i = 0;
+    for (; i + 8 <= l; i += 8) { u64 x; memcpy(&x, p + i, 8); h = (h ^ x) * 0xFF51AFD7ED558CCDULL; h ^= h >> 32; }
+    if (i < l) { u64 x = 0; memcpy(&x, p + i, l - i); h = (h ^ x) * 0xC4CEB9FE1A85EC53ULL; }
+    h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; return h ^ (h >> 32);
+}
+static i64 grp_prim(i64 k, int isb) { /* the table grows with the distinct keys (not with n), so few distinct keys stay in cache */
+    i64 n = *(i64 *)k, *key = (i64 *)k + 1, r = ord_out(n), *id = (i64 *)r + 1; if (!n) return r;
+    u64 cap = 1024, *slot = xmalloc(cap * 8); memset(slot, 0xff, cap * 8); i64 next = 0; /* slot: hash's top 32 bits, then the key's index */
+    for (i64 i = 0; i < n; i++) {
+        i64 x = key[i]; u64 h = isb ? grp_hash((u8 *)x + 8, *(i64 *)x) : ((u64)x * 0x9E3779B97F4A7C15ULL) ^ ((u64)x >> 29) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31; u32 hi = (u32)(h >> 32);
+        for (u64 j = h & (cap - 1);; j = (j + 1) & (cap - 1)) {
+            u64 e = slot[j];
+            if (e == ~0ULL) { slot[j] = (u64)hi << 32 | (u64)i; id[i] = next++; break; }
+            if ((u32)(e >> 32) == hi) { u32 f = (u32)e; if (isb ? same_prim(key[f], x) : key[f] == x) { id[i] = id[f]; break; } } }
+        if ((u64)next * 2 > cap) { /* rehash by the stored index: hashes are recomputed, only for distinct keys */
+            u64 nc = cap * 2, *ns = xmalloc(nc * 8); memset(ns, 0xff, nc * 8);
+            for (u64 j = 0; j < cap; j++) if (slot[j] != ~0ULL) { u32 f = (u32)slot[j]; i64 y = key[f];
+                u64 g = isb ? grp_hash((u8 *)y + 8, *(i64 *)y) : ((u64)y * 0x9E3779B97F4A7C15ULL) ^ ((u64)y >> 29) * 0xBF58476D1CE4E5B9ULL; g ^= g >> 31;
+                u64 q = g & (nc - 1); while (ns[q] != ~0ULL) q = (q + 1) & (nc - 1); ns[q] = slot[j]; }
+            free(slot); slot = ns; cap = nc; } }
+    free(slot); return r;
+}
+static i64 grpi_prim(i64 k) { return grp_prim(k, 0); }
+static i64 grpb_prim(i64 k) { return grp_prim(k, 1); }
+static i64 grpit_prim(i64 k) { DB_MARK(DB_GRPI); return grp_prim(k, 0); }
+static i64 grpbt_prim(i64 k) { DB_MARK(DB_GRPB); return grp_prim(k, 1); }
 static i64 ordit_prim(i64 k) { DB_MARK(DB_ORDI); return ordi_prim(k); }
 static i64 ordbt_prim(i64 k) { DB_MARK(DB_ORDB); return ordb_prim(k); }
 static i64 b3_prim(i64 s) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += 48; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = 32; blake3((u8 *)s + 8, *(i64 *)s, (u8 *)p + 8, 32); return p; }
@@ -827,11 +876,13 @@ static void db_init(void) {
         [DB_AROOM] = { "copy arr room", aroom_prim, aroom_prim, 1, { T_INT }, T_INT },
         [DB_AAPPI] = { "arr append in place", aappi_prim, aappi_prim, 2, { T_INT, T_INT }, T_INT },
         [DB_APUSHI] = { "push in place", apushi_prim, apushi_prim, 2, { T_INT, T_INT }, T_INT },
+        [DB_GRPI] = { "group-ints", grpi_prim, grpit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
+        [DB_GRPB] = { "group-bytes", grpb_prim, grpbt_prim, 1, { T_INT }, T_INT }, /* (arr bytes) -> (arr int) */
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
         d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
-        if (p == DB_ORDI || p == DB_ORDB) { d->pty[0] = arr_of(p == DB_ORDI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
+        if (p == DB_ORDI || p == DB_ORDB || p == DB_GRPI || p == DB_GRPB) { d->pty[0] = arr_of(p == DB_ORDI || p == DB_GRPI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
@@ -955,7 +1006,7 @@ static int db_smt_call(Buf *b, Node *e) {
         if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
-    case DB_ORDI: case DB_ORDB: case DB_INFL: case DB_DEFL: case DB_CRC32: return smt_ufcall(b, defs[e->a], e);
+    case DB_ORDI: case DB_ORDB: case DB_GRPI: case DB_GRPB: case DB_INFL: case DB_DEFL: case DB_CRC32: return smt_ufcall(b, defs[e->a], e);
     case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: K(0); return 1;
     case DB_FBITS: case DB_BITSF: K(0); return 1;
     default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */

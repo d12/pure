@@ -57,6 +57,31 @@
 (def sort.unique-ints ((a (arr int))) (arr int) (let s (sort.ints a) (sort.permute-ints s (sort.runs-ints s))))
 (def sort.unique-bytes ((a (arr bytes))) (arr bytes) (let s (sort.bytes a) (sort.permute-bytes s (sort.runs-bytes s))))
 
+; Grouping equal keys without sorting: (sort.group-bytes keys)[i] is the id of keys[i]'s group, ids counting from 0 in
+; order of first appearance (a hash table in C, O(n); the -ref versions are the specification).  Then sort.tally counts
+; each group, sort.firsts finds where each group first appears (so (sort.permute-bytes a (sort.firsts g)) is a without
+; repeats, in its own order), all in one pass over the ids.
+(def sort.group-ints ((keys (arr int))) (arr int) (group-ints keys))
+(def sort.group-bytes ((keys (arr bytes))) (arr int) (group-bytes keys))
+(rec sort.grouping (ids (arr int)) (k int)) ; ids so far, and how many groups
+(def sort.group-ints-ref ((keys (arr int))) (arr int)
+  (. sort.grouping ids (for i 0 (len keys) g (new sort.grouping (arr (len keys) j 0) 0)
+    (let x (get keys i 0) (let f (while j 0 i e i (== e i) (if (== (get keys j 0) x) j i))
+      (if (== f i) (new sort.grouping (set (. sort.grouping ids g) i (. sort.grouping k g)) (+ (. sort.grouping k g) 1))
+        (new sort.grouping (set (. sort.grouping ids g) i (get (. sort.grouping ids g) f 0)) (. sort.grouping k g))))))))
+(def sort.group-bytes-ref ((keys (arr bytes))) (arr int)
+  (. sort.grouping ids (for i 0 (len keys) g (new sort.grouping (arr (len keys) j 0) 0)
+    (let x (get keys i "") (let f (while j 0 i e i (== e i) (if (bytes.eq (get keys j "") x) j i))
+      (if (== f i) (new sort.grouping (set (. sort.grouping ids g) i (. sort.grouping k g)) (+ (. sort.grouping k g) 1))
+        (new sort.grouping (set (. sort.grouping ids g) i (get (. sort.grouping ids g) f 0)) (. sort.grouping k g))))))))
+(def sort.groups ((ids (arr int))) (for i 0 (len ids) m 0 (max m (+ (get ids i 0) 1)))) ; how many groups
+(def sort.tally ((ids (arr int))) (arr int) ; how many keys each group has
+  (for i 0 (len ids) c (arr (sort.groups ids) j 0) (let d (get ids i 0) (set c d (+ (get c d 0) 1)))))
+(def sort.firsts ((ids (arr int))) (arr int) ; the index of each group's first key (increasing)
+  (for i 0 (len ids) f (arr (sort.groups ids) j -1) (let d (get ids i 0) (if (< (get f d 0) 0) (set f d i) f))))
+(def sort.dedupe-bytes ((a (arr bytes))) (arr bytes) (sort.permute-bytes a (sort.firsts (sort.group-bytes a)))) ; first occurrences, in order
+(def sort.dedupe-ints ((a (arr int))) (arr int) (sort.permute-ints a (sort.firsts (sort.group-ints a))))
+
 ; tests
 (def sort.lcg (n seed) (arr int) (arr n i (% (* (+ i seed) 2654435761) 1000)))
 (def sort.words () (arr bytes) (arr 7 i (if (== i 0) "pear" (if (== i 1) "apple" (if (== i 2) "fig" (if (== i 3) "apple" (if (== i 4) "" (if (== i 5) "figs" "Zed"))))))))
@@ -79,5 +104,13 @@
     (let kb (arr n i (bytes.slice "abcabd" 0 (% (get k i 0) 7))) (sort.same (sort.order-bytes kb) (sort.order-bytes-ref kb))))))))))
 (test sort-native-extremes (let k (arr 5 i (if (== i 0) 9223372036854775807 (if (== i 1) -9223372036854775808 (if (== i 2) 0 (if (== i 3) -1 1)))))
   (sort.same (sort.order-ints k) (sort.order-ints-ref k))))
+(test sort-group-agrees (== 0 (for n 0 60 bad 0 (bor bad (let k (arr n i (- (% (* (+ i n) 2654435761) 7) 3))
+  (not (and (sort.same (sort.group-ints k) (sort.group-ints-ref k))
+    (let kb (arr n i (bytes.slice "abcabd" 0 (% (get k i 0) 7))) (sort.same (sort.group-bytes kb) (sort.group-bytes-ref kb))))))))))
+(test sort-group-tally (let g (sort.group-bytes (sort.words))
+  (and (sort.same g (arr 7 i (if (< i 3) i (if (== i 3) 1 (- i 1)))))
+    (and (sort.same (sort.tally g) (arr 6 i (if (== i 1) 2 1))) (and (sort.same (sort.firsts g) (arr 6 i (if (< i 3) i (+ i 1))))
+      (and (bytes.eq (get (sort.dedupe-bytes (sort.words)) 3 "") "") (sort.same (sort.dedupe-ints (arr 9 i (% (* i 5) 3))) (arr 3 i (% (* i 5) 3)))))))))
+(test sort-group-empty (and (== (len (sort.group-ints (arr 0 i 0))) 0) (== (len (sort.tally (sort.group-bytes (arr 0 i "")))) 0)))
 (test sort-big (let a (sort.ints (sort.lcg 20000 1)) (and (sort.ints-ok a) (== (len a) 20000))))
 (prove sort-lower-in-range ((a (arr int)) x) (let i (sort.lower-int a x) (and (>= i 0) (<= i (len a)))))
