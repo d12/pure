@@ -584,7 +584,7 @@ static int esz_loop(Def *c) { esize(c); return c->esz & 1; }
 static int inlinable(int sym, int inloop) { Def *c = defs[sym]; return inl_on() && c && c->kind == D_FN && !c->native && !memo_mark[sym] && c->body && (esize(c) <= INL_MAX || (inloop && esize(c) <= INL_HOT && !esz_loop(c))); } /* a cached function keeps its slot (src/memo.c) */
 static int in_loop_kid(Node *e, int i) { return (e->k == K_FOR && i >= 3) || ((e->k == K_ARR || e->k == K_BYTES) && i == 1); }
 static int esz_node(Node *e, int lim, int inloop) {
-    int s = e->k == K_CALL && inlinable(e->a, inloop) ? esize(defs[e->a]) : 1;
+    int s = e->k == K_CALL && inlinable(e->a, inloop) ? esize(defs[e->a]) : e->k == K_STR ? 1 + (int)(e->v < 1 << 20 ? e->v : 1 << 20) / 16 : 1; /* a literal is copied into the code at every inlined site: a table of bytes (tzdata) must not be */
     for (int i = 0; i < e->n && s <= lim; i++) if (e->kid[i]) s += esz_node(e->kid[i], lim - s, inloop || in_loop_kid(e, i));
     return s;
 }

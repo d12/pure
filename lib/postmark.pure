@@ -1,0 +1,148 @@
+; load: lib/bytes.pure lib/codec.pure lib/json.pure
+; Postmark as contracts (docs/mail.md): send one message, send a batch, and read its webhooks.  Load with
+; lib/bytes.pure lib/codec.pure lib/json.pure.  The server token stays in the runtime, in Postmark's own header:
+;   pure serve ... --endpoint postmark=https://api.postmarkapp.com --sign postmark=header:X-Postmark-Server-Token:POSTMARK_API_TOKEN
+; Postmark has no idempotency key, so a send's outcome keeps "certainly not sent" apart from "may have been sent", as
+; lib/gmail.pure does: framework/email.pure delivers at most once on top of it.
+;
+; A message is built with postmark.msg (from, to, subject, HTML and text bodies, message stream, tag, reply-to, open
+; tracking, List-Unsubscribe) and rendered to Postmark's JSON by postmark.json, through lib/json.pure, so no argument
+; can break out of its string.  Errors are {"ErrorCode": N, "Message": "..."}: 406 inactive recipient (bounced,
+; complained or unsubscribed: never retry), 300 invalid request, 10 bad token.
+
+(rec postmark.req (method bytes) (path bytes) (query bytes) (body bytes) (content-type bytes) (accept bytes) (timeout-ms int))
+(rec postmark.raw (transport int) (status int) (body bytes))
+(sum postmark.send-out (sent (id bytes))
+  (inactive (to bytes))                     ; ErrorCode 406: the recipient is suppressed; the address must not be mailed
+  (rejected (code int) (message bytes))     ; any other 422: the message is wrong; resending will not help
+  (auth-failed)                             ; 401 / ErrorCode 10: not sent; the token is wrong
+  (rate-limited)                            ; 429: not sent; retry later
+  (not-sent (transport int))                ; transport 1 or 4: nothing left the machine
+  (maybe-sent (transport int) (status int)) ; timeout, broken connection, 5xx: it may have gone; never blindly resend
+  (nonconforming (status int) (body bytes)))
+(sum postmark.batch-out (answered (codes (arr int)) (ids (arr bytes))) ; one ErrorCode and MessageID per message, in order
+  (rejected (code int) (message bytes)) (auth-failed) (rate-limited) (not-sent (transport int)) (maybe-sent (transport int) (status int))
+  (nonconforming (status int) (body bytes)))
+
+; ---- messages
+(rec postmark.msg (from bytes) (to bytes) (subject bytes) (html bytes) (text bytes) (stream bytes) (tag bytes) (reply-to bytes)
+  (track-opens int) (unsubscribe bytes)) ; unsubscribe: a one-click URL, sent as List-Unsubscribe (RFC 8058), or ""
+(def postmark.opt ((k bytes) (v bytes)) json.fields (if (== (len v) 0) (json.nofields) (json.f k (json.str v))))
+(def postmark.headers ((u bytes)) json.fields
+  (if (== (len u) 0) (json.nofields)
+    (json.f "Headers" (json.list (arr 2 i (json.obj (json.f+ (json.f "Name" (json.str (if (== i 0) "List-Unsubscribe" "List-Unsubscribe-Post")))
+      (json.f "Value" (json.str (if (== i 0) (bytes.cat3 "<" u ">") "List-Unsubscribe=One-Click"))))))))))
+(def postmark.fields ((m postmark.msg)) json.fields
+  (json.f+ (json.f+ (json.f+ (json.f "From" (json.str (. postmark.msg from m))) (json.f "To" (json.str (. postmark.msg to m))))
+    (json.f+ (json.f "Subject" (json.str (. postmark.msg subject m))) (postmark.opt "HtmlBody" (. postmark.msg html m))))
+    (json.f+ (json.f+ (postmark.opt "TextBody" (. postmark.msg text m)) (json.f "MessageStream" (json.str (if (== (len (. postmark.msg stream m)) 0) "outbound" (. postmark.msg stream m)))))
+      (json.f+ (json.f+ (postmark.opt "Tag" (. postmark.msg tag m)) (postmark.opt "ReplyTo" (. postmark.msg reply-to m)))
+        (json.f+ (json.f "TrackOpens" (json.bool (. postmark.msg track-opens m))) (postmark.headers (. postmark.msg unsubscribe m)))))))
+(def postmark.json ((m postmark.msg)) bytes (json.bytes (json.obj (postmark.fields m))))
+(def postmark.send-req ((body bytes)) postmark.req (new postmark.req "POST" "/email" "" body "application/json" "application/json" 15000)) ; body: postmark.json
+(def postmark.batch-req ((ms (arr postmark.msg))) postmark.req ; at most 500 messages, 50 MB
+  (new postmark.req "POST" "/email/batch" "" (json.bytes (json.list (arr (len ms) i (json.obj (postmark.fields (get ms i (new postmark.msg "" "" "" "" "" "" "" "" 0 "")))))))
+    "application/json" "application/json" 30000))
+
+; ---- molds
+(def postmark.code ((b bytes)) (json.get-int b "ErrorCode" -1))
+(def postmark.send-mold ((r postmark.raw)) postmark.send-out
+  (let t (. postmark.raw transport r) (let s (. postmark.raw status r) (let b (. postmark.raw body r)
+    (if (or (== t 1) (== t 4)) (make postmark.send-out not-sent t)
+    (if (!= t 0) (make postmark.send-out maybe-sent t 0)
+    (if (and (>= s 500) (<= s 599)) (make postmark.send-out maybe-sent 0 s)
+    (if (== s 429) (make postmark.send-out rate-limited)
+    (if (or (== s 401) (and (== s 422) (and (json.valid b) (== (postmark.code b) 10)))) (make postmark.send-out auth-failed)
+    (if (not (json.valid b)) (make postmark.send-out nonconforming s b)
+    (if (and (== s 200) (and (== (postmark.code b) 0) (> (len (json.get-str b "MessageID")) 0))) (make postmark.send-out sent (json.get-str b "MessageID"))
+    (if (and (== s 422) (== (postmark.code b) 406)) (make postmark.send-out inactive (json.get-str b "To"))
+    (if (and (== s 422) (> (postmark.code b) 0)) (make postmark.send-out rejected (postmark.code b) (json.get-str b "Message"))
+      (make postmark.send-out nonconforming s b))))))))))))))
+(def postmark.batch-mold ((r postmark.raw)) postmark.batch-out
+  (let t (. postmark.raw transport r) (let s (. postmark.raw status r) (let b (. postmark.raw body r)
+    (if (or (== t 1) (== t 4)) (make postmark.batch-out not-sent t)
+    (if (!= t 0) (make postmark.batch-out maybe-sent t 0)
+    (if (and (>= s 500) (<= s 599)) (make postmark.batch-out maybe-sent 0 s)
+    (if (== s 429) (make postmark.batch-out rate-limited)
+    (if (== s 401) (make postmark.batch-out auth-failed)
+    (if (not (json.valid b)) (make postmark.batch-out nonconforming s b)
+    (if (and (== s 200) (== (json.kind b 0) 5))
+      (let n (json.length b 0) (make postmark.batch-out answered (arr n i (json.int-at b (json.field b (json.at b 0 i) "ErrorCode") -1))
+        (arr n i (json.str-at b (json.field b (json.at b 0 i) "MessageID")))))
+    (if (and (== s 422) (== (postmark.code b) 10)) (make postmark.batch-out auth-failed)
+    (if (and (== s 422) (> (postmark.code b) 0)) (make postmark.batch-out rejected (postmark.code b) (json.get-str b "Message"))
+      (make postmark.batch-out nonconforming s b))))))))))))))
+(contract postmark.send postmark.req postmark.send-out postmark.send-mold)
+(contract postmark.batch postmark.req postmark.batch-out postmark.batch-mold)
+(def postmark.may-have-sent ((o postmark.send-out))
+  (case postmark.send-out o (sent (id) 1) (maybe-sent (t s) 1) (nonconforming (s b) 1)
+    (inactive (a) 0) (rejected (c m) 0) (auth-failed () 0) (rate-limited () 0) (not-sent (t) 0)))
+
+; ---- webhooks (Bounce, SpamComplaint, Open, SubscriptionChange, Delivery, Click), behind HTTP basic auth: the URL
+; registered at Postmark carries a password (https://any:PASSWORD@host/postmark/webhook) the app checks.
+(sum postmark.event
+  (bounce (id int) (email bytes) (type bytes) (suppress int) (stream bytes)) ; Type: HardBounce, SoftBounce, ...; Inactive
+  (complaint (id int) (email bytes) (stream bytes))                           ; SpamComplaint: always suppressed
+  (open (message bytes) (email bytes))
+  (unsubscribed (email bytes) (reason bytes) (origin bytes) (stream bytes))   ; SubscriptionChange with SuppressSending
+  (resubscribed (email bytes) (stream bytes))                                 ; SubscriptionChange without
+  (other (kind bytes)))                                                       ; Delivery, Click, ...: acknowledge and ignore
+(def postmark.event-of ((b bytes)) postmark.event ; a body json.valid accepted
+  (let k (json.get-str b "RecordType")
+    (if (bytes.eq k "Bounce") (make postmark.event bounce (json.get-int b "ID" 0) (json.get-str b "Email") (json.get-str b "Type") (json.bool-at b (json.field b 0 "Inactive") 0) (json.get-str b "MessageStream"))
+    (if (bytes.eq k "SpamComplaint") (make postmark.event complaint (json.get-int b "ID" 0) (json.get-str b "Email") (json.get-str b "MessageStream"))
+    (if (bytes.eq k "Open") (make postmark.event open (json.get-str b "MessageID") (json.get-str b "Recipient"))
+    (if (bytes.eq k "SubscriptionChange")
+      (if (json.bool-at b (json.field b 0 "SuppressSending") 0)
+        (make postmark.event unsubscribed (json.get-str b "Recipient") (json.get-str b "SuppressionReason") (json.get-str b "Origin") (json.get-str b "MessageStream"))
+        (make postmark.event resubscribed (json.get-str b "Recipient") (json.get-str b "MessageStream")))
+      (make postmark.event other k)))))))
+; standard base64 (Authorization: Basic) through the base64url decoder
+(def postmark.unb64 ((s bytes)) bytes
+  (let n (- (len s) (if (bytes.ends-with s "==") 2 (if (bytes.ends-with s "=") 1 0)))
+    (codec.unb64url (bytes n i (let c (bget s i 0) (if (== c 43) 45 (if (== c 47) 95 c)))))))
+(def postmark.basic-password ((auth bytes)) bytes ; the password of an Authorization: Basic header, "" if none
+  (if (not (bytes.starts-with auth "Basic ")) ""
+    (let up (postmark.unb64 (bytes.trim (bytes.slice auth 6 (len auth)))) (let c (bytes.index-of-byte up 58) (if (< c 0) "" (bytes.slice up (+ c 1) (len up)))))))
+(def postmark.webhook-ok ((auth bytes) (password bytes)) ; any user name, this password, compared in constant time
+  (and (>= (len password) 16) (bytes.ct-eq (postmark.basic-password auth) password)))
+
+; ---- tests: bodies as Postmark sends them
+(def postmark.kind ((o postmark.send-out)) (case postmark.send-out o (sent (i) 1) (inactive (a) 2) (rejected (c m) 3) (auth-failed () 4) (rate-limited () 5)
+  (not-sent (t) 6) (maybe-sent (t s) 7) (nonconforming (s b) 8)))
+(def postmark.m () postmark.msg (new postmark.msg "Crux <hello@example.com>" "ada@example.com" "Finish \"upgrading\"" "<p>Hi</p>" "Hi" "" "checkout_reminder" "" 1 "https://app.example/u?t=1"))
+(test postmark-json (bytes.eq (postmark.json (postmark.m))
+  "{\"From\":\"Crux \\u003chello@example.com\\u003e\",\"To\":\"ada@example.com\",\"Subject\":\"Finish \\\"upgrading\\\"\",\"HtmlBody\":\"\\u003cp\\u003eHi\\u003c/p\\u003e\",\"TextBody\":\"Hi\",\"MessageStream\":\"outbound\",\"Tag\":\"checkout_reminder\",\"TrackOpens\":true,\"Headers\":[{\"Name\":\"List-Unsubscribe\",\"Value\":\"\\u003chttps://app.example/u?t=1\\u003e\"},{\"Name\":\"List-Unsubscribe-Post\",\"Value\":\"List-Unsubscribe=One-Click\"}]}"))
+(test postmark-json-valid (json.valid (postmark.json (new postmark.msg "a\"},\"Bcc\":\"x@evil.test" "b" "s\r\nBcc: y" "" "t" "broadcast" "" "" 0 ""))))
+(test postmark-sent (case postmark.send-out (postmark.send-mold (new postmark.raw 0 200 "{\"To\":\"ada@example.com\",\"SubmittedAt\":\"2026-12-13T10:00:00.0000000-05:00\",\"MessageID\":\"b7bc2f4a-e38e-4336-af7d-e6c392c2f817\",\"ErrorCode\":0,\"Message\":\"OK\"}"))
+  (sent (i) (bytes.eq i "b7bc2f4a-e38e-4336-af7d-e6c392c2f817")) (inactive (a) 0) (rejected (c m) 0) (auth-failed () 0) (rate-limited () 0) (not-sent (t) 0) (maybe-sent (t s) 0) (nonconforming (s b) 0)))
+(test postmark-inactive (== (postmark.kind (postmark.send-mold (new postmark.raw 0 422 "{\"ErrorCode\":406,\"Message\":\"You tried to send to recipient(s) that have been marked as inactive.\",\"To\":\"gone@example.com\"}"))) 2))
+(test postmark-rejected (== (postmark.kind (postmark.send-mold (new postmark.raw 0 422 "{\"ErrorCode\":300,\"Message\":\"Invalid email request\"}"))) 3))
+(test postmark-token (and (== (postmark.kind (postmark.send-mold (new postmark.raw 0 401 "{\"ErrorCode\":10,\"Message\":\"No Account or Server API tokens were supplied in the HTTP headers.\"}"))) 4)
+  (== (postmark.kind (postmark.send-mold (new postmark.raw 0 422 "{\"ErrorCode\":10,\"Message\":\"Bad or missing Server API token.\"}"))) 4)))
+(test postmark-transport (and (and (== (postmark.kind (postmark.send-mold (new postmark.raw 1 0 ""))) 6) (== (postmark.kind (postmark.send-mold (new postmark.raw 2 0 ""))) 7))
+  (and (== (postmark.kind (postmark.send-mold (new postmark.raw 0 500 "{\"ErrorCode\":0}"))) 7) (== (postmark.kind (postmark.send-mold (new postmark.raw 0 200 "{}"))) 8))))
+(test postmark-batch (case postmark.batch-out (postmark.batch-mold (new postmark.raw 0 200 "[{\"ErrorCode\":0,\"Message\":\"OK\",\"MessageID\":\"m1\",\"To\":\"a@example.com\"},{\"ErrorCode\":406,\"Message\":\"inactive\",\"To\":\"b@example.com\"}]"))
+  (answered (c i) (and (and (== (len c) 2) (== (get c 1 0) 406)) (and (bytes.eq (get i 0 "") "m1") (== (len (get i 1 "x")) 0))))
+  (rejected (c m) 0) (auth-failed () 0) (rate-limited () 0) (not-sent (t) 0) (maybe-sent (t s) 0) (nonconforming (s b) 0)))
+(test postmark-batch-req (let q (postmark.batch-req (arr 2 i (postmark.m))) (and (json.valid (. postmark.req body q)) (== (json.length (. postmark.req body q) 0) 2))))
+(def postmark.ekind ((e postmark.event)) bytes (case postmark.event e (bounce (i m t s st) (bytes.concat "bounce " t)) (complaint (i m s) "complaint") (open (i m) "open")
+  (unsubscribed (m r o s) (bytes.concat "unsub " r)) (resubscribed (m s) "resub") (other (k) k)))
+(test postmark-bounce (case postmark.event (postmark.event-of "{\"RecordType\":\"Bounce\",\"MessageStream\":\"outbound\",\"ID\":4323372036854775807,\"Type\":\"HardBounce\",\"TypeCode\":1,\"Name\":\"Hard bounce\",\"Tag\":\"Test\",\"MessageID\":\"883953f4-6105-42a2-a16a-77a8eac79483\",\"Email\":\"john@example.com\",\"From\":\"sender@example.com\",\"BouncedAt\":\"2019-11-05T16:33:54.9070259Z\",\"Inactive\":true,\"CanActivate\":true}")
+  (bounce (i m t s st) (and (and (== i 4323372036854775807) (bytes.eq m "john@example.com")) (and (bytes.eq t "HardBounce") (and s (bytes.eq st "outbound")))))
+  (complaint (i m s) 0) (open (i m) 0) (unsubscribed (m r o s) 0) (resubscribed (m s) 0) (other (k) 0)))
+(test postmark-events (and (and (bytes.eq (postmark.ekind (postmark.event-of "{\"RecordType\":\"SpamComplaint\",\"ID\":1,\"Email\":\"a@b\"}")) "complaint")
+    (bytes.eq (postmark.ekind (postmark.event-of "{\"RecordType\":\"SubscriptionChange\",\"Recipient\":\"a@b\",\"SuppressSending\":true,\"SuppressionReason\":\"ManualSuppression\",\"Origin\":\"Recipient\"}")) "unsub ManualSuppression"))
+  (and (bytes.eq (postmark.ekind (postmark.event-of "{\"RecordType\":\"SubscriptionChange\",\"Recipient\":\"a@b\",\"SuppressSending\":false}")) "resub")
+    (bytes.eq (postmark.ekind (postmark.event-of "{\"RecordType\":\"Delivery\"}")) "Delivery"))))
+(test postmark-basic (and (and (postmark.webhook-ok "Basic cG9zdG1hcms6czNjcmV0LXBhc3N3b3JkLTEyMzQ=" "s3cret-password-1234") (not (postmark.webhook-ok "Basic cG9zdG1hcms6czNjcmV0LXBhc3N3b3JkLTEyMzQ=" "s3cret-password-1235")))
+  (and (not (postmark.webhook-ok "" "s3cret-password-1234")) (not (postmark.webhook-ok "Basic Og==" "")))))
+
+; ---- proofs, for every raw response
+(prove postmark-no-response-not-sent (s (b bytes)) (== (postmark.kind (postmark.send-mold (new postmark.raw 1 s b))) 6))
+(prove postmark-timeout-maybe-sent (t (b bytes)) (or (< t 2) (or (> t 3) (== (postmark.kind (postmark.send-mold (new postmark.raw t 0 b))) 7))))
+(prove postmark-5xx-maybe-sent (s (b bytes)) (or (< s 500) (or (> s 599) (== (postmark.kind (postmark.send-mold (new postmark.raw 0 s b))) 7))))
+(prove postmark-sent-only-200 (t s (b bytes)) (or (!= (postmark.kind (postmark.send-mold (new postmark.raw t s b))) 1) (and (== t 0) (== s 200))))
+(prove postmark-inactive-never-sent ((o postmark.send-out)) (or (!= (postmark.kind o) 2) (not (postmark.may-have-sent o))))
+; a webhook without the password is refused, whatever it carries: an empty or short configured password refuses everything
+(prove postmark-short-password-refuses ((a bytes) (p bytes)) (or (>= (len p) 16) (not (postmark.webhook-ok a p))))
