@@ -423,11 +423,28 @@ static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... 
     if (argc < 6 || strcmp(argv[3], "-o")) usage(); /* pure wasm FILES -o OUT [--step ENTRY] [FN...] */
     int nr = 0, *roots = xmalloc(argc * sizeof(int)); Def *step = NULL;
     for (int i = 5; i < argc; i++) { if (!strcmp(argv[i], "--step") && i + 1 < argc) { int s = intern(argv[i + 1], strlen(argv[i + 1])); step = defs[s]; if (!step) die("no function %s", argv[i + 1]); i++; continue; }
+        if (!strcmp(argv[i], "--watch")) continue;
         int s = intern(argv[i], strlen(argv[i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[i]); roots[nr++] = s; }
     double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0, step);
-    FILE *f = fopen(argv[4], "wb"); if (!f || fwrite(m.p, 1, m.n, f) != m.n || fclose(f)) die("cannot write %s", argv[4]);
+    /* written beside and renamed over: pure serve --files maps the old file, which must not change under it (src/blob.c) */
+    char tp[4200]; snprintf(tp, sizeof tp, "%s.%d.tmp", argv[4], (int)getpid());
+    FILE *f = fopen(tp, "wb"); if (!f || fwrite(m.p, 1, m.n, f) != m.n || fclose(f) || rename(tp, argv[4])) { unlink(tp); die("cannot write %s", argv[4]); }
     fprintf(stderr, "%s: WebAssembly module, %zu bytes (%d of code in %d functions, %d of data), built in %.3f ms\n", argv[4], m.n, st.code, st.nfn, st.data, (now() - t0) * 1e3);
     free(m.p); return 0;
+}
+/* pure wasm FILES -o OUT ... --watch: build, then again on every save of FILES, each build in a fresh child (a build
+ * takes milliseconds; a save that does not load reports its error and the last good module stays).  With pure serve
+ * --reload --files serving OUT's directory and ui.js's hot reload, a saved .pure reaches the open page. */
+static void wasm_watch(char **files, int nf) {
+    struct stat *seen = xmalloc(nf * sizeof *seen);
+    for (;;) {
+        for (int i = 0; i < nf; i++) if (stat(files[i], &seen[i])) memset(&seen[i], 0, sizeof seen[i]);
+        fflush(stderr); pid_t p = fork(); if (p < 0) die("fork"); if (!p) return; /* the child builds */
+        int ws; waitpid(p, &ws, 0); if (!WIFEXITED(ws) || WEXITSTATUS(ws)) fprintf(stderr, "pure wasm: not built; waiting for the next save\n");
+        for (int ch = 0; !ch;) { usleep(30000); struct stat st;
+            for (int i = 0; i < nf && !ch; i++) if (stat(files[i], &st) ? seen[i].st_ino != 0 : !os_file_same(&st, &seen[i])) ch = 1; }
+        usleep(20000); /* let an editor finish its save */
+    }
 }
 /* pure wasm-check FILES: every test, natively and in Wasm (node), results compared */
 static const char w_runner[] =

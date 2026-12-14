@@ -10,7 +10,7 @@
 ;   - ETags: the chosen file's content hash, so a file has a new tag exactly when its bytes change; if-none-match -> 304;
 ;   - caching: a fingerprinted name (a run of at least 8 hex digits after '-' or '.', before a '.', as rspack and
 ;     Vite write them) is public for a year and immutable; HTML, JSON, the web manifest and unfingerprinted JS
-;     (the service worker) are no-cache, so a deploy is seen on the next load and revalidation is a 304; the rest is
+;     (the service worker) and unfingerprinted WebAssembly modules are no-cache, so a deploy is seen on the next load and revalidation is a 304; the rest is
 ;     public for an hour;
 ;   - single byte ranges (video in Safari): 206 with content-range, or 416;
 ;   - HEAD: the head of the GET, with its content-length and no body;
@@ -76,8 +76,8 @@
 (def assets.cache ((p bytes)) bytes
   (if (assets.fingerprinted p) (assets.immutable)
     (let e (assets.ext p)
-      (if (or (or (bytes.eq e "html") (bytes.eq e "htm")) (or (or (bytes.eq e "json") (bytes.eq e "webmanifest")) (or (bytes.eq e "js") (bytes.eq e "mjs"))))
-        (assets.no-cache) "public, max-age=3600"))))
+      (if (or (or (bytes.eq e "html") (bytes.eq e "htm")) (or (or (bytes.eq e "json") (bytes.eq e "webmanifest")) (or (or (bytes.eq e "js") (bytes.eq e "mjs")) (bytes.eq e "wasm"))))
+        (assets.no-cache) "public, max-age=3600")))) ; wasm: a page's server render and its module must be the same build
 
 ; ---- content negotiation: does accept-encoding (lower case) name tok, other than with q=0?
 (def assets.tok-end (c) (or (or (== c 0) (== c 44)) (or (== c 59) (== c 32))))

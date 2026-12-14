@@ -4,22 +4,53 @@
 // in every node that stays), and performs the effects, whose results come back as messages.
 import { load } from "./wasm-host.js";
 
-export async function start(root, url, flags = "", now) {
-  const app = await load(url);
-  let busy = false; const queue = [];
+// n counts bytes; decode the markup by bytes so multi-byte text cannot shift the split
+function split(out) {
+  const c = out.indexOf(":"), n = +out.slice(0, c), b = new TextEncoder().encode(out.slice(c + 1));
+  return [new TextDecoder().decode(b.subarray(0, n)), new TextDecoder().decode(b.subarray(n))];
+}
+const LOG = 5000; // messages kept for hot reload; past that a new module reloads the page instead
+
+export async function start(root, url, flags = "", now, hot = false) {
+  let app = await load(url);
+  let busy = false; const queue = [], log = [];
   function send(kind, arg, value) {
-    queue.push(kind + "\t" + arg + "\t" + value);
-    if (busy) return; busy = true; // effects that finish while a step runs wait their turn
+    queue.push(kind + "\t" + arg + "\t" + value); drain();
+  }
+  function drain() {
+    if (busy) return; busy = true; // effects that finish while a step runs (or a module is swapped in) wait their turn
     while (queue.length) {
-      let out;
-      try { out = app.step(queue.shift(), now ?? Date.now()); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
-      const c = out.indexOf(":"), n = +out.slice(0, c);
-      // n counts bytes; decode the markup by bytes so multi-byte text cannot shift the split
-      const b = new TextEncoder().encode(out.slice(c + 1)), view = new TextDecoder().decode(b.subarray(0, n)), fx = new TextDecoder().decode(b.subarray(n));
+      let out; const m = queue.shift(), t = now ?? Date.now();
+      try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
+      if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
+      const [view, fx] = split(out);
       morph(root, view);
       for (const f of JSON.parse(fx || "[]")) effect(f);
     }
     busy = false;
+  }
+  // Hot reload (development): a new module replaces the running one and gets the state the old one would have had
+  // under the new code, by replaying every message the page received, with its time, from init on.  Steps are pure
+  // functions of the state, the message and now, so the replay is exact and needs no state format shared between the
+  // two builds: any change to the model's type is fine.  Effects of the replay are dropped (they already happened;
+  // their replies are in the log).  If the new code traps on a logged message, the old module keeps running.
+  let swaps = 0;
+  async function swap(next) {
+    if (log.length > LOG) { location.reload(); return; }
+    const x = await load(next); busy = true; let out;
+    try { for (const [m, t] of log) out = x.step(m, t); }
+    catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e); busy = false; drain(); return; }
+    app = x; swaps++; if (out) morph(root, split(out)[0]); busy = false;
+    drain();
+  }
+  if (hot) { // ask for the module's ETag; a new one is a rebuild (pure wasm --watch, pure serve --reload --files)
+    let tag = null, n = 0, looking = false;
+    setInterval(async () => {
+      if (looking) return; looking = true;
+      try { const r = await fetch(url, { method: "HEAD", cache: "no-store" }), t = r.headers.get("etag") || r.headers.get("last-modified");
+        if (r.ok && t) { if (tag !== null && t !== tag) await swap(url + (url.includes("?") ? "&" : "?") + "hot=" + ++n); tag = t; } }
+      catch (e) {} finally { looking = false; }
+    }, 300);
   }
   function effect(f) {
     switch (f[0]) {
@@ -66,13 +97,13 @@ export async function start(root, url, flags = "", now) {
     if (typeof v === "boolean") t.checked = v; else t.value = v;
     field({ type: "change", target: t });
   }
-  return { send };
+  return { send, swap, get swaps() { return swaps; } };
 }
 
 // A page from ui.mount (framework/ui.pure) starts itself: <script type="module" src="ui.js"> is the whole boot.
 const mount = typeof document !== "undefined" && document.getElementById("pure-root");
 export const ready = mount && mount.dataset.wasm
-  ? start(mount, mount.dataset.wasm, mount.dataset.flags || "", mount.dataset.now ? +mount.dataset.now : undefined)
+  ? start(mount, mount.dataset.wasm, mount.dataset.flags || "", mount.dataset.now ? +mount.dataset.now : undefined, "hot" in mount.dataset)
       .then(app => (window.pure = app), e => console.error("pure: the module did not start; the page stays as served", e))
   : null;
 

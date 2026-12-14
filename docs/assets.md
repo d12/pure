@@ -55,6 +55,7 @@ A 405 KB gzipped bundle downloads in 0.60–0.71 ms with curl. Checked by hand w
 ## Not done
 
 - No compression at run time (no in-tree gzip or brotli encoder): a file the build did not compress is sent as is.
-- Files are indexed once at startup; a deploy restarts the server (as with Rails' asset manifest). `--reload` does not rescan.
+- Files are indexed once at startup; a deploy restarts the server (as with Rails' asset manifest). Under `--reload` (development) each worker looks at its `--files` directories again at most every 100 ms, between messages. A changed file becomes a new entry: its name points at the new content, with a new hash and ETag. The old entry keeps its mapping and can still be found by hash, so a reference already handed out reads the bytes it named. Writers should replace a file by rename, as `pure wasm` does, because a file rewritten in place changes under its mapping. Old mappings are never unmapped, which is fine for development.
+- Unfingerprinted `.wasm` files are `no-cache`, like JS: a server-rendered page and its module must come from the same build, so a browser revalidates the module (a 304 when it is unchanged) instead of keeping it for an hour.
 - `sendfile(2)` itself is not used: `send` from a shared read-only mapping costs one kernel copy out of the page cache, as `sendfile` would, and needs no Linux/macOS split.
 - Paths are not percent-decoded.
