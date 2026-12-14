@@ -18,9 +18,9 @@ Snapshot: Crux `main` and Pure `main` on 2026-12-13 (Pure at PR #71). Status wor
 | 6 | Time zones and i18n | 10 languages, locale URLs, per-gym time zones for sessions and analytics; being built in a parallel thread, not on `main` yet | (in progress) |
 | 7 | Transactional email over Postmark, HTML and translated | 167 mail templates; Pure's mailer is plain text over Gmail | S–M |
 | 8 | ~~Search: accent- and case-insensitive fuzzy matching~~ **done** (`docs/search.md`) | `(search IX scope... fields...)` in tables: Postgres's unaccent rules + Unicode lowercase as a pinned table, trigram postings, Crux's five rank tiers, every-word search, pg_trgm similarity | M |
-| 9 | Encrypted fields | Team medical info and OAuth credentials are encrypted at rest (Lockbox); Pure stores bytes in the clear | S |
+| 9 | ~~Encrypted fields~~ **done** (`docs/encryption.md`) | `(encrypted KEY f...)` in tables: AES-256-GCM under a runtime-held key, bound to table, field and row; key rotation with `T.stale`/`T.reencrypt` | S |
 | 10 | ~~Aggregates: leaderboards, analytics, progress~~ **done** (rollups, `docs/tables.md`) | Gym analytics, community leaderboards, competition scoring, user progress pyramids are SQL `GROUP BY`s over large tables; Pure has keyset ranges and ranks, not aggregation | M–L (mostly app design) |
-| 11 | Postgres → Pure data import | 189 tables of live data must move once, at cutover | M |
+| 11 | ~~Postgres → Pure data import~~ **done** (`docs/import.md`) | `tools/railsschema.py` writes tables and row functions for all 189 tables; `pure load` saves COPY output through them, decrypting Lockbox columns; `T.valid` at the end | M |
 | 12 | Admin surfaces | ActiveAdmin (40 resources + custom dashboards), `bin/prod-admin` operations; staff-facing, not climber-facing | L |
 
 Already on Pure's Rails-parity list (`docs/dogfood.md`) and needed by Crux at scale: a **route table form** (Crux has 849 routes), **derived JSON encoders** (about 200 Blueprint serializers, with generated TypeScript types), **logging and error reporting** (Sentry), **rate limiting and CORS** (Rack::Attack, the public API). Those are ranked there; this document does not repeat their design.
@@ -78,11 +78,11 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 | Aggregates: `GROUP BY`, `COUNT DISTINCT`, window functions, `groupdate` by day/week in a time zone (gym analytics, MRR, leaderboards, competition standings, user progress, busy-hours heatmaps) | `(rollup NAME (by f...) (sum g...) (order x))` in tables: counts and sums per group kept in step by `save`/`del`, ordered leaderboards with `top` and `place`, day ranges and totals (`examples/rollup.pure`) | **yes** (gap 10) | Rolling windows sum daily groups in the app; `COUNT DISTINCT` needs a table of the distinct pairs; heavy one-off reports stay jobs. |
 | Fuzzy search: `unaccent`, `lower`, trigram `similarity`, `ILIKE` (gyms by name and city, climbs by name or setter, users, team messages, admin search) | `lib/search.pure` (fold from Postgres's `unaccent.rules`, pinned in `lib/folddata.pure`), `(search ...)` in tables: `hits`/`find`/`count` ranked like the gym picker, `words`, `similar` | **yes** (`docs/search.md`) | Queries of 1-2 bytes match word starts only; punctuation is ignored everywhere, not only in the gym picker. `examples/search.pure` reproduces each of Crux's searches. |
 | Large JSON columns (hold masks, render specs) | bytes values, blobs | **yes** | Big values belong in blobs. |
-| Encrypted columns (Lockbox: medical info, Patreon/ads OAuth tokens, user fields) | none | **missing** (gap 9) | AES-GCM is in `src/crypto.c`; expose `seal`/`open` with a runtime-held key like `mac` (`docs/web.md` lists encrypted cookies as the same primitive). |
+| Encrypted columns (Lockbox: medical info, Patreon/ads OAuth tokens, user fields) | `(encrypted KEY f...)` in tables, `encrypt`/`decrypt` with `--key` | **yes** (`docs/encryption.md`) | No blind indexes needed (Crux queries no encrypted column). The 4 KB padding of the medical payload is the app's. |
 | Idempotency keys for API writes | tables | **yes** | |
 | Redis (Sidekiq, cache, rate limits) | the db, `(cached ...)` | **by another route** | Nothing user-visible depends on Redis itself. |
 | Backups to R2, restore drills, backup alerts | `pure backup` + S3 contract (R2 is S3-compatible, region `auto`) | **yes** | |
-| Moving the live data | `pure backup import` loads entries in any order | **missing** (gap 11) | An exporter from Postgres (one `COPY` per table → entries in each table's codec), a row-count and checksum comparison, and a cutover plan. |
+| Moving the live data | `tools/railsschema.py`, `pure load`, `lib/pgcopy.pure`, `lib/lockbox.pure` | **yes** (`docs/import.md`) | Generated tables are a starting point (expression indexes, checks, rollups and search are the app's). Counts and input SHA-256 to compare with Postgres; `T.valid` at the end. |
 
 ### Files, images and video
 
@@ -162,9 +162,9 @@ Ranked by how much of the user-facing product each one blocks, then by effort. "
 6. **Time zones and i18n.** In progress elsewhere; Crux needs locale routing, plurals and per-gym time zones from it.
 7. **Postmark and HTML mail (lib + framework). S–M.** A Postmark contract next to Gmail's, multipart (HTML + text) messages rendered with `framework/html.pure`, translated templates.
 8. **Done:** search (lib + tables). M. `lib/search.pure`, `lib/folddata.pure` from `tools/foldgen.py`, the `(search ...)` table clause (`docs/search.md`).
-9. **Encrypted fields (core primitive). S.** `seal`/`open` (AES-128-GCM, nonce from `entropy`, key held by the runtime), a `sealed` field option in tables.
+9. **Done:** encrypted fields (core primitive + tables). `encrypt`/`decrypt` (AES-256-GCM, synthetic nonce, runtime-held key, rotation), `(encrypted KEY f...)` (`docs/encryption.md`).
 10. **Done:** rollups for aggregates (tables). `(rollup ...)` with counts, sums and ordered leaderboards, checked against the rows by `T.valid` (`docs/tables.md`, Rollups).
-11. **Postgres import (tool). M.** Exporter + `pure backup import` + verification; needed at cutover, not before.
+11. **Done:** Postgres import (tool + lib). `tools/railsschema.py`, `pure load`, Lockbox decryption at load (`docs/import.md`).
 12. **Admin generator (framework). L.** From table declarations; the site admin is staff-facing, so it can trail the climber-facing work.
 
 Smaller pieces, each about a day: QR codes, ZIP (stored entries), CSV and ICS helpers, HMAC-MD5 for Patreon, an MMDB reader, a Turnstile contract, Cloudflare Images/Stream contracts, CORS helper.

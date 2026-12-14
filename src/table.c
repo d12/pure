@@ -11,12 +11,13 @@
  *   P \1 x vals                      -> pk   (unique index number x, one byte from 1)
  *   P \1 x vals pk                   -> ""   (index; has-many is the range of one vals)
  *   P \2 "l" -> 16-byte layout hash  P \2 "s" -> highest pk saved (ids are never reused) */
-#define TB_MAXF 32
+#define TB_MAXF 96
 #define TB_MAXI 16
 #define TB_MAXC 32
 enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB };
 typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;
-    int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32]; } Table;
+    int nc, csym[TB_MAXC], ckind[TB_MAXC], cf[TB_MAXC], cfn[TB_MAXC]; i64 clo[TB_MAXC], chi[TB_MAXC]; u8 cset[TB_MAXC][32];
+    int fenc[TB_MAXF], nek; char ekey[4][64]; } Table; /* fenc: 0, or 1 + the index in ekey of the key an encrypted field is under */
 typedef struct { int sym, from, to, via, vnp; } Migr;
 static Table tbls[256]; static int ntbls; static Migr migrs[256]; static int nmigrs;
 static int tb_editing, tb_pending = -1; /* pure session: a (table ...) edit expands into a scratch slot, kept by tb_commit only if the edit is accepted */
@@ -75,6 +76,13 @@ static void tb_parse(SX *f, Table *t) {
             for (int j = 1; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0 || t->fty[fi] != T_INT) die("table %s: key fields are int fields declared before the key clause", tn(t));
                 if (tb_ispk(t, fi) >= 0) die("table %s: key field repeated", tn(t)); t->pk[t->npk++] = fi; } }
         else if (!strcmp(h, "check")) tb_check(t, c);
+        else if (!strcmp(h, "encrypted")) { /* (encrypted "KEY" f...): bytes fields stored encrypted under the runtime's key KEY (docs/encryption.md) */
+            if (c->n < 3 || c->kid[1]->k != 3 || c->kid[1]->v < 1 || c->kid[1]->v > 63) die("table %s: (encrypted \"key-name\" f...)", tn(t));
+            int e = -1; for (int j = 0; j < t->nek; j++) if ((int)strlen(t->ekey[j]) == c->kid[1]->v && !memcmp(t->ekey[j], c->kid[1]->str, c->kid[1]->v)) e = j;
+            if (e < 0) { if (t->nek == 4) die("table %s: at most 4 encryption keys", tn(t)); e = t->nek++; memcpy(t->ekey[e], c->kid[1]->str, c->kid[1]->v); }
+            for (int j = 2; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1;
+                if (fi < 0 || t->fty[fi] != T_BYTES || tb_ispk(t, fi) >= 0) die("table %s: encrypted fields are bytes fields declared before the clause", tn(t));
+                if (t->fenc[fi]) die("table %s: field %s encrypted twice", tn(t), sym_name[t->fsym[fi]]); t->fenc[fi] = 1 + e; } }
         else if (!strcmp(h, "rollup")) tb_rollup(t, c);
         else if (!strcmp(h, "unique") || !strcmp(h, "index") || !strcmp(h, "search")) { if (t->ni == TB_MAXI) die("table %s: at most %d indexes", tn(t), TB_MAXI); int x = t->ni++;
             t->iuniq[x] = h[0] == 'u'; t->isrch[x] = t->ispec[x] = h[0] == 's'; if (c->n < 3 || c->kid[1]->k != 1) die("table %s: (%s ix f...)", tn(t), h); t->isym[x] = c->kid[1]->sym;
@@ -83,7 +91,7 @@ static void tb_parse(SX *f, Table *t) {
             t->inf[x] = c->n - 2; if (t->inf[x] > 4) die("table %s: at most 4 fields per index", tn(t));
             for (int j = 2; j < c->n; j++) { int fi = c->kid[j]->k == 1 ? tb_field(t, c->kid[j]->sym) : -1; if (fi < 0) die("table %s: index %s names an unknown field", tn(t), sym_name[t->isym[x]]); t->ifl[x][j - 2] = fi; } }
         else { if (c->n != 2 || c->kid[1]->k != 1) die("table %s: field (name int) or (name bytes)", tn(t));
-            if (t->npk || t->ni || t->nc) die("table %s: fields come before the key, index and check clauses", tn(t));
+            if (t->npk || t->ni || t->nc || t->nek) die("table %s: fields come before the key, index and check clauses", tn(t));
             int ty = parse_type(c->kid[1]); if (ty != T_INT && ty != T_BYTES) die("table %s: field %s: only int and bytes fields", tn(t), h);
             if (tb_field(t, c->kid[0]->sym) >= 0) die("table %s: duplicate field %s", tn(t), h); if (t->nf == TB_MAXF) die("table %s: at most %d fields", tn(t), TB_MAXF);
             t->fsym[t->nf] = c->kid[0]->sym; t->fty[t->nf++] = ty; } }
@@ -96,6 +104,9 @@ static void tb_parse(SX *f, Table *t) {
         if (j == t->inf[x]) die("table %s: search %s: name at least one bytes field to search", tn(t), I);
         for (; j < t->inf[x]; j++) if (t->fty[t->ifl[x][j]] != T_BYTES) die("table %s: search %s: int fields (the scope) come before the bytes fields", tn(t), I);
         if (ns > 3) die("table %s: search %s: at most 3 scope fields", tn(t), I); }
+    /* an index entry's key holds its values in the clear, so an encrypted field cannot be indexed, searched or summed */
+    for (int x = 0; x < t->ni; x++) { for (int j = 0; j < t->inf[x]; j++) if (t->fenc[t->ifl[x][j]]) die("table %s: index %s names encrypted field %s: its keys would hold the plaintext", tn(t), sym_name[t->isym[x]], sym_name[t->fsym[t->ifl[x][j]]]);
+        if (t->irol[x]) for (int j = 0; j < t->rns[x]; j++) if (t->fenc[t->rsum[x][j]]) die("table %s: rollup %s sums an encrypted field", tn(t), sym_name[t->isym[x]]); }
     for (int x = 0; x < t->ni; x++) if (t->inf[x] + (t->iuniq[x] ? 0 : t->npk) > 6) die("table %s: index %s: its fields plus (for a non-unique index) the key fields exceed 6", tn(t), sym_name[t->isym[x]]);
     /* the layout: everything that decides which bytes a row and its index entries occupy */
     Buf l = { 0 }; bprintf(&l, "pure-table-2 %s", t->pre); bput(&l, "", 1);
@@ -103,6 +114,7 @@ static void tb_parse(SX *f, Table *t) {
     for (int i = 0; i < t->npk; i++) bprintf(&l, "k %d;", t->pk[i]);
     for (int x = 0; x < t->ni; x++) { bprintf(&l, "%c %s", t->irol[x] ? 'r' : t->isrch[x] ? 's' : t->iuniq[x] ? 'u' : 'i', sym_name[t->isym[x]]); for (int j = 0; j < t->inf[x]; j++) bprintf(&l, " %d", t->ifl[x][j]);
         if (t->irol[x]) { bprintf(&l, " s"); for (int j = 0; j < t->rns[x]; j++) bprintf(&l, " %d", t->rsum[x][j]); bprintf(&l, " o %d", t->rord[x]); } bput(&l, ";", 1); }
+    for (int i = 0; i < t->nf; i++) if (t->fenc[i]) bprintf(&l, "e %d %s;", i, t->ekey[t->fenc[i] - 1]); /* only when present: earlier layouts keep their hashes */
     t->layout = hbytes(l.p, l.n); free(l.p);
 }
 /* parameter lists and argument lists naming the key fields / an index's fields */
@@ -112,7 +124,7 @@ static void tb_fields_of(Buf *b, Table *t, const int *fl, int n, const char *r) 
 /* encoding of values named by args (each a printf %s of the field name): cat of key encodings */
 static void tb_encs_raw(Buf *b, Table *t, const int *fl, int n, const char *r, int rawlast) { /* rawlast: a bytes value that ends the key needs no length */
     if (!n) { bput(b, "\"\"", 2); return; }
-    tb_cats(b, n); for (int i = 0; i < n; i++) { char x[160]; if (r) snprintf(x, sizeof x, "(. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); else snprintf(x, sizeof x, "%s", sym_name[t->fsym[fl[i]]]);
+    tb_cats(b, n); for (int i = 0; i < n; i++) { char x[512]; if (r) snprintf(x, sizeof x, "(. %s %s %s)", tn(t), sym_name[t->fsym[fl[i]]], r); else snprintf(x, sizeof x, "%s", sym_name[t->fsym[fl[i]]]);
         if (rawlast && i == n - 1 && t->fty[fl[i]] == T_BYTES) bputs_(b, x); else tb_enc_val(b, t, fl[i], x); if (i) bput(b, ")", 1); }
 }
 static void tb_encs(Buf *b, Table *t, const int *fl, int n, const char *r) { tb_encs_raw(b, t, fl, n, r, 0); }
@@ -223,6 +235,11 @@ static void tb_rollup_gen(Buf *o, Table *t, int x) {
         bprintf(o, "(def %s.%s.place ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") (let g (%s.%s.get d", T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (let p (%s.%s.opre", T, R); tb_names(o, t, fl, np, "");
         bprintf(o, ") (if (== (. %s.%s count g) 0) 0 (+ 1 (- (db-rank d (table.cat (table.cat p (table.desc (. %s.%s %s g))) (table.key-int %s))) (db-rank d p)))))))\n", T, R, T, R, V, L); }
 }
+static int tb_dec_lets(Buf *o, Table *t, const int *vf, int nv, int hdr) { /* n<i>, a<i>: each bytes field's length and start in a row value v */
+    int nb = 0; char at[32]; snprintf(at, sizeof at, "%d", hdr);
+    for (int i = 0; i < nv; i++) if (t->fty[vf[i]] == T_BYTES) { bprintf(o, "(let n%d (table.at64 v %d) (let a%d %s ", i, 8 * i, i, at); snprintf(at, sizeof at, "(+ a%d n%d)", i, i); nb++; }
+    return nb;
+}
 static void table_expand(SX *f, Buf *o) {
     if (ntbls == 256) die("too many tables"); Table *t = &tbls[ntbls]; tb_parse(f, t); if (tb_editing) tb_pending = ntbls; else ntbls++;
     const char *T = tn(t); int npk = t->npk, kb = 8 * npk, onepk = npk == 1;
@@ -241,22 +258,39 @@ static void table_expand(SX *f, Buf *o) {
     bprintf(o, "(def %s.pk-of ((r %s)) bytes ", T, T); tb_encs(o, t, t->pk, npk, "r"); bprintf(o, ")\n");
     bprintf(o, "(def %s.key-of ((r %s)) bytes (table.cat (%s.rows) (%s.pk-of r)))\n", T, T, T, T);
     /* the codec: header of 8-byte ints and lengths, then the bytes fields' contents */
+    /* encrypted fields: ctx (the associated data) is prefix 0 field 0 pk, so a value opens only in its own table, field and row */
+    for (int i = 0; i < t->nf; i++) if (t->fenc[i]) { const char *fn = sym_name[t->fsym[i]], *K = t->ekey[t->fenc[i] - 1]; char cx[160]; int cn = snprintf(cx, sizeof cx, "%s%c%s%c", t->pre, 0, fn, 0);
+        bprintf(o, "(def %s.seal.%s ((r %s)) bytes (encrypt ", T, fn, T); tb_lit(o, K, strlen(K)); bprintf(o, " (table.cat "); tb_lit(o, cx, cn); bprintf(o, " (%s.pk-of r)) (. %s %s r)))\n", T, T, fn);
+        for (int a = 0; a < 2; a++) { /* open: the plaintext ("" if it does not open); age: 0 does not open, 1 current key, 2 an older one */
+            bprintf(o, "(def %s.%s.%s (", T, a ? "age" : "open", fn); tb_params(o, t, t->pk, npk); bprintf(o, a ? " (c bytes)) (bget (decrypt " : " (c bytes)) bytes (let p (decrypt ");
+            tb_lit(o, K, strlen(K)); bprintf(o, " (table.cat "); tb_lit(o, cx, cn); bput(o, " ", 1); tb_encs(o, t, t->pk, npk, NULL); bprintf(o, a ? ") c) 0 0))\n" : ") c) (table.slice p 1 (len p))))\n"); } }
+    /* the codec: header of 8-byte ints and lengths, then the bytes fields' contents */
     bprintf(o, "(def %s.enc ((r %s)) bytes ", T, T);
-    { int parts = nv; for (int i = 0; i < nv; i++) parts += t->fty[vf[i]] == T_BYTES; if (!parts) bput(o, "\"\"", 2);
+    { int parts = nv, ne = 0; for (int i = 0; i < nv; i++) parts += t->fty[vf[i]] == T_BYTES;
+      for (int i = 0; i < nv; i++) if (t->fenc[vf[i]]) { bprintf(o, "(let e%d (%s.seal.%s r) ", i, T, sym_name[t->fsym[vf[i]]]); ne++; }
+      if (!parts) bput(o, "\"\"", 2);
       tb_cats(o, parts); int k = 0;
-      for (int i = 0; i < nv; i++) { const char *fn = sym_name[t->fsym[vf[i]]]; if (t->fty[vf[i]] == T_INT) bprintf(o, "(table.be64 (. %s %s r))", T, fn); else bprintf(o, "(table.be64 (len (. %s %s r)))", T, fn); if (k++) bput(o, ")", 1); }
-      for (int i = 0; i < nv; i++) if (t->fty[vf[i]] == T_BYTES) { bprintf(o, "(. %s %s r)", T, sym_name[t->fsym[vf[i]]]); if (k++) bput(o, ")", 1); } }
+      for (int i = 0; i < nv; i++) { const char *fn = sym_name[t->fsym[vf[i]]]; if (t->fty[vf[i]] == T_INT) bprintf(o, "(table.be64 (. %s %s r))", T, fn); else if (t->fenc[vf[i]]) bprintf(o, "(table.be64 (len e%d))", i); else bprintf(o, "(table.be64 (len (. %s %s r)))", T, fn); if (k++) bput(o, ")", 1); }
+      for (int i = 0; i < nv; i++) if (t->fty[vf[i]] == T_BYTES) { if (t->fenc[vf[i]]) bprintf(o, "e%d", i); else bprintf(o, "(. %s %s r)", T, sym_name[t->fsym[vf[i]]]); if (k++) bput(o, ")", 1); }
+      for (int i = 0; i < ne; i++) bput(o, ")", 1); }
     bprintf(o, ")\n");
     /* decode: lets for each bytes field's length and start, then the record */
     bprintf(o, "(def %s.dec (", T); tb_params(o, t, t->pk, npk); bprintf(o, " (v bytes)) %s ", T);
-    { int nb = 0; char at[32] = "0"; snprintf(at, sizeof at, "%d", hdr);
-      for (int i = 0; i < nv; i++) if (t->fty[vf[i]] == T_BYTES) { bprintf(o, "(let n%d (table.at64 v %d) (let a%d %s ", i, 8 * i, i, nb ? at : at); snprintf(at, sizeof at, "(+ a%d n%d)", i, i); nb++; }
+    { int nb = tb_dec_lets(o, t, vf, nv, hdr);
       bprintf(o, "(new %s", T);
       for (int i = 0; i < t->nf; i++) { int k = tb_ispk(t, i); if (k >= 0) { bprintf(o, " %s", sym_name[t->fsym[i]]); continue; }
           int j = 0; while (vf[j] != i) j++;
-          if (t->fty[i] == T_INT) bprintf(o, " (table.at64 v %d)", 8 * j); else bprintf(o, " (table.field v a%d n%d)", j, j); }
+          if (t->fty[i] == T_INT) bprintf(o, " (table.at64 v %d)", 8 * j);
+          else if (t->fenc[i]) { bprintf(o, " (%s.open.%s", T, sym_name[t->fsym[i]]); tb_names(o, t, t->pk, npk, ""); bprintf(o, " (table.field v a%d n%d))", j, j); }
+          else bprintf(o, " (table.field v a%d n%d)", j, j); }
       bprintf(o, ")"); for (int i = 0; i < 2 * nb; i++) bput(o, ")", 1); }
     bprintf(o, ")\n");
+    if (t->nek) { /* the row's key age: 0 if a field does not open, else 2 if one opened under an older key, else 1 */
+        bprintf(o, "(def %s.key-age (", T); tb_params(o, t, t->pk, npk); bprintf(o, " (v bytes)) "); int nb = tb_dec_lets(o, t, vf, nv, hdr), ne = 0;
+        for (int i = 0; i < nv; i++) if (t->fenc[vf[i]]) ne++;
+        for (int i = 1; i < ne; i++) bprintf(o, "(table.age-join ");
+        for (int i = 0, m = 0; i < nv; i++) if (t->fenc[vf[i]]) { bprintf(o, "%s(%s.age.%s", m ? " " : "", T, sym_name[t->fsym[vf[i]]]); tb_names(o, t, t->pk, npk, ""); bprintf(o, " (table.field v a%d n%d))", i, i); if (m++) bput(o, ")", 1); }
+        for (int i = 0; i < 2 * nb; i++) bput(o, ")", 1); bprintf(o, ")\n"); }
     /* a value decodes exactly: lengths in [0, 2^32) summing, with the header, to the value's length */
     bprintf(o, "(def %s.value-ok ((v bytes)) ", T);
     { int nb = 0; for (int i = 0; i < nv; i++) nb += t->fty[vf[i]] == T_BYTES;
@@ -271,6 +305,11 @@ static void table_expand(SX *f, Buf *o) {
     int rl = strlen(t->pre) + 1;
     bprintf(o, "(def %s.at ((d db) (k bytes)) %s (%s.dec", T, T, T); /* the row at row key k ("": the zero row) */
     for (int i = 0; i < npk; i++) bprintf(o, " (table.at-key-int k %d)", rl + 8 * i); bprintf(o, " (db-get d k \"\")))\n");
+    if (t->nek) {
+        bprintf(o, "(def %s.age-at ((d db) (k bytes)) (%s.key-age", T, T); for (int i = 0; i < npk; i++) bprintf(o, " (table.at-key-int k %d)", rl + 8 * i); bprintf(o, " (db-get d k \"\")))\n");
+        bprintf(o, "(def %s.stale ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") (== (%s.age-at d (%s.key", T, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ")) 2))\n");
+        /* key rotation: the row encrypted again under the current key (indexes hold no encrypted field, so only the row changes) */
+        bprintf(o, "(def %s.reencrypt ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) (db-put d k (%s.enc (%s.at d k))) d)))\n", T, T); }
     bprintf(o, "(def %s.count ((d db)) (table.span d (%s.rows) %d))\n", T, T, kb);
     bprintf(o, "(def %s.nth ((d db) i) %s (%s.at d (if (and (>= i 0) (< i (%s.count d))) (db-nth d (+ (db-rank d (%s.rows)) i) \"\") \"\")))\n", T, T, T, T, T);
     if (onepk) {
@@ -343,7 +382,10 @@ static void table_expand(SX *f, Buf *o) {
     bprintf(o, "(def %s.empty ((d db)) (== (db-rank d ", T); tb_pre(o, t, 0, "", 0); bprintf(o, ") (db-rank d "); tb_pre(o, t, 3, "", 0); bprintf(o, ")))\n");
     bprintf(o, "(def %s.row-ok ((d db) (k bytes)) (let r (%s.at d k) ", T, T); for (int x = 0; x < t->ni; x++) if (!t->irol[x]) bprintf(o, "(and ");
     if (t->nc) bprintf(o, "(and (%s.ok d r) ", T);
-    bprintf(o, "(and (== (len k) %d) (%s.value-ok (db-get d k \"\")))", rl + kb, T); if (t->nc) bput(o, ")", 1);
+    if (t->nek) bprintf(o, "(and ");
+    bprintf(o, "(and (== (len k) %d) (%s.value-ok (db-get d k \"\")))", rl + kb, T);
+    if (t->nek) bprintf(o, " (!= (%s.age-at d k) 0))", T); /* every encrypted field opens under a key held for it */
+    if (t->nc) bput(o, ")", 1);
     for (int x = 0; x < t->ni; x++) if (t->irol[x]) continue; else if (t->isrch[x]) bprintf(o, " (%s.%s.row-ok d r))", T, sym_name[t->isym[x]]); else bprintf(o, t->iuniq[x] ? " (and (not (%s.%s.clash d r)) (db-has d (%s.%s.of r))))" : " (db-has d (%s.%s.of r)))", T, sym_name[t->isym[x]], T, sym_name[t->isym[x]]);
     bprintf(o, "))\n");
     /* every key in [P\0, P\1) is a well-formed row with all its index entries, and each index holds exactly as many keys
@@ -367,7 +409,7 @@ static void table_expand(SX *f, Buf *o) {
     if (onepk) bprintf(o, "(def %s.fresh ((d db)) (not (%s.has d (%s.next-id d))))\n", T, T, T);
     /* claims, for every database (no invariant assumed): a save that succeeds stores the row and its unique entries, a
      * delete removes the row, neither touches a key outside the table's prefix, and the codec gives back every field */
-    char hyp[512]; { int n = 0, pl = strlen(t->pre); for (int i = 0; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, i + 1 < pl ? "(and (== (bget k %d 0) %d) " : "(== (bget k %d 0) %d)", i, (u8)t->pre[i]);
+    char hyp[2048]; { int n = 0, pl = strlen(t->pre); for (int i = 0; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, i + 1 < pl ? "(and (== (bget k %d 0) %d) " : "(== (bget k %d 0) %d)", i, (u8)t->pre[i]);
       for (int i = 1; i < pl; i++) n += snprintf(hyp + n, sizeof hyp - n, ")"); }
     const char *same = "(let a (db-get d2 k \"?\") (let b (db-get d k \"?\") (and (== (len a) (len b)) (== (bget a i 0) (bget b i 0)))))";
     bprintf(o, "(prove %s.save-has ((d db) (r %s)) (case %s.saved (%s.save d r) (ok (d2) (%s.has d2", T, T, T, T, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, ")) (taken (x) 1)%s))\n", t->nc ? " (invalid (w) 1)" : "");
@@ -391,7 +433,8 @@ static void table_expand(SX *f, Buf *o) {
     if (npk < 4 && !nsp) { bprintf(o, "(prove %s.del-stays-inside ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, " (k bytes) i) (or %s (let d2 (%s.del d", hyp, T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") %s)))\n", same); }
     /* a bytes field after the first sits at an offset decoded from the header: Z3 proves those in 5-10 s, near its
      * timeout, so they are claimed bounded- (every row whose fields are at most 8 bytes; full with function summaries) */
-    for (int i = 0, nb = 0; i < t->nf; i++) { if (tb_ispk(t, i) >= 0) continue; const char *fn = sym_name[t->fsym[i]];
+    /* an encrypted field's round trip is decrypt after encrypt, which the solver sees as two unrelated functions: tests carry it */
+    for (int i = 0, nb = 0; i < t->nf; i++) { if (tb_ispk(t, i) >= 0) continue; if (t->fenc[i]) { nb++; continue; } const char *fn = sym_name[t->fsym[i]];
         bprintf(o, "(prove %s%s.codec-%s ((r %s) i) (let s (%s.dec", t->fty[i] == T_BYTES && nb++ ? "bounded-" : "", T, fn, T, T); tb_fields_of(o, t, t->pk, npk, "r"); bprintf(o, " (%s.enc r)) ", T);
         if (t->fty[i] == T_INT) bprintf(o, "(== (. %s %s s) (. %s %s r))))\n", T, fn, T, fn);
         else bprintf(o, "(and (== (len (. %s %s s)) (len (. %s %s r))) (== (bget (. %s %s s) i 0) (bget (. %s %s r) i 0)))))\n", T, fn, T, fn, T, fn, T, fn); }
