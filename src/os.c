@@ -10,6 +10,7 @@
  *     F_PUNCHHOLE on APFS wants block-aligned ranges, which segments are.
  *   os_accept(fd): a non-blocking accepted socket. */
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 /* ev_bits: what an event reports, the same on both: EV_IN readable (or closed), EV_OUTB writable, EV_HUP closed or failed */
@@ -78,6 +79,16 @@ static int ev_wait_ms(int q, OsEvent *e, int n, int ms) { return epoll_wait(q, e
 static int ev_bits(OsEvent *e) { return (e->events & (EPOLLIN | EPOLLHUP | EPOLLERR) ? EV_IN : 0) | (e->events & EPOLLOUT ? EV_OUTB : 0) | (e->events & (EPOLLHUP | EPOLLERR) ? EV_HUP : 0); }
 static void *ev_ptr(OsEvent *e) { return e->data.ptr; }
 static int ev_out(OsEvent *e) { return (e->events & EPOLLOUT) != 0; }
+#endif
+/* waiting for a 32-bit word in memory shared between processes to change (a database copy's workers wait for its
+ * follower): a futex on Linux; on macOS a short sleep (no public equivalent) */
+#if defined(__APPLE__)
+static void os_wait32(u32 *w, u32 v, int us) { (void)w; (void)v; usleep(us < 20 ? us : 20); }
+static void os_wake32(u32 *w) { (void)w; }
+#else
+#include <linux/futex.h>
+static void os_wait32(u32 *w, u32 v, int us) { struct timespec t = { us / 1000000, (us % 1000000) * 1000L }; syscall(SYS_futex, w, FUTEX_WAIT, v, &t, 0, 0); }
+static void os_wake32(u32 *w) { syscall(SYS_futex, w, FUTEX_WAKE, 0x7fffffff, 0, 0, 0); }
 #endif
 /* pure serve --reload: which files changed, told by the kernel rather than found by polling.  Linux: inotify on the
  *   directories of the loaded files (editors save by rename, so the directory is what sees every kind of save), on a

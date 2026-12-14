@@ -1,0 +1,130 @@
+# The database over the network: a primary, replicas and application servers
+
+Status: stage 1 is built (`src/dbnet.c`): `pure db serve` runs a database as a network server (the primary), `pure db replica` keeps a copy of it, and `pure serve ... --primary HOST:PORT` runs an application on its own local copy, committing through the primary. Connections are authenticated with a shared key; every worker keeps one connection to the primary. Measurements and what is not built yet are at the end.
+
+Until now the database lived inside the application process: `pure serve --db DIR` workers share one durable B+tree in memory and on disk (`docs/db.md`). That keeps every guarantee but ties the application to one machine. Nat (2026-12-14) asked for a database server that works over a network, with connections, connection pooling and read replicas, in a way that keeps the project's goals. This document is the design and the state of the build.
+
+## What has to survive
+
+Three properties carry the project, and a networked database must not cost any of them:
+
+1. **A handler is a pure function of `(db, input)`.** Tests are exact, conflicting writes rerun without side effects, and proofs talk about the database as a value. A remote database must still hand the handler a whole, immutable version.
+2. **Commits are serializable and durable.** An acknowledged commit survives a crash, and no client ever sees data a crash could take back.
+3. **Reads cost microseconds.** A handler does many small reads (an index lookup, then the row, then a page of a range); at a network round trip each, the 2x read advantage over Postgres measured in `docs/db.md` turns into a 50x loss.
+
+## The design: every reader holds a copy, one writer orders the commits
+
+```
+             commits (snapshot, read log, write set)                 log (TXN records, durable only)
+ app server ───────────────────────────────────────►  primary  ─────────────────────────────────────►  replica
+  (workers on a local copy) ◄──── DONE n / CONFLICT n ─────── (pure db serve)                         (pure db replica)
+        ▲                                                         │                                        │
+        └──────────────────────── log ─────────────────────────────┘ ◄─ or from a replica (--follow) ───────┘
+```
+
+- **The primary** (`pure db serve --db DIR`) is the one place commits are decided and made durable. It is the same store as a single-node database (`src/dbstore.c`: hash-chained TXN records, group commit, checkpoints, segments, compaction), run by one process with an event loop instead of by application workers.
+- **A copy** is also the same store. It changes only by replaying the primary's TXN records in order through the ordinary commit path, so it holds exactly the primary's versions, under the same commit numbers, with byte-identical TXN payloads. A copy checkpoints, cleans and compacts its own file on its own schedule.
+- **An application server** (`pure serve FILES ENTRY --db DIR --primary HOST:PORT`) keeps a copy in `DIR`. Its workers run handlers on the copy's newest version, exactly as they run on a single-node database: reads are local memory reads, with no round trip and no change to the handler, the language or the generated code. A separate follower process applies the primary's log to the copy.
+- **A replica** (`pure db replica --db DIR --follow HOST:PORT`) is a copy with no application: it serves the log and copies onwards (fan-out, so the primary ships the log once per replica rather than once per application server), and it is a standby and a source for backups (`pure backup` reads its directory as it reads a primary's).
+
+Every reader holds a copy because that is the only way to keep property 3 without giving up property 1: a handler gets a whole version at memory speed. The cost is disk and memory on each application server (the copy is the database's size; at 1M users in `bench/db` that is 2.1 GB after import, read in place through the page cache), and a replication delay, which the read rules below hide.
+
+### Commits: optimistic, validated by the read log
+
+The single-node server already logs, for each production handler, the key intervals it observed (`db-get`, `db-seek`, `db-next` and the rest log what they looked at; puts and deletes log their key; `db-empty`, `db-count` and the like log everything) and rebases a raced commit when no intervening commit touched them (`docs/db.md`, "Raced writes keep their result when they can"). The networked commit is the same check, moved to the primary:
+
+1. A worker runs the handler on its copy at commit `s`. If the result's database differs from the input, it sends `COMMIT(s, read log, write set)`.
+2. The primary, under its commit lock, looks at the TXN records of commits `s+1 .. current`. If none of their keys lies in the read log, the handler would have computed the same result on the current version (it is a pure function of what it read), so its write set applied to the current version is exactly the serial result: the primary applies it, appends one TXN record and answers `DONE n` after the group `fdatasync` that covers it.
+3. Otherwise it answers `CONFLICT n`. The worker waits until its copy holds `n` and reruns the handler there. A rerun has no side effects to undo, because the handler is pure.
+
+This is serializable: every committed transaction read exactly the state it would have read in the serial order the primary's log defines. It is the scheme FoundationDB uses (read versions, read conflict ranges checked by resolvers), with the read set coming for free from the language: no handler declares anything.
+
+**Hot keys.** When every transaction writes one key (a counter, a table's id sequence), the copy with the most replication delay always loses: its snapshot is a little older, so its commit always conflicts. With one application server behind a replica and two on the primary, that server ran 73 commits/s while the others ran 2,400 and 3,000. So a worker whose commit conflicts twice asks for the commit lock (`LOCK`): the primary grants it when no other connection holds it, answering with its current commit `n`, and holds every other connection's commits until the holder commits, unlocks, disconnects or goes quiet for 100 ms. The holder reruns on its copy at `n`, which nothing can overtake, so its commit validates at once. The same run gave 2,400, 1,500 and 1,100 commits/s. This bounds unfairness; it does not make a hot key fast (see Measurements and Not yet).
+
+### Durability and what a client can see
+
+- The primary answers a commit only after the `fdatasync` that covers its record, and ships records to copies only up to the durable commit. A copy therefore never holds a version that a crash of the primary could take back, and a copy's own file needs no `fdatasync` per record (after a crash it reopens at whatever it had and asks for the rest).
+- **Read your writes.** A worker whose commit was answered `DONE n` waits until its copy holds `n` before the response leaves, so the client, and any later request on that server, sees the commit.
+- **Linearizable reads, by default.** Once per event-loop turn, before the first transaction of the turn, a worker asks the primary for its durable commit number (`SEQ`) and waits until its copy holds it. Every request in the turn arrived before that question, so it sees every commit acknowledged to anyone before it arrived, which is what a single-node database gives. One round trip per turn, shared by every request in it. `pure serve --stale-reads` skips the question: a read then sees a committed prefix that may lag the primary by the replication delay (about a hundred microseconds on one machine), still serializable and never older than the worker's own writes.
+- **A connection that breaks during a commit** leaves its outcome unknown, as with any SQL database: the request traps (the `--trap` reply, a 500 from `framework/http.pure`) and the commit is not retried, because resending it could commit twice. A connection found closed before sending is dialled again first, and a `SEQ` question is simply asked again.
+
+### Copies: start, follow, fall behind
+
+- **Start.** An application server or replica whose `DIR` has no database asks for a copy (`SNAP`). A grandchild of the primary writes the current version from its copy-on-write image of the heap and its own mapping of the file, holding the shared lock on `DIR/readers` that keeps segments from being punched under a backup; commits go on meanwhile. The copy ends with the state sum of `pure backup` (count and sum of BLAKE3 over every entry), which the receiver checks before building the file bottom-up (the same writer as `pure backup import`) and renaming it into place.
+- **Follow.** The copy subscribes from its own commit number (`SUB`), sending the hash of its last TXN payload; the primary checks it against its own record, so a copy of another database, or of a history that diverged, is refused. Records arrive as `REC` frames, at most 1 MB queued per subscriber per turn.
+- **Fall behind.** The primary keeps the log back to its older superblock's checkpoint (at least 50,000 commits, `PURE_DB_CKPT_COMMITS`) and longer while the bytes are not yet reclaimed. A copy that needs older records gets `BEHIND`: a replica moves `DIR/data` aside to `data.stale` and restarts itself (`execv`), which copies the database afresh; an application server's follower stops the server's workers so that a restart does the same (systemd restarts it in `deploy/`).
+- **Chains.** `--follow HOST:PORT` takes the log from a replica instead of the primary; commits still go to `--primary`. Read-your-writes and linearizable reads hold through a chain, since both wait for commit numbers, not for a particular source.
+
+### Connections and pooling
+
+The primary is one event loop: a connection costs a buffer, not a process or a thread, so thousands are cheap and there is nothing for a separate pooler (PgBouncer) to save. On an application server each worker process keeps one persistent connection to the primary, dialled on first use and again after a failure: `--workers N` is the pool size. The follower holds one more for the log. A request never opens a connection.
+
+### Security
+
+The server opens every connection with 32 random bytes; the client answers with HMAC-SHA256 of them under the shared key (`pure db serve --key FILE`, `pure serve --db-key FILE`), and the server compares in constant time. Without a key the server listens on loopback only and refuses `--bind` to anything else. Frames are not encrypted yet: run the primary and its copies on a private network (a VPC, or WireGuard between hosts) until TLS lands (Not yet). The key never becomes a value a program can see, like the keys of `mac` and `presign`.
+
+### What did not change
+
+- **Handlers, the language and code generation.** A handler cannot tell whether it runs on a single-node database or on a copy.
+- **Test selection and proofs.** Tests never touch a server: the database is still a value built by the test's own code, and the read sets used for selection are the ones the copy's commit path validates with. Proofs see the same `db` model.
+- **The language/framework divide.** `pure db` speaks its own frames and no HTTP; it lives in the core next to the store (`docs/architecture.md`).
+- **Operations.** A copy's directory is an ordinary database directory: `pure backup` works on it, and so does `pure db serve` (that is a manual failover, below).
+
+## Commands
+
+```
+pure db serve   --db DIR [--port 5433] [--bind ADDR] [--key FILE]
+pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]
+pure serve FILES ENTRY --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--stale-reads] [--workers N] ...
+```
+
+`--bind` defaults to `0.0.0.0` with a key and `127.0.0.1` without. The `PURE_DB_*` settings of `docs/db.md` apply to every store, primary or copy.
+
+**Manual failover.** Stop the primary, then run `pure db serve --db DIR` on a replica's directory. Commits the old primary acknowledged but had not shipped are lost (replication is asynchronous), and a copy that had received more than the new primary holds is refused as "ahead of this database" and must be moved aside to copy afresh.
+
+## Wire protocol
+
+Frames are a 24-byte header `[len u32][type u8][3 pad][a u64][b u64]` and `len` payload bytes, a multiple of 8, little-endian (both target machines are). Keys and values use the TXN record layout (`[len][bytes]` padded to 8; a value of length -1 is a deletion), so a record goes from the primary's file to the socket and from the socket into a copy's commit path unchanged.
+
+| frame | from | a, b | payload |
+|---|---|---|---|
+| `CHAL` | server | version | 32 random bytes |
+| `AUTH` | client | version | HMAC-SHA256(key, challenge) |
+| `OK` / `ERR` | server | commit | `ERR`: a message |
+| `COMMIT` | worker | snapshot, 1 if the read log overflowed | read log as `n` then `n` x (lo, hi) bounds (a key, or -1 for open), then ops |
+| `DONE` / `CONFLICT` | primary | the commit, or the commit to rerun on | |
+| `LOCK` / `LOCKED` / `UNLOCK` | worker / primary | `LOCKED`: the commit to rerun on | |
+| `SEQ` | worker, both | the durable commit (a replica: its own) | |
+| `SUB` | copy | from commit | hash of the copy's last TXN payload |
+| `REC` | server | commit | the TXN payload |
+| `BEHIND` | server | the server's commit | |
+| `SNAP` / `KV` / `SNAPEND` | copy / server | `SNAPEND`: commit, key count | ops; `SNAPEND`: the state sum |
+
+## Measurements
+
+Sandbox Xeon, 4 vCPUs shared by everything (primary, application server, its follower, the load generator), loopback TCP, `examples/db.pure` over HTTP (`build/http_load`, keep-alive). Writes are `POST /users`, which increments one counter key, so every write conflicts with every other (the worst case for optimistic commits); reads are `GET /users/3`. In-process is `pure serve --db DIR`, remote is `pure db serve` plus `pure serve --db DIR --primary 127.0.0.1:5433`. One run each, 3 s.
+
+| load | in-process | remote, linearizable reads | remote, `--stale-reads` |
+|---|---:|---:|---:|
+| read, 1 connection, 1 worker | 22,900/s (p50 40 µs) | 12,200/s (p50 75 µs) | 22,600/s (p50 41 µs) |
+| write, 1 connection, 1 worker | 6,400/s (p50 108 µs) | 3,500/s (p50 247 µs) | 5,000/s (p50 177 µs) |
+| read, 16 connections, 4 workers | 213,000/s | 73,000/s | 239,000/s |
+| write, 16 connections, 4 workers (one hot key) | 29,600/s | 5,500/s | |
+
+- **Reads from a copy cost what local reads cost**; the price of linearizable reads is the one `SEQ` round trip per loop turn, which at 16 connections on 4 shared cores is most of the work.
+- **A write costs about 70 µs more than in-process** at one connection (stale reads, 177 against 108 µs): the round trip to the primary, then the record's trip back through the follower to the copy before the answer leaves. Workers wait on a futex the follower wakes (a 10 µs sleep loop cost 30 to 50 µs more).
+- **A hot key serializes writes across the network.** Each commit of the counter must be on a copy before the next can be computed, so throughput is one over (round trip + `fdatasync` + replication), about 5,500/s here, against 29,600/s in-process where the rerun happens under a shared-memory lock. Writes to different keys pass validation without a rerun; they are bounded instead by each worker waiting for its own commit (not measured separately yet). Stage 2 is about both.
+
+Correctness runs (all on the sandbox): three application servers, one behind a replica, 8 connections of hot-counter writes each for 3 s: every server then reports the same count, equal to the number of acknowledged writes (14,883). An application server stopped, written past, and restarted resumes from its own commit; one stopped while the primary compacted (records gone) is told `BEHIND`, moves its file aside and copies afresh; a primary restart costs no request (each worker dials again before sending). A wrong `--key` is refused; `--bind 0.0.0.0` without a key is refused.
+
+## Not yet
+
+In order of value:
+
+1. **Pipelined commits.** A worker waits for each commit before running the next request, so writes per worker are bounded by one commit's latency. Sending every commit of a loop turn before waiting for any, and holding each answer as the single-node host holds answers for its group commit, would let one worker keep many commits in flight.
+2. **Hot keys rerun on the primary.** The primary could load the application's code (the app version, `pure version FILES`, must match) and rerun a conflicting transaction itself under its lock, as the single-node server does, with no extra round trip; the worker would recompute its response on its copy at the version the primary ran it on, which purity makes identical. The id sequence of every typed table is such a key, so this matters for inserts.
+3. **TLS** between copies and the primary, server side on AWS-LC behind the foreign boundary (`docs/foreign.md`).
+4. **Failover**: synchronous replicas (`--sync-replicas N`: answer a commit once N replicas hold it), promotion that fences the old primary, copies that roll back to the new primary's history instead of copying afresh.
+5. **Migrations through the primary.** `pure serve --primary` writes the tables' layout stamps through the primary at start; `pure migrate` still needs the database directory, so it runs against a stopped primary.
+6. **Streaming copies.** A new copy is built in memory (the whole database) before it is written; a streaming bottom-up build would bound that.
+7. **One read version per server**, not per worker, and a futex wait on macOS (it sleeps 20 µs there).
