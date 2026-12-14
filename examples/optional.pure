@@ -1,0 +1,30 @@
+; load: lib/bytes.pure lib/list.pure lib/table.pure
+; Optional fields in tables (docs/tables.md, Optional fields).  A nullable column is option<int> or option<bytes>
+; (lib/list.pure): none is its own value, so a count of 0 or a MIN timestamp is never mistaken for "no value", and
+; every reader has to say what none means (case, or option.get with a default).
+
+(table climber "c" (id int) (name bytes) (height option<int>) (bio option<bytes>) (gym int) (key id) (index by-gym gym))
+
+(def climber.height-text ((r climber)) bytes ; what a profile shows: "-" for no height, never "0 cm"
+  (case option<int> (. climber height r) (none () "-") (some (h) (bytes.concat (bytes.format-int h) " cm"))))
+(def climber.with-height ((r climber) h) climber ; (set-height ...) as an update: the other fields as they were
+  (new climber (. climber id r) (. climber name r) (make option<int> some h) (. climber bio r) (. climber gym r)))
+
+(def opt.ada () climber (new climber 1 "ada" (make option<int> some 0) (make option<bytes> some "") 7))
+(def opt.bob () climber (new climber 2 "bob" (make option<int> none) (make option<bytes> none) 7))
+(def opt.db () db (case climber.saved (climber.save (db-empty) (opt.ada)) (ok (d) (case climber.saved (climber.save d (opt.bob)) (ok (d2) d2) (taken (x) d))) (taken (x) (db-empty))))
+
+(test optional-some-zero-is-not-none ; a height of 0 and an empty bio are values, and they come back as values
+  (let r (climber.get (opt.db) 1)
+    (and (and (option.is-some<int> (. climber height r)) (== (option.get<int> (. climber height r) 99) 0))
+      (and (option.is-some<bytes> (. climber bio r)) (bytes.eq (climber.height-text r) "0 cm")))))
+(test optional-none-round-trips
+  (let r (climber.get (opt.db) 2)
+    (and (and (not (option.is-some<int> (. climber height r))) (not (option.is-some<bytes> (. climber bio r))))
+      (and (bytes.eq (climber.height-text r) "-") (bytes.eq (. climber name r) "bob")))))
+(test optional-update
+  (let d (case climber.saved (climber.save (opt.db) (climber.with-height (climber.get (opt.db) 2) 180)) (ok (d2) d2) (taken (x) (db-empty)))
+    (and (bytes.eq (climber.height-text (climber.get d 2)) "180 cm") (== (climber.by-gym.count d 7) 2))))
+(test optional-absent-row-is-none (not (option.is-some<int> (. climber height (climber.get (opt.db) 3)))))
+(prove optional-height-text-never-zero-for-none ((r climber)) (or (option.is-some<int> (. climber height r)) (bytes.eq (climber.height-text r) "-")))
+(prove wrong-optional-none-is-zero ((r climber)) (== (option.get<int> (. climber height r) 0) 0))
