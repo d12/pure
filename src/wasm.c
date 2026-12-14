@@ -344,6 +344,7 @@ static void w_expr(Node *e) {
     case K_PRIM: {
         int p = e->op;
         if (p == P_NEG) { wc(0); w_expr(e->kid[0]); wo(W_SUB); return; }
+        if (p >= P_CLZ) { w_expr(e->kid[0]); wo(p == P_CLZ ? 0x79 : p == P_CTZ ? 0x7A : 0x7B); return; } /* i64.clz/ctz/popcnt: 64 for 0 too */
         if (p == P_NOT || (p >= P_EQ && p <= P_GE)) { w_cond(e); wo(W_EXTU); return; }
         if (p == P_DIV || p == P_MOD || p == P_MIN || p == P_MAX) {
             int x = wtmp(), y = wtmp(); w_expr(e->kid[0]); wset(x); w_expr(e->kid[1]); wset(y);

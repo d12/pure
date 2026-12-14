@@ -196,6 +196,7 @@ static i64 fold(int p, i64 a, i64 b) {
     case P_MIN: return a < b ? a : b; case P_MAX: return a > b ? a : b;
     case P_EQ: return a == b; case P_NE: return a != b; case P_LT: return a < b; case P_LE: return a <= b; case P_GT: return a > b; case P_GE: return a >= b;
     case P_NEG: return (i64)(0 - x); case P_NOT: return a == 0;
+    case P_CLZ: return x ? __builtin_clzll(x) : 64; case P_CTZ: return x ? __builtin_ctzll(x) : 64; case P_POPC: return __builtin_popcountll(x);
     }
     die("fold"); return 0;
 }
@@ -832,9 +833,15 @@ static Op gen(Node *e, int dst) {
     case K_PRIM: {
         int p = e->op;
         if (p == P_MUL) for (int k = nsr - 1; k >= 0; k--) if (sr[k].mul == e) return VS(sr[k].t);
-        if (p == P_NEG || p == P_NOT) {
+        if (p == P_NEG || p == P_NOT || p >= P_CLZ) {
             Op a = gen(e->kid[0], REGD(RA())); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
             if (a.k == O_IMM) mov_ri(d, fold(p, a.v, 0));
+            else if (p >= P_CLZ) { /* x86: lzcnt/tzcnt/popcnt (64 for 0, as ARM64 clz); ARM64: clz, rbit+clz, cnt+addv through v31 */
+                if (ARCH == X64) { load(d, a); e8(0xF3); x_rex(d, d); e8(0x0F); e8(p == P_CLZ ? 0xBD : p == P_CTZ ? 0xBC : 0xB8); e8(0xC0 | (d & 7) << 3 | (d & 7)); }
+                else { int ra = opreg(a, AA);
+                    if (p == P_CLZ) ei(0xDAC01000 | ra << 5 | d);
+                    else if (p == P_CTZ) { ei(0xDAC00000 | ra << 5 | d); ei(0xDAC01000 | d << 5 | d); }
+                    else { ei(0x9E67001F | ra << 5); ei(0x0E205BFF); ei(0x0E31BBFF); ei(0x0E013FE0 | d); } } }
             else if (p == P_NEG) { if (ARCH == X64) { load(d, a); x_neg(d); } else { int ra = opreg(a, AA); ei(0xCB0003E0 | ra << 16 | d); } }
             else setcc_to(emit_cmp(C_EQ, a, IMM(0)), d);
             return done(D, d);

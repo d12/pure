@@ -177,7 +177,9 @@ blob primitives (docs/storage.md): (blob-of b) (blob-read ref off n) (blob-find 
   (file-ref name path) the ref of a file of pure serve --files NAME=DIR, "" if none (always "" outside serve; docs/assets.md)
 db primitives (docs/db.md): (db-empty) (db-put d k v) (db-del d k) (db-get d k x) (db-has d k) (db-seek d k x) (db-count d) (db-next d k x) (db-prev d k x) (db-rank d k) (db-nth d i x); (db-fold d lo hi k v acc init body) loops over the keys in [lo, hi) ("" hi: to the end), a for over ranks
 (bytes-same a b) 1 if two byte strings are equal (one compare; = in proofs), else 0
-prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not
+prims (ints only): + - * / % band bor bxor shl shr min max == != < <= > >= neg not clz ctz popcount
+  (clz, ctz: 64 for 0; one instruction each: lzcnt/tzcnt/popcnt on x86-64, clz/rbit+clz/cnt+addv on ARM64, i64.clz/ctz/popcnt in Wasm; in proofs a
+  chain over the bits and a sum of bits, proved equal to the SWAR specs in lib/math.pure)
 strings: "..." with escapes \\ \" \n \t \r \0 \xHH, any byte allowed
 ```
 
