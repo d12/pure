@@ -1,0 +1,25 @@
+; load: lib/bytes.pure lib/json.pure lib/toml.pure
+; A TOML reader as a command: `pure run ... examples/toml.pure tm.main [PATH] < FILE` prints the value at PATH (in
+; TOML's key syntax, with [n] for array elements), or with no PATH every value, one per line: its path, a tab, its value.
+; A document that is not TOML 1.0 prints the error and its line and exits 1.
+(rec tm.in (args (arr bytes)) (stdin bytes))
+(rec tm.out (out bytes) (code int))
+(def tm.name ((k bytes)) bytes ; a path as text: keys quoted, indexes in brackets
+  (let n (while i 0 (+ (len k) 1) st (new bytes.out "" 0) (< (. bytes.out o st) (len k))
+           (let j (. bytes.out o st) (let e (toml.part-end k j) (let b (. bytes.out b st)
+             (new bytes.out (if (== (bget k j 0) 2) (bytes.cat4 b "[" (bytes.format-int (toml.be k (+ j 1) 4)) "]")
+               (bytes.cat3 b (if (== j 0) "" ".") (json.quote (toml.unks k j e)))) e)))))
+    (. bytes.out b n)))
+(def tm.show ((v toml.v)) bytes
+  (case toml.v v (none () "none") (str (s) (json.quote s)) (int (i) (bytes.format-int i)) (float (f) (if (fnan f) "nan" (f->bytes f)))
+    (bool (b) (if b "true" "false")) (time (k s) (bytes.cat3 (bytes 1 i k) " " s)) (arr (n) (bytes.concat "array " (bytes.format-int n))) (table () "table")))
+(def tm.dump ((doc toml.doc)) bytes
+  (let d (. toml.doc d doc) (flat (db-count d) i (let k (db-nth d i "") (bytes.cat4 (tm.name k) "\t" (tm.show (toml.value (db-get d k ""))) "\n")))))
+(def tm.main ((x tm.in)) tm.out
+  (let doc (toml.parse (. tm.in stdin x)) (let q (get (. tm.in args x) 0 "")
+    (if (not (. toml.doc ok doc)) (new tm.out (bytes.cat4 "error: line " (bytes.format-int (. toml.doc line doc)) ": " (bytes.concat (. toml.doc err doc) "\n")) 1)
+      (new tm.out (if (== (len q) 0) (tm.dump doc) (bytes.concat (tm.show (toml.get doc q)) "\n")) 0)))))
+(def tm.t-run ((s bytes) (q bytes)) bytes (. tm.out out (tm.main (new tm.in (arr 1 i q) s))))
+(test tm-path (bytes.eq (tm.t-run "[a]\nb = [1, {c = 'x'}]\n" "a.b[1].c") "\"x\"\n"))
+(test tm-dump (bytes.eq (tm.t-run "x.\"y z\" = 1.5\n" "") "\"x\"\ttable\n\"x\".\"y z\"\t1.5\n"))
+(test tm-error (== (. tm.out code (tm.main (new tm.in (arr 0 i "") "a = \n"))) 1))
