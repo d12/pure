@@ -138,3 +138,13 @@ static int os_file_same(const struct stat *a, const struct stat *b) { return a->
 #else
 static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
 #endif
+/* ACK at once rather than after the delayed-ACK timer (Linux; macOS has no switch for it): a server that writes a response's
+ * head and body in two small sends under Nagle waits for our ACK of the first, 40 ms per request on a kept connection.
+ * The kernel leaves quick mode again by itself, so it is set before every read. */
+static void os_quickack(int fd) {
+#ifdef TCP_QUICKACK
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
