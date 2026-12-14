@@ -188,6 +188,7 @@ The guarantees depend on these. A change that weakens one must say so explicitly
 
 - **Measure, don't assert.** Claims about speed, size or compile time come with numbers, the command that produced them, and the machine (sandbox Xeon, qemu ARM64, M2, Graviton). Benchmarks compare against C (-O0/-O2), Ruby (with and without YJIT), Python and Node where relevant.
 - **Test both back ends.** A codegen change should be checked on the tests it affects, on x86-64 and, when the toolchain is available, on ARM64 under qemu.
+- **No temporary regressions in the README (Nat, 2026-12-14).** A regression is a bug to fix, not a limitation: never note one in `README.md` (or its Limits). Fix it, or track it in the thread and `docs/` working notes.
 - **Keep docs current.** When a roadmap item lands or a measurement changes, update `docs/design.md` in the same change. When Nat gives a new brief, append it verbatim to `docs/PROMPTS.md`.
 - **Add an example for each new feature,** with tests and, where the feature is in the provable fragment, proofs. Put deliberately false claims under a `wrong-` name.
 - **Code style:** the C is dense and comment-light by design; match the existing style. Comments explain why something guarantees a property, not what the line does.
