@@ -144,6 +144,7 @@ make            # build/pure (the first build fetches and builds AWS-LC: needs c
 build/pure fmt FILES      # canonical layout; --check, --parens (docs/tooling.md)
 make test       # run tests in every examples/*.pure
 make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
+make proof-budget  # proof-time sentinels (app-no-5xx, app-signup-status, oidc, Crux edit loop with proofs) under budgets, ~20 s: run after prover or json/bytes/http changes
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64, and its program runtimes build/pure-a64-rt(-lite) (needs gcc-aarch64-linux-gnu)
 make wasm-check # every example's tests natively and as WebAssembly under node, results compared (needs node)
