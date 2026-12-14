@@ -23,6 +23,7 @@ row framework/ui.pure bounded-ui-event-kind-has-no-tab 20  # bounded-*: no Z3 on
 row lib/math.pure math-popcount-complement 10              # unknown before the negated-bit rewrite
 # keys of one table told apart past their shared literal prefix; Z3 proved it only early in a run (own: unknown)
 row apps/crux/test.pure climb_list_climbs.save-finds 30 own
+row examples/fold.pure fold-count-at-most-all 20         # rank/count bounds as axioms; inference queries 2 s, no Z3 (31 s)
 # the Crux edit loop with proofs on: 3 edits (an error message, an equivalent rewrite, the message restored)
 f=apps/crux/test.pure; L=$(sed -n '1s/^; load: //p' $f); c=$(mktemp -d); e=$(mktemp); s=$(date +%s.%N)
 python3 - apps/crux/crux.pure $e <<'PY'
