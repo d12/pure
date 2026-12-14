@@ -4,10 +4,15 @@
 // in every node that stays), and performs the effects, whose results come back as messages.
 import { load } from "./wasm-host.js";
 
-// n counts bytes; decode the markup by bytes so multi-byte text cannot shift the split
+// out is "N:" and N bytes of markup, then each effect as "K:" and K strings, each "N:" and N bytes (framework/ui.pure,
+// ui.out); lengths count bytes, so the split is done on the encoded bytes and multi-byte text cannot shift it
 function split(out) {
-  const c = out.indexOf(":"), n = +out.slice(0, c), b = new TextEncoder().encode(out.slice(c + 1));
-  return [new TextDecoder().decode(b.subarray(0, n)), new TextDecoder().decode(b.subarray(n))];
+  const b = new TextEncoder().encode(out), d = new TextDecoder(), fx = []; let p = 0;
+  const num = () => { let n = 0; while (p < b.length && b[p] !== 58) n = n * 10 + b[p++] - 48; p++; return n; };
+  const str = () => { const n = num(), s = d.decode(b.subarray(p, p + n)); p += n; return s; };
+  const view = str();
+  while (p < b.length) { const f = []; for (let k = num(); k > 0; k--) f.push(str()); fx.push(f); }
+  return [view, fx];
 }
 const LOG = 5000; // messages kept for hot reload; past that a new module reloads the page instead
 
@@ -25,7 +30,7 @@ export async function start(root, url, flags = "", now, hot = false) {
       if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
       const [view, fx] = split(out);
       morph(root, view);
-      for (const f of JSON.parse(fx || "[]")) effect(f);
+      for (const f of fx) effect(f);
     }
     busy = false;
   }
@@ -62,7 +67,7 @@ export async function start(root, url, flags = "", now, hot = false) {
       }
       case "go": history.pushState(null, "", f[1]); scrollTo(0, 0); send("url", 0, location.pathname + location.search); break; // a new screen starts at its top, as a page load would
       case "replace": history.replaceState(null, "", f[1]); break;
-      case "after": setTimeout(() => send(f[2], 0, ""), f[1]); break;
+      case "after": setTimeout(() => send(f[2], 0, ""), +f[1]); break;
       case "focus": { const el = root.querySelector(f[1]); if (el) el.focus(); break; }
       case "title": if (f[1]) document.title = f[1]; break;
       case "store": try { localStorage.setItem(f[1], f[2]); } catch (e) {} break;
