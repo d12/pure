@@ -8,10 +8,9 @@ const { chromium } = require("playwright");
 const fs = require("fs"), path = require("path"), os = require("os"), { execFileSync, spawn } = require("child_process");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "crux-wasm-")), files = path.join(dir, "files"), w = path.join(files, "w");
 fs.mkdirSync(w, { recursive: true });
-const L = ("lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure " +
-  "lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure " +
-  "framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/demo.pure").split(" ");
-const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure".split(" ");
+// the port's files, as apps/crux/README.md lists them (the port adds files as it grows)
+const L = fs.readFileSync("apps/crux/README.md", "utf8").match(/^L="([^"]+)"/m)[1].split(" ");
+const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure".split(" ");
 const C = "lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure".split(" ");
 const port = 20000 + Math.floor(Math.random() * 20000), base = `http://127.0.0.1:${port}`;
 for (const k of ["skey", "fkey"]) fs.writeFileSync(path.join(dir, k), require("crypto").randomBytes(32));
@@ -20,6 +19,7 @@ fs.writeFileSync(path.join(dir, "test.conf"), `base-url = ${base}\n`);
 const q = { stdio: ["ignore", "ignore", "inherit"] };
 execFileSync("build/pure", ["load", ...L, "--db", path.join(dir, "db"), "--rows", "demo.load=" + path.join(dir, "one.txt"), "--key", "fields=" + path.join(dir, "fkey")], q);
 execFileSync("build/pure", ["wasm", ...C, "-o", path.join(w, "climbs.wasm"), "--step", "cl.main"], { stdio: "inherit" });
+execFileSync("build/pure", ["wasm", "lib/time.pure", ...C, "apps/crux/wasm/climb.pure", "-o", path.join(w, "climb.wasm"), "--step", "cp.main"], { stdio: "inherit" });
 for (const f of ["framework/ui.js", "src/wasm-host.js", "apps/crux/wasm/crux.css"]) fs.copyFileSync(f, path.join(w, path.basename(f)));
 const srv = spawn("build/pure", ["serve", ...L, ...W, "cw.main", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--db", path.join(dir, "db"),
   "--config", "apps/crux/crux.conf", "--config", "apps/crux/dev.conf", "--config", path.join(dir, "test.conf"), "--key", "session=" + path.join(dir, "skey"),
@@ -39,7 +39,7 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   check("server-rendered list, newest first, no one else's draft", (await names(page)).join("|") === "Roof|Crux|Warmup", await names(page));
   check("resuming in Wasm changes no node", await page.evaluate(() => window.muts) === 0, await page.evaluate(() => window.muts));
   check("grade chips in the gym's colours", await page.locator(".cw-grade").first().getAttribute("style") !== null, "");
-  check("a tile opens Crux's climb page", await page.locator(".cw-tile").first().getAttribute("href") === "/app/gyms/granite-hall/climbs/3", await page.locator(".cw-tile").first().getAttribute("href"));
+  check("a tile links to the climb page", await page.locator(".cw-tile").first().getAttribute("href") === "/w/gyms/granite-hall/climbs/3", await page.locator(".cw-tile").first().getAttribute("href"));
   await page.locator("input[type=search]").click(); await page.keyboard.type("cr", { delay: 10 });
   check("search: by name, as you type", (await names(page)).join("|") === "Crux" && await page.textContent(".cw-count") === "1 of 3 climbs", await names(page));
   check("search: in the address", page.url().endsWith("/climbs?q=cr"), page.url());
@@ -58,6 +58,22 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   await page.click(".cw-empty button");
   check("nothing matches: Clear filters brings them back", (await names(page)).length === 3 && page.url().endsWith("/climbs?sort=grade"), [await names(page), page.url()]);
   const t = await page.evaluate(() => { const t0 = performance.now(); for (let i = 0; i < 100; i++) window.pure.send("find", "", i % 2 ? "r" : ""); return (performance.now() - t0) / 100; });
+  // the climb page: open Crux from the list, log a send in the dialog, see it, undo it
+  await page.goto(list); await page.waitForFunction(() => window.pure);
+  await page.click(".cw-tile[aria-label=Crux]"); await page.waitForURL(/\/climbs\/2$/); await page.waitForFunction(() => window.pure);
+  check("climb page: rendered on the server, resumed", await page.textContent("h1") === "Crux" && await page.locator(".cw-chip", { hasText: "Set by Bo" }).count() === 1, await page.textContent("h1"));
+  await page.click("button[data-ev=open]");
+  check("press Mark as sent: the dialog, dated today", await page.locator("[role=dialog]").count() === 1 && /^\d{4}-\d{2}-\d{2}$/.test(await page.inputValue("input[name=date]")), await page.inputValue("input[name=date]"));
+  await page.fill("input[name=tries]", "0"); await page.click("[role=dialog] button[type=submit]");
+  check("no attempts: refused, says why", await page.textContent("[role=alert]") === "How many attempts did it take?", await page.textContent("[role=alert]"));
+  await page.fill("input[name=tries]", "3"); await page.click("[role=dialog] button[type=submit]");
+  await page.waitForFunction(() => !document.querySelector("[role=dialog]") && document.querySelectorAll(".cw-list li").length > 0, null, { timeout: 3000 });
+  check("send logged: the dialog closes, it says so, Ada is in the sends", await page.locator(".cw-yours").count() === 1 && (await page.locator(".cw-card li strong").allTextContents()).includes("Ada"), await page.content());
+  await page.reload(); await page.waitForFunction(() => window.pure);
+  check("after a reload: still sent, Log repeat offered", await page.locator(".cw-yours").count() === 1 && await page.textContent("button[data-ev=open]") === "Log repeat", "");
+  await page.click("button[data-ev=undo]"); await page.waitForFunction(() => !document.querySelector(".cw-yours"), null, { timeout: 3000 });
+  check("press Undo last send: back to Mark as sent", await page.textContent("button[data-ev=open]") === "Mark as sent", await page.textContent("button[data-ev=open]"));
+  if (process.env.SHOT2) { await page.click("button[data-ev=open]"); await page.screenshot({ path: process.env.SHOT2 }); }
   console.log(`page load to resumed: ${boot} ms; step + patch: ${t.toFixed(3)} ms per event (3 climbs, Chromium ${browser.version()})`);
   if (process.env.SHOT) { await page.goto(list); await page.waitForFunction(() => window.pure); await page.screenshot({ path: process.env.SHOT }); }
   check("no page errors", errors.length === 0, errors);

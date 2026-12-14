@@ -5,7 +5,7 @@
 ; grade in the gym's grade colour, the sent tick, name, wall or setter, sends and rating.  Filters (sent, wall, a
 ; search by name or setter) and sorts run in the browser, as the React list does over its 500 climbs, and every
 ; change goes into the address (history.replaceState), so a reload or a shared link renders the same list on the
-; server (apps/crux/wasm/serve.pure).  A tile opens the React climb page: this screen is an island.
+; server (apps/crux/wasm/serve.pure).  A tile opens the climb page (climb.pure); the back arrow goes to the React gym page.
 ;   pure wasm FILES apps/crux/wasm/climbs.pure -o climbs.wasm --step cl.main
 (rec cl.climb (id int) (name bytes) (grade bytes) (img bytes) (wall bytes) (sends int) (mine int) (setter bytes) (rating bytes) (kind bytes))
 (rec cl.grade (name bytes) (color bytes))
@@ -108,7 +108,7 @@
 (def cl.second ((c cl.climb)) bytes ; a custom climb's setter, else its wall
   (if (and (bytes.eq (. cl.climb kind c) "custom") (> (len (. cl.climb setter c)) 0)) (bytes.concat "Set by " (. cl.climb setter c))
     (if (bytes.eq (. cl.climb wall c) "Default") "" (. cl.climb wall c))))
-(def cl.climb-url ((m cl.model) id) bytes (bytes.join (arr 4 i (if (== i 0) "/app/gyms/" (if (== i 1) (http.pct-encode (. cl.model slug m)) (if (== i 2) "/climbs/" (bytes.format-int id)))))))
+(def cl.climb-url ((m cl.model) id) bytes (bytes.join (arr 4 i (if (== i 0) "/w/gyms/" (if (== i 1) (http.pct-encode (. cl.model slug m)) (if (== i 2) "/climbs/" (bytes.format-int id)))))))
 (def cl.tile ((m cl.model) (c cl.climb)) html
   (let title (if (> (len (. cl.climb name c)) 0) (. cl.climb name c) "Untitled climb") (let g (. cl.climb grade c) (let sec (cl.second c)
     (html.el "li" (ui.key (bytes.format-int (. cl.climb id c)))
@@ -177,7 +177,7 @@
     (and (bytes.eq (. cl.model gym m) "Granite Hall") (== (len (. cl.model walls m)) 2)))))
 (test cl-tiles-show-grade-sent-and-meta (let p (cl.page (cl.m0))
   (and (and (bytes.contains p "aria-label=\"Sent\">✓</span>") (bytes.contains p "1 send · ★ 4.2"))
-    (and (bytes.contains p "href=\"/app/gyms/granite-hall/climbs/2\"") (bytes.contains p "Set by Bo")))))
+    (and (bytes.contains p "href=\"/w/gyms/granite-hall/climbs/2\"") (bytes.contains p "Set by Bo")))))
 (test cl-grade-colours (let p (cl.page (cl.m0))
   (and (bytes.contains p "style=\"background:#ffeb3b;color:#1b1b1f\">V0") (and (bytes.contains p "style=\"background:#1e88e5;color:#fff\">V1")
     (bytes.contains p "style=\"background:#5f6368;color:#fff\">V2"))))) ; a colour that is not #hex is not let into the style

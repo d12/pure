@@ -33,3 +33,34 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 Robo
 .cw-meta { opacity: .85; }
 .cw-empty { padding: 48px 16px; text-align: center; color: var(--muted); }
 .cw-empty button { margin-top: 8px; height: 40px; padding: 0 20px; border: 0; border-radius: 20px; background: var(--primary); color: #fff; font: inherit; cursor: pointer; }
+/* the climb page (components/ClimbShow): photo, facts as chips, your sends, cards for sends and comments, the
+   Mark as sent dialog (components/MarkAsSentDialog) as a bottom sheet on phones and a centred card on wider screens */
+.cw-photo { margin: 0 -12px; background: #000; display: flex; justify-content: center; }
+.cw-photo img { display: block; width: 100%; max-width: 640px; max-height: 70vh; object-fit: contain; }
+@media (min-width: 700px) { .cw-photo { margin: 0; border-radius: 14px; overflow: hidden; } }
+.cw-facts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; }
+.cw-grade-inline { position: static; display: inline-block; max-width: none; font-size: .9375rem; padding: 4px 10px; }
+.cw-chip { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line); font-size: .8125rem; }
+.cw-about { flex-basis: 100%; margin: 4px 2px 0; white-space: pre-line; }
+.cw-card { margin: 12px 0; padding: 14px 16px; border-radius: 14px; background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+.cw-card h2 { margin: 0 0 8px; font-size: 1rem; }
+.cw-yours { margin: 0 0 10px; color: #2e7d32; font-weight: 700; }
+.cw-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.cw-card .cw-actions { justify-content: flex-start; }
+.cw-actions button, a.cw-primary { height: 40px; padding: 0 18px; border-radius: 20px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+.cw-actions .cw-primary, a.cw-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+a.cw-primary { display: inline-flex; align-items: center; text-decoration: none; }
+button:disabled { opacity: .5; cursor: default; }
+.cw-list { list-style: none; margin: 0; padding: 0; }
+.cw-list li { padding: 8px 0; border-top: 1px solid var(--line); }
+.cw-list li:first-child { border-top: 0; }
+.cw-list p { margin: 4px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+.cw-muted { color: var(--muted); }
+.cw-list .cw-chip { margin-left: 6px; height: 22px; }
+.cw-dialog { position: fixed; inset: 0; z-index: 10; display: flex; align-items: flex-end; justify-content: center; background: rgba(0,0,0,.4); }
+.cw-dialog form { width: 100%; max-width: 480px; padding: 20px; border-radius: 20px 20px 0 0; background: var(--surface); display: flex; flex-direction: column; gap: 14px; }
+@media (min-width: 700px) { .cw-dialog { align-items: center; } .cw-dialog form { border-radius: 20px; } }
+.cw-dialog h2 { margin: 0; font-size: 1.25rem; }
+.cw-dialog label { display: flex; flex-direction: column; gap: 6px; font-size: .9375rem; }
+.cw-dialog input { height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; font: inherit; }
+.cw-note { margin: 0; min-height: 1.2em; color: #c62828; font-size: .875rem; }
