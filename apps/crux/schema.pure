@@ -14,7 +14,8 @@
 (table climb_sessions "climb_sessions" (id int) (user_id int) (gym_id int) (local_date bytes) (created_at int) (updated_at int) (private_comments_count int) (date int)
   (key id)
   (index by-date date)
-  (index by-user_id-gym_id-date user_id gym_id date))
+  (index by-user_id-gym_id-date user_id gym_id date)
+  (index by-user user_id))
 (def climb_sessions.blank () climb_sessions (new climb_sessions 0 0 0 "" 0 0 (pg.none) (pg.none)))
 (def load.climb_sessions ((d db) (l bytes)) pg.row
   (case climb_sessions.saved (climb_sessions.save d (new climb_sessions (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.text l 3) (pg.time l 4) (pg.time l 5) (pg.int l 6) (pg.date l 7))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climb_sessions: a unique index is taken"))))
@@ -50,7 +51,8 @@
   (index by-wall_photo_id wall_photo_id)
   (index by-list gym_id active climb_type)
   (index by-wall-active gym_wall_id active)
-  (rollup sends-at (by gym_id) (sum sends_count)))
+  (rollup sends-at (by gym_id) (sum sends_count))
+  (index by-poster poster_id climb_type))
 (def climbs.blank () climbs (new climbs 0 0 0 1 "" "" "" 0 0 (pg.none) "" "" 0 (pg.none) (pg.none) (pg.none) 0 "" 0 "" 0 "" "" "" "" "" "" 0 "" "" (pg.none) (pg.none) (pg.none) (pg.none) (pg.none) (pg.none) "" "" (pg.none) 0 (pg.none) 0 "" 0 0 0 0))
 (def load.climbs ((d db) (l bytes)) pg.row
   (case climbs.saved (climbs.save d (new climbs (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.bool l 3) (pg.text l 4) (pg.text l 5) (pg.text l 6) (pg.time l 7) (pg.time l 8) (pg.int l 9) (pg.text l 10) (pg.text l 11) (pg.int l 12) (pg.int l 13) (pg.int l 14) (pg.int l 15) (pg.int l 16) (pg.text l 17) (pg.int l 18) (pg.text l 19) (pg.bool l 20) (pg.text l 21) (pg.text l 22) (pg.text l 23) (pg.text l 24) (pg.text l 25) (pg.text l 26) (pg.int l 27) (pg.text l 28) (pg.text l 29) (pg.int l 30) (pg.int l 31) (pg.int l 32) (pg.int l 33) (pg.int l 34) (pg.int l 35) (pg.text l 36) (pg.text l 37) (pg.time l 38) (pg.id l 39) (pg.int l 40) (pg.bool l 41) (pg.text l 42) (pg.id l 43) (pg.bool l 44) (pg.id l 45) (pg.bool l 46))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climbs: a unique index is taken"))))

@@ -2,7 +2,7 @@
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
-(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0))
+(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "https://images.example/"))
 (def cookie-for (uid) bytes (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n")))
 (def call ((d db) (m bytes) (path bytes) (query bytes) (headers bytes) (body bytes)) http.tx
   (handle d (new http.request m path query headers body 1765000000000 "0123456789abcdef0123456789abcdef" "") (t-cfg)))
@@ -22,7 +22,7 @@
 (test crux-gym-old-slug (has (get-as (world) "/api/gym_by_slug/granite-old" "" 0) "\"url_slug\":\"granite-hall\""))
 (test crux-gym-404 (== (http.status (get-as (world) "/api/gym_by_slug/nope" "" 0)) 404))
 (test crux-walls (let r (get-as (world) "/api/gyms/granite-hall/gym_walls" "" 0)
-  (and (json-ok r) (and (has r "\"name\":\"Cave\"") (and (has r "\"number_of_climbs\":4") (has r "\"image_url\":\"https://imagedelivery.net/ACCOUNT_HASH/w1/public\""))))))
+  (and (json-ok r) (and (has r "\"name\":\"Cave\"") (and (has r "\"number_of_climbs\":4") (has r "\"image_url\":\"https://images.example/w1/public\""))))))
 (test crux-climbs-page (let r (get-as (world) "/api/gyms/granite-hall/custom_climbs_paginated" "type=custom&limit=2" 0)
   (and (json-ok r) (and (has r "\"hasMore\":true") (and (has r "\"total\":4") (and (has r "\"name\":\"Roof\"") (and (not (has r "\"name\":\"Warmup\"")) (has r "\"unsetting_soon\":false"))))))))
 (test crux-climbs-next-page (let r (get-as (world) "/api/gyms/granite-hall/custom_climbs_paginated" "type=custom&limit=2&cursor=1970-01-01T00:00:03.000Z%7C3" 0)
@@ -97,3 +97,10 @@
   (let r (get-as d "/api/climbs/2/sends" "" 0) (and (has r "\"send_date\":\"2025-12-06\"") (has r "\"name\":\"Ada\"")))))
 (test crux-climb-extras (and (has (get-as (world) "/api/climb_comments/1" "" 0) "{\"comments\":[]}")
   (and (== (http.status (get-as (world) "/api/climbs/4/private_comments" "" 7)) 404) (== (http.status (. http.tx res (post-as (world) "/api/climbs/1/viewed" "" 0))) 401))))
+(test crux-profile (let d (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7))
+  (and (has (get-as d "/api/users/7/gyms" "" 8) "\"url_slug\":\"granite-hall\"")
+    (and (has (get-as d "/api/user_outline/8" "" 7) "\"name\":\"Bo\"") (has (get-as d "/api/my_teams" "" 7) "\"child_profiles\":[]")))))
+(test crux-session-history (let d (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\",\"send_attempts_count\":1}" 7))
+  (let r (get-as d "/api/session_history" "" 7)
+    (and (has r "\"date\":\"2025-12-06\"") (and (has r "\"flashes\":1") (and (has r "\"personal_best\":\"first_visit\"") (and (has r "\"hardest_grade\":\"V2\"") (has r "\"nextBefore\":null"))))))))
+(test crux-set-climbs (let r (get-as (world) "/api/users/7/set_climbs" "" 8) (and (has r "\"name\":\"Roof\"") (not (has r "\"name\":\"Crux\"")))))

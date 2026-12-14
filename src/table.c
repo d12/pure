@@ -12,7 +12,7 @@
  *   P \1 x vals pk                   -> ""   (index; has-many is the range of one vals)
  *   P \2 "l" -> 16-byte layout hash  P \2 "s" -> highest pk saved (ids are never reused) */
 #define TB_MAXF 96
-#define TB_MAXI 16
+#define TB_MAXI 32
 #define TB_MAXC 32
 enum { CK_LEN, CK_RANGE, CK_PRESENT, CK_CHARS, CK_FN, CK_FNDB };
 typedef struct { int sym; char pre[64]; int nf, fsym[TB_MAXF], fty[TB_MAXF]; int npk, pk[6]; int ni, iuniq[TB_MAXI], isrch[TB_MAXI], irol[TB_MAXI], ispec[TB_MAXI], rns[TB_MAXI], rsum[TB_MAXI][8], rord[TB_MAXI], isym[TB_MAXI], inf[TB_MAXI], ifl[TB_MAXI][6]; H layout; int retired;

@@ -16,7 +16,7 @@ The database (`docs/db.md`) is an ordered map from bytes to bytes. Before tables
 - `"P"` is the key prefix (1 to 32 printable bytes). Two tables with the same prefix are two layouts of the same data: an old one and the one a migration leads to.
 - Up to 96 fields (Crux's widest table has 61 columns).
 - `(key f...)`: one to five `int` fields. A single key is an id; several make a composite key (a join table such as `(follows (from int) (to int) (key from to))`).
-- `(unique IX f...)` and `(index IX f...)`: up to 16 indexes of up to 4 fields each. A non-unique index is how has-many works: the posts of an author are the range of one `author` value.
+- `(unique IX f...)` and `(index IX f...)`: up to 32 indexes of up to 4 fields each. A non-unique index is how has-many works: the posts of an author are the range of one `author` value.
 - `(check NAME RULE)`: up to 32 validations, enforced by every save (below).
 - `(rollup NAME (by f...) (sum g...) (order count|g))`: a row count and `int` sums per group of rows, kept in step by `save` and `del`, optionally ranked (Rollups, below).
 - `(encrypted "KEY" f...)`: `bytes` fields stored encrypted under the runtime's key `KEY`, bound to their table, field and row; reads give the plaintext (`docs/encryption.md`). Not indexable.
