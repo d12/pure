@@ -1,0 +1,93 @@
+; load: lib/bytes.pure lib/utf8.pure lib/sort.pure lib/normdata.pure
+; Pure standard library: Unicode normalization (UAX #15).  (norm.nfc s), (norm.nfd s), (norm.nfkc s), (norm.nfkd s)
+; give what Python's unicodedata.normalize and Ruby's String#unicode_normalize give for the Unicode version of
+; lib/normdata.pure (normdata.unicode; tools/normgen.py writes it and checks its tables against Python):
+;   - decomposition is full (applied until stable), marks are put in canonical order (a stable sort by combining
+;     class inside each run of nonzero classes), and composition takes the primary composites, skipping blocked marks;
+;   - Hangul syllables decompose and compose by arithmetic, as the standard defines them.
+; (norm.strip-marks s): NFKD without nonspacing marks (category Mn), the usual "remove accents" ("Crème" -> "Creme");
+; (norm.ascii s): that with every remaining non-ASCII character dropped, for slugs and file names.
+; Bytes are read as UTF-8: an invalid sequence becomes U+FFFD (utf8.decode).  Text that is all ASCII is returned as it is.
+; Checked byte for byte against Python on NormalizationTest.txt and 20,000 random strings (python3 -I tests/unicode.py).
+
+(def norm.u24 ((t bytes) o) (bor (shl (bget t o 0) 16) (bor (shl (bget t (+ o 1) 0) 8) (bget t (+ o 2) 0))))
+(def norm.u32 ((t bytes) o) (bor (shl (norm.u24 t o) 8) (bget t (+ o 3) 0)))
+(def norm.range ((t bytes) cp) ; the u8 value of the range entry covering cp (4-byte entries, the first starts at 0)
+  (let n (norm.u32 t 0) (let k (for s 0 12 k 0 (let b (shl 1 (- 11 s)) (if (and (< (+ k b) n) (<= (norm.u24 t (+ 4 (* 4 (+ k b)))) cp)) (+ k b) k)))
+    (bget t (+ 7 (* 4 k)) 0))))
+(def norm.ccc (cp) (if (< cp 768) 0 (norm.range (normdata.ccc) cp)))
+(def norm.mn (cp) (if (< cp 768) 0 (norm.range (normdata.mn) cp)))
+(def norm.find ((t bytes) cp) ; offset of the 8-byte entry for cp, or -1
+  (let n (norm.u32 t 0) (let k (for s 0 13 k -1 (let b (shl 1 (- 12 s)) (if (and (< (+ k b) n) (<= (norm.u24 t (+ 4 (* 8 (+ k b)))) cp)) (+ k b) k)))
+    (let o (+ 4 (* 8 k)) (if (and (>= k 0) (== (norm.u24 t o) cp)) o -1)))))
+
+; Hangul (Unicode 3.12): S = 0xAC00 + (L * 21 + V) * 28 + T
+(def norm.hangul (cp) (and (>= cp 44032) (<= cp 55203)))
+(def norm.hlen (cp) (if (== 0 (% (- cp 44032) 28)) 2 3))
+(def norm.hpart (cp j) (let s (- cp 44032) (if (== j 0) (+ 4352 (/ s 588)) (if (== j 1) (+ 4449 (/ (% s 588) 28)) (+ 4519 (% s 28))))))
+
+; One code point's full decomposition: its length and its j-th code point.  k = 1: compatibility, else canonical.
+(def norm.entry (cp k) (if (< cp 160) -1 (let o (if k (norm.find (normdata.compat) cp) -1)
+  (if (>= o 0) (bor o 1073741824) (norm.find (normdata.canon) cp))))) ; bit 30: the offset is in the compat table
+(def norm.etab (e) bytes (if (band e 1073741824) (normdata.compat) (normdata.canon)))
+(def norm.dlen (cp e) (if (norm.hangul cp) (norm.hlen cp) (if (< e 0) 1 (bget (norm.etab e) (+ (band e 1073741823) 3) 0))))
+(def norm.dpart (cp e j) (if (norm.hangul cp) (norm.hpart cp j) (if (< e 0) cp
+  (norm.u24 (normdata.pool) (* 3 (+ (norm.u32 (norm.etab e) (+ (band e 1073741823) 4)) j))))))
+
+(def norm.decompose ((cps (arr int)) k) (arr int) ; full decomposition, not yet reordered
+  (let n (len cps) (let es (arr n i (norm.entry (get cps i 0) k))
+    (let ls (arr n i (norm.dlen (get cps i 0) (get es i -1)))
+      (let total (for i 0 n t 0 (+ t (get ls i 0)))
+        (if (== total n) (if (== 0 (for i 0 n h 0 (bor h (>= (get es i -1) 0)))) cps (arr n i (norm.dpart (get cps i 0) (get es i -1) 0)))
+          (let offs (for i 0 n a (arr (+ n 1) j 0) (set a (+ i 1) (+ (get a i 0) (get ls i 0))))
+            (for i 0 n a (arr total j 0) (let o (get offs i 0) (let c (get cps i 0) (let e (get es i -1)
+              (for j 0 (get ls i 0) b a (set b (+ o j) (norm.dpart c e j))))))))))))))
+
+(def norm.reorder ((cps (arr int))) (arr int) ; canonical ordering: stable sort by class inside runs of nonzero classes
+  (let n (len cps) (let cc (arr n i (norm.ccc (get cps i 0)))
+    (if (== 0 (for i 1 n h 0 (bor h (and (> (get cc (- i 1) 0) (get cc i 0)) (> (get cc i 0) 0))))) cps
+      (let g (for i 0 n a (arr n j 0) (set a i (+ (get a (- i 1) 0) (== (get cc i 0) 0))))
+        (let p (sort.order-ints (arr n i (bor (shl (get g i 0) 40) (bor (shl (get cc i 0) 32) i))))
+          (arr n i (get cps (get p i 0) 0))))))))
+
+(def norm.pair (a b) ; the primary composite of a and b, or -1
+  (if (and (and (>= a 4352) (<= a 4370)) (and (>= b 4449) (<= b 4469))) (+ 44032 (* 28 (+ (* 21 (- a 4352)) (- b 4449))))
+    (if (and (and (norm.hangul a) (== 0 (% (- a 44032) 28))) (and (>= b 4520) (<= b 4546))) (+ a (- b 4519))
+      (let t (normdata.comp) (let n (norm.u32 t 0) (let key (bor (shl a 24) b)
+        (let k (for s 0 11 k -1 (let x (shl 1 (- 10 s)) (let o (+ 4 (* 9 (+ k x)))
+          (if (and (< (+ k x) n) (<= (bor (shl (norm.u24 t o) 24) (norm.u24 t (+ o 3))) key)) (+ k x) k))))
+          (let o (+ 4 (* 9 k)) (if (and (>= k 0) (== (bor (shl (norm.u24 t o) 24) (norm.u24 t (+ o 3))) key)) (norm.u24 t (+ o 6)) -1)))))))))
+
+(rec norm.st (out (arr int)) (n int) (sp int) (last int)) ; composed so far, its length, the last starter's index, last class
+(def norm.compose ((cps (arr int))) (arr int)
+  (let m (len cps) (let r (for i 0 m st (new norm.st (arr m j 0) 0 -1 -1)
+    (let c (get cps i 0) (let cc (norm.ccc c) (let sp (. norm.st sp st) (let last (. norm.st last st)
+      (let x (if (and (>= sp 0) (or (< last cc) (== last 0))) (norm.pair (get (. norm.st out st) sp 0) c) -1)
+        (if (>= x 0) (new norm.st (set (. norm.st out st) sp x) (. norm.st n st) sp last)
+          (let k (. norm.st n st) (new norm.st (set (. norm.st out st) k c) (+ k 1) (if (== cc 0) k sp) cc)))))))))
+    (let k (. norm.st n r) (let o (. norm.st out r) (arr k i (get o i 0)))))))
+
+(def norm.ascii-only ((s bytes)) (== 0 (for i 0 (len s) h 0 (bor h (shr (bget s i 0) 7)))))
+(def norm.cps ((s bytes) k) (arr int) (norm.reorder (norm.decompose (utf8.decode s) k)))
+(def norm.nfd ((s bytes)) bytes (if (norm.ascii-only s) s (utf8.encode (norm.cps s 0))))
+(def norm.nfkd ((s bytes)) bytes (if (norm.ascii-only s) s (utf8.encode (norm.cps s 1))))
+(def norm.nfc ((s bytes)) bytes (if (norm.ascii-only s) s (utf8.encode (norm.compose (norm.cps s 0)))))
+(def norm.nfkc ((s bytes)) bytes (if (norm.ascii-only s) s (utf8.encode (norm.compose (norm.cps s 1)))))
+(def norm.strip-marks ((s bytes)) bytes (if (norm.ascii-only s) s
+  (let c (norm.cps s 1) (let keep (arr (len c) i (not (norm.mn (get c i 0))))
+    (let n (for i 0 (len c) t 0 (+ t (get keep i 0)))
+      (let pos (for i 0 (len c) a (arr (+ (len c) 1) j 0) (set a (+ i 1) (+ (get a i 0) (get keep i 0))))
+        (utf8.encode (for i 0 (len c) a (arr n j 0) (if (get keep i 0) (set a (get pos i 0) (get c i 0)) a)))))))))
+(def norm.ascii ((s bytes)) bytes (let t (norm.strip-marks s) (if (norm.ascii-only t) t
+  (let n (for i 0 (len t) c 0 (+ c (< (bget t i 0) 128)))
+    (let r (for i 0 (len t) r (new bytes.out (bytes n j 0) 0) (let b (bget t i 0) (if (< b 128) (new bytes.out (bset (. bytes.out b r) (. bytes.out o r) b) (+ (. bytes.out o r) 1)) r)))
+      (. bytes.out b r))))))
+
+(test norm-ascii-same (let s "Hello, world" (and (bytes.eq (norm.nfc s) s) (bytes.eq (norm.nfkd s) s))))
+(test norm-nfd-e (bytes.eq (norm.nfd "caf\xc3\xa9") "cafe\xcc\x81"))
+(test norm-nfc-e (bytes.eq (norm.nfc "cafe\xcc\x81") "caf\xc3\xa9"))
+(test norm-nfkc-ligature (bytes.eq (norm.nfkc "\xef\xac\x81ne \xe2\x91\xa0") "fine 1")) ; "ﬁne ①"
+(test norm-order (bytes.eq (norm.nfd "a\xcc\x81\xcc\xa3") "a\xcc\xa3\xcc\x81")) ; acute (230) after dot below (220)
+(test norm-nfc-blocked (bytes.eq (norm.nfc "a\xcc\xa3\xcc\x81") "\xe1\xba\xa1\xcc\x81")) ; ạ then the acute
+(test norm-hangul (and (bytes.eq (norm.nfd "\xea\xb0\x81") "\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8") (bytes.eq (norm.nfc "\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8") "\xea\xb0\x81")))
+(test norm-strip (and (bytes.eq (norm.strip-marks "Cr\xc3\xa8me Br\xc3\xbbl\xc3\xa9e") "Creme Brulee") (bytes.eq (norm.ascii "\xc5\x81\xc3\xb3d\xc5\xba \xe2\x9b\xb0 caf\xc3\xa9") "odz  cafe")))
