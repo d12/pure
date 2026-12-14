@@ -61,6 +61,7 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `stat` | `(arr bytes)` | paths to describe (`lstat`) before the next step |
 | `pull` | `int` | how many bytes of stdin the next step's `chunk` should hold |
 | `partial` | `int` | nonzero: the pull returns what the first read brings (at least one byte unless stdin ended), so an interactive program answers each line as it is typed |
+| `raw` | `int` | 1: the terminal on stdin reads key by key without echo for the next pull (with `partial`, one keypress a step: arrows arrive as `\x1b[A` ...; ^C still stops the program); 0: back to normal. The settings it had are restored on any exit, and on SIGINT, SIGTERM or SIGHUP before the program dies of it. No terminal: nothing happens (`examples/pick.pure`, a menu) |
 | `start` | `(arr P)` | long-lived children to start (the `exec` record; `stdin` is their first input): ids 1, 2, ... in start order over the whole run |
 | `feed` | `(arr F)` | bytes for children's stdin: `F` is `(id int) (data bytes) (close int)` (`sys.feed`; `close` ends that stdin once written) |
 | `kill` | `(arr int)` | children to kill (their process group) |
