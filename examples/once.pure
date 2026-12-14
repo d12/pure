@@ -1,0 +1,24 @@
+; load: lib/bytes.pure lib/sys.pure
+; once: runs a shell command only if no other copy holds LOCKFILE, like `flock -n LOCKFILE sh -c CMD`: for cron jobs
+; that must not overlap.  The lock (an advisory flock, created if missing) is held while the command runs and let go
+; when the program ends.  Exit status: the command's, or 75 (EX_TEMPFAIL) when another run holds the lock.
+;   pure run lib/bytes.pure lib/sys.pure examples/once.pure once.main /tmp/backup.lock 'pure backup export ...'
+(rec once.in (args (arr bytes)) (step int) (locked (arr int)) (ran (arr sys.ran)))
+(rec once.out (out bytes) (err bytes) (code int) (again int) (lock (arr bytes)) (exec (arr sys.cmd)))
+(def once.arg ((x once.in) k) bytes (get (. once.in args x) k ""))
+(def once.none () (arr sys.cmd) (arr 0 i (new sys.cmd (arr 0 j "") "")))
+(def once.main ((x once.in)) once.out
+  (let s (. once.in step x)
+    (if (== (len (once.arg x 1)) 0) (new once.out "" "usage: once LOCKFILE COMMAND\n" 2 0 (arr 0 i "") (once.none))
+      (if (== s 0) (new once.out "" "" 0 1 (arr 1 i (once.arg x 0)) (once.none))
+        (if (== s 1)
+          (if (get (. once.in locked x) 0 0) (new once.out "" "" 0 1 (arr 0 i "") (arr 1 i (new sys.cmd (arr 3 j (if (== j 0) "sh" (if (== j 1) "-c" (once.arg x 1)))) "")))
+            (new once.out "" (bytes.cat3 "once: " (once.arg x 0) " is held by another run\n") 75 0 (arr 0 i "") (once.none)))
+          (let r (get (. once.in ran x) 0 (new sys.ran -1 "" ""))
+            (new once.out (. sys.ran out r) (. sys.ran err r) (. sys.ran code r) 0 (arr 0 i "") (once.none))))))))
+
+(def once.at (step got (r sys.ran)) once.out (once.main (new once.in (arr 2 i (if (== i 0) "/tmp/l" "echo hi")) step (arr 1 i got) (arr 1 i r))))
+(test once-locks-first (bytes-same (get (. once.out lock (once.at 0 0 (new sys.ran 0 "" ""))) 0 "") "/tmp/l"))
+(test once-busy (== (. once.out code (once.at 1 0 (new sys.ran 0 "" ""))) 75))
+(test once-runs (let o (once.at 1 1 (new sys.ran 0 "" "")) (and (== (. once.out again o) 1) (== (len (. once.out exec o)) 1))))
+(test once-passes-status (let o (once.at 2 1 (new sys.ran 3 "x\n" "")) (and (== (. once.out code o) 3) (bytes-same (. once.out out o) "x\n"))))
