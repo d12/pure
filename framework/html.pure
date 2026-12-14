@@ -79,6 +79,9 @@
 (def html.el ((tag bytes) (a html.attrs) (body html)) html
   (let t (html.name tag)
     (new html (bytes.join (arr 7 i (if (== i 0) "<" (if (== i 1) t (if (== i 2) (. html.attrs _b a) (if (== i 3) ">" (if (== i 4) (. html _b body) (if (== i 5) "</" (bytes.concat t ">"))))))))))))
+(def html.svg-img ((doc bytes) (alt bytes)) html ; an SVG document (lib/svg.pure, lib/chart.pure) as an <img>: percent-encoded into a
+  ; data: URL, so no byte of it can end the attribute, and an image's SVG runs no script
+  (new html (bytes.concat (bytes.cat3 "<img src=\"data:image/svg+xml," (http.pct-encode doc) "\" alt=\"") (bytes.concat (html.esc alt) "\">"))))
 (def html.void ((tag bytes) (a html.attrs)) html (new html (bytes.cat3 "<" (html.name tag) (bytes.concat (. html.attrs _b a) ">"))))
 (def html.tag ((tag bytes) (body html)) html (html.el tag (html.no-attrs) body)) ; no attributes
 (def html.cat ((a html) (b html)) html (new html (bytes.concat (. html _b a) (. html _b b))))
@@ -144,6 +147,7 @@
 (test html-data-image (and (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/png;base64,iVBO+/="))) "<img src=\"data:image/png;base64,iVBO+/=\">")
   (and (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/svg+xml;base64,PHN2"))) "<img src=\"#\">")
     (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/png;base64,a\"b"))) "<img src=\"#\">"))))
+(test html-svg-img (bytes.eq (html.bytes (html.svg-img "<svg a=\"1\"/>" "a \"b\"")) "<img src=\"data:image/svg+xml,%3Csvg%20a%3D%221%22%2F%3E\" alt=\"a &quot;b&quot;\">"))
 (test html-url-attr (bytes.eq (html.bytes (html.el "a" (html.attr "HREF" "javascript:alert(1)") (html.text "x"))) "<a href=\"#\">x</a>"))
 (test html-form (bytes.eq (html.bytes (html.form "/web/posts" "tok" (html.button "Go")))
   "<form method=\"post\" action=\"/web/posts\"><input type=\"hidden\" name=\"authenticity_token\" value=\"tok\"><button type=\"submit\">Go</button></form>"))
