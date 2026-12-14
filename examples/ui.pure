@@ -145,6 +145,9 @@
     (or (or (== (. todo.model saving m2) 0) (not (view.is n "add"))) (. view.node disabled n)))))
 (prove todo-page-field-shows-draft ((m todo.model) (s bytes) k)
   (let n (view.nth (todo.tree (. todo.step model (todo.update m (todo.typed s)))) k) (or (not (view.is n "draft")) (bytes-same (. view.node value n) s))))
+(prove wrong-todo-page-add-enabled ((m todo.model) (e todo.event) k) ; refuted by the first random samples, before the solvers
+  (let m2 (. todo.step model (todo.update m e)) (let n (view.nth (todo.tree m2) k)
+    (or (or (== (. todo.model saving m2) 0) (not (view.is n "add"))) (not (. view.node disabled n))))))
 (prove todo-page-one-add ((m todo.model) j k) ; no row of the list ever takes the button's id
   (let t (todo.tree m) (or (== j k) (not (and (view.is (view.nth t j) "add") (view.is (view.nth t k) "add"))))))
 (test todo-page-is-accessible (let m (todo.run (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add))))
