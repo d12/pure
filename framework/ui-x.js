@@ -27,6 +27,15 @@ export function attach(H, root, send) {
       }
       case "copy": navigator.clipboard?.writeText(a).catch(() => {}); break; // text to the clipboard
       case "read": { const file = files.get(b); if (file) file.text().then(t => send(a, 200, t), () => send(a, 0, "")); else send(a, 0, ""); break; } // a held file's text, as event TAG
+      case "dataurl": { // a held raster image as a data URL, as event TAG with arg "WIDTH HEIGHT"; scaled down to fit f[3] px (0: as it is)
+        const file = files.get(b), no = () => send(a, 0, ""); if (!file || !["png", "jpeg", "gif", "webp"].some(t => file.type == "image/" + t)) { no(); break; }
+        const img = new Image(), u = URL.createObjectURL(file);
+        img.onload = () => { URL.revokeObjectURL(u); const w = img.naturalWidth, h = img.naturalHeight, k = +f[3] && Math.max(w, h) > +f[3] ? +f[3] / Math.max(w, h) : 1;
+          if (k == 1 && file.type != "image/gif") { const r = new FileReader(); r.onload = () => send(a, w + " " + h, r.result); r.onerror = no; r.readAsDataURL(file); return; }
+          const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height); send(a, c.width + " " + c.height, c.toDataURL(file.type == "image/jpeg" ? "image/jpeg" : "image/png", .92)); };
+        img.onerror = () => { URL.revokeObjectURL(u); no(); }; img.src = u; break;
+      }
       default: (net ||= import("./ui-net.js").then(m => m.net(send, files))).then(n => n(f)); // uploads and sockets: ui-net.js
     }
   };
@@ -92,6 +101,7 @@ export function attach(H, root, send) {
   on("pointerup", e => { const t = pheld || surface(e); pheld = null; if (t) press2(t, e, "up", e.button); });
   on("pointercancel", e => { const t = pheld; pheld = null; if (t) { flush(); send(t.dataset.pointer, "up", pxy(t, e) + " 0 0"); } });
   on("pointerout", e => { const t = surface(e); if (t && !pheld && !t.contains(e.relatedTarget)) { flush(); send(t.dataset.pointer, "leave", ""); } });
+  on("contextmenu", e => { if (surface(e)) e.preventDefault(); }); // a right click on a drawing surface is the app's (a "down" with button 2)
   on("dblclick", e => { const t = surface(e); if (t) press2(t, e, "dbl", 0); });
   on("wheel", e => { const t = surface(e); if (!t) return; e.preventDefault();
     const k = [1, 16, 400][e.deltaMode] || 1;

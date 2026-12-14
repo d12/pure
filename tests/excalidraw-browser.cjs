@@ -36,7 +36,7 @@ const check = (name, ok, got) => { console.log(`${ok ? "ok  " : "FAIL"} ${name}$
   await p.keyboard.press("Control+Shift+Z"); await until(p, 4);
   check("redo brings it back", await count(p) === 4, await count(p));
   await p.mouse.click(300, 260); await sleep(50);
-  check("a click on a shape's edge selects it, with handles", await p.locator(".handle").count() === 4, await p.locator(".handle").count());
+  check("a click on a shape's edge selects it, with handles", await p.locator(".handle:not(.rot)").count() === 4, await p.locator(".handle").count());
   await p.click("button[data-arg='bg:#ffc9c9']"); await sleep(50);
   check("a swatch fills the selected shape (hachure pattern)", await p.locator("#xd-els pattern path[stroke='#ffc9c9']").count() === 1, null);
   const w0 = await p.evaluate(() => document.querySelector("#xd-els > g").getBoundingClientRect().width);
