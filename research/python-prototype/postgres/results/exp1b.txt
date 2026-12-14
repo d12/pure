@@ -1,0 +1,37 @@
+709392 dumps/tpl_empty.dump
+522153 dumps/tpl_empty.sql
+1485633 dumps/tpl_seed.dump
+5620229 dumps/tpl_seed.sql
+(d) CREATE DATABASE from template0:            54ms
+23ms
+(d) psql -f schema (empty, plain SQL):          460ms
+(d) psql -1 -f schema (single transaction):    454ms
+(d) pg_restore -j1 (empty, custom format):     468ms
+(d) pg_restore -j4 (empty):                    353ms
+(d) psql -f schema+seed rows (plain SQL):      639ms
+(d) pg_restore -j4 (schema+seed rows):         384ms
+(d) CREATE DATABASE from template0:            11ms
+22ms
+(d) psql -f schema (empty, plain SQL):          459ms
+(d) psql -1 -f schema (single transaction):    441ms
+(d) pg_restore -j1 (empty, custom format):     478ms
+(d) pg_restore -j4 (empty):                    365ms
+(d) psql -f schema+seed rows (plain SQL):      645ms
+(d) pg_restore -j4 (schema+seed rows):         399ms
+(d) CREATE DATABASE from template0:            12ms
+20ms
+(d) psql -f schema (empty, plain SQL):          471ms
+(d) psql -1 -f schema (single transaction):    463ms
+(d) pg_restore -j1 (empty, custom format):     476ms
+(d) pg_restore -j4 (empty):                    375ms
+(d) psql -f schema+seed rows (plain SQL):      633ms
+(d) pg_restore -j4 (schema+seed rows):         405ms
+== physical identity: md5 of every file under base/<oid> after CHECKPOINT ==
+fresh clone (WAL_LOG): template has 1626 files; files whose bytes differ (or exist only in the clone): 1230; file names present on one side only: 0
+account_deletion_requests_pkey, active_climb_activations_pkey, active_users_pkey, activity_feed_items_pkey, admin_operation_runs_pkey, api_keys_pkey, app_sign_in_tokens_pkey, ar_internal_metadata, ar_internal_metadata_pkey, ascent_characters_pkey, ascent_contracts_pkey, ascent_cursors_pkey, ascent_deeds_pkey, ascent_events_pkey, ascent_journal_entries_pkey, ascent_route_notes_pkey, ascent_tidings_
+fresh clone (FILE_COPY): template has 1626 files; files whose bytes differ (or exist only in the clone): 0; file names present on one side only: 0
+FILE_COPY clone after one INSERT + ROLLBACK: template has 1626 files; files whose bytes differ (or exist only in the clone): 10; file names present on one side only: 1
+index_users_on_name_without_spaces, index_users_on_name_without_spaces_2, index_users_on_patreon_user_id, users, users_id_seq, users_name_trgm_idx, users_pkey
+users: live rows=2000, heap bytes=319488
+... then VACUUM users: template has 1626 files; files whose bytes differ (or exist only in the clone): 11; file names present on one side only: 1
+index_users_on_name_without_spaces, index_users_on_name_without_spaces_2, index_users_on_patreon_user_id, pg_class, pg_statistic, users, users_id_seq, users_name_trgm_idx, users_pkey

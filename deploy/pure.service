@@ -1,0 +1,51 @@
+# Pure on one node (docs/deploy.md).  Recovery happens when the database opens, so Restart=always is safe.
+# systemctl reload pure: a restart without refused connections (pure serve --takeover: the new server listens beside
+# the old one, the old one finishes what it received, checkpoints and exits, the new one opens the database and serves).
+[Unit]
+Description=Pure application server
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/pure
+
+[Service]
+# READY=1 once every worker listens; a takeover moves the service to the new server with MAINPID=
+Type=notify
+NotifyAccess=all
+User=pure
+Group=pure
+Environment=PURE_CACHE=/var/cache/pure
+EnvironmentFile=-/etc/pure/serve.env
+ExecStart=/usr/local/bin/pure-serve
+ExecReload=/usr/local/bin/pure-serve --takeover
+TimeoutStartSec=120
+# a worker that dies takes the server down with exit 70 (the shared database heap is not trusted after it): start again
+Restart=always
+RestartSec=200ms
+# SIGTERM: stop accepting, answer what was received (--drain-ms, 10 s), one checkpoint, exit 0; a commit is durable before
+# its answer is sent, so even a kill loses nothing acknowledged
+KillSignal=SIGTERM
+TimeoutStopSec=60
+LimitNOFILE=1048576
+# the database is read in place; let it use memory, but never swap the server out under it
+OOMScoreAdjust=-500
+StateDirectory=pure
+CacheDirectory=pure
+RuntimeDirectory=pure
+RuntimeDirectoryPreserve=restart
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/pure /var/cache/pure
+# the JIT maps code pages writable then executable, so MemoryDenyWriteExecute must stay off
+MemoryDenyWriteExecute=no
+
+[Install]
+WantedBy=multi-user.target

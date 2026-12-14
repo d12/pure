@@ -1,0 +1,50 @@
+; load: lib/bytes.pure lib/text.pure lib/path.pure lib/sys.pure
+; install: copy a file into a release directory with permission bits, and point a `current` symlink at it, as
+;   install -D -m MODE SRC DIR/NAME && ln -sfn NAME DIR/current
+; then report what lstat sees: each path's mode in octal and the link's target (docs/programs.md, Permissions and links).
+;   pure run lib/bytes.pure lib/text.pure lib/path.pure lib/sys.pure examples/install.pure inst.main SRC DIR [--mode=755]
+; Steps: 0 reads SRC; 1 makes DIR, writes the copy, removes an old link, links and chmods; 2 stats both; 3 reports.
+(rec inst.in (args (arr bytes)) (step int) (files (arr sys.file)) (wrote (arr int)) (removed (arr int)) (made (arr int))
+  (linked (arr int)) (chmodded (arr int)) (stats (arr sys.lstat)))
+(rec inst.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)) (write (arr sys.write)) (remove (arr bytes))
+  (mkdir (arr bytes)) (symlink (arr sys.move)) (chmod (arr sys.mode)) (stat (arr bytes)))
+(def inst.pos ((x inst.in) k) bytes (get (sys.positional (. inst.in args x) (arr 0 i "")) k ""))
+(def inst.dest ((x inst.in)) bytes (path.join (inst.pos x 1) (path.base (inst.pos x 0))))
+(def inst.link ((x inst.in)) bytes (path.join (inst.pos x 1) "current"))
+(def inst.mode ((x inst.in)) (text.parse-radix (sys.option (. inst.in args x) "--mode" "755") 8))
+(def inst.none () inst.out
+  (new inst.out "" "" 0 0 (arr 0 i "") (arr 0 i (new sys.write "" "" 0)) (arr 0 i "") (arr 0 i "") (arr 0 i (new sys.move "" "")) (arr 0 i (new sys.mode "" 0)) (arr 0 i "")))
+(def inst.fail ((m bytes)) inst.out (with inst.out (inst.none) (err (bytes.concat "install: " (bytes.concat m "\n"))) (code 1)))
+(def inst.line ((s sys.lstat)) bytes
+  (bytes.join (arr 5 i (if (== i 0) (. sys.lstat path s) (if (== i 1) " " (if (== i 2) (text.format-radix (. sys.lstat mode s) 8)
+    (if (== i 3) (if (== (. sys.lstat kind s) 2) (bytes.concat " -> " (. sys.lstat target s)) "") "\n")))))))
+(def inst.main ((x inst.in)) inst.out
+  (let st (. inst.in step x)
+    (if (== st 0)
+      (if (== (len (inst.pos x 1)) 0) (with inst.out (inst.fail "usage: install SRC DIR [--mode=755]") (code 2))
+        (with inst.out (inst.none) (again 1) (read (arr 1 i (inst.pos x 0)))))
+      (if (== st 1)
+        (let f (get (. inst.in files x) 0 (new sys.file "" 0 ""))
+          (if (not (. sys.file ok f)) (inst.fail (bytes.concat "cannot read " (inst.pos x 0)))
+            (with inst.out (inst.none) (again 1) (mkdir (arr 1 i (inst.pos x 1))) (write (arr 1 i (new sys.write (inst.dest x) (. sys.file data f) 0)))
+              (remove (arr 1 i (inst.link x))) (symlink (arr 1 i (new sys.move (path.base (inst.pos x 0)) (inst.link x))))
+              (chmod (arr 1 i (new sys.mode (inst.dest x) (inst.mode x)))))))
+        (if (== st 2)
+          (if (not (and (get (. inst.in wrote x) 0 0) (and (get (. inst.in linked x) 0 0) (get (. inst.in chmodded x) 0 0))))
+            (inst.fail (bytes.concat "cannot install into " (inst.pos x 1)))
+            (with inst.out (inst.none) (again 1) (stat (arr 2 i (if (== i 0) (inst.dest x) (inst.link x))))))
+          (let s (. inst.in stats x) (with inst.out (inst.none) (out (bytes.join (arr (len s) i (inst.line (get s i (new sys.lstat "" 0 0 0 0 0 "")))))))))))))
+
+(def inst.at ((args bytes) step (wrote (arr int)) (linked (arr int)) (chm (arr int)) (s (arr sys.lstat))) inst.out
+  (inst.main (new inst.in (sys.split args 32) step (arr 1 i (new sys.file "a/tool.sh" 1 "#!/bin/sh\n")) wrote (arr 0 i 0) (arr 0 i 0) linked chm s)))
+(def inst.no-stats () (arr sys.lstat) (arr 0 i (new sys.lstat "" 0 0 0 0 0 "")))
+(test inst-plans-the-effects
+  (let o (inst.at "a/tool.sh rel --mode=750" 1 (arr 0 i 0) (arr 0 i 0) (arr 0 i 0) (inst.no-stats))
+    (and (and (bytes-same (. sys.write path (get (. inst.out write o) 0 (new sys.write "" "" 0))) "rel/tool.sh")
+        (== (. sys.mode mode (get (. inst.out chmod o) 0 (new sys.mode "" 0))) 488))
+      (let l (get (. inst.out symlink o) 0 (new sys.move "" "")) (and (bytes-same (. sys.move from l) "tool.sh") (bytes-same (. sys.move to l) "rel/current"))))))
+(test inst-reports-modes-and-targets
+  (bytes-same (. inst.out out (inst.at "a/tool.sh rel" 3 (arr 1 i 1) (arr 1 i 1) (arr 1 i 1)
+      (arr 2 i (if (== i 0) (new sys.lstat "rel/tool.sh" 1 0 10 0 493 "") (new sys.lstat "rel/current" 1 2 7 0 511 "tool.sh")))))
+    "rel/tool.sh 755\nrel/current 777 -> tool.sh\n"))
+(test inst-refuses-a-failed-link (== (. inst.out code (inst.at "a/tool.sh rel" 2 (arr 1 i 1) (arr 1 i 0) (arr 1 i 1) (inst.no-stats))) 1))

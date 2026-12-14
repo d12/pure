@@ -1,0 +1,57 @@
+workload: 40 statements; template hermetic_tpl_h = 103 MB; 3 pairs of runs per line; exact comparison incl. row order unless noted
+
+-- both runs start from a FILE_COPY clone --
+no mitigations                                                 DIFFERENT  stmts differing: 12/40 {clock: 3, seed: 2, uuid: 1, sysattr: 2, order: 1, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+      #0 [clock] INSERT INTO users (name, email, created_at, updated_at) VALUES ('h1', 'h1@example.test', now(), now()) RETURNI
+      #4 [seed] INSERT INTO climbs (gym_id, poster_id, grade, name, created_at, updated_at) SELECT g.id, 1, 'V' || floor(rando
+      #6 [clock] UPDATE climbs SET updated_at = clock_timestamp() WHERE name = 'hc1' RETURNING updated_at
+      #8 [uuid] UPDATE users SET uid = gen_random_uuid()::text WHERE name = 'h1' RETURNING uid
+      #9 [sysattr] SELECT id, xmin FROM gyms WHERE url_slug = 'hg'
+      #10 [sysattr] SELECT txid_current() > 0, txid_current()
+      #14 [order] SELECT id FROM sends WHERE id % 40000 = 0
+      #17 [float] SELECT sum((id * 0.1)::float8 * power(10, id % 20 - 10)) FROM sends
+      #18 [float] SELECT avg(extract(epoch FROM created_at)::float8 / 3.0) FROM sends WHERE user_id % 2 = 0
+      #19 [seed] SELECT id FROM climbs WHERE gym_id = 7 ORDER BY random() LIMIT 3
+      #35 [plain] SELECT string_agg(left(name, 2), '' ORDER BY id) FROM gyms WHERE name LIKE 'c_-%'
+      #38 [clock] SELECT date_trunc('second', max(updated_at)) = date_trunc('second', localtimestamp) FROM climbs WHERE name = '
+no mitigations, results compared as sets                       DIFFERENT  stmts differing: 11/40 {clock: 3, seed: 2, uuid: 1, sysattr: 2, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+ALL mitigations                                                IDENTICAL  stmts differing: 0/40   tables differing: []
+      (per run, median ms: reset/clone=150.62 workload=757.09 canonical dump of 191 tables=1667.7)
+-- leave one mitigation out --
+all except clock                                               DIFFERENT  stmts differing: 3/40 {clock: 3}  tables differing: ["climbs", "users"]
+all except seed                                                DIFFERENT  stmts differing: 2/40 {seed: 2}  tables differing: ["climbs"]
+all except uuid                                                DIFFERENT  stmts differing: 1/40 {uuid: 1}  tables differing: ["users"]
+all except sysattr                                             DIFFERENT  stmts differing: 2/40 {sysattr: 2}  tables differing: []
+all except order                                               IDENTICAL  stmts differing: 0/40   tables differing: []
+all except parallel                                            IDENTICAL  stmts differing: 0/40   tables differing: []
+all except float                                               IDENTICAL  stmts differing: 0/40   tables differing: []
+all except serial                                              DIFFERENT  stmts differing: 1/40 {none: 1}  tables differing: ["gyms"]
+-- only one mitigation on --
+only clock                                                     DIFFERENT  stmts differing: 9/40 {seed: 2, uuid: 1, sysattr: 2, order: 1, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only seed                                                      DIFFERENT  stmts differing: 10/40 {clock: 3, uuid: 1, sysattr: 2, order: 1, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only uuid                                                      DIFFERENT  stmts differing: 11/40 {clock: 3, seed: 2, sysattr: 2, order: 1, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only sysattr                                                   DIFFERENT  stmts differing: 10/40 {clock: 3, seed: 2, uuid: 1, order: 1, float: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only order                                                     DIFFERENT  stmts differing: 11/40 {clock: 3, uuid: 1, sysattr: 2, float: 2, seed: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only parallel                                                  DIFFERENT  stmts differing: 9/40 {clock: 3, seed: 2, uuid: 1, sysattr: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only float                                                     DIFFERENT  stmts differing: 10/40 {clock: 3, uuid: 1, sysattr: 2, order: 1, seed: 2, none: 1}  tables differing: ["climbs", "gyms", "users"]
+only serial                                                    DIFFERENT  stmts differing: 11/40 {clock: 3, seed: 2, uuid: 1, sysattr: 2, order: 1, float: 2}  tables differing: ["climbs", "users"]
+-- start state produced differently for run B (run A = FILE_COPY clone), ALL mitigations --
+B = WAL_LOG clone                                              IDENTICAL  stmts differing: 0/40   tables differing: []
+B = pg_dump/psql restore + ANALYZE                             IDENTICAL  stmts differing: 0/40   tables differing: []
+B = reused db: earlier test rolled back                        DIFFERENT  stmts differing: 9/40 {clock: 1, none: 6, sysattr: 1, order: 1}  tables differing: ["__sequences", "climbs", "gym_walls", "gyms", "sends", "users"]
+      #0 [clock] INSERT INTO users (name, email, created_at, updated_at) VALUES ('h1', 'h1@example.test', now(), now()) RETURNI
+      #1 [plain] INSERT INTO gyms (name, url_slug, created_at, updated_at) VALUES ('HG', 'hg', '2026-06-01 12:00:00', '2026-06-
+      #2 [plain] INSERT INTO gym_walls (gym_id, name, created_at, updated_at) SELECT id, 'HW', '2026-06-01 12:00:00', '2026-06-
+      #9 [sysattr] SELECT id, xmin FROM gyms WHERE url_slug = 'hg'
+      #27 [plain] INSERT INTO gyms (name, url_slug, created_at, updated_at) VALUES ('after-conflict', 'after-conflict', '2026-06
+      #31 [plain] INSERT INTO users (name, created_at, updated_at) VALUES ('rolled back', '2026-06-01 12:00:00', '2026-06-01 12:
+      #33 [plain] INSERT INTO users (name, created_at, updated_at) VALUES ('after rollback', '2026-06-01 12:00:00', '2026-06-01 
+      #36 [plain] SELECT max(id), count(*) FROM gyms
+      #37 [order] SELECT id FROM users WHERE name LIKE 'h%' OR name LIKE 'after%'
+B = reused db: rolled back + sequences reset                   IDENTICAL  stmts differing: 0/40   tables differing: []
+-- same, but WITHOUT the order mitigation (does physical history leak into unordered results?) --
+B = WAL_LOG clone, all except order                            IDENTICAL  stmts differing: 0/40   tables differing: []
+B = restore + ANALYZE, all except order                        DIFFERENT  stmts differing: 2/40 {order: 2}  tables differing: []
+      #15 [order] SELECT user_id, count(*) FROM sends WHERE user_id < 6 GROUP BY user_id
+      #16 [order] SELECT DISTINCT grade FROM climbs
+B = rolled back + seq reset, all except order                  IDENTICAL  stmts differing: 0/40   tables differing: []

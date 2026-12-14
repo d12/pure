@@ -1,0 +1,45 @@
+; load: lib/bytes.pure lib/list.pure lib/sys.pure
+; tail: the last N lines of a file of any size (tail -n N FILE), reading it backwards a span at a time, so the
+; memory is the lines printed plus one span whatever the file's size.
+;   pure run lib/bytes.pure lib/list.pure lib/sys.pure examples/tail.pure tail.main FILE [-n N] [--span BYTES]
+; Each step asks for the span before the bytes it has (span -> spans, docs/programs.md); it stops once it holds
+; N line breaks before the last line, or reaches the start of the file.
+(rec tail.st (path bytes) (n int) (span int) (parts (arr bytes)) (breaks int)) ; the spans read so far (last first) and their line breaks
+(rec tail.in (args (arr bytes)) (step int) (state tail.st) (spans (arr sys.got)))
+(rec tail.out (out bytes) (err bytes) (code int) (again int) (state tail.st) (span (arr sys.span)))
+(def tail.ask ((st tail.st) at) tail.out ; the span ending where the bytes held start
+  (new tail.out "" "" 0 1 st (arr 1 i (new sys.span (. tail.st path st) (if (< at 0) (- 0 (. tail.st span st)) (max 0 (- at (. tail.st span st))))
+    (if (< at 0) (. tail.st span st) (min at (. tail.st span st)))))))
+(def tail.start ((t bytes) n) ; where the last n lines of t begin (0 if t has fewer)
+  (let pos (sys.seps t 10) (let k (- (len pos) (== (bget t (- (len t) 1) 0) 10))
+    (if (>= k n) (+ 1 (get pos (- k n) (- (len t) 1))) 0))))
+(def tail.text ((parts (arr bytes))) bytes (bytes.join (arr (len parts) i (get parts (- (- (len parts) 1) i) "")))) ; in file order
+(def tail.main ((x tail.in)) tail.out
+  (let st (. tail.in state x)
+    (if (== (. tail.in step x) 0)
+      (let a (. tail.in args x) (let ps (sys.positional a (sys.split "-n,--span" 44))
+        (if (!= (len ps) 1) (new tail.out "" "usage: tail FILE [-n N] [--span BYTES]\n" 2 0 st (arr 0 i (new sys.span "" 0 0)))
+          (tail.ask (new tail.st (get ps 0 "") (max 0 (sys.option-int a "-n" 10)) (max 1 (sys.option-int a "--span" 65536)) (arr 0 i "") 0) -1))))
+      (let g (get (. tail.in spans x) 0 (new sys.got "" 0 0 "" 0))
+        (if (not (. sys.got ok g)) (new tail.out "" (bytes.cat3 "tail: cannot read " (. tail.st path st) "\n") 1 0 st (arr 0 i (new sys.span "" 0 0)))
+          (let d (. sys.got data g) (let parts (list.push<bytes> (. tail.st parts st) d)
+            (let br (+ (. tail.st breaks st) (bytes.count-byte d 10)) ; enough once the breaks before the last line reach n
+              (if (or (== (. sys.got at g) 0) (> (- br (== (bget (get parts 0 "") (- (len (get parts 0 "")) 1) 0) 10)) (. tail.st n st)))
+                (let t (tail.text parts) (new tail.out (bytes.slice t (tail.start t (. tail.st n st)) (len t)) "" 0 0 st (arr 0 i (new sys.span "" 0 0))))
+                (tail.ask (new tail.st (. tail.st path st) (. tail.st n st) (. tail.st span st) parts br) (. sys.got at g)))))))))))
+
+; the steps as values: a 26-byte file "a\nb\n...m\n" read 4 bytes at a time
+(def tail.file () bytes (bytes 26 i (if (band i 1) 10 (+ 97 (shr i 1)))))
+(def tail.got ((s sys.span)) sys.got ; what the runtime reads for a span of tail.file
+  (let f (tail.file) (let at (max 0 (if (< (. sys.span at s) 0) (+ (len f) (. sys.span at s)) (. sys.span at s)))
+    (new sys.got (. sys.span path s) 1 at (bytes.slice f at (+ at (. sys.span len s))) (len f)))))
+(def tail.run ((args (arr bytes))) bytes ; the program to the end against tail.file (at most 20 steps)
+  (let o0 (tail.main (new tail.in args 0 (new tail.st "" 0 0 (arr 0 i "") 0) (arr 0 i (new sys.got "" 0 0 "" 0))))
+    (. tail.out out (for k 1 20 o o0 (if (not (. tail.out again o)) o
+      (tail.main (new tail.in args k (. tail.out state o) (arr 1 i (tail.got (get (. tail.out span o) 0 (new sys.span "" 0 0)))))))))))
+(test tail-three (bytes-same (tail.run (sys.split "f -n 3 --span 4" 32)) "k\nl\nm\n"))
+(test tail-more-than-file (bytes-same (tail.run (sys.split "f -n 40 --span 4" 32)) (tail.file)))
+(test tail-zero (bytes-same (tail.run (sys.split "f -n 0" 32)) ""))
+(test tail-asks-the-end (let o (tail.main (new tail.in (sys.split "f --span 100" 32) 0 (new tail.st "" 0 0 (arr 0 i "") 0) (arr 0 i (new sys.got "" 0 0 "" 0))))
+  (let s (get (. tail.out span o) 0 (new sys.span "" 0 0)) (and (== (. sys.span at s) -100) (== (. sys.span len s) 100)))))
+(test tail-no-final-newline (and (== (tail.start "a\nb\nc" 2) 2) (== (tail.start "a\nb\n" 5) 0)))

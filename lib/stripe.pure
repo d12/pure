@@ -1,0 +1,330 @@
+; load: lib/bytes.pure lib/codec.pure lib/json.pure
+; Stripe as contracts (docs/payments.md).  Load with lib/bytes.pure lib/codec.pure lib/json.pure.
+;   pure serve ... --endpoint stripe=https://api.stripe.com --sign stripe=bearer:STRIPE_SECRET_KEY --key stripe-webhook=FILE
+; The secret key stays in the runtime (bearer); the webhook signing secret is a runtime-held key (`printf %s "$whsec" > FILE`),
+; so neither is ever a value.  Two contracts cover every call: stripe.read (GET) and stripe.write (POST, with an
+; idempotency key).  Their outcome, stripe.out, separates what a program must treat differently: a card declined, a
+; request Stripe refused, a conflict, a rate limit, a call that certainly did not happen and one that may have.
+; A write's `unknown` is safe to retry with the same request (stripe.again keeps its idempotency key): Stripe answers a
+; replay with the first answer for 24 hours.
+;
+; Bodies are form-encoded with nested keys (line_items[0][price]=...), built from sealed stripe.params so every key and
+; value is percent-encoded exactly once.  Objects come back as JSON; typed readers (stripe.session-of, stripe.sub-of,
+; stripe.account-of, ...) pick the fields the calls below need.  An id that may be expanded (payment_intent) reads as
+; its id either way.
+;
+; Webhooks: (stripe.verify "stripe-webhook" header body now-ms) checks `Stripe-Signature: t=..,v1=..` (HMAC-SHA256 of
+; "t.body" under the runtime-held key, any v1 matching in constant time, t within 5 minutes) and answers a sealed
+; stripe.hook, the only way to get an event id out of a request.  A stripe.event is sealed too: made only by the event
+; contract's mold, from Stripe's API.  Events are applied at most once with stripe.seen / stripe.mark (docs/payments.md).
+
+(rec stripe.req (method bytes) (path bytes) (query bytes) (body bytes) (content-type bytes) (idempotency-key bytes)
+  (stripe-account bytes) (stripe-version bytes) (timeout-ms int))
+(rec stripe.raw (transport int) (status int) (body bytes) (request-id bytes))
+(sum stripe.out
+  (ok (obj bytes))                                         ; 2xx: the object, as JSON
+  (declined (code bytes) (decline bytes) (message bytes))  ; 402 card_error: tell the payer, never retry as is
+  (invalid (status int) (code bytes) (param bytes) (message bytes)) ; 400, 404: the request is wrong; retrying will not help
+  (conflict (type bytes))                                  ; 409, or idempotency_error: a key reused with other parameters, or in use
+  (rate-limited)                                           ; 429: nothing happened; retry later
+  (auth-failed (status int))                               ; 401, 403: the key is wrong or lacks the permission
+  (not-sent (transport int))                               ; transport 1 or 4: nothing left the machine
+  (unknown (transport int) (status int))                   ; timeout, broken connection, 5xx: may have happened
+  (nonconforming (status int) (body bytes)))
+
+(def stripe.version () bytes "2025-10-29.clover") ; pinned, so an account upgrade in the dashboard changes nothing here
+
+; ---- form bodies.  A params value is already encoded: key=value pairs joined by &.
+(rec stripe.params (_b bytes))
+(def stripe.none () stripe.params (new stripe.params ""))
+(def stripe.enc-key ((k bytes)) bytes (codec.pct-encode k 0)) ; [ and ] become %5B %5D, which Stripe reads as brackets
+(def stripe.p ((k bytes) (v bytes)) stripe.params (new stripe.params (bytes.cat3 (stripe.enc-key k) "=" (codec.pct-encode v 0))))
+(def stripe.pi ((k bytes) n) stripe.params (stripe.p k (bytes.format-int n)))
+(def stripe.pb ((k bytes) b) stripe.params (stripe.p k (if b "true" "false")))
+(def stripe.meta ((k bytes) (v bytes)) stripe.params (stripe.p (bytes.cat3 "metadata[" k "]") v))
+(def stripe.p+ ((a stripe.params) (b stripe.params)) stripe.params
+  (let x (. stripe.params _b a) (let y (. stripe.params _b b)
+    (new stripe.params (if (== (len x) 0) y (if (== (len y) 0) x (bytes.cat3 x "&" y)))))))
+(def stripe.p3 ((a stripe.params) (b stripe.params) (c stripe.params)) stripe.params (stripe.p+ (stripe.p+ a b) c))
+(def stripe.all ((ps (arr stripe.params))) stripe.params ; in linear time
+  (let n (len ps) (new stripe.params (bytes.join (arr (* 2 n) i
+    (if (== (% i 2) 1) (if (or (== i (- (* 2 n) 1)) (== (len (. stripe.params _b (get ps (/ (+ i 1) 2) (stripe.none)))) 0)) "" "&")
+      (. stripe.params _b (get ps (/ i 2) (stripe.none)))))))))
+(def stripe.at ((k bytes) i (f bytes)) bytes (bytes.concat (bytes.cat3 k "[" (bytes.format-int i)) (bytes.cat3 "][" f "]"))) ; k[i][f]
+(def stripe.form ((p stripe.params)) bytes (. stripe.params _b p))
+
+; ---- requests.  account: a connected account (Stripe-Account) or "" for the platform.
+(def stripe.get ((path bytes) (q stripe.params) (account bytes)) stripe.req
+  (new stripe.req "GET" path (. stripe.params _b q) "" "" "" account (stripe.version) 15000))
+(def stripe.post ((path bytes) (p stripe.params) (idem bytes) (account bytes)) stripe.req
+  (new stripe.req "POST" path "" (. stripe.params _b p) "application/x-www-form-urlencoded" idem account (stripe.version) 30000))
+(def stripe.id-path ((base bytes) (id bytes)) bytes (bytes.cat3 base "/" (codec.pct-encode id 0)))
+
+; Checkout (subscriptions and one-off payments; Connect direct charges with account)
+(def stripe.checkout-create ((p stripe.params) (idem bytes) (account bytes)) stripe.req (stripe.post "/v1/checkout/sessions" p idem account))
+(def stripe.checkout-get ((id bytes) (account bytes)) stripe.req
+  (stripe.get (stripe.id-path "/v1/checkout/sessions" id) (stripe.p "expand[]" "payment_intent.latest_charge") account))
+(def stripe.checkout-expire ((id bytes) (account bytes)) stripe.req ; idempotent at Stripe: an expired session stays expired
+  (stripe.post (bytes.concat (stripe.id-path "/v1/checkout/sessions" id) "/expire") (stripe.none) (bytes.concat "expire-" id) account))
+(def stripe.checkout-list ((customer bytes) n) stripe.req
+  (stripe.get "/v1/checkout/sessions" (stripe.p+ (stripe.p "customer" customer) (stripe.pi "limit" n)) ""))
+; Line items of a price: (stripe.line 0 price qty)
+(def stripe.line (i (price bytes) qty) stripe.params (stripe.p+ (stripe.p (stripe.at "line_items" i "price") price) (stripe.pi (stripe.at "line_items" i "quantity") qty)))
+; A subscription Checkout for a price, with a trial and the app's own reference
+(def stripe.subscription-checkout ((price bytes) qty trial-days (ref bytes) (success bytes) (cancel bytes)) stripe.params
+  (stripe.all (arr 6 i (if (== i 0) (stripe.p "mode" "subscription") (if (== i 1) (stripe.line 0 price qty)
+    (if (== i 2) (if (> trial-days 0) (stripe.pi "subscription_data[trial_period_days]" trial-days) (stripe.none))
+    (if (== i 3) (stripe.p "client_reference_id" ref) (if (== i 4) (stripe.p "success_url" success) (stripe.p "cancel_url" cancel)))))))))
+; Billing portal
+(def stripe.portal-create ((customer bytes) (return-url bytes)) stripe.req
+  (stripe.post "/v1/billing_portal/sessions" (stripe.p+ (stripe.p "customer" customer) (stripe.p "return_url" return-url)) "" ""))
+; Subscriptions
+(def stripe.sub-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/subscriptions" id) (stripe.none) ""))
+(def stripe.sub-update ((id bytes) (p stripe.params) (idem bytes)) stripe.req (stripe.post (stripe.id-path "/v1/subscriptions" id) p idem ""))
+(def stripe.sub-list ((customer bytes)) stripe.req (stripe.get "/v1/subscriptions" (stripe.p+ (stripe.p "customer" customer) (stripe.p "status" "all")) ""))
+(def stripe.sub-quantity ((item bytes) qty (proration-date bytes)) stripe.params ; change one item's quantity, prorated and invoiced now
+  (stripe.all (arr 4 i (if (== i 0) (stripe.p "items[0][id]" item) (if (== i 1) (stripe.pi "items[0][quantity]" qty)
+    (if (== i 2) (stripe.p "proration_behavior" "always_invoice") (if (> (len proration-date) 0) (stripe.p "proration_date" proration-date) (stripe.none))))))))
+; Prices, payment links, coupons, invoices
+(def stripe.price-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/prices" id) (stripe.p "expand[]" "currency_options") ""))
+(def stripe.price-create ((p stripe.params) (idem bytes)) stripe.req (stripe.post "/v1/prices" p idem ""))
+(def stripe.link-create ((p stripe.params) (idem bytes)) stripe.req (stripe.post "/v1/payment_links" p idem ""))
+(def stripe.link-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/payment_links" id) (stripe.none) ""))
+(def stripe.link-update ((id bytes) (p stripe.params) (idem bytes)) stripe.req (stripe.post (stripe.id-path "/v1/payment_links" id) p idem ""))
+(def stripe.coupon-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/coupons" id) (stripe.none) ""))
+(def stripe.invoice-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/invoices" id) (stripe.p "expand[]" "payment_intent") ""))
+(def stripe.invoice-preview ((p stripe.params)) stripe.req (stripe.post "/v1/invoices/create_preview" p "" "")) ; creates nothing
+; Connect: accounts, onboarding, embedded components, charges, disputes, refunds, application fees
+(def stripe.account-create ((p stripe.params) (idem bytes)) stripe.req (stripe.post "/v1/accounts" p idem ""))
+(def stripe.account-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/accounts" id) (stripe.none) ""))
+(def stripe.account-link ((account bytes) (refresh bytes) (return-url bytes)) stripe.req ; hosted onboarding
+  (stripe.post "/v1/account_links" (stripe.all (arr 4 i (if (== i 0) (stripe.p "account" account) (if (== i 1) (stripe.p "refresh_url" refresh)
+    (if (== i 2) (stripe.p "return_url" return-url) (stripe.p "type" "account_onboarding")))))) "" ""))
+(def stripe.account-session ((account bytes) (p stripe.params)) stripe.req ; embedded components: p names them
+  (stripe.post "/v1/account_sessions" (stripe.p+ (stripe.p "account" account) p) "" ""))
+(def stripe.charge-get ((account bytes) (id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/charges" id) (stripe.none) account))
+(def stripe.disputes ((account bytes) (charge bytes)) stripe.req (stripe.get "/v1/disputes" (stripe.p+ (stripe.p "charge" charge) (stripe.pi "limit" 10)) account))
+(def stripe.refund-create ((account bytes) (intent bytes) amount (idem bytes)) stripe.req ; amount 0: the whole payment
+  (stripe.post "/v1/refunds" (stripe.p+ (stripe.p "payment_intent" intent) (if (> amount 0) (stripe.pi "amount" amount) (stripe.none))) idem account))
+(def stripe.fee-get ((id bytes)) stripe.req (stripe.get (stripe.id-path "/v1/application_fees" id) (stripe.none) ""))
+(def stripe.fee-refund ((id bytes) amount (idem bytes)) stripe.req (stripe.post (bytes.concat (stripe.id-path "/v1/application_fees" id) "/refunds") (stripe.pi "amount" amount) idem ""))
+; Events: fetched again by id, so nothing in a webhook body but its id and account is believed
+(def stripe.event-get ((id bytes) (account bytes)) stripe.req (stripe.get (stripe.id-path "/v1/events" id) (stripe.none) account))
+(def stripe.events-since ((account bytes) after n) stripe.req (stripe.get "/v1/events" (stripe.p+ (stripe.pi "created[gt]" after) (stripe.pi "limit" n)) account))
+
+; the same call again after not-sent, unknown or rate-limited: byte for byte, so its idempotency key is the same
+(def stripe.again ((q stripe.req)) stripe.req
+  (new stripe.req (. stripe.req method q) (. stripe.req path q) (. stripe.req query q) (. stripe.req body q) (. stripe.req content-type q)
+    (. stripe.req idempotency-key q) (. stripe.req stripe-account q) (. stripe.req stripe-version q) (. stripe.req timeout-ms q)))
+; an idempotency key from what the write is for: "crux-dues-checkout-42", attempt-free, so a retry is the same write
+(def stripe.key ((purpose bytes) id) bytes (bytes.cat3 purpose "-" (bytes.format-int id)))
+
+; ---- the mold.  Errors are {"error": {"type": "card_error", "code": "card_declined", "decline_code": "...", "message": "...", "param": "..."}}.
+(def stripe.err ((b bytes) (f bytes)) bytes (json.str-at b (json.field b (json.field b 0 "error") f)))
+(def stripe.answered (s (b bytes)) stripe.out ; a response arrived with status s and body b
+  (if (and (>= s 500) (<= s 599)) (make stripe.out unknown 0 s)
+  (if (== s 429) (make stripe.out rate-limited)
+  (if (or (== s 401) (== s 403)) (make stripe.out auth-failed s)
+  (if (not (json.valid b)) (make stripe.out nonconforming s b)
+  (if (and (>= s 200) (<= s 299)) (if (== (json.kind b 0) 6) (make stripe.out ok b) (make stripe.out nonconforming s b))
+  (if (< (json.field b 0 "error") 0) (make stripe.out nonconforming s b)
+  (if (== s 402) (make stripe.out declined (stripe.err b "code") (stripe.err b "decline_code") (stripe.err b "message"))
+  (if (or (== s 409) (bytes.eq (stripe.err b "type") "idempotency_error")) (make stripe.out conflict (stripe.err b "type"))
+  (if (or (== s 400) (== s 404)) (make stripe.out invalid s (stripe.err b "code") (stripe.err b "param") (stripe.err b "message"))
+    (make stripe.out nonconforming s b)))))))))))
+(def stripe.mold ((r stripe.raw)) stripe.out
+  (let t (. stripe.raw transport r)
+    (if (or (== t 1) (== t 4)) (make stripe.out not-sent t)
+      (if (!= t 0) (make stripe.out unknown t 0) (stripe.answered (. stripe.raw status r) (. stripe.raw body r))))))
+(contract stripe.read stripe.req stripe.out stripe.mold)
+(contract stripe.write stripe.req stripe.out stripe.mold)
+
+; what a program may do next: 0 done (ok), 1 retry the same request later, 2 give up (the request or the payer must change)
+(def stripe.next ((o stripe.out))
+  (case stripe.out o (ok (b) 0) (rate-limited () 1) (not-sent (t) 1) (unknown (t s) 1)
+    (declined (c d m) 2) (invalid (s c p m) 2) (conflict (c) 2) (auth-failed (s) 2) (nonconforming (s b) 2)))
+(def stripe.body ((o stripe.out)) bytes (case stripe.out o (ok (b) b) (declined (c d m) "") (invalid (s c p m) "") (conflict (c) "")
+  (rate-limited () "") (auth-failed (s) "") (not-sent (t) "") (unknown (t s) "") (nonconforming (s b) "")))
+(def stripe.message ((o stripe.out)) bytes ; for a person: never the response body
+  (case stripe.out o (ok (b) "") (declined (c d m) m) (invalid (s c p m) m) (conflict (c) "Another request with this key is in progress or differs")
+    (rate-limited () "Stripe is busy; try again") (auth-failed (s) "Payments are not configured") (not-sent (t) "Stripe could not be reached")
+    (unknown (t s) "Stripe did not answer in time") (nonconforming (s b) "Stripe answered unexpectedly")))
+
+; ---- reading objects (bodies the mold accepted: valid JSON objects)
+(def stripe.s ((b bytes) at (f bytes)) bytes (json.str-at b (json.field b at f)))
+(def stripe.i ((b bytes) at (f bytes)) (json.int-at b (json.field b at f) 0))
+(def stripe.bool ((b bytes) at (f bytes)) (json.bool-at b (json.field b at f) 0))
+(def stripe.ref ((b bytes) at (f bytes)) bytes ; an id, or the id of the expanded object
+  (let v (json.field b at f) (if (== (json.kind b v) 6) (stripe.s b v "id") (json.str-at b v))))
+(def stripe.meta-of ((b bytes) at (k bytes)) bytes (stripe.s b (json.field b at "metadata") k))
+(rec stripe.session (id bytes) (url bytes) (status bytes) (payment-status bytes) (mode bytes) (customer bytes) (subscription bytes)
+  (payment-intent bytes) (charge bytes) (ref bytes) (amount int) (currency bytes) (expires-at int))
+(def stripe.session-of ((b bytes)) stripe.session
+  (let pi (json.field b 0 "payment_intent")
+    (new stripe.session (stripe.s b 0 "id") (stripe.s b 0 "url") (stripe.s b 0 "status") (stripe.s b 0 "payment_status") (stripe.s b 0 "mode")
+      (stripe.ref b 0 "customer") (stripe.ref b 0 "subscription") (stripe.ref b 0 "payment_intent")
+      (if (== (json.kind b pi) 6) (stripe.ref b pi "latest_charge") "") (stripe.s b 0 "client_reference_id")
+      (stripe.i b 0 "amount_total") (stripe.s b 0 "currency") (stripe.i b 0 "expires_at"))))
+(rec stripe.sub (id bytes) (status bytes) (customer bytes) (item bytes) (price bytes) (quantity int) (period-end int) (trial-end int) (cancel-at-end int))
+(def stripe.sub-at ((b bytes) at) stripe.sub ; a subscription object at index at (its first item: the plan)
+  (let it (json.at b (json.field b (json.field b at "items") "data") 0)
+    (new stripe.sub (stripe.s b at "id") (stripe.s b at "status") (stripe.ref b at "customer") (stripe.s b it "id") (stripe.ref b it "price")
+      (stripe.i b it "quantity") (stripe.i b it "current_period_end") (stripe.i b at "trial_end") (stripe.bool b at "cancel_at_period_end"))))
+(def stripe.sub-of ((b bytes)) stripe.sub (stripe.sub-at b 0))
+(rec stripe.account (id bytes) (charges int) (payouts int) (submitted int) (country bytes) (currency bytes) (disabled bytes) (due int))
+(def stripe.account-of ((b bytes)) stripe.account
+  (let rq (json.field b 0 "requirements")
+    (new stripe.account (stripe.s b 0 "id") (stripe.bool b 0 "charges_enabled") (stripe.bool b 0 "payouts_enabled") (stripe.bool b 0 "details_submitted")
+      (stripe.s b 0 "country") (stripe.s b 0 "default_currency") (stripe.s b rq "disabled_reason") (json.length b (json.field b rq "currently_due")))))
+(rec stripe.charge (id bytes) (amount int) (refunded int) (intent bytes) (fee bytes) (method bytes))
+(def stripe.charge-at ((b bytes) at) stripe.charge
+  (new stripe.charge (stripe.s b at "id") (stripe.i b at "amount") (stripe.i b at "amount_refunded") (stripe.ref b at "payment_intent")
+    (stripe.ref b at "application_fee") (stripe.s b (json.field b at "payment_method_details") "type")))
+(def stripe.charge-of ((b bytes)) stripe.charge (stripe.charge-at b 0))
+(def stripe.url-of ((b bytes)) bytes (stripe.s b 0 "url")) ; billing portal, account link, payment link
+(def stripe.secret-of ((b bytes)) bytes (stripe.s b 0 "client_secret")) ; account session
+(def stripe.list-count ((b bytes)) (json.length b (json.field b 0 "data")))
+(def stripe.list-item ((b bytes) i) (json.at b (json.field b 0 "data") i)) ; index of item i, for the *-at readers
+(def stripe.has-more ((b bytes)) (stripe.bool b 0 "has_more"))
+(def stripe.lost-disputes ((b bytes)) ; the amount of the lost disputes in a dispute list
+  (for i 0 (stripe.list-count b) n 0 (let d (stripe.list-item b i) (if (bytes.eq (stripe.s b d "status") "lost") (+ n (stripe.i b d "amount")) n))))
+
+; ---- events.  Sealed: a stripe.event is made only from a body the API returned (stripe.event-out, the mold of the
+; stripe.events contract), never from a webhook request.
+(rec stripe.event (_id bytes) (_type bytes) (_account bytes) (_created int) (_live int) (_body bytes))
+(sum stripe.event-out (got (e stripe.event)) (gone) (failed (o stripe.out)) (nonconforming (status int) (body bytes)))
+(def stripe.event-mold ((r stripe.raw)) stripe.event-out
+  (let o (stripe.mold r) (case stripe.out o
+    (ok (b) (let id (stripe.s b 0 "id") (if (and (bytes.starts-with id "evt_") (bytes.eq (stripe.s b 0 "object") "event"))
+      (make stripe.event-out got (new stripe.event id (stripe.s b 0 "type") (stripe.s b 0 "account") (stripe.i b 0 "created") (stripe.bool b 0 "livemode") b))
+      (make stripe.event-out nonconforming (. stripe.raw status r) b))))
+    (invalid (s c p m) (if (== s 404) (make stripe.event-out gone) (make stripe.event-out failed o))) ; no such event: it did not come from Stripe
+    (declined (c d m) (make stripe.event-out failed o)) (conflict (c) (make stripe.event-out failed o)) (rate-limited () (make stripe.event-out failed o))
+    (auth-failed (s) (make stripe.event-out failed o)) (not-sent (t) (make stripe.event-out failed o)) (unknown (t s) (make stripe.event-out failed o))
+    (nonconforming (s b) (make stripe.event-out nonconforming s b)))))
+(contract stripe.events stripe.req stripe.event-out stripe.event-mold)
+(def stripe.event-id ((e stripe.event)) bytes (. stripe.event _id e))
+(def stripe.event-type ((e stripe.event)) bytes (. stripe.event _type e))
+(def stripe.event-account ((e stripe.event)) bytes (. stripe.event _account e))
+(def stripe.event-created ((e stripe.event)) (. stripe.event _created e))
+(def stripe.event-live ((e stripe.event)) (. stripe.event _live e))
+(def stripe.event-body ((e stripe.event)) bytes (. stripe.event _body e))
+(def stripe.object ((e stripe.event)) (let b (. stripe.event _body e) (json.field b (json.field b 0 "data") "object"))) ; index into event-body
+(def stripe.object-id ((e stripe.event)) bytes (stripe.s (. stripe.event _body e) (stripe.object e) "id"))
+(def stripe.event-sub ((e stripe.event)) stripe.sub (stripe.sub-at (. stripe.event _body e) (stripe.object e)))
+(def stripe.event-charge ((e stripe.event)) stripe.charge (stripe.charge-at (. stripe.event _body e) (stripe.object e)))
+(def stripe.event-charge-id ((e stripe.event)) bytes ; charge.* events carry a charge, a refund or a dispute: the charge's id
+  (let b (. stripe.event _body e) (let o (stripe.object e) (if (bytes.eq (stripe.s b o "object") "charge") (stripe.s b o "id") (stripe.ref b o "charge")))))
+
+; ---- webhooks.  Stripe-Signature: t=1700000000,v1=<hex>,v1=<hex during a secret rotation>,v0=...
+(rec stripe.hook (_id bytes) (_type bytes) (_account bytes) (_t int))
+(sum stripe.verified (hook (h stripe.hook)) (refused (why bytes)))
+(def stripe.tolerance () 300) ; seconds, Stripe's default: an older signature is a replay
+(def stripe.sig-t ((h bytes)) ; the t= of the header, -1 if absent or not a number
+  (let p (for i 0 (bytes.split-count h 44) r "" (let f (bytes.trim (bytes.split-nth h 44 i)) (if (and (== (len r) 0) (bytes.starts-with f "t=")) (bytes.slice f 2 (len f)) r)))
+    (if (and (bytes.is-int p) (and (< (len p) 12) (!= (bget p 0 0) 45))) (bytes.parse-int p) -1)))
+(def stripe.sig-has ((h bytes) (want bytes)) ; some v1= equals want (hex), each compared in constant time
+  (for i 0 (bytes.split-count h 44) r 0 (let f (bytes.trim (bytes.split-nth h 44 i))
+    (bor r (and (bytes.starts-with f "v1=") (bytes.ct-eq (bytes.slice f 3 (len f)) want))))))
+; the decision, given the HMAC the runtime computed for this header's t: proved below for every header, tag and time
+(def stripe.fresh (t now-ms) (and (>= t 0) (and (<= (- (/ now-ms 1000) t) (stripe.tolerance)) (<= (- t (/ now-ms 1000)) (stripe.tolerance)))))
+(def stripe.sig-ok ((h bytes) (tag bytes) now-ms)
+  (and (and (stripe.fresh (stripe.sig-t h) now-ms) (== (len tag) 32)) (stripe.sig-has h (bytes.hex tag))))
+(def stripe.signed ((h bytes) (body bytes)) bytes (bytes.cat3 (bytes.format-int (stripe.sig-t h)) "." body))
+(def stripe.check ((h bytes) (body bytes) (tag bytes) now-ms) stripe.verified ; tag = (mac key (stripe.signed h body))
+  (if (not (stripe.sig-ok h tag now-ms)) (make stripe.verified refused (if (< (stripe.sig-t h) 0) "no timestamp" "bad signature"))
+    (if (not (json.valid body)) (make stripe.verified refused "not JSON")
+      (let id (json.get-str body "id") (if (not (bytes.starts-with id "evt_")) (make stripe.verified refused "no event id")
+        (make stripe.verified hook (new stripe.hook id (json.get-str body "type") (json.get-str body "account") (stripe.sig-t h))))))))
+(def stripe.verify ((key bytes) (h bytes) (body bytes) now-ms) stripe.verified (stripe.check h body (mac key (stripe.signed h body)) now-ms))
+(def stripe.hook-id ((k stripe.hook)) bytes (. stripe.hook _id k))
+(def stripe.hook-type ((k stripe.hook)) bytes (. stripe.hook _type k))
+(def stripe.hook-account ((k stripe.hook)) bytes (. stripe.hook _account k))
+; a signature header for tests and stand-ins: what Stripe would send for body at t under key
+(def stripe.sign-header ((key bytes) t (body bytes)) bytes
+  (bytes.concat (bytes.cat3 "t=" (bytes.format-int t) ",v1=") (bytes.hex (mac key (bytes.cat3 (bytes.format-int t) "." body)))))
+
+; ---- at most once.  An event id is marked in the same transaction that applies it, so a replay, a retried webhook or the
+; poller finds it marked and applies nothing:  (if (stripe.seen d e) d (stripe.mark (apply d e) e))
+(def stripe.seen-key ((id bytes)) bytes (bytes.concat "~se/" id))
+(def stripe.seen ((d db) (e stripe.event)) (db-has d (stripe.seen-key (. stripe.event _id e))))
+(def stripe.hook-seen ((d db) (k stripe.hook)) (db-has d (stripe.seen-key (. stripe.hook _id k))))
+(def stripe.mark ((d db) (e stripe.event)) db (db-put d (stripe.seen-key (. stripe.event _id e)) (. stripe.event _type e)))
+
+; ---- tests: bodies as Stripe sends them (API version 2025-10-29.clover)
+(def stripe.kind ((o stripe.out)) (case stripe.out o (ok (b) 1) (declined (c d m) 2) (invalid (s c p m) 3) (conflict (c) 4) (rate-limited () 5)
+  (auth-failed (s) 6) (not-sent (t) 7) (unknown (t s) 8) (nonconforming (s b) 9)))
+(def stripe.e400 () bytes "{\n  \"error\": {\n    \"code\": \"parameter_missing\",\n    \"doc_url\": \"https://stripe.com/docs/error-codes/parameter-missing\",\n    \"message\": \"Missing required param: line_items[0][price].\",\n    \"param\": \"line_items[0][price]\",\n    \"request_log_url\": \"https://dashboard.stripe.com/test/logs/req_1\",\n    \"type\": \"invalid_request_error\"\n  }\n}\n")
+(def stripe.e402 () bytes "{\n  \"error\": {\n    \"charge\": \"ch_1\",\n    \"code\": \"card_declined\",\n    \"decline_code\": \"insufficient_funds\",\n    \"message\": \"Your card has insufficient funds.\",\n    \"type\": \"card_error\"\n  }\n}\n")
+(def stripe.cs () bytes "{\n  \"id\": \"cs_test_a1\",\n  \"object\": \"checkout.session\",\n  \"amount_total\": 20000,\n  \"client_reference_id\": \"gym-42\",\n  \"currency\": \"cad\",\n  \"customer\": \"cus_9\",\n  \"expires_at\": 1700086400,\n  \"metadata\": {\"gym_id\": \"42\"},\n  \"mode\": \"subscription\",\n  \"payment_intent\": {\"id\": \"pi_3\", \"object\": \"payment_intent\", \"latest_charge\": {\"id\": \"ch_7\", \"object\": \"charge\"}},\n  \"payment_status\": \"paid\",\n  \"status\": \"complete\",\n  \"subscription\": \"sub_5\",\n  \"url\": null\n}\n")
+(test stripe-mold-ok (== (stripe.kind (stripe.mold (new stripe.raw 0 200 (stripe.cs) "req_1"))) 1))
+(test stripe-mold-errors (and (and (== (stripe.kind (stripe.mold (new stripe.raw 0 400 (stripe.e400) ""))) 3) (== (stripe.kind (stripe.mold (new stripe.raw 0 402 (stripe.e402) ""))) 2))
+  (and (and (== (stripe.kind (stripe.mold (new stripe.raw 0 429 "{}" ""))) 5) (== (stripe.kind (stripe.mold (new stripe.raw 0 401 "{}" ""))) 6))
+    (and (== (stripe.kind (stripe.mold (new stripe.raw 0 503 "" ""))) 8) (== (stripe.kind (stripe.mold (new stripe.raw 0 200 "<html>" ""))) 9)))))
+(test stripe-declined-fields (case stripe.out (stripe.mold (new stripe.raw 0 402 (stripe.e402) ""))
+  (declined (c d m) (and (bytes.eq c "card_declined") (and (bytes.eq d "insufficient_funds") (bytes.eq m "Your card has insufficient funds."))))
+  (ok (b) 0) (invalid (s c p m) 0) (conflict (c) 0) (rate-limited () 0) (auth-failed (s) 0) (not-sent (t) 0) (unknown (t s) 0) (nonconforming (s b) 0)))
+(test stripe-idempotency-conflict (== (stripe.kind (stripe.mold (new stripe.raw 0 400 "{\"error\":{\"message\":\"Keys for idempotent requests can only be used with the same parameters they were first used with.\",\"type\":\"idempotency_error\"}}" ""))) 4))
+(test stripe-invalid-param (case stripe.out (stripe.mold (new stripe.raw 0 400 (stripe.e400) ""))
+  (invalid (s c p m) (and (bytes.eq c "parameter_missing") (bytes.eq p "line_items[0][price]")))
+  (ok (b) 0) (declined (c d m) 0) (conflict (c) 0) (rate-limited () 0) (auth-failed (s) 0) (not-sent (t) 0) (unknown (t s) 0) (nonconforming (s b) 0)))
+(test stripe-session (let s (stripe.session-of (stripe.cs))
+  (and (and (bytes.eq (. stripe.session id s) "cs_test_a1") (bytes.eq (. stripe.session payment-intent s) "pi_3"))
+    (and (and (bytes.eq (. stripe.session charge s) "ch_7") (bytes.eq (. stripe.session subscription s) "sub_5"))
+      (and (== (. stripe.session amount s) 20000) (and (== (len (. stripe.session url s)) 0) (bytes.eq (stripe.meta-of (stripe.cs) 0 "gym_id") "42")))))))
+(test stripe-form (bytes.eq (stripe.form (stripe.subscription-checkout "price_1" 3 14 "gym 42" "https://a.test/ok?s={CHECKOUT_SESSION_ID}" "https://a.test/no"))
+  "mode=subscription&line_items%5B0%5D%5Bprice%5D=price_1&line_items%5B0%5D%5Bquantity%5D=3&subscription_data%5Btrial_period_days%5D=14&client_reference_id=gym%2042&success_url=https%3A%2F%2Fa.test%2Fok%3Fs%3D%7BCHECKOUT_SESSION_ID%7D&cancel_url=https%3A%2F%2Fa.test%2Fno"))
+(test stripe-form-skips-empty (bytes.eq (stripe.form (stripe.subscription-checkout "p" 1 0 "r" "s" "c")) "mode=subscription&line_items%5B0%5D%5Bprice%5D=p&line_items%5B0%5D%5Bquantity%5D=1&client_reference_id=r&success_url=s&cancel_url=c"))
+(test stripe-req (let q (stripe.checkout-create (stripe.p "mode" "payment") "crux-dues-checkout-7" "acct_1")
+  (and (and (bytes.eq (. stripe.req idempotency-key q) "crux-dues-checkout-7") (bytes.eq (. stripe.req stripe-account q) "acct_1"))
+    (and (bytes.eq (. stripe.req path q) "/v1/checkout/sessions") (bytes.eq (. stripe.req stripe-version q) "2025-10-29.clover")))))
+(test stripe-id-path (bytes.eq (. stripe.req path (stripe.sub-get "sub_1/../x")) "/v1/subscriptions/sub_1%2F..%2Fx"))
+; the signature Stripe's own libraries compute: HMAC-SHA256(secret, "1700000000.{}") with the test key of "stripe-webhook"
+(def stripe.thead () bytes (stripe.sign-header "stripe-webhook" 1700000000 "{\"id\":\"evt_1\",\"type\":\"customer.subscription.updated\",\"account\":\"acct_9\"}"))
+(def stripe.tbody () bytes "{\"id\":\"evt_1\",\"type\":\"customer.subscription.updated\",\"account\":\"acct_9\"}")
+(def stripe.vkind ((v stripe.verified)) bytes (case stripe.verified v (hook (h) (bytes.concat "ok " (stripe.hook-id h))) (refused (w) w)))
+(test stripe-verify-ok (let v (stripe.verify "stripe-webhook" (stripe.thead) (stripe.tbody) 1700000100000)
+  (case stripe.verified v (refused (w) 0) (hook (h) (and (bytes.eq (stripe.hook-id h) "evt_1") (and (bytes.eq (stripe.hook-account h) "acct_9") (bytes.eq (stripe.hook-type h) "customer.subscription.updated")))))))
+(test stripe-verify-rotation (bytes.eq (stripe.vkind (stripe.verify "stripe-webhook" (bytes.concat "t=1700000000,v1=00ff,v0=1," (bytes.slice (stripe.thead) 13 (len (stripe.thead)))) (stripe.tbody) 1700000000000)) "ok evt_1"))
+(test stripe-verify-old (bytes.eq (stripe.vkind (stripe.verify "stripe-webhook" (stripe.thead) (stripe.tbody) 1700000301000)) "bad signature"))
+(test stripe-verify-body-changed (bytes.eq (stripe.vkind (stripe.verify "stripe-webhook" (stripe.thead) (bytes.concat (stripe.tbody) " ") 1700000000000)) "bad signature"))
+(test stripe-verify-other-key (bytes.eq (stripe.vkind (stripe.verify "stripe-connect-webhook" (stripe.thead) (stripe.tbody) 1700000000000)) "bad signature"))
+(test stripe-verify-no-t (bytes.eq (stripe.vkind (stripe.verify "stripe-webhook" "v1=00" (stripe.tbody) 1700000000000)) "no timestamp"))
+(test stripe-verify-each-digit (== 0 (for i 0 64 bad 0 (let h (stripe.thead) (let p (+ 16 i)
+  (bor bad (case stripe.verified (stripe.verify "stripe-webhook" (bytes (len h) k (if (== k p) (if (== (bget h k 0) 48) 49 48) (bget h k 0))) (stripe.tbody) 1700000000000) (hook (x) 1) (refused (w) 0))))))))
+(def stripe.ev () bytes "{\n  \"id\": \"evt_1\",\n  \"object\": \"event\",\n  \"account\": \"acct_9\",\n  \"api_version\": \"2025-10-29.clover\",\n  \"created\": 1700000000,\n  \"data\": {\n    \"object\": {\n      \"id\": \"sub_5\",\n      \"object\": \"subscription\",\n      \"cancel_at_period_end\": false,\n      \"customer\": \"cus_9\",\n      \"items\": {\"object\": \"list\", \"data\": [{\"id\": \"si_1\", \"object\": \"subscription_item\", \"current_period_end\": 1731536000, \"price\": {\"id\": \"price_pro\", \"object\": \"price\"}, \"quantity\": 2}]},\n      \"status\": \"active\",\n      \"trial_end\": null\n    },\n    \"previous_attributes\": {\"status\": \"trialing\"}\n  },\n  \"livemode\": false,\n  \"type\": \"customer.subscription.updated\"\n}\n")
+(test stripe-event (case stripe.event-out (stripe.event-mold (new stripe.raw 0 200 (stripe.ev) ""))
+  (got (e) (let s (stripe.event-sub e) (and (and (bytes.eq (stripe.event-type e) "customer.subscription.updated") (bytes.eq (stripe.event-account e) "acct_9"))
+    (and (and (bytes.eq (. stripe.sub id s) "sub_5") (bytes.eq (. stripe.sub status s) "active")) (and (bytes.eq (. stripe.sub price s) "price_pro") (and (== (. stripe.sub quantity s) 2) (== (. stripe.sub period-end s) 1731536000)))))))
+  (gone () 0) (failed (o) 0) (nonconforming (s b) 0)))
+(test stripe-event-404-gone (case stripe.event-out (stripe.event-mold (new stripe.raw 0 404 "{\"error\":{\"code\":\"resource_missing\",\"type\":\"invalid_request_error\",\"message\":\"No such event: 'evt_x'\"}}" ""))
+  (gone () 1) (got (e) 0) (failed (o) 0) (nonconforming (s b) 0)))
+(test stripe-event-not-event (case stripe.event-out (stripe.event-mold (new stripe.raw 0 200 (stripe.cs) "")) (nonconforming (s b) 1) (gone () 0) (got (e) 0) (failed (o) 0)))
+(test stripe-account (let a (stripe.account-of "{\"id\":\"acct_1\",\"object\":\"account\",\"charges_enabled\":true,\"payouts_enabled\":false,\"details_submitted\":true,\"country\":\"CA\",\"default_currency\":\"cad\",\"requirements\":{\"currently_due\":[\"external_account\",\"tos_acceptance.date\"],\"disabled_reason\":\"requirements.past_due\"}}")
+  (and (and (. stripe.account charges a) (not (. stripe.account payouts a))) (and (== (. stripe.account due a) 2) (bytes.eq (. stripe.account disabled a) "requirements.past_due")))))
+(test stripe-disputes (== (stripe.lost-disputes "{\"object\":\"list\",\"data\":[{\"id\":\"dp_1\",\"amount\":500,\"status\":\"lost\"},{\"id\":\"dp_2\",\"amount\":700,\"status\":\"won\"},{\"id\":\"dp_3\",\"amount\":100,\"status\":\"lost\"}],\"has_more\":false}") 600))
+
+; ---- proofs
+; a write that may have happened is retried as the same write: the same idempotency key, body and account
+(prove stripe-again-same-key ((q stripe.req) i)
+  (let a (stripe.again q) (and (and (== (bget (. stripe.req idempotency-key a) i 0) (bget (. stripe.req idempotency-key q) i 0)) (== (len (. stripe.req idempotency-key a)) (len (. stripe.req idempotency-key q))))
+    (and (== (bget (. stripe.req body a) i 0) (bget (. stripe.req body q) i 0)) (== (bget (. stripe.req stripe-account a) i 0) (bget (. stripe.req stripe-account q) i 0))))))
+; what the claims below need of the response's reading: only a 2xx is ok, and a 5xx is unknown
+(summary stripe-answered-shape stripe.answered (s (b bytes)) o
+  (and (or (!= (stripe.kind o) 1) (and (>= s 200) (<= s 299))) (or (or (< s 500) (> s 599)) (== (stripe.kind o) 8))))
+; whatever Stripe answers: a timeout or a 5xx is never taken as done or as a final refusal, and a decline is never retried
+(prove stripe-timeout-unknown (t (b bytes)) (or (< t 2) (or (> t 3) (== (stripe.kind (stripe.mold (new stripe.raw t 0 b ""))) 8))))
+(prove stripe-5xx-unknown (s (b bytes)) (or (< s 500) (or (> s 599) (== (stripe.kind (stripe.mold (new stripe.raw 0 s b ""))) 8))))
+(prove stripe-unsent-retry (t s (b bytes)) (or (and (!= t 1) (!= t 4)) (== (stripe.next (stripe.mold (new stripe.raw t s b ""))) 1)))
+(prove stripe-declined-final ((o stripe.out)) (or (!= (stripe.kind o) 2) (== (stripe.next o) 2)))
+(prove stripe-done-only-2xx (t s (b bytes)) (or (!= (stripe.next (stripe.mold (new stripe.raw t s b ""))) 0) (and (== t 0) (and (>= s 200) (<= s 299)))))
+; the header's parsers and the hex of the tag are opaque here: the claims are about the decision built on them
+(summary stripe-sig-t-opaque stripe.sig-t ((h bytes)) v 1)
+(summary stripe-sig-has-opaque stripe.sig-has ((h bytes) (want bytes)) v 1)
+; a signature is accepted only with a timestamp within the tolerance of now, and a v1 that equals the HMAC
+(prove stripe-sig-needs-fresh-t ((h bytes) (tag bytes) now) (or (not (stripe.sig-ok h tag now))
+  (let t (stripe.sig-t h) (and (>= t 0) (and (<= (- (/ now 1000) t) 300) (<= (- t (/ now 1000)) 300))))))
+(prove stripe-sig-needs-tag ((h bytes) (tag bytes) now) (or (not (stripe.sig-ok h tag now)) (stripe.sig-has h (bytes.hex tag))))
+(prove wrong-stripe-fresh-a-minute (t now) (or (not (stripe.fresh t now)) (<= (- (/ now 1000) t) 60)))
+; marking is what seen reads
+(prove stripe-mark-seen ((d db) (e stripe.event)) (stripe.seen (stripe.mark d e) e))

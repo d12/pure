@@ -1,0 +1,229 @@
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/json.pure lib/jobs.pure lib/stripe.pure lib/postmark.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/email.pure
+; Gym plans paid through Stripe, with a translated HTML mail over Postmark when a plan starts (docs/payments.md, docs/mail.md):
+; the shape of Crux's gym billing.  Every Stripe and Postmark call is a job's contract call from the --tick entry, so a
+; crash between the commit and the call shows up as an interrupted job.  A Stripe write is retried with its idempotency
+; key (made from the job id, so a retry is the same write); a mail is sent at most once.
+;   STRIPE_SECRET_KEY=sk_... POSTMARK_API_TOKEN=... pure serve $(head -1 examples/billing.pure | cut -d' ' -f3-) examples/billing.pure main \
+;     --frame http.framer --trap http.trap --db DIR --tick work --config examples/billing.conf \
+;     --endpoint stripe=https://api.stripe.com --sign stripe=bearer:STRIPE_SECRET_KEY --key stripe-webhook=WHSEC_FILE \
+;     --endpoint postmark=https://api.postmarkapp.com --sign postmark=header:X-Postmark-Server-Token:POSTMARK_API_TOKEN --key unsubscribe=KEYFILE
+; tests/billing.sh runs it against local stand-ins for both (tests/billing-fakes.py).
+;   POST /gyms               body: name \n email \n locale.  201 "ID"
+;   POST /gyms/ID/checkout   queues a Checkout Session for the plan.  202
+;   GET  /gyms/ID            "plan STATUS\ncheckout URL\n"
+;   POST /stripe/webhook     Stripe's events: verified, deduplicated, fetched again from Stripe and applied once
+;   POST /postmark/webhook   bounces, complaints, unsubscribes (basic auth with the configured password)
+;   GET  /unsubscribe?e=&t=  one-click unsubscribe from the broadcast stream
+; Keys: n# last gym id; g/ID name \n email \n locale; gs/ID status \n subscription \n customer \n price \n period end;
+; gc/ID checkout url; sub/SUB gym id; ~sp/EVT an event waiting for its fetch; ~se/EVT an applied event (lib/stripe.pure).
+
+(rec config (base-url bytes) (price bytes) (trial-days int) (from bytes) (postmark-password bytes) (address bytes))
+(def be ((n int)) bytes (jobs.be64 n))
+(def gk ((p bytes) id) bytes (bytes.concat p (be id)))
+(def line ((s bytes) k) bytes (bytes.split-nth s 10 k))
+(def gym-ref (id) bytes (bytes.concat "gym-" (bytes.format-int id)))
+(def ref-gym ((r bytes)) (if (bytes.starts-with r "gym-") (let n (bytes.slice r 4 (len r)) (if (bytes.is-int n) (bytes.parse-int n) 0)) 0))
+
+; ---- jobs
+(sum job (checkout (gym int)) (event (id bytes) (account bytes)))
+(codec job)
+(def enqueue ((d db) now (v job)) db (jobs.enqueue d now (job.kind v) (job.args v)))
+
+; ---- the plan-started mail, in the gym's language
+(sum mt (subject (gym bytes)) (hello) (intro) (manage) (sign-off) (reason))
+(def mt.en ((m mt)) bytes (case mt m (subject (g) "Welcome to Crux Pro, %1") (hello () "Hello,") (intro () "Your plan for <strong>%1</strong> is active. Your first charge is on %2.")
+  (manage () "You can change or cancel it any time from <a href=\"%1\">your billing page</a>.") (sign-off () "Happy climbing,")
+  (reason () "You get this because you manage a gym on Crux.")))
+(def mt.fr ((m mt)) bytes (case mt m (subject (g) "Bienvenue sur Crux Pro, %1") (hello () "Bonjour,") (intro () "Votre forfait pour <strong>%1</strong> est actif. Le premier prélèvement aura lieu le %2.")
+  (manage () "Vous pouvez le modifier ou l'annuler à tout moment depuis <a href=\"%1\">votre page de facturation</a>.") (sign-off () "Bonne grimpe,")
+  (reason () "Vous recevez ce message parce que vous gérez une salle sur Crux.")))
+(def tr (loc (m mt)) bytes (if (== loc (i18n.fr)) (mt.fr m) (mt.en m)))
+(def started-mail ((c config) (to bytes) (gym bytes) loc first-charge-ms) postmark.msg
+  (let subject (i18n.fill (tr loc (make mt subject gym)) (arr 1 i gym))
+    (email.msg (new email.head (. config from c) to subject "outbound" "plan_started" "")
+      (email.layout subject
+        (html.cat5 (email.t (tr loc (make mt hello))) (email.gap) (email.rich (tr loc (make mt intro)) (arr 2 i (if (== i 0) gym (i18n.ld loc (tz.zone "America/Toronto") first-charge-ms 2))))
+          (email.gap) (html.cat3 (email.rich1 (tr loc (make mt manage)) (bytes.concat (. config base-url c) "/billing")) (email.gap) (email.t (tr loc (make mt sign-off)))))
+        (email.footer (tr loc (make mt reason)) "" "" (arr (bytes.split-count (. config address c) 124) i (bytes.split-nth (. config address c) 124 i)))))))
+
+; ---- HTTP
+(def created ((d db) (v bytes)) http.tx
+  (let id (+ 1 (jobs.at64 (db-get d "n#" (be 0)) 0)) (new http.tx (db-put (db-put d "n#" (be id)) (gk "g/" id) v) (http.text 201 (bytes.concat (bytes.format-int id) "\n")))))
+(def seg ((p bytes) k) bytes (bytes.split-nth p 47 k)) ; /gyms/ID/checkout: 1 "gyms", 2 ID, 3 "checkout"
+(def path-id ((p bytes)) (let s (seg p 2) (if (bytes.is-int s) (bytes.parse-int s) 0)))
+(def show ((d db) id) bytes
+  (let s (db-get d (gk "gs/" id) "") (bytes.concat (bytes.cat3 "plan " (if (== (len s) 0) "none" (line s 0)) "\ncheckout ") (bytes.concat (db-get d (gk "gc/" id) "") "\n"))))
+(def handled-type ((t bytes)) (or (bytes.eq t "checkout.session.completed") (bytes.starts-with t "customer.subscription.")))
+(def pending-key ((id bytes)) bytes (bytes.concat "~sp/" id))
+; a verified webhook: if Stripe sent a type we use and the event is new, remember it and fetch it again in a job
+(def on-hook ((d db) (h stripe.hook) now) http.tx
+  (let id (stripe.hook-id h)
+    (if (or (not (handled-type (stripe.hook-type h))) (or (stripe.hook-seen d h) (db-has d (pending-key id)))) (new http.tx d (http.text 200 "ok\n"))
+      (new http.tx (enqueue (db-put d (pending-key id) "") now (make job event id (stripe.hook-account h))) (http.text 200 "queued\n")))))
+; the webhook, given the HMAC the runtime computed for it (webhook-tx computes it; the claims below hold for every tag)
+(def webhook-tx ((d db) (r http.request) (tag bytes)) http.tx
+  (case stripe.verified (stripe.check (http.header r "stripe-signature") (. http.request body r) tag (. http.request now r))
+    (refused (w) (new http.tx d (http.text 400 (bytes.concat w "\n"))))
+    (hook (h) (on-hook d h (. http.request now r)))))
+(def hook-tag ((r http.request)) bytes (mac "stripe-webhook" (stripe.signed (http.header r "stripe-signature") (. http.request body r))))
+(def postmark-tx ((d db) (r http.request) (c config)) http.tx
+  (if (not (postmark.webhook-ok (http.header r "authorization") (. config postmark-password c))) (new http.tx d (http.text 401 "no\n"))
+    (if (not (json.valid (. http.request body r))) (new http.tx d (http.text 400 "not JSON\n"))
+      (new http.tx (email.on-event d (postmark.event-of (. http.request body r))) (http.text 200 "ok\n")))))
+(def unsubscribe-tx ((d db) (r http.request)) http.tx
+  (let e (http.query r "e") (if (not (email.unsubscribe-ok e (http.query r "t"))) (new http.tx d (http.text 400 "This link is not valid.\n"))
+    (new http.tx (db-put d (email.sup-key "broadcast" e) "unsubscribed") (http.text 200 "You are unsubscribed.\n")))))
+(rec acc (k bytes) (out bytes))
+(def notes ((d db)) bytes ; GET /jobs: queued and dead jobs, then the reason each failed job gave (at most 100)
+  (bytes.concat (bytes.cat3 "queued " (bytes.format-int (jobs.queued d)) (bytes.cat3 "\ndead " (bytes.format-int (jobs.dead d)) "\n"))
+    (. acc out (for i 0 100 st (new acc "r/" "") (let k (db-next d (. acc k st) "") (if (not (bytes.starts-with k "r/")) st
+      (new acc k (bytes.concat (. acc out st) (bytes.concat (db-get d k "") "\n")))))))))
+(def handle ((d db) (r http.request) (c config)) http.tx
+  (let m (. http.request method r) (let p (. http.request path r) (let id (path-id p)
+    (if (bytes.eq m "POST")
+      (if (bytes.eq p "/gyms") (if (< (bytes.count-byte (. http.request body r) 10) 1) (new http.tx d (http.text 400 "name \\n email \\n locale\n")) (created d (. http.request body r)))
+      (if (bytes.eq p "/stripe/webhook") (webhook-tx d r (hook-tag r))
+      (if (bytes.eq p "/postmark/webhook") (postmark-tx d r c)
+      (if (and (bytes.eq (seg p 3) "checkout") (db-has d (gk "g/" id))) (new http.tx (enqueue d (. http.request now r) (make job checkout id)) (http.text 202 "queued\n"))
+        (new http.tx d (http.text 404 "no route\n"))))))
+      (if (and (bytes.eq (seg p 1) "gyms") (db-has d (gk "g/" id))) (new http.tx d (http.text 200 (show d id)))
+        (if (bytes.eq p "/unsubscribe") (unsubscribe-tx d r) (if (bytes.eq p "/jobs") (new http.tx d (http.text 200 (notes d))) (new http.tx d (http.text 404 "no route\n"))))))))))
+(def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
+
+; ---- applying an event, once.  Its subscription state comes from Stripe's copy of the event, fetched by id.
+(sum applied (done (db db)) (later)) ; later: what it is about is not known yet (a subscription before its checkout): not marked, retried
+(def sub-state ((s stripe.sub)) bytes
+  (bytes.join (arr 9 i (if (== (% i 2) 1) "\n" (let k (/ i 2) (if (== k 0) (. stripe.sub status s) (if (== k 1) (. stripe.sub id s)
+    (if (== k 2) (. stripe.sub customer s) (if (== k 3) (. stripe.sub price s) (bytes.format-int (. stripe.sub period-end s)))))))))))
+(def apply ((d db) (e stripe.event) now (c config)) applied
+  (let t (stripe.event-type e)
+    (if (bytes.eq t "checkout.session.completed")
+      (let s (stripe.session-of (bytes.slice (stripe.event-body e) (stripe.object e) (json.end (stripe.event-body e) (stripe.object e))))
+        (let g (ref-gym (. stripe.session ref s)) (if (or (== g 0) (not (db-has d (gk "g/" g)))) (make applied done d) ; not ours: nothing to do
+          (make applied done (db-put d (bytes.concat "sub/" (. stripe.session subscription s)) (be g))))))
+    (if (bytes.starts-with t "customer.subscription.")
+      (let s (stripe.event-sub e) (let gb (db-get d (bytes.concat "sub/" (. stripe.sub id s)) "")
+        (if (== (len gb) 0) (make applied later)
+          (let g (jobs.at64 gb 0) (let was (line (db-get d (gk "gs/" g) "") 0) (let d2 (db-put d (gk "gs/" g) (sub-state s))
+            (if (and (bytes.eq t "customer.subscription.created") (== (len was) 0))
+              (let gy (db-get d (gk "g/" g) "") (make applied done (email.deliver-later d2 now
+                (started-mail c (line gy 1) (line gy 0) (i18n.code (line gy 2)) (* 1000 (if (> (. stripe.sub trial-end s) 0) (. stripe.sub trial-end s) (. stripe.sub period-end s)))))))
+              (make applied done d2))))))))
+      (make applied done d)))))
+(def process ((d db) (e stripe.event) now (c config)) applied
+  (if (stripe.seen d e) (make applied done d)
+    (case applied (apply d e now c) (later () (make applied later))
+      (done (d2) (make applied done (stripe.mark (db-del d2 (pending-key (stripe.event-id e))) e))))))
+
+; ---- the worker
+(rec tick.in (now int))
+(sum work-ev (tick (x tick.in)) (stripe.write (st jobs.job) (o stripe.out) (x tick.in)) (stripe.events (st jobs.job) (o stripe.event-out) (x tick.in))
+  (postmark.send (st jobs.job) (o postmark.send-out) (x tick.in)))
+(sum work-next (done) (stripe.write (st jobs.job) (call stripe.req)) (stripe.events (st jobs.job) (call stripe.req)) (postmark.send (st jobs.job) (call postmark.req)))
+(rec work-out (db db) (wait int) (next work-next))
+(def finished ((d db)) work-out (new work-out d 0 (make work-next done)))
+(def note ((d db) (j jobs.job) (s bytes)) db (db-put d (bytes.concat "r/" (be (. jobs.job id j))) s))
+(def lease () 120000)
+(def checkout-req ((c config) (j jobs.job) gym) stripe.req
+  (stripe.checkout-create (stripe.p+ (stripe.subscription-checkout (. config price c) 1 (. config trial-days c) (gym-ref gym)
+      (bytes.concat (. config base-url c) "/billing?done={CHECKOUT_SESSION_ID}") (bytes.concat (. config base-url c) "/billing"))
+      (stripe.meta "gym_id" (bytes.format-int gym)))
+    (stripe.key "billing-checkout" (. jobs.job id j)) ""))
+(def perform ((d db) (j jobs.job) (c config)) work-out
+  (if (email.owns j) (case email.go (email.start d j) (skip (d2) (finished d2)) (send (q d2) (new work-out d2 0 (make work-next postmark.send j q))))
+    (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j))
+      (unknown () (finished (jobs.fail d j)))
+      (ok (v) (case job v
+        (checkout (g) (new work-out d 0 (make work-next stripe.write j (checkout-req c j g)))) ; interrupted or not: the same key
+        (event (id acct) (new work-out d 0 (make work-next stripe.events j (stripe.event-get id acct)))))))))
+(def job-gym ((j jobs.job)) (case job.decoded (job.dec (. jobs.job kind j) (. jobs.job args j)) (unknown () 0) (ok (v) (case job v (checkout (g) g) (event (i a) 0)))))
+(def after-write ((d db) (j jobs.job) (o stripe.out) now) db
+  (let n (stripe.next o)
+    (if (== n 0) (jobs.done (db-put d (gk "gc/" (job-gym j)) (. stripe.session url (stripe.session-of (stripe.body o)))) j)
+      (if (== n 1) (jobs.retry d j now 8) (note (jobs.fail d j) j (stripe.message o))))))
+(def after-event ((d db) (j jobs.job) (o stripe.event-out) now (c config)) db
+  (case stripe.event-out o
+    (got (e) (case applied (process d e now c) (done (d2) (jobs.done d2 j)) (later () (jobs.retry d j now 8))))
+    (gone () (jobs.done d j)) ; Stripe has no such event: the webhook was not Stripe's
+    (failed (x) (if (== (stripe.next x) 1) (jobs.retry d j now 8) (note (jobs.fail d j) j (stripe.message x))))
+    (nonconforming (s b) (note (jobs.fail d j) j "nonconforming"))))
+(def work ((d db) (ev work-ev) (c config)) work-out
+  (case work-ev ev
+    (tick (x) (case jobs.picked (jobs.pick d (. tick.in now x) (lease)) (idle (w di) (new work-out d w (make work-next done))) (run (j d1) (perform d1 j c))))
+    (stripe.write (j o x) (finished (after-write d j o (. tick.in now x))))
+    (stripe.events (j o x) (finished (after-event d j o (. tick.in now x) c)))
+    (postmark.send (j o x) (finished (email.after d j o (. tick.in now x))))))
+
+; ---- tests: requests, Stripe's and Postmark's answers as values
+(def cfg () config (new config "https://crux.example" "price_pro" 14 "Crux <hello@crux.example>" "a-long-webhook-password" "Crux Climbing|Toronto, Canada"))
+(def rq ((m bytes) (p bytes) (h bytes) (b bytes) now) http.request (new http.request m p "" h b now (bytes 32 i i) ""))
+(def at ((d db) (m bytes) (p bytes) (b bytes)) db (. http.tx db (handle d (rq m p "" b 1000) (cfg))))
+(def world () db (at (db-empty) "POST" "/gyms" "Boulderhaus\nada@example.com\nfr"))
+(def tk (now) work-ev (make work-ev tick (new tick.in now)))
+(def nx ((o work-out)) work-next (. work-out next o))
+(def wdb ((o work-out)) db (. work-out db o))
+(test billing-checkout-call (case work-next (nx (work (at (world) "POST" "/gyms/1/checkout" "") (tk 2000) (cfg)))
+  (stripe.write (j q) (and (and (bytes.eq (. stripe.req idempotency-key q) "billing-checkout-1") (bytes.eq (. stripe.req path q) "/v1/checkout/sessions"))
+    (and (bytes.contains (. stripe.req body q) "client_reference_id=gym-1") (bytes.contains (. stripe.req body q) "metadata%5Bgym_id%5D=1"))))
+  (done () 0) (stripe.events (j q) 0) (postmark.send (j q) 0)))
+(def co-job () jobs.job (case work-next (nx (work (at (world) "POST" "/gyms/1/checkout" "") (tk 2000) (cfg))) (stripe.write (j q) j) (done () (jobs.ran (jobs.pick (db-empty) 0 1))) (stripe.events (j q) j) (postmark.send (j q) j)))
+(def co-db () db (wdb (work (at (world) "POST" "/gyms/1/checkout" "") (tk 2000) (cfg))))
+(test billing-checkout-stored (let d (wdb (work (co-db) (make work-ev stripe.write (co-job) (stripe.mold (new stripe.raw 0 200 "{\"id\":\"cs_1\",\"object\":\"checkout.session\",\"url\":\"https://checkout.stripe.com/c/pay/cs_1\"}" "")) (new tick.in 3000)) (cfg)))
+  (and (bytes.eq (show d 1) "plan none\ncheckout https://checkout.stripe.com/c/pay/cs_1\n") (== (jobs.queued d) 0))))
+(test billing-checkout-timeout-same-key (let d (wdb (work (co-db) (make work-ev stripe.write (co-job) (stripe.mold (new stripe.raw 2 0 "" "")) (new tick.in 3000)) (cfg)))
+  (case work-next (nx (work d (tk 1000000) (cfg))) (stripe.write (j q) (bytes.eq (. stripe.req idempotency-key q) "billing-checkout-1")) (done () 0) (stripe.events (j q) 0) (postmark.send (j q) 0))))
+; webhooks: signed with the test key of "stripe-webhook", as tests/billing.sh signs them with the real secret
+(def evb ((id bytes) (type bytes)) bytes (bytes.cat3 "{\"id\":\"" id (bytes.cat3 "\",\"object\":\"event\",\"type\":\"" type "\"}")))
+(def hook ((d db) (body bytes) (sig bytes) now) http.tx (handle d (rq "POST" "/stripe/webhook" (bytes.cat3 "stripe-signature: " sig "\r\n") body now) (cfg)))
+(def signed ((body bytes) t) bytes (stripe.sign-header "stripe-webhook" t body))
+(test billing-hook-queues (let tx (hook (world) (evb "evt_1" "customer.subscription.created") (signed (evb "evt_1" "customer.subscription.created") 1700000000) 1700000001000)
+  (and (== (. http.response status (. http.tx res tx)) 200) (and (== (jobs.queued (. http.tx db tx)) 1) (db-has (. http.tx db tx) (pending-key "evt_1"))))))
+(test billing-hook-forged (let tx (hook (world) (evb "evt_1" "customer.subscription.created") (signed (evb "evt_2" "customer.subscription.created") 1700000000) 1700000001000)
+  (and (== (. http.response status (. http.tx res tx)) 400) (== (jobs.queued (. http.tx db tx)) 0))))
+(test billing-hook-replayed-late (== (. http.response status (. http.tx res (hook (world) (evb "evt_1" "customer.subscription.created") (signed (evb "evt_1" "customer.subscription.created") 1700000000) 1700000400000))) 400))
+(test billing-hook-twice-one-job (let b (evb "evt_1" "customer.subscription.created") (let d (. http.tx db (hook (world) b (signed b 1700000000) 1700000001000))
+  (== (jobs.queued (. http.tx db (hook d b (signed b 1700000002) 1700000003000))) 1))))
+(test billing-hook-other-type (== (jobs.queued (. http.tx db (hook (world) (evb "evt_9" "invoice.paid") (signed (evb "evt_9" "invoice.paid") 1700000000) 1700000000000))) 0))
+; events as Stripe's API returns them
+(def ev-cs () bytes "{\"id\":\"evt_cs\",\"object\":\"event\",\"created\":1700000000,\"livemode\":false,\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_1\",\"object\":\"checkout.session\",\"client_reference_id\":\"gym-1\",\"customer\":\"cus_1\",\"mode\":\"subscription\",\"status\":\"complete\",\"subscription\":\"sub_1\",\"metadata\":{\"gym_id\":\"1\"}}}}")
+(def ev-sub ((id bytes) (type bytes) (status bytes)) bytes (bytes.concat (bytes.cat3 "{\"id\":\"" id "\",\"object\":\"event\",\"created\":1700000001,\"livemode\":false,\"type\":\"")
+  (bytes.cat3 type "\",\"data\":{\"object\":{\"id\":\"sub_1\",\"object\":\"subscription\",\"customer\":\"cus_1\",\"status\":\"" (bytes.concat status "\",\"trial_end\":1701209600,\"cancel_at_period_end\":false,\"items\":{\"object\":\"list\",\"data\":[{\"id\":\"si_1\",\"price\":{\"id\":\"price_pro\"},\"quantity\":1,\"current_period_end\":1701209600}]}}}}"))))
+(def got ((b bytes)) stripe.event-out (stripe.event-mold (new stripe.raw 0 200 b "")))
+(def ev-job ((d db)) jobs.job (jobs.ran (jobs.pick d 5000 (lease))))
+(def feed ((d db) (b bytes)) db ; an event fetched for the next queued job
+  (let p (jobs.pick d 5000 (lease)) (after-event (jobs.after p) (jobs.ran p) (got b) 6000 (cfg))))
+(def queued-ev ((d db) (id bytes)) db (enqueue d 0 (make job event id "")))
+(def subscribed () db (feed (feed (queued-ev (queued-ev (world) "evt_cs") "evt_s1") (ev-cs)) (ev-sub "evt_s1" "customer.subscription.created" "trialing")))
+(test billing-subscribed (let d (subscribed) (and (bytes.eq (show d 1) "plan trialing\ncheckout \n") (and (== (jobs.queued d) 1) (db-has d (stripe.seen-key "evt_s1"))))))
+(test billing-mail-french (let p (jobs.pick (subscribed) 9000 (email.lease)) (case email.go (email.start (jobs.after p) (jobs.ran p))
+  (send (q d) (let b (. postmark.req body q) (and (bytes.eq (json.get-str b "Subject") "Bienvenue sur Crux Pro, Boulderhaus")
+    (and (bytes.contains (json.get-str b "HtmlBody") "<strong>Boulderhaus</strong>") (and (bytes.contains (json.get-str b "TextBody") "votre page de facturation (https://crux.example/billing)") (bytes.contains (json.get-str b "TextBody") "Bonjour,\n\nVotre forfait pour Boulderhaus est actif. Le premier prélèvement aura lieu le 28 novembre 2023."))))))
+  (skip (d) 0))))
+(test billing-sub-before-checkout-later (let d (feed (queued-ev (world) "evt_s1") (ev-sub "evt_s1" "customer.subscription.created" "active"))
+  (and (bytes.eq (show d 1) "plan none\ncheckout \n") (and (== (jobs.queued d) 1) (not (db-has d (stripe.seen-key "evt_s1")))))))
+(test billing-event-replayed-once (let d (feed (queued-ev (subscribed) "evt_s1") (ev-sub "evt_s1" "customer.subscription.created" "trialing"))
+  (== (jobs.queued d) 1))) ; still the one mail: the replay was a no-op
+(test billing-cancel (bytes.eq (show (feed (queued-ev (subscribed) "evt_s2") (ev-sub "evt_s2" "customer.subscription.deleted" "canceled")) 1) "plan canceled\ncheckout \n"))
+(test billing-jobs-listing (bytes.eq (. http.response body (. http.tx res (handle (note (world) (new jobs.job 7 0 0 1 0 "") "Stripe could not be reached") (rq "GET" "/jobs" "" "" 0) (cfg))))
+  "queued 0\ndead 0\nStripe could not be reached\n"))
+(test billing-unsubscribe (let u (email.unsubscribe-url "/unsubscribe" "ada@example.com")
+  (let d (. http.tx db (handle (world) (new http.request "GET" "/unsubscribe" (bytes.slice u 13 (len u)) "" "" 0 "" "") (cfg))) (email.suppressed d "broadcast" "ada@example.com"))))
+(test billing-postmark-auth (and (== (. http.response status (. http.tx res (handle (world) (rq "POST" "/postmark/webhook" "authorization: Basic eDphLWxvbmctd2ViaG9vay1wYXNzd29yZA==\r\n" "{\"RecordType\":\"Open\"}" 0) (cfg)))) 200)
+  (== (. http.response status (. http.tx res (handle (world) (rq "POST" "/postmark/webhook" "authorization: Basic eDp3cm9uZw==\r\n" "{\"RecordType\":\"Open\"}" 0) (cfg)))) 401)))
+
+; ---- claims, for every database, request, tag, event and time
+(summary billing-check-opaque stripe.check ((h bytes) (b bytes) (tag bytes) now) v 1)
+(def refused ((r http.request) (tag bytes)) (case stripe.verified (stripe.check (http.header r "stripe-signature") (. http.request body r) tag (. http.request now r)) (refused (w) 1) (hook (h) 0)))
+; a webhook whose signature does not verify changes nothing: no job, no marker, no state
+(prove billing-unverified-changes-nothing ((d db) (r http.request) (tag bytes) (k bytes))
+  (or (not (refused r tag)) (== (db-has (. http.tx db (webhook-tx d r tag)) k) (db-has d k))))
+; an event already applied is applied again as nothing at all
+(prove billing-event-at-most-once ((d db) (e stripe.event) now (c config) (k bytes))
+  (or (not (stripe.seen d e)) (case applied (process d e now c) (later () 0) (done (d2) (== (db-has d2 k) (db-has d k))))))
+; applying marks it, so the next delivery of the same event is that nothing
+(prove billing-applied-is-marked ((d db) (e stripe.event) now (c config)) (case applied (process d e now c) (later () 1) (done (d2) (stripe.seen d2 e))))
+; plan state (gs/...) changes only when an event fetched from Stripe is applied: never in a webhook request
+(prove billing-hook-never-writes-state ((d db) (r http.request) (tag bytes) id)
+  (== (db-has (. http.tx db (webhook-tx d r tag)) (gk "gs/" id)) (db-has d (gk "gs/" id))))
+; refuted: a checkout's reference names a gym only for a positive id (0 and negatives name none)
+(prove wrong-billing-every-ref-names-a-gym (n) (> (ref-gym (gym-ref n)) 0))

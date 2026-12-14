@@ -1,0 +1,74 @@
+; load: lib/bytes.pure lib/binary.pure
+; Pure standard library: image headers without decoding pixels.  image.info reads the kind (JPEG, PNG, GIF, WebP),
+; the size and the EXIF orientation; image.strip removes metadata a user did not mean to publish (EXIF with its GPS
+; position, XMP, IPTC, comments, text chunks) and keeps what changes how the pixels look: JPEG's JFIF, ICC profile and
+; Adobe segments, PNG's colour chunks, and the orientation (rewritten as a one-entry EXIF, so a photo taken sideways
+; still shows upright).  Every read is bounds-checked (bget past the end is 0), so a truncated or hostile file gives
+; kind 0 or a shorter output, never a trap.
+(rec image.info (kind int) (width int) (height int) (orientation int)) ; kind 0 unknown, 1 JPEG, 2 PNG, 3 GIF, 4 WebP; orientation 1-8
+(def image.kind ((s bytes)) (if (and (== (bin.be s 0 2) 65496) (== (bget s 2 0) 255)) 1 (if (bytes.starts-with s "\x89PNG\r\n\x1a\n") 2
+  (if (or (bytes.starts-with s "GIF87a") (bytes.starts-with s "GIF89a")) 3 (if (and (bytes.starts-with s "RIFF") (bytes.eq (bytes.slice s 8 12) "WEBP")) 4 0)))))
+(def image.u ((s bytes) off n le) (if le (bin.le s off n) (bin.be s off n)))
+; JPEG: segments from offset 2 up to the start of scan; a segment is FF m (after any FF fill bytes), then, except for
+; the standalone markers, a 2-byte length that counts itself
+(def image.j-fill ((s bytes) p) (while k 0 64 q p (and (== (bget s q 0) 255) (== (bget s (+ q 1) 0) 255)) (+ q 1)))
+(def image.j-marker ((s bytes) p) (let q (image.j-fill s p) (if (== (bget s q 0) 255) (bget s (+ q 1) 0) -1)))
+(def image.j-next ((s bytes) p) (let q (image.j-fill s p) (let m (bget s (+ q 1) 0)
+  (if (or (and (>= m 208) (<= m 215)) (== m 1)) (+ q 2) (+ (+ q 2) (max 2 (bin.be s (+ q 2) 2)))))))
+(def image.j-end ((s bytes) p) (let m (image.j-marker s p) (or (< m 0) (or (== m 218) (or (== m 217) (>= p (len s)))))))
+(def image.offsets ((s bytes) kind start cap) (arr int) ; segment or chunk offsets, one walk (the loop owns its array)
+  (for i 0 cap a (arr cap j 0) (set a i (if (== i 0) start (let p (get a (- i 1) 0) (min (len s) (if (== kind 1) (image.j-next s p) (if (== kind 2) (image.p-next s p) (image.w-next s p)))))))))
+(def image.j-segs ((s bytes)) (arr int) ; offsets of the segments before the scan (at most 1024), then where the scan starts
+  (let o (image.offsets s 1 2 (min 1024 (+ 2 (/ (len s) 2)))) (let n (while i 0 (- (len o) 1) c 0 (== c i) (if (image.j-end s (get o i 0)) c (+ c 1)))
+    (arr (+ n 1) i (get o i 0)))))
+(def image.j-sof (m) (and (and (>= m 192) (<= m 207)) (and (!= m 196) (and (!= m 200) (!= m 204)))))
+(def image.exif-orient ((s bytes) p) ; the orientation in an APP1 Exif segment at p (IFD0 tag 0x0112), or 0
+  (if (not (bytes.eq (bytes.slice s (+ p 4) (+ p 10)) "Exif\x00\x00")) 0 (let t (+ p 10) (let le (bytes.eq (bytes.slice s t (+ t 2)) "II")
+    (let ifd (+ t (image.u s (+ t 4) 4 le)) (let n (min 512 (image.u s ifd 2 le))
+      (while i 0 n o 0 (== o 0) (let e (+ (+ ifd 2) (* 12 i)) (if (== (image.u s e 2 le) 274) (let v (image.u s (+ e 8) 2 le) (if (and (>= v 1) (<= v 8)) v 0)) 0)))))))))
+(def image.j-info ((s bytes)) image.info (let a (image.j-segs s) (let n (- (len a) 1)
+  (let f (while i 0 n f -1 (< f 0) (if (image.j-sof (image.j-marker s (get a i 0))) (image.j-fill s (get a i 0)) -1))
+    (let o (for i 0 n o 0 (if (> o 0) o (let p (image.j-fill s (get a i 0)) (if (== (bget s (+ p 1) 0) 225) (image.exif-orient s p) 0))))
+      (if (< f 0) (new image.info 0 0 0 1) (new image.info 1 (bin.be s (+ f 7) 2) (bin.be s (+ f 5) 2) (max 1 o))))))))
+; PNG: chunks of length (4), type (4), data, CRC (4) after the 8-byte signature
+(def image.p-next ((s bytes) p) (+ (+ p 12) (bin.be s p 4)))
+(def image.p-segs ((s bytes)) (arr int) ; chunk offsets up to IEND (at most 65536 chunks), then the offset after
+  (let o (image.offsets s 2 8 (min 65536 (+ 3 (/ (len s) 12)))) (let n (while i 0 (- (len o) 2) c 0 (== c i) (let p (get o i 0) (if (or (> (+ p 12) (len s)) (bytes.eq (bytes.slice s (+ p 4) (+ p 8)) "IEND")) c (+ c 1))))
+    (arr (+ n 2) i (get o i 0)))))
+; WebP: RIFF chunks of fourcc (4), little-endian size (4), data padded to an even length
+(def image.w-next ((s bytes) p) (let z (bin.le s (+ p 4) 4) (+ (+ p 8) (+ z (band z 1)))))
+(def image.w-segs ((s bytes)) (arr int)
+  (let o (image.offsets s 4 12 (min 4096 (+ 2 (/ (len s) 8)))) (let n (while i 0 (- (len o) 1) c 0 (== c i) (if (> (+ (get o i 0) 8) (len s)) c (+ c 1)))
+    (arr (+ n 1) i (get o i 0)))))
+(def image.w-info ((s bytes)) image.info (let a (image.w-segs s) (let p (get a 0 0) (let t (bytes.slice s p (+ p 4)) (let d (+ p 8)
+  (if (bytes.eq t "VP8X") (new image.info 4 (+ 1 (bin.le s (+ d 4) 3)) (+ 1 (bin.le s (+ d 7) 3)) 1)
+    (if (bytes.eq t "VP8L") (let b (bin.le s (+ d 1) 4) (new image.info 4 (+ 1 (band b 16383)) (+ 1 (band (shr b 14) 16383)) 1))
+      (if (bytes.eq t "VP8 ") (new image.info 4 (band (bin.le s (+ d 6) 2) 16383) (band (bin.le s (+ d 8) 2) 16383) 1) (new image.info 0 0 0 1)))))))))
+(def image.info-of ((s bytes)) image.info (let k (image.kind s)
+  (if (== k 1) (image.j-info s) (if (== k 2) (if (bytes.eq (bytes.slice s 12 16) "IHDR") (new image.info 2 (bin.be s 16 4) (bin.be s 20 4) 1) (new image.info 0 0 0 1))
+    (if (== k 3) (new image.info 3 (bin.le s 6 2) (bin.le s 8 2) 1) (if (== k 4) (image.w-info s) (new image.info 0 0 0 1)))))))
+(def image.upright ((i image.info)) image.info ; width and height as shown: orientations 5-8 turn the picture a quarter
+  (if (>= (. image.info orientation i) 5) (new image.info (. image.info kind i) (. image.info height i) (. image.info width i) (. image.info orientation i)) i))
+; stripping: the pieces to keep, joined
+(def image.keep-j ((s bytes) p) (let m (image.j-marker s p) (or (< m 224) (or (> m 254) (or (== m 224) (or (== m 226) (== m 238)))))))  ; drops APP1, APP3-13, APP15, COM; keeps APP0, ICC (APP2), Adobe (APP14)
+(def image.exif-min (o) bytes (bytes.join (arr 3 i (if (== i 0) "\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00" (if (== i 1) (bytes 1 j o) "\x00\x00\x00\x00\x00\x00")))))
+(def image.j-strip ((s bytes)) bytes (let a (image.j-segs s) (let n (- (len a) 1) (let o (. image.info orientation (image.j-info s))
+  (let pre (if (and (> n 0) (== (image.j-marker s 2) 224)) 1 0) ; the minimal EXIF goes after JFIF, which must come first
+    (bytes.join (arr (+ n 3) i (if (== i 0) "\xff\xd8" (if (== i (+ n 2)) (bytes.slice s (get a n 0) (len s))
+      (let k (if (<= i pre) (- i 1) (if (== i (+ pre 1)) -1 (- i 2)))
+        (if (< k 0) (if (> o 1) (image.exif-min o) "") (let p (get a k 0) (if (image.keep-j s p) (bytes.slice s p (get a (+ k 1) 0)) "")))))))))))))
+(def image.p-strip ((s bytes)) bytes (let a (image.p-segs s) (let n (- (len a) 1)
+  (bytes.join (arr (+ n 1) i (if (== i 0) (bytes.slice s 0 8) (let p (get a (- i 1) 0) (let t (bytes.slice s (+ p 4) (+ p 8))
+    (if (or (bytes.eq t "tEXt") (or (bytes.eq t "iTXt") (or (bytes.eq t "zTXt") (or (bytes.eq t "eXIf") (bytes.eq t "tIME"))))) "" (bytes.slice s p (get a i 0)))))))))))
+(def image.w-strip ((s bytes)) bytes (let a (image.w-segs s) (let n (- (len a) 1)
+  (let body (bytes.join (arr n i (let p (get a i 0) (let t (bytes.slice s (+ p 4) (+ p 8)) (let c (bytes.slice s p (get a (+ i 1) 0))
+      (if (or (bytes.eq (bytes.slice c 0 4) "EXIF") (bytes.eq (bytes.slice c 0 4) "XMP ")) "" (if (bytes.eq (bytes.slice c 0 4) "VP8X") (bset c 8 (band (bget c 8 0) 243)) c)))))))
+    (bytes.join (arr 3 i (if (== i 0) "RIFF" (if (== i 1) (bin.put-le (+ 4 (len body)) 4) (bytes.concat "WEBP" body)))))))))
+(def image.strip ((s bytes)) bytes (let k (image.kind s) (if (== k 1) (image.j-strip s) (if (== k 2) (image.p-strip s) (if (== k 4) (image.w-strip s) s)))))
+
+(def image.png1 () bytes "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x2c\x00\x00\x00\xc8\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05tEXtab\x00cd\x00\x00\x00\x00\x00\x00\x00\x00IEND\xaeB`\x82")
+(test image-png (let i (image.info-of (image.png1)) (and (== (. image.info kind i) 2) (and (== (. image.info width i) 300) (== (. image.info height i) 200)))))
+(test image-png-strip (let t (image.strip (image.png1)) (and (== (len t) (- (len (image.png1)) 17)) (not (bytes.contains t "tEXt")))))
+(test image-gif (let i (image.info-of "GIF89a\x40\x01\xf0\x00") (and (== (. image.info width i) 320) (== (. image.info height i) 240))))
+(test image-unknown (and (== (. image.info kind (image.info-of "hello")) 0) (bytes.eq (image.strip "hello") "hello")))
+(test image-truncated-jpeg (== (. image.info kind (image.info-of "\xff\xd8\xff\xe0\x00")) 0))

@@ -1,0 +1,59 @@
+; load: lib/bytes.pure lib/sys.pure
+; A command-line program that runs over several steps: walks a directory tree breadth first and prints every path
+; (directories end in /), or writes the list to --out=FILE.  The root is the first argument, else $TREE_ROOT, else ".".
+;   pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
+; The walk is a state machine: the state (a typed record, kept by the runtime between steps) holds the directories
+; still to list, the paths found and the phase.  Each step lists one level (list -> dirs); the last writes the file
+; (write -> wrote).  Every step is a pure function, so the tests walk a fake tree by feeding listings as values.
+(rec tree.st (phase int) (depth int) (found (arr bytes)))
+(rec tree.in (args (arr bytes)) (env (arr bytes)) (step int) (state tree.st) (dirs (arr sys.dir)) (wrote (arr int)))
+(rec tree.out (out bytes) (err bytes) (code int) (again int) (state tree.st) (list (arr bytes)) (write (arr sys.write)))
+
+(def tree.no-writes () (arr sys.write) (arr 0 i (new sys.write "" "" 0)))
+(def tree.none () (arr bytes) (arr 0 i ""))
+(def tree.root ((x tree.in)) bytes
+  (get (sys.positional (. tree.in args x) (sys.split "--depth" 44)) 0 (sys.env-get (. tree.in env x) "TREE_ROOT" ".")))
+(def tree.nodir () sys.dir (new sys.dir "" 0 (arr 0 i "") (arr 0 i 0)))
+; the children of one listing, as paths; directories get a trailing / in the listing but not in the queue
+(def tree.kids ((d sys.dir) want-dirs) (arr bytes)
+  (let ix (sys.where (arr (len (. sys.dir names d)) i (if want-dirs (get (. sys.dir kinds d) i 0) 1)))
+    (arr (len ix) k (let j (get ix k 0) (let p (sys.path (. sys.dir path d) (get (. sys.dir names d) j ""))
+      (if (and (not want-dirs) (get (. sys.dir kinds d) j 0)) (bytes.concat p "/") p))))))
+(def tree.done ((x tree.in) (st tree.st)) tree.out ; print, or ask for the write
+  (let out (sys.option (. tree.in args x) "--out" "") (let text (sys.unlines (. tree.st found st))
+    (if (== (len out) 0) (new tree.out text "" 0 0 st (tree.none) (tree.no-writes))
+      (new tree.out "" "" 0 1 (new tree.st 2 0 (. tree.st found st)) (tree.none) (arr 1 i (new sys.write out text 0)))))))
+(def tree.main ((x tree.in)) tree.out
+  (let st (. tree.in state x) (let ph (. tree.st phase st)
+    (if (== ph 0) (let root (tree.root x) ; first step: list the root
+        (new tree.out "" "" 0 1 (new tree.st 1 (sys.option-int (. tree.in args x) "--depth" 64) (tree.none)) (arr 1 i root) (tree.no-writes)))
+    (if (== ph 1) (let ds (. tree.in dirs x) ; a level arrived: record it, list the next one
+        (let bad (sys.where (arr (len ds) i (not (. sys.dir ok (get ds i (tree.nodir))))))
+          (let found (sys.flatten (arr (+ 1 (len ds)) i (if (== i 0) (. tree.st found st) (tree.kids (get ds (- i 1) (tree.nodir)) 0))))
+            (let next (if (<= (. tree.st depth st) 1) (tree.none) (sys.flatten (arr (len ds) i (tree.kids (get ds i (tree.nodir)) 1))))
+              (let st2 (new tree.st 1 (- (. tree.st depth st) 1) found)
+                (if (> (len bad) 0) (new tree.out "" (bytes.cat3 "tree: cannot list " (. sys.dir path (get ds (get bad 0 0) (tree.nodir))) "\n") 1 0 st2 (tree.none) (tree.no-writes))
+                (if (== (len next) 0) (tree.done x st2) (new tree.out "" "" 0 1 st2 next (tree.no-writes)))))))))
+    (let ok (get (. tree.in wrote x) 0 0) ; the write's result
+      (if ok (new tree.out (bytes.cat3 "wrote " (bytes.format-int (len (. tree.st found st))) " paths\n") "" 0 0 st (tree.none) (tree.no-writes))
+        (new tree.out "" "tree: cannot write the list\n" 2 0 st (tree.none) (tree.no-writes)))))))))
+
+; tests: a fake tree, a/ {x, b/ {y}}, fed one level at a time
+(def tree.st0 () tree.st (new tree.st 0 0 (tree.none)))
+(def tree.args ((s bytes)) (arr bytes) (if (== (len s) 0) (tree.none) (sys.split s 32)))
+(def tree.at ((args bytes) (st tree.st) (ds (arr sys.dir)) (w (arr int))) tree.out
+  (tree.main (new tree.in (tree.args args) (sys.split "HOME=/h,TREE_ROOT=/srv" 44) 0 st ds w)))
+(def tree.lv1 () (arr sys.dir) (arr 1 i (new sys.dir "a" 1 (sys.split "b,x" 44) (arr 2 k (== k 0)))))
+(def tree.lv2 () (arr sys.dir) (arr 1 i (new sys.dir "a/b" 1 (sys.split "y" 44) (arr 1 k 0))))
+(test tree-first-step (let o (tree.at "a" (tree.st0) (arr 0 i (tree.nodir)) (arr 0 i 0))
+  (and (. tree.out again o) (bytes.eq (get (. tree.out list o) 0 "") "a"))))
+(test tree-env-root (bytes.eq (get (. tree.out list (tree.at "" (tree.st0) (arr 0 i (tree.nodir)) (arr 0 i 0))) 0 "") "/srv"))
+(test tree-walk (let o1 (tree.at "a" (new tree.st 1 64 (tree.none)) (tree.lv1) (arr 0 i 0))
+  (and (bytes.eq (get (. tree.out list o1) 0 "") "a/b")
+    (let o2 (tree.at "a" (. tree.out state o1) (tree.lv2) (arr 0 i 0))
+      (and (== (. tree.out again o2) 0) (bytes.eq (. tree.out out o2) "a/b/\na/x\na/b/y\n"))))))
+(test tree-depth (bytes.eq (. tree.out out (tree.at "a --depth 1" (new tree.st 1 1 (tree.none)) (tree.lv1) (arr 0 i 0))) "a/b/\na/x\n"))
+(test tree-write (let o (tree.at "a --out=list.txt" (new tree.st 1 1 (tree.none)) (tree.lv1) (arr 0 i 0))
+  (and (== (. tree.st phase (. tree.out state o)) 2) (and (bytes.eq (. sys.write path (get (. tree.out write o) 0 (new sys.write "" "" 0))) "list.txt")
+    (bytes.eq (. tree.out out (tree.at "a --out=list.txt" (. tree.out state o) (arr 0 i (tree.nodir)) (arr 1 i 1))) "wrote 2 paths\n")))))
+(test tree-unlistable (== (. tree.out code (tree.at "a" (new tree.st 1 64 (tree.none)) (arr 1 i (tree.nodir)) (arr 0 i 0))) 1))

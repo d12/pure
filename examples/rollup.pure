@@ -1,0 +1,67 @@
+; load: lib/bytes.pure lib/ints.pure lib/table.pure
+; Aggregates kept up to date by the table itself (docs/tables.md, Rollups): counter caches, Crux's community
+; leaderboards (most sends at a gym, all time and over the last N days, with the viewer's own place), and per-day
+; analytics.  Each save and delete updates every rollup in the same database value as the row, so a board can never
+; disagree with the sends it counts; T.valid rebuilds every rollup from the rows and compares.
+
+(table send "s" (id int) (gym int) (user int) (climb int) (day int) (points int) (key id)
+  (index by-user user)
+  (rollup per-climb (by climb))                              ; climbs.sends_count
+  (rollup board (by gym user) (sum points) (order count))    ; all-time leaderboard per gym, ties by user id
+  (rollup points (by gym user) (sum points) (order points))  ; the same climbers ranked by points
+  (rollup daily (by gym day user))                           ; what a window of days sums
+  (rollup per-day (by gym day) (sum points))                 ; gym analytics: sends and points per day
+  (rollup climbers (by gym) (distinct user))                 ; COUNT(DISTINCT user): climbers who sent at a gym
+  (rollup reach (by gym climb) (distinct user) (order distinct))) ; climbs of a gym ranked by how many climbers sent them
+
+(def mk (id gym user climb day) send (new send id gym user climb day (+ 1 (% (* id 7) 3))))
+(def put ((d db) (s send)) db (case send.saved (send.save d s) (ok (d2) d2) (taken (x) d)))
+; 12 sends at gym 1 by users 1-4 over days 10-14, one at gym 2
+(def sends () db (for i 0 12 acc (put (db-empty) (mk 100 2 1 50 12)) (put acc (mk (+ i 1) 1 (+ 1 (% (* i 5) 4)) (+ 20 (% i 3)) (+ 10 (% i 5))))))
+(def users-of ((a (arr send.board))) (arr int) (arr (len a) i (. send.board key (get a i (new send.board 0 0 0)))))
+(def user-count ((d db) user) (send.by-user.count d user))
+
+(test rollup-counter-cache (and (== (. send.per-climb count (send.per-climb.get (sends) 20)) 4) (== (. send.per-climb count (send.per-climb.get (sends) 99)) 0)))
+(test rollup-board-counts (let d (sends) (for u 1 5 ok 1 (and ok (== (. send.board count (send.board.get d 1 u)) (- (user-count d u) (== u 1)))))))
+(test rollup-board-top (let t (send.board.top (sends) 1 10) (and (== (len t) 4) (ints.eq (users-of t) (arr 4 i (+ i 1))))))  ; 3 each: ties by user id
+(test rollup-board-place (let d (put (sends) (mk 13 1 4 21 14)) (and (== (send.board.place d 1 4) 1) (and (== (send.board.place d 1 1) 2) (== (send.board.place d 1 9) 0)))))
+(test rollup-points-board (let d (sends) (let t (send.points.top d 1 2) (>= (. send.points points (get t 0 (new send.points 0 0 0))) (. send.points points (get t 1 (new send.points 0 0 0)))))))
+(test rollup-scoped-by-gym (and (== (len (send.board.top (sends) 2 10)) 1) (== (send.board.place (sends) 2 1) 1)))
+
+; Moving or deleting a send moves its counts: no group keeps a row it lost, and an empty group disappears.
+(test rollup-move (let d (put (sends) (mk 1 1 4 20 10)) (and (send.valid d) (== (. send.board count (send.board.get d 1 4)) 4))))
+(test rollup-delete (let d (send.del (send.del (send.del (sends) 1) 5) 9) (and (send.valid d) (== (. send.per-climb count (send.per-climb.get d 20)) 3))))
+(test rollup-delete-all (let d (for i 1 13 acc (sends) (send.del acc i)) (and (send.valid d) (and (== (send.board.groups d 1) 0) (== (len (send.board.top d 1 10)) 0)))))
+(test rollup-valid (send.valid (sends)))
+(test rollup-detects-drift (not (send.valid (db-del (sends) (send.board.key 1 2)))))
+
+; Distinct counts: a climber's repeat sends count once; the count drops only when their last send in the group goes.
+(def climbers ((d db) gym) (. send.climbers distinct (send.climbers.get d gym)))
+(def reach ((d db) gym climb) (. send.reach distinct (send.reach.get d gym climb)))
+(test rollup-distinct (let d (sends) (and (and (== (climbers d 1) 4) (== (climbers d 2) 1)) (and (== (. send.climbers count (send.climbers.get d 1)) 12) (== (reach d 1 20) 4)))))
+(test rollup-distinct-repeat (let d (put (sends) (mk 13 1 1 20 14)) (and (== (reach d 1 20) 4) (and (== (. send.reach count (send.reach.get d 1 20)) 5) (send.valid d)))))
+(test rollup-distinct-delete (let d (for i 1 13 acc (sends) (if (== (. send user (send.get acc i)) 2) (send.del acc i) acc))
+  (and (and (== (climbers d 1) 3) (send.valid d)) (== (climbers (send.del d 100) 2) 0))))
+(test rollup-distinct-order (let d (put (put (sends) (mk 13 1 1 22 14)) (mk 14 1 2 22 14)) (let t (send.reach.top d 1 3)
+  (and (send.valid d) (>= (. send.reach distinct (get t 0 (new send.reach 0 0 0))) (. send.reach distinct (get t 1 (new send.reach 0 0 0))))))))
+
+; Analytics: sends and points per day, and their totals over a range of days.
+(test rollup-per-day (let d (sends) (let r (send.per-day.range d 1 11 14) (and (== (len r) 3) (and (== (. send.per-day key (get r 0 (new send.per-day 0 0 0))) 11)
+  (== (. send.per-day count (send.per-day.total d 1 10 15)) 12))))))
+
+; Crux's boards are over the last 7, 30 or 365 days: the users with sends on some day of the window, each with the sum
+; of their daily counts, ranked by count then user id.  The work is one group per (day, user) with sends, not per send.
+(def distinct ((s (arr int))) (arr int) ; the distinct values of a sorted array
+  (let n (len s) (let pre (bytes.scan-sum (arr n i (or (== i 0) (!= (get s i 0) (get s (- i 1) 0)))))
+    (arr (get pre (- n 1) 0) k (get s (bytes.locate pre (bytes.lg (+ n 1)) k) 0)))))
+(def window-sends ((d db) gym user from to) (for day from to s 0 (+ s (. send.daily count (send.daily.get d gym day user)))))
+(def window ((d db) gym from to) (arr int) ; (1000000 - sends) << 20 | user, best first, for days in [from, to)
+  (let days (send.per-day.range d gym from to)
+    (let users (distinct (ints.merge-sort (for i 0 (len days) a (arr 0 j 0)
+                 (let g (send.daily.range d gym (. send.per-day key (get days i (new send.per-day 0 0 0))) -9223372036854775807 9223372036854775807)
+                   (ints.concat a (arr (len g) j (. send.daily key (get g j (new send.daily 0 0)))))))))
+      (ints.merge-sort (arr (len users) i (let u (get users i 0) (bor (shl (- 1000000 (window-sends d gym u from to)) 20) u)))))))
+(def window-counts ((d db) gym from to) (arr int) (let w (window d gym from to) (arr (len w) i (- 1000000 (shr (get w i 0) 20)))))
+(test rollup-window (let d (sends) (and (ints.eq (arr 4 i (band (get (window d 1 12 15) i 0) 1048575)) (arr 4 i (get (arr 4 j (if (== j 0) 1 (if (== j 1) 4 j))) i 0))) (ints.eq (window-counts d 1 12 15) (arr 4 i (if (< i 2) 2 1))))))
+
+(prove rollup-top-at-most-limit ((d db) gym limit) (<= (len (send.board.top d gym limit)) (max 0 limit)))

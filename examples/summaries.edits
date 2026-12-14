@@ -1,0 +1,17 @@
+; Edits for `pure session lib/bytes.pure examples/summaries.pure examples/summaries.edits --prove-always`.
+; A summary is a claim: editing it re-proves it, and a proof that rests on it keys on its hash.
+; 1. weaken greet's status summary to something false: refuted, so it is no longer assumed
+(summary greet-ok greet ((name bytes)) o (== (. reply status o) 200))
+; 2. the router's claim, re-proved: greet-ok no longer holds, so greet is an unconstrained function there
+(prove route-never-5xx ((path bytes) (arg bytes)) (ok-reply (route path arg)))
+; 3. restore the summary: proved again, and the router's claim with it
+(summary greet-ok greet ((name bytes)) o (ok-reply o))
+(prove route-never-5xx ((path bytes) (arg bytes)) (ok-reply (route path arg)))
+; 4. a behaviour change in greet that breaks no summary: the router's claim still holds from the summaries alone
+(def greet ((name bytes)) reply
+  (if (or (== (len name) 0) (> (len name) 64)) (new reply 400 "bad name") (new reply 201 (bytes.concat "hi " (html name)))))
+(prove route-never-5xx ((path bytes) (arg bytes)) (ok-reply (route path arg)))
+; 5. break greet's status contract: its summary must be proved again for the new body (refuted), so the router's claim is no longer proved
+(def greet ((name bytes)) reply (new reply 500 name))
+(prove route-never-5xx ((path bytes) (arg bytes)) (ok-reply (route path arg)))
+(summary greet-ok greet ((name bytes)) o (ok-reply o))

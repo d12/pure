@@ -1,0 +1,26 @@
+; load: lib/bytes.pure lib/table.pure
+; Batched migrations (docs/tables.md, Batched migrations).  (batch N) makes pure migrate copy N rows per durable
+; transaction into the new table, under its own prefix, while the old one stays whole and stamped (the old program
+; can still read it) until one small switch transaction; then the old keys are swept N at a time.  A refusal sweeps
+; the partial copy away.  The migration function itself (big.v2 d) is still the one-shot version, for tests.
+(table user-v1 "u" (id int) (name bytes) (email bytes) (key id))
+(table user "U" (id int) (name bytes) (email bytes) (handle bytes) (key id) (unique by-email email) (check named (present name)))
+(def user-1-2 ((r user-v1)) user (new user (. user-v1 id r) (. user-v1 name r) (. user-v1 email r) (bytes.to-lower (. user-v1 name r))))
+(migration users-v2 (from user-v1) (to user) (via user-1-2) (batch 2))
+
+(def v1 ((d db) id (name bytes) (email bytes)) db (case user-v1.saved (user-v1.save d (new user-v1 id name email)) (ok (d2) d2) (taken (x) d)))
+(def old () db (user-v1.stamp (v1 (v1 (v1 (v1 (v1 (db-empty) 1 "Ada" "a@x") 2 "Bob" "b@x") 3 "Cy" "c@x") 4 "Di" "d@x") 9 "Ed" "e@x")))
+(def ok-d ((r users-v2.result)) db (case users-v2.result r (ok (d) d) (taken (i r) (db-empty)) (invalid (c r) (db-empty))))
+(def three () db (ok-d (users-v2.next (ok-d (users-v2.next (ok-d (users-v2.next (old) 2)) 2)) 2)))
+
+(test batched-copies-in-steps (let d (ok-d (users-v2.next (old) 2))
+  (and (and (== (users-v2.cursor d) 2) (== (user.count d) 2)) (and (== (user-v1.count d) 5) (user-v1.stamped d)))))
+(test batched-switch (let d (users-v2.switch (three))
+  (and (and (and (== (users-v2.left (three)) 0) (user.stamped d)) (and (not (user-v1.stamped d)) (user.valid d)))
+    (and (bytes.eq (. user handle (user.get d 9)) "ed") (== (user.next-id d) 10)))))
+(test batched-sweep (let d (users-v2.switch (three)) (let s (users-v2.sweep-from (users-v2.sweep-from (users-v2.sweep-from d 2) 2) 2)
+  (and (and (not (users-v2.swept (users-v2.sweep-from d 2))) (users-v2.swept s)) (and (== (user.count s) 5) (user.valid s))))))
+(test batched-refuses (let d (v1 (old) 5 "Fy" "a@x") (let r (users-v2.next (ok-d (users-v2.next (ok-d (users-v2.next d 2)) 2)) 2)
+  (case users-v2.result r (ok (d) 0) (taken (i row) (and (== i 1) (== row 4))) (invalid (c row) 0)))))
+(test batched-unwind (let d (users-v2.sweep-to (users-v2.sweep-to (ok-d (users-v2.next (old) 2)) 1) 9)
+  (and (user.empty d) (== (user-v1.count d) 5))))

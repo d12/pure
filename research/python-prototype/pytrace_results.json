@@ -1,0 +1,130 @@
+[
+ {
+  "change": "edit an executed line",
+  "truth": [
+   "test_comp_points",
+   "test_points"
+  ],
+  "line_trace": [
+   "test_comp_points",
+   "test_points"
+  ],
+  "line_trace_missed": [],
+  "sound_trace": [
+   "test_comp_points",
+   "test_points"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 0
+ },
+ {
+  "change": "edit a module constant",
+  "truth": [
+   "test_tax",
+   "test_total"
+  ],
+  "line_trace": [],
+  "line_trace_missed": [
+   "test_tax",
+   "test_total"
+  ],
+  "sound_trace": [
+   "test_bonus",
+   "test_comp_points",
+   "test_hooks",
+   "test_points",
+   "test_tax",
+   "test_total"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 4
+ },
+ {
+  "change": "edit a default argument",
+  "truth": [
+   "test_total"
+  ],
+  "line_trace": [],
+  "line_trace_missed": [
+   "test_total"
+  ],
+  "sound_trace": [
+   "test_bonus",
+   "test_comp_points",
+   "test_hooks",
+   "test_points",
+   "test_tax",
+   "test_total"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 5
+ },
+ {
+  "change": "add a method override",
+  "truth": [
+   "test_comp_points"
+  ],
+  "line_trace": [],
+  "line_trace_missed": [
+   "test_comp_points"
+  ],
+  "sound_trace": [
+   "test_bonus",
+   "test_comp_points",
+   "test_hooks",
+   "test_points",
+   "test_tax",
+   "test_total"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 5
+ },
+ {
+  "change": "register a new hook",
+  "truth": [
+   "test_hooks"
+  ],
+  "line_trace": [
+   "test_hooks"
+  ],
+  "line_trace_missed": [],
+  "sound_trace": [
+   "test_bonus",
+   "test_comp_points",
+   "test_hooks",
+   "test_points",
+   "test_tax",
+   "test_total"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 5
+ },
+ {
+  "change": "edit a data file",
+  "truth": [
+   "test_bonus"
+  ],
+  "line_trace": [],
+  "line_trace_missed": [
+   "test_bonus"
+  ],
+  "sound_trace": [
+   "test_bonus"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 0
+ },
+ {
+  "change": "no-op edit of an executed function",
+  "truth": [],
+  "line_trace": [
+   "test_total"
+  ],
+  "line_trace_missed": [],
+  "sound_trace": [
+   "test_total"
+  ],
+  "sound_trace_missed": [],
+  "sound_trace_extra": 1
+ }
+]

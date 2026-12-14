@@ -1,0 +1,299 @@
+; load: lib/bytes.pure lib/codec.pure lib/blob.pure lib/s3.pure lib/jobs.pure framework/http.pure
+; File storage (Rails' Active Storage, docs/storage.md): uploaded files kept in S3, their metadata in the database,
+; the copy to S3 made by a background job, and downloads through signed, expiring URLs.
+; Load with lib/bytes.pure lib/codec.pure lib/blob.pure lib/s3.pure lib/jobs.pure framework/http.pure.
+;
+; A file arrives as a blob reference (lib/blob.pure): a part of a multipart form (framework/multipart.pure) or a
+; whole body.  storage.create records it (owner, size, type sniffed from its bytes, image width and height) in the
+; request's transaction and enqueues an upload job, so the request never waits on S3 and the job exists if and only
+; if the record does.  The job PUTs the blob to S3 (s3.put-blob: the runtime streams the bytes, which are never a
+; value) and marks the record stored.  Until then the file is served from the local blob.
+; Direct uploads (storage.direct): the record is made first, the client PUTs to a presigned S3 URL, then
+; storage.confirm enqueues a job that checks the object's size with HEAD before the file counts as stored.
+;
+; Reading is decided by storage.decide: a public file, or a private one whose owner asks; a missing or forbidden file
+; are the same 404, so ids leak nothing.  Only decide makes a storage.grant (sealed), and URLs are made only from a
+; grant, so no code path can link to a file it was not allowed to read (storage-private-owner-only is proved).
+; A link is /blobs/ID/UNTIL/SIG, signed with (mac "storage" ...) (pure serve --key storage=FILE) and good until UNTIL;
+; storage.serve answers it with a redirect to a presigned S3 GET (5 minutes), or the bytes while the upload is
+; pending.  Only images the analyzer recognised are served inline; everything else is an attachment, as
+; application/octet-stream, with nosniff and a sandbox CSP, so an uploaded HTML or SVG file cannot run script.
+;
+; Keys (under "~as", out of the way of an application's keys):
+;   ~as#                        be64 the last blob id
+;   ~as/ be64 id                a blob record (storage.enc)
+;   ~asa/ be64 n RECORD NAME    be64 the id of the blob attached as NAME to the application's record (key RECORD, n bytes)
+
+(rec storage.blob (id int) (owner int) (created int) (size int) (state int) (public int) (width int) (height int)
+  (key bytes) (filename bytes) (content-type bytes) (local bytes) (etag bytes))
+(rec storage.upload (owner int) (public int) (filename bytes) (content-type bytes) (data bytes)) ; data: a blob reference
+(rec storage.made (db db) (id int)) ; id -1: refused (data is not a blob reference), db unchanged
+(rec storage.grant (_b storage.blob))
+(sum storage.access (allow (g storage.grant)) (deny (status int)))
+(sum storage.go (put (call s3.blob-req) (db db)) (head (call s3.req) (db db)) (del (call s3.req) (db db)) (skip (db db)))
+
+(def storage.local () 0)  ; the bytes are in a local blob; an upload job is queued
+(def storage.stored () 1) ; in S3
+(def storage.direct () 2) ; waiting for the client's direct upload to S3
+(def storage.endpoint () bytes "s3") ; pure serve --endpoint s3=https://BUCKET.s3.REGION.amazonaws.com --sign s3=aws4:REGION:s3
+(def storage.max-attempts () 10)
+(def storage.lease () 660000) ; longer than the longest PUT the runtime allows (600 s), so a live upload keeps its lease
+
+; ---- records
+(def storage.bkey (id) bytes (bytes.concat "~as/" (jobs.be64 id)))
+(def storage.lp ((s bytes)) bytes (bytes.concat (jobs.be64 (len s)) s))
+(def storage.fld ((v bytes) off) bytes (let n (min (max 0 (jobs.at64 v off)) (len v)) (bytes.slice v (+ off 8) (+ (+ off 8) n))))
+(def storage.next ((v bytes) off) (+ (+ off 8) (len (storage.fld v off))))
+(def storage.enc ((b storage.blob)) bytes
+  (bytes.cat3
+    (bytes.cat3 (bytes.cat3 (jobs.be64 (. storage.blob owner b)) (jobs.be64 (. storage.blob created b)) (jobs.be64 (. storage.blob size b)))
+      (bytes.cat3 (jobs.be64 (. storage.blob state b)) (jobs.be64 (. storage.blob public b)) (jobs.be64 (. storage.blob width b)))
+      (jobs.be64 (. storage.blob height b)))
+    (bytes.cat3 (storage.lp (. storage.blob key b)) (storage.lp (. storage.blob filename b)) (storage.lp (. storage.blob content-type b)))
+    (bytes.concat (storage.lp (. storage.blob local b)) (storage.lp (. storage.blob etag b)))))
+(def storage.dec (id (v bytes)) storage.blob
+  (let o2 (storage.next v 56) (let o3 (storage.next v o2) (let o4 (storage.next v o3) (let o5 (storage.next v o4)
+    (new storage.blob id (jobs.at64 v 0) (jobs.at64 v 8) (jobs.at64 v 16) (jobs.at64 v 24) (jobs.at64 v 32) (jobs.at64 v 40) (jobs.at64 v 48)
+      (storage.fld v 56) (storage.fld v o2) (storage.fld v o3) (storage.fld v o4) (storage.fld v o5)))))))
+(def storage.exists ((d db) id) (db-has d (storage.bkey id)))
+(def storage.get ((d db) id) storage.blob (storage.dec id (db-get d (storage.bkey id) "")))
+(def storage.put ((d db) (b storage.blob)) db (db-put d (storage.bkey (. storage.blob id b)) (storage.enc b)))
+(def storage.owner ((d db) id) (jobs.at64 (db-get d (storage.bkey id) "") 0))
+(def storage.public ((d db) id) (jobs.at64 (db-get d (storage.bkey id) "") 32))
+(def storage.with-state ((b storage.blob) st (local bytes) (etag bytes)) storage.blob
+  (new storage.blob (. storage.blob id b) (. storage.blob owner b) (. storage.blob created b) (. storage.blob size b) st (. storage.blob public b)
+    (. storage.blob width b) (. storage.blob height b) (. storage.blob key b) (. storage.blob filename b) (. storage.blob content-type b) local etag))
+(def storage.count ((d db)) (- (db-rank d "~as0") (db-rank d "~as/")))
+
+; ---- analysis: the type from the first bytes (never the client's word for it), and an image's size
+(def storage.png ((h bytes)) (bytes.eq (bytes.slice h 0 8) "\x89PNG\r\n\x1a\n"))
+(def storage.jpeg ((h bytes)) (and (== (bget h 0 0) 255) (and (== (bget h 1 0) 216) (== (bget h 2 0) 255))))
+(def storage.gif ((h bytes)) (or (bytes.eq (bytes.slice h 0 6) "GIF87a") (bytes.eq (bytes.slice h 0 6) "GIF89a")))
+(def storage.webp ((h bytes)) (and (bytes.eq (bytes.slice h 0 4) "RIFF") (bytes.eq (bytes.slice h 8 12) "WEBP")))
+(def storage.sniff ((h bytes)) bytes
+  (if (storage.png h) "image/png" (if (storage.jpeg h) "image/jpeg" (if (storage.gif h) "image/gif" (if (storage.webp h) "image/webp"
+  (if (bytes.eq (bytes.slice h 0 5) "%PDF-") "application/pdf" ""))))))
+(def storage.be16 ((h bytes) i) (bor (shl (bget h i 0) 8) (bget h (+ i 1) 0)))
+(def storage.le16 ((h bytes) i) (bor (bget h i 0) (shl (bget h (+ i 1) 0) 8)))
+(def storage.be32 ((h bytes) i) (bor (shl (storage.be16 h i) 16) (storage.be16 h (+ i 2))))
+(def storage.le24 ((h bytes) i) (bor (storage.le16 h i) (shl (bget h (+ i 2) 0) 16)))
+(def storage.sof (m) (and (and (>= m 192) (<= m 207)) (and (!= m 196) (and (!= m 200) (!= m 204))))) ; SOFn, not DHT, JPG, DAC
+; JPEG: walk the segments from the start of the file to the first SOFn, which holds height then width; 0 if not found
+(def storage.jpeg-sof ((h bytes))
+  (let p (while i 0 64 p 2 (and (> p 0) (and (== (bget h p 0) 255) (not (storage.sof (bget h (+ p 1) 0)))))
+           (let n (storage.be16 h (+ p 2)) (if (< n 2) -1 (+ (+ p 2) n))))
+    (if (and (> p 0) (and (== (bget h p 0) 255) (storage.sof (bget h (+ p 1) 0)))) p -1)))
+(def storage.width ((h bytes))
+  (if (storage.png h) (storage.be32 h 16) (if (storage.gif h) (storage.le16 h 6)
+  (if (storage.jpeg h) (let p (storage.jpeg-sof h) (if (< p 0) 0 (storage.be16 h (+ p 7))))
+  (if (and (storage.webp h) (bytes.eq (bytes.slice h 12 16) "VP8X")) (+ 1 (storage.le24 h 24)) 0)))))
+(def storage.height ((h bytes))
+  (if (storage.png h) (storage.be32 h 20) (if (storage.gif h) (storage.le16 h 8)
+  (if (storage.jpeg h) (let p (storage.jpeg-sof h) (if (< p 0) 0 (storage.be16 h (+ p 5))))
+  (if (and (storage.webp h) (bytes.eq (bytes.slice h 12 16) "VP8X")) (+ 1 (storage.le24 h 27)) 0)))))
+(def storage.image ((b storage.blob)) (and (bytes.starts-with (. storage.blob content-type b) "image/") (> (. storage.blob width b) 0)))
+; a declared type is kept only as a label: token characters and "/", or application/octet-stream
+(def storage.type-char (c) (or (codec.unreserved c) (or (== c 47) (== c 43))))
+(def storage.clean-type ((t bytes)) bytes
+  (if (and (and (> (len t) 0) (<= (len t) 100)) (== 0 (for i 0 (len t) bad 0 (bor bad (not (storage.type-char (bget t i 0))))))) (bytes.to-lower t) "application/octet-stream"))
+(def storage.name-char (c) (or (codec.unreserved c) (== c 32)))
+(def storage.clean-name ((f bytes)) bytes ; for content-disposition: at most 100 safe bytes, others become _
+  (if (== (len f) 0) "file" (bytes (min (len f) 100) i (let c (bget f i 0) (if (storage.name-char c) c 95)))))
+
+; ---- creating
+(def storage.next-id ((d db)) (+ 1 (jobs.at64 (db-get d "~as#" (jobs.be64 0)) 0)))
+(def storage.new-key ((e bytes)) bytes (bytes.concat "blobs/" (bytes.hex (bytes.slice e 8 24)))) ; 128 random bits from the request's entropy
+(def storage.kind-upload () 1000001) ; codec-derived kinds ((codec S): mailer.job, the app's) are >= 2^47, so these stay apart
+(def storage.kind-verify () 1000002)
+(def storage.kind-purge () 1000003)
+(def storage.kind ((j jobs.job)) (let k (. jobs.job kind j) (and (>= k (storage.kind-upload)) (<= k (storage.kind-purge)))))
+(def storage.record ((d db) now (e bytes) (u storage.upload) size st) storage.blob
+  (let r (. storage.upload data u) (let h (if (== st (storage.direct)) "" (blob-read r 0 65536)) (let t (storage.sniff h)
+    (new storage.blob (storage.next-id d) (. storage.upload owner u) now size st (if (. storage.upload public u) 1 0) (storage.width h) (storage.height h)
+      (storage.new-key e) (. storage.upload filename u) (if (> (len t) 0) t (storage.clean-type (. storage.upload content-type u)))
+      (if (== st (storage.direct)) "" r) "")))))
+; the record of a direct upload: storage.record with no bytes read, kept apart so that it stays in the provable
+; fragment (blob-read puts storage.record outside it, where a proof sees only a function of its arguments)
+(def storage.direct-record ((d db) now (e bytes) (u storage.upload) size) storage.blob
+  (new storage.blob (storage.next-id d) (. storage.upload owner u) now size (storage.direct) (if (. storage.upload public u) 1 0) (storage.width "") (storage.height "")
+    (storage.new-key e) (. storage.upload filename u) (let t (storage.sniff "") (if (> (len t) 0) t (storage.clean-type (. storage.upload content-type u)))) "" ""))
+(def storage.save ((d db) (b storage.blob)) db (db-put (storage.put d b) "~as#" (jobs.be64 (. storage.blob id b))))
+; a file whose bytes the app holds as a blob reference: recorded now, uploaded by a job
+(def storage.create ((d db) now (e bytes) (u storage.upload)) storage.made
+  (if (not (blob.is-ref (. storage.upload data u))) (new storage.made d -1)
+    (let b (storage.record d now e u (blob.size (. storage.upload data u)) (storage.local))
+      (new storage.made (jobs.enqueue (storage.save d b) now (storage.kind-upload) (bytes.concat (jobs.be64 (. storage.blob id b)) (. storage.blob key b))) (. storage.blob id b)))))
+; a direct upload of size bytes: recorded now (not readable until confirmed and checked); u's data is ignored
+(def storage.direct-create ((d db) now (e bytes) (u storage.upload) size) storage.made
+  (if (< size 0) (new storage.made d -1) (let b (storage.direct-record d now e u size) (new storage.made (storage.save d b) (. storage.blob id b)))))
+
+; ---- reading: decide, then link
+(def storage.may-read ((d db) viewer id) (and (storage.exists d id) (or (!= (storage.public d id) 0) (and (>= viewer 0) (== (storage.owner d id) viewer)))))
+(def storage.decide ((d db) viewer id) storage.access
+  (if (storage.may-read d viewer id) (make storage.access allow (new storage.grant (storage.get d id))) (make storage.access deny 404)))
+(def storage.allowed ((a storage.access)) (case storage.access a (allow (g) 1) (deny (s) 0)))
+(def storage.blob-of ((g storage.grant)) storage.blob (. storage.grant _b g))
+(def storage.sig (id until) bytes (bytes.hex (bytes.slice (mac "storage" (bytes.cat3 "blob " (bytes.format-int id) (bytes.concat " " (bytes.format-int until)))) 0 16)))
+(def storage.path ((g storage.grant) until) bytes ; a link good until `until` (ms), for anyone who holds it
+  (let id (. storage.blob id (. storage.grant _b g))
+    (bytes.cat3 (bytes.concat "/blobs/" (bytes.format-int id)) (bytes.concat "/" (bytes.format-int until)) (bytes.concat "/" (storage.sig id until)))))
+(def storage.link ((a storage.access) until) bytes (case storage.access a (allow (g) (storage.path g until)) (deny (s) "")))
+(def storage.upload-url ((g storage.grant) now) bytes ; a presigned PUT for a direct upload, good for 15 minutes
+  (presign (storage.endpoint) (bytes.cat3 "PUT /" (. storage.blob key (. storage.grant _b g)) "?X-Amz-Expires=900") now))
+; the owner says the direct upload finished: check it with a job
+(def storage.confirm ((d db) (g storage.grant) now) db
+  (let b (. storage.grant _b g) (if (!= (. storage.blob state b) (storage.direct)) d
+    (jobs.enqueue d now (storage.kind-verify) (bytes.concat (jobs.be64 (. storage.blob id b)) (. storage.blob key b))))))
+
+; ---- serving a link: /blobs/ID/UNTIL/SIG
+(def storage.seg ((p bytes) k) bytes (bytes.split-nth p 47 (+ k 1)))
+(def storage.num ((s bytes)) (if (and (bytes.is-int s) (and (> (len s) 0) (<= (len s) 18))) (bytes.parse-int s) -1))
+(def storage.check ((p bytes) now) ; the id a link names, if its signature is right and it has not expired, else -1
+  (let id (storage.num (storage.seg p 1)) (let until (storage.num (storage.seg p 2))
+    (if (and (and (>= id 0) (>= until 0)) (and (< now until) (bytes.ct-eq (storage.seg p 3) (storage.sig id until)))) id -1))))
+(def storage.disposition ((b storage.blob)) bytes
+  (bytes.cat3 (if (storage.image b) "inline" "attachment") "; filename=\"" (bytes.concat (storage.clean-name (. storage.blob filename b)) "\"")))
+(def storage.served-type ((b storage.blob)) bytes (if (storage.image b) (. storage.blob content-type b) "application/octet-stream"))
+(def storage.headers ((r http.response) (b storage.blob)) http.response
+  (http.with-header (http.with-header (http.with-header (http.with-header r "x-content-type-options" "nosniff") "content-security-policy" "default-src 'none'; sandbox")
+    "content-disposition" (storage.disposition b)) "cache-control" "private, max-age=300"))
+(def storage.s3-url ((b storage.blob) now) bytes ; S3 sends the same type and disposition we would
+  (presign (storage.endpoint)
+    (bytes.cat3 (bytes.concat "GET /" (. storage.blob key b)) "?X-Amz-Expires=300&response-content-disposition="
+      (bytes.cat3 (codec.pct-encode (storage.disposition b) 0) "&response-content-type=" (codec.pct-encode (storage.served-type b) 0)))
+    now))
+(def storage.serve ((d db) (p bytes) now) http.response
+  (let id (storage.check p now)
+    (if (or (< id 0) (not (storage.exists d id))) (http.text 404 "no such file\n")
+      (let b (storage.get d id) (let st (. storage.blob state b)
+        (if (== st (storage.stored)) (storage.headers (http.with-header (http.respond 303 "") "location" (storage.s3-url b now)) b)
+        (if (and (== st (storage.local)) (<= (. storage.blob size b) (http.max-body)))
+          (storage.headers (http.with-header (http.respond 200 (blob.all (. storage.blob local b))) "content-type" (storage.served-type b)) b)
+          (http.text 404 "no such file\n"))))))))
+
+; ---- removing: the record now, the object in S3 by a job
+(def storage.purge-later ((d db) (key bytes) now) db (jobs.enqueue d now (storage.kind-purge) key))
+(def storage.purge ((d db) id now) db
+  (if (not (storage.exists d id)) d (storage.purge-later (db-del d (storage.bkey id)) (. storage.blob key (storage.get d id)) now)))
+
+; ---- attachments (has_one_attached): NAME of the application's record (its key) names one blob
+(def storage.akey ((rec bytes) (name bytes)) bytes (bytes.cat3 "~asa/" (storage.lp rec) name))
+(def storage.attached ((d db) (rec bytes) (name bytes)) (let v (db-get d (storage.akey rec name) "") (if (== (len v) 8) (jobs.at64 v 0) -1)))
+(def storage.attach ((d db) (rec bytes) (name bytes) id now) db ; replaces, and purges, the blob attached before
+  (let old (storage.attached d rec name) (let d2 (db-put d (storage.akey rec name) (jobs.be64 id))
+    (if (and (>= old 0) (!= old id)) (storage.purge d2 old now) d2))))
+(def storage.detach ((d db) (rec bytes) (name bytes) now) db
+  (let old (storage.attached d rec name) (if (< old 0) d (storage.purge (db-del d (storage.akey rec name)) old now))))
+
+; ---- jobs: an app's --tick entry runs claimed jobs of these kinds with storage.start, makes the call it answers,
+; and gives the outcome to storage.after-put, storage.after-head or storage.after-delete
+(def storage.start ((d db) (j jobs.job)) storage.go
+  (let a (. jobs.job args j) (let k (. jobs.job kind j)
+    (if (== k (storage.kind-purge)) (make storage.go del (s3.delete-req (s3.plain-path a)) d)
+      (let id (jobs.at64 a 0)
+        (if (not (storage.exists d id)) (if (== k (storage.kind-upload)) (make storage.go skip (storage.purge-later (jobs.done d j) (bytes.slice a 8 (len a)) (. jobs.job due j))) (make storage.go skip (jobs.done d j)))
+          (let b (storage.get d id) (let st (. storage.blob state b) (let path (s3.plain-path (. storage.blob key b))
+            (if (and (== k (storage.kind-upload)) (== st (storage.local))) (make storage.go put (s3.put-blob-req path (. storage.blob local b) (. storage.blob content-type b) (. storage.blob size b)) d)
+            (if (and (== k (storage.kind-verify)) (== st (storage.direct))) (make storage.go head (s3.head-req path) d)
+              (make storage.go skip (jobs.done d j)))))))))))))
+(def storage.now-stored ((d db) (j jobs.job) (etag bytes) now) db ; after an upload: stored, or, if purged meanwhile, delete the object again
+  (if (not (jobs.owned d j)) d
+    (let a (. jobs.job args j) (let id (jobs.at64 a 0)
+      (if (not (storage.exists d id)) (storage.purge-later (jobs.done d j) (bytes.slice a 8 (len a)) now)
+        (jobs.done (storage.put d (storage.with-state (storage.get d id) (storage.stored) "" etag)) j))))))
+(def storage.after-put ((d db) (j jobs.job) (o s3.put-out) now) db ; PUT is idempotent: every failure is retried
+  (case s3.put-out o (stored (e) (storage.now-stored d j e now)) (exists () (storage.now-stored d j "" now))
+    (throttled () (jobs.retry d j now (storage.max-attempts))) (server-error (s) (jobs.retry d j now (storage.max-attempts)))
+    (denied (c) (jobs.retry d j now (storage.max-attempts))) (wrong-region (g) (jobs.retry d j now (storage.max-attempts)))
+    (no-bucket () (jobs.retry d j now (storage.max-attempts))) (unreachable (t) (jobs.retry d j now (storage.max-attempts)))
+    (nonconforming (s b) (jobs.retry d j now (storage.max-attempts)))))
+(def storage.after-head ((d db) (j jobs.job) (o s3.head-out) now) db
+  (case s3.head-out o
+    (found (n e) (if (not (jobs.owned d j)) d (let id (jobs.at64 (. jobs.job args j) 0)
+      (if (not (storage.exists d id)) (jobs.done d j)
+        (let b (storage.get d id) (if (== n (. storage.blob size b)) (jobs.done (storage.put d (storage.with-state b (storage.stored) "" e)) j)
+          (jobs.fail (storage.purge d id now) j))))))) ; not the size declared: the file is refused and the object deleted
+    (missing () (jobs.retry d j now 3)) ; the client said it had finished: look a few times, then give up
+    (throttled () (jobs.retry d j now (storage.max-attempts))) (server-error (s) (jobs.retry d j now (storage.max-attempts)))
+    (denied (c) (jobs.retry d j now (storage.max-attempts))) (wrong-region (g) (jobs.retry d j now (storage.max-attempts)))
+    (no-bucket () (jobs.retry d j now (storage.max-attempts))) (unreachable (t) (jobs.retry d j now (storage.max-attempts)))
+    (nonconforming (s b) (jobs.retry d j now (storage.max-attempts)))))
+(def storage.after-delete ((d db) (j jobs.job) (o s3.delete-out) now) db
+  (case s3.delete-out o (deleted () (jobs.done d j))
+    (throttled () (jobs.retry d j now (storage.max-attempts))) (server-error (s) (jobs.retry d j now (storage.max-attempts)))
+    (denied (c) (jobs.retry d j now (storage.max-attempts))) (wrong-region (g) (jobs.retry d j now (storage.max-attempts)))
+    (no-bucket () (jobs.done d j)) (unreachable (t) (jobs.retry d j now (storage.max-attempts)))
+    (nonconforming (s b) (jobs.retry d j now (storage.max-attempts)))))
+
+; ---- tests
+(def storage.t-png () bytes ; a 640x480 PNG's first bytes
+  (bytes.concat "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\x80\x00\x00\x01\xe0\x08\x02\x00\x00\x00" "rest of the image"))
+(def storage.t-jpeg () bytes (bytes.concat "\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08\x00\x78\x00\xa0\x03" "..."))
+(def storage.t-ent () bytes (bytes 32 i (* i 3)))
+(def storage.t-up (owner public (data bytes) (name bytes)) storage.upload (new storage.upload owner public name "text/html" data))
+(def storage.t-one ((data bytes) public) storage.made (storage.create (db-empty) 1000 (storage.t-ent) (storage.t-up 7 public (blob-of data) "me.png")))
+(def storage.t-claim ((d db) now) jobs.job (jobs.ran (jobs.pick d now (storage.lease))))
+(def storage.t-after ((d db) now) db (jobs.after (jobs.pick d now (storage.lease))))
+(def storage.go-kind ((g storage.go)) (case storage.go g (put (q d) 1) (head (q d) 2) (del (q d) 3) (skip (d) 0)))
+(def storage.go-db ((g storage.go)) db (case storage.go g (put (q d) d) (head (q d) d) (del (q d) d) (skip (d) d)))
+(def storage.t-stored ((m storage.made)) db ; create, run its upload job, S3 says stored
+  (let d (. storage.made db m) (let j (storage.t-claim d 2000) (storage.after-put (storage.t-after d 2000) j (make s3.put-out stored "etag1") 2100))))
+(test storage-create (let m (storage.t-one (storage.t-png) 0) (let b (storage.get (. storage.made db m) (. storage.made id m))
+  (and (and (== (. storage.made id m) 1) (bytes.eq (. storage.blob content-type b) "image/png"))
+    (and (and (== (. storage.blob width b) 640) (== (. storage.blob height b) 480))
+      (and (and (== (. storage.blob state b) 0) (== (. storage.blob size b) 46)) (and (bytes.eq (. storage.blob key b) "blobs/181b1e2124272a2d303336393c3f4245") (== (jobs.queued (. storage.made db m)) 1))))))))
+(test storage-sniff-not-declared (let b (storage.get (. storage.made db (storage.t-one "<script>alert(1)</script>" 1)) 1)
+  (and (bytes.eq (. storage.blob content-type b) "text/html") (and (not (storage.image b)) (bytes.eq (storage.served-type b) "application/octet-stream")))))
+(test storage-jpeg-size (and (== (storage.width (storage.t-jpeg)) 160) (== (storage.height (storage.t-jpeg)) 120)))
+(test storage-roundtrip (let m (storage.t-one (storage.t-png) 1) (let b (storage.get (. storage.made db m) 1)
+  (and (bytes.eq (storage.enc (storage.dec 1 (storage.enc b))) (storage.enc b)) (bytes.eq (blob.all (. storage.blob local b)) (storage.t-png))))))
+(test storage-upload-job (let m (storage.t-one (storage.t-png) 0) (let d (. storage.made db m)
+  (case storage.go (storage.start (storage.t-after d 2000) (storage.t-claim d 2000))
+    (put (q d2) (and (bytes.eq (. s3.blob-req path q) "/blobs/181b1e2124272a2d303336393c3f4245") (and (bytes.eq (blob.all (. s3.blob-req body-blob q)) (storage.t-png)) (bytes.eq (. s3.blob-req content-type q) "image/png"))))
+    (head (q d2) 0) (del (q d2) 0) (skip (d2) 0)))))
+(test storage-stored (let d (storage.t-stored (storage.t-one (storage.t-png) 0)) (let b (storage.get d 1)
+  (and (and (== (. storage.blob state b) 1) (bytes.eq (. storage.blob etag b) "etag1")) (and (bytes.eq (. storage.blob local b) "") (== (jobs.queued d) 0))))))
+(test storage-upload-retries (let d (. storage.made db (storage.t-one (storage.t-png) 0))
+  (let d2 (storage.after-put (storage.t-after d 2000) (storage.t-claim d 2000) (make s3.put-out throttled) 2100) (and (== (jobs.queued d2) 1) (== (. storage.blob state (storage.get d2 1)) 0)))))
+(test storage-purged-during-upload (let d (. storage.made db (storage.t-one (storage.t-png) 0)) (let j (storage.t-claim d 2000)
+  (let d2 (storage.after-put (storage.purge (storage.t-after d 2000) 1 2050) j (make s3.put-out stored "e") 2100)
+    (and (not (storage.exists d2 1)) (== (storage.go-kind (storage.start d2 (storage.t-claim d2 3000))) 3))))))
+(test storage-decide (let d (storage.t-stored (storage.t-one (storage.t-png) 0))
+  (and (and (storage.allowed (storage.decide d 7 1)) (not (storage.allowed (storage.decide d 8 1))))
+    (and (not (storage.allowed (storage.decide d -1 1))) (not (storage.allowed (storage.decide d 7 2)))))))
+(test storage-public-anyone (storage.allowed (storage.decide (. storage.made db (storage.t-one (storage.t-png) 1)) -1 1)))
+(test storage-link-serves-redirect (let d (storage.t-stored (storage.t-one (storage.t-png) 0)) (let p (storage.link (storage.decide d 7 1) 9000)
+  (let r (storage.serve d p 5000)
+    (and (and (== (http.status r) 303) (bytes.contains (. http.response headers r) "location: https://s3.test/blobs/181b1e2124272a2d303336393c3f4245?X-Amz-Expires=300&response-content-disposition=inline%3B%20filename%3D%22me.png%22&response-content-type=image%2Fpng&X-Amz-Algorithm="))
+      (bytes.contains (. http.response headers r) "content-disposition: inline; filename=\"me.png\""))))))
+(test storage-link-local-bytes (let m (storage.t-one "hello" 0) (let r (storage.serve (. storage.made db m) (storage.link (storage.decide (. storage.made db m) 7 1) 9000) 5000)
+  (and (and (== (http.status r) 200) (bytes.eq (http.body r) "hello")) (bytes.contains (. http.response headers r) "content-type: application/octet-stream\r\nx-content-type-options: nosniff")))))
+(test storage-link-expires-and-tamper (let d (storage.t-stored (storage.t-one (storage.t-png) 0)) (let p (storage.link (storage.decide d 7 1) 9000)
+  (and (and (== (http.status (storage.serve d p 9000)) 404) (== (storage.check p 8999) 1))
+    (and (== (storage.check (bytes.concat "/blobs/1/9001/" (storage.seg p 3)) 10) -1) (== (storage.check "/blobs/2/9000/00" 10) -1))))))
+(test storage-denied-no-link (bytes.eq (storage.link (storage.decide (storage.t-stored (storage.t-one (storage.t-png) 0)) 8 1) 9000) ""))
+(test storage-attach-replaces (let d (storage.t-stored (storage.t-one (storage.t-png) 0))
+  (let d2 (. storage.made db (storage.create d 3000 (storage.t-ent) (storage.t-up 7 0 (blob-of "two") "b.txt")))
+    (let d3 (storage.attach (storage.attach d2 "u/7" "avatar" 1 3000) "u/7" "avatar" 2 3001)
+      (and (and (== (storage.attached d3 "u/7" "avatar") 2) (not (storage.exists d3 1))) (and (storage.exists d3 2) (== (storage.attached d3 "u/8" "avatar") -1)))))))
+(test storage-direct (let m (storage.direct-create (db-empty) 1000 (storage.t-ent) (storage.t-up 7 0 "" "big.mov") 5000000) (let d (. storage.made db m)
+  (case storage.access (storage.decide d 7 1)
+    (allow (g) (let d2 (storage.confirm d g 1000) (let j (storage.t-claim d2 2000) (let d3 (storage.t-after d2 2000)
+      (and (and (bytes.starts-with (storage.upload-url g 1000) "https://s3.test/blobs/181b1e2124272a2d303336393c3f4245?X-Amz-Expires=900&") (== (storage.go-kind (storage.start d3 j)) 2))
+        (and (== (. storage.blob state (storage.get (storage.after-head d3 j (make s3.head-out found 5000000 "e") 2100) 1)) 1)
+          (not (storage.exists (storage.after-head d3 j (make s3.head-out found 4 "e") 2100) 1))))))))
+    (deny (s) 0)))))
+
+; ---- proofs
+; a private file is readable only by its owner: decide allows nobody else, whatever the database holds
+(prove storage-private-owner-only ((d db) viewer id)
+  (or (not (storage.allowed (storage.decide d viewer id))) (or (!= (storage.public d id) 0) (and (>= viewer 0) (== (storage.owner d id) viewer)))))
+; and a file that does not exist is never allowed
+(prove storage-missing-denied ((d db) viewer id) (or (storage.exists d id) (not (storage.allowed (storage.decide d viewer id)))))
+; an upload outcome recorded after the job lost its lease changes nothing
+(prove storage-lost-lease-noop ((d db) (j jobs.job) (e bytes) now (k bytes))
+  (or (jobs.owned d j) (bytes.eq (db-get (storage.now-stored d j e now) k "?") (db-get d k "?"))))
+; a direct upload is readable by its owner as soon as it is recorded: the owner and the key are read back from the
+; record just written (a summary, so callers such as the feed's direct-upload need not expand the record's encoding)
+(summary storage-direct-readable storage.direct-create ((d db) now (e bytes) (u storage.upload) size) m
+  (or (or (< size 0) (< (. storage.upload owner u) 0)) (storage.may-read (. storage.made db m) (. storage.upload owner u) (. storage.made id m))))

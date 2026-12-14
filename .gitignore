@@ -1,0 +1,13 @@
+build/
+*.bin
+dumps/
+__pycache__/
+*.pyc
+.DS_Store
+.pure-cache/
+editors/vscode/node_modules/
+bench/web/**/node_modules/
+bench/web/axum/target/
+bench/web/todo/out/
+bench/web/todo/angular/dist/
+bench/web/todo/angular/.angular/

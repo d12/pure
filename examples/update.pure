@@ -1,0 +1,97 @@
+; load: lib/bytes.pure lib/list.pure
+; Array updates: (set a i v) and (bset s i v) are copies with one element replaced, and a loop that owns its
+; accumulator does them in place (docs/design.md, "Loops that own their accumulator").  Each fold below is O(n);
+; with copying updates the sieve of 20M would never finish.
+(def upd.squares (n) (arr int) (for i 0 n a (arr n j 0) (set a i (* i i))))
+(def upd.reverse ((s bytes)) bytes (let n (len s) (for i 0 n o s (bset o (- (- n 1) i) (bget s i 0)))))
+(def upd.histogram ((xs (arr int)) k) (arr int) ; counts of each value in [0, k); others ignored
+  (for i 0 (len xs) h (arr k j 0) (let x (get xs i 0) (if (and (>= x 0) (< x k)) (set h x (+ (get h x 0) 1)) h))))
+(def upd.sieve (n) bytes ; byte i is 1 iff i is prime, for i < n; the inner loop takes the outer one's block over
+  (for i 0 n s (bytes n j (>= j 2))
+    (if (or (== (bget s i 0) 0) (> (* i i) n)) s
+      (for j 0 (+ (/ (- n (* i i)) i) 1) t s (bset t (+ (* i i) (* j i)) 0)))))
+(def upd.count-primes (n) int (let s (upd.sieve n) (for i 0 n c 0 (+ c (bget s i 0)))))
+(def upd.insertion-sort ((xs (arr int))) (arr int) ; sorts a copy of xs, shifting in place: no copy per insert
+  (for i 1 (len xs) a xs
+    (let x (get a i 0) (let p (while k 0 i p i (and (> p 0) (> (get a (- p 1) 0) x)) (- p 1))
+      (set (for k 0 (- i p) b a (set b (- i k) (get b (- (- i k) 1) 0))) p x)))))
+(rec upd.buf (a (arr int)) (n int))
+(def upd.evens ((xs (arr int))) (arr int) ; the even values in one pass: the loop owns the array inside its (array, count) record
+  (let b (for i 0 (len xs) acc (new upd.buf (arr (len xs) j 0) 0)
+           (let x (get xs i 0) (if (== (% x 2) 0) (new upd.buf (set (. upd.buf a acc) (. upd.buf n acc) x) (+ (. upd.buf n acc) 1)) acc)))
+    (list.take<int> (. upd.buf a b) (. upd.buf n b))))
+(def upd.index ((d db) (ws (arr bytes))) db ; a db accumulator too: db-put/db-del in place, nodes copied only from d
+  (for i 0 (len ws) m d (let w (get ws i "") (if (db-has m w) (db-del m w) (db-put m w (bytes.format-int i))))))
+(def upd.grid (n) db ; the inner loop takes the outer one's db over
+  (for i 0 n m (db-empty) (for j 0 n t m (db-put t (bytes.concat (bytes.format-int (+ 1000 i)) (bytes.format-int (+ 1000 j))) "x"))))
+(def upd.key (i) bytes ; keys of mixed lengths and prefixes, so leaves grow at both ends and change their shared prefix
+  (let r (% (* i 2654435761) 1000003) (if (== (% r 3) 0) (bytes.format-int r) (if (== (% r 3) 1) (bytes.concat "k/" (bytes.format-int (% r 5000))) (bytes.concat "k/long/key/" (bytes.format-int r))))))
+(def upd.put ((m db) (k bytes) (v bytes)) db (db-put m k v)) ; a call: the loop below does not own its db
+(def upd.mix-owned (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (db-put m k (bytes.format-int i))))))
+(def upd.mix-copied (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (upd.put m k (bytes.format-int i))))))
+(def upd.same ((a db) (b db)) int
+  (and (== (db-count a) (db-count b)) (for i 0 (db-count a) ok 1 (let k (db-nth a i "") (and ok (and (bytes-same k (db-nth b i "")) (bytes-same (db-get a k "?") (db-get b k "!"))))))))
+(def upd.words (n) (arr bytes) (arr n i (bytes.format-int (% (* i 7919) 1009))))
+(def upd.numbers (n) bytes ; "0,1,...,n-1,": in production code bytes.concat is inlined and the loop appends in place
+  (for i 0 n o "" (bytes.concat o (bytes.concat (bytes.format-int i) ","))))
+(def upd.numbers-100k () int (len (upd.numbers 100000)))
+(def upd.lines (n) bytes ; "0\n1\n...": two appends a step, the inner one's result bound by the inliner: both in place
+  (for i 0 n o "" (bytes.concat (bytes.concat o (bytes.format-int i)) "\n")))
+(def upd.lines-200k () int (len (upd.lines 200000)))
+(def upd.stale (n) bytes ; reads the accumulator after an append to it: copies (one "a" a step), never in place (two)
+  (for i 0 n o "" (let t (bytes.concat o "ab") (bytes.concat o (bytes.slice t (len o) (+ (len o) 1))))))
+(def upd.collect (n) (arr int) ; the multiples of 3 below n: list.push and list.concat in an owning loop push in place too
+  (for i 0 n a (arr 0 j 0) (if (== (% i 3) 0) (list.push<int> a i) (if (== i 1) (list.concat<int> a (arr 0 j 0)) a))))
+(def upd.collect-200k () int (len (upd.collect 600000)))
+(rec upd.esc (out bytes) (n int))
+(def upd.escape-lt ((s bytes)) bytes ; "<" as "&lt;": the output is a field of a record accumulator beside a count, appended in place
+  (. upd.esc out (for i 0 (len s) st (new upd.esc "" 0)
+    (let c (bget s i 0) (if (== c 60) (new upd.esc (bytes.concat (. upd.esc out st) "&lt;") (+ (. upd.esc n st) 1))
+      (new upd.esc (bytes.concat (. upd.esc out st) (bytes 1 j c)) (. upd.esc n st)))))))
+(rec upd.scan (out bytes) (at (arr int)))
+(def upd.mark-lt ((s bytes)) upd.scan ; the escaped text and where each "<" was: two fields of one record appended in place
+  (for i 0 (len s) st (new upd.scan "" (arr 0 j 0))
+    (let c (bget s i 0) (if (== c 60) (new upd.scan (bytes.concat (. upd.scan out st) "&lt;") (list.push<int> (. upd.scan at st) i))
+      (new upd.scan (bytes.concat (. upd.scan out st) (bytes 1 j c)) (. upd.scan at st))))))
+(rec upd.pt (x int) (y int) (moves int))
+(def upd.walk (n) upd.pt ; a state record rebuilt each step: in production code its block is the accumulator, changed in place
+  (for i 0 n p (new upd.pt 0 0 0) (if (== (% i 3) 0) p (new upd.pt (+ (. upd.pt x p) i) (- (. upd.pt y p) (. upd.pt x p)) (+ (. upd.pt moves p) 1)))))
+(def upd.walk-ints (n) (arr int) ; the same walk with an array accumulator
+  (for i 0 n p (arr 3 j 0) (if (== (% i 3) 0) p (let x (get p 0 0) (set (set (set p 0 (+ x i)) 1 (- (get p 1 0) x)) 2 (+ (get p 2 0) 1))))))
+(def upd.walk-twice (n) int ; the first walk's result starts the second loop: copied, so it stays as it was
+  (let a (upd.walk n) (let b (for i 0 n p a (new upd.pt (+ (. upd.pt x p) 1) (. upd.pt y p) (. upd.pt moves p))) (- (. upd.pt x b) (. upd.pt x a)))))
+(def upd.walk-1m () int (. upd.pt moves (upd.walk 1000000)))
+(def upd.escape-1m () int (len (upd.escape-lt (bytes 1000000 i (if (== (% i 7) 0) 60 97)))))
+(def upd.primes-20m () int (upd.count-primes 20000000))
+(def upd.sort-20k () int (let a (upd.insertion-sort (arr 20000 i (% (* i 7919) 20011))) (get a 19999 0)))
+
+(test upd-squares (== (get (upd.squares 1000) 999 0) 998001))
+(test upd-reverse (bytes-same (upd.reverse "stressed") "desserts"))
+(test upd-histogram (let h (upd.histogram (arr 10 i (% i 4)) 3) (and (== (len h) 3) (and (== (get h 0 0) 3) (== (get h 2 0) 2)))))
+(test upd-primes (and (== (upd.count-primes 100) 25) (== (upd.count-primes 1000000) 78498)))
+(test upd-keeps-input (let xs (arr 3 i (- 3 i)) (let ys (upd.insertion-sort xs) (and (== (get xs 0 0) 3) (== (get ys 0 0) 1)))))
+(test upd-sorts (let a (upd.insertion-sort (arr 500 i (% (* i 37) 101))) (for i 1 500 ok 1 (and ok (<= (get a (- i 1) 0) (get a i 0))))))
+(test upd-evens (let e (upd.evens (arr 10 i (- 9 i))) (and (== (len e) 5) (and (== (get e 0 0) 8) (== (get e 4 0) 0)))))
+(test upd-out-of-range (let a (set (arr 2 i 7) 2 1) (and (== (len a) 2) (== (get a 1 0) 7))))
+(test upd-db-toggles (let d (upd.index (db-empty) (upd.words 3000)) (and (== (db-count d) (for i 0 1009 c 0 (+ c (% (for j 0 3000 k 0 (+ k (== (% (* j 7919) 1009) i))) 2)))) (db-has d "0"))))
+(test upd-db-keeps-start (let d0 (db-put (db-put (db-empty) "a" "1") "b" "2") (let d1 (upd.index d0 (upd.words 1500))
+  (and (== (db-count d0) 2) (and (bytes-same (db-get d0 "a" "") "1") (and (db-has d1 "a") (== (db-count d1) 520)))))))
+(test upd-db-result-shared (let d (upd.index (db-empty) (upd.words 1009)) (let e (db-put d "zz" "") (let f (db-del d "0")
+  (and (== (db-count e) 1010) (and (== (db-count d) 1009) (and (== (db-count f) 1008) (db-has d "0"))))))))
+(test upd-db-grid (let g (upd.grid 60) (and (== (db-count g) 3600) (bytes-same (db-nth g 61 "") "10011001"))))
+(test upd-db-mixed-matches-copies (upd.same (upd.mix-owned 20000) (upd.mix-copied 20000)))
+(test upd-db-mixed-twice (let a (upd.mix-owned 3000) (let b (for i 0 3000 m a (db-put m (upd.key (+ i 5000)) "x")) (and (upd.same a (upd.mix-copied 3000)) (> (db-count b) (db-count a))))))
+(test upd-collect (let a (upd.collect 10) (and (== (len a) 4) (== (get a 3 0) 9))))
+(test upd-mark-lt (let r (upd.mark-lt "a<b<") (and (bytes-same (. upd.scan out r) "a&lt;b&lt;") (== (get (. upd.scan at r) 1 0) 3))))
+(test upd-escape (bytes-same (upd.escape-lt "a<b<") "a&lt;b&lt;"))
+(test upd-lines (and (bytes-same (upd.lines 3) "0\n1\n2\n") (== (len (upd.lines 1000)) 3890)))
+(test upd-stale (bytes-same (upd.stale 5) "aaaaa"))
+(test upd-walk (let p (upd.walk 1000) (let q (upd.walk-ints 1000) (and (== (. upd.pt x p) (get q 0 0)) (and (== (. upd.pt y p) (get q 1 0)) (== (. upd.pt moves p) 666))))))
+(test upd-walk-twice (== (upd.walk-twice 50) 50))
+(test upd-numbers (and (bytes-same (upd.numbers 4) "0,1,2,3,") (== (len (upd.numbers 1000)) 3890)))
+(prove upd-db-index-put ((d db) (w bytes)) (if (db-has d w) 1 (db-has (upd.index d (arr 1 i w)) w)))
+(prove set-len ((xs (arr int)) i v) (== (len (set xs i v)) (len xs)))
+(prove set-reads-back ((xs (arr int)) i v) (if (and (>= i 0) (< i (len xs))) (== (get (set xs i v) i 0) v) 1))
+(prove set-others ((xs (arr int)) i j v) (if (!= i j) (== (get (set xs i v) j 0) (get xs j 0)) 1))
+(prove bset-low-byte ((s bytes) i v) (if (and (>= i 0) (< i (len s))) (== (bget (bset s i v) i 0) (band v 255)) 1))
+(prove wrong-set-reads-back ((xs (arr int)) i v) (== (get (set xs i v) i 0) v))

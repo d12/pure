@@ -1,0 +1,22 @@
+; load: lib/bytes.pure lib/utf8.pure lib/sys.pure
+; columns: stdin's lines laid out in columns down then across, as ls does, to fit the terminal's width (the input's
+; cols, asked from the terminal each step; 80 when output is not a terminal, or --width N).  Names ending in "/" are
+; bold blue when stdout is a terminal and NO_COLOR is unset (sys.color-ok, sys.paint).
+;   ls -p | pure run lib/bytes.pure lib/utf8.pure lib/sys.pure examples/columns.pure col.main [--width N]
+(rec col.in (args (arr bytes)) (env (arr bytes)) (stdin bytes) (tty int) (cols int))
+(def col.width ((x col.in)) (sys.option-int (. col.in args x) "--width" (if (> (. col.in cols x) 0) (. col.in cols x) 80)))
+(def col.layout ((items (arr bytes)) width on) bytes
+  (let n (len items) (let w (for i 0 n m 0 (max m (utf8.count (get items i "")))) ; widest item, in characters
+    (let c (max 1 (/ (+ width 2) (+ w 2))) (let r (/ (+ n (- c 1)) c) ; columns that fit, then rows
+      (flat r i (flat (+ c 1) j (if (== j c) "\n" (let k (+ i (* r j)) (if (>= k n) ""
+        (let s (get items k "") (let last (or (== j (- c 1)) (>= (+ k r) n))
+          (bytes.concat (if (bytes.ends-with s "/") (sys.paint "1;34" s on) s)
+            (if last "" (bytes (- (+ w 2) (utf8.count s)) q 32)))))))))))))))
+(def col.main ((x col.in)) sys.out
+  (sys.ok (col.layout (sys.lines (. col.in stdin x)) (col.width x) (sys.color-ok (. col.in tty x) (. col.in env x)))))
+
+(def col.items () (arr bytes) (sys.lines "alpha\nbeta/\ngamma\ndelta\nepsilon\nζήτα\n"))
+(test col-fits (bytes.eq (col.layout (col.items) 30 0) "alpha    gamma    epsilon\nbeta/    delta    ζήτα\n"))
+(test col-one-column (bytes.eq (col.layout (col.items) 5 0) "alpha\nbeta/\ngamma\ndelta\nepsilon\nζήτα\n"))
+(test col-color (bytes.eq (col.layout (sys.lines "a/\nb\n") 80 1) "\x1b[1;34ma/\x1b[0m  b\n"))
+(test col-empty (== (len (col.layout (arr 0 i "") 80 0)) 0))

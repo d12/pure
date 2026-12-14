@@ -1,0 +1,22 @@
+; load: lib/bytes.pure lib/table.pure lib/time.pure lib/pgcopy.pure
+; Questions to a live database (docs/query.md).  A small shop: load it, then ask it things without writing or deploying
+; a handler.  The store is opened read-only beside a running pure serve, and every question sees one snapshot.
+;   printf '1\tAda\t3\n2\tBob\t0\n3\tCy\t12\n' | pure load lib/bytes.pure lib/table.pure lib/time.pure lib/pgcopy.pure examples/query.pure --db /tmp/shop --rows shop.row=-
+;   pure query lib/bytes.pure lib/table.pure lib/time.pure lib/pgcopy.pure examples/query.pure --db /tmp/shop '(shop.customer.count d)' '(. shop.customer name (shop.customer.get d 3))'
+;   pure query ... --db /tmp/shop < questions.txt         (a console: one form per line; (def ...) adds a helper)
+(table shop.customer "c" (id int) (name bytes) (orders int) (key id) (index by-orders orders))
+(def shop.row ((d db) (l bytes)) pg.row
+  (case shop.customer.saved (shop.customer.save d (new shop.customer (pg.int l 0) (pg.raw l 1) (pg.int l 2)))
+    (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "taken"))))
+(def shop.busy ((d db) n) (arr bytes) ; names of customers with at least n orders, in id order: a helper a query can call
+  (let all (arr (shop.customer.count d) i (shop.customer.nth d i))
+    (let keep (arr (len all) i (>= (. shop.customer orders (get all i (shop.customer.get d 0))) n))
+      (arr (for i 0 (len keep) c 0 (+ c (get keep i 0))) k
+        (. shop.customer name (get all (while i 0 (len keep) r -1 (< r 0) (if (and (get keep i 0) (== k (for j 0 i c 0 (+ c (get keep j 0))))) i -1)) (shop.customer.get d 0)))))))
+(def shop.d ((r pg.row)) db (case pg.row r (put (d) d) (skip () (db-empty)) (bad (w) (db-empty))))
+(def shop.three () db (shop.d (shop.row (shop.d (shop.row (shop.d (shop.row (shop.customer.stamp (db-empty)) "1\tAda\t3")) "2\tBob\t0")) "3\tCy\t12")))
+(test shop-busy (let b (shop.busy (shop.three) 3) (and (== (len b) 2) (and (bytes.eq (get b 0 "") "Ada") (bytes.eq (get b 1 "") "Cy")))))
+(def shop.rename ((d db) id (name bytes)) db ; an operation for pure query --write: the database after the change, unchanged if no such row
+  (if (not (shop.customer.has d id)) d (let r (shop.customer.get d id)
+    (case shop.customer.saved (shop.customer.save d (new shop.customer id name (. shop.customer orders r))) (ok (d2) d2) (taken (x) d)))))
+(test shop-rename (let d (shop.rename (shop.three) 2 "Bea") (and (bytes.eq (. shop.customer name (shop.customer.get d 2)) "Bea") (bytes-same (db-get (shop.rename (shop.three) 9 "x") "q" "") ""))))

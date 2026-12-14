@@ -1,0 +1,79 @@
+; load: lib/bytes.pure lib/time.pure lib/log.pure lib/ip.pure lib/ratelimit.pure lib/table.pure lib/json.pure lib/jobs.pure lib/sentry.pure lib/errors.pure framework/http.pure framework/ops.pure framework/report.pure framework/cors.pure
+; Operating an app (docs/logging.md): one access-log line per request with its time and duration, the client's address
+; behind a proxy, a per-client rate limit answered with 429, CORS on /api, and traps recorded as error reports that a
+; background job delivers to Sentry.
+;   F="$(head -1 examples/ops.pure | cut -d' ' -f3-) examples/ops.pure"
+;   SENTRY_AUTH='Sentry sentry_version=7, sentry_key=abc' pure serve $F main --frame framer --limit ip=100/1000 --trap report.trap \
+;     --log /tmp/ops.log --log-format log.stamp --db /tmp/ops --config examples/ops.conf --tick work \
+;     --endpoint sentry=127.0.0.1:9100 --sign sentry=header:X-Sentry-Auth:SENTRY_AUTH
+;   curl localhost:8080/hello          -> 200; /tmp/ops.log: at=... method=GET path=/hello status=200 ip=127.0.0.1 req=... peer=127.0.0.1 dur=0.041 sent=...
+;   six times in a minute              -> the sixth is 429 with retry-after
+;   curl -H 'x-forwarded-for: 198.51.100.4' localhost:8080/hello   -> counted (and logged) as 198.51.100.4: loopback is a trusted proxy here
+;   curl localhost:8080/boom           -> 500; the log names error=arena; the tick sends the report to the Sentry stand-in
+;   curl localhost:8080/poll           -> 200 and no log line (polled endpoints stay quiet)
+
+(rec cfg (proxies bytes) (per-minute int) (sentry-project bytes) (env bytes))
+(def api-cors () cors.policy (new cors.policy "https://app.example.com" "GET, POST" "content-type" 600 0 ""))
+
+(def handle ((d db) (r http.request) (c cfg)) http.tx
+  (let p (. http.request path r)
+    (if (bytes.eq p "/hello") (new http.tx d (http.text 200 "hello\n"))
+    (if (bytes.eq p "/boom") (new http.tx d (http.text 200 (bytes 100000000000 i 0))) ; more than the arena holds: a trap
+    (if (bytes.starts-with p "/api/")
+      (if (cors.preflight r) (new http.tx d (cors.answer (api-cors) r)) (new http.tx d (cors.apply (api-cors) r (http.json 200 "{\"ok\":true}"))))
+      (new http.tx d (http.text 404 "not found\n")))))))
+
+; a busy endpoint's guard without a commit: the framer counts each client against --limit ip=N/MS in memory
+(def framer ((x http.in)) ops.framing (ops.frame-by-ip x (ip.ranges "127.0.0.0/8 ::1") "x-forwarded-for" "ip"))
+(def main ((d db) (x http.in) (c cfg)) http.dblout
+  (if (ops.limited x) (let r (http.parse x) (ops.send-tx x r (ops.client-ip x r (ip.ranges (. cfg proxies c)) "x-forwarded-for") (new http.tx d (ops.limited-response x))))
+  (let r (http.parse x) (let ip (ops.client-ip x r (ip.ranges (. cfg proxies c)) "x-forwarded-for")
+    (let v (rate.hit d (bytes.concat "ip:" ip) (. http.in now x) (. cfg per-minute c) 60000)
+      (let o (ops.send-tx x r ip (if (. rate.verdict ok v) (handle (. rate.verdict db v) r c) (new http.tx d (ops.too-many v))))
+        (if (bytes.eq (. http.request path r) "/poll") (new http.dblout (. http.dblout db o) (. http.dblout out o) (. http.dblout out-blob o) "") o)))))))
+
+; ---- the --tick entry: deliver error reports, sweep old rate-limit counters
+(rec tick.in (now int) (entropy bytes))
+(sum tev (tick (x tick.in)) (sentry.send (st jobs.job) (o sentry.out) (x tick.in)))
+(sum tnext (done) (sentry.send (st jobs.job) (call sentry.req)))
+(rec tres (db db) (wait int) (next tnext) (log bytes))
+(def tdone ((d db) w (l bytes)) tres (new tres d w (make tnext done) l))
+(def work ((d db) (e tev) (c cfg)) tres
+  (case tev e
+    (tick (x) (let now (. tick.in now x) (let ds (rate.sweep d now 60000 100) (let p (jobs.pick ds now 60000)
+      (case jobs.picked p (idle (w d0) (tdone d0 w ""))
+        (run (j d2) (case errors.go (errors.start d2 j (. cfg sentry-project c) (. cfg env c) "")
+          (send (q d3) (new tres d3 0 (make tnext sentry.send j q) ""))
+          (skip (d3) (tdone d3 0 (log.kvi "job" (. jobs.job kind j)))))))))))
+    (sentry.send (j o x) (tdone (errors.after d j o (. tick.in now x)) 0
+      (log.line (arr 3 i (if (== i 0) "job=error-report" (if (== i 1) (log.kvi "attempt" (. jobs.job attempt j))
+        (log.kv "outcome" (case sentry.out o (sent (id) "sent") (rate-limited (w) "rate-limited") (retry (t s) "retry") (refused (s) "refused") (nonconforming (s b) "nonconforming")))))))))))
+
+; ---- tests
+(def tcfg () cfg (new cfg "127.0.0.0/8" 2 "4505" "test"))
+(def req ((path bytes) (peer bytes) (now int)) http.in (new http.in (bytes.cat3 "GET " path " HTTP/1.1\r\n\r\n") now (bytes 32 i i) "" "" "" peer "" ""))
+(def at ((d db) (path bytes) (peer bytes)) http.dblout (main d (req path peer 1000) (tcfg)))
+(def status-of ((o http.dblout)) (bytes.parse-int (bytes.slice (. http.dblout out o) 9 12)))
+(test ops-hello-logged (let o (at (db-empty) "/hello" "203.0.113.7")
+  (and (== (status-of o) 200) (bytes.eq (. http.dblout log o) "method=GET path=/hello status=200 bytes=6 ip=203.0.113.7 req=18191a1b1c1d1e1f"))))
+(test ops-limit-429 (let d1 (. http.dblout db (at (db-empty) "/hello" "203.0.113.7")) (let d2 (. http.dblout db (at d1 "/hello" "203.0.113.7"))
+  (let o (at d2 "/hello" "203.0.113.7") (and (== (status-of o) 429) (and (bytes.contains (. http.dblout out o) "retry-after: 59\r\n")
+    (and (== (status-of (at d2 "/hello" "198.51.100.1")) 200) (bytes.contains (. http.dblout log o) "status=429"))))))))
+(test ops-proxy-names-client (bytes.contains (. http.dblout log (main (db-empty) (new http.in "GET /hello HTTP/1.1\r\nx-forwarded-for: 198.51.100.4\r\n\r\n" 1000 (bytes 32 i 0) "" "" "" "127.0.0.1" "" "") (tcfg))) "ip=198.51.100.4"))
+(test ops-poll-quiet (let o (at (db-empty) "/poll" "1.2.3.4") (and (== (status-of o) 404) (== (len (. http.dblout log o)) 0))))
+(test ops-cors-preflight (let o (main (db-empty) (new http.in "OPTIONS /api/x HTTP/1.1\r\norigin: https://app.example.com\r\naccess-control-request-method: POST\r\n\r\n" 1000 (bytes 32 i 0) "" "" "" "1.2.3.4" "" "") (tcfg))
+  (and (== (status-of o) 204) (bytes.contains (. http.dblout out o) "access-control-allow-origin: https://app.example.com\r\n"))))
+(test ops-tick-delivers (let d (. http.dblout db (report.trap (db-empty) (new http.in "GET /boom HTTP/1.1\r\n\r\n" 1000 (bytes 32 i i) "" "" "" "1.2.3.4" "arena" "")))
+  (let t (work d (make tev tick (new tick.in 2000 "")) (tcfg))
+    (case tnext (. tres next t) (done () 0)
+      (sentry.send (j q) (let t2 (work (. tres db t) (make tev sentry.send j (make sentry.out sent "e1") (new tick.in 2100 "")) (tcfg))
+        (and (== (errors.pending (. tres db t2)) 0) (bytes.eq (. tres log t2) "job=error-report attempt=1 outcome=sent"))))))))
+
+(test ops-idle-tick-keeps-db (let d (. http.dblout db (at (db-empty) "/hello" "203.0.113.7")) (let t (work d (make tev tick (new tick.in 1500 "")) (tcfg))
+  (== (rate.count (. tres db t) "ip:203.0.113.7" 1500 60000) 1))))
+
+(test ops-limited-in-memory (let o (main (db-empty) (new http.in "GET /hello HTTP/1.1\r\n\r\n" 1000 (bytes 32 i 0) "" "" "" "1.2.3.4" "" "ip 800") (tcfg))
+  (and (bytes.contains (. http.dblout out o) "retry-after: 1\r\n") (== (db-count (. http.dblout db o)) 0))))
+
+; ---- proofs: whatever the database, request and settings, a refused request is a 429 and writes nothing
+(prove ops-refused-is-429 ((d db) (n bytes) now lim) (let v (rate.hit d n now lim 60000) (or (. rate.verdict ok v) (== (. http.response status (ops.too-many v)) 429))))

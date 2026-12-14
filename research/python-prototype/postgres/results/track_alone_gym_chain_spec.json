@@ -1,0 +1,106 @@
+{
+  "total_tables": 191,
+  "observe_overhead_s": 0.02,
+  "files": {
+    "./spec/models/gym_chain_spec.rb": {
+      "examples": 2,
+      "sql_statements": 19,
+      "pg_read": [
+        "gym_chains",
+        "gym_edits",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "pg_written": [
+        "gym_chains",
+        "gym_walls",
+        "gyms"
+      ],
+      "pg_touched": 6,
+      "sql_read": [
+        "gym_chains",
+        "gym_edits",
+        "gym_slug_redirects",
+        "gym_walls",
+        "gyms",
+        "webhook_registrations"
+      ],
+      "sql_written": [
+        "gym_chains",
+        "gym_edits",
+        "gym_walls",
+        "gyms"
+      ],
+      "in_pg_not_sql": [
+
+      ],
+      "in_sql_not_pg": [
+
+      ],
+      "counters": {
+        "gym_chains": {
+          "seq_scan": 0,
+          "idx_scan": 8,
+          "n_tup_ins": 2,
+          "n_tup_upd": 0,
+          "n_tup_del": 1
+        },
+        "gym_slug_redirects": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_walls": {
+          "seq_scan": 2,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gyms": {
+          "seq_scan": 6,
+          "idx_scan": 0,
+          "n_tup_ins": 1,
+          "n_tup_upd": 2,
+          "n_tup_del": 0
+        },
+        "webhook_registrations": {
+          "seq_scan": 1,
+          "idx_scan": 0,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        },
+        "gym_edits": {
+          "seq_scan": 0,
+          "idx_scan": 1,
+          "n_tup_ins": 0,
+          "n_tup_upd": 0,
+          "n_tup_del": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "file": "./spec/models/gym_chain_spec.rb",
+      "example": "GymChain has a unique name, ignoring case",
+      "tables_touched": 1,
+      "read": 1,
+      "written": 1,
+      "sql": 5
+    },
+    {
+      "file": "./spec/models/gym_chain_spec.rb",
+      "example": "GymChain owns gyms and lets them go when it's deleted",
+      "tables_touched": 6,
+      "read": 6,
+      "written": 3,
+      "sql": 14
+    }
+  ]
+}

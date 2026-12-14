@@ -1,0 +1,15 @@
+; load: lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure lib/sys.pure
+; Case conversion of stdin, for any language: what Python's str.lower(), upper(), title() and casefold() give
+; (lib/case.pure: full mappings such as "ß" -> "SS", final sigma, title case).
+;   pure run lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure lib/sys.pure examples/caseconv.pure cc.main lower|upper|title|fold < FILE
+(def cc.convert ((how bytes) (s bytes)) bytes
+  (if (bytes.eq how "lower") (case.lower s) (if (bytes.eq how "upper") (case.upper s) (if (bytes.eq how "title") (case.title s) (case.fold s)))))
+(def cc.ok ((how bytes)) (or (or (bytes.eq how "lower") (bytes.eq how "upper")) (or (bytes.eq how "title") (bytes.eq how "fold"))))
+(def cc.main ((x sys.in)) sys.out
+  (let how (get (. sys.in args x) 0 "")
+    (if (cc.ok how) (sys.ok (cc.convert how (. sys.in stdin x))) (new sys.out "" "usage: cc.main lower|upper|title|fold < FILE\n" 2))))
+
+(test cc-upper (bytes.eq (. sys.out out (cc.main (new sys.in (arr 1 i "upper") (arr 0 i "") "Größe ΟΔΟΣ"))) "GRÖSSE ΟΔΟΣ"))
+(test cc-lower-final-sigma (bytes.eq (. sys.out out (cc.main (new sys.in (arr 1 i "lower") (arr 0 i "") "ΟΔΟΣ ΚΑΙ ΣΟΦΙΑ"))) "οδος και σοφια"))
+(test cc-title (bytes.eq (cc.convert "title" "élan VITAL") "Élan Vital"))
+(test cc-usage (== (. sys.out code (cc.main (new sys.in (arr 1 i "sideways") (arr 0 i "") "x"))) 2))

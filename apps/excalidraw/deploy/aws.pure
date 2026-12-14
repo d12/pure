@@ -1,0 +1,288 @@
+; load: lib/bytes.pure lib/json.pure lib/sys.pure
+; Pure Draw on AWS in one command: finds or creates everything apps/excalidraw/DEPLOY.md lists, then installs or
+; updates the app on the instance, and checks the site answers.  Safe to run again: each resource is looked up first
+; (by name or Name tag) and only made if missing, and a second run on a live instance is a zero-downtime update.
+;   pure run lib/bytes.pure lib/json.pure lib/sys.pure apps/excalidraw/deploy/aws.pure dp.main
+;     [--region R] [--domain D] [--name N] [--type T] [--ref GIT_REF] [--repo URL]
+; It drives the aws CLI (credentials from the environment or its profile) and never opens SSH: the instance is reached
+; through SSM Run Command, so the security group opens only 80 and 443.  Defaults: region from --region, AWS_REGION,
+; AWS_DEFAULT_REGION or the CLI's configuration (else us-east-1); name pure-draw; type t4g.small (Graviton); ref main
+; of https://github.com/d12/pure; domain: D if given (its A record is set when a Route 53 zone holds it), else
+; IP.sslip.io for the Elastic IP.
+; A step is one or more aws calls and the next step reads their results: the program is a state machine (phase).
+(rec dp.st (phase int) (region bytes) (name bytes) (type bytes) (ref bytes) (repo bytes) (domain bytes) (account bytes)
+  (bucket bytes) (vpc bytes) (sg bytes) (ami bytes) (inst bytes) (alloc bytes) (ip bytes) (cmd bytes) (t0 int) (tries int) (fresh int))
+(rec dp.in (args (arr bytes)) (env (arr bytes)) (now int) (state dp.st) (ran (arr sys.done)) (fetched (arr sys.resp)))
+(rec dp.out (out bytes) (err bytes) (code int) (again int) (state dp.st) (exec (arr sys.job)) (jobs int) (fetch (arr sys.req)) (sleep int))
+
+; ---- commands: fields separated by \x1f, so JSON and scripts need no quoting
+(def dp.job ((fields bytes)) sys.job (new sys.job (sys.split fields 31) "" (arr 2 i (if (== i 0) "AWS_PAGER=" "AWS_CLI_AUTO_PROMPT=off")) "" 900000))
+(def dp.aws ((st dp.st) (fields bytes)) sys.job (dp.job (bytes.join (arr 4 i (if (== i 0) "aws\x1f" (if (== i 1) fields (if (== i 2) "\x1f--region\x1f" (. dp.st region st))))))))
+(def dp.text ((st dp.st) (fields bytes)) sys.job (dp.aws st (bytes.concat fields "\x1f--output\x1ftext")))
+(def dp.pause (secs) sys.job (dp.job (bytes.concat "sleep\x1f" (bytes.format-int secs))))
+(def dp.no-req () (arr sys.req) (arr 0 i (sys.get "")))
+(def dp.go ((st dp.st) phase (say bytes) (jobs (arr sys.job))) dp.out (new dp.out say "" 0 1 (with dp.st st (phase phase)) jobs 1 (dp.no-req) 0))
+(def dp.go1 ((st dp.st) phase (say bytes) (j sys.job)) dp.out (dp.go st phase say (arr 1 i j)))
+(def dp.later ((st dp.st) phase (say bytes) secs (j sys.job)) dp.out (dp.go st phase say (arr 2 i (if (== i 0) (dp.pause secs) j)))) ; wait, then j
+(def dp.fail ((st dp.st) (msg bytes)) dp.out (new dp.out "" (bytes.cat3 "deploy: " msg "\n") 1 0 st (arr 0 i (dp.pause 0)) 1 (dp.no-req) 0))
+(def dp.ok-line ((what bytes)) bytes (bytes.cat3 "  ok  " what "\n"))
+
+; ---- results
+(def dp.none () sys.done (new sys.done -1 "" "" 0))
+(def dp.last ((x dp.in)) sys.done (get (. dp.in ran x) (- (len (. dp.in ran x)) 1) (dp.none)))
+(def dp.nth ((x dp.in) i) sys.done (get (. dp.in ran x) i (dp.none)))
+(def dp.out-of ((r sys.done)) bytes (bytes.trim (. sys.done out r)))
+(def dp.ok ((r sys.done)) (== (. sys.done code r) 0))
+(def dp.all-ok ((x dp.in)) (let a (. dp.in ran x) (while i 0 (len a) ok 1 ok (dp.ok (get a i (dp.none))))))
+(def dp.says ((r sys.done) (word bytes)) (bytes.contains (. sys.done err r) word))
+(def dp.missing ((r sys.done)) (or (dp.says r "NoSuchEntity") (or (dp.says r "Not Found") (dp.says r "404")))) ; a lookup that found nothing
+(def dp.null ((s bytes)) (or (== (len s) 0) (bytes.eq s "None")))
+(def dp.why ((r sys.done)) bytes (let e (bytes.trim (. sys.done err r)) (if (== (len e) 0) (bytes.concat "exit status " (bytes.format-int (. sys.done code r))) e)))
+(def dp.failed ((st dp.st) (what bytes) (r sys.done)) dp.out
+  (dp.fail st (bytes.cat3 what ": " (if (== (. sys.done code r) -1) "the aws CLI did not start (is it installed and on PATH?)" (dp.why r)))))
+(def dp.col ((s bytes) n) bytes (bytes.split-nth (bytes.split-nth s 10 0) 9 n)) ; column n of the first line of text output
+
+; ---- names
+(def dp.role ((st dp.st)) bytes (bytes.concat (. dp.st name st) "-node"))
+(def dp.s3-url ((st dp.st)) bytes (bytes.join (arr 5 i (if (== i 0) "https://" (if (== i 1) (. dp.st bucket st) (if (== i 2) ".s3." (if (== i 3) (. dp.st region st) ".amazonaws.com/draw")))))))
+(def dp.arm ((t bytes)) ; Graviton families have a g after the generation digit: t4g, m7g, c7gn, r8g
+  (let f (bytes.split-nth t 46 0) (while i 1 (len f) r 0 (not r) (and (== (bget f i 0) 103) (and (>= (bget f (- i 1) 0) 48) (<= (bget f (- i 1) 0) 57))))))
+(def dp.ami-param ((st dp.st)) bytes
+  (bytes.cat3 "/aws/service/canonical/ubuntu/server/24.04/stable/current/" (if (dp.arm (. dp.st type st)) "arm64" "amd64") "/hvm/ebs-gp3/ami-id"))
+(def dp.trust () bytes "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}")
+(def dp.policy ((st dp.st)) bytes ; backups may be added under draw/ and listed there, nothing else: restores use other credentials
+  (let b (. dp.st bucket st)
+    (bytes.join (arr 5 i (if (== i 0) "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":\"arn:aws:s3:::"
+      (if (== i 1) b (if (== i 2) "/draw/*\"},{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::"
+        (if (== i 3) b "\",\"Condition\":{\"StringLike\":{\"s3:prefix\":\"draw/*\"}}}]}"))))))))
+(def dp.tag ((kind bytes) (st dp.st)) bytes (bytes.join (arr 5 i (if (== i 0) "ResourceType=" (if (== i 1) kind (if (== i 2) ",Tags=[{Key=Name,Value=" (if (== i 3) (. dp.st name st) "}]")))))))
+
+; ---- options
+(def dp.opt ((x dp.in) (name bytes) (d bytes)) bytes (sys.option (. dp.in args x) name d))
+(def dp.region0 ((x dp.in)) bytes
+  (let e (. dp.in env x) (dp.opt x "--region" (sys.env-get e "AWS_REGION" (sys.env-get e "AWS_DEFAULT_REGION" "")))))
+(def dp.start ((x dp.in)) dp.st
+  (new dp.st 0 (dp.region0 x) (dp.opt x "--name" "pure-draw") (dp.opt x "--type" "t4g.small") (dp.opt x "--ref" "main")
+    (dp.opt x "--repo" "https://github.com/d12/pure") (dp.opt x "--domain" (sys.env-get (. dp.in env x) "PURE_DRAW_DOMAIN" ""))
+    "" "" "" "" "" "" "" "" "" 0 0 0))
+
+; ---- the steps, in order
+(def dp.who ((st dp.st)) dp.out (dp.go1 st 2 (bytes.cat3 "Pure Draw on AWS, region " (. dp.st region st) "\n") (dp.text st "sts\x1fget-caller-identity\x1f--query\x1fAccount")))
+(def dp.p0 ((x dp.in) (st dp.st)) dp.out
+  (if (> (len (. dp.st region st)) 0) (dp.who st) (dp.go1 st 1 "" (dp.job "aws\x1fconfigure\x1fget\x1fregion"))))
+(def dp.p1 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.out-of (dp.last x)) (dp.who (with dp.st st (region (if (== (len r) 0) "us-east-1" r))))))
+(def dp.p2 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (not (dp.ok r)) (dp.failed st "cannot read the account (is the terminal authenticated?)" r)
+    (let s (with dp.st st (account (dp.out-of r)) (bucket (bytes.join (arr 5 i (if (== i 0) (. dp.st name st) (if (== i 1) "-backups-" (if (== i 2) (dp.out-of r) (if (== i 3) "-" (. dp.st region st)))))))))
+      (dp.go1 s 3 (dp.ok-line (bytes.concat "account " (. dp.st account s))) (dp.aws s (bytes.concat "s3api\x1fhead-bucket\x1f--bucket\x1f" (. dp.st bucket s))))))))
+(def dp.bucket-setup ((st dp.st) (say bytes)) dp.out ; every run: private, versioned
+  (let b (. dp.st bucket st)
+    (dp.go st 5 say (arr 2 i (if (== i 0) (dp.aws st (bytes.cat3 "s3api\x1fput-public-access-block\x1f--bucket\x1f" b "\x1f--public-access-block-configuration\x1fBlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"))
+      (dp.aws st (bytes.cat3 "s3api\x1fput-bucket-versioning\x1f--bucket\x1f" b "\x1f--versioning-configuration\x1fStatus=Enabled")))))))
+(def dp.p3 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (let b (. dp.st bucket st)
+    (if (dp.ok r) (dp.bucket-setup st "")
+      (if (dp.missing r)
+        (dp.go1 st 4 "" (dp.aws st (bytes.concat (bytes.concat "s3api\x1fcreate-bucket\x1f--bucket\x1f" b)
+          (if (bytes.eq (. dp.st region st) "us-east-1") "" (bytes.concat "\x1f--create-bucket-configuration\x1fLocationConstraint=" (. dp.st region st))))))
+        (dp.failed st (bytes.cat3 "bucket " b " exists but is not this account's (pass --name to pick another)") r))))))
+(def dp.p4 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (dp.ok r) (dp.bucket-setup st (dp.ok-line (bytes.cat3 "bucket " (. dp.st bucket st) " (created)"))) (dp.failed st "create-bucket" r))))
+(def dp.p5 ((x dp.in) (st dp.st)) dp.out
+  (if (not (dp.all-ok x)) (dp.failed st "bucket settings" (if (dp.ok (dp.nth x 0)) (dp.nth x 1) (dp.nth x 0)))
+    (dp.go1 st 6 (dp.ok-line (bytes.cat3 "bucket " (. dp.st bucket st) ": private, versioned")) (dp.aws st (bytes.concat "iam\x1fget-role\x1f--role-name\x1f" (dp.role st))))))
+(def dp.role-setup ((st dp.st) (say bytes)) dp.out ; every run: the backup policy and SSM's
+  (dp.go st 8 say (arr 2 i (if (== i 0) (dp.aws st (bytes.join (arr 4 i (if (== i 0) "iam\x1fput-role-policy\x1f--role-name\x1f" (if (== i 1) (dp.role st) (if (== i 2) "\x1f--policy-name\x1fbackups\x1f--policy-document\x1f" (dp.policy st)))))))
+    (dp.aws st (bytes.cat3 "iam\x1fattach-role-policy\x1f--role-name\x1f" (dp.role st) "\x1f--policy-arn\x1farn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"))))))
+(def dp.p6 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x)
+    (if (dp.ok r) (dp.role-setup st "")
+      (if (dp.missing r) (dp.go1 st 7 "" (dp.aws st (bytes.cat3 "iam\x1fcreate-role\x1f--role-name\x1f" (dp.role st) (bytes.concat "\x1f--assume-role-policy-document\x1f" (dp.trust)))))
+        (dp.failed st "get-role" r)))))
+(def dp.p7 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (dp.ok r) (dp.role-setup (with dp.st st (fresh 1)) (dp.ok-line (bytes.cat3 "role " (dp.role st) " (created)"))) (dp.failed st "create-role" r))))
+(def dp.p8 ((x dp.in) (st dp.st)) dp.out
+  (if (not (dp.all-ok x)) (dp.failed st "role policies" (if (dp.ok (dp.nth x 0)) (dp.nth x 1) (dp.nth x 0)))
+    (dp.go1 st 9 (dp.ok-line (bytes.cat3 "role " (dp.role st) ": backups to draw/, SSM"))
+      (dp.text st (bytes.cat3 "iam\x1fget-instance-profile\x1f--instance-profile-name\x1f" (dp.role st) "\x1f--query\x1fInstanceProfile.Roles[].RoleName")))))
+(def dp.add-role ((st dp.st)) sys.job (dp.aws st (bytes.join (arr 4 i (if (== i 0) "iam\x1fadd-role-to-instance-profile\x1f--instance-profile-name\x1f" (if (== i 1) (dp.role st) (if (== i 2) "\x1f--role-name\x1f" (dp.role st))))))))
+(def dp.vpc ((st dp.st) (say bytes)) dp.out (dp.go1 st 11 say (dp.text st "ec2\x1fdescribe-vpcs\x1f--filters\x1fName=is-default,Values=true\x1f--query\x1fVpcs[0].VpcId")))
+(def dp.p9 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x)
+    (if (dp.ok r) (if (bytes.contains (dp.out-of r) (dp.role st)) (dp.vpc st (dp.ok-line "instance profile")) (dp.go1 (with dp.st st (fresh 1)) 10 "" (dp.add-role st)))
+      (if (dp.missing r) (dp.go (with dp.st st (fresh 1)) 10 "" (arr 2 i (if (== i 0) (dp.aws st (bytes.concat "iam\x1fcreate-instance-profile\x1f--instance-profile-name\x1f" (dp.role st))) (dp.add-role st))))
+        (dp.failed st "get-instance-profile" r)))))
+(def dp.p10 ((x dp.in) (st dp.st)) dp.out
+  (if (dp.all-ok x) (dp.vpc st (dp.ok-line "instance profile (created)")) (dp.failed st "instance profile" (dp.last x))))
+(def dp.p11 ((x dp.in) (st dp.st)) dp.out ; the default VPC, made if the account has none (once)
+  (let r (dp.last x) (let v (dp.out-of r)
+    (if (not (dp.ok r)) (dp.failed st "default VPC" r)
+      (if (dp.null v) (if (. dp.st tries st) (dp.fail st "no default VPC, and create-default-vpc did not make one")
+          (dp.go1 (with dp.st st (tries 1)) 11 (dp.ok-line "default VPC (creating)") (dp.text st "ec2\x1fcreate-default-vpc\x1f--query\x1fVpc.VpcId")))
+        (let s (with dp.st st (vpc v) (tries 0))
+          (dp.go1 s 12 "" (dp.text s (bytes.join (arr 5 i (if (== i 0) "ec2\x1fdescribe-security-groups\x1f--filters\x1fName=group-name,Values=" (if (== i 1) (. dp.st name s)
+            (if (== i 2) "\x1fName=vpc-id,Values=" (if (== i 3) v "\x1f--query\x1fSecurityGroups[0].GroupId"))))))))))))))
+(def dp.rule ((st dp.st) port v6) sys.job
+  (dp.aws st (bytes.join (arr 7 i (if (== i 0) "ec2\x1fauthorize-security-group-ingress\x1f--group-id\x1f" (if (== i 1) (. dp.st sg st)
+    (if (== i 2) "\x1f--ip-permissions\x1f[{\"IpProtocol\":\"tcp\",\"FromPort\":" (if (== i 3) (bytes.format-int port) (if (== i 4) ",\"ToPort\":" (if (== i 5) (bytes.format-int port)
+      (if v6 ",\"Ipv6Ranges\":[{\"CidrIpv6\":\"::/0\"}]}]" ",\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]")))))))))))
+(def dp.rules ((st dp.st) (say bytes)) dp.out (dp.go st 14 say (arr 4 i (dp.rule st (if (< i 2) 80 443) (band i 1)))))
+(def dp.p12 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (let g (dp.out-of r)
+    (if (not (dp.ok r)) (dp.failed st "describe-security-groups" r)
+      (if (dp.null g) (dp.go1 st 13 "" (dp.text st (bytes.join (arr 5 i (if (== i 0) "ec2\x1fcreate-security-group\x1f--group-name\x1f" (if (== i 1) (. dp.st name st)
+          (if (== i 2) "\x1f--description\x1fPure Draw: HTTP and HTTPS only (no SSH: SSM)\x1f--vpc-id\x1f" (if (== i 3) (. dp.st vpc st) "\x1f--query\x1fGroupId"))))))))
+        (dp.rules (with dp.st st (sg g)) ""))))))
+(def dp.p13 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (dp.ok r) (dp.rules (with dp.st st (sg (dp.out-of r))) (dp.ok-line (bytes.cat3 "security group " (dp.out-of r) " (created)"))) (dp.failed st "create-security-group" r))))
+(def dp.p14 ((x dp.in) (st dp.st)) dp.out ; a rule already there is fine
+  (let a (. dp.in ran x) (let bad (while i 0 (len a) b -1 (< b 0) (let r (get a i (dp.none)) (if (or (dp.ok r) (dp.says r "Duplicate")) -1 i)))
+    (if (>= bad 0) (dp.failed st "security group rules" (get a bad (dp.none)))
+      (dp.go1 st 15 (dp.ok-line (bytes.cat3 "security group " (. dp.st sg st) ": 80, 443 open; no SSH")) (dp.text st (bytes.cat3 "ssm\x1fget-parameter\x1f--name\x1f" (dp.ami-param st) "\x1f--query\x1fParameter.Value")))))))
+(def dp.find-instance ((st dp.st)) sys.job
+  (dp.text st (bytes.cat3 "ec2\x1fdescribe-instances\x1f--filters\x1fName=tag:Name,Values=" (. dp.st name st)
+    "\x1fName=instance-state-name,Values=pending,running,stopping,stopped\x1f--query\x1fReservations[].Instances[].[InstanceId,State.Name]")))
+(def dp.p15 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (or (not (dp.ok r)) (dp.null (dp.out-of r))) (dp.failed st "Ubuntu 24.04 image id" r)
+    (dp.go1 (with dp.st st (ami (dp.out-of r))) 16 "" (dp.find-instance st)))))
+(def dp.launch ((st dp.st)) sys.job
+  (dp.text st (bytes.join (arr 11 i (if (== i 0) "ec2\x1frun-instances\x1f--image-id\x1f" (if (== i 1) (. dp.st ami st) (if (== i 2) "\x1f--instance-type\x1f" (if (== i 3) (. dp.st type st)
+    (if (== i 4) "\x1f--iam-instance-profile\x1fName=" (if (== i 5) (dp.role st) (if (== i 6) "\x1f--security-group-ids\x1f" (if (== i 7) (. dp.st sg st)
+      (if (== i 8) "\x1f--block-device-mappings\x1f[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"VolumeSize\":20,\"VolumeType\":\"gp3\",\"Encrypted\":true}}]\x1f--metadata-options\x1fHttpTokens=required,HttpEndpoint=enabled\x1f--tag-specifications\x1f"
+        (if (== i 9) (bytes.cat3 (dp.tag "instance" st) "\x1f" (dp.tag "volume" st)) "\x1f--query\x1fInstances[0].InstanceId"))))))))))))))
+(def dp.wait-running ((st dp.st) (say bytes)) dp.out (dp.go1 st 18 say (dp.aws st (bytes.concat "ec2\x1fwait\x1finstance-running\x1f--instance-ids\x1f" (. dp.st inst st)))))
+(def dp.p16 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (let id (dp.col (dp.out-of r) 0) (let state (dp.col (dp.out-of r) 1)
+    (if (not (dp.ok r)) (dp.failed st "describe-instances" r)
+      (if (dp.null id) (if (. dp.st fresh st) (dp.later st 17 "  ..  launching (waiting for the new instance profile to reach EC2)\n" 10 (dp.launch st)) (dp.go1 st 17 "" (dp.launch st)))
+        (let s (with dp.st st (inst id))
+          (if (or (bytes.eq state "stopped") (bytes.eq state "stopping"))
+            (dp.go s 18 (dp.ok-line (bytes.cat3 "instance " id " (starting it)")) (arr 3 i (if (== i 0) (dp.aws s (bytes.concat "ec2\x1fwait\x1finstance-stopped\x1f--instance-ids\x1f" id))
+              (if (== i 1) (dp.aws s (bytes.concat "ec2\x1fstart-instances\x1f--instance-ids\x1f" id)) (dp.aws s (bytes.concat "ec2\x1fwait\x1finstance-running\x1f--instance-ids\x1f" id))))))
+            (dp.wait-running s (dp.ok-line (bytes.cat3 "instance " id (bytes.cat3 " (" state ")"))))))))))))
+(def dp.p17 ((x dp.in) (st dp.st)) dp.out ; a profile made seconds ago is often not yet visible to EC2: retry for 2 minutes
+  (let r (dp.last x)
+    (if (dp.ok r) (dp.wait-running (with dp.st st (inst (dp.out-of r)) (tries 0)) (dp.ok-line (bytes.cat3 "instance " (dp.out-of r) (bytes.cat3 " (launched, " (. dp.st type st) ")"))))
+      (if (and (< (. dp.st tries st) 12) (or (dp.says r "nstance profile") (dp.says r "iamInstanceProfile")))
+        (dp.later (with dp.st st (tries (+ (. dp.st tries st) 1))) 17 "" 10 (dp.launch st))
+        (dp.failed st "run-instances" r)))))
+(def dp.p18 ((x dp.in) (st dp.st)) dp.out
+  (if (not (dp.all-ok x)) (dp.failed st "waiting for the instance to run" (dp.last x))
+    (dp.go1 st 19 "" (dp.text st (bytes.cat3 "ec2\x1fdescribe-addresses\x1f--filters\x1fName=tag:Name,Values=" (. dp.st name st) "\x1f--query\x1fAddresses[0].[AllocationId,PublicIp,InstanceId]")))))
+(def dp.associate ((st dp.st) (say bytes)) dp.out
+  (dp.go1 st 21 say (dp.aws st (bytes.join (arr 5 i (if (== i 0) "ec2\x1fassociate-address\x1f--allocation-id\x1f" (if (== i 1) (. dp.st alloc st)
+    (if (== i 2) "\x1f--instance-id\x1f" (if (== i 3) (. dp.st inst st) "\x1f--allow-reassociation")))))))))
+(def dp.p19 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (let o (dp.out-of r)
+    (if (not (dp.ok r)) (dp.failed st "describe-addresses" r)
+      (if (dp.null (dp.col o 0))
+        (dp.go1 st 20 "" (dp.text st (bytes.concat "ec2\x1fallocate-address\x1f--domain\x1fvpc\x1f--query\x1f[AllocationId,PublicIp]\x1f--tag-specifications\x1f" (dp.tag "elastic-ip" st))))
+        (let s (with dp.st st (alloc (dp.col o 0)) (ip (dp.col o 1)))
+          (if (bytes.eq (dp.col o 2) (. dp.st inst st)) (dp.named s (dp.ok-line (bytes.concat "Elastic IP " (. dp.st ip s))))
+            (dp.associate s (dp.ok-line (bytes.cat3 "Elastic IP " (. dp.st ip s) " (associating)"))))))))))
+(def dp.p20 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (dp.ok r) (let s (with dp.st st (alloc (dp.col (dp.out-of r) 0)) (ip (dp.col (dp.out-of r) 1))) (dp.associate s (dp.ok-line (bytes.cat3 "Elastic IP " (. dp.st ip s) " (allocated)"))))
+    (dp.failed st "allocate-address" r))))
+(def dp.p21 ((x dp.in) (st dp.st)) dp.out (if (dp.ok (dp.last x)) (dp.named st "") (dp.failed st "associate-address" (dp.last x))))
+(def dp.named ((st dp.st) (say bytes)) dp.out ; the site's name: the one given (its zone's A record set when this account has the zone), else IP.sslip.io
+  (if (== (len (. dp.st domain st)) 0) (dp.ssm (with dp.st st (domain (bytes.concat (. dp.st ip st) ".sslip.io"))) (bytes.concat say (dp.ok-line (bytes.cat3 "name " (. dp.st ip st) ".sslip.io"))))
+    (dp.go1 st 22 say (dp.text st "route53\x1flist-hosted-zones\x1f--query\x1fHostedZones[].[Id,Name]"))))
+(def dp.zone ((zones bytes) (domain bytes)) bytes ; the id of the longest zone name that the domain is in, "" if none
+  (let ls (sys.lines zones) (let d (bytes.concat domain ".")
+    (let k (while i 0 (len ls) b -1 1 (let z (bytes.split-nth (get ls i "") 9 1)
+      (if (and (> (len z) 0) (or (bytes.eq d z) (bytes.ends-with d (bytes.concat "." z))))
+        (if (or (< b 0) (> (len z) (len (bytes.split-nth (get ls b "") 9 1)))) i b) b)))
+      (if (< k 0) "" (bytes.split-nth (get ls k "") 9 0))))))
+(def dp.p22 ((x dp.in) (st dp.st)) dp.out
+  (let z (if (dp.ok (dp.last x)) (dp.zone (. sys.done out (dp.last x)) (. dp.st domain st)) "")
+    (if (== (len z) 0) (dp.ssm st (bytes.join (arr 5 i (if (== i 0) "  !!  no Route 53 zone here holds " (if (== i 1) (. dp.st domain st) (if (== i 2) ": point its A record at " (if (== i 3) (. dp.st ip st) " (HTTPS starts once it resolves)\n")))))))
+      (dp.go1 st 23 "" (dp.aws st (bytes.join (arr 6 i (if (== i 0) "route53\x1fchange-resource-record-sets\x1f--hosted-zone-id\x1f" (if (== i 1) z
+        (if (== i 2) "\x1f--change-batch\x1f{\"Changes\":[{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":" (if (== i 3) (json.quote (. dp.st domain st))
+          (if (== i 4) ",\"Type\":\"A\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":" (bytes.concat (json.quote (. dp.st ip st)) "}]}}]}")))))))))))))
+(def dp.p23 ((x dp.in) (st dp.st)) dp.out
+  (if (dp.ok (dp.last x)) (dp.ssm st (dp.ok-line (bytes.cat3 "DNS " (. dp.st domain st) (bytes.concat " A " (. dp.st ip st))))) (dp.failed st "Route 53 record" (dp.last x))))
+(def dp.ping ((st dp.st)) sys.job (dp.text st (bytes.cat3 "ssm\x1fdescribe-instance-information\x1f--filters\x1fKey=InstanceIds,Values=" (. dp.st inst st) "\x1f--query\x1fInstanceInformationList[0].PingStatus")))
+(def dp.ssm ((st dp.st) (say bytes)) dp.out (dp.go1 (with dp.st st (t0 0)) 24 say (dp.ping st)))
+(def dp.p24 ((x dp.in) (st dp.st)) dp.out ; the instance's SSM agent registers a minute or two after boot
+  (let s (if (. dp.st t0 st) st (with dp.st st (t0 (. dp.in now x))))
+    (if (bytes.eq (dp.out-of (dp.last x)) "Online") (dp.send s)
+      (if (> (- (. dp.in now x) (. dp.st t0 s)) 1200000) (dp.fail s (bytes.concat "the instance's SSM agent did not come online in 20 minutes: " (dp.why (dp.last x))))
+        (dp.later s 24 (if (. dp.st t0 st) "" "  ..  waiting for the instance's SSM agent\n") 10 (dp.ping s))))))
+
+; ---- the install or update, run on the instance as root by SSM (AWS-RunShellScript); its log's tail comes back
+(def dp.sq ((s bytes)) bytes (bytes.cat3 "'" s "'")) ; values are checked not to hold quotes (dp.safe)
+(def dp.safe ((s bytes)) (while i 0 (len s) ok 1 ok (let c (bget s i 0) (and (> c 32) (and (< c 127) (and (!= c 39) (!= c 92)))))))
+(def dp.script ((st dp.st)) bytes
+  (bytes.join (arr 11 i (if (== i 0) "set -u\nREPO=" (if (== i 1) (dp.sq (. dp.st repo st)) (if (== i 2) " REF=" (if (== i 3) (dp.sq (. dp.st ref st))
+    (if (== i 4) " DOMAIN=" (if (== i 5) (dp.sq (. dp.st domain st)) (if (== i 6) " S3=" (if (== i 7) (dp.sq (dp.s3-url st)) (if (== i 8) " AWS_REGION=" (if (== i 9) (dp.sq (. dp.st region st))
+      "
+export HOME=/root DEBIAN_FRONTEND=noninteractive AWS_REGION
+LOG=/var/log/pure-draw-deploy.log
+run() {
+  set -e
+  cloud-init status --wait >/dev/null 2>&1 || true
+  echo 'DPkg::Lock::Timeout \"900\";' > /etc/apt/apt.conf.d/90pure-lock
+  command -v git >/dev/null || { apt-get update -q && apt-get install -y -q git; }
+  [ -d /opt/pure/.git ] || git clone -q \"$REPO\" /opt/pure
+  cd /opt/pure && git fetch -q origin \"$REF\" && git checkout -q -f FETCH_HEAD && echo \"source $(git rev-parse --short HEAD) ($REF)\"
+  if systemctl is-active -q pure.service && [ -x /usr/local/bin/pure ]; then
+    make -j\"$(nproc)\"
+    install -m 0755 build/pure /usr/local/bin/pure.new && mv /usr/local/bin/pure.new /usr/local/bin/pure
+    printf 'PURE_BACKUP_URL=%s\\nAWS_REGION=%s\\n' \"$S3\" \"$AWS_REGION\" > /etc/pure/backup.env
+    sed \"s/DOMAIN/$DOMAIN/\" apps/excalidraw/deploy/Caddyfile > /etc/caddy/Caddyfile.new
+    if cmp -s /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile; then rm /etc/caddy/Caddyfile.new; else mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile; systemctl reload caddy; fi
+    sh apps/excalidraw/deploy/release.sh
+  else
+    sh apps/excalidraw/deploy/install.sh \"$DOMAIN\" \"$S3\"
+    printf 'AWS_REGION=%s\\n' \"$AWS_REGION\" >> /etc/pure/backup.env
+  fi
+}
+( run ) > $LOG 2>&1; rc=$?
+tail -n 40 $LOG
+exit $rc
+")))))))))))))
+(def dp.send ((st dp.st)) dp.out
+  (if (not (and (dp.safe (. dp.st repo st)) (and (dp.safe (. dp.st ref st)) (dp.safe (. dp.st domain st))))) (dp.fail st "--repo, --ref and --domain may not hold spaces or quotes")
+    (dp.go1 st 25 (dp.ok-line "SSM agent online; installing (the first build compiles AWS-LC: 15-25 minutes on a t4g.small)")
+      (dp.text st (bytes.join (arr 5 i (if (== i 0) "ssm\x1fsend-command\x1f--instance-ids\x1f" (if (== i 1) (. dp.st inst st)
+        (if (== i 2) "\x1f--document-name\x1fAWS-RunShellScript\x1f--comment\x1fPure Draw deploy\x1f--timeout-seconds\x1f600\x1f--query\x1fCommand.CommandId\x1f--parameters\x1f{\"commands\":["
+          (if (== i 3) (json.quote (dp.script st)) "],\"executionTimeout\":[\"7200\"]}"))))))))))
+(def dp.status ((st dp.st) (field bytes)) sys.job
+  (dp.text st (bytes.join (arr 5 i (if (== i 0) "ssm\x1fget-command-invocation\x1f--command-id\x1f" (if (== i 1) (. dp.st cmd st) (if (== i 2) "\x1f--instance-id\x1f" (if (== i 3) (. dp.st inst st) (bytes.concat "\x1f--query\x1f" field)))))))))
+(def dp.p25 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (if (dp.ok r) (dp.later (with dp.st st (cmd (dp.out-of r)) (t0 (. dp.in now x)) (tries 0)) 26 "" 10 (dp.status st "Status")) (dp.failed st "send-command" r))))
+(def dp.p26 ((x dp.in) (st dp.st)) dp.out
+  (let r (dp.last x) (let s (dp.out-of r) (let mins (/ (- (. dp.in now x) (. dp.st t0 st)) 60000) (let st2 (with dp.st st (tries (+ (. dp.st tries st) 1)))
+    (if (bytes.eq s "Success") (dp.go1 st 27 "" (dp.status st "StandardOutputContent"))
+      (if (or (bytes.eq s "Failed") (or (bytes.eq s "Cancelled") (or (bytes.eq s "TimedOut") (bytes.eq s "Undeliverable"))))
+        (dp.go st 28 (bytes.cat3 "  !!  the install on the instance ended: " s "\n") (arr 2 i (dp.status st (if (== i 0) "StandardOutputContent" "StandardErrorContent"))))
+        (if (and (not (dp.ok r)) (not (dp.says r "InvocationDoesNotExist"))) (dp.failed st "get-command-invocation" r)
+          (dp.later st2 26 (if (== (% (. dp.st tries st2) 4) 0) (bytes.cat3 "  ..  installing, " (bytes.format-int mins) " min\n") "") 15 (dp.status st "Status"))))))))))
+(def dp.url ((x dp.in) (st dp.st)) bytes (dp.opt x "--check" (bytes.cat3 "https://" (. dp.st domain st) "/"))) ; --check URL: another address to check (tests)
+(def dp.site ((x dp.in) (st dp.st)) sys.req (new sys.req (dp.url x st) "" (arr 0 i "") "" 15000 ""))
+(def dp.p27 ((x dp.in) (st dp.st)) dp.out
+  (new dp.out (bytes.concat (bytes.concat (. sys.done out (dp.last x)) "\n") (dp.ok-line "installed; checking the site over HTTPS")) "" 0 1 (with dp.st st (phase 29) (tries 0)) (arr 0 i (dp.pause 0)) 1 (arr 1 i (dp.site x st)) 0))
+(def dp.p28 ((x dp.in) (st dp.st)) dp.out
+  (new dp.out (. sys.done out (dp.nth x 0)) (bytes.cat3 (. sys.done out (dp.nth x 1)) "\ndeploy: the install failed on " (bytes.cat3 (. dp.st inst st) "; its whole log is /var/log/pure-draw-deploy.log there (aws ssm start-session --target " (bytes.concat (. dp.st inst st) ")\n")))
+    1 0 st (arr 0 i (dp.pause 0)) 1 (dp.no-req) 0))
+(def dp.p29 ((x dp.in) (st dp.st)) dp.out ; Caddy gets its certificate on the first requests: allow it a few minutes
+  (let r (get (. dp.in fetched x) 0 (new sys.resp 0 0 (arr 0 i "") "" "" 0)) (let url (dp.url x st)
+    (if (== (. sys.resp status r) 200)
+      (new dp.out (bytes.join (arr 5 i (if (== i 0) (dp.ok-line "the site answers") (if (== i 1) "\nPure Draw is live at " (if (== i 2) url (if (== i 3) "\nBackups: " (bytes.cat3 (dp.s3-url st) "/\n" "Run the same command again to deploy the newest code.\n"))))))) "" 0 0 st (arr 0 i (dp.pause 0)) 1 (dp.no-req) 0)
+      (if (< (. dp.st tries st) 30) (new dp.out "" "" 0 1 (with dp.st st (tries (+ (. dp.st tries st) 1))) (arr 0 i (dp.pause 0)) 1 (arr 1 i (dp.site x st)) 10000)
+        (dp.fail st (bytes.join (arr 5 i (if (== i 0) "installed, but " (if (== i 1) url (if (== i 2) " does not answer 200 (" (if (== i 3) (if (. sys.resp ok r) (bytes.format-int (. sys.resp status r)) (. sys.resp error r)) "): is DNS pointing at the Elastic IP?"))))))))))))
+
+(def dp.main ((x dp.in)) dp.out
+  (let st (if (== (. dp.st phase (. dp.in state x)) 0) (dp.start x) (. dp.in state x)) (let p (. dp.st phase st)
+    (if (< p 12) (if (< p 6) (if (== p 0) (dp.p0 x st) (if (== p 1) (dp.p1 x st) (if (== p 2) (dp.p2 x st) (if (== p 3) (dp.p3 x st) (if (== p 4) (dp.p4 x st) (dp.p5 x st))))))
+        (if (== p 6) (dp.p6 x st) (if (== p 7) (dp.p7 x st) (if (== p 8) (dp.p8 x st) (if (== p 9) (dp.p9 x st) (if (== p 10) (dp.p10 x st) (dp.p11 x st)))))))
+      (if (< p 20) (if (== p 12) (dp.p12 x st) (if (== p 13) (dp.p13 x st) (if (== p 14) (dp.p14 x st) (if (== p 15) (dp.p15 x st) (if (== p 16) (dp.p16 x st) (if (== p 17) (dp.p17 x st) (if (== p 18) (dp.p18 x st) (dp.p19 x st))))))))
+        (if (== p 20) (dp.p20 x st) (if (== p 21) (dp.p21 x st) (if (== p 22) (dp.p22 x st) (if (== p 23) (dp.p23 x st) (if (== p 24) (dp.p24 x st) (if (== p 25) (dp.p25 x st)
+          (if (== p 26) (dp.p26 x st) (if (== p 27) (dp.p27 x st) (if (== p 28) (dp.p28 x st) (dp.p29 x st)))))))))))))))
+
+(test dp-arm-families (and (and (dp.arm "t4g.small") (dp.arm "c7gn.large")) (and (not (dp.arm "t3.small")) (not (dp.arm "t3a.micro")))))
+(test dp-zone-closest (bytes-same (dp.zone "/hostedzone/Z9\texample.com.\n/hostedzone/Z1\tdraw.example.com.\n" "app.draw.example.com") "/hostedzone/Z1"))
+(test dp-zone-none (bytes-same (dp.zone "/hostedzone/Z9\tother.com.\n/hostedzone/Z8\tample.com.\n" "ex.example.com") ""))
+(test dp-safe (and (dp.safe "draw.example.com") (and (not (dp.safe "main; rm")) (not (dp.safe "a'b")))))
+(test dp-policy-json (let p (dp.policy (with dp.st (zero dp.st) (bucket "b"))) (and (bytes.starts-with p "{\"Version\"") (bytes.contains p "arn:aws:s3:::b/draw/*"))))

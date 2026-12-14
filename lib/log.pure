@@ -1,0 +1,56 @@
+; load: lib/bytes.pure lib/time.pure
+; Pure standard library: log lines as values (docs/logging.md).  Load it beside a program:
+;   pure test lib/bytes.pure lib/time.pure lib/log.pure my.pure
+; A program logs by returning text in its output's (log bytes) field; pure serve writes it once the call's answer
+; is ready to leave (after its commit is durable), so a log line is a value a test can check, and a transaction
+; that reran writes only the line of the run that counted.  This file builds logfmt lines (key=value pairs
+; separated by spaces, as Lograge and most log shippers read them) that no value can break: a value with a space,
+; quote, equals sign or control byte is quoted, and line breaks are escaped, so one call is one line however
+; hostile the request was (log-esc-no-break).
+;
+; log.stamp is a formatter for `pure serve --log-format log.stamp`: the host calls it on each line with what only the
+; host knows (the client's address, how long the call took, how many bytes it answered) and writes its result.
+
+(def log.plain (c) (and (and (> c 32) (< c 127)) (and (!= c 34) (and (!= c 61) (!= c 92))))) ; needs no quotes: printable, not " = \
+(def log.esc-len (c) (if (or (or (== c 34) (== c 92)) (or (== c 10) (or (== c 13) (== c 9)))) 2 1))
+(def log.esc-byte (c k) ; byte k (0 or 1) of c's escape inside quotes; other control bytes become '?'
+  (if (== (log.esc-len c) 1) (if (or (< c 32) (== c 127)) 63 c)
+    (if (== k 0) 92 (if (== c 10) 110 (if (== c 13) 114 (if (== c 9) 116 c))))))
+(def log.all-plain ((s bytes)) (and (> (len s) 0) (== 0 (while i 0 (len s) bad 0 (== bad 0) (not (log.plain (bget s i 0)))))))
+(def log.quote ((s bytes)) bytes ; "..." with \" \\ \n \r \t escaped
+  (let m (for i 0 (len s) t 2 (+ t (log.esc-len (bget s i 0))))
+    (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes m k 34) 1)
+      (let c (bget s i 0) (let w (log.esc-len c) (let o (. bytes.out o st)
+        (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (log.esc-byte c k))) (+ o w)))))))))
+(def log.val ((s bytes)) bytes (if (log.all-plain s) s (log.quote s)))
+(def log.kv ((k bytes) (v bytes)) bytes (bytes.cat3 k "=" (log.val v)))
+(def log.kvi ((k bytes) n) bytes (bytes.cat3 k "=" (bytes.format-int n)))
+(def log.ms ((k bytes) us) bytes ; microseconds as milliseconds with three decimals: dur=12.345
+  (let a (if (< us 0) 0 us) (let f (% a 1000) (bytes.cat4 k "=" (bytes.format-int (/ a 1000)) (bytes.cat3 "." (if (< f 100) (if (< f 10) "00" "0") "") (bytes.format-int f))))))
+(def log.line ((parts (arr bytes))) bytes ; the non-empty parts joined by spaces
+  (bytes.join (arr (len parts) i (let p (get parts i "") (if (== (len p) 0) "" (if (== i 0) p (bytes.concat " " p)))))))
+(def log.join ((a bytes) (b bytes)) bytes (if (== (len a) 0) b (if (== (len b) 0) a (bytes.cat3 a " " b))))
+
+; ---- the --log formatter: the record the host fills by field name, and a line from it
+(rec log.call (log bytes) (peer bytes) (us int) (sent int) (now int) (worker int))
+(def log.stamp ((r log.call)) bytes ; time first, then the program's pairs, then the host's measurements
+  (let l (. log.call log r) (let t (if (== (bget l (- (len l) 1) 0) 10) (bytes.slice l 0 (- (len l) 1)) l)
+    (log.line (arr 5 i (if (== i 0) (bytes.concat "at=" (time.iso (. log.call now r))) (if (== i 1) t
+      (if (== i 2) (if (== (len (. log.call peer r)) 0) "" (log.kv "peer" (. log.call peer r)))
+        (if (== i 3) (if (and (== (. log.call us r) 0) (== (. log.call sent r) 0)) "" (log.ms "dur" (. log.call us r)))
+          (if (== (. log.call sent r) 0) "" (log.kvi "sent" (. log.call sent r))))))))))))
+
+; ---- tests
+(test log-plain-unquoted (bytes.eq (log.kv "path" "/users/42") "path=/users/42"))
+(test log-quoted (and (bytes.eq (log.kv "ua" "curl 8") "ua=\"curl 8\"") (bytes.eq (log.val "") "\"\"")))
+(test log-escapes (bytes.eq (log.val "a\"b\\c\nd=e") "\"a\\\"b\\\\c\\nd=e\""))
+(test log-control-bytes (bytes.eq (log.val (bytes 3 i (if (== i 1) 1 120))) "\"x?x\""))
+(test log-ms (and (bytes.eq (log.ms "dur" 12345) "dur=12.345") (and (bytes.eq (log.ms "dur" 7) "dur=0.007") (bytes.eq (log.ms "dur" 1000) "dur=1.000"))))
+(test log-line-skips-empty (bytes.eq (log.line (arr 4 i (if (== i 1) "" (if (== i 0) "a=1" (if (== i 2) "b=2" "c=3"))))) "a=1 b=2 c=3"))
+(test log-stamp (bytes.eq (log.stamp (new log.call "method=GET status=200\n" "203.0.113.7" 1500 120 1765000000000 0))
+  "at=2025-12-06T05:46:40.000Z method=GET status=200 peer=203.0.113.7 dur=1.500 sent=120"))
+(test log-stamp-host-line (bytes.eq (log.stamp (new log.call "job=sweep" "" 0 0 0 0)) "at=1970-01-01T00:00:00.000Z job=sweep"))
+
+; ---- proofs: no value can end a line or start a new pair
+(prove log-esc-no-break (c k) (let b (log.esc-byte (band c 255) k) (and (!= b 10) (!= b 13))))
+(prove log-plain-no-break (c) (or (not (log.plain c)) (and (and (!= c 10) (!= c 13)) (and (!= c 32) (!= c 61)))))

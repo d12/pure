@@ -1,0 +1,129 @@
+; load: lib/bytes.pure
+; Pure standard library: command-line programs (docs/programs.md).  Load it beside a program:
+;   pure run lib/bytes.pure lib/sys.pure my.pure main ARGS...
+; `pure run` binds a program's input and output records by field name; these are the shapes it fills and reads
+; for files, writes and directory listings, plus a ready-made input and output for one-step programs.
+; Every function is total: a missing option or variable gives the caller's default.
+
+(rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
+(rec sys.kid (id int) (out bytes) (err bytes) (done int) (code int) (timedout int)) ; a long-lived child (start -> kids): what it wrote since the last step; done once it ended
+(rec sys.feed (id int) (data bytes) (close int))            ; bytes for child id's stdin (feed); close: then end its stdin
+(rec sys.listen (host bytes) (port int))                     ; a TCP listener for the whole run (listen -> listening: the bound port, 0 if it failed); host "" = 127.0.0.1, port 0 = any free one; host "/path": a Unix socket (reported as 1)
+(rec sys.conn (id int) (port int) (peer bytes) (data bytes) (closed int)) ; a connection new, with bytes, or closed since the last step (conns)
+(rec sys.reply (id int) (data bytes) (close int))           ; bytes back on connection id (reply); close: then close it
+(rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
+(rec sys.got (path bytes) (ok int) (at int) (data bytes) (size int)) ; what it read: data starts at byte at (clamped to the file), size = the file's size
+(rec sys.write (path bytes) (data bytes) (append int))      ; one write: create or truncate, or append
+(rec sys.dir (path bytes) (ok int) (names (arr bytes)) (kinds (arr int))) ; one listing: names sorted bytewise, no . or ..; kind 1 = directory (symlinks are 0)
+(rec sys.stat (path bytes) (ok int) (kind int) (size int) (mtime int)) ; lstat: kind 0 file, 1 directory, 2 symlink, 3 other; mtime in ms
+(rec sys.lstat (path bytes) (ok int) (kind int) (size int) (mtime int) (mode int) (target bytes)) ; as sys.stat, with the permission bits (07777) and a symlink's target ("" otherwise)
+(rec sys.mode (path bytes) (mode int))                      ; one chmod: permission bits, 0 to 07777
+(rec sys.move (from bytes) (to bytes))                       ; one rename
+(rec sys.cmd (argv (arr bytes)) (stdin bytes))               ; one process to run (argv[0] searched in PATH)
+(rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr
+(rec sys.job (argv (arr bytes)) (stdin bytes) (env (arr bytes)) (dir bytes) (timeout int)) ; a process with env changes ("N=V" sets, "N" unsets), working dir ("" = here), timeout ms (0 = none)
+(rec sys.done (code int) (out bytes) (err bytes) (timedout int)) ; as sys.ran, and 1 if the timeout killed it (code 137)
+(rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int) (save bytes)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s), save: a path the body streams to instead of memory ("" = keep it in body)
+(rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes) (size int)) ; ok = 0: no response (error says why); header names lower-cased; size = body bytes received (also when saved)
+(rec sys.dial (host bytes) (port int) (send bytes) (timeout int) (max int) (shut int) (tls int)) ; one TCP exchange (host "/path": a Unix socket; tls 1: inside TLS, host's certificate checked): connect, send, (shut: close the sending half), read until close, max bytes (0 = 32 MB) or timeout ms (0 = 10 s)
+(rec sys.dialed (ok int) (data bytes) (error bytes)) ; what arrived; error "" (peer closed), timeout, max, reset, send, connect, resolve, bad host, bad port; ok = 0: no answer
+(rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
+(rec sys.out (out bytes) (err bytes) (code int))
+(def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
+(def sys.fail ((err bytes) code) sys.out (new sys.out "" err code))
+
+; Indices i with keep[i] != 0, in order: a count, then one pass placing each kept index (the loop owns its record's
+; array, so every set is in place: O(n)).
+(rec sys.cuts (at (arr int)) (k int)) ; positions found so far, written in place (an owned record accumulator)
+(def sys.where ((keep (arr int))) (arr int) ; one count, then one pass writing each position: memory for the result only
+  (. sys.cuts at (for i 0 (len keep) st (new sys.cuts (arr (for i 0 (len keep) c 0 (+ c (!= (get keep i 0) 0))) j 0) 0)
+    (if (!= (get keep i 0) 0) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
+(def sys.seps ((s bytes) c) (arr int) ; the positions of byte c in s (no array as long as s, as sys.where would need)
+  (. sys.cuts at (for i 0 (len s) st (new sys.cuts (arr (bytes.count-byte s c) j 0) 0)
+    (if (== (bget s i 0) c) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
+(def sys.pick ((a (arr bytes)) (ix (arr int))) (arr bytes) (arr (len ix) k (get a (get ix k 0) "")))
+
+; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n).
+(def sys.split ((s bytes) c) (arr bytes)
+  (let pos (sys.seps s c) (let m (len pos)
+    (arr (+ m 1) k (bytes.slice s (if (== k 0) 0 (+ 1 (get pos (- k 1) 0))) (if (== k m) (len s) (get pos k 0)))))))
+(def sys.lines ((s bytes)) (arr bytes) ; lines without their \n (or \r\n); a final \n ends the last line, so "" has none
+  (let a (sys.split s 10) (let n (- (len a) (== (len (get a (- (len a) 1) "")) 0))
+    (arr n k (let l (get a k "") (if (== (bget l (- (len l) 1) 0) 13) (bytes.slice l 0 (- (len l) 1)) l))))))
+(def sys.word-at ((s bytes) i) (band (- 1 (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))) ; a word starts at i
+(rec sys.wcut (at (arr bytes)) (k int) (b int)) ; words so far, how many, where the current one began (-1: between words)
+(def sys.words ((s bytes)) (arr bytes) ; maximal runs of non-space bytes: one count, then one pass slicing each word as it ends
+  (let n (len s) (. sys.wcut at (for i 0 (+ n 1) st (new sys.wcut (arr (for i 0 n c 0 (+ c (sys.word-at s i))) j "") 0 -1)
+    (let sp (bor (== i n) (bytes.is-space (bget s i 0))) (let b (. sys.wcut b st)
+      (if (< b 0) (if sp st (new sys.wcut (. sys.wcut at st) (. sys.wcut k st) i))
+        (if sp (new sys.wcut (set (. sys.wcut at st) (. sys.wcut k st) (bytes.slice s b i)) (+ (. sys.wcut k st) 1) -1) st))))))))
+(def sys.unlines ((a (arr bytes))) bytes ; each line followed by \n
+  (bytes.join (arr (* 2 (len a)) i (if (== (band i 1) 0) (get a (shr i 1) "") "\n"))))
+
+; Arguments.  An option is --name=value or --name value; a flag is --name.  "--" ends the options:
+; everything after it is positional.
+(def sys.dashes ((args (arr bytes))) (let r (sys.index-of args "--") (if (< r 0) (len args) r)))
+(def sys.index-of ((a (arr bytes)) (x bytes)) (while i 0 (len a) r -1 (< r 0) (if (bytes.eq (get a i "") x) i -1)))
+(def sys.flag ((args (arr bytes)) (name bytes)) (let e (sys.dashes args) (let r (sys.index-of args name) (and (>= r 0) (< r e)))))
+(def sys.option ((args (arr bytes)) (name bytes) (d bytes)) bytes
+  (let e (sys.dashes args) (let p (bytes.concat name "=")
+    (let r (while i 0 e r -1 (< r 0) (let a (get args i "") (if (bytes.starts-with a p) (* 2 i) (if (and (bytes.eq a name) (< (+ i 1) e)) (+ (* 2 i) 1) -1))))
+      (if (< r 0) d (let a (get args (shr r 1) "") (if (band r 1) (get args (+ (shr r 1) 1) d) (bytes.slice a (len p) (len a)))))))))
+(def sys.option-int ((args (arr bytes)) (name bytes) d) ; the option as a decimal int, d if absent or not an int
+  (let v (sys.option args name "") (if (bytes.is-int v) (bytes.parse-int v) d)))
+; Positional arguments: not an option, a flag or the value of an option named in vals, plus everything after "--".
+; A lone "-" (stdin, by convention) is positional.
+(def sys.is-opt ((a bytes)) (and (== (bget a 0 0) 45) (> (len a) 1)))
+(def sys.positional ((args (arr bytes)) (vals (arr bytes))) (arr bytes)
+  (let e (sys.dashes args)
+    (sys.pick args (sys.where (arr (len args) i
+      (if (> i e) 1 (if (== i e) 0
+        (let a (get args i "") (let prev (get args (- i 1) "")
+          (and (not (sys.is-opt a)) (not (and (and (> i 0) (< (- i 1) e)) (>= (sys.index-of vals prev) 0)))))))))))))
+
+; The environment arrives as NAME=value entries sorted bytewise.
+(def sys.get ((url bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0 ""))
+(def sys.download ((url bytes) (path bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0 path)) ; a GET whose body streams to path (written as path.part, renamed when complete)
+(def sys.header ((r sys.resp) (name bytes)) bytes ; the first header with this lower-case name, "" if none
+  (let h (. sys.resp headers r) (let n (len name) (let k (while i 0 (len h) f -1 (< f 0) (let l (get h i "") (if (and (> (len l) n) (and (== (bget l n 0) 58) (bytes.starts-with l name))) i -1)))
+    (if (< k 0) "" (let l (get h k "") (bytes.trim (bytes.slice l (+ n 1) (len l)))))))))
+(def sys.env-get ((env (arr bytes)) (name bytes) (d bytes)) bytes
+  (let p (bytes.concat name "=") (let r (while i 0 (len env) r -1 (< r 0) (if (bytes.starts-with (get env i "") p) i -1))
+    (if (< r 0) d (let v (get env r "") (bytes.slice v (len p) (len v)))))))
+
+; Terminals: a program's input may have (tty int) (bit 1 stdin, 2 stdout, 4 stderr is a terminal) and (cols int)
+; (rows int) (the terminal's size, asked each step; 0 when there is none).  Colour follows the NO_COLOR convention.
+(def sys.color-ok (tty (env (arr bytes))) (and (band tty 2) (bytes.eq (sys.env-get env "NO_COLOR" "") "")))
+(def sys.paint ((sgr bytes) (s bytes) on) bytes ; s in an ANSI style ("1" bold, "31" red, "1;32" ...) when on
+  (if on (bytes.join (arr 5 i (if (== i 0) "\x1b[" (if (== i 1) sgr (if (== i 2) "m" (if (== i 3) s "\x1b[0m")))))) s))
+; signals: the (signals int) input's bits, the signals received since the last step (docs/programs.md)
+(def sys.sig-int () 1) (def sys.sig-term () 2) (def sys.sig-hup () 4) (def sys.sig-winch () 8) (def sys.sig-usr1 () 16) (def sys.sig-usr2 () 32)
+(def sys.stopping (sigs) (!= 0 (band sigs 3))) ; ^C or SIGTERM: time to finish up
+(test sys-stopping (and (sys.stopping 1) (and (sys.stopping 2) (and (sys.stopping 6) (not (sys.stopping 12))))))
+(test sys-split (let a (sys.split "a,,bc," 44) (and (== (len a) 4) (and (bytes.eq (get a 2 "") "bc") (== (len (get a 3 "x")) 0)))))
+(test sys-split-empty (== (len (sys.split "" 44)) 1))
+(test sys-lines (let a (sys.lines "one\r\ntwo\n\nfour\n") (and (== (len a) 4) (and (bytes.eq (get a 0 "") "one") (and (== (len (get a 2 "x")) 0) (bytes.eq (get a 3 "") "four"))))))
+(test sys-lines-last (let a (sys.lines "x\ny") (and (== (len a) 2) (bytes.eq (get a 1 "") "y"))))
+(test sys-lines-none (== (len (sys.lines "")) 0))
+(test sys-words (let a (sys.words "  the quick\tbrown\n fox ") (and (== (len a) 4) (and (bytes.eq (get a 0 "") "the") (bytes.eq (get a 3 "") "fox")))))
+(test sys-words-none (== (len (sys.words " \n\t")) 0))
+(test sys-unlines (bytes.eq (sys.unlines (sys.lines "a\nb")) "a\nb\n"))
+(test sys-where (let w (sys.where (arr 6 i (== (% i 3) 0))) (and (== (len w) 2) (== (get w 1 0) 3))))
+(def sys.sample-args () (arr bytes) (sys.split "-v,--out=o.txt,in1,--n,5,-,--,--raw" 44))
+(test sys-flag (and (sys.flag (sys.sample-args) "-v") (not (sys.flag (sys.sample-args) "--raw"))))
+(test sys-option (and (bytes.eq (sys.option (sys.sample-args) "--out" "") "o.txt") (and (== (sys.option-int (sys.sample-args) "--n" 0) 5) (bytes.eq (sys.option (sys.sample-args) "--raw" "d") "d"))))
+(test sys-positional (let p (sys.positional (sys.sample-args) (sys.split "--n" 44))
+  (and (== (len p) 3) (and (bytes.eq (get p 0 "") "in1") (and (bytes.eq (get p 1 "") "-") (bytes.eq (get p 2 "") "--raw"))))))
+(test sys-paint (and (bytes.eq (sys.paint "31" "x" 1) "\x1b[31mx\x1b[0m") (and (bytes.eq (sys.paint "31" "x" 0) "x")
+  (and (sys.color-ok 3 (arr 0 i "")) (and (not (sys.color-ok 1 (arr 0 i ""))) (not (sys.color-ok 2 (arr 1 i "NO_COLOR=1"))))))))
+(test sys-env (let e (sys.split "HOME=/root,PATH=/bin:/usr/bin,X=" 44)
+  (and (bytes.eq (sys.env-get e "PATH" "") "/bin:/usr/bin") (and (bytes.eq (sys.env-get e "X" "d") "") (bytes.eq (sys.env-get e "Y" "d") "d")))))
+(def sys.flatten ((a (arr (arr bytes)))) (arr bytes) ; all pieces in order
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (len (get a i (arr 0 j "")))))) ; ends of the pieces, then each piece copied in place: O(total)
+    (for i 0 n o (arr (get pre (- n 1) 0) j "") (let x (get a i (arr 0 j "")) (let at (- (get pre i 0) (len x))
+      (for j 0 (len x) o2 o (set o2 (+ at j) (get x j "")))))))))
+(def sys.path ((dir bytes) (name bytes)) bytes ; dir/name, without doubling a trailing /
+  (if (== (bget dir (- (len dir) 1) 0) 47) (bytes.concat dir name) (bytes.cat3 dir "/" name)))
+(test sys-flatten (let f (sys.flatten (arr 3 i (sys.split (if (== i 0) "a,b" (if (== i 1) "" "c")) 44)))
+  (and (== (len f) 4) (bytes.eq (bytes.join f) "abc"))))
+(test sys-path (and (bytes.eq (sys.path "a" "b") "a/b") (bytes.eq (sys.path "/" "etc") "/etc")))

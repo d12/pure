@@ -1,0 +1,62 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/vlist.pure framework/assets.pure
+; A list of 100,000 rows on framework/vlist.pure (docs/frontend-wasm.md, "Long lists"): only the rows in view, and a
+; few either side, are rendered, so a scroll is one small step and patch however long the list.  A box jumps to a row
+; by number (the scroll effect).  The rows are the model's data (an int each), so the state copied between messages
+; is the whole list.  In the browser:
+;   pure wasm FILES -o biglist.wasm --step bl.main;  pure serve FILES bl.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/biglist-browser.cjs runs it in Chromium and measures a scroll.
+(rec bl.model (list vlist.state) (grades (arr int)) (jump bytes))
+(def bl.count () 100000)
+(def bl.rowh () 32)
+(def bl.over () 8)
+(def bl.init () bl.model (new bl.model (vlist.new) (arr (bl.count) i (% (shr (* (+ i 1) 2654435761) 7) 11)) ""))
+(sum bl.event (none) (list (e vlist.event)) (typed (v bytes)) (go))
+(def bl.decode ((e ui.ev)) bl.event
+  (if (ui.is e "bl-list") (make bl.event list (vlist.decode "bl-list" e)) (if (ui.is e "bl.jump") (make bl.event typed (. ui.ev value e))
+    (if (ui.is e "bl.go") (make bl.event go) (make bl.event none)))))
+(rec bl.step (model bl.model) (fx (arr ui.fx)))
+(def bl.update ((m bl.model) (e bl.event)) bl.step
+  (case bl.event e
+    (none () (new bl.step m (ui.none)))
+    (list (v) (new bl.step (with bl.model m (list (vlist.update (. bl.model list m) v))) (ui.none)))
+    (typed (v) (new bl.step (with bl.model m (jump v)) (ui.none)))
+    (go () (let t (bytes.trim (. bl.model jump m)) (if (not (bytes.is-int t)) (new bl.step m (ui.none))
+      (new bl.step m (ui.one (vlist.goto "bl-list" (- (max 1 (min (bytes.parse-int t) (bl.count))) 1) (bl.rowh)))))))))
+(def bl.row ((m bl.model) i) (arr view.node)
+  (view.leaf (view.text (vlist.row (view.n "div") i (bl.count) (bl.rowh))
+    (bytes.cat4 "Route " (bytes.format-int (+ i 1)) " · V" (bytes.format-int (get (. bl.model grades m) i 0))))))
+(def bl.tree ((m bl.model)) (arr view.node)
+  (let w (vlist.window (. bl.model list m) (bl.count) (bl.rowh) (bl.over))
+    (view.cat3
+      (view.leaf (view.text (view.n "h1") "100,000 routes"))
+      (view.el (view.on (view.id (view.n "form") "bl-jump-form") "bl.go")
+        (view.cat3 (view.leaf (view.text (view.attr (view.n "label") "for" "bl-jump") "Go to route"))
+          (view.leaf (view.value (view.attr (view.attr (view.on (view.id (view.n "input") "bl-jump") "bl.jump") "inputmode" "numeric") "autocomplete" "off") (. bl.model jump m)))
+          (view.leaf (view.text (view.attr (view.n "button") "type" "submit") "Go"))))
+      (vlist.view "bl-list" (. bl.model list m) (bl.count) (bl.rowh) (bl.over) "Routes"
+        (view.flat (arr (- (. vlist.win end w) (. vlist.win first w)) k (bl.row m (+ (. vlist.win first w) k))))))))
+
+(rec bl.in (state bl.model) (in bytes))
+(rec bl.out (state bl.model) (out bytes))
+(def bl.go ((m bl.model) (msg bytes)) bl.step (let e (ui.event msg) (if (ui.is e "init") (new bl.step (bl.init) (ui.none)) (bl.update m (bl.decode e)))))
+(def bl.main ((x bl.in)) bl.out (let s (bl.go (. bl.in state x) (. bl.in in x)) (new bl.out (. bl.step model s) (ui.out (view.html (bl.tree (. bl.step model s))) (. bl.step fx s)))))
+
+(def bl.run ((msgs (arr bytes))) bl.model (for i 0 (len msgs) m (bl.init) (. bl.step model (bl.go m (get msgs i "")))))
+(test bl-renders-a-window (let t (bl.tree (bl.init)) (and (< (len t) 60) (bytes.contains (html.bytes (view.html t)) "aria-posinset=\"1\""))))
+(test bl-scroll-moves-the-window (let p (html.bytes (view.html (bl.tree (bl.run (arr 1 i (ui.msg "bl-list" "" "1600000 640"))))))
+  (and (bytes.contains p "Route 50001 ·") (and (not (bytes.contains p "Route 1 ·")) (bytes.contains p "aria-setsize=\"100000\"")))))
+(test bl-jump (let m (bl.run (arr 1 i (ui.msg "bl.jump" "" "500")))
+  (bytes.eq (ui.fx-of (. bl.out out (bl.main (new bl.in m (ui.msg "bl.go" "" ""))))) "[[\"scroll\",\"#bl-list\",\"15968\"]]")))
+(test bl-accessible (bytes.eq (view.a11y (bl.tree (bl.init))) ""))
+; however far it is scrolled, the page holds a bounded number of rows (100,000 in the model)
+(prove bl-page-bounded ((m bl.model))
+  (let w (vlist.window (. bl.model list m) (bl.count) (bl.rowh) (bl.over)) (<= (- (. vlist.win end w) (. vlist.win first w)) (+ (+ (vlist.max-height) 1) 16))))
+
+(def bl.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+      (html.page 200 (ui.doc "Routes" (html.el "style" (html.no-attrs) (html.text "#bl-list{height:70vh;overflow:auto;border:1px solid #ccc}")) "/ui.js"
+        (ui.mount "/biglist.wasm" "" (. http.request now q) (view.html (bl.tree (bl.init))))))
+      (http.respond 404 "not found\n")))))
+(def bl.serve ((x http.in)) http.out (http.send (bl.handle (http.parse x))))

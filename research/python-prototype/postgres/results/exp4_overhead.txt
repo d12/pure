@@ -1,0 +1,6 @@
+without: Finished in 1.9 seconds (files took 4.34 seconds to load)
+with:    ....................................[hermetic-track] 10 files, observe overhead 0.15s -> /app/experiments/exact-tests/postgres/results/track.json Finished in 2.29 seconds (files took 4.26 seconds to load) 
+without: Finished in 2 seconds (files took 4.38 seconds to load)
+with:    ....................................[hermetic-track] 10 files, observe overhead 0.154s -> /app/experiments/exact-tests/postgres/results/track.json Finished in 2.28 seconds (files took 4.39 seconds to load) 
+without: Finished in 1.56 seconds (files took 3.65 seconds to load)
+with:    [hermetic-track] 10 files, observe overhead 0.144s -> /app/experiments/exact-tests/postgres/results/track.json Finished in 1.92 seconds (files took 4.24 seconds to load) 

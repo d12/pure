@@ -1,0 +1,148 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure
+; Saving while offline (docs/frontend-wasm.md, "Offline"): an app's writes go into an outbox in its model, kept in
+; localStorage on every change, and sent one at a time, in order, whenever the page is online.  A write that fails
+; for the network (status 0), a server error (5xx), 408 or 429 stays at the head and is tried again after 1, 2, 4 ...
+; 30 s, and at once when the browser says it is back online; any other answer (2xx, or a 4xx the server meant) takes
+; it out, and the app gets that answer.  Each write carries a key (the device's id and a counter) in its JSON body,
+; so a write the server committed but whose answer was lost is recognised when it comes again: the server answers
+; it as before and stores nothing twice (outbox.seen / outbox.mark in the server's db).  Pending writes survive a
+; reload: the first step asks for them back (recall), and the device id comes from the server once, in the flags.
+;
+;   (outbox.new device)                      empty; device: an id the server made (random), kept with the outbox
+;   (outbox.add st url note fields)          queue a POST of {"key":K, ...fields}; note is the app's own label for it
+;   (outbox.decode oid e)                    a ui.ev -> outbox.event: "oid.sent" replies, "oid.retry" timers, "net",
+;                                            "oid.restored" (what recall found)
+;   (outbox.update st e)                     -> outbox.step: the state, send (1: send the head now), wait (ms until a
+;                                            retry, 0: none), done (1: the head was answered: item, status, body)
+;   (outbox.fx oid st step)                  the effects of a step: the fetch, the retry timer, the save
+;   (outbox.restore oid)                     the effect for the first step: event "oid.restored" with what was kept
+(rec outbox.item (key bytes) (url bytes) (body bytes) (note bytes))
+(rec outbox.state (items (arr outbox.item)) (sending int) (online int) (tries int) (device bytes) (n int))
+(def outbox.new ((device bytes)) outbox.state (new outbox.state (arr 0 i (zero outbox.item)) 0 1 0 device 0))
+(def outbox.count ((st outbox.state)) (len (. outbox.state items st)))
+(def outbox.head ((st outbox.state)) outbox.item (get (. outbox.state items st) 0 (zero outbox.item)))
+(def outbox.key ((st outbox.state) n) bytes (bytes.cat3 (. outbox.state device st) ":" (bytes.format-int n)))
+(def outbox.add ((st outbox.state) (url bytes) (note bytes) (f json.fields)) outbox.state
+  (let n (+ (. outbox.state n st) 1) (let k (outbox.key st n) (let xs (. outbox.state items st) (let m (len xs)
+    (with outbox.state st (n n)
+      (items (arr (+ m 1) i (if (< i m) (get xs i (zero outbox.item))
+        (new outbox.item k url (json.bytes (json.obj (json.f+ (json.f "key" (json.str k)) f))) note))))))))))
+
+(sum outbox.event (none) (reply (status int) (body bytes)) (retry) (net (up int)) (restored (kept bytes)))
+(def outbox.decode ((oid bytes) (e ui.ev)) outbox.event
+  (if (ui.is e "net") (make outbox.event net (== (ui.arg e) 1))
+    (let k (. ui.ev kind e) (let n (len oid)
+      (if (not (and (bytes.starts-with k oid) (== (bget k n 0) 46))) (make outbox.event none)
+        (let w (bytes.slice k (+ n 1) (len k))
+          (if (bytes.eq w "sent") (make outbox.event reply (ui.arg e) (. ui.ev value e))
+            (if (bytes.eq w "retry") (make outbox.event retry)
+              (if (bytes.eq w "restored") (make outbox.event restored (. ui.ev value e)) (make outbox.event none))))))))))
+(rec outbox.step (state outbox.state) (send int) (wait int) (done int) (item outbox.item) (status int) (body bytes))
+(def outbox.stay ((st outbox.state)) outbox.step (new outbox.step st 0 0 0 (zero outbox.item) 0 ""))
+(def outbox.go ((st outbox.state) wait) outbox.step ; send the head if one can go now
+  (if (and (and (not (. outbox.state sending st)) (. outbox.state online st)) (> (outbox.count st) 0))
+    (new outbox.step (with outbox.state st (sending 1)) 1 0 0 (zero outbox.item) 0 "")
+    (new outbox.step st 0 wait 0 (zero outbox.item) 0 "")))
+(def outbox.again (status) ; the network, a server error, a timeout or "slow down": the write stays and is tried again
+  (or (or (<= status 0) (>= status 500)) (or (== status 408) (== status 429))))
+(def outbox.backoff (tries) (min 30000 (shl 1000 (min 5 (max 0 tries)))))
+(def outbox.update ((st outbox.state) (e outbox.event)) outbox.step
+  (case outbox.event e
+    (none () (outbox.go st 0))
+    (net (up) (if up (outbox.go (with outbox.state st (online 1) (tries 0)) 0) (outbox.go (with outbox.state st (online 0)) 0)))
+    (retry () (outbox.go (with outbox.state st (online 1)) 0))
+    (restored (kept) (let r (outbox.decode-kept kept) ; what this page queued before the recall answered stays after what was kept
+      (let xs (. outbox.state items st) (let ys (. outbox.state items r) (let a (if (> (len xs) 1000000) 0 (max 0 (min (len ys) 10000)))
+        (outbox.go (with outbox.state st (device (if (> (len (. outbox.state device r)) 0) (. outbox.state device r) (. outbox.state device st)))
+          (n (max (. outbox.state n st) (. outbox.state n r)))
+          (items (if (. outbox.state sending st) xs (arr (+ a (len xs)) i (if (< i a) (get ys i (zero outbox.item)) (get xs (- i a) (zero outbox.item))))))) 0))))))
+    (reply (status body) (if (not (. outbox.state sending st)) (outbox.go st 0)
+      (if (outbox.again status)
+        (let t (+ (. outbox.state tries st) 1) (new outbox.step (with outbox.state st (sending 0) (tries t)) 0 (outbox.backoff (- t 1)) 0 (zero outbox.item) status body))
+        (let xs (. outbox.state items st) (let h (outbox.head st)
+          (let r (outbox.go (with outbox.state st (sending 0) (tries 0) (items (arr (max 0 (- (len xs) 1)) i (get xs (+ i 1) (zero outbox.item))))) 0)
+            (with outbox.step r (done 1) (item h) (status status) (body body))))))))))
+
+; ---- kept in localStorage: device, counter, then each item's four fields, every string as "N:" and its bytes
+(def outbox.lp ((s bytes)) bytes (bytes.cat3 (bytes.format-int (len s)) ":" s))
+(def outbox.encode ((st outbox.state)) bytes
+  (let xs (. outbox.state items st)
+    (bytes.concat (bytes.concat (outbox.lp (. outbox.state device st)) (outbox.lp (bytes.format-int (. outbox.state n st))))
+      (bytes.join (arr (* 4 (len xs)) j (let it (get xs (/ j 4) (zero outbox.item)) (let f (% j 4)
+        (outbox.lp (if (== f 0) (. outbox.item key it) (if (== f 1) (. outbox.item url it) (if (== f 2) (. outbox.item body it) (. outbox.item note it))))))))))))
+(rec outbox.rd (strs (arr bytes)) (p int) (k int) (bad int))
+(def outbox.strings ((s bytes)) (arr bytes) ; the "N:"-prefixed strings in s; a damaged copy gives what came before the damage
+  (let r (while it 0 (+ (len s) 1) z (new outbox.rd (arr (+ (min (len s) 4000) 1) i "") 0 0 0) (and (< (. outbox.rd p z) (len s)) (not (. outbox.rd bad z)))
+    (let p (. outbox.rd p z) (let c (bytes.index-of-byte (bytes.slice s p (min (len s) (+ p 21))) 58)
+      (let n (if (< c 1) -1 (bytes.parse-int (bytes.slice s p (+ p c))))
+        (if (or (or (< c 1) (< n 0)) (or (> (+ (+ (+ p c) 1) n) (len s)) (>= (. outbox.rd k z) 4000))) (with outbox.rd z (bad 1))
+          (new outbox.rd (set (. outbox.rd strs z) (. outbox.rd k z) (bytes.slice s (+ (+ p c) 1) (+ (+ (+ p c) 1) n))) (+ (+ (+ p c) 1) n) (+ (. outbox.rd k z) 1) 0))))))
+    (arr (. outbox.rd k r) i (get (. outbox.rd strs r) i ""))))
+(def outbox.decode-kept ((kept bytes)) outbox.state
+  (let ss (outbox.strings kept) (let m (/ (max 0 (- (len ss) 2)) 4)
+    (new outbox.state (arr m i (new outbox.item (get ss (+ 2 (* 4 i)) "") (get ss (+ 3 (* 4 i)) "") (get ss (+ 4 (* 4 i)) "") (get ss (+ 5 (* 4 i)) "")))
+      0 1 0 (get ss 0 "") (max 0 (bytes.parse-int (get ss 1 "0")))))))
+; opaque to claims: a step's claim sees one decoded state per kept string, not the parsing loop
+(summary outbox-kept-opaque outbox.decode-kept ((kept bytes)) r 1)
+; effects
+(def outbox.store-key ((oid bytes)) bytes (bytes.concat "pure.outbox." oid))
+(def outbox.restore ((oid bytes)) ui.fx (make ui.fx recall (outbox.store-key oid) (bytes.concat oid ".restored")))
+(def outbox.fx ((oid bytes) (st outbox.state) (s outbox.step)) (arr ui.fx) ; the fetch, the retry timer, and the save
+  (let n (. outbox.step state s) (let h (outbox.head n) (let send (. outbox.step send s) (let wait (> (. outbox.step wait s) 0)
+    (let save (not (bytes.eq (outbox.encode st) (outbox.encode n)))
+      (let k (+ (+ send wait) save)
+        (arr k i (let which (if (and send (== i 0)) 0 (if (and wait (== i (if send 1 0))) 1 2))
+          (if (== which 0) (make ui.fx fetch (bytes.concat oid ".sent") "POST" (. outbox.item url h) (. outbox.item body h) "application/json")
+            (if (== which 1) (make ui.fx after (. outbox.step wait s) (bytes.concat oid ".retry"))
+              (make ui.fx store (outbox.store-key oid) (if (> (outbox.count n) 0) (outbox.encode n) (bytes.concat (outbox.lp (. outbox.state device n)) (outbox.lp (bytes.format-int (. outbox.state n n)))))))))))))))))
+
+; ---- the server: a write's key, once committed, is remembered with its answer
+(def outbox.seen-key ((key bytes)) bytes (bytes.concat "~ob/" key))
+(def outbox.seen ((d db) (key bytes)) bytes (db-get d (outbox.seen-key key) "")) ; the answer given to this key, "" if new
+(def outbox.mark ((d db) (key bytes) (answer bytes)) db (if (== (len key) 0) d (db-put d (outbox.seen-key key) answer)))
+
+(def outbox.t-add ((st outbox.state) (t bytes)) outbox.state (outbox.add st "/api/notes" t (json.f "text" (json.str t))))
+(def outbox.t-ev ((st outbox.state) (m bytes)) outbox.step (outbox.update st (outbox.decode "ob" (ui.event m))))
+(test outbox-add-keys-in-order (let st (outbox.t-add (outbox.t-add (outbox.new "dev1") "a") "b")
+  (and (== (outbox.count st) 2) (and (bytes.eq (. outbox.item body (outbox.head st)) "{\"key\":\"dev1:1\",\"text\":\"a\"}") (bytes.eq (. outbox.item key (get (. outbox.state items st) 1 (zero outbox.item))) "dev1:2")))))
+(test outbox-one-at-a-time-in-order (let s1 (outbox.update (outbox.t-add (outbox.t-add (outbox.new "d") "a") "b") (make outbox.event none))
+  (let s2 (outbox.update (. outbox.step state s1) (make outbox.event none))
+    (let s3 (outbox.t-ev (. outbox.step state s2) (ui.msg "ob.sent" "201" "{}"))
+      (and (and (. outbox.step send s1) (not (. outbox.step send s2)))
+        (and (and (. outbox.step done s3) (bytes.eq (. outbox.item note (. outbox.step item s3)) "a")) (and (. outbox.step send s3) (== (outbox.count (. outbox.step state s3)) 1))))))))
+(test outbox-network-failure-waits-and-keeps (let s1 (outbox.update (outbox.t-add (outbox.new "d") "a") (make outbox.event none))
+  (let s2 (outbox.t-ev (. outbox.step state s1) (ui.msg "ob.sent" "0" ""))
+    (let s3 (outbox.t-ev (. outbox.step state s2) (ui.msg "ob.sent" "503" ""))
+      (and (and (== (. outbox.step wait s2) 1000) (== (outbox.count (. outbox.step state s2)) 1))
+        (and (not (. outbox.step done s2)) (. outbox.step send (outbox.t-ev (. outbox.step state s2) (ui.msg "ob.retry" "" "")))))))))
+(test outbox-backoff-grows-and-caps (and (== (outbox.backoff 0) 1000) (and (== (outbox.backoff 3) 8000) (== (outbox.backoff 9) 30000))))
+(test outbox-offline-holds-then-online-sends (let s1 (outbox.t-ev (outbox.new "d") (ui.msg "net" "0" "")) (let st (outbox.t-add (. outbox.step state s1) "a")
+  (and (not (. outbox.step send (outbox.update st (make outbox.event none)))) (. outbox.step send (outbox.t-ev st (ui.msg "net" "1" "")))))))
+(test outbox-a-refusal-is-an-answer (let s (outbox.t-ev (. outbox.step state (outbox.update (outbox.t-add (outbox.new "d") "a") (make outbox.event none))) (ui.msg "ob.sent" "422" "{\"errors\":[1]}"))
+  (and (. outbox.step done s) (and (== (. outbox.step status s) 422) (== (outbox.count (. outbox.step state s)) 0)))))
+(test outbox-kept-roundtrip (let st (outbox.t-add (outbox.t-add (outbox.new "dev:9") "a\n1:x") "") (let r (outbox.decode-kept (outbox.encode st))
+  (and (bytes.eq (outbox.encode r) (outbox.encode st)) (and (== (. outbox.state n r) 2) (bytes.eq (. outbox.state device r) "dev:9"))))))
+(test outbox-restore-puts-kept-first (let kept (outbox.encode (outbox.t-add (outbox.new "old") "earlier"))
+  (let s (outbox.t-ev (outbox.t-add (outbox.new "new") "now") (ui.msg "ob.restored" "" kept)) (let st (. outbox.step state s)
+    (and (bytes.eq (. outbox.item note (outbox.head st)) "earlier") (and (bytes.eq (. outbox.state device st) "old") (. outbox.step send s)))))))
+(test outbox-damaged-copy (== (outbox.count (outbox.decode-kept "3:dev1:1999:x")) 0))
+(test outbox-fx (let st (outbox.t-add (outbox.new "d") "a") (let s (outbox.update st (make outbox.event none))
+  (bytes.starts-with (ui.fx-of (ui.out (html.empty) (outbox.fx "ob" st s))) "[[\"fetch\",\"ob.sent\",\"POST\",\"/api/notes\",\"{\\\"key\\\":\\\"d:1\\\",\\\"text\\\":\\\"a\\\"}\",\"application/json\"]"))))
+; never two writes in flight: a step sends only when none is in flight, or when it is the answer to the one that was
+(prove outbox-one-in-flight ((st outbox.state) (e outbox.event))
+  (let s (outbox.update st e) (or (or (not (. outbox.step send s)) (not (. outbox.state sending st))) (. outbox.step done s))))
+; nothing is sent while the page believes it is offline
+(prove outbox-quiet-offline ((st outbox.state) (e outbox.event))
+  (let s (outbox.update st e) (or (not (. outbox.step send s)) (. outbox.state online (. outbox.step state s)))))
+; a write leaves the outbox only as the answer to it: the count drops by at most one, and only on a reply that is not a retry
+(prove outbox-nothing-lost ((st outbox.state) status (body bytes))
+  (let s (outbox.update st (make outbox.event reply status body)) (let n (outbox.count (. outbox.step state s)) (let m (outbox.count st)
+    (or (>= n m) (and (== n (- m 1)) (and (. outbox.step done s) (not (outbox.again status)))))))))
+(prove outbox-net-keeps-everything ((st outbox.state) up) (== (outbox.count (. outbox.step state (outbox.update st (make outbox.event net up)))) (outbox.count st)))
+; a network failure keeps the write (and the wrong claim: so does an answer)
+(prove outbox-failure-keeps ((st outbox.state) (body bytes))
+  (== (outbox.count (. outbox.step state (outbox.update st (make outbox.event reply 0 body)))) (outbox.count st)))
+(prove wrong-outbox-answer-keeps ((st outbox.state) (body bytes))
+  (== (outbox.count (. outbox.step state (outbox.update st (make outbox.event reply 201 body)))) (outbox.count st)))
+(prove outbox-only-answers-remove ((st outbox.state) (b outbox.event))
+  (or (>= (outbox.count (. outbox.step state (outbox.update st b))) (outbox.count st)) (case outbox.event b (reply (s x) 1) (none () 0) (retry () 0) (net (u) 0) (restored (r) 0))))

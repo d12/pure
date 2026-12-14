@@ -1,0 +1,39 @@
+; load: lib/bytes.pure lib/codec.pure lib/json.pure lib/turnstile.pure framework/http.pure
+; A signup form behind Cloudflare Turnstile (lib/turnstile.pure).  The page's widget posts its token as the form field
+; cf-turnstile-response; the step asks siteverify through the contract and only then accepts the form.  The secret key
+; never becomes a value: the runtime appends it to the request body (--sign NAME=form:FIELD:ENVVAR).
+;   TURNSTILE_SECRET=... pure serve lib/bytes.pure lib/codec.pure lib/json.pure lib/turnstile.pure framework/http.pure \
+;     examples/turnstile.pure ts.main --frame http.framer --trap http.trap --port 8080 \
+;     --endpoint turnstile=https://challenges.cloudflare.com --sign turnstile=form:secret:TURNSTILE_SECRET
+;   curl -d 'email=a@example.com&cf-turnstile-response=TOKEN' localhost:8080/signup
+; Cloudflare's test secret 1x0000000000000000000000000000000AA passes every token; 2x0000000000000000000000000000000AA fails.
+
+(sum ts.event (start (x http.in)) (turnstile.verify (email bytes) (o turnstile.out)))
+(sum ts.next (reply (res http.response)) (turnstile.verify (email bytes) (call turnstile.req)))
+(def ts.answer (s (b bytes)) ts.next (make ts.next reply (http.respond s b)))
+(def ts.route ((req http.request)) ts.next
+  (if (and (bytes.eq (. http.request method req) "POST") (bytes.eq (. http.request path req) "/signup"))
+    (let tok (http.form (. http.request body req) "cf-turnstile-response") (let email (http.form (. http.request body req) "email")
+      (if (or (== (len tok) 0) (> (len tok) 2048)) (ts.answer 400 "missing challenge\n")
+        (make ts.next turnstile.verify email (turnstile.req-of tok "" "")))))
+    (ts.answer 404 "no route\n")))
+(def ts.after ((email bytes) (o turnstile.out)) ts.next
+  (let k (turnstile.kind o)
+    (if (turnstile.ok o "" "") (ts.answer 201 (bytes.cat3 "welcome, " email "\n"))
+      (if (== k 2) (ts.answer 403 "challenge failed\n")
+        (if (== k 4) (ts.answer 503 "could not check the challenge, try again\n") (ts.answer 502 "challenge check misconfigured\n"))))))
+(def ts.step ((ev ts.event)) ts.next
+  (case ts.event ev (start (x) (ts.route (http.parse x))) (turnstile.verify (e o) (ts.after e o))))
+(sum ts.wire (reply (o http.out)) (turnstile.verify (email bytes) (call turnstile.req)))
+(def ts.main ((ev ts.event)) ts.wire
+  (case ts.next (ts.step ev) (reply (r) (make ts.wire reply (http.send r))) (turnstile.verify (e c) (make ts.wire turnstile.verify e c))))
+
+(def ts.status ((n ts.next)) (case ts.next n (reply (r) (. http.response status r)) (turnstile.verify (e c) -1)))
+(def ts.post ((body bytes)) ts.next (ts.route (new http.request "POST" "/signup" "" "" body 0 "" "")))
+(test ts-asks-cloudflare (case ts.next (ts.post "email=a%40example.com&cf-turnstile-response=XYZ")
+  (turnstile.verify (e c) (and (bytes.eq e "a@example.com") (bytes.eq (. turnstile.req body c) "response=XYZ"))) (reply (r) 0)))
+(test ts-needs-a-token (== (ts.status (ts.post "email=a%40example.com")) 400))
+(test ts-outcomes (let pass (turnstile.run 0 200 "{\"success\":true,\"hostname\":\"x\"}")
+  (and (and (== (ts.status (ts.after "a" pass)) 201) (== (ts.status (ts.after "a" (turnstile.run 0 200 "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}"))) 403))
+       (and (== (ts.status (ts.after "a" (turnstile.run 1 0 ""))) 503) (== (ts.status (ts.after "a" (turnstile.run 0 200 "{\"success\":false,\"error-codes\":[\"invalid-input-secret\"]}"))) 502)))))
+(prove ts-only-a-pass-signs-up ((t int) (s int) (b bytes)) (or (!= (ts.status (ts.after "a" (turnstile.run t s b))) 201) (and (== t 0) (== s 200))))

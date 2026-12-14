@@ -1,0 +1,23 @@
+; Edits for `pure session examples/basics.pure examples/basics.edits`: one top-level form per edit.
+; 1. behaviour-preserving refactor: proved equal, no test reruns
+(def base-points (grade) (+ (* grade 100) 100))
+; 2. new helper, nothing calls it yet: selects nothing
+(def hundred (x) (* x 100))
+; 3. refactor onto the helper: proved equal; affected traces gain `hundred` (static closure)
+(def base-points (grade) (+ (hundred grade) 100))
+; 4. change the helper's behaviour: must select the cut-off tests via the extended traces
+(def hundred (x) (* x 101))
+; 5. fix it back
+(def hundred (x) (* x 100))
+; 6. real behaviour change: proof gives a counterexample, affected tests rerun
+(def penalty (attempts) (clamp (* (- attempts 1) 20) 0 50))
+; 7. rejected: recursion; the store is unchanged
+(def clamp (x lo hi) (penalty x))
+; 8. rejected: arity change breaks callers
+(def clamp (x lo) x)
+; 9. a new test runs alone
+(test hundred-ok (== (hundred 3) 300))
+; 10. a loop outside the proof fragment: falls back to rerunning
+(def sum-to (n) (for i 1 n acc 0 (+ acc i)))
+; 11. a new claim is proved on entry
+(prove hundred-linear (a b) (== (hundred (+ a b)) (+ (hundred a) (hundred b))))

@@ -1,0 +1,66 @@
+; load: lib/bytes.pure lib/utf8.pure lib/casedata.pure
+; Pure standard library: Unicode case mapping.  Load with lib/bytes.pure, lib/utf8.pure and lib/casedata.pure:
+;   pure test lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure my.pure
+; (case.lower s), (case.upper s), (case.title s) and (case.fold s) give what Python's str.lower(), str.upper(),
+; str.title() and str.casefold() give on the same text, for the Unicode version of lib/casedata.pure
+; (casedata.unicode; tools/casegen.py writes it and checks every code point against Python):
+;   - full mappings, so a character may become several ("ß" upper-cases to "SS" and case-folds to "ss", "İ"
+;     lower-cases to "i̇", "ŉ" upper-cases to "ʼN");
+;   - capital sigma lower-cases to final "ς" at the end of a word (a cased letter before it and none after it,
+;     skipping case-ignorable characters such as combining marks and apostrophes), "σ" elsewhere;
+;   - title upper-cases (title-cases: "ǆ" becomes "ǅ") each character not preceded by a cased one, lower-cases the rest.
+; (case.equal a b) compares case-insensitively (by casefold).  No language-specific rules (Turkish dotless i,
+; Lithuanian), as in Python.  Bytes are read as UTF-8: an invalid sequence becomes U+FFFD (utf8.decode); text that
+; is all ASCII takes a byte loop.
+
+; casedata tables: u32 n, then n entries (u24 start, u8 kind, u32 data) covering [start, next start)
+(def case.u24 ((t bytes) o) (bor (shl (bget t o 0) 16) (bor (shl (bget t (+ o 1) 0) 8) (bget t (+ o 2) 0))))
+(def case.u32 ((t bytes) o) (bor (shl (case.u24 t o) 8) (bget t (+ o 3) 0)))
+(def case.entry ((t bytes) cp) ; offset of the last entry whose start is <= cp (the first starts at 0; n < 2048)
+  (let n (case.u32 t 0) (+ 4 (* 8 (for s 0 11 k 0 (let b (shl 1 (- 10 s)) (if (and (< (+ k b) n) (<= (case.u24 t (+ 4 (* 8 (+ k b)))) cp)) (+ k b) k)))))))
+(def case.low ((t bytes) (lo bytes) cp) ; case.at, through the dense table below U+0500
+  (let d (if (< cp 1280) (bor (shl (bget lo (* 2 cp) 0) 8) (bget lo (+ (* 2 cp) 1) 0)) 32768)
+    (if (== d 32768) (case.at t cp) (+ cp (if (>= d 32768) (- d 65536) d)))))
+(def case.at ((t bytes) cp) ; cp's image: a code point (>= 0), or -1 - d for the pool string d (offset << 8 | length)
+  (let o (case.entry t cp) (let k (bget t (+ o 3) 0) (let d (case.u32 t (+ o 4)) (let sd (if (>= d 2147483648) (- d 4294967296) d)
+    (if (== k 3) (+ cp sd) (if (== k 5) (if (band (- cp (case.u24 t o)) 1) cp (+ cp sd)) (if (== k 4) (- -1 d) cp))))))))
+(def case.has ((t bytes) cp) (== (bget t (+ (case.entry t cp) 3) 0) 1)) ; a property table: is cp in it?
+(def case.cased (cp) (case.has (casedata.cased) cp))
+(def case.ignorable (cp) (case.has (casedata.ignorable) cp))
+(def case.ascii ((s bytes)) (== 0 (for i 0 (len s) h 0 (bor h (shr (bget s i 0) 7)))))
+
+; Final sigma (Python's handle_capital_sigma): the nearest code point before i that is not case-ignorable is cased,
+; and the nearest after it that is not case-ignorable is not cased (or there is none).
+(def case.sigma ((cps (arr int)) i) ; the image of a capital sigma at i: final or not
+  (let b (while j 0 i r -1 (and (< r 0) (< j i)) (let c (get cps (- (- i 1) j) 0) (if (case.ignorable c) -1 c)))
+    (let n (len cps) (let a (while j (+ i 1) n r -2 (== r -2) (let c (get cps j 0) (if (case.ignorable c) -2 c)))
+      (if (and (and (>= b 0) (case.cased b)) (or (< a 0) (not (case.cased a)))) 962 963)))))
+(def case.lower-img ((cps (arr int)) i) (let c (get cps i 0) (if (== c 931) (case.sigma cps i) (case.low (casedata.lower) (casedata.lower-low) c))))
+(def case.w (r) (if (< r 0) (band (- -1 r) 255) (if (< r 128) 1 (if (< r 2048) 2 (if (< r 65536) 3 4))))) ; bytes of an image's UTF-8
+(def case.b (r k) ; byte k of it (images are valid code points: they come from valid text or U+FFFD)
+  (if (< r 0) (bget (casedata.pool) (+ (shr (- -1 r) 8) k) 0) (let w (case.w r)
+    (if (== w 1) r (if (== k 0) (bor (if (== w 2) 192 (if (== w 3) 224 240)) (shr r (* 6 (- w 1)))) (bor 128 (band (shr r (* 6 (- (- w 1) k))) 63)))))))
+(def case.write ((im (arr int))) bytes ; the images' UTF-8: widths summed, then each written in place
+  (let n (len im) (let m (for i 0 n t 0 (+ t (case.w (get im i 0))))
+    (. bytes.out b (for i 0 n st (new bytes.out (bytes m k 0) 0)
+      (let r (get im i 0) (let w (case.w r) (let o (. bytes.out o st)
+        (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (case.b r k))) (+ o w))))))))))
+(def case.map ((t bytes) (lo bytes) (s bytes)) bytes (let cps (utf8.decode s) (case.write (arr (len cps) i (case.low t lo (get cps i 0))))))
+(def case.lower ((s bytes)) bytes
+  (if (case.ascii s) (bytes.to-lower s) (let cps (utf8.decode s) (case.write (arr (len cps) i (case.lower-img cps i))))))
+(def case.upper ((s bytes)) bytes (if (case.ascii s) (bytes.to-upper s) (case.map (casedata.upper) (casedata.upper-low) s)))
+(def case.fold ((s bytes)) bytes (if (case.ascii s) (bytes.to-lower s) (case.map (casedata.fold) (casedata.fold-low) s)))
+(def case.title ((s bytes)) bytes
+  (let cps (utf8.decode s) (case.write (arr (len cps) i
+    (if (and (> i 0) (case.cased (get cps (- i 1) 0))) (case.lower-img cps i) (case.low (casedata.title) (casedata.title-low) (get cps i 0)))))))
+(def case.equal ((a bytes) (b bytes)) (bytes-same (case.fold a) (case.fold b)))
+
+(test case-lower (and (bytes-same (case.lower "ÀÉÎÕÜ Straße ΑΒΓ") "àéîõü straße αβγ") (bytes-same (case.lower "HELLO") "hello")))
+(test case-upper (and (bytes-same (case.upper "straße ŉ ﬁ") "STRASSE ʼN FI") (bytes-same (case.upper "ǆemal") "ǄEMAL")))
+(test case-fold (and (case.equal "Straße" "STRASSE") (and (bytes-same (case.fold "ΣΊΣΥΦΟΣ") "σίσυφοσ") (not (case.equal "a" "b")))))
+(test case-sigma (and (bytes-same (case.lower "ΟΔΟΣ ΟΔΟΣ.") "οδος οδος.") (and (bytes-same (case.lower "Σ") "σ") (bytes-same (case.lower "ΑΣ'Α") "ασ'α"))))
+(test case-dotted-i (bytes-same (case.lower "İ") "i\xcc\x87"))
+(test case-title (and (bytes-same (case.title "hello wORLD ǆemal") "Hello World ǅemal") (bytes-same (case.title "o'neil 3rd") "O'Neil 3Rd")))
+(test case-invalid (bytes-same (case.upper "a\xffb") "A\xef\xbf\xbdB"))
+(prove case-ascii-image (r) (or (or (< r 0) (>= r 128)) (and (== (case.w r) 1) (== (case.b r 0) r))))
+(prove case-width-in-range (r) (or (< r 0) (and (>= (case.w r) 1) (<= (case.w r) 4))))

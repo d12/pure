@@ -1,0 +1,265 @@
+; load: lib/bytes.pure lib/ints.pure lib/text.pure lib/list.pure lib/table.pure lib/folddata.pure lib/search.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure
+; Admin screens for tables (docs/admin.md): the generic half.  tools/admingen.py reads (table ...) declarations and
+; writes, per table, the code that knows its fields (cells, form parsing, filters, the routes); everything that does
+; not depend on a table's shape is here: cells, pages, forms, the audit log.
+; Load after lib/bytes.pure lib/text.pure framework/http.pure framework/html.pure framework/route.pure.
+;
+; Every write an admin screen makes commits in the same database value as an audit entry, under the prefix and in
+; the format of `pure query --write --commit --why` (docs/query.md): `pure query --audit` lists both.  A write
+; without a reason is refused, as --commit without --why is.
+
+; who: the staff member signed in ("" = nobody: every screen answers 403); token: the CSRF token for forms
+; (csrf.token in framework/session.pure; the app checks it, e.g. with session.check, before calling the admin);
+; base: where the admin is mounted ("/admin"); now: the request's time in ms
+(rec admin.ctx (who bytes) (token bytes) (base bytes) (now int))
+; one field of one row: kind 0 int, 1 bytes, 2 option<int>, 3 option<bytes>; none: an option holding none;
+; key: a key field; link: where the value leads ("" for nowhere), e.g. the row a reference names; secret: 0 for a
+; plain field, 1 for an encrypted one (its text is the plaintext, but every page and audit entry shows a mask), 2 for
+; an encrypted one revealed on purpose (the reveal itself is an audit entry: admin.reveal-tx)
+(rec admin.cell (name bytes) (kind int) (text bytes) (none int) (key int) (link bytes) (secret int))
+(rec admin.done (db db) (err bytes)) ; a write's result: err "" when it was made
+
+(def admin.int-cell ((name bytes) v key) admin.cell (new admin.cell name 0 (bytes.format-int v) 0 key "" 0))
+(def admin.bytes-cell ((name bytes) (v bytes)) admin.cell (new admin.cell name 1 v 0 0 "" 0))
+(def admin.oint-cell ((name bytes) v) admin.cell (new admin.cell name 2 (bytes.format-int v) 0 0 "" 0))
+(def admin.obytes-cell ((name bytes) (v bytes)) admin.cell (new admin.cell name 3 v 0 0 "" 0))
+(def admin.none-cell ((name bytes) kind) admin.cell (new admin.cell name kind "" 1 0 "" 0))
+(def admin.nocell () admin.cell (admin.none-cell "" 0))
+(def admin.secret-cell ((name bytes) (v bytes)) admin.cell (new admin.cell name 1 v 0 0 "" 1)) ; an encrypted field: masked
+(def admin.linked ((c admin.cell) (url bytes)) admin.cell
+  (new admin.cell (. admin.cell name c) (. admin.cell kind c) (. admin.cell text c) (. admin.cell none c) (. admin.cell key c) url (. admin.cell secret c)))
+(def admin.ref-link ((c admin.ctx) (table bytes) v optional) bytes ; the show page of the row a reference names (0 is none when optional)
+  (if (and optional (== v 0)) "" (bytes.join (arr 4 i (if (== i 0) (. admin.ctx base c) (if (== i 1) "/" (if (== i 2) (http.pct-encode table) (bytes.concat "/" (bytes.format-int v)))))))))
+
+; ---- values as text
+(def admin.plain (c) (or (and (>= c 32) (!= c 127)) (or (== c 10) (or (== c 9) (== c 13)))))
+(def admin.is-text ((s bytes)) (== 0 (for i 0 (len s) bad 0 (bor bad (not (admin.plain (bget s i 0)))))))
+(def admin.esc-w (c) (if (admin.plain c) (if (== c 92) 2 1) 4))
+(def admin.escaped ((s bytes)) bytes ; binary values as \xNN (and \ as \\), text as it is
+  (if (and (admin.is-text s) (< (bytes.index-of-byte s 92) 0)) s
+    (bytes.join (arr (len s) i (let c (bget s i 0) (if (== c 92) "\\\\" (if (admin.plain c) (bytes 1 j c) (bytes.concat "\\x" (bytes.hex (bytes 1 j c))))))))))
+(def admin.short ((s bytes) n) bytes (let e (admin.escaped s) (if (<= (len e) n) e (bytes.concat (bytes.slice e 0 n) "…"))))
+(def admin.mask () bytes "[encrypted]")
+(def admin.cell-text ((c admin.cell) n) bytes ; what a page or an audit entry shows: never an encrypted field's text unless revealed
+  (if (== (. admin.cell secret c) 1) (admin.mask) (if (. admin.cell none c) "none" (if (or (== (. admin.cell kind c) 1) (== (. admin.cell kind c) 3)) (admin.short (. admin.cell text c) n) (. admin.cell text c)))))
+(def admin.cell-html ((c admin.cell) n) html
+  (let t (html.text (admin.cell-text c n))
+    (if (. admin.cell none c) (html.el "i" (html.no-attrs) t)
+      (if (> (len (. admin.cell link c)) 0) (html.el "a" (html.attr "href" (. admin.cell link c)) t) t))))
+(def admin.keyseg ((cs (arr admin.cell))) bytes ; the row's key fields as one path segment: "5", or "5,7" for a composite key
+  (let ks (for i 0 (len cs) n 0 (+ n (. admin.cell key (get cs i (admin.none-cell "" 0)))))
+    (bytes.join (arr (* 2 ks) j (if (== (band j 1) 1) (if (< j (- (* 2 ks) 1)) "," "") (. admin.cell text (get cs (shr j 1) (admin.none-cell "" 0))))))))
+(def admin.kpart ((k bytes) i) (bytes.parse-int (bytes.split-nth k 44 i))) ; field i of a key segment
+(def admin.kok ((k bytes) n) ; exactly n comma-separated integers
+  (and (== (bytes.split-count k 44) n) (== 0 (for i 0 n bad 0 (bor bad (let p (bytes.split-nth k 44 i) (or (== (len p) 0) (not (bytes.is-int p)))))))))
+
+; ---- routes: the path below base, split on /
+(def admin.rel ((q http.request) (c admin.ctx)) bytes (let p (route.trim (. http.request path q)) (let b (. admin.ctx base c)
+  (if (bytes.eq p b) "" (if (bytes.starts-with p (bytes.concat b "/")) (bytes.slice p (+ (len b) 1) (len p)) "\0")))))
+(def admin.seg ((rel bytes) k) bytes (http.pct-decode (bytes.split-nth rel 47 k)))
+(def admin.nseg ((rel bytes)) (if (== (len rel) 0) 0 (bytes.split-count rel 47)))
+(def admin.get ((q http.request)) (route.method-ok (. http.request method q) "GET"))
+(def admin.post ((q http.request)) (bytes.eq (. http.request method q) "POST"))
+(def admin.url ((c admin.ctx) (table bytes) (rest bytes)) bytes
+  (bytes.cat3 (. admin.ctx base c) (bytes.concat "/" (http.pct-encode table)) (if (== (len rest) 0) "" (bytes.concat "/" rest))))
+
+; ---- form values
+(def admin.field ((body bytes) (name bytes)) bytes (http.form body name))
+(def admin.fint-ok ((body bytes) (name bytes)) (let s (bytes.trim (admin.field body name)) (and (> (len s) 0) (bytes.is-int s))))
+(def admin.fint ((body bytes) (name bytes)) (bytes.parse-int (bytes.trim (admin.field body name))))
+(def admin.ftext ((body bytes) (name bytes)) bytes (text.replace (admin.field body name) "\r\n" "\n")) ; browsers send a textarea's line ends as \r\n
+(def admin.fnone ((body bytes) (name bytes)) (> (len (admin.field body (bytes.concat name ".none"))) 0))
+(def admin.sent ((body bytes) (name bytes)) ; does the form carry the field at all (a binary value's has no input)
+  (let p (bytes.concat name "=") (or (bytes.starts-with body p) (>= (bytes.find body (bytes.concat "&" p)) 0))))
+(def admin.qint ((q http.request) (name bytes)) (bytes.parse-int (bytes.trim (http.query q name))))
+(def admin.no-why () bytes "give a reason: it is kept in the audit log")
+(def admin.form-err ((bad bytes) (body bytes) exists) bytes
+  (if (> (len bad) 0) (bytes.concat "not a whole number: " bad) (if (== (len (admin.why body)) 0) (admin.no-why) (if exists "a row with this key already exists" ""))))
+(def admin.why ((body bytes)) bytes (bytes.trim (admin.field body "why")))
+
+; ---- the audit log: one entry per write, in the write's own transaction
+(def admin.audit-prefix () bytes "\0audit\0")
+(def admin.be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
+(def admin.audit-us ((d db) us) ; the first free microsecond from us: two writes in one ms do not collide
+  (let u (while k 0 1000 f -1 (< f 0) (if (db-has d (bytes.concat (admin.audit-prefix) (admin.be64 (+ us k)))) -1 (+ us k))) (if (< u 0) (+ us 1000) u)))
+(def admin.oneline ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 10) (== c 13)) 32 c))))
+(def admin.audit ((d db) (c admin.ctx) (why bytes) (op bytes) (change bytes)) db
+  (let us (admin.audit-us d (* (. admin.ctx now c) 1000)) (db-put d (bytes.concat (admin.audit-prefix) (admin.be64 us))
+    (bytes.join (arr 6 i (if (== i 0) (bytes.cat3 "at=" (bytes.format-int us) "\n") (if (== i 1) (bytes.cat3 "by=" (admin.oneline (. admin.ctx who c)) "\n")
+      (if (== i 2) (bytes.cat3 "why=" (admin.oneline why) "\n") (if (== i 3) "base=admin\n" (if (== i 4) (bytes.cat3 "expr=(admin " (admin.oneline op) ")\n")
+        (bytes.cat3 "change=" (admin.oneline change) "\n")))))))))))
+(def admin.same ((x admin.cell) (y admin.cell)) (and (bytes.eq (. admin.cell text x) (. admin.cell text y)) (== (. admin.cell none x) (. admin.cell none y))))
+(def admin.differs ((a (arr admin.cell)) (b (arr admin.cell)) i) (not (admin.same (get a i (admin.nocell)) (get b i (admin.nocell)))))
+(def admin.diff-one ((x admin.cell) (y admin.cell) first) bytes ; "; f: old -> new" ("; f: changed (encrypted)" for an encrypted field)
+  (if (> (. admin.cell secret y) 0) (bytes.cat3 (if first "" "; ") (. admin.cell name y) ": changed (encrypted)") (bytes.join (arr 5 j (if (== j 0) (if first "" "; ") (if (== j 1) (. admin.cell name y) (if (== j 2) ": " (if (== j 3) (bytes.concat (admin.cell-text x 60) " -> ") (admin.cell-text y 60)))))))))
+(def admin.diff ((a (arr admin.cell)) (b (arr admin.cell))) bytes ; "f: old -> new; g: ..." over the fields that differ
+  (bytes.join (arr (len b) i (if (admin.differs a b i)
+    (admin.diff-one (get a i (admin.nocell)) (get b i (admin.nocell)) (== 0 (for j 0 i n 0 (+ n (admin.differs a b j))))) ""))))
+(def admin.all ((b (arr admin.cell))) bytes ; a created or deleted row, whole
+  (bytes.join (arr (len b) i (let y (get b i (admin.none-cell "" 0)) (bytes.cat3 (if (== i 0) "" "; ") (. admin.cell name y) (bytes.concat "=" (admin.cell-text y 60)))))))
+(def admin.taken ((d db) (ix bytes)) admin.done (new admin.done d (bytes.cat3 "another row already holds this " ix " value")))
+(def admin.invalid ((d db) (rule bytes)) admin.done (new admin.done d (bytes.concat "the check failed: " rule)))
+(def admin.ok ((d db)) admin.done (new admin.done d ""))
+
+; ---- pages
+(def admin.css () bytes "body{font:14px/1.4 system-ui,sans-serif;margin:0}header{background:#222;color:#eee;padding:8px 16px}header a{color:#fff;margin-right:12px}main{padding:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}th{background:#f4f4f4}.err{color:#b00;font-weight:600}.note{color:#666}textarea{width:40em;height:6em}input[type=text]{width:30em}form.inline{display:inline}pre{margin:0;white-space:pre-wrap;font:inherit}")
+(def admin.layout ((c admin.ctx) (title bytes) (body html)) html
+  (html.doc title (html.el "style" (html.no-attrs) (html.text (admin.css)))
+    (html.cat (html.tag "header" (html.cat3 (html.el "a" (html.attr "href" (. admin.ctx base c)) (html.text "Admin"))
+        (html.el "a" (html.attr "href" (bytes.concat (. admin.ctx base c) "/audit")) (html.text "Audit log"))
+        (html.el "span" (html.attr "class" "note") (html.text (bytes.concat "signed in as " (. admin.ctx who c))))))
+      (html.tag "main" (html.cat (html.tag "h1" (html.text title)) body)))))
+(def admin.resp ((c admin.ctx) status (title bytes) (body html)) http.response
+  (http.with-header (http.with-header (html.page status (admin.layout c title body)) "cache-control" "no-store") "x-frame-options" "DENY"))
+(def admin.tx ((d db) (r http.response)) http.tx (new http.tx d r))
+(def admin.forbidden () http.response (http.text 403 "forbidden\n"))
+(def admin.missing ((c admin.ctx)) http.response (admin.resp c 404 "Not found" (html.tag "p" (html.text "No such page or row."))))
+(def admin.link ((url bytes) (label bytes)) html (html.el "a" (html.attr "href" url) (html.text label)))
+
+(def admin.refused ((c admin.ctx) (msg bytes)) http.response (admin.resp c 422 "Not changed" (html.el "p" (html.attr "class" "err") (html.text msg))))
+(def admin.child ((c admin.ctx) (table bytes) (ix bytes) id) admin.cell ; the rows of table whose ix names id: a link to that filtered list
+  (admin.linked (admin.bytes-cell (bytes.cat3 table " by " ix) "") (bytes.concat (admin.url c table "") (http.qjoin (arr 1 i (http.qparam ix (bytes.format-int id)))))))
+
+; the dashboard: the app's figures (stats, grouped by panel), every table and its row count, the latest audit entries
+(rec admin.stat (panel bytes) (label bytes) (value bytes) (link bytes)) ; one figure; link "" for none
+(def admin.stat-of ((panel bytes) (label bytes) v (link bytes)) admin.stat (new admin.stat panel label (bytes.format-int v) link))
+(def admin.no-stats () (arr admin.stat) (arr 0 i (new admin.stat "" "" "" "")))
+(def admin.stat-rows ((c admin.ctx) (st (arr admin.stat))) html ; a heading row whenever the panel changes
+  (html.join (arr (len st) i (let x (get st i (new admin.stat "" "" "" "")) (let v (html.text (. admin.stat value x))
+    (html.cat (if (and (> i 0) (bytes.eq (. admin.stat panel (get st (- i 1) x)) (. admin.stat panel x))) (html.empty)
+        (html.tag "tr" (html.el "th" (html.attr "colspan" "2") (html.text (. admin.stat panel x)))))
+      (html.tag "tr" (html.cat (html.tag "td" (html.text (. admin.stat label x)))
+        (html.tag "td" (if (> (len (. admin.stat link x)) 0) (html.el "a" (html.attr "href" (. admin.stat link x)) v) v))))))))))
+(def admin.audit-entry ((d db) j) bytes ; the j-th newest audit entry
+  (db-get d (db-nth d (- (+ (db-rank d (admin.audit-prefix)) (admin.audit-count d)) (+ j 1)) "") ""))
+(def admin.recent () 5)
+(def admin.index-page ((c admin.ctx) (d db) (names (arr bytes)) (counts (arr int)) (st (arr admin.stat))) http.response
+  (admin.resp c 200 "Admin" (html.cat4 (if (== (len st) 0) (html.empty) (html.el "table" (html.no-attrs) (admin.stat-rows c st)))
+    (html.tag "h2" (html.text "Tables"))
+    (html.el "table" (html.no-attrs) (html.cat (html.tag "tr" (html.cat (html.tag "th" (html.text "table")) (html.tag "th" (html.text "rows"))))
+      (html.join (arr (len names) i (let n (get names i "") (html.tag "tr" (html.cat (html.tag "td" (admin.link (admin.url c n "") n)) (html.tag "td" (html.int (get counts i 0))))))))))
+    (html.cat3 (html.tag "h2" (html.text "Recent changes"))
+      (html.join (arr (min (admin.recent) (admin.audit-count d)) j (html.el "pre" (html.no-attrs) (html.text (admin.audit-entry d j)))))
+      (html.tag "p" (admin.link (bytes.concat (. admin.ctx base c) "/audit") "the whole audit log »"))))))
+
+(def admin.page-size () 50)
+(def admin.page-no ((q http.request)) (let s (http.query q "page") (if (and (> (len s) 0) (bytes.is-int s)) (max 0 (bytes.parse-int s)) 0)))
+; filters: (arr bytes) of "NAME" (the query parameter) and its value; active: the one in use ("" for none)
+(def admin.filter-form ((c admin.ctx) (table bytes) (names (arr bytes)) (q http.request)) html
+  (if (== (len names) 0) (html.empty)
+    (html.el "form" (html.attrs+ (html.attr "method" "get") (html.attr "action" (admin.url c table "")))
+      (html.cat (html.join (arr (len names) i (let n (get names i "") (html.tag "label" (html.cat (html.text (bytes.concat n " "))
+          (html.void "input" (html.attrs3 (html.attr "type" "text") (html.attr "name" n) (html.attr "value" (http.query q n)))))))))
+        (html.button "Filter")))))
+(def admin.drop-page ((qs bytes)) bytes ; a query string without its page parameter
+  (for i 0 (bytes.split-count qs 38) o "" (let p (bytes.split-nth qs 38 i) (if (or (== (len p) 0) (bytes.starts-with p "page=")) o (if (== (len o) 0) p (bytes.cat3 o "&" p))))))
+(def admin.page-url ((c admin.ctx) (table bytes) (q http.request) pg) bytes ; page pg of the list, keeping its filter
+  (bytes.concat (admin.url c table "") (http.qjoin (arr 2 i (if (== i 0) (admin.drop-page (. http.request query q)) (http.qparam "page" (bytes.format-int pg)))))))
+(def admin.act-button ((name bytes) (label bytes)) html (html.el "button" (html.attrs3 (html.attr "type" "submit") (html.attr "name" "do") (html.attr "value" name)) (html.text label)))
+(def admin.row-html ((c admin.ctx) (table bytes) (cs (arr admin.cell)) cols) html ; a list row: its box, then its first cols fields
+  (html.tag "tr" (html.cat (html.tag "td" (html.void "input" (html.attrs3 (html.attr "type" "checkbox") (html.attr "name" "k") (html.attr "value" (admin.keyseg cs)))))
+    (html.join (arr cols i (let x (get cs i (admin.nocell))
+      (html.tag "td" (if (== i 0) (html.el "a" (html.attr "href" (admin.url c table (admin.keyseg cs))) (html.text (admin.cell-text x 40))) (admin.cell-html x 40)))))))))
+(def admin.batch-buttons ((acts (arr bytes))) html
+  (html.tag "p" (html.cat3 (admin.why-input) (html.text " ") (html.join (arr (+ (len acts) 1) i (if (== i 0) (admin.act-button "delete" "Delete selected")
+    (let a (get acts (- i 1) "") (html.cat (html.text " ") (admin.act-button a a)))))))))
+(def admin.rows-form ((c admin.ctx) (table bytes) (rows (arr (arr admin.cell))) (acts (arr bytes))) html ; tick rows, give a reason, press delete or an action
+  (let hd (get rows 0 (arr 0 i (admin.nocell))) (let cols (min (len hd) 8)
+    (if (== (len rows) 0) (html.empty) (html.form (admin.url c table "batch") (. admin.ctx token c)
+      (html.cat (html.el "table" (html.no-attrs) (html.cat (html.tag "tr" (html.cat (html.tag "th" (html.empty)) (html.join (arr cols i (html.tag "th" (html.text (. admin.cell name (get hd i (admin.nocell)))))))))
+          (html.join (arr (len rows) r (admin.row-html c table (get rows r hd) cols)))))
+        (admin.batch-buttons acts)))))))
+(def admin.pager ((c admin.ctx) (table bytes) (q http.request) pg total) html
+  (html.cat (if (> pg 0) (admin.link (admin.page-url c table q (- pg 1)) "« previous") (html.empty))
+    (if (> total (* (+ pg 1) (admin.page-size))) (html.cat (html.text " ") (admin.link (admin.page-url c table q (+ pg 1)) "next »")) (html.empty))))
+; acts: the table's actions, offered for the ticked rows
+(def admin.list-page ((c admin.ctx) (table bytes) (rows (arr (arr admin.cell))) (filters html) pg total (acts (arr bytes)) (q http.request)) http.response
+  (admin.resp c 200 table (html.cat4 (html.tag "p" (html.cat3 (admin.link (admin.url c table "new") "New row") (html.text " · ") (html.text (bytes.concat (bytes.format-int total) " rows"))))
+    filters (admin.rows-form c table rows acts) (admin.pager c table q pg total))))
+
+; children: links to the rows of other tables that name this one (a cell each: name the label, link the list);
+; acts: the table's actions (each a button posting this row to the batch route)
+(def admin.why-input () html (html.tag "label" (html.cat (html.text "Reason ") (html.void "input" (html.attrs3 (html.attr "type" "text") (html.attr "name" "why") (html.flag "required"))))))
+(def admin.why-form ((c admin.ctx) (url bytes) (fields html) (label bytes)) html ; a POST of fields with a reason, one button
+  (html.form url (. admin.ctx token c) (html.cat4 fields (admin.why-input) (html.text " ") (html.button label))))
+(def admin.show-page ((c admin.ctx) (table bytes) (cs (arr admin.cell)) (children (arr admin.cell)) (acts (arr bytes))) http.response
+  (let k (admin.keyseg cs)
+    (admin.resp c 200 (bytes.cat3 table " " k) (html.cat5 (html.el "table" (html.no-attrs) (html.join (arr (len cs) i (let x (get cs i (admin.nocell))
+        (html.tag "tr" (html.cat (html.tag "th" (html.text (. admin.cell name x))) (html.tag "td" (html.cat (html.el "pre" (html.no-attrs) (admin.cell-html x 100000))
+          (if (== (. admin.cell secret x) 2) (html.el "span" (html.attr "class" "note") (html.text "revealed: this view is in the audit log")) (html.empty))))))))))
+      (html.tag "p" (html.cat (admin.link (admin.url c table (bytes.concat k "/edit")) "Edit") (html.join (arr (len children) i (let x (get children i (admin.nocell))
+          (html.cat (html.text " · ") (admin.link (. admin.cell link x) (. admin.cell name x))))))))
+      (html.join (arr (len cs) i (let x (get cs i (admin.nocell)) (if (== (. admin.cell secret x) 1)
+        (admin.why-form c (admin.url c table (bytes.concat k "/reveal")) (html.hidden "field" (. admin.cell name x)) (bytes.concat "Reveal " (. admin.cell name x))) (html.empty)))))
+      (html.join (arr (len acts) i (let a (get acts i "") (admin.why-form c (admin.url c table "batch") (html.cat (html.hidden "k" k) (html.hidden "do" a)) a))))
+      (admin.why-form c (admin.url c table (bytes.concat k "/delete")) (html.empty) "Delete this row")))))
+
+; ---- encrypted fields: shown only on purpose, and every showing is an audit entry
+(def admin.reveal ((cs (arr admin.cell)) (name bytes)) (arr admin.cell) ; the cells with the encrypted field name shown
+  (arr (len cs) i (let x (get cs i (admin.nocell)) (if (and (== (. admin.cell secret x) 1) (bytes.eq (. admin.cell name x) name)) (with admin.cell x (secret 2)) x))))
+(def admin.secret-named ((cs (arr admin.cell)) (name bytes))
+  (for i 0 (len cs) n 0 (bor n (let x (get cs i (admin.nocell)) (and (== (. admin.cell secret x) 1) (bytes.eq (. admin.cell name x) name))))))
+; POST T/K/reveal with field and why: the row's page with that field shown, and an entry "reveal T K field" in the
+; same transaction; without a reason nothing is shown or written
+(def admin.reveal-tx ((d db) (q http.request) (c admin.ctx) (table bytes) (cs (arr admin.cell)) (children (arr admin.cell)) (acts (arr bytes))) http.tx
+  (let b (. http.request body q) (let f (admin.field b "field") (let why (admin.why b)
+    (if (not (admin.secret-named cs f)) (admin.tx d (admin.missing c))
+      (if (== (len why) 0) (admin.tx d (admin.refused c (admin.no-why)))
+        (admin.tx (admin.audit d c why (bytes.cat3 "reveal " table (bytes.cat3 " " (admin.keyseg cs) (bytes.concat " " f))) f) (admin.show-page c table (admin.reveal cs f) children acts))))))))
+
+; ---- batch actions: POST T/batch with do (delete or an action's name), k once per row, why
+(def admin.form-all ((body bytes) (name bytes)) (arr bytes) ; every value of name, in order (each checked box sends one pair)
+  (let n (bytes.split-count body 38) (let p (bytes.concat name "=")
+    (let pre (bytes.scan-sum (arr n i (bytes.starts-with (bytes.split-nth body 38 i) p))) (let st (bytes.lg (+ n 1))
+      (arr (get pre (- n 1) 0) k (let s (bytes.split-nth body 38 (bytes.locate pre st k)) (http.pct-decode (bytes.slice s (len p) (len s))))))))))
+(def admin.named ((xs (arr bytes)) (x bytes)) (for i 0 (len xs) n 0 (bor n (bytes.eq (get xs i "") x))))
+(def admin.batch-err ((why bytes) (act bytes) (acts (arr bytes)) n) bytes ; why a batch is refused before any row is touched
+  (if (== (len why) 0) (admin.no-why) (if (and (not (bytes.eq act "delete")) (not (admin.named acts act))) (bytes.concat "no such action: " act)
+    (if (== n 0) "no rows selected" (if (> n (admin.page-size)) "at most one page of rows at a time" "")))))
+(def admin.row-err ((s admin.done) (k bytes)) admin.done (if (== (len (. admin.done err s)) 0) s (new admin.done (. admin.done db s) (bytes.cat3 "row " k (bytes.concat ": " (. admin.done err s))))))
+
+(def admin.input ((x admin.cell) fixed) html ; one field of the edit form
+  (let n (. admin.cell name x) (let v (if (. admin.cell none x) "" (. admin.cell text x)) (let k (. admin.cell kind x)
+    (html.tag "tr" (html.cat (html.tag "th" (html.text n)) (html.tag "td"
+      (if fixed (html.cat (html.text v) (html.hidden n v))
+       (if (> (. admin.cell secret x) 0) (html.cat (html.void "input" (html.attrs3 (html.attr "type" "text") (html.attr "name" n) (html.attrs+ (html.attr "autocomplete" "off") (html.attr "placeholder" "encrypted: leave empty to keep it"))))
+           (html.el "span" (html.attr "class" "note") (html.text " the stored value is not shown here")))
+        (if (and (or (== k 1) (== k 3)) (not (admin.is-text v))) (html.el "span" (html.attr "class" "note") (html.text (bytes.concat (admin.short v 60) " (binary: change it with pure query --write)")))
+          (html.cat (if (and (or (== k 1) (== k 3)) (or (>= (bytes.index-of-byte v 10) 0) (> (len v) 80)))
+              (html.el "textarea" (html.attr "name" n) (html.text v))
+              (html.void "input" (html.attrs3 (html.attr "type" "text") (html.attr "name" n) (html.attr "value" v))))
+            (if (>= k 2) (html.tag "label" (html.cat (html.void "input" (html.attrs3 (html.attr "type" "checkbox") (html.attr "name" (bytes.concat n ".none"))
+                (if (. admin.cell none x) (html.flag "checked") (html.no-attrs)))) (html.text " none"))) (html.empty)))))))))))))
+; k: the row's key segment, "" for a new row (then its key fields are entered too)
+(def admin.edit-page ((c admin.ctx) (table bytes) (cs (arr admin.cell)) (k bytes) (err bytes) status) http.response
+  (admin.resp c status (if (== (len k) 0) (bytes.concat "New " table) (bytes.cat3 "Edit " table (bytes.concat " " k)))
+    (html.cat (if (== (len err) 0) (html.empty) (html.el "p" (html.attr "class" "err") (html.text err)))
+      (html.form (admin.url c table (if (== (len k) 0) "new" (bytes.concat k "/edit"))) (. admin.ctx token c)
+        (html.cat3 (html.el "table" (html.no-attrs) (html.join (arr (len cs) i (let x (get cs i (admin.none-cell "" 0)) (admin.input x (and (. admin.cell key x) (> (len k) 0)))))))
+          (html.tag "p" (html.tag "label" (html.cat (html.text "Reason (kept in the audit log) ") (html.void "input" (html.attrs3 (html.attr "type" "text") (html.attr "name" "why") (html.flag "required"))))))
+          (html.button "Save"))))))
+(def admin.saved ((c admin.ctx) (table bytes) (k bytes)) http.response (http.redirect (admin.url c table k)))
+
+; the audit log, newest first: entries are at the start of the database (the prefix sorts below printable bytes)
+(def admin.audit-count ((d db)) (- (db-rank d (bytes.concat "\0audit" (bytes 1 i 1))) (db-rank d (admin.audit-prefix))))
+(def admin.audit-page ((c admin.ctx) (d db) (q http.request)) http.response
+  (let n (admin.audit-count d) (let pg (admin.page-no q) (let m (max 0 (min (admin.page-size) (- n (* pg (admin.page-size)))))
+    (admin.resp c 200 "Audit log" (html.cat (html.tag "p" (html.text (bytes.concat (bytes.format-int n) " entries, newest first")))
+      (html.cat (html.join (arr m i (html.el "pre" (html.no-attrs) (html.text (admin.audit-entry d (+ (* pg (admin.page-size)) i))))))
+        (if (> n (* (+ pg 1) (admin.page-size))) (admin.link (bytes.concat (. admin.ctx base c) (bytes.concat "/audit" (http.qjoin (arr 1 i (http.qparam "page" (bytes.format-int (+ pg 1))))))) "older »") (html.empty)))))))))
+
+; ---- tests
+(def admin-c () admin.ctx (new admin.ctx "nat" "tok" "/admin" 1000))
+(test admin-escaped (and (bytes.eq (admin.escaped "a\nb") "a\nb") (and (bytes.eq (admin.escaped (bytes 2 i (if (== i 0) 0 65))) "\\x00A") (bytes.eq (admin.escaped "a\\b") "a\\\\b"))))
+(test admin-keyseg (and (bytes.eq (admin.keyseg (arr 3 i (if (== i 2) (admin.bytes-cell "x" "y") (admin.int-cell "k" (+ i 5) 1)))) "5,6")
+  (and (admin.kok "5,-6" 2) (and (not (admin.kok "5" 2)) (and (not (admin.kok "5,x" 2)) (== (admin.kpart "5,-6" 1) -6))))))
+(test admin-rel (let q (new http.request "GET" "/admin/post/5/edit" "" "" "" 0 "" "")
+  (and (bytes.eq (admin.rel q (admin-c)) "post/5/edit") (and (== (admin.nseg (admin.rel q (admin-c))) 3) (bytes.eq (admin.seg (admin.rel q (admin-c)) 1) "5")))))
+(test admin-rel-outside (bytes.eq (admin.rel (new http.request "GET" "/administer" "" "" "" 0 "" "") (admin-c)) "\0"))
+(test admin-ftext (and (bytes.eq (admin.ftext "t=a%0D%0Ab%0D%0A%0D%0Ac" "t") "a\nb\n\nc") (bytes.eq (admin.ftext "t=a%0Db" "t") "a\rb")))
+(test admin-diff (let a (arr 3 i (if (== i 0) (admin.int-cell "id" 1 1) (if (== i 1) (admin.bytes-cell "name" "ada") (admin.none-cell "h" 2))))
+  (let b (arr 3 i (if (== i 0) (admin.int-cell "id" 1 1) (if (== i 1) (admin.bytes-cell "name" "bea") (admin.oint-cell "h" 170))))
+    (and (bytes.eq (admin.diff a b) "name: ada -> bea; h: none -> 170") (bytes.eq (admin.diff a a) "")))))
+(test admin-audit-entries (let d (admin.audit (admin.audit (db-empty) (admin-c) "ticket 1" "save t 1" "x: 1 -> 2") (admin-c) "ticket 2" "del t 1" "x=2")
+  (and (== (admin.audit-count d) 2) (bytes.eq (db-get d (bytes.concat (admin.audit-prefix) (admin.be64 1000001)) "")
+    "at=1000001\nby=nat\nwhy=ticket 2\nbase=admin\nexpr=(admin del t 1)\nchange=x=2\n"))))

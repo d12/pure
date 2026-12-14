@@ -1,0 +1,7 @@
+#!/bin/sh
+# The server's one command line for Pure Draw (deploy/pure.service runs it; `systemctl reload pure` runs it again with
+# --takeover).  The files of the live release, in load order; the rooms' WebSockets through framework/live.pure.
+# Settings: /etc/pure/serve.env (PURE_WORKERS, PURE_PORT, PURE_HEALTH_PORT, PURE_ARGS for anything else).
+exec /usr/local/bin/pure serve /srv/pure/app/*.pure xv.main --frame live.framer --trap live.trap --push xv.push \
+  --files ui=/srv/pure/app/ui --db /var/lib/pure --workers "${PURE_WORKERS:-2}" --port "${PURE_PORT:-8080}" \
+  --health-port "${PURE_HEALTH_PORT:-8081}" --metrics /run/pure/metrics.prom --drain-ms "${PURE_DRAIN_MS:-10000}" ${PURE_ARGS:-} "$@"

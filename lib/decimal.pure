@@ -1,0 +1,146 @@
+; load: lib/bytes.pure
+; Pure standard library: exact decimal numbers (money, quantities, rates).  Load it beside a program:
+;   pure test lib/bytes.pure lib/decimal.pure my.pure
+; A decimal is (dec u s): the value u / 10^s, with u a 64-bit int and s a scale in [0, 18].  Addition and subtraction
+; are exact at the larger scale; multiplication and division round to a scale the caller names, with a rounding mode:
+;   0 half-even (banker's)   1 half-up (half away from zero)   2 down (toward zero)   3 floor   4 ceiling
+; Products and quotients are computed exactly in 128 bits before rounding, so (dec.mul a b s m) is the correctly rounded
+; product whenever the result fits in 64 bits.  Results that do not fit wrap like the hardware's ints (Pure is total);
+; dec.fits-add and dec.fits-mul say beforehand whether they will.  Division by zero gives 0, as x/0 = 0 for ints.
+; No floating point anywhere: 0.1 + 0.2 is exactly 0.3.
+
+(rec dec (u int) (s int))
+(rec dec.u128 (hi int) (lo int))
+(rec dec.qr (q int) (r int))
+
+(def dec.of-int (n) dec (new dec n 0))
+(def dec.zero () dec (new dec 0 0))
+(def dec.pow10 (k) (for j 0 19 r 1 (if (< j k) (* r 10) r))) ; 10^k for k in [0, 18]
+(def dec.ushr (x k) (if (== k 0) x (band (shr x k) (- (shl 1 (- 64 k)) 1)))) ; logical shift right, k in [0, 63]
+(def dec.ult (x y) (< (bxor x -9223372036854775808) (bxor y -9223372036854775808))) ; unsigned x < y
+(def dec.abs (x) (if (< x 0) (neg x) x)) ; |MIN| is 2^63 read as unsigned, which is what the unsigned helpers below take
+
+; Unsigned 64 x 64 -> 128 multiplication from 32-bit halves.
+(def dec.umul ((a int) (b int)) dec.u128
+  (let M 4294967295 (let a0 (band a M) (let a1 (dec.ushr a 32) (let b0 (band b M) (let b1 (dec.ushr b 32)
+    (let p00 (* a0 b0) (let p01 (* a0 b1) (let p10 (* a1 b0) (let p11 (* a1 b1)
+      (let mid (+ (+ (dec.ushr p00 32) (band p01 M)) (band p10 M))
+        (new dec.u128 (+ (+ (+ p11 (dec.ushr p01 32)) (dec.ushr p10 32)) (dec.ushr mid 32)) (bor (band p00 M) (shl mid 32))))))))))))))
+; Unsigned 128 / 64 -> quotient (its low 64 bits) and remainder, by restoring division one bit at a time.
+(def dec.ustep ((qr dec.qr) bit d) dec.qr
+  (let r (. dec.qr r qr) (let carry (dec.ushr r 63) (let r2 (bor (shl r 1) bit)
+    (if (or carry (not (dec.ult r2 d))) (new dec.qr (bor (shl (. dec.qr q qr) 1) 1) (- r2 d)) (new dec.qr (shl (. dec.qr q qr) 1) r2))))))
+(def dec.udiv ((n dec.u128) d) dec.qr
+  (let hi (for i 0 64 qr (new dec.qr 0 0) (dec.ustep qr (band (dec.ushr (. dec.u128 hi n) (- 63 i)) 1) d))
+    (for i 0 64 qr (new dec.qr 0 (. dec.qr r hi)) (dec.ustep qr (band (dec.ushr (. dec.u128 lo n) (- 63 i)) 1) d))))
+; round(a * b / c) for signed a, b and c, in rounding mode m; 0 when c = 0.
+(def dec.muldiv (a b c m)
+  (if (== c 0) 0
+    (let negr (bxor (bxor (< a 0) (< b 0)) (< c 0)) (let d (dec.abs c)
+      (let qr (dec.udiv (dec.umul (dec.abs a) (dec.abs b)) d) (let q (. dec.qr q qr) (let r (. dec.qr r qr)
+        (let half (if (dec.ult r (- d r)) -1 (if (== r (- d r)) 0 1)) ; r compared with d/2, without overflow
+          (let up (if (== r 0) 0 (if (== m 0) (or (> half 0) (and (== half 0) (band q 1)))
+                                (if (== m 1) (>= half 0) (if (== m 2) 0 (if (== m 3) negr (not negr))))))
+            (let mag (+ q up) (if negr (neg mag) mag)))))))))))
+
+(def dec.clamp-scale (s) (max 0 (min 18 s)))
+; Value-preserving change to a larger scale, or rounding to a smaller one.
+(def dec.rescale ((x dec) s m) dec
+  (let t (dec.clamp-scale s) (let k (- t (. dec s x))
+    (new dec (if (>= k 0) (* (. dec u x) (dec.pow10 k)) (dec.muldiv (. dec u x) 1 (dec.pow10 (neg k)) m)) t))))
+(def dec.round ((x dec) s m) dec (if (>= s (. dec s x)) x (dec.rescale x s m)))
+(def dec.add ((a dec) (b dec)) dec (let s (max (. dec s a) (. dec s b)) (new dec (+ (. dec u (dec.rescale a s 0)) (. dec u (dec.rescale b s 0))) s)))
+(def dec.neg ((a dec)) dec (new dec (neg (. dec u a)) (. dec s a)))
+(def dec.sub ((a dec) (b dec)) dec (dec.add a (dec.neg b)))
+(def dec.mul ((a dec) (b dec) s m) dec ; a * b rounded to scale s
+  (let t (dec.clamp-scale s) (let e (- (+ (. dec s a) (. dec s b)) t)
+    (new dec (if (>= e 0) (dec.muldiv (. dec u a) (. dec u b) (dec.pow10 e) m) (* (* (. dec u a) (. dec u b)) (dec.pow10 (neg e)))) t))))
+(def dec.div ((a dec) (b dec) s m) dec ; a / b rounded to scale s; 0 if b is 0
+  (let t (dec.clamp-scale s) (let e (- (+ t (. dec s b)) (. dec s a))
+    (new dec (if (>= e 0) (dec.muldiv (. dec u a) (dec.pow10 e) (. dec u b) m) (dec.muldiv (. dec u a) 1 (* (. dec u b) (dec.pow10 (neg e))) m)) t))))
+(def dec.cmp ((a dec) (b dec)) ; -1, 0 or 1 by value, whatever the scales (exact: compares the 128-bit cross products)
+  (let x (dec.umul (dec.abs (. dec u a)) (dec.pow10 (- 18 (. dec s a)))) (let y (dec.umul (dec.abs (. dec u b)) (dec.pow10 (- 18 (. dec s b))))
+    (let sa (if (< (. dec u a) 0) -1 (> (. dec u a) 0)) (let sb (if (< (. dec u b) 0) -1 (> (. dec u b) 0))
+      (if (!= sa sb) (if (< sa sb) -1 1)
+        (let mc (if (!= (. dec.u128 hi x) (. dec.u128 hi y)) (if (dec.ult (. dec.u128 hi x) (. dec.u128 hi y)) -1 1)
+                  (if (== (. dec.u128 lo x) (. dec.u128 lo y)) 0 (if (dec.ult (. dec.u128 lo x) (. dec.u128 lo y)) -1 1)))
+          (* mc sa))))))))
+(def dec.eq ((a dec) (b dec)) (== (dec.cmp a b) 0))
+(def dec.sign ((a dec)) (if (< (. dec u a) 0) -1 (> (. dec u a) 0)))
+(def dec.fits-add ((a dec) (b dec)) ; would dec.add's result fit (no wrap in aligning or adding)?
+  (let s (max (. dec s a) (. dec s b)) (let x (dec.rescale a s 0) (let y (dec.rescale b s 0)
+    (and (and (== (dec.cmp x a) 0) (== (dec.cmp y b) 0))
+      (let z (+ (. dec u x) (. dec u y)) (not (and (== (< (. dec u x) 0) (< (. dec u y) 0)) (!= (< z 0) (< (. dec u x) 0))))))))))
+(def dec.fits-mul ((a dec) (b dec)) ; does |a.u * b.u| fit in 63 bits (so any rounding of the product is exact before scaling)?
+  (let p (dec.umul (dec.abs (. dec u a)) (dec.abs (. dec u b))) (and (== (. dec.u128 hi p) 0) (>= (. dec.u128 lo p) 0))))
+
+; Text: [+-]digits[.digits], at most 18 digits in all; format keeps the scale ("1.50" stays "1.50").
+(def dec.digit (c) (and (>= c 48) (<= c 57)))
+(def dec.valid ((t bytes))
+  (let st (bytes.sign-len t) (let dot (bytes.index-of-byte t 46)
+    (let ok (== 0 (for i st (len t) bad 0 (bor bad (not (or (dec.digit (bget t i 0)) (== i dot))))))
+      (let nd (- (- (len t) st) (>= dot 0))
+        (and ok (and (and (>= nd 1) (<= nd 18)) (or (< dot 0) (and (> dot st) (< dot (- (len t) 1)))))))))))
+(def dec.parse ((t bytes)) dec ; (dec 0 0) unless dec.valid
+  (if (not (dec.valid t)) (dec.zero)
+    (let dot (bytes.index-of-byte t 46)
+      (if (< dot 0) (new dec (bytes.parse-int t) 0)
+        (new dec (bytes.parse-int (bytes.concat (bytes.slice t 0 dot) (bytes.slice t (+ dot 1) (len t)))) (- (- (len t) dot) 1))))))
+;; Numbers with exponents, as JSON and JavaScript write them (-?D(.D)?([eE][+-]?D)?): exact whenever the value fits a
+;; dec, that is at most 18 significant digits and a scale in [0, 18] once the exponent is applied ("1.5e3" is 1500,
+;; "2.50E-2" is 0.025, trailing fraction zeros dropped first).  dec.num-ok says whether it did; dec.parse-num is
+;; (dec 0 0) otherwise.  With lib/json.pure: (dec.parse-num (json.num-at doc i)).
+(rec dec.numr (ok int) (v dec))
+(def dec.exp-at ((t bytes)) (max (bytes.index-of-byte t 101) (bytes.index-of-byte t 69))) ; e or E, -1 if neither
+(def dec.trim ((m bytes)) bytes ; a mantissa without trailing fraction zeros (or a bare trailing dot)
+  (if (< (bytes.index-of-byte m 46) 0) m
+    (let k (while i 0 (len m) k (len m) (and (> k 0) (== (bget m (- k 1) 0) 48)) (- k 1))
+      (bytes.slice m 0 (if (== (bget m (- k 1) 0) 46) (- k 1) k)))))
+(def dec.num ((t bytes)) dec.numr
+  (let e (dec.exp-at t) (let m (dec.trim (if (< e 0) t (bytes.slice t 0 e))) (let es (if (< e 0) "0" (bytes.slice t (+ e 1) (len t)))
+    (if (or (not (dec.valid m)) (or (not (bytes.is-int es)) (> (- (len es) (bytes.sign-len es)) 4))) (new dec.numr 0 (dec.zero))
+      (let d (dec.parse m) (let s (- (. dec s d) (bytes.parse-int es)) (let u (. dec u d)
+        (if (> s 18) (new dec.numr 0 (dec.zero))
+          (if (>= s 0) (new dec.numr 1 (new dec u s))
+            (let k (neg s) (let lim (/ 999999999999999999 (dec.pow10 (min k 18)))
+              (if (or (> k 18) (> (dec.abs u) lim)) (new dec.numr 0 (dec.zero)) (new dec.numr 1 (new dec (* u (dec.pow10 k)) 0)))))))))))))))
+(def dec.num-ok ((t bytes)) (. dec.numr ok (dec.num t)))
+(def dec.parse-num ((t bytes)) dec (. dec.numr v (dec.num t)))
+(test dec-num-forms (and (and (bytes-same (dec.format (dec.parse-num "1.5e3")) "1500") (bytes-same (dec.format (dec.parse-num "2.50E-2")) "0.025"))
+  (and (and (bytes-same (dec.format (dec.parse-num "-0.30000000000000004")) "-0.30000000000000004") (bytes-same (dec.format (dec.parse-num "4.2500")) "4.25"))
+    (and (bytes-same (dec.format (dec.parse-num "7")) "7") (bytes-same (dec.format (dec.parse-num "1E+2")) "100")))))
+(test dec-num-refused (and (and (not (dec.num-ok "1e18")) (not (dec.num-ok "1e-19"))) (and (and (not (dec.num-ok "abc")) (not (dec.num-ok "1e"))) (and (dec.num-ok "1e17") (dec.num-ok "123456789012345678e-18")))))
+(def dec.format ((x dec)) bytes
+  (let s (. dec s x) (let u (. dec u x) (let mag (bytes.format-int u) ; "-123" for negatives
+    (let neg (< u 0) (let ds (if neg (bytes.slice mag 1 (len mag)) mag)
+      (let pad (bytes.concat (bytes (max 0 (- (+ s 1) (len ds))) i 48) ds)
+        (let ip (bytes.slice pad 0 (- (len pad) s))
+          (bytes.cat3 (if neg "-" "") ip (if (== s 0) "" (bytes.concat "." (bytes.slice pad (- (len pad) s) (len pad)))))))))))))
+
+; tests
+(def dec.p ((t bytes)) dec (dec.parse t))
+(def dec.f ((x dec)) bytes (dec.format x))
+(test dec-parse-format (and (bytes-same (dec.f (dec.p "12.50")) "12.50") (and (bytes-same (dec.f (dec.p "-0.05")) "-0.05")
+  (and (bytes-same (dec.f (dec.p "+7")) "7") (and (bytes-same (dec.f (dec.p "0.00000000000000001")) "0.00000000000000001") (bytes-same (dec.f (dec.p "-123456789012345678")) "-123456789012345678"))))))
+(test dec-invalid (and (not (dec.valid "1.")) (and (not (dec.valid ".5")) (and (not (dec.valid "1.2.3")) (and (not (dec.valid "")) (and (not (dec.valid "1234567890123456789")) (not (dec.valid "1e5"))))))))
+(test dec-point-three (dec.eq (dec.add (dec.p "0.1") (dec.p "0.2")) (dec.p "0.3")))
+(test dec-add-scales (bytes-same (dec.f (dec.add (dec.p "1.5") (dec.p "2.25"))) "3.75"))
+(test dec-sub (bytes-same (dec.f (dec.sub (dec.p "1") (dec.p "2.01"))) "-1.01"))
+(test dec-cmp (and (== (dec.cmp (dec.p "1.50") (dec.p "1.5")) 0) (and (== (dec.cmp (dec.p "-2") (dec.p "1.99")) -1) (and (== (dec.cmp (dec.p "-0.1") (dec.p "-0.2")) 1) (== (dec.cmp (dec.p "0") (dec.p "-0.00")) 0)))))
+(def dec.r ((t bytes) s m) bytes (dec.f (dec.round (dec.p t) s m)))
+(test dec-round-half-even (and (bytes-same (dec.r "2.5" 0 0) "2") (and (bytes-same (dec.r "3.5" 0 0) "4") (and (bytes-same (dec.r "-2.5" 0 0) "-2") (bytes-same (dec.r "2.51" 0 0) "3")))))
+(test dec-round-modes (and (bytes-same (dec.r "2.5" 0 1) "3") (and (bytes-same (dec.r "-2.5" 0 1) "-3") (and (bytes-same (dec.r "-2.7" 0 2) "-2")
+  (and (bytes-same (dec.r "-2.1" 0 3) "-3") (and (bytes-same (dec.r "2.1" 0 4) "3") (bytes-same (dec.r "1.005" 2 1) "1.01")))))))
+(test dec-mul (and (bytes-same (dec.f (dec.mul (dec.p "19.99") (dec.p "3") 2 0)) "59.97") (bytes-same (dec.f (dec.mul (dec.p "100.00") (dec.p "0.0825") 2 0)) "8.25")))
+(test dec-mul-big (bytes-same (dec.f (dec.mul (dec.p "123456789.123456789") (dec.p "98765.4321") 4 0)) "12193263123456.7900")) ; the exact product is 12193263123456.79001126...: needs 128 bits
+(test dec-div (and (bytes-same (dec.f (dec.div (dec.p "10") (dec.p "3") 4 0)) "3.3333") (and (bytes-same (dec.f (dec.div (dec.p "2") (dec.p "3") 2 1)) "0.67")
+  (and (bytes-same (dec.f (dec.div (dec.p "-1") (dec.p "8") 2 0)) "-0.12") (bytes-same (dec.f (dec.div (dec.p "1") (dec.p "0") 2 0)) "0.00")))))
+(test dec-split-bill (let share (dec.div (dec.p "100.00") (dec.of-int 3) 2 2) (bytes-same (dec.f (dec.sub (dec.p "100.00") (dec.mul share (dec.of-int 2) 2 0))) "33.34")))
+(test dec-fits (and (dec.fits-add (dec.p "1.5") (dec.p "2")) (and (not (dec.fits-add (dec.of-int 9223372036854775807) (dec.of-int 1)))
+  (and (dec.fits-mul (dec.p "3037000499") (dec.p "3037000499")) (not (dec.fits-mul (dec.p "3037000500") (dec.p "3037000500")))))))
+(test dec-muldiv-sweep (== 0 (for i -60 60 bad 0 (bor bad (for j 1 13 b2 0 (bor b2 (!= (dec.muldiv i 7 j 2) (/ (* i 7) j))))))))
+; 128-bit multiply-divide against plain ints wherever the product fits (|a|, |b| < 3.04e9): 40,000 pseudo-random cases per mode
+(def dec.lcg (i k) (- (dec.abs (% (* (+ i k) 2862933555777941757) 6000000000)) 3000000000))
+(test dec-muldiv-random (== 0 (for i 0 40000 bad 0 (bor bad (let a (dec.lcg i 1) (let b (dec.lcg i 7) (let c (+ 1 (dec.abs (% (dec.lcg i 13) 100000)))
+  (let q (/ (* a b) c) (let r (% (* a b) c)
+    (or (!= (dec.muldiv a b c 2) q) (!= (dec.muldiv a b c 3) (if (and (!= r 0) (< (* a b) 0)) (- q 1) q))))))))))))

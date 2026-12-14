@@ -1,0 +1,63 @@
+; load: lib/bytes.pure lib/text.pure
+; Pure standard library: POSIX paths as bytes.  Load with lib/bytes.pure and lib/text.pure:
+;   pure test lib/bytes.pure lib/text.pure lib/path.pure my.pure
+; Pure string functions: nothing here touches the file system (programs ask for that with effects, docs/programs.md).
+; base and dir follow POSIX basename/dirname; normalize resolves "." and ".." lexically, like Go's path.Clean;
+; within is the check to make before opening a path built from user input under a root.
+
+(def path.is-abs ((p bytes)) (== (bget p 0 0) 47))
+(def path.trim-slashes ((p bytes)) bytes ; without trailing slashes, but "/" stays "/"
+  (let e (while k 0 (len p) r 0 (== r 0) (if (== (bget p (- (- (len p) 1) k) 0) 47) 0 (- (len p) k)))
+    (if (and (== e 0) (> (len p) 0)) "/" (bytes.slice p 0 e))))
+(def path.base ((p bytes)) bytes ; "a/b/" -> "b", "/" -> "/", "" -> ""
+  (let t (path.trim-slashes p) (if (bytes.eq t "/") t (bytes.slice t (+ 1 (text.last-index t "/")) (len t)))))
+(def path.dir ((p bytes)) bytes ; "a/b" -> "a", "a" -> ".", "/a" -> "/", "a//b/" -> "a"
+  (let t (path.trim-slashes p) (let i (text.last-index t "/")
+    (if (< i 0) "." (if (bytes.eq t "/") "/" (path.trim-slashes (bytes.slice t 0 (max i (== i 0)))))))))
+(def path.ext ((p bytes)) bytes ; ".gz" of "a.tar.gz"; "" for "a", ".bashrc", "a." keeps "."
+  (let b (path.base p) (let i (text.last-index b ".") (if (<= i 0) "" (bytes.slice b i (len b))))))
+(def path.stem ((p bytes)) bytes (let b (path.base p) (bytes.slice b 0 (- (len b) (len (path.ext p))))))
+(def path.with-ext ((p bytes) (ext bytes)) bytes ; replace (or add, or with "" remove) the extension
+  (let t (path.trim-slashes p) (bytes.concat (bytes.slice t 0 (- (len t) (len (path.ext t)))) ext)))
+(def path.join ((a bytes) (b bytes)) bytes ; b if it is absolute or a is empty, else a/b with one slash between
+  (if (or (path.is-abs b) (== (len a) 0)) b (if (== (len b) 0) a (if (bytes.ends-with a "/") (bytes.concat a b) (bytes.cat3 a "/" b)))))
+(def path.parts ((p bytes)) (arr bytes) ; the non-empty components: "/a//b/" -> ["a", "b"]
+  (let s (text.split p "/") (let keep (arr (len s) i (> (len (get s i "")) 0))
+    (let pre (for i 0 (len s) q (arr (len s) j 0) (set q i (+ (get q (- i 1) 0) (get keep i 0))))
+      (for i 0 (len s) o (arr (get pre (- (len s) 1) 0) j "") (if (get keep i 0) (set o (- (get pre i 0) 1) (get s i "")) o))))))
+
+; normalize: components in one owning pass over a stack of kept indices (slot m is the stack height): "." and empty
+; ones vanish, ".." pops a kept name, and at the start of a relative path stays (at the root of an absolute one it vanishes).
+(def path.normalize ((p bytes)) bytes
+  (let c (path.parts p) (let m (len c) (let ab (path.is-abs p)
+    (let st (for i 0 m st (arr (+ m 1) j 0)
+              (let x (get c i "") (let h (get st m 0)
+                (if (bytes.eq x ".") st (if (not (bytes.eq x "..")) (set (set st h i) m (+ h 1))
+                  (if (and (> h 0) (not (bytes.eq (get c (get st (- h 1) 0) "") ".."))) (set st m (- h 1))
+                    (if ab st (set (set st h i) m (+ h 1)))))))))
+      (let h (get st m 0) (let body (text.join (arr h k (get c (get st k 0) "")) "/")
+        (if ab (bytes.concat "/" body) (if (== h 0) "." body)))))))))
+(def path.within ((root bytes) (p bytes)) ; does p, taken relative to root unless absolute, stay inside root?
+  (let r (path.normalize root) (let q (path.normalize (path.join root p))
+    (or (bytes.eq q r) (or (bytes.eq r "/") (bytes.starts-with q (bytes.concat r "/")))))))
+(def path.relative ((from bytes) (to bytes)) bytes ; the path from directory from to to (both absolute, or both relative)
+  (let a (path.parts (path.normalize from)) (let b (path.parts (path.normalize to))
+    (let k (while i 0 (min (len a) (len b)) r (min (len a) (len b)) (== r (min (len a) (len b))) (if (bytes.eq (get a i "") (get b i "")) (min (len a) (len b)) i))
+      (let up (- (len a) k) (let rest (- (len b) k)
+        (if (== (+ up rest) 0) "." (text.join (arr (+ up rest) i (if (< i up) ".." (get b (+ k (- i up)) ""))) "/"))))))))
+
+(test path-base-dir (and (and (and (bytes.eq (path.base "a/b/c.txt") "c.txt") (bytes.eq (path.base "a/b/") "b")) (and (bytes.eq (path.base "/") "/") (bytes.eq (path.base "") "")))
+  (and (and (and (bytes.eq (path.dir "a/b/c") "a/b") (bytes.eq (path.dir "a") ".")) (and (bytes.eq (path.dir "/a") "/") (bytes.eq (path.dir "/") "/")))
+    (and (bytes.eq (path.dir "a//b/") "a") (bytes.eq (path.dir "/x//y") "/x")))))
+(test path-ext (and (and (and (bytes.eq (path.ext "a.tar.gz") ".gz") (bytes.eq (path.ext ".bashrc") "")) (and (bytes.eq (path.ext "dir.d/file") "") (bytes.eq (path.stem "/x/report.pdf") "report")))
+  (and (bytes.eq (path.with-ext "a/b.txt" ".md") "a/b.md") (bytes.eq (path.with-ext "a/b" ".md") "a/b.md"))))
+(test path-join (and (and (bytes.eq (path.join "a" "b") "a/b") (bytes.eq (path.join "a/" "b") "a/b")) (and (and (bytes.eq (path.join "a" "/b") "/b") (bytes.eq (path.join "" "b") "b")) (bytes.eq (path.join "a" "") "a"))))
+(test path-parts (and (== (len (path.parts "/a//b/")) 2) (bytes.eq (text.join (path.parts "x/./y") ",") "x,.,y")))
+(test path-normalize (and (and (and (bytes.eq (path.normalize "a/b/../c/./d/") "a/c/d") (bytes.eq (path.normalize "/../a/..") "/")) (and (bytes.eq (path.normalize "../../a") "../../a") (bytes.eq (path.normalize "a/..") ".")))
+  (and (and (bytes.eq (path.normalize "//x///y") "/x/y") (bytes.eq (path.normalize "") ".")) (bytes.eq (path.normalize "a/../../b") "../b"))))
+(test path-within (and (and (path.within "/srv/files" "a/b.txt") (not (path.within "/srv/files" "../secret")))
+  (and (and (not (path.within "/srv/files" "a/../../files2/x")) (not (path.within "/srv/files" "/etc/passwd"))) (and (path.within "/srv/files" "/srv/files/x") (path.within "/" "../x")))))
+(test path-relative (and (and (bytes.eq (path.relative "/a/b" "/a/c/d") "../c/d") (bytes.eq (path.relative "/a" "/a") ".")) (bytes.eq (path.relative "a/b" "a/b/c") "c")))
+
+(prove path-join-abs ((a bytes) (b bytes)) (or (not (path.is-abs b)) (bytes-same (path.join a b) b)))
+(prove path-trim-nonempty ((p bytes)) (or (== (len p) 0) (> (len (path.trim-slashes p)) 0)))

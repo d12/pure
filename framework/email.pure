@@ -1,0 +1,207 @@
+; load: lib/bytes.pure lib/table.pure lib/codec.pure lib/json.pure lib/jobs.pure lib/postmark.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure
+; HTML email (docs/mail.md): templates through the safe HTML layer, translated with framework/i18n.pure, a layout
+; with the unsubscribe footer, a plain-text part derived from the HTML, signed one-click unsubscribe links, and
+; delivery over Postmark (lib/postmark.pure) by a background job, at most once.
+;
+; A template is a function that returns html, like a page: (email.rich tpl args) renders a translated string that
+; may hold the markup translators use (<strong> <b> <em> <i> <u> <br> and <a href="%N">), and nothing else: every
+; other tag is dropped (its text kept), all text is escaped, and an href is an argument filtered by html.attr.
+; (email.msg (new email.head from to subject stream tag unsubscribe) doc) makes the postmark.msg of a document,
+; with (email.text-of html) as its text part.  (email.deliver-later d now m) enqueues it in the caller's
+; transaction; the app's --tick entry runs jobs that (email.owns j) with (email.start d j) and records the outcome
+; with (email.after d j o now).  Postmark's webhooks feed (email.on-event d e): bounces, complaints and
+; unsubscribes suppress an address on a stream, and email.start skips a suppressed recipient.
+
+; ---- translated strings with markup
+(def email.lower (c) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+(def email.letter (c) (let l (email.lower c) (or (and (>= l 97) (<= l 122)) (and (>= l 48) (<= l 57)))))
+(def email.name-end ((s bytes) i) (while k i (len s) r -1 (< r 0) (if (email.letter (bget s k 0)) -1 k))) ; first non-name byte at or after i, -1 if none
+(def email.name ((s bytes) i) bytes ; the lower-case tag name after '<' (or '</') at i
+  (let a (+ i (if (== (bget s (+ i 1) 0) 47) 2 1)) (let e (email.name-end s a) (bytes.to-lower (bytes.slice s a (if (< e 0) (len s) e))))))
+(def email.tag-end ((s bytes) i) (let g (bytes.find (bytes.slice s i (len s)) ">") (if (< g 0) -1 (+ i (+ g 1))))) ; index after the '>' of the tag at i
+(def email.is-tag ((s bytes) i) (and (== (bget s i 0) 60) (and (>= (email.tag-end s i) 0) (or (or (email.letter (bget s (+ i 1) 0)) (== (bget s (+ i 1) 0) 33)) (and (== (bget s (+ i 1) 0) 47) (email.letter (bget s (+ i 2) 0)))))))
+(def email.kept ((n bytes)) (or (or (bytes.eq n "strong") (bytes.eq n "b")) (or (or (bytes.eq n "em") (bytes.eq n "i")) (bytes.eq n "u"))))
+(def email.href-arg ((s bytes) i) ; <a ... href="%N" ...> at i: N-1, else -1
+  (let t (bytes.slice s i (email.tag-end s i)) (let h (bytes.find t "href=") (if (< h 0) -1
+    (let q (+ h 5) (let o (if (or (== (bget t q 0) 34) (== (bget t q 0) 39)) 1 0) (let d (bget t (+ (+ q o) 1) 0)
+      (if (and (== (bget t (+ q o) 0) 37) (and (>= d 49) (<= d 57))) (- d 49) -1))))))))
+(def email.opener ((s bytes) i) ; an allowed opening tag at i: 1 a kept element, 2 <br>, 3 <a href="%N">, else 0
+  (if (or (not (email.is-tag s i)) (== (bget s (+ i 1) 0) 47)) 0
+    (let n (email.name s i) (if (email.kept n) 1 (if (bytes.eq n "br") 2 (if (and (bytes.eq n "a") (>= (email.href-arg s i) 0)) 3 0))))))
+(def email.next-open ((s bytes) p) (let r (while i p (len s) r -1 (< r 0) (if (> (email.opener s i) 0) i -1)) (if (< r 0) (len s) r)))
+(def email.close-of ((s bytes) o) (arr int) ; where the element opened at o ends: [start of its close tag, index after it]
+  (let e (email.tag-end s o)
+    (if (== (email.opener s o) 2) (arr 2 k e)
+      (let c (bytes.find (bytes.slice s e (len s)) (bytes.cat3 "</" (email.name s o) ">")) (if (< c 0) (arr 2 k (len s))
+        (arr 2 k (if (== k 0) (+ e c) (+ (+ e c) (+ 3 (len (email.name s o)))))))))))
+(def email.units ((s bytes)) ; how many allowed elements at the top level
+  (. json.it n (while t 0 (len s) st (new json.it 0 0) (< (. json.it p st) (len s))
+    (let o (email.next-open s (. json.it p st)) (if (>= o (len s)) (new json.it (len s) (. json.it n st)) (new json.it (get (email.close-of s o) 1 (len s)) (+ 1 (. json.it n st))))))))
+(def email.unit-at ((s bytes) j) ; the opening index of the j-th element
+  (. json.it p (for t 0 (+ j 1) st (new json.it 0 0) (let o (email.next-open s (. json.it n st)) (new json.it o (get (email.close-of s o) 1 (len s)))))))
+(def email.strip ((s bytes)) bytes ; text with every tag removed (tags inside a translation that are not allowed)
+  (let lt (bytes.scan-max (arr (len s) i (if (email.is-tag s i) i -1)))
+    (flat (len s) i (let o (get lt i -1) (if (and (>= o 0) (< i (email.tag-end s o))) "" (bytes 1 k (bget s i 0)))))))
+(def email.piece ((s bytes) (args (arr bytes))) html (i18n.html (email.strip s) (arr (len args) i (html.text (get args i ""))))) ; text, placeholders filled and escaped
+(def email.element ((s bytes) o (args (arr bytes))) html
+  (let k (email.opener s o) (let e (email.tag-end s o) (let c (get (email.close-of s o) 0 (len s)) (let inner (email.piece (bytes.slice s e c) args)
+    (if (== k 2) (html.void "br" (html.no-attrs))
+      (if (== k 3) (html.el "a" (html.attr "href" (get args (email.href-arg s o) "")) inner)
+        (html.el (email.name s o) (html.no-attrs) inner))))))))
+(def email.rich ((tpl bytes) (args (arr bytes))) html
+  (let n (email.units tpl)
+    (html.join (arr (+ 1 (* 2 n)) j (let m (/ j 2)
+      (if (== (% j 2) 1) (email.element tpl (email.unit-at tpl m) args)
+        (let a (if (== m 0) 0 (get (email.close-of tpl (email.unit-at tpl (- m 1))) 1 (len tpl))) (let b (if (== m n) (len tpl) (email.unit-at tpl m))
+          (email.piece (bytes.slice tpl a b) args)))))))))
+(def email.rich1 ((tpl bytes) (a bytes)) html (email.rich tpl (arr 1 i a)))
+(def email.t ((tpl bytes)) html (email.rich tpl (arr 0 i ""))) ; no arguments
+
+; ---- the plain-text part, from the HTML a template made: tags removed, <br> and block ends become line breaks,
+; a link becomes "label (url)", the five entities html.esc writes are decoded, <head> is dropped, at most one empty line
+(def email.at ((s bytes) i (w bytes)) (bytes.match-at s w i))
+(def email.ent-len ((s bytes) i) (if (email.at s i "&amp;") 5 (if (or (email.at s i "&lt;") (email.at s i "&gt;")) 4 (if (email.at s i "&quot;") 6 (if (email.at s i "&#39;") 5 1)))))
+(def email.ent ((s bytes) i) bytes (if (email.at s i "&amp;") "&" (if (email.at s i "&lt;") "<" (if (email.at s i "&gt;") ">" (if (email.at s i "&quot;") "\"" (if (email.at s i "&#39;") "'" "&"))))))
+(def email.unesc ((s bytes)) bytes
+  (let am (bytes.scan-max (arr (len s) i (if (== (bget s i 0) 38) i -1)))
+    (flat (len s) i (let a (get am i -1) (if (== a i) (email.ent s i) (if (and (>= a 0) (< (- i a) (email.ent-len s a))) "" (bytes 1 k (bget s i 0))))))))
+(def email.block-end ((n bytes)) (or (or (or (bytes.eq n "/p") (bytes.eq n "/div")) (or (bytes.eq n "/tr") (bytes.eq n "/table"))) (or (or (bytes.eq n "/ul") (bytes.eq n "/ol")) (bytes.starts-with n "/h"))))
+(def email.close-name ((s bytes) i) bytes (if (== (bget s (+ i 1) 0) 47) (bytes.concat "/" (email.name s i)) (email.name s i)))
+(def email.href ((s bytes) a) bytes ; the decoded href of the <a> at a
+  (let t (bytes.slice s a (email.tag-end s a)) (let h (bytes.find t "href=\"") (if (< h 0) ""
+    (let v (bytes.slice t (+ h 6) (len t)) (email.unesc (bytes.slice v 0 (bytes.index-of-byte v 34))))))))
+(def email.link-end ((s bytes) i (anchors (arr int))) bytes ; at </a>: " (url)", unless the label is the url
+  (let a (get anchors i -1) (if (< a 0) "" (let u (email.href s a) (let label (email.unesc (bytes.slice s (email.tag-end s a) i))
+    (if (or (== (len u) 0) (or (bytes.eq u label) (bytes.starts-with u "#"))) "" (bytes.cat3 " (" u ")")))))))
+(def email.tag-text ((s bytes) i (anchors (arr int))) bytes
+  (let n (email.close-name s i)
+    (if (bytes.eq n "br") "\n" (if (email.block-end n) "\n\n" (if (bytes.eq n "li") "\n- " (if (bytes.eq n "hr") "\n\n" (if (bytes.eq n "/td") " "
+      (if (bytes.eq n "/a") (email.link-end s i anchors) ""))))))))
+(def email.text1 ((s bytes)) bytes ; one pass: tags translated, entities decoded, head and style dropped
+  (let n (len s)
+    (let lt (bytes.scan-max (arr n i (if (email.is-tag s i) i -1)))
+    (let an (bytes.scan-max (arr n i (if (and (email.is-tag s i) (bytes.eq (email.close-name s i) "a")) i -1)))
+    (let ho (bytes.scan-max (arr n i (if (and (email.is-tag s i) (let m (email.close-name s i) (or (bytes.eq m "head") (or (bytes.eq m "style") (bytes.eq m "script"))))) i -1)))
+    (let hc (bytes.scan-max (arr n i (if (and (email.is-tag s i) (let m (email.close-name s i) (or (bytes.eq m "/head") (or (bytes.eq m "/style") (bytes.eq m "/script"))))) i -1)))
+    (let am (bytes.scan-max (arr n i (if (== (bget s i 0) 38) i -1)))
+      (flat n i (let o (get lt i -1)
+        (if (== o i) (if (> (get ho i -1) (get hc (- i 1) -1)) "" (email.tag-text s i an))
+        (if (and (>= o 0) (< i (email.tag-end s o))) ""
+        (if (> (get ho i -1) (get hc i -1)) ""
+        (let a (get am i -1) (if (== a i) (email.ent s i) (if (and (>= a 0) (< (- i a) (email.ent-len s a))) ""
+          (let c (bget s i 0) (if (or (== c 10) (== c 13)) "" (bytes 1 k c))))))))))))))))))
+(def email.tidy ((t bytes)) bytes ; no space at a line's start, at most one empty line, none at the ends
+  (let sp (bytes.scan-max (arr (len t) i (if (or (== (bget t i 0) 10) (!= (bget t i 0) 32)) i -1))) ; last byte that is a newline or not a space
+    (let u (flat (len t) i (let c (bget t i 0) (if (and (== c 32) (let p (get sp i -1) (or (< p 0) (== (bget t p 0) 10)))) "" (bytes 1 k c))))
+      (let v (flat (len u) i (let c (bget u i 0) (if (and (== c 10) (and (== (bget u (- i 1) 0) 10) (== (bget u (- i 2) 0) 10))) "" (bytes 1 k c))))
+        (bytes.trim v)))))
+(def email.text-of ((h html)) bytes (email.tidy (email.text1 (html.bytes h))))
+
+; ---- layout: Crux's postmark_mailer layout, as code
+(def email.p-style () bytes "font-size: 14px; line-height: 1.5; margin: 0 0 1.5em; text-align: left;")
+(def email.muted () bytes "color: #888888")
+(def email.button ((url bytes) (label bytes)) html
+  (html.el "a" (html.attrs+ (html.attr "href" url) (html.attr "style" "background-color: #2196F3; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; display: inline-block;"))
+    (html.text label)))
+(def email.br () html (html.void "br" (html.no-attrs)))
+(def email.gap () html (html.cat (email.br) (email.br)))
+(def email.footer ((reason bytes) (unsub-url bytes) (unsub-label bytes) (address (arr bytes))) html
+  (html.cat
+    (html.el "p" (html.attr "style" (email.muted)) (html.cat3 (html.text reason) (html.text (if (== (len unsub-url) 0) "" " "))
+      (if (== (len unsub-url) 0) (html.empty) (html.el "a" (html.attrs+ (html.attr "style" (email.muted)) (html.attr "href" unsub-url)) (html.text unsub-label)))))
+    (html.el "p" (html.attr "style" "color: #888888; font-size: 12px") (html.join (arr (max 0 (- (* 2 (len address)) 1)) i (if (== (% i 2) 1) (email.br) (html.text (get address (/ i 2) ""))))))))
+(def email.layout ((subject bytes) (body html) (footer html)) html
+  (html.doc subject (html.tag "style" (html.text "html { font-family: Roboto, Arial, sans-serif; background-color: white } p { font-size: 14px; line-height: 1.5; margin: 0 0 1.5em; text-align: left; } li { font-size: 14px; line-height: 1.75; }"))
+    (html.cat3 body (email.gap) footer)))
+
+; ---- one-click unsubscribe (RFC 8058): the link carries the address and an HMAC of it under the runtime key "unsubscribe"
+(def email.unsub-tag ((addr bytes)) bytes (bytes.hex (mac "unsubscribe" (bytes.concat "unsubscribe " (bytes.to-lower addr)))))
+(def email.unsubscribe-url ((base bytes) (addr bytes)) bytes (bytes.concat (bytes.cat3 base "?e=" (codec.pct-encode addr 0)) (bytes.concat "&t=" (email.unsub-tag addr))))
+(def email.unsubscribe-ok ((addr bytes) (tag bytes)) (and (> (len addr) 0) (bytes.ct-eq tag (email.unsub-tag addr))))
+
+; ---- messages
+(rec email.head (from bytes) (to bytes) (subject bytes) (stream bytes) (tag bytes) (unsubscribe bytes)) ; stream "" is "outbound"
+(def email.msg ((h email.head) (doc html)) postmark.msg ; doc: a whole document (email.layout)
+  (new postmark.msg (. email.head from h) (. email.head to h) (. email.head subject h) (html.bytes doc) (email.text-of doc) (. email.head stream h) (. email.head tag h) "" 1 (. email.head unsubscribe h)))
+
+; ---- suppression: an address that bounced, complained or unsubscribed is not mailed again on that stream
+(def email.sup-key ((stream bytes) (addr bytes)) bytes (bytes.concat (bytes.cat3 "~ms/" (if (== (len stream) 0) "outbound" stream) "/") (bytes.to-lower addr)))
+(def email.suppressed ((d db) (stream bytes) (addr bytes)) (db-has d (email.sup-key stream addr)))
+(def email.on-event ((d db) (e postmark.event)) db
+  (case postmark.event e
+    (bounce (id a t s st) (if s (db-put d (email.sup-key st a) t) d))
+    (complaint (id a st) (db-put d (email.sup-key st a) "SpamComplaint"))
+    (unsubscribed (a r o st) (db-put d (email.sup-key st a) r))
+    (resubscribed (a st) (db-del d (email.sup-key st a)))
+    (open (m a) d) (other (k) d)))
+
+; ---- delivery, at most once (Postmark has no idempotency key): once a send may have reached Postmark the job is final
+(sum email.job (deliver (msg bytes))) ; the message as Postmark JSON
+(codec email.job)
+(sum email.go (send (call postmark.req) (db db)) (skip (db db)))
+(def email.max-attempts () 8)
+(def email.lease () 120000) ; longer than postmark.send-req's 15 s timeout
+(def email.deliver-later ((d db) now (m postmark.msg)) db (let v (make email.job deliver (postmark.json m)) (jobs.enqueue d now (email.job.kind v) (email.job.args v))))
+(def email.decoded ((j jobs.job)) email.job.decoded (email.job.dec (. jobs.job kind j) (. jobs.job args j)))
+(def email.owns ((j jobs.job)) (case email.job.decoded (email.decoded j) (ok (v) 1) (unknown () 0)))
+(def email.send ((d db) (j jobs.job) (body bytes)) email.go
+  (if (. jobs.job interrupted j) (make email.go skip (jobs.fail d j)) ; a run before this one may have sent it
+    (let to (json.get-str body "To") (if (or (== (len to) 0) (email.suppressed d (json.get-str body "MessageStream") to)) (make email.go skip (jobs.done d j))
+      (make email.go send (postmark.send-req body) d)))))
+(def email.start ((d db) (j jobs.job)) email.go
+  (case email.job.decoded (email.decoded j) (unknown () (make email.go skip (jobs.fail d j)))
+    (ok (v) (case email.job v (deliver (m) (email.send d j m))))))
+(def email.after ((d db) (j jobs.job) (o postmark.send-out) now) db
+  (case postmark.send-out o
+    (sent (id) (jobs.done d j))
+    (inactive (a) (jobs.done d j)) ; Postmark suppressed it: nothing to send, ever
+    (rejected (c m) (jobs.fail d j))
+    (auth-failed () (jobs.retry d j now (email.max-attempts)))
+    (rate-limited () (jobs.retry d j now (email.max-attempts)))
+    (not-sent (t) (jobs.retry d j now (email.max-attempts)))
+    (maybe-sent (t s) (jobs.fail d j))
+    (nonconforming (s b) (jobs.fail d j))))
+
+; ---- tests
+(test email-rich (bytes.eq (html.bytes (email.rich "Hi <strong>%1</strong>, <a href=\"%2\" style=\"color: red\">pay %3</a><br>now <first>&</first> <script>x</script>" (arr 3 i (if (== i 0) "<Ada>" (if (== i 1) "https://pay.example/x?a=1&b=2" "$5")))))
+  "Hi <strong>&lt;Ada&gt;</strong>, <a href=\"https://pay.example/x?a=1&amp;b=2\">pay $5</a><br>now &amp; x"))
+(test email-rich-js-href (bytes.eq (html.bytes (email.rich "<a href=\"%1\">go</a>" (arr 1 i "javascript:alert(1)"))) "<a href=\"#\">go</a>"))
+(test email-rich-plain (bytes.eq (html.bytes (email.rich "5 < 6 and %1" (arr 1 i "<b>"))) "5 &lt; 6 and &lt;b&gt;"))
+(test email-rich-unclosed (bytes.eq (html.bytes (email.rich "a <b>bold" (arr 0 i ""))) "a <b>bold</b>"))
+(def email.sample () html
+  (email.layout "Finish upgrading" (html.cat4 (html.text "Hi Ada,") (email.gap) (email.rich "You started <strong>%1</strong> & didn't finish:" (arr 1 i "Pro"))
+    (html.cat3 (email.gap) (email.button "https://pay.example/l?a=1&b=2" "Finish - $200") (html.cat (email.gap) (email.rich "Or <a href=\"%1\">see all plans</a>." (arr 1 i "https://crux.example/plans")))))
+    (email.footer "You get this because you run a gym." "https://crux.example/u?e=a" "Unsubscribe" (arr 2 i (if (== i 0) "Crux Climbing Inc." "Toronto, Canada")))))
+(test email-text (bytes.eq (email.text-of (email.sample))
+  "Hi Ada,\n\nYou started Pro & didn't finish:\n\nFinish - $200 (https://pay.example/l?a=1&b=2)\n\nOr see all plans (https://crux.example/plans).\n\nYou get this because you run a gym. Unsubscribe (https://crux.example/u?e=a)\n\nCrux Climbing Inc.\nToronto, Canada"))
+(test email-layout (let b (html.bytes (email.sample)) (and (bytes.starts-with b "<!doctype html>") (bytes.contains b "<style>html { font-family"))))
+(test email-unsubscribe (let u (email.unsubscribe-url "https://crux.example/unsubscribe" "Ada@Example.com")
+  (and (bytes.starts-with u "https://crux.example/unsubscribe?e=Ada%40Example.com&t=") (and (email.unsubscribe-ok "ada@example.com" (bytes.slice u (- (len u) 64) (len u))) (not (email.unsubscribe-ok "bob@example.com" (bytes.slice u (- (len u) 64) (len u))))))))
+(def email.m () postmark.msg (email.msg (new email.head "Crux <hello@example.com>" "ada@example.com" "Hi" "broadcast" "t" "") (email.sample)))
+(def email.one () db (email.deliver-later (db-empty) 0 (email.m)))
+(def email.sends ((g email.go)) (case email.go g (send (q d) 1) (skip (d) 0)))
+(test email-start-sends (let p (jobs.pick (email.one) 10 (email.lease))
+  (case email.go (email.start (jobs.after p) (jobs.ran p))
+    (send (q d) (and (bytes.eq (. postmark.req path q) "/email") (and (bytes.eq (json.get-str (. postmark.req body q) "To") "ada@example.com") (bytes.contains (json.get-str (. postmark.req body q) "TextBody") "Finish - $200"))))
+    (skip (d) 0))))
+(test email-suppressed-skips (let d (email.on-event (email.one) (postmark.event-of "{\"RecordType\":\"SubscriptionChange\",\"Recipient\":\"ADA@example.com\",\"SuppressSending\":true,\"SuppressionReason\":\"ManualSuppression\",\"MessageStream\":\"broadcast\"}"))
+  (let p (jobs.pick d 10 (email.lease)) (case email.go (email.start (jobs.after p) (jobs.ran p)) (send (q x) 0) (skip (x) (== (jobs.queued x) 0))))))
+(test email-other-stream-sends (let d (email.on-event (email.one) (postmark.event-of "{\"RecordType\":\"SpamComplaint\",\"Email\":\"ada@example.com\",\"MessageStream\":\"outbound\"}"))
+  (let p (jobs.pick d 10 (email.lease)) (email.sends (email.start (jobs.after p) (jobs.ran p))))))
+(test email-resubscribed (let d (email.on-event (email.on-event (db-empty) (postmark.event-of "{\"RecordType\":\"Bounce\",\"Type\":\"HardBounce\",\"Email\":\"a@b\",\"Inactive\":true,\"MessageStream\":\"outbound\"}"))
+    (postmark.event-of "{\"RecordType\":\"SubscriptionChange\",\"Recipient\":\"a@b\",\"SuppressSending\":false,\"MessageStream\":\"outbound\"}"))
+  (not (email.suppressed d "outbound" "a@b"))))
+(test email-maybe-sent-dead (let p (jobs.pick (email.one) 10 (email.lease))
+  (let d (email.after (jobs.after p) (jobs.ran p) (make postmark.send-out maybe-sent 2 0) 20) (and (== (jobs.queued d) 0) (== (jobs.dead d) 1)))))
+(test email-rate-limited-retries (let p (jobs.pick (email.one) 10 (email.lease))
+  (== (jobs.queued (email.after (jobs.after p) (jobs.ran p) (make postmark.send-out rate-limited) 20)) 1)))
+
+; ---- proofs, for every database, claimed job, outcome and time
+(prove email-may-have-sent-is-final ((d db) (j jobs.job) (o postmark.send-out) now)
+  (or (not (postmark.may-have-sent o)) (not (jobs.owned (email.after d j o now) j))))
+(prove email-interrupted-never-sends ((d db) (j jobs.job) (b bytes))
+  (or (not (. jobs.job interrupted j)) (not (email.sends (email.send d j b)))))
+(prove email-inactive-not-retried ((d db) (j jobs.job) (a bytes) now) (not (jobs.owned (email.after d j (make postmark.send-out inactive a) now) j)))
+; a suppressed recipient is never sent to on that stream
+(prove email-suppressed-never-sent ((d db) (j jobs.job) (b bytes))
+  (or (not (email.suppressed d (json.get-str b "MessageStream") (json.get-str b "To"))) (not (email.sends (email.send d j b)))))
