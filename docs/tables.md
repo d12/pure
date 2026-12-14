@@ -152,6 +152,29 @@ Keys, inside the table's index range: `P \1 x \0 by...` → `be64 count, be64 su
 
 **Not covered.** `COUNT DISTINCT` (Crux counts a climber's repeat sends of a climb once): keep a table keyed by the distinct pair and roll that up. Minimum and maximum are not maintainable by adding and subtracting; use an ordered index. Aggregates over fields of other tables (a setter's likes, through the climb) need the value copied onto the row, or a job.
 
+## References and cascades
+
+`(references NAME f T)` in a table C says that C's int field `f` holds the key of a row of table T (a single int key). `(references NAME f T optional)` also accepts 0 as "none". It generates:
+
+| Definition | Meaning |
+|---|---|
+| a check `NAME` | `C.save` answers `(invalid NAME)` unless T has the row (or, when optional, `f` is 0); `C.valid` checks every row |
+| an index `NAME` on `f` | `C.NAME.count d id`, `C.NAME.nth d id i`, `C.NAME.before/after`: the rows that name one parent (Rails' `has_many`) |
+| `C.NAME.parent d r` | the parent row (Rails' `belongs_to`) |
+| `C.NAME.drop-all d id` | deletes, through `C.del`, every row naming `id` |
+| `C.NAME.unset-all d id` | sets `f` to 0 on every row naming `id` (optional references whose field is in no unique index) |
+| claim `C.NAME.save-parent` | a save that succeeds leaves a stored row whose parent exists |
+
+`(has C NAME cascade|nullify|restrict)` in T says what `T.del` does to C's rows whose reference NAME names the row (Rails' `dependent: :destroy`, `:nullify`, `:restrict_with_error`):
+
+- `cascade`: they are deleted with `C.del`, so C's own `has` clauses apply in turn (deleting a person deletes their posts and the posts' notes).
+- `nullify`: their field becomes 0. The reference must be optional.
+- `restrict`: `T.del` leaves the database unchanged while any exist. `T.blocked d id` answers 0, or which `has` clause (counted from 1) blocks, so a handler can say why before it deletes.
+
+The dependent rows are handled first and the row's own delete comes last, so `T.del-removes` is still proved (with `restrict`, as "blocked, or removed"). `T.del-stays-inside` is not generated for a table with `cascade` or `nullify`, since its delete now writes other tables. A table cannot cascade into itself (that would be recursion): a tree of rows (replies to comments) uses `nullify` or `restrict` and deletes level by level in the app. Neither clause changes the bytes rows and entries occupy except for the reference's index, which is part of the layout like any index.
+
+`examples/references.pure` (teams, people, posts and notes) tests each mode and proves every generated claim: 27 claims in 12 s (with the libraries it loads) on the sandbox Xeon, the longest `person.del-removes` (5.4 s, two cascades and a nullify as opaque summaries).
+
 ## Migrations
 
 A record edit changes the layout, but stored bytes stay as they were. So every table stamps its layout hash in the database, and nothing runs against a database whose stamps differ from the program's tables:
@@ -200,7 +223,7 @@ Claims (sandbox, Z3 fallback): a variant with at most one `bytes` field is prove
 
 - **One transaction.** A migration runs in the per-call arena and commits once. Each put copies about five 1.2 KB tree nodes, so the 16 GB arena bounds a migration to roughly a million rows written (rows plus index entries). Next: batched migrations that commit every N rows, keyed by the last migrated key, with the old table readable until the switch.
 - **Keys are ints.** A natural bytes key (a token, a slug) is a `unique` index next to an int id, as the feed's `token` (session) table does with `by-hash`. This costs one extra lookup.
-- **No foreign keys or cascades.** Deleting a user does not delete their posts; the feed tolerates dangling references (it filters on read). A `(fn-db F)` check can require the referenced row at save; a `(references T f)` clause could generate that check, the cascade on delete, and a claim.
+- **References are checked at save, not at every write.** `C.write` (what `unset-all` and migrations use) skips checks; `C.valid` finds a dangling reference. Cascades run in the deleting transaction, so deleting a parent with a million dependent rows is bounded by the arena like a migration.
 - **Validations report one rule.** `save` answers the first failing check; a form that wants every error at once calls each `T.ok.NAME`. Messages live in the app (a `case` over `T.rule`), not in the table, so there is no i18n of them yet.
 - **Editing tables in `pure session`.** A `(table ...)` form in an edit file is one edit of every definition it expands to: all are installed together, after checking them with every existing user, or none is (`examples/tables.edits`: adding an index reruns the 8 tests that ran a changed definition; dropping a field that tests read is rejected with the store unchanged). Since the store has no deletions, a definition the old declaration generated and the new one does not (a dropped index's lookups) stays, and an edit that leaves it ill-typed is rejected. `migration`, `codec` and `cached` forms are not editable in a session yet (each registers state outside the store); they are rejected and the store is unchanged.
 - **Proof strength.** `T.valid` is a loop over the table and cannot be assumed by a claim, so tables generate its useful pieces as hypotheses: `T.IX.sound d v ...` for each unique index (an entry for `v`, if any, names an existing row whose key and indexed fields match) and `T.fresh d` for a single-key table (no row at `T.next-id`). The feed's `app-logout-ends-session` and `app-sessions-independent` are proved with them. "Storing one session leaves another token's row unchanged" is still out of reach of the own solver (the query has 35 array equalities); the `app-logout` test checks it.
