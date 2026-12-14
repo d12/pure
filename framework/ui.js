@@ -1,0 +1,97 @@
+// The DOM side of framework/ui.pure: the only JavaScript a Pure front end ships besides the host (src/wasm-host.js).
+// It owns no state and decides nothing.  It turns events on elements with data-ev into messages, applies the view
+// the app returns by patching the page in place (so focus, the caret, IME composition and scroll positions survive
+// in every node that stays), and performs the effects, whose results come back as messages.
+import { load } from "./wasm-host.js";
+
+export async function start(root, url, flags = "") {
+  const app = await load(url);
+  let busy = false; const queue = [];
+  function send(kind, arg, value) {
+    queue.push(kind + "\t" + arg + "\t" + value);
+    if (busy) return; busy = true; // effects that finish while a step runs wait their turn
+    while (queue.length) {
+      let out;
+      try { out = app.step(queue.shift()); } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
+      const c = out.indexOf(":"), n = +out.slice(0, c);
+      // n counts bytes; decode the markup by bytes so multi-byte text cannot shift the split
+      const b = new TextEncoder().encode(out.slice(c + 1)), view = new TextDecoder().decode(b.subarray(0, n)), fx = new TextDecoder().decode(b.subarray(n));
+      morph(root, view);
+      for (const f of JSON.parse(fx || "[]")) effect(f);
+    }
+    busy = false;
+  }
+  function effect(f) {
+    switch (f[0]) {
+      case "fetch": {
+        const [, tag, method, url, body, type] = f, init = { method, credentials: "same-origin", headers: {} };
+        if (method !== "GET" && method !== "HEAD") { init.body = body; if (type) init.headers["content-type"] = type; }
+        fetch(url, init).then(async r => send(tag, r.status, await r.text()), () => send(tag, 0, ""));
+        break;
+      }
+      case "go": history.pushState(null, "", f[1]); send("url", 0, location.pathname + location.search); break;
+      case "replace": history.replaceState(null, "", f[1]); break;
+      case "after": setTimeout(() => send(f[2], 0, ""), f[1]); break;
+      case "focus": { const el = root.querySelector(f[1]); if (el) el.focus(); break; }
+      case "title": if (f[1]) document.title = f[1]; break;
+      case "store": try { localStorage.setItem(f[1], f[2]); } catch (e) {} break;
+    }
+  }
+  const target = e => { const t = e.target.closest && e.target.closest("[data-ev]"); return t && root.contains(t) ? t : null; };
+  root.addEventListener("click", e => {
+    const t = target(e); if (!t || t.tagName === "FORM" || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
+    if (t.tagName === "BUTTON" && t.type === "submit" && t.form && t.form.dataset.ev && !t.dataset.ev) return;
+    e.preventDefault(); send(t.dataset.ev, t.dataset.arg || "", t.getAttribute("href") || "");
+  });
+  root.addEventListener("submit", e => {
+    const t = target(e); if (!t) return; e.preventDefault();
+    send(t.dataset.ev, t.dataset.arg || "", new URLSearchParams(new FormData(t)).toString());
+  });
+  const field = e => {
+    const t = target(e); if (!t || !("value" in t) || t.tagName === "BUTTON" || t.tagName === "FORM") return;
+    if (e.type === "input" && (e.isComposing || t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT")) return; // IME: wait for compositionend
+    send(t.dataset.ev, t.dataset.arg || "", t.type === "checkbox" ? (t.checked ? "1" : "") : t.value);
+  };
+  root.addEventListener("input", field);
+  root.addEventListener("change", e => { const t = e.target; if (t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT") field(e); });
+  root.addEventListener("compositionend", e => field({ type: "compositionend", target: e.target }));
+  addEventListener("popstate", () => send("url", 0, location.pathname + location.search));
+  send("init", "", flags);
+  return { send };
+}
+
+// ---- patching: walk old and new children in step, keyed by data-key where given
+const composing = new WeakSet();
+addEventListener("compositionstart", e => composing.add(e.target), true);
+addEventListener("compositionend", e => composing.delete(e.target), true);
+export function morph(root, html) {
+  const t = document.createElement("template"); t.innerHTML = html; kids(root, t.content);
+}
+const key = n => n.nodeType === 1 ? n.getAttribute("data-key") : null;
+const same = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && key(a) === key(b);
+function kids(a, b) {
+  const keyed = new Map(); for (let x = a.firstChild; x; x = x.nextSibling) { const k = key(x); if (k !== null) keyed.set(k, x); }
+  let x = a.firstChild;
+  for (let y = b.firstChild; y;) {
+    const ny = y.nextSibling, k = key(y);
+    if (k !== null && keyed.has(k) && keyed.get(k) !== x && same(keyed.get(k), y)) { const m = keyed.get(k); a.insertBefore(m, x); x = m; } // a moved row keeps its node
+    if (!x) { a.appendChild(y); }
+    else if (!same(x, y)) { a.insertBefore(y, x); }
+    else { patch(x, y); x = x.nextSibling; }
+    y = ny;
+  }
+  while (x) { const n = x.nextSibling; a.removeChild(x); x = n; }
+}
+function patch(x, y) {
+  if (x.nodeType === 3 || x.nodeType === 8) { if (x.data !== y.data) x.data = y.data; return; }
+  for (const { name, value } of y.attributes) if (x.getAttribute(name) !== value) x.setAttribute(name, value);
+  for (const { name } of [...x.attributes]) if (!y.hasAttribute(name)) x.removeAttribute(name);
+  if (x.tagName === "INPUT" || x.tagName === "TEXTAREA" || x.tagName === "SELECT") {
+    // every keystroke is a step, so the model already holds what the field shows: a difference is the app's own
+    // change (clearing a field after a submit) and is applied.  Mid-composition (IME) the field is left alone.
+    if (!composing.has(x) && "value" in x) { const v = x.tagName === "TEXTAREA" ? y.textContent : y.getAttribute("value") || ""; if (x.value !== v) x.value = v; }
+    if (x.type === "checkbox" || x.type === "radio") x.checked = y.hasAttribute("checked");
+  }
+  if ("disabled" in x) x.disabled = y.hasAttribute("disabled");
+  if (x.tagName !== "TEXTAREA") kids(x, y);
+}

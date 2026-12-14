@@ -65,7 +65,7 @@ static void wh_body(int h) {
           wo(W_MGROW); wo(0); wc32(-1); wo(W_I32EQ); wo(W_IF); wo(WT_NONE); wo(W_UNREACH); wo(W_END);
         wo(W_END);
         wget(nb); wo(W_GSET); wuleb(&wb, 0); wget(p); break; }
-    case WH_RESET: wo(W_GGET); wuleb(&wb, 1); wo(W_GSET); wuleb(&wb, 0); wc(0); break;
+    case WH_RESET: wo(W_GGET); wuleb(&wb, 5); wo(W_GSET); wuleb(&wb, 0); wc(0); break; /* after the state, which lives at the arena's base */
     case WH_SAME: { /* lengths equal and every byte equal */
         int i = wtmp(), n = wtmp(), r = wtmp();
         waddr(a); wmem(W_LD, 3, 0); wtee(n); waddr(b); wmem(W_LD, 3, 0); wo(W_EQ); wo(W_EXTU); wset(r);
@@ -235,6 +235,94 @@ static void w_expr(Node *e) {
     die("wasm: bad node %d", e->k);
 }
 
+/* ---- the browser host's step (`--step ENTRY`), the counterpart of `pure run`'s program step (docs/programs.md):
+ * ENTRY takes one record and returns one, bound by field name.  Input: `state` (any T: the previous step's, the
+ * zero value of T first), `in` (bytes from the page), `now` (ms), `step` (0, 1, ...).  Output: `state` (T) and
+ * `out` (bytes to the page).  The module knows no DOM: what `in` and `out` mean is the framework's
+ * (framework/ui.pure, framework/ui.js).  Between steps the state is copied out of the arena by its type, so
+ * memory is one step's work plus the state, as natively: the copy is built above everything the step
+ * allocated, with its pointers already relocated to the arena's base, then moved down there in one
+ * memory.copy (which allows the overlap), and the next step's allocations start after it. */
+static int w_ntypes, w_types[256], w_copy0, w_step_ty; /* block types the state reaches, each with a copy function */
+static int w_type_ix(int t) { for (int i = 0; i < w_ntypes; i++) if (w_types[i] == t) return i; return -1; }
+static void w_collect(int t) {
+    if (tkind[t] == 0 || w_type_ix(t) >= 0) return; if (tkind[t] == 4) die("wasm --step: a db cannot be part of the state");
+    if (w_ntypes == 256) die("wasm --step: the state's type is too large"); w_types[w_ntypes++] = t;
+    if (tkind[t] == 2) w_collect(telem[t]);
+    if (tkind[t] == 3) { Def *r = defs[telem[t]]; if (r->nv) { for (int v = 0; v < r->nv; v++) for (int i = 0; i < r->vnf[v]; i++) w_collect(r->vfty[v][i]); } else for (int i = 0; i < r->nf; i++) w_collect(r->fty[i]); }
+}
+static void w_copy_field(int src, int off, int dst, int t) { /* dst[off] = copy of src[off] (relocated) */
+    waddr(dst); waddr(src); wmem(W_LD, 3, off); if (tkind[t]) wi(W_CALL, w_copy0 + w_type_ix(t)); wmem(W_ST, 3, off);
+}
+static void w_copy_body(int t) { /* param 0: the block; returns the copy's address minus global 4 (the relocation) */
+    int a = 0, n = wtmp(), d = wtmp(), m = wtmp(), i = wtmp();
+    waddr(a); wmem(W_LD, 3, 0); wset(n);
+    if (tkind[t] == 1) { wget(n); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); w_alloc_call(); wset(d); waddr(d); wget(n); wmem(W_ST, 3, 0); w_copy_bytes(d, 8, a, 8, n); }
+    else {
+        wget(n); wc(3); wo(W_SHL); wc(8); wo(W_ADD); wtee(m); w_alloc_call(); wset(d); w_copy_bytes(d, 0, a, 0, m); /* every word; then the blocks again */
+        Def *r = tkind[t] == 3 ? defs[telem[t]] : NULL;
+        if (r && r->nv) { for (int v = 0; v < r->nv; v++) { int any = 0; for (int k = 0; k < r->vnf[v]; k++) any |= tkind[r->vfty[v][k]] != 0; if (!any) continue;
+                waddr(a); wmem(W_LD, 3, 8); wc(v); wo(W_EQ); wo(W_IF); wo(WT_NONE);
+                for (int k = 0; k < r->vnf[v]; k++) if (tkind[r->vfty[v][k]]) w_copy_field(a, 16 + 8 * k, d, r->vfty[v][k]);
+                wo(W_END); } }
+        else if (r) { for (int k = 0; k < r->nf; k++) if (tkind[r->fty[k]]) w_copy_field(a, 8 + 8 * k, d, r->fty[k]); }
+        else if (tkind[telem[t]]) {
+            wc(0); wset(i); wo(W_BLOCK); wo(WT_NONE); wo(W_LOOP); wo(WT_NONE); wget(i); wget(n); wo(W_GES); wi(W_BRIF, 1);
+              wget(d); wget(i); wc(3); wo(W_SHL); wo(W_ADD); wo(W_WRAP); wget(a); wget(i); wc(3); wo(W_SHL); wo(W_ADD); wo(W_WRAP); wmem(W_LD, 3, 8);
+              wi(W_CALL, w_copy0 + w_type_ix(telem[t])); wmem(W_ST, 3, 8);
+              wget(i); wc(1); wo(W_ADD); wset(i); wi(W_BR, 0); wo(W_END); wo(W_END); }
+    }
+    wget(d); wo(W_GGET); wuleb(&wb, 4); wo(W_SUB);
+}
+static void w_zero(int t, int depth) { /* the zero value of t on the stack, as (zero T) builds it */
+    if (depth > 32) die("wasm --step: the state's type nests too deeply");
+    if (tkind[t] == 0) { wc(0); return; }
+    if (tkind[t] == 1) { Node e = { .k = K_STR, .v = 0, .str = (u8 *)"" }; wc(w_str(&e)); return; }
+    int nf, d = wtmp(); Def *r = tkind[t] == 3 ? defs[telem[t]] : NULL; int vals[256];
+    nf = tkind[t] == 2 ? 0 : r->nv ? 1 + r->vnf[0] : r->nf; if (nf > 255) die("too many fields");
+    for (int i = 0; i < nf; i++) { vals[i] = wtmp(); if (r && r->nv) { if (i == 0) wc(0); else w_zero(r->vfty[0][i - 1], depth + 1); } else w_zero(r->fty[i], depth + 1); wset(vals[i]); }
+    wc(8 + 8LL * nf); w_alloc_call(); wset(d); waddr(d); wc(nf); wmem(W_ST, 3, 0);
+    for (int i = 0; i < nf; i++) { waddr(d); wget(vals[i]); wmem(W_ST, 3, 8 + 8 * i); }
+    wget(d);
+}
+static int w_field(Def *r, const char *name) { for (int i = 0; i < r->nf; i++) if (!strcmp(sym_name[r->fname[i]], name)) return i; return -1; }
+static void w_step_body(Def *e) { /* params: 0 the message (a bytes block), 1 now */
+    Def *I = defs[telem[e->pty[0]]], *O = defs[telem[e->rty]]; int x = wtmp(), r = wtmp(), ns = wtmp(), no = wtmp(), mid = wtmp(), p = wtmp();
+    int si = w_field(I, "state"), so = w_field(O, "state"), oo = w_field(O, "out");
+    wo(W_GGET); wuleb(&wb, 3); wo(W_EQZ); wo(W_IF); wo(WT_NONE); w_zero(w_step_ty, 0); wo(W_GSET); wuleb(&wb, 2); wo(W_END);
+    wc(8 + 8LL * I->nf); w_alloc_call(); wset(x); waddr(x); wc(I->nf); wmem(W_ST, 3, 0);
+    for (int i = 0; i < I->nf; i++) { const char *f = sym_name[I->fname[i]]; waddr(x);
+        if (!strcmp(f, "state")) { wo(W_GGET); wuleb(&wb, 2); } else if (!strcmp(f, "in")) wget(0); else if (!strcmp(f, "now")) wget(1); else { wo(W_GGET); wuleb(&wb, 3); }
+        wmem(W_ST, 3, 8 + 8 * i); }
+    wget(x); wi(W_CALL, w_fidx[e->sym]); wset(r);
+    wo(W_GGET); wuleb(&wb, 0); wtee(p); wo(W_GGET); wuleb(&wb, 1); wo(W_SUB); wo(W_GSET); wuleb(&wb, 4); /* relocation: P - B */
+    if (so >= 0) { waddr(r); wmem(W_LD, 3, 8 + 8 * so); if (tkind[w_step_ty]) wi(W_CALL, w_copy0 + w_type_ix(w_step_ty)); }
+    else { wo(W_GGET); wuleb(&wb, 2); if (tkind[w_step_ty]) wi(W_CALL, w_copy0 + w_type_ix(w_step_ty)); } wset(ns);
+    wo(W_GGET); wuleb(&wb, 0); wset(mid);
+    if (oo >= 0) { waddr(r); wmem(W_LD, 3, 8 + 8 * oo); wi(W_CALL, w_copy0 + w_type_ix(T_BYTES)); } else { Node em = { .k = K_STR, .v = 0, .str = (u8 *)"" }; wc(w_str(&em)); } wset(no);
+    wo(W_GGET); wuleb(&wb, 1); wo(W_WRAP); waddr(p); wo(W_GGET); wuleb(&wb, 0); wget(p); wo(W_SUB); wo(W_WRAP); wfc(10);
+    wget(ns); wo(W_GSET); wuleb(&wb, 2);
+    wo(W_GGET); wuleb(&wb, 1); wget(mid); wget(p); wo(W_SUB); wo(W_ADD); wo(W_GSET); wuleb(&wb, 5);
+    wo(W_GGET); wuleb(&wb, 1); wo(W_GGET); wuleb(&wb, 0); wget(p); wo(W_SUB); wo(W_ADD); wo(W_GSET); wuleb(&wb, 0);
+    wo(W_GGET); wuleb(&wb, 3); wc(1); wo(W_ADD); wo(W_GSET); wuleb(&wb, 3);
+    wget(no);
+}
+static void w_step_check(Def *e) {
+    const char *nm = sym_name[e->sym];
+    if (e->kind != D_FN || e->np != 1 || tkind[e->pty[0]] != 3 || tkind[e->rty] != 3) die("wasm --step %s: the entry takes one record and returns one", nm);
+    Def *I = defs[telem[e->pty[0]]], *O = defs[telem[e->rty]]; if (I->nv || O->nv) die("wasm --step %s: records, not sums", nm);
+    int ts = -1;
+    for (int i = 0; i < I->nf; i++) { const char *f = sym_name[I->fname[i]]; int t = I->fty[i];
+        if (!strcmp(f, "state")) ts = t; else if (!strcmp(f, "in")) { if (t != T_BYTES) die("wasm --step %s: in is bytes", nm); }
+        else if (!strcmp(f, "now") || !strcmp(f, "step")) { if (t != T_INT) die("wasm --step %s: %s is an int", nm, f); }
+        else die("wasm --step %s: the input field %s is not one the browser host fills (state in now step)", nm, f); }
+    for (int i = 0; i < O->nf; i++) { const char *f = sym_name[O->fname[i]]; int t = O->fty[i];
+        if (!strcmp(f, "state")) { if (ts >= 0 && t != ts) die("wasm --step %s: state has one type in and out", nm); ts = t; }
+        else if (!strcmp(f, "out")) { if (t != T_BYTES) die("wasm --step %s: out is bytes", nm); }
+        else die("wasm --step %s: the output field %s is not one the browser host reads (state out)", nm, f); }
+    w_step_ty = ts < 0 ? T_INT : ts;
+}
+
 /* ---- the module */
 static void wsec(Buf *m, int id, Buf *s) { wbyte(m, id); wuleb(m, s->n); bput(m, s->p, s->n); free(s->p); memset(s, 0, sizeof *s); }
 static void wname(Buf *b, const char *s) { wuleb(b, strlen(s)); bput(b, s, strlen(s)); }
@@ -247,33 +335,42 @@ static int w_closure(int s, int *order, int n, u8 *seen) {
 }
 /* the module for roots: returns its size; *bad lists definitions that cannot run in Wasm (they trap there) */
 typedef struct { int nfn, code, data; } WStat;
-static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet) {
+static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
     for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
+    if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
+    w_ntypes = 0; if (step) { w_collect(T_BYTES); w_collect(w_step_ty); }
+    int nx = step ? w_ntypes + 2 : 0; w_copy0 = WH_N + n; /* copies, then pure_step and pure_in */
     if (!w_fidx) w_fidx = xmalloc(MAXSYM * sizeof(int));
     for (int i = 0; i < MAXSYM; i++) w_fidx[i] = -1;
     for (int i = 0; i < n; i++) w_fidx[order[i]] = WH_N + i;
     free(w_data.p); memset(&w_data, 0, sizeof w_data); w_database = 16; /* address 0 stays unused: (flat nil) is 0 */
     Buf code = { 0 }, m = { 0 }, s = { 0 }; int codebytes = 0;
-    wuleb(&code, WH_N + n);
-    for (int f = 0; f < WH_N + n; f++) {
+    wuleb(&code, WH_N + n + nx);
+    for (int f = 0; f < WH_N + n + nx; f++) {
         free(wb.p); memset(&wb, 0, sizeof wb); w_ntmp = 0;
         if (f < WH_N) { w_nloc = wh_np[f]; wh_body(f); }
+        else if (f >= WH_N + n) { int k = f - WH_N - n; w_nloc = k < w_ntypes ? 1 : k == w_ntypes ? 2 : 1;
+            if (k < w_ntypes) w_copy_body(w_types[k]); else if (k == w_ntypes) w_step_body(step);
+            else { int pp = wtmp(); wget(0); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); w_alloc_call(); wset(pp); waddr(pp); wget(0); wmem(W_ST, 3, 0); wget(pp); } }
         else { Def *d = defs[order[f - WH_N]]; w_nloc = d->nloc > d->np ? d->nloc : d->np; w_bad = 0; w_expr(d->body);
             if (w_bad && !quiet) fprintf(stderr, "wasm: %s: %s (it traps there)\n", sym_name[d->sym], w_why); }
         wo(W_END);
-        int np = f < WH_N ? wh_np[f] : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
+        int np = f < WH_N ? wh_np[f] : f >= WH_N + n ? (f - WH_N - n == w_ntypes ? 2 : 1) : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
         Buf fn = { 0 }; if (nl) { wuleb(&fn, 1); wuleb(&fn, nl); wbyte(&fn, WT_I64); } else wuleb(&fn, 0);
         bput(&fn, wb.p, wb.n); wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n; free(fn.p);
     }
     static const u8 magic[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 }; bput(&m, magic, 8);
     for (int k = 0; k <= 6; k++) { if (!k) wuleb(&s, 7); wbyte(&s, 0x60); wuleb(&s, k); for (int i = 0; i < k; i++) wbyte(&s, WT_I64); wuleb(&s, 1); wbyte(&s, WT_I64); }
     wsec(&m, 1, &s);
-    wuleb(&s, WH_N + n); for (int f = 0; f < WH_N; f++) wuleb(&s, wh_np[f]); for (int i = 0; i < n; i++) wuleb(&s, defs[order[i]]->np); wsec(&m, 3, &s);
+    wuleb(&s, WH_N + n + nx); for (int f = 0; f < WH_N; f++) wuleb(&s, wh_np[f]); for (int i = 0; i < n; i++) wuleb(&s, defs[order[i]]->np);
+    for (int k = 0; k < nx; k++) wuleb(&s, k == w_ntypes ? 2 : 1); wsec(&m, 3, &s);
     u64 heap = (w_database + w_data.n + 15) & ~15ULL, pages = (heap + 65535) / 65536 + 1;
     wuleb(&s, 1); wbyte(&s, 1); wuleb(&s, pages); wuleb(&s, 65536); wsec(&m, 5, &s);
-    wuleb(&s, 2); for (int g = 0; g < 2; g++) { wbyte(&s, WT_I64); wbyte(&s, 1); wbyte(&s, W_I64C); wsleb(&s, (i64)heap); wbyte(&s, W_END); } wsec(&m, 6, &s);
-    wuleb(&s, 3 + nroots); wname(&s, "memory"); wbyte(&s, 2); wuleb(&s, 0);
+    /* globals: 0 bump, 1 the arena's base, 2 the state, 3 the step count, 4 the relocation of a state copy, 5 the end of the state */
+    wuleb(&s, 6); for (int g = 0; g < 6; g++) { wbyte(&s, WT_I64); wbyte(&s, 1); wbyte(&s, W_I64C); wsleb(&s, g == 0 || g == 1 || g == 5 ? (i64)heap : 0); wbyte(&s, W_END); } wsec(&m, 6, &s);
+    wuleb(&s, 3 + nroots + (step ? 2 : 0));
+    if (step) { wname(&s, "pure_step"); wbyte(&s, 0); wuleb(&s, w_copy0 + w_ntypes); wname(&s, "pure_in"); wbyte(&s, 0); wuleb(&s, w_copy0 + w_ntypes + 1); } wname(&s, "memory"); wbyte(&s, 2); wuleb(&s, 0);
     wname(&s, "pure_alloc"); wbyte(&s, 0); wuleb(&s, WH_ALLOC); wname(&s, "pure_reset"); wbyte(&s, 0); wuleb(&s, WH_RESET);
     for (int i = 0; i < nroots; i++) { wname(&s, names ? names[i] : sym_name[roots[i]]); wbyte(&s, 0); wuleb(&s, w_fidx[roots[i]]); }
     wsec(&m, 7, &s);
@@ -283,10 +380,11 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
     free(order); free(seen); return m;
 }
 static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... */
-    if (argc < 6 || strcmp(argv[3], "-o")) usage();
-    int nr = argc - 5, *roots = xmalloc(nr * sizeof(int));
-    for (int i = 0; i < nr; i++) { int s = intern(argv[5 + i], strlen(argv[5 + i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[5 + i]); roots[i] = s; }
-    double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0);
+    if (argc < 6 || strcmp(argv[3], "-o")) usage(); /* pure wasm FILES -o OUT [--step ENTRY] [FN...] */
+    int nr = 0, *roots = xmalloc(argc * sizeof(int)); Def *step = NULL;
+    for (int i = 5; i < argc; i++) { if (!strcmp(argv[i], "--step") && i + 1 < argc) { int s = intern(argv[i + 1], strlen(argv[i + 1])); step = defs[s]; if (!step) die("no function %s", argv[i + 1]); i++; continue; }
+        int s = intern(argv[i], strlen(argv[i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[i]); roots[nr++] = s; }
+    double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0, step);
     FILE *f = fopen(argv[4], "wb"); if (!f || fwrite(m.p, 1, m.n, f) != m.n || fclose(f)) die("cannot write %s", argv[4]);
     fprintf(stderr, "%s: WebAssembly module, %zu bytes (%d of code in %d functions, %d of data), built in %.3f ms\n", argv[4], m.n, st.code, st.nfn, st.data, (now() - t0) * 1e3);
     free(m.p); return 0;
@@ -300,7 +398,7 @@ static int wasm_check(void) {
     double tc; compile_all(1, &tc); register_tests();
     int nt = 0, *roots = xmalloc((ntests + 1) * sizeof(int)); const char **names = xmalloc((ntests + 1) * sizeof(char *));
     for (int i = 0; i < ntests; i++) { run_or_restore(i); roots[nt] = tests[i].sym; char *nm = xmalloc(strlen(sym_name[tests[i].sym]) + 3); sprintf(nm, "t:%s", sym_name[tests[i].sym]); names[nt++] = nm; }
-    WStat st; double t0 = now(); Buf m = w_module(roots, nt, names, &st, 0); double tb = now() - t0;
+    WStat st; double t0 = now(); Buf m = w_module(roots, nt, names, &st, 0, NULL); double tb = now() - t0;
     char dir[] = "/tmp/pure-wasm-XXXXXX"; if (!mkdtemp(dir)) die("mkdtemp");
     char mp[64], jp[64], op[64]; snprintf(mp, sizeof mp, "%s/m.wasm", dir); snprintf(jp, sizeof jp, "%s/run.js", dir); snprintf(op, sizeof op, "%s/out", dir);
     FILE *f = fopen(mp, "wb"); fwrite(m.p, 1, m.n, f); fclose(f); f = fopen(jp, "w"); fputs(w_runner, f); fclose(f);
