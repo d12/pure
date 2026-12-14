@@ -99,4 +99,4 @@ Sandbox Xeon, one worker, `build/http_load PORT /x 16 5`, a handler that returns
 
 ## Not yet
 
-- IP-to-country (an MMDB reader), sign-in event records, job failures reported automatically (a job that goes to the dead set could call `errors.record`; apps do it by hand now).
+- Sign-in event records, job failures reported automatically (a job that goes to the dead set could call `errors.record`; apps do it by hand now).
