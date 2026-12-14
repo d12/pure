@@ -1,0 +1,27 @@
+; load: lib/bytes.pure lib/time.pure lib/log.pure lib/ip.pure lib/ratelimit.pure lib/table.pure lib/json.pure lib/jobs.pure lib/sentry.pure lib/errors.pure framework/http.pure framework/ops.pure
+; Error reports from a web app (docs/logging.md): a trap, or a handler's own 500, recorded in the database as a
+; report (lib/errors.pure) that a --tick job sends to Sentry.  Load after framework/ops.pure and lib/errors.pure.
+;   pure serve ... --trap report.trap --tick work      ; report.trap takes the db: its report commits, the trapped call's writes do not
+; At most report.max undelivered reports are kept; past that they are counted, not stored.
+
+(def report.max () 1000)
+(def report.where ((r http.request)) bytes (bytes.cat3 (. http.request method r) " " (. http.request path r)))
+(def report.detail ((x http.in) (r http.request)) bytes
+  (log.line (arr 3 i (if (== i 0) (log.kv "ip" (ops.peer x)) (if (== i 1) (log.kv "req" (ops.req-id x)) (log.kv "version" (bytes.slice (. http.in version x) 0 12)))))))
+; a report of the app's own (a 500 it answers, an outcome it did not expect), in the handler's transaction
+(def report.error ((d db) (x http.in) (r http.request) (kind bytes) (message bytes)) db
+  (errors.record d (. http.in now x) (report.max) (errors.hexid (. http.in entropy x)) "error" kind message (report.where r) (report.detail x r)))
+(def report.trap ((d db) (x http.in)) http.dblout ; --trap: answer 500 (409 for a version that cannot run), log it, and record it
+  (let o (ops.trap x) (let r (http.parse x)
+    (new http.dblout (if (== (len (. http.in error x)) 0) d (report.error d x r (bytes.concat "trap." (. http.in error x)) (bytes.concat "the call trapped: " (. http.in error x))))
+      (. http.lout out o) "" (. http.lout log o)))))
+
+(test report-trap-records (let o (report.trap (db-empty) (new http.in "GET /boom HTTP/1.1\r\n\r\n" 1765000000000 (bytes 32 i i) "" "abcdef0123456789abcdef0123456789" "" "1.2.3.4" "arena"))
+  (let p (jobs.pick (. http.dblout db o) 1765000000000 60000)
+    (and (bytes.starts-with (. http.dblout out o) "HTTP/1.1 500 ")
+      (case errors.go (errors.start (jobs.after p) (jobs.ran p) "7" "test" "")
+        (skip (d) 0)
+        (send (q d) (and (bytes.contains (. sentry.req body q) "\"transaction\":\"GET /boom\"") (and (bytes.contains (. sentry.req body q) "\"type\":\"trap.arena\"")
+          (bytes.contains (. sentry.req body q) "\"version\":\"abcdef012345\"")))))))))
+(test report-stale-records-nothing (let o (report.trap (db-empty) (new http.in "GET / HTTP/1.1\r\n\r\n" 0 "" "" "" "version 0 not loaded" "" ""))
+  (and (== (db-count (. http.dblout db o)) 0) (bytes.starts-with (. http.dblout out o) "HTTP/1.1 409 "))))

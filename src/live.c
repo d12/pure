@@ -81,6 +81,7 @@ static void lv_push_one(Conn *c) {
     if (!rs) { c->close = 1; return; } /* a trap: the client reconnects and resumes from its own cursor */
     i64 w = FLD(rs, hst_po.out); cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (hst_po.oblob >= 0) out_blob(c, FLD(rs, hst_po.oblob));
     if (hst_po.close >= 0 && FLD(rs, hst_po.close)) c->close = 1;
+    if (hst_po.log >= 0) lg_take(&c->lq, FLD(rs, hst_po.log), c->peer, 0, *(i64 *)w);
     lv_apply(c, rs, &hst_po);
 }
 static void ready_add(Conn *c, int dead);

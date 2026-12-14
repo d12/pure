@@ -14,8 +14,8 @@
 ; What the host passes the entry, bound by field name: the bytes buffered on the connection, the wall clock
 ; (ms since the epoch), 32 fresh random bytes, and the reference to a spooled body (src/blob.c), "" if none.
 ; Clock and entropy are inputs, so handlers stay pure.
-(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes) (version bytes) (stale bytes)) ; version, stale: the app version and why a request cannot run (docs/reload.md)
-(def http.input ((b bytes)) http.in (new http.in b 0 "" "" "" "")) ; for tests
+(rec http.in (in bytes) (now int) (entropy bytes) (blob bytes) (version bytes) (stale bytes) (peer bytes) (error bytes)) ; version, stale: the app version and why a request cannot run (docs/reload.md); peer: the client's address; error: why the call trapped, for --trap (docs/logging.md)
+(def http.input ((b bytes)) http.in (new http.in b 0 "" "" "" "" "" "")) ; for tests
 ; A request: the request line split up, the raw header block ("name: value\r\n" lines), the body, the host's
 ; clock and entropy, and blob: a body over http.inline-max is not in `body` (which is then "") but spooled to a
 ; blob file as it arrived, and blob is its reference (lib/blob.pure); "" otherwise.  (http.body-ref r) is the
@@ -145,8 +145,8 @@
 (def http.reason (s) bytes
   (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 206) "Partial Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
   (if (== s 303) "See Other" (if (== s 304) "Not Modified" (if (== s 400) "Bad Request" (if (== s 401) "Unauthorized" (if (== s 403) "Forbidden"
-  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 416) "Range Not Satisfiable" (if (== s 422) "Unprocessable Content"
-  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status"))))))))))))))))))))))
+  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 416) "Range Not Satisfiable" (if (== s 422) "Unprocessable Content" (if (== s 429) "Too Many Requests"
+  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status")))))))))))))))))))))))
 (def http.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c)))) ; no header injection
 (def http.cat3 ((a bytes) (b bytes) (c bytes)) bytes (bytes.concat (bytes.concat a b) c))
 (def http.line ((name bytes) (value bytes)) bytes (http.cat3 (http.clean name) ": " (bytes.concat (http.clean value) "\r\n")))
@@ -235,7 +235,7 @@
 ; ---- tests
 (test http-want (and (bytes.eq (. http.framing want (http.framer (http.input "GET / HTTP/1.1\r\npure-want-version: latest\r\n\r\n"))) "latest")
   (bytes.eq (. http.framing want (http.framer (http.input "GET / HTTP/1.1\r\nhost: x\r\n\r\n"))) "")))
-(test http-trap-stale (and (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" "version 0123abcd was not loaded"))) "HTTP/1.1 409 ")
+(test http-trap-stale (and (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" "version 0123abcd was not loaded" "" ""))) "HTTP/1.1 409 ")
   (bytes.starts-with (. http.out out (http.trap (http.input ""))) "HTTP/1.1 500 ")))
 (test http-versioned (and (bytes.eq (http.versioned "v1" "HTTP/1.1 200 OK\r\nx: y\r\n\r\n") "HTTP/1.1 200 OK\r\npure-version: v1\r\nx: y\r\n\r\n")
   (bytes.eq (http.versioned "" "HTTP/1.1 200 OK\r\n\r\n") "HTTP/1.1 200 OK\r\n\r\n")))
@@ -294,7 +294,7 @@ content-length: 0
 (prove http-status-in-range (s) (let c (http.status-code s) (and (>= c 100) (<= c 999))))
 (prove http-clean-no-crlf ((s bytes)) (and (< (bytes.index-of-byte (http.clean s) 13) 0) (< (bytes.index-of-byte (http.clean s) 10) 0)))
 (prove http-versioned-unversioned-kept ((o bytes)) (bytes.eq (http.versioned "" o) o)) ; no version: the response is untouched
-(prove http-stale-is-409 ((st bytes)) (or (== (len st) 0) (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" st))) "HTTP/1.1 409 ")))
+(prove http-stale-is-409 ((st bytes)) (or (== (len st) 0) (bytes.starts-with (. http.out out (http.trap (new http.in "" 0 "" "" "" st "" ""))) "HTTP/1.1 409 ")))
 (prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))
 (test http-pct-encode-roundtrips (let s "a b&c=d/é~" (and (bytes.eq (http.pct-encode s) "a%20b%26c%3Dd%2F%C3%A9~") (bytes.eq (http.pct-decode (http.pct-encode s)) s))))
