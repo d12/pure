@@ -20,6 +20,7 @@
 (def table.key-bytes ((s bytes)) bytes (table.cat (table.be64 (len s)) s))     ; self-delimiting
 ; the field of a row value whose 8-byte header slot is at h: bytes fields' contents follow the header
 (def table.field ((v bytes) at n) bytes (table.slice v at (+ at n)))
+(def table.age-join (a b) (if (or (== a 0) (== b 0)) 0 (max a b))) ; encrypted fields: a row's key age from its fields' (0 fails, 2 stale, 1 current)
 (def table.ones (n) bytes (bytes n i 255))
 ; number of keys k with p <= k < p ++ ff^(m+1): every such key starts with p, and every p ++ x with |x| <= m is one
 (def table.span ((d db) (p bytes) m) (- (db-rank d (table.cat p (table.ones (+ m 1)))) (db-rank d p)))
