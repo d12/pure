@@ -17,6 +17,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   for (let i = 0; ; i++) { try { await fetch(url); break; } catch (e) { if (i > 100) throw e; await sleep(50); } }
   const browser = await chromium.launch(), errors = [];
   const page = await browser.newPage(); page.on("pageerror", e => errors.push(String(e)));
+  await page.clock.install(); // time runs as usual; the 4 s expiry is fast-forwarded below
   await page.goto(url); await page.waitForFunction(() => window.pure);
   const rows = () => page.evaluate(() => [...document.querySelectorAll("#tn-list li")].map(li => li.firstChild.data + (li.classList.contains("tn-leave") ? "-" : "") + (li.inert ? "!" : "")).join("|"));
   // watch the first notice's class as it arrives: it must start with tn-enter, then lose it
@@ -35,7 +36,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   await sleep(450);
   check("a fourth pushes out the oldest", await rows() === "Saved|Message sent|Saved", await rows());
   check("the status list keeps at most three live notices", await page.locator("#tn-list li:not([inert])").count() === 3, await rows());
-  await sleep(4000);
+  await page.clock.fastForward(4000); await page.waitForFunction(() => !document.querySelector("#tn-list li"), null, { timeout: 2000 }).catch(() => {});
   check("they expire by themselves after 4 s", await rows() === "", await rows());
   // reduced motion: notices come and go at once
   const rm = await browser.newPage({ reducedMotion: "reduce" }); rm.on("pageerror", e => errors.push(String(e)));

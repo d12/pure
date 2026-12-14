@@ -32,7 +32,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   await page.keyboard.press("Enter");
   check("Enter picks it", await box.inputValue() === second && await page.textContent("#fd-picked") === `You picked ${second}.` && await box.getAttribute("aria-expanded") === "false", [await box.inputValue(), second]);
   await box.fill(""); await page.keyboard.type("to", { delay: 40 }); await page.waitForFunction(() => document.querySelectorAll("#city-list [role=option]").length > 0, null, { timeout: 3000 });
-  await page.click("#city-list [role=option]:has-text('Tokyo')"); await sleep(250);
+  await page.click("#city-list [role=option]:has-text('Tokyo')"); await page.waitForFunction(() => document.getElementById("city").getAttribute("aria-expanded") === "false", null, { timeout: 2000 }).catch(() => {});
   check("a click picks too, and focus returns to the box", await box.inputValue() === "Tokyo" && await page.evaluate(() => document.activeElement.id) === "city" && await box.getAttribute("aria-expanded") === "false", await box.inputValue());
   await box.fill(""); await page.keyboard.type("ber", { delay: 40 }); await page.waitForFunction(() => document.querySelectorAll("#city-list [role=option]").length > 0, null, { timeout: 3000 });
   await page.keyboard.press("Escape");
@@ -40,11 +40,13 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   await page.keyboard.press("Escape");
   check("a second Escape clears the box", await box.inputValue() === "", await box.inputValue());
   await page.keyboard.type("mad", { delay: 40 }); await page.waitForFunction(() => document.querySelectorAll("#city-list [role=option]").length > 0, null, { timeout: 3000 });
-  await page.keyboard.press("Tab"); await sleep(300);
+  await page.keyboard.press("Tab"); await page.waitForFunction(() => document.getElementById("city").getAttribute("aria-expanded") === "false", null, { timeout: 2000 }).catch(() => {});
   check("leaving the box closes the list", await box.getAttribute("aria-expanded") === "false", await box.getAttribute("aria-expanded"));
   // a slow answer for "l" arrives after the answer for "li": the list keeps "li"'s
   await page.route("**/api/find?q=l", async r => { await sleep(900); await r.continue(); });
-  await box.fill(""); await box.focus(); await page.keyboard.type("l"); await sleep(400); await page.keyboard.type("i"); await sleep(1500);
+  const slow = page.waitForResponse(r => /[?&]q=l$/.test(r.url()), { timeout: 5000 });
+  await box.fill(""); await box.focus(); await page.keyboard.type("l"); await sleep(400); await page.keyboard.type("i");
+  await slow; await sleep(150); // the slow answer has arrived: whatever it would do is done
   check("a slow earlier answer never replaces the later one", (await opts()).split("|").every(x => x.toLowerCase().includes("li")) && (await opts()).length > 0, await opts());
   check("no page errors", errors.length === 0, errors);
   await browser.close(); srv.kill(); fs.rmSync(dir, { recursive: true, force: true });
