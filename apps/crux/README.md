@@ -1,0 +1,48 @@
+# Crux on Pure
+
+Status: started. A port of Crux (`d12/crux-app`, read-only) to Pure, so the same React app, iOS and Android shells and users can run on a Pure server. The bar is the user-facing experience (`docs/crux-gaps.md`): Crux's front end is used as it is, and the server answers the pages and JSON it asks for in the shapes its TypeScript types name. [`ROUTES.md`](ROUTES.md) lists all of Crux's routes and which are ported.
+
+It is an app on the two layers below it, like `examples/app/feed.pure`: the language and `lib/` (tables, JSON, search, time), and the web framework in `framework/` (HTTP, sessions, sign-in, static files, routes). Nothing here is in the core.
+
+## Files
+
+| File | What | Made by |
+|---|---|---|
+| `schema.pure`, `schema.sh` | Crux's tables (from `db/schema.rb`), with the indexes, search index and rollup the port's queries need; row loaders and the export script for `pure load` (`docs/import.md`) | `gen.sh` (`tools/railsschema.py --clause`) |
+| `shapes.pure` | The JSON the React app expects: one record, default and encoder per serializer type (`app/javascript/types/serializers.generated.ts`) | `gen.sh` (`tools/tsshapes.py`) |
+| `crux.pure` | The app: routing, the SPA shell and its boot props, sign-in, the API handlers | by hand |
+| `test.pure` | A small gym, two climbers and requests through `handle` as the React app makes them | by hand |
+| `crux.conf` | Settings for `pure serve --config` | by hand |
+| `routes.py`, `ROUTES.md` | The route checklist, from `config/routes.rb` and the routes `crux.pure` matches | `python3 apps/crux/routes.py` |
+
+Regenerate the generated files after Crux's schema or serializers change: `sh apps/crux/gen.sh` (`CRUX=path/to/crux-app`, default `../crux-app`).
+
+## Running it
+
+```
+L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure"
+build/pure test $L apps/crux/test.pure
+build/pure serve $L main --frame http.framer --trap http.trap --db DIR --tick work --config apps/crux/crux.conf \
+  --files public=../crux-app/public --key session=KEYFILE \
+  --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
+```
+
+`public` is Crux's `public/` after `bin/shakapacker` (or `rspack build`): the shell reads `packs/manifest.json` for the `application` entry's scripts and styles. The data comes from Crux's Postgres with `schema.sh` (`docs/import.md`); an empty `--db` serves an empty Crux.
+
+## How the port is written
+
+- **Rows are Crux's rows.** `schema.pure` is generated from Crux's schema, so `pure load` moves the production data unchanged and column names in handlers are Crux's (`(. climbs sends_count c)`). `T.blank` is a new row as Postgres would make it (column defaults, NULL as `pg.none`), and `(with users (users.blank) (name n) ...)` fills the columns a handler knows.
+- **Responses are Crux's shapes.** `(with S.SerializedClimb (S.SerializedClimb.default) (id ...) ...)` then `S.SerializedClimb.json`: every field the front end's type names is present with its JSON type, whatever the handler sets; a field the port does not compute yet keeps its null or false default. `S.T.fields` extends an object (`ClimbOutline` adds `unsetting_soon`).
+- **Routes are Crux's paths,** written as `(route.get q "/api/climbs/:id")` in the order of `config/routes.rb`; `ROUTES.md` is computed from those lines.
+- **One request is a `cx`:** the database, the request, the viewer (`users.id`, `-1` the guest, as Crux's `User::GUEST_ID`) and the settings. Functions take at most six parameters, so handlers take `(x cx)`.
+- **Auth is Crux's:** a signed session cookie holding the user id (`framework/session.pure`); API writes refused when cross-site (`Origin` not the app's, or `Sec-Fetch-Site: cross-site`, as `Api::ApiController#refuse_cross_site_requests`) and answered 401 for guests (`ensure_user_is_authenticated`). Sign-in is Google and Apple through `framework/oidc.pure`, at Devise's callback paths, finding the account by `provider` and `uid` as `User.from_omniauth`.
+
+## What works
+
+A climber can open `/app`, sign in with Google or Apple, search for a gym (accent-insensitive, `lib/search.pure`), pick it, see its walls and its climbs list (newest first, paged with Crux's cursor), open a climb, log a send (with the date, the attempts, the session, repeats and the gym's send count) and undo it, and follow or unfollow the gym. The React app boots with the props `app#show` gives it (`authedUser`, `gym`, `climbTags`, `configurations`, `sessionUserId`, ...).
+
+Not yet, among the screens above: other sorts and filters of the climbs list, notifications (an empty list), gym plans and entitlements, the climber count, foot rules, beta videos, LED walls and angle grades, the climb renderer's signed image URLs, focus points and ratings (floats), and every side effect of a send (leaderboard points, activity feed, webhooks, push). `ROUTES.md` has the rest.
+
+## Gaps found
+
+Recorded in `docs/crux-gaps.md` ("Porting").
