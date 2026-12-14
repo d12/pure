@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -151,3 +151,28 @@
   (has (get-as d "/api/notifications" "" 7) "{\"notifications\":[],\"hasMore\":false}")))
 (test crux-notice-gone-with-comment (let d (. http.tx db (post-as (t-commented) "/api/delete_comment/1" "" 8))
   (has (get-as d "/api/notifications" "" 7) "{\"notifications\":[],\"hasMore\":false}")))
+; ---- climb lists and likes
+(test crux-like (let t (post-as (world) "/api/like_climb/2" "{\"liked\":true}" 7)
+  (and (bytes.contains (http.body (. http.tx res t)) "\"liked\":true") (and (bytes.contains (http.body (. http.tx res t)) "\"climb_count\":1")
+    (has (get-as (. http.tx db t) "/api/climbs/2" "" 7) "\"number_of_likes\":1")))))
+(test crux-unlike (let d (. http.tx db (post-as (. http.tx db (post-as (world) "/api/like_climb/2" "{\"liked\":true}" 7)) "/api/like_climb/2" "{\"liked\":false}" 7))
+  (has (get-as d "/api/climbs/2" "" 7) "\"number_of_likes\":0")))
+(def t-listed () db (. http.tx db (post-as (. http.tx db (post-as (world) "/api/climb_lists/create_private" "{\"name\":\"Crimps\",\"icon\":\"🔥x\"}" 7)) "/api/climb_lists/5/add_climb/2" "" 7)))
+(test crux-list-create (has (get-as (t-listed) "/api/climb_lists/5" "" 7) "{\"id\":5,\"climb_count\":1,\"created_at\":"))
+(test crux-list-icon (has (get-as (t-listed) "/api/climb_lists/5" "" 7) "\"icon\":\"🔥\""))
+(test crux-list-private (== (http.status (get-as (t-listed) "/api/climb_lists/5" "" 8)) 404))
+(test crux-list-dup-name (has (. http.tx res (post-as (t-listed) "/api/climb_lists/create_private" "{\"name\":\"Crimps\"}" 7)) "\"code\":\"base.private_name_taken\""))
+(test crux-list-blank (== (http.status (. http.tx res (post-as (world) "/api/climb_lists/create_private" "{\"name\":\"\"}" 7))) 400))
+(test crux-list-already (has (. http.tx res (post-as (t-listed) "/api/climb_lists/5/add_climb/2" "" 7)) "Climb is already in list"))
+(test crux-list-others (== (http.status (. http.tx res (post-as (t-listed) "/api/climb_lists/5/add_climb/1" "" 8))) 403))
+(test crux-list-climbs (let r (get-as (t-listed) "/api/gyms/granite-hall/custom_climbs_paginated" "list=5" 7) (and (has r "\"name\":\"Crux\"") (not (has r "\"name\":\"Warmup\"")))))
+(test crux-list-climbs-hidden (not (has (get-as (t-listed) "/api/gyms/granite-hall/custom_climbs_paginated" "list=5" 8) "\"name\":\"Crux\"")))
+(test crux-climb-in-lists (has (get-as (t-listed) "/api/climbs/2/lists" "" 7) "\"name\":\"Crimps\""))
+(test crux-list-of-lists (let r (get-as (t-listed) "/api/gyms/granite-hall/list_of_lists_for_gym" "" 7) (and (has r "\"My projects\"") (has r "\"Crimps\""))))
+(test crux-list-default-locked (== (http.status (. http.tx res (post-as (world) "/api/climb_lists/1/destroy" "" 7))) 400))
+(test crux-list-destroy (let d (. http.tx db (post-as (t-listed) "/api/climb_lists/5/destroy" "" 7)) (== (http.status (get-as d "/api/climb_lists/5" "" 7)) 404)))
+(test crux-list-pin (let d (. http.tx db (post-as (t-listed) "/api/climb_lists/5/pin" "" 7)) (has (get-as d "/api/climb_lists/5" "" 7) "\"pinned\":true")))
+(def t-staff () db (case gym_admins.saved (gym_admins.save (world) (with gym_admins (gym_admins.blank) (id 1) (gym_id 1) (user_id 8))) (ok (z) z) (taken (i) (world))))
+(test crux-badges (let d (. http.tx db (post-as (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/climb_lists/create_public" "{\"name\":\"Classics\",\"icon\":\"⭐\",\"list_is_owned_by_gym\":true,\"list_gives_climbs_badges\":true}" 8))
+    "/api/climb_lists/5/add_climb/1" "" 8))
+  (and (has (get-as d "/api/gyms/granite-hall/badged_climbs" "" 0) "[{\"badge\":\"⭐\",\"climb_id\":1}]") (has (get-as d "/api/climbs/1/get_badge_list_that_climb_is_in" "" 0) "\"name\":\"Classics\""))))

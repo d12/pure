@@ -9,6 +9,8 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "climb_id", "user_id", "attempt_count", "created_at", "updated_at", "send_id", "climb_session_id", "angle" FROM "climb_attempts" ORDER BY "id") TO 'climb_attempts.copy'
 \copy (SELECT "id", "climb_id", "user_id", "body", "created_at", "updated_at", "cached_preview_image_url", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "user_in_attachment_id", "comment_replies_count", "pinned_at", "angle" FROM "climb_comments" ORDER BY "id") TO 'climb_comments.copy'
 \copy (SELECT "id", "grade", "climb_id", "user_id", "created_at", "updated_at", "angle" FROM "climb_grade_proposals" ORDER BY "id") TO 'climb_grade_proposals.copy'
+\copy (SELECT "id", "climb_list_id", "climb_id", "created_at", "updated_at" FROM "climb_list_climbs" ORDER BY "id") TO 'climb_list_climbs.copy'
+\copy (SELECT "id", "user_id", "icon", "name", "created_at", "updated_at", "gym_id", "is_public", "pinned_at", "owned_by_gym", "gives_climbs_badges" FROM "climb_lists" ORDER BY "id") TO 'climb_lists.copy'
 \copy (SELECT "id", "rating", "climb_id", "user_id", "created_at", "updated_at" FROM "climb_ratings" ORDER BY "id") TO 'climb_ratings.copy'
 \copy (SELECT "id", "user_id", "gym_id", "local_date", "created_at", "updated_at", "private_comments_count", "date" FROM "climb_sessions" ORDER BY "id") TO 'climb_sessions.copy'
 \copy (SELECT "id", "name", "created_at", "updated_at", "color", "gym_id" FROM "climb_tags" ORDER BY "id") TO 'climb_tags.copy'
@@ -34,6 +36,8 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/l
   --rows load.climb_attempts=climb_attempts.copy \
   --rows load.climb_comments=climb_comments.copy \
   --rows load.climb_grade_proposals=climb_grade_proposals.copy \
+  --rows load.climb_list_climbs=climb_list_climbs.copy \
+  --rows load.climb_lists=climb_lists.copy \
   --rows load.climb_ratings=climb_ratings.copy \
   --rows load.climb_sessions=climb_sessions.copy \
   --rows load.climb_tags=climb_tags.copy \
