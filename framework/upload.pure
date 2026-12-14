@@ -1,0 +1,199 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure
+; File uploads for front ends (docs/frontend-wasm.md, "File uploads").  The files stay in the page (framework/ui.js
+; keeps them); the module holds a ui.file: an id, the name, size and type the browser reports, and a preview URL for
+; images.  An upload.spec says what a field accepts, an upload.state in the app's model what was picked and how far
+; its upload got.  Checks give codes, as framework/form.pure's do, and the server checks what arrived with the same
+; spec, so a client that skips the page's checks gets the same answer.
+;
+;   (upload.file name label max) (upload.accept s types) upload.required upload.auto upload.hint     specs; types:
+;                                          exact types ("application/pdf") or families ending in "/" ("image/")
+;   (upload.new)                           nothing picked
+;   (upload.decode uid e)                  a ui.ev -> upload.event: "uid.pick" (files picked or dropped), "uid.start",
+;                                          "uid.cancel", "uid.progress", "uid.sent" (the reply)
+;   (upload.update uid spec st e)          -> upload.step: the state, send (1: the app sends now; nothing the spec
+;                                          refuses is ever sent, and never two at a time), abort, focus
+;   (upload.post uid spec st url) (upload.put uid st url)   the ui.fx: a multipart POST with the file as part NAME, or
+;                                          the file as the whole body (a direct upload to a presigned URL)
+;   (upload.check spec size type)          the server: the same verdict on what arrived (framework/multipart.pure:
+;                                          multipart.size and the part's content type); (upload.refuse code) its 422
+;   (upload.view uid spec st msgs)         the field: label, file input (accept from the spec), drop zone, name and
+;                                          size, image preview, progress bar and Cancel while sending, errors tied by
+;                                          aria-describedby, "Uploaded." in a status region
+(rec upload.spec (name bytes) (label bytes) (max int) (types (arr bytes)) (required int) (auto int) (hint bytes))
+(def upload.file ((name bytes) (label bytes) max) upload.spec (new upload.spec name label max (arr 0 i "") 0 0 ""))
+(def upload.accept ((s upload.spec) (types (arr bytes))) upload.spec (with upload.spec s (types types)))
+(def upload.required ((s upload.spec)) upload.spec (with upload.spec s (required 1)))
+(def upload.auto ((s upload.spec)) upload.spec (with upload.spec s (auto 1))) ; send as soon as an acceptable file is picked
+(def upload.hint ((s upload.spec) (h bytes)) upload.spec (with upload.spec s (hint h)))
+
+; ---- checks: 0 ok, 1 required, 2 too big, 3 not a type the spec accepts, 4 empty, 5 the upload failed; 8 and up: the app's own (the server's)
+(def upload.type-ok ((types (arr bytes)) (t bytes))
+  (let lt (bytes.to-lower t)
+    (or (== (len types) 0) (>= (while i 0 (len types) r -1 (< r 0)
+      (let a (bytes.to-lower (get types i "")) (if (if (bytes.ends-with a "/") (and (> (len a) 1) (bytes.starts-with lt a)) (bytes.eq lt a)) i -1))) 0))))
+(def upload.check ((s upload.spec) size (type bytes))
+  (if (<= size 0) 4 (if (and (> (. upload.spec max s) 0) (> size (. upload.spec max s))) 2 (if (upload.type-ok (. upload.spec types s) type) 0 3))))
+; opaque to claims: a step's claim sees one verdict per (size, type), not the matching loop
+(summary upload-check-opaque upload.check ((s upload.spec) size (type bytes)) r 1)
+(def upload.refuse (code) http.response (http.json 422 (json.bytes (json.obj (json.f "errors" (json.ints (arr 1 i code)))))))
+
+; ---- state: phase 0 nothing picked, 1 picked, 2 sending, 3 sent, 4 failed or refused
+(rec upload.state (file ui.file) (phase int) (sent int) (total int) (code int) (reply bytes)) ; reply: the server's body once sent
+(def upload.new () upload.state (zero upload.state))
+(def upload.sending ((st upload.state)) (== (. upload.state phase st) 2))
+(def upload.done ((st upload.state)) (== (. upload.state phase st) 3))
+(def upload.percent ((st upload.state)) (let t (. upload.state total st) (if (<= t 0) 0 (min 100 (/ (* (. upload.state sent st) 100) t)))))
+
+(sum upload.event (none) (pick (files (arr ui.file))) (start) (cancel) (progress (sent int) (total int)) (reply (status int) (body bytes)))
+(def upload.decode ((uid bytes) (e ui.ev)) upload.event
+  (let k (. ui.ev kind e) (let n (len uid)
+    (if (not (and (bytes.starts-with k uid) (== (bget k n 0) 46))) (make upload.event none)
+      (let w (bytes.slice k (+ n 1) (len k)) (let v (. ui.ev value e)
+        (if (bytes.eq w "pick") (make upload.event pick (ui.files v))
+          (if (bytes.eq w "start") (make upload.event start)
+            (if (bytes.eq w "cancel") (make upload.event cancel)
+              (if (bytes.eq w "progress") (make upload.event progress (ui.arg e) (bytes.parse-int v))
+                (if (bytes.eq w "sent") (make upload.event reply (ui.arg e) v) (make upload.event none))))))))))))
+(rec upload.step (state upload.state) (send int) (abort int) (focus bytes))
+(def upload.stay ((st upload.state)) upload.step (new upload.step st 0 0 ""))
+(def upload.input-id ((uid bytes)) bytes (bytes.concat uid "-input"))
+; the code of a refusal ({"errors":[c]}, upload.refuse or form.refuse), 0 when the body is not one
+(def upload.refusal ((body bytes)) (if (not (json.valid body)) 0
+  (let at (json.field body 0 "errors") (if (or (!= (json.kind body at) 5) (< (json.length body at) 1)) 0 (json.int-at body (json.at body at 0) 0)))))
+(def upload.go ((st upload.state) (sp upload.spec) code) upload.step ; send the picked file if the spec accepts it
+  (if (== code 0) (new upload.step (with upload.state st (phase 2) (sent 0) (total (. ui.file size (. upload.state file st))) (code 0) (reply "")) 1 0 "")
+    (new upload.step (with upload.state st (phase (if (== (len (. ui.file id (. upload.state file st))) 0) 0 1)) (code code)) 0 0 "")))
+(def upload.update ((uid bytes) (sp upload.spec) (st upload.state) (e upload.event)) upload.step
+  (let focus (bytes.concat "#" (upload.input-id uid))
+    (case upload.event e
+      (none () (upload.stay st))
+      (pick (fs) (if (upload.sending st) (upload.stay st) ; a new pick while sending waits: Cancel first
+        (if (== (len fs) 0) (upload.stay (upload.new)) ; the picker emptied the field
+          (let f (get fs 0 (zero ui.file)) (let c (upload.check sp (. ui.file size f) (. ui.file type f))
+            (let st2 (with upload.state (upload.new) (file f) (phase 1) (code c))
+              (if (and (. upload.spec auto sp) (== c 0)) (upload.go st2 sp 0) (upload.stay st2))))))))
+      (start () (if (upload.sending st) (upload.stay st)
+        (if (== (len (. ui.file id (. upload.state file st))) 0)
+          (new upload.step (with upload.state st (code (if (. upload.spec required sp) 1 0))) 0 0 (if (. upload.spec required sp) focus ""))
+          (let f (. upload.state file st) (let c (upload.check sp (. ui.file size f) (. ui.file type f))
+            (let r (upload.go st sp c) (if (== c 0) r (with upload.step r (focus focus)))))))))
+      (cancel () (if (upload.sending st) (new upload.step (with upload.state st (phase 1) (sent 0)) 0 1 "") (upload.stay st)))
+      (progress (n t) (if (upload.sending st) (upload.stay (with upload.state st (sent (max 0 n)) (total (max 0 t)))) (upload.stay st)))
+      (reply (status body) (if (not (upload.sending st)) (upload.stay st) ; a late reply (after Cancel) changes nothing
+        (if (and (>= status 200) (< status 300)) (upload.stay (with upload.state st (phase 3) (sent (. upload.state total st)) (reply body)))
+          (let c (if (== status 422) (upload.refusal body) 0)
+            (new upload.step (with upload.state st (phase 4) (code (if (> c 0) c 5))) 0 0 focus))))))))
+(def upload.post ((uid bytes) (sp upload.spec) (st upload.state) (url bytes)) ui.fx
+  (make ui.fx upload (bytes.concat uid ".sent") (bytes.concat uid ".progress") "POST" url (. ui.file id (. upload.state file st)) (. upload.spec name sp)))
+(def upload.put ((uid bytes) (st upload.state) (url bytes)) ui.fx
+  (make ui.fx upload (bytes.concat uid ".sent") (bytes.concat uid ".progress") "PUT" url (. ui.file id (. upload.state file st)) ""))
+(def upload.abort ((uid bytes)) ui.fx (make ui.fx abort (bytes.concat uid ".sent")))
+
+; ---- the view.  msgs: index 1..5 the codes' words (%1: the spec's size limit), 6 "Uploaded.", 7 the Cancel button, 8 up: the app's codes
+(def upload.en () (arr bytes)
+  (arr 8 i (if (== i 1) "Choose a file." (if (== i 2) "Too big: at most %1." (if (== i 3) "This kind of file isn't accepted."
+    (if (== i 4) "The file is empty." (if (== i 5) "The upload failed. Try again." (if (== i 6) "Uploaded." (if (== i 7) "Cancel" "")))))))))
+(def upload.size-text (n) bytes ; 999 bytes, 12 KB, 3.4 MB (1024s)
+  (if (< n 1024) (bytes.concat (bytes.format-int n) " bytes")
+    (if (< n 1048576) (bytes.concat (bytes.format-int (/ (+ n 1023) 1024)) " KB")
+      (let t (/ (* n 10) 1048576) (bytes.join (arr 4 i (if (== i 0) (bytes.format-int (/ t 10)) (if (== i 1) "." (if (== i 2) (bytes.format-int (% t 10)) " MB")))))))))
+(def upload.accept-attr ((sp upload.spec)) bytes ; the input's accept: families as "image/*"
+  (let ts (. upload.spec types sp)
+    (bytes.join (arr (len ts) i (let a (get ts i "") (bytes.cat3 (if (== i 0) "" ",") a (if (bytes.ends-with a "/") "*" "")))))))
+(def upload.message ((msgs (arr bytes)) (sp upload.spec) code) bytes
+  (let m (get msgs code "") (let at (bytes.find m "%1")
+    (if (< at 0) m (bytes.cat3 (bytes.slice m 0 at) (upload.size-text (. upload.spec max sp)) (bytes.slice m (+ at 2) (len m)))))))
+(def upload.input ((uid bytes) (sp upload.spec) (st upload.state) code) view.node
+  (let id (upload.input-id uid) (let hint (if (> (len (. upload.spec hint sp)) 0) (bytes.concat uid "-hint") "") (let err (if code (bytes.concat uid "-err") "")
+    (let desc (bytes.trim (bytes.cat3 hint " " err))
+      (let n (view.attr (view.attr (view.on (view.id (view.n "input") id) (bytes.concat uid ".pick")) "type" "file") "name" (. upload.spec name sp))
+        (let n (if (> (len (. upload.spec types sp)) 0) (view.attr n "accept" (upload.accept-attr sp)) n)
+          (let n (if (. upload.spec required sp) (view.attr n "aria-required" "true") n)
+            (let n (if code (view.attr n "aria-invalid" "true") n)
+              (view.disabled (if (> (len desc) 0) (view.attr n "aria-describedby" desc) n) (upload.sending st)))))))))))
+(def upload.chosen ((uid bytes) (st upload.state) (msgs (arr bytes))) (arr view.node) ; the picked file, its preview, the progress bar and Cancel while sending
+  (let f (. upload.state file st)
+    (if (== (. upload.state phase st) 0) (view.none)
+      (view.cat3
+        (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat uid "-file")) "class" "file")
+          (bytes.cat3 (. ui.file name f) " (" (bytes.concat (upload.size-text (. ui.file size f)) ")"))))
+        (if (> (len (. ui.file preview f)) 0)
+          (view.leaf (view.attr (view.attr (view.attr (view.n "img") "src" (. ui.file preview f)) "alt" (bytes.concat "Preview of " (. ui.file name f))) "class" "preview"))
+          (view.none))
+        (if (upload.sending st)
+          (view.cat
+            (view.leaf (view.text (view.label (view.attr (view.attr (view.id (view.n "progress") (bytes.concat uid "-progress")) "max" "100") "value" (bytes.format-int (upload.percent st)))
+              (bytes.concat "Uploading " (. ui.file name f))) (bytes.concat (bytes.format-int (upload.percent st)) "%")))
+            (view.leaf (view.text (view.on (view.attr (view.id (view.n "button") (bytes.concat uid "-cancel")) "type" "button") (bytes.concat uid ".cancel")) (get msgs 7 "Cancel"))))
+          (view.none))))))
+(def upload.view ((uid bytes) (sp upload.spec) (st upload.state) (msgs (arr bytes))) (arr view.node)
+  (let code (. upload.state code st)
+    (view.el (view.attr (view.attr (view.id (view.n "div") uid) "class" (if code "upload invalid" "upload")) "data-drop" (bytes.concat uid ".pick"))
+      (view.cat4
+        (view.cat
+          (view.leaf (view.text (view.attr (view.n "label") "for" (upload.input-id uid)) (. upload.spec label sp)))
+          (view.leaf (upload.input uid sp st code)))
+        (if (> (len (. upload.spec hint sp)) 0) (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat uid "-hint")) "class" "hint") (. upload.spec hint sp))) (view.none))
+        (upload.chosen uid st msgs)
+        (view.cat
+          (if code (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat uid "-err")) "class" "error") (upload.message msgs sp code))) (view.none))
+          (view.leaf (view.text (view.attr (view.id (view.n "p") (bytes.concat uid "-status")) "role" "status") (if (upload.done st) (get msgs 6 "") ""))))))))
+(def upload.button ((uid bytes) (st upload.state) (label bytes)) (arr view.node) ; a button that starts the upload (not needed with upload.auto): disabled while sending
+  (view.leaf (view.text (view.disabled (view.on (view.attr (view.id (view.n "button") (bytes.concat uid "-start")) "type" "button") (bytes.concat uid ".start")) (upload.sending st)) label)))
+
+; ---- tests
+(def upload.t-spec () upload.spec (upload.required (upload.accept (upload.file "photo" "Photo" 1048576) (arr 2 i (if (== i 0) "image/" "application/pdf")))))
+(def upload.t-run ((sp upload.spec) (evs (arr bytes))) upload.step
+  (for i 0 (len evs) s (upload.stay (upload.new)) (upload.update "up" sp (. upload.step state s) (upload.decode "up" (ui.event (get evs i ""))))))
+(def upload.t-pick ((name bytes) size (type bytes)) bytes (ui.msg "up.pick" "" (ui.file-line "f1" name size type)))
+(test upload-checks (let s (upload.t-spec)
+  (and (and (== (upload.check s 10 "image/png") 0) (== (upload.check s 10 "Application/PDF") 0))
+    (and (and (== (upload.check s 0 "image/png") 4) (== (upload.check s 2000000 "image/png") 2))
+      (and (== (upload.check s 10 "text/html") 3) (== (upload.check s 10 "imagex/png") 3))))))
+(test upload-any-type (== (upload.check (upload.file "f" "F" 0) 5 "") 0))
+(test upload-accept-attr (bytes.eq (upload.accept-attr (upload.t-spec)) "image/*,application/pdf"))
+(test upload-sizes (and (bytes.eq (upload.size-text 999) "999 bytes") (and (bytes.eq (upload.size-text 12288) "12 KB") (bytes.eq (upload.size-text 3670016) "3.5 MB"))))
+(test upload-pick-then-start-sends (let s (upload.t-run (upload.t-spec) (arr 2 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (ui.msg "up.start" "" ""))))
+  (and (. upload.step send s) (and (upload.sending (. upload.step state s))
+    (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (upload.post "up" (upload.t-spec) (. upload.step state s) "/photos"))))
+      "[[\"upload\",\"up.sent\",\"up.progress\",\"POST\",\"/photos\",\"f1\",\"photo\"]]")))))
+(test upload-bad-type-shows-and-never-sends (let s (upload.t-run (upload.t-spec) (arr 2 i (if (== i 0) (upload.t-pick "x.html" 20 "text/html") (ui.msg "up.start" "" ""))))
+  (and (not (. upload.step send s)) (and (bytes.eq (. upload.step focus s) "#up-input")
+    (let p (html.bytes (view.html (upload.view "up" (upload.t-spec) (. upload.step state s) (upload.en))))
+      (and (bytes.contains p "<p id=\"up-err\" class=\"error\">This kind of file isn&#39;t accepted.</p>") (bytes.contains p "aria-describedby=\"up-err\"")))))))
+(test upload-too-big-says-the-limit (let s (upload.t-run (upload.t-spec) (arr 1 i (upload.t-pick "big.png" 5000000 "image/png")))
+  (bytes.contains (html.bytes (view.html (upload.view "up" (upload.t-spec) (. upload.step state s) (upload.en)))) "Too big: at most 1.0 MB.")))
+(test upload-start-without-file-required (let s (upload.t-run (upload.t-spec) (arr 1 i (ui.msg "up.start" "" "")))
+  (and (== (. upload.state code (. upload.step state s)) 1) (bytes.eq (. upload.step focus s) "#up-input"))))
+(test upload-auto-sends-on-pick (. upload.step send (upload.t-run (upload.auto (upload.t-spec)) (arr 1 i (upload.t-pick "a.pdf" 10 "application/pdf")))))
+(test upload-progress-bar-and-cancel (let s (upload.t-run (upload.t-spec) (arr 3 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (if (== i 1) (ui.msg "up.start" "" "") (ui.msg "up.progress" "1024" "2048")))))
+  (let p (html.bytes (view.html (upload.view "up" (upload.t-spec) (. upload.step state s) (upload.en))))
+    (and (bytes.contains p "<progress id=\"up-progress\" aria-label=\"Uploading a.png\" max=\"100\" value=\"50\">50%</progress>")
+      (and (bytes.contains p "data-ev=\"up.cancel\"") (bytes.contains p " disabled"))))))
+(test upload-cancel-aborts-and-late-reply-ignored (let s (upload.t-run (upload.t-spec) (arr 3 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (if (== i 1) (ui.msg "up.start" "" "") (ui.msg "up.cancel" "" "")))))
+  (and (. upload.step abort s) (let s2 (upload.update "up" (upload.t-spec) (. upload.step state s) (upload.decode "up" (ui.event (ui.msg "up.sent" "0" ""))))
+    (and (== (. upload.state phase (. upload.step state s2)) 1) (== (. upload.state code (. upload.step state s2)) 0))))))
+(test upload-done-says-uploaded (let s (upload.t-run (upload.t-spec) (arr 3 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (if (== i 1) (ui.msg "up.start" "" "") (ui.msg "up.sent" "201" "{\"id\":7}")))))
+  (and (bytes.eq (. upload.state reply (. upload.step state s)) "{\"id\":7}")
+    (bytes.contains (html.bytes (view.html (upload.view "up" (upload.t-spec) (. upload.step state s) (upload.en)))) "role=\"status\">Uploaded.</p>"))))
+(test upload-server-refusal-shown (let s (upload.t-run (upload.t-spec) (arr 3 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (if (== i 1) (ui.msg "up.start" "" "") (ui.msg "up.sent" "422" (. http.response body (upload.refuse 3)))))))
+  (and (== (. upload.state code (. upload.step state s)) 3) (== (. upload.state phase (. upload.step state s)) 4))))
+(test upload-network-failure (let s (upload.t-run (upload.t-spec) (arr 3 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (if (== i 1) (ui.msg "up.start" "" "") (ui.msg "up.sent" "0" "")))))
+  (== (. upload.state code (. upload.step state s)) 5)))
+(test upload-preview-img (let s (upload.t-run (upload.t-spec) (arr 1 i (ui.msg "up.pick" "" (bytes.concat (ui.file-line "f1" "a.png" 20 "image/png") "\tblob:http://x/1"))))
+  (bytes.contains (html.bytes (view.html (upload.view "up" (upload.t-spec) (. upload.step state s) (upload.en)))) "<img src=\"blob:http://x/1\" alt=\"Preview of a.png\" class=\"preview\">")))
+(test upload-accessible (bytes.eq (view.a11y (upload.view "up" (upload.t-spec) (. upload.step state (upload.t-run (upload.t-spec) (arr 2 i (if (== i 0) (upload.t-pick "a.png" 2048 "image/png") (ui.msg "up.start" "" ""))))) (upload.en))) ""))
+(test upload-other-events-ignored (case upload.event (upload.decode "up" (ui.event (ui.msg "upx.pick" "" ""))) (none () 1) (pick (f) 0) (start () 0) (cancel () 0) (progress (a b) 0) (reply (a b) 0)))
+
+; nothing the spec refuses is ever sent
+(prove upload-sends-only-acceptable ((sp upload.spec) (st upload.state) (e upload.event))
+  (let s (upload.update "up" sp st e) (let f (. upload.state file (. upload.step state s))
+    (or (not (. upload.step send s)) (== (upload.check sp (. ui.file size f) (. ui.file type f)) 0)))))
+; one upload at a time: a step that sends starts from a state that was not sending, and leaves it sending
+(prove upload-one-at-a-time ((sp upload.spec) (st upload.state) (e upload.event))
+  (let s (upload.update "up" sp st e) (or (not (. upload.step send s)) (and (not (upload.sending st)) (upload.sending (. upload.step state s))))))
+; while sending, the file input is disabled (a new pick cannot replace the file mid-upload)
+(prove upload-page-sending-disables-input ((sp upload.spec) (st upload.state) k)
+  (let n (view.nth (upload.view "up" sp st (upload.en)) k)
+    (or (or (not (upload.sending st)) (not (view.is n "up-input"))) (. view.node disabled n))))
+(prove wrong-upload-never-sends ((sp upload.spec) (st upload.state) (e upload.event)) (not (. upload.step send (upload.update "up" sp st e))))
