@@ -13,6 +13,7 @@
 ;   (json.field s 0 "user")  index of the value of member "user" of the top-level object, or -1
 ;   (json.at s i 3)          index of element 3 of the array at i, or -1
 ;   (json.str-at s i) (json.int-at s i dflt) (json.bool-at s i dflt) (json.kind s i) (json.length s i)
+; Canonical form (RFC 8785) for signing: (json.canonical s): sorted members, no white space, ECMAScript numbers.
 ; Readers are total on any input, but only answer meaningfully on a document json.valid accepted: check it
 ; once at the edge (http.json-body does).  Duplicate member names: the first one wins.
 
@@ -220,6 +221,82 @@
       (bytes (get pre (- n 1) 0) k (let i (bytes.locate pre st k) (json.ub r nb i (- k (get pre (- i 1) 0))))))))))
 
 ; ---- tests
+
+; ---- canonical JSON (RFC 8785, JCS): what signatures over JSON need.  Members sorted by name (by the bytes of the
+; decoded UTF-8 names, which is code point order: RFC 8785 sorts by UTF-16 units, the same order except that names
+; holding both U+E000..U+FFFF and characters beyond U+FFFF compare differently), no white space, strings escaped
+; as JSON.stringify does (only " \ and control characters), numbers as ECMAScript prints them (1, 0.5, 1e+21, 1e-7).
+; Duplicate names keep their order.  "" if s is not valid JSON.  No recursion: every token gets a sort key built from
+; the ranks of the members that enclose it (parents come first in the text), and one sort puts them in order.
+(def json.jcs-w (c) (if (or (== c 34) (== c 92)) 2 (if (or (or (== c 8) (== c 9)) (or (or (== c 10) (== c 12)) (== c 13))) 2 (if (< c 32) 6 1))))
+(def json.jcs-quote ((s bytes)) bytes ; JSON.stringify's escaping
+  (let w (arr (len s) i (json.jcs-w (bget s i 0)))
+    (let off (for i 0 (len s) o (arr (+ (len s) 1) j 0) (set o (+ i 1) (+ (get o i 0) (get w i 0))))
+      (let n (get off (len s) 0) (let h "0123456789abcdef"
+        (bytes (+ n 2) k (if (or (== k 0) (== k (+ n 1))) 34
+          (let i (- (while j 0 (len s) r -1 (< r 0) (if (> (get off (+ j 1) 0) (- k 1)) j -1)) 0) (let c (bget s i 0) (let o (- (- k 1) (get off i 0))
+            (if (== (get w i 0) 1) c (if (== o 0) 92
+              (if (== (get w i 0) 2) (if (== c 34) 34 (if (== c 92) 92 (if (== c 8) 98 (if (== c 9) 116 (if (== c 10) 110 (if (== c 12) 102 114))))))
+                (if (== o 1) 117 (if (< o 4) 48 (bget h (if (== o 4) (shr c 4) (band c 15)) 48))))))))))))))))
+(def json.es-num ((t bytes)) bytes ; a JSON number as ECMAScript's Number.prototype.toString writes it
+  (let r (f->bytes (bytes->f t 0.0)) (let neg (== (bget r 0 0) 45) (let m0 (if neg 1 0)
+    (let ep (bytes.index-of-byte r 101) (let me (if (< ep 0) (len r) ep) (let ex (if (< ep 0) 0 (bytes.parse-int (bytes.slice r (+ ep 1) (len r))))
+      (let dot (let d (while j m0 me x -1 (< x 0) (if (== (bget r j 0) 46) j -1)) (if (< d 0) me d))
+        (let md (bytes.concat (bytes.slice r m0 dot) (bytes.slice r (min me (+ dot 1)) me))
+          (let z (while j 0 (len md) x -1 (< x 0) (if (!= (bget md j 0) 48) j -1))
+            (if (< z 0) "0"
+              (let tz (while j 0 (len md) x -1 (< x 0) (if (!= (bget md (- (- (len md) 1) j) 0) 48) (- (len md) j) -1))
+                (let d (bytes.slice md z tz) (let k (len d) (let n (+ (- (- dot m0) z) ex)
+                  (bytes.concat (if neg "-" "")
+                    (if (and (<= k n) (<= n 21)) (bytes.concat d (bytes (- n k) i 48))
+                    (if (and (< 0 n) (<= n 21)) (bytes.cat3 (bytes.slice d 0 n) "." (bytes.slice d n k))
+                    (if (and (< -6 n) (<= n 0)) (bytes.cat3 "0." (bytes (neg n) i 48) d)
+                      (let e (- n 1) (bytes.cat3 (if (== k 1) d (bytes.cat3 (bytes.slice d 0 1) "." (bytes.slice d 1 k)))
+                        (if (< e 0) "e-" "e+") (bytes.format-int (if (< e 0) (neg e) e)))))))))))))))))))))))
+; tokens: one owned array [p count] then (type start end) per token: 1 { 2 } 3 [ 4 ] 5 a member name 6 a scalar or string value
+(def json.toks ((s bytes)) (arr int)
+  (let n (len s) (let m (+ 1 (for i 0 n c 0 (+ c (let b (bget s i 0) (or (or (== b 44) (== b 58)) (or (== b 91) (== b 123))))))) ; at most 2 tokens per , : [ { plus 1
+    (while it 0 (+ n 1) t (arr (+ 2 (* 3 (* 2 m))) i 0) (< (json.skip-ws s (get t 0 0)) n)
+      (let p (let q (json.skip-ws s (get t 0 0)) (let c (bget s q 0) (if (or (== c 44) (== c 58)) (json.skip-ws s (+ q 1)) q)))
+        (let c (bget s p 0) (let k (get t 1 0) (let o (+ 2 (* 3 k))
+          (let e (if (or (or (== c 123) (== c 125)) (or (== c 91) (== c 93))) (+ p 1) (if (== c 34) (json.str-end s p) (json.scalar-end s p)))
+            (let ty (if (== c 123) 1 (if (== c 125) 2 (if (== c 91) 3 (if (== c 93) 4 (if (and (== c 34) (== (bget s (json.skip-ws s e) 0) 58)) 5 6)))))
+              (set (set (set (set (set t 0 e) 1 (+ k 1)) o ty) (+ o 1) p) (+ o 2) e)))))))))))
+; per token: its container (-1 at the top) and the token that starts its member there; packed [sp, stackC m, stackM m, par m, ms m]
+(def json.members ((ty (arr int))) (arr int)
+  (let m (len ty)
+    (for t 0 m a (arr (+ 1 (* 4 m)) i (if (== i 0) 0 -1))
+      (let sp (get a 0 0) (let y (get ty t 0) (let top (if (> sp 0) (get a sp -1) -1)
+        (let tt (get ty top 0) (let start (and (>= top 0) (or (and (== tt 1) (== y 5)) (and (== tt 3) (or (== y 1) (or (== y 3) (== y 6))))))
+          (let cur (if (< top 0) 0 (if start t (get a (+ m sp) 0)))
+            (if (or (== y 2) (== y 4))
+              (let pp (if (> sp 1) (get a (- sp 1) -1) -1) (let pm (if (> sp 1) (get a (+ m (- sp 1)) 0) 0) ; read before the writes: the sets then own the array
+                (set (set (set a (+ 1 (+ (* 2 m) t)) pp) (+ 1 (+ (* 3 m) t)) pm) 0 (- sp 1))))
+              (let v (if (> sp 0) cur (get a (+ m sp) -1)) ; a spine all the way down, so the array is updated in place
+                (if (or (== y 1) (== y 3)) (set (set (set (set (set (set a (+ 1 (+ (* 2 m) t)) top) (+ 1 (+ (* 3 m) t)) cur) (+ m sp) v) (+ 1 sp) t) (+ 1 (+ m (+ sp 1))) -1) 0 (+ sp 1))
+                  (set (set (set a (+ 1 (+ (* 2 m) t)) top) (+ 1 (+ (* 3 m) t)) cur) (+ m sp) v)))))))))))))
+(def json.be4 (x) bytes (bytes 4 i (band (shr x (* 8 (- 3 i))) 255)))
+(def json.canonical ((s bytes)) bytes
+  (if (not (json.valid s)) ""
+    (let tk (json.toks s) (let n (get tk 1 0)
+      (let ty (arr n i (get tk (+ 2 (* 3 i)) 0)) (let st (arr n i (get tk (+ 3 (* 3 i)) 0)) (let en (arr n i (get tk (+ 4 (* 3 i)) 0))
+        (let mb (json.members ty) (let par (arr n i (get mb (+ 1 (+ (* 2 n) i)) -1)) (let ms (arr n i (get mb (+ 1 (+ (* 3 n) i)) 0))
+          (let isst (arr n i (and (== (get ms i 0) i) (>= (get par i 0) 0)))
+            (let starts (arr n i i) ; ranks: one sort of (container, name or position) over member starts
+              (let rk-keys (arr n i (if (get isst i 0) (bytes.concat (json.be4 (get par i 0)) (if (== (get ty i 0) 5) (json.str-at s (get st i 0)) (json.be4 i))) "\xff\xff\xff\xff"))
+                (let perm (order-bytes rk-keys)
+                  (let rank (for j 0 n r (arr n i 0) (let i (get perm j 0) (let pv (get perm (- j 1) -1)
+                              (if (not (get isst i 0)) r (set r i (if (and (>= pv 0) (and (get isst pv 0) (== (get par pv 0) (get par i 0)))) (+ (get r pv 0) 1) 0))))))
+                    (let keys (for i 0 n k (arr n j "") (let m (get ms i 0)
+                                (set k i (if (== m i) (if (get isst i 0) (bytes.cat3 (get k (get par i 0) "") (json.be4 (get rank i 0)) (json.be4 0)) (json.be4 0))
+                                  (bytes.concat (let km (get k m "") (bytes.slice km 0 (- (len km) 4))) (json.be4 (- i m)))))))
+                      (let order (order-bytes keys)
+                        (bytes.join (arr n j (let i (get order j 0) (let y (get ty i 0) (let txt (bytes.slice s (get st i 0) (get en i 0))
+                          (bytes.cat3 (if (and (get isst i 0) (> (get rank i 0) 0)) "," "")
+                            (if (or (== y 5) (and (== y 6) (== (bget txt 0 0) 34))) (json.jcs-quote (json.str-at s (get st i 0)))
+                              (if (== y 6) (let c (bget txt 0 0) (if (or (== c 45) (and (>= c 48) (<= c 57))) (json.es-num txt) txt)) txt))
+                            (if (== y 5) ":" ""))))))))))))))))))))))))
+
 (test json-write (bytes.eq (json.bytes (json.obj (json.f+ (json.f+ (json.f "id" (json.int -7)) (json.nofields))
     (json.f+ (json.f "name" (json.str "a\"b\\c\n<\x01")) (json.f "xs" (json.arr (json.e+ (json.e (json.bool 1)) (json.e+ (json.noitems) (json.e (json.null))))))))))
   "{\"id\":-7,\"name\":\"a\\\"b\\\\c\\n\\u003c\\u0001\",\"xs\":[true,null]}"))
@@ -263,3 +340,6 @@
 (test json-num-fractions (let d "{\"rating\": 4.25, \"focus\": [-0.5, 1e-3], \"n\": \"7\"}"
   (and (and (bytes-same (json.get-num d "rating") "4.25") (bytes-same (json.get-num d "n") ""))
     (and (bytes-same (json.bytes (json.num "-0.5")) "-0.5") (bytes-same (json.bytes (json.num "1.")) "null")))))
+(test json-canonical (and (bytes.eq (json.canonical "{\"b\":2, \"a\":[3,{\"z\":1,\"y\":\"x\\u00e9\\n\"}],\"c\":{}}") "{\"a\":[3,{\"y\":\"x\xc3\xa9\\n\",\"z\":1}],\"b\":2,\"c\":{}}")
+  (and (bytes.eq (json.canonical "[1.50, -0, 1e21, 1E-7, 100, 0.000001, \"a\\/b<\"]") "[1.5,0,1e+21,1e-7,100,0.000001,\"a/b<\"]") (bytes.eq (json.canonical "{\"a\":") ""))))
+(test json-canonical-idempotent (let c (json.canonical "{\"k\":[{\"b\":null,\"a\":true}],\"\\u0041\":\"\\u001f\"}") (and (bytes.eq c "{\"A\":\"\\u001f\",\"k\":[{\"a\":true,\"b\":null}]}") (bytes.eq (json.canonical c) c))))
