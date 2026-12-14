@@ -334,7 +334,7 @@ static int cli_proxy(Endp *e, CliPx *x) { /* 1 use x, 0 direct, -1 a proxy setti
         snprintf(x->auth + o, sizeof x->auth - o, "\r\n"); hl -= at + 1 - u; u = at + 1; }
     const char *co = memchr(u, ':', hl); size_t nl = co ? (size_t)(co - u) : hl; if (!nl || nl >= sizeof x->host) return -1;
     memcpy(x->host, u, nl); x->host[nl] = 0; x->port = co ? atoi(co + 1) : 1080; return x->port > 0 && x->port < 65536 ? 1 : -1; }
-typedef struct { int st, dig; u64 sz, rem; size_t ll; } CliCh;
+typedef struct { int st, dig; u64 sz, rem; size_t ll, left; } CliCh;
 static int cli_sink(CliFx *f, const u8 *p, size_t n) { if (!n) return 0; f->saved += n;
     if (f->sfd < 0) { bput(&f->r.body, p, n); return 0; }
     for (size_t o = 0; o < n;) { ssize_t w = write(f->sfd, p + o, n - o); if (w < 0 && errno == EINTR) continue; if (w <= 0) return -1; o += w; } return 0; }
@@ -347,55 +347,83 @@ static int cli_chunks(CliFx *f, CliCh *c, const u8 *p, size_t n) { /* -1 bad, -2
             else if (c->dig >= 0 && h >= 0) { if (c->sz >> 56) return -1; c->sz = c->sz * 16 + h; c->dig++; }
             else if (!c->dig) return -1; else c->dig = c->dig > 0 ? -c->dig : c->dig; } /* past the digits: extensions, CR */
         else if (c->st == 2) { if (x == '\n') c->st = 0; else if (x != '\r') return -1; }
-        else { if (x == '\n') { if (!c->ll) return 1; c->ll = 0; } else if (x != '\r') c->ll++; } }
+        else { if (x == '\n') { if (!c->ll) { c->left = n - i; return 1; } c->ll = 0; } else if (x != '\r') c->ll++; } }
     return 0; }
-static int cli_http(CliFx *f, Endp *e, Buf *req) { /* 0 response, 1 connect/resolve, 2 timeout, 3 protocol, 4 save failed */
-    CliPx px; int up = cli_proxy(e, &px); if (up < 0) { f->why = "proxy"; return 1; }
-    int fd = cli_connect(up ? px.host : e->host, up ? px.port : e->port, now() + f->tmo / 1e3, &f->why); if (fd < 0) return 1;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); struct timeval tv = { f->tmo / 1000, (f->tmo % 1000) * 1000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if (up && e->tls) { /* the tunnel: CONNECT, then everything below runs inside it */
-        char c[1024]; int cn = snprintf(c, sizeof c, "CONNECT %s:%d HTTP/1.1\r\nhost: %s:%d\r\n%s\r\n", e->host, e->port, e->host, e->port, px.auth);
+/* connections kept between requests and steps: a response that was HTTP/1.1, not "connection: close" and read exactly
+ * to its end leaves its socket (and TLS session) here, keyed by scheme, host, port and proxy, for the next request to
+ * the same place; one that the server closed meanwhile is noticed before use (readable while idle) or, if it dies before
+ * any byte of the answer, the request is sent again on a new connection, as curl does */
+typedef struct { char key[600]; int fd; Tls *t; double at; } CliKeep;
+static CliKeep cli_pool[32]; static int cli_npool; static pthread_mutex_t cli_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static int cli_pool_take(const char *key, Tls **t) { int fd = -1; pthread_mutex_lock(&cli_pool_mu);
+    for (int i = cli_npool - 1; i >= 0 && fd < 0; i--) { CliKeep *c = &cli_pool[i]; if (strcmp(c->key, key)) continue;
+        int dead = now() - c->at > 55; u8 b[4096]; /* readable while idle: closed, or TLS records that came after the answer (session tickets) */
+        for (ssize_t n; !dead && (n = recv(c->fd, b, sizeof b, MSG_DONTWAIT)) != 0;) { if (n < 0) { dead = errno != EAGAIN && errno != EWOULDBLOCK; break; }
+            if (!c->t || tls_feed(c->t, b, n) || c->t->app.n || c->t->st != 3 || c->t->out.n) dead = 1; }
+        if (dead) { tls_free(c->t); close(c->fd); } else { fd = c->fd; *t = c->t; }
+        cli_pool[i] = cli_pool[--cli_npool]; }
+    pthread_mutex_unlock(&cli_pool_mu); return fd; }
+static void cli_pool_put(const char *key, int fd, Tls *t) { pthread_mutex_lock(&cli_pool_mu);
+    if (cli_npool == 32) { tls_free(cli_pool[0].t); close(cli_pool[0].fd); cli_pool[0] = cli_pool[--cli_npool]; }
+    CliKeep *c = &cli_pool[cli_npool++]; snprintf(c->key, sizeof c->key, "%s", key); c->fd = fd; c->t = t; c->at = now(); pthread_mutex_unlock(&cli_pool_mu); }
+static int cli_http1(CliFx *f, Endp *e, Buf *req, CliPx *px, int up, const char *key, int reuse) { /* 0 response, 1 connect/resolve, 2 timeout, 3 protocol, 4 save failed, -9 send again */
+    Tls *t = 0; int fd = reuse ? cli_pool_take(key, &t) : -1, pooled = fd >= 0;
+    if (!pooled) { fd = cli_connect(up ? px->host : e->host, up ? px->port : e->port, now() + f->tmo / 1e3, &f->why); if (fd < 0) return 1;
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }
+    struct timeval tv = { f->tmo / 1000, (f->tmo % 1000) * 1000 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (!pooled && up && e->tls) { /* the tunnel: CONNECT, then everything below runs inside it */
+        char c[1024]; int cn = snprintf(c, sizeof c, "CONNECT %s:%d HTTP/1.1\r\nhost: %s:%d\r\n%s\r\n", e->host, e->port, e->host, e->port, px->auth);
         if (send(fd, c, cn, MSG_NOSIGNAL) != cn) { close(fd); f->why = "proxy"; return 1; }
         size_t got = 0; for (;;) { ssize_t g = got < sizeof c - 1 ? recv(fd, c + got, 1, 0) : -1; if (g <= 0) { close(fd); f->why = g < 0 && errno == EAGAIN ? "timeout" : "proxy"; return 1; } got++; c[got] = 0; if (got >= 4 && !memcmp(c + got - 4, "\r\n\r\n", 4)) break; }
         if (got < 12 || memcmp(c, "HTTP/1.", 7) || c[9] != '2') { int st = got >= 12 ? atoi(c + 9) : 0; snprintf(f->werr, sizeof f->werr, "proxy %d", st); f->why = f->werr; close(fd); return 1; } }
-    else if (up) { /* plain http through the proxy: the request line names the whole URL */
-        char pre[300]; int pn = snprintf(pre, sizeof pre, e->port == 80 ? "http://%s" : "http://%s:%d", e->host, e->port); char *sp = memchr(req->p, ' ', req->n);
-        if (sp) { size_t at = sp + 1 - req->p; Buf r2 = { 0 }; bput(&r2, req->p, at); bput(&r2, pre, pn); bput(&r2, req->p + at, req->n - at); if (px.auth[0]) { char *eol = memmem(r2.p, r2.n, "\r\n", 2); size_t k = eol + 2 - r2.p; Buf r3 = { 0 }; bput(&r3, r2.p, k); bput(&r3, px.auth, strlen(px.auth)); bput(&r3, r2.p + k, r2.n - k); free(r2.p); r2 = r3; } free(req->p); *req = r2; } }
-    Tls *t = e->tls ? tls_new(e->host) : 0; int sent = 0, tr = 0, head = !strcmp(f->method, "HEAD"), mode = -1; /* mode: 0 none, 1 length, 2 chunked, 3 to EOF */
+    if (!pooled && e->tls) t = tls_new(e->host);
+    int sent = 0, tr = 0, head = !strcmp(f->method, "HEAD"), mode = -1, keep = 0, extra = 0; /* mode: 0 none, 1 length, 2 chunked, 3 to EOF */
     u64 want = 0; CliCh ch = { 0 }; Buf *raw = &f->raw; raw->n = 0; static __thread u8 b[65536];
     if (!t) { for (size_t o = 0; o < req->n;) { ssize_t w = send(fd, req->p + o, req->n - o, MSG_NOSIGNAL); if (w <= 0) { tr = o ? 3 : 1; break; } o += w; sent = 1; } }
     for (int queued = 0; !tr;) {
         if (t) { if (t->st == 3 && !queued) { tls_send(t, req->p, req->n); queued = 1; }
             for (size_t o = 0; o < t->out.n;) { ssize_t w = send(fd, t->out.p + o, t->out.n - o, MSG_NOSIGNAL); if (w <= 0) { tr = queued ? 3 : 1; break; } o += w; if (queued) sent = 1; }
             t->out.n = 0; if (tr) break; }
+#ifdef TCP_QUICKACK
+        { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one); } /* a server writing head and body apart (Nagle) would wait out our delayed ACK, 40 ms a request on a kept connection */
+#endif
         ssize_t n = recv(fd, b, sizeof b, 0);
         if (n < 0) { int ag = errno == EAGAIN || errno == EWOULDBLOCK; tr = ag ? (sent ? 2 : 1) : (sent ? 3 : 1); if (t && t->st != 3 && !sent) f->why = ag ? "timeout" : "tls: reset during the handshake"; break; }
         const u8 *p = b; size_t pn = n; int eof = n == 0;
         if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; snprintf(f->werr, sizeof f->werr, "tls: %s", t->err ? t->err : "failed"); f->why = f->werr; break; } eof |= t->st == 4; p = (const u8 *)t->app.p; pn = t->app.n; }
         if (!sent && eof) { tr = 1; if (t) f->why = "tls: closed during the handshake"; break; }
-        if (mode < 0) { bput(raw, p, pn); if (t) t->app.n = 0; p = 0; pn = 0;
+        if (mode < 0) { if (eof && pooled && !raw->n && !pn) { tr = 3; break; } bput(raw, p, pn); if (t) t->app.n = 0; p = 0; pn = 0;
             for (;;) { char *end = raw->n >= 4 ? memmem(raw->p, raw->n, "\r\n\r\n", 4) : 0; if (!end) { if (eof || raw->n > 65536) tr = 3; break; }
                 const char *s = raw->p; if (raw->n < 12 || memcmp(s, "HTTP/1.", 7) || s[8] != ' ' || !isdigit((u8)s[9]) || !isdigit((u8)s[10]) || !isdigit((u8)s[11])) { tr = 3; break; }
                 int st = (s[9] - '0') * 100 + (s[10] - '0') * 10 + s[11] - '0'; size_t hn = end + 4 - s;
                 if (st < 200 && st != 101) { memmove(raw->p, raw->p + hn, raw->n - hn); raw->n -= hn; continue; }
                 f->r.status = st; const char *l1 = memchr(s, '\n', end - s + 2); f->r.hdr = l1 + 1; f->r.hl = end + 2 > f->r.hdr ? (size_t)(end + 2 - f->r.hdr) : 0;
                 const char *v; size_t vn; p = (const u8 *)end + 4; pn = raw->n - hn; /* the body's first bytes stay in raw, after the head */
-                if (head || st == 204 || st == 304) mode = 0;
+                keep = s[7] == '1' && st != 101 && !(hdr_get(f->r.hdr, f->r.hl, "connection", &v, &vn) && vn >= 5 && !strncasecmp(v, "close", 5));
+                if (head || st == 204 || st == 304) { mode = 0; extra = pn != 0; }
                 else if (hdr_get(f->r.hdr, f->r.hl, "transfer-encoding", &v, &vn) && vn >= 7 && !strncasecmp(v + vn - 7, "chunked", 7)) mode = 2;
                 else if (hdr_get(f->r.hdr, f->r.hl, "content-length", &v, &vn)) { mode = 1; for (size_t i = 0; i < vn; i++) { if (!isdigit((u8)v[i]) || want >> 58) { tr = 3; break; } want = want * 10 + v[i] - '0'; } }
                 else mode = 3;
                 break; }
             if (tr || mode < 0) continue; if (!mode) break; }
         int k = 0;
-        if (mode == 2) { k = cli_chunks(f, &ch, p, pn); if (!k && eof) k = -1; }
-        else if (mode == 1) { size_t m = pn < want ? pn : (size_t)want; if (cli_sink(f, p, m)) k = -2; else if (!(want -= m)) k = 1; else if (eof) k = -1; }
+        if (mode == 2) { k = cli_chunks(f, &ch, p, pn); if (!k && eof) k = -1; if (k == 1) extra = ch.left != 0; }
+        else if (mode == 1) { size_t m = pn < want ? pn : (size_t)want; if (cli_sink(f, p, m)) k = -2; else if (!(want -= m)) { k = 1; extra = pn != m; } else if (eof) k = -1; }
         else { if (cli_sink(f, p, pn)) k = -2; else if (eof) k = 1; }
         if (t) t->app.n = 0;
-        if (k == -1) tr = 3; else if (k == -2) tr = 4; else if (k) break; }
-    tls_free(t); close(fd); return tr;
+        if (k == -1) tr = 3; else if (k == -2) tr = 4; else if (k) { if (eof) keep = 0; break; } }
+    if (!tr && keep && mode >= 0 && mode < 3 && !extra && !(t && t->st != 3)) cli_pool_put(key, fd, t); else { tls_free(t); close(fd); }
+    return tr && pooled && mode < 0 && !raw->n && tr != 2 ? -9 : tr;
 }
-
+static int cli_http(CliFx *f, Endp *e, Buf *req) {
+    CliPx px; int up = cli_proxy(e, &px); if (up < 0) { f->why = "proxy"; return 1; }
+    if (up && !e->tls) { /* plain http through the proxy: the request line names the whole URL */
+        char pre[300]; int pn = snprintf(pre, sizeof pre, e->port == 80 ? "http://%s" : "http://%s:%d", e->host, e->port); char *sp = memchr(req->p, ' ', req->n);
+        if (sp) { size_t at = sp + 1 - req->p; Buf r2 = { 0 }; bput(&r2, req->p, at); bput(&r2, pre, pn); bput(&r2, req->p + at, req->n - at); if (px.auth[0]) { char *eol = memmem(r2.p, r2.n, "\r\n", 2); size_t k = eol + 2 - r2.p; Buf r3 = { 0 }; bput(&r3, r2.p, k); bput(&r3, px.auth, strlen(px.auth)); bput(&r3, r2.p + k, r2.n - k); free(r2.p); r2 = r3; } free(req->p); *req = r2; } }
+    char key[600]; snprintf(key, sizeof key, "%d %s %d %s %d", e->tls, e->host, e->port, up ? px.host : "", up ? px.port : 0);
+    int tr = cli_http1(f, e, req, &px, up, key, !getenv("PURE_FETCH_FRESH"));
+    if (tr == -9) { f->why = 0; f->r.status = 0; tr = cli_http1(f, e, req, &px, up, key, 0); }
+    return tr; }
 static void *cli_fetch1(void *u) { CliFx *f = u; Endp e = { 0 }; const char *s = f->url, *h;
     if (!strncmp(s, "https://", 8)) { e.tls = 1; e.port = 443; h = s + 8; } else if (!strncmp(s, "http://", 7)) { e.port = 80; h = s + 7; } else { f->why = "bad url"; return 0; }
     size_t hl = strcspn(h, "/?#"); const char *co = memchr(h, ':', hl); size_t nl = co ? (size_t)(co - h) : hl;
