@@ -11,6 +11,8 @@
 ;          TAG      a fetch's reply (arg = the HTTP status, 0 if the network failed; value = the body), a timer
 ;          "url"    the back and forward buttons (value = path and query)
 ;          "net"    the browser's network status, arg 1 online or 0 offline: once after init, then on each change
+;          "env"    once after init: arg the browser's time zone ("Europe/Paris", "" if unknown), value its languages
+;                   in order of preference, comma-separated ("fr-CH,fr,en"): i18n.negotiate reads it as Accept-Language
 ;          KIND     an element with data-scroll=KIND scrolled or resized (once per frame): value = "top height" in CSS px
 ;          KIND     files chosen in an <input type=file> with data-ev, or dropped on an element with data-drop=KIND:
 ;                   value = one line per file, "id TAB name TAB size TAB type TAB preview" (ui.files).  The files stay

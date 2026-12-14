@@ -1,0 +1,61 @@
+; load: lib/bytes.pure lib/time.pure lib/tzdata.pure lib/tz.pure
+; One time zone as a value (docs/time.md, "One zone as a value"): the zone's record cut out of the pinned database
+; (lib/tzdata.pure), so a program that needs one zone carries its bytes and not all 446.  For front ends: the whole
+; database is 63 KB gzipped in a Wasm module, one zone a few hundred bytes to 2 KB.  The server cuts it (zone.of NAME,
+; zone.hex-of NAME to send it as text), the page reads it back (zone.read) and converts and formats with the same
+; rules as lib/tz.pure, which the tests check instant by instant.  Only zone.of and zone.hex-of read the database;
+; everything else is a function of the record bytes, so a module that never calls those two leaves the database out.
+; Records from elsewhere are total: a short or garbled one reads zeros (UTC-like offsets), never traps.
+; Layout: lib/tz.pure's zone record (tools/tzgen.py), all offsets relative to its first byte.
+(def zone.b ((r bytes) o) (bget r o 0))
+(def zone.u16 ((r bytes) o) (bor (shl (zone.b r o) 8) (zone.b r (+ o 1))))
+(def zone.u32 ((r bytes) o) (bor (shl (zone.u16 r o) 16) (zone.u16 r (+ o 2))))
+(def zone.i32 ((r bytes) o) (let v (zone.u32 r o) (if (>= v 2147483648) (- v 4294967296) v)))
+(def zone.i64 ((r bytes) o) (bor (shl (zone.u32 r o) 32) (zone.u32 r (+ o 4))))
+(def zone.size-at ((b bytes) z) ; the length of the record at z in a database blob: through its last type index
+  (+ (bor (shl (bget b (+ z 4) 0) 8) (bget b (+ z 5) 0)) (* 9 (bor (shl (bget b (+ z 1) 0) 8) (bget b (+ z 2) 0)))))
+(def zone.of ((name bytes)) bytes ; the record of the zone named name (IANA names and links), UTC's if unknown
+  (let z (tz.zone name) (let b (tzdata.blob) (bytes.slice b z (+ z (zone.size-at b z))))))
+(def zone.hex-of ((name bytes)) bytes (bytes.hex (zone.of name))) ; for a response body or a page's flags
+(def zone.read ((hex bytes)) bytes (let r (bytes.unhex hex) (if (zone.ok r) r (zone.utc)))) ; text from the server
+(def zone.ok ((r bytes)) (and (> (len r) 0) (== (len r) (+ (zone.u16 r 4) (* 9 (zone.u16 r 1)))))) ; its lengths agree
+(def zone.utc () bytes "\x01\x00\x00\x00\x00\x11\x00\x00\x00\x00\x00\x0e\x03\x03UTC") ; zone.of "UTC", for pages before a zone arrives
+; ---- the rules (lib/tz.pure's, over the record)
+(def zone.types ((r bytes)) (if (== (zone.b r 3) 1) 22 6))
+(def zone.off ((r bytes) k) (zone.i32 r (+ (zone.types r) (* 7 k))))
+(def zone.rule-day ((r bytes) y o) ; the day of the rule at o (month, week 1-5 with 5 = last, weekday) in year y
+  (let mo (zone.b r o) (let first (time.days-from-civil y mo 1)
+    (let d (+ (+ first (time.fmod (- (zone.b r (+ o 2)) (time.weekday first)) 7)) (* 7 (- (zone.b r (+ o 1)) 1)))
+      (if (>= (- d first) (time.month-days y mo)) (- d 7) d)))))
+(def zone.rule-type ((r bytes) s) ; the type the zone's POSIX rule gives at unix second s
+  (let std (zone.b r 6) (let dst (zone.b r 7) (let so (zone.off r std) (let do (zone.off r dst)
+    (let y (. time.date y (time.civil (time.fdiv (+ s so) 86400)))
+      (let a (- (+ (* (zone.rule-day r y 8) 86400) (zone.i32 r 11)) so)
+        (let b (- (+ (* (zone.rule-day r y 15) 86400) (zone.i32 r 18)) do)
+          (if (if (< a b) (and (<= a s) (< s b)) (or (< s b) (>= s a))) dst std)))))))))
+(def zone.type ((r bytes) s) ; the local time type in force at unix second s
+  (let n (zone.u16 r 1) (let tr (zone.u16 r 4)
+    (let k (for t 0 17 p 0 (let b (shl 1 (- 16 t)) (if (and (<= (+ p b) n) (<= (zone.i64 r (+ tr (* 8 (- (+ p b) 1)))) s)) (+ p b) p)))
+      (if (== k 0) 0 (if (and (== k n) (== (zone.b r 3) 1)) (zone.rule-type r s) (zone.b r (+ (+ tr (* 8 n)) (- k 1)))))))))
+(def zone.period-at ((r bytes) t) tz.period ; offset, DST flag and abbreviation at instant t (ms)
+  (let e (+ (zone.types r) (* 7 (zone.type r (time.fdiv t 1000))))
+    (new tz.period (zone.i32 r e) (zone.b r (+ e 4)) (bytes (zone.b r (+ e 6)) i (zone.b r (+ (zone.b r (+ e 5)) i))))))
+(def zone.offset ((r bytes) t) (zone.off r (zone.type r (time.fdiv t 1000)))) ; seconds east of UTC at instant t
+(def zone.local ((r bytes) t) (+ t (* 1000 (zone.offset r t)))) ; the wall clock at instant t
+(def zone.format ((f bytes) (r bytes) t (nm time.names)) bytes ; strftime on the zone's wall clock (tz.format)
+  (let p (zone.period-at r t) (time.format f (+ t (* 1000 (. tz.period off p))) (. tz.period off p) (. tz.period abbr p) nm)))
+(def zone.iso ((r bytes) t) bytes (time.iso-at t (zone.offset r t)))
+
+; ---- tests: the record gives what the database gives, across transitions, the rule's years and odd zones
+(def zone-agrees ((name bytes)) ; 400 instants from 1900 to 2100, each against lib/tz.pure
+  (let r (zone.of name) (let z (tz.zone name)
+    (== 400 (for i 0 400 ok 0 (let t (* 1000 (+ -2208988800 (* i 15778463)))
+      (+ ok (and (== (zone.offset r t) (tz.offset z t)) (bytes.eq (. tz.period abbr (zone.period-at r t)) (tz.abbr z t))))))))))
+(test zone-new-york (zone-agrees "America/New_York"))
+(test zone-paris-london (and (zone-agrees "Europe/Paris") (zone-agrees "Europe/London")))
+(test zone-southern-and-odd (and (and (zone-agrees "Australia/Sydney") (zone-agrees "Asia/Kolkata")) (and (zone-agrees "Australia/Lord_Howe") (zone-agrees "Pacific/Chatham"))))
+(test zone-utc-literal (and (bytes.eq (zone.of "UTC") (zone.utc)) (bytes.eq (zone.of "No/Such_Zone") (zone.utc))))
+(test zone-round-trip (and (bytes.eq (zone.read (zone.hex-of "Asia/Tokyo")) (zone.of "Asia/Tokyo")) (bytes.eq (zone.read "zz") (zone.utc))))
+(test zone-garbled-is-total (let r (bytes.slice (zone.of "Europe/Paris") 0 40) (and (not (zone.ok r)) (== (zone.offset r 1765000000000) (zone.offset r 1765000000000)))))
+(test zone-small (and (< (len (zone.of "Europe/Paris")) 2200) (< (len (zone.of "Asia/Kolkata")) 200)))
+(test zone-format (bytes.eq (zone.format "%Y-%m-%d %H:%M %Z" (zone.of "America/New_York") 1765650000000 (time.en)) (tz.format "%Y-%m-%d %H:%M %Z" (tz.zone "America/New_York") 1765650000000 (time.en))))

@@ -194,6 +194,8 @@ export async function start(root, url, flags = "", now, hot = false) {
     (t.type === "file" ? t.files && t.files.length > 0 : t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
     .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.type === "file" ? null : t.value]);
   send("init", "", flags); watch(); send("net", navigator.onLine === false ? "0" : "1", "");
+  let tzName = ""; try { tzName = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+  send("env", tzName, (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ""]).join(","));
   for (const [t, v] of typed) if (root.contains(t)) {
     if (typeof v === "boolean") t.checked = v; else if (v !== null) t.value = v; // a file input keeps its files
     field({ type: "change", target: t });

@@ -1,0 +1,119 @@
+; load: lib/bytes.pure lib/json.pure lib/time.pure lib/tzdata.pure lib/tz.pure lib/zone.pure framework/http.pure framework/html.pure framework/i18n.pure framework/ui.pure framework/view.pure framework/assets.pure
+; Dates in the reader's time zone and language, in the browser (docs/frontend-wasm.md, "Dates and languages").  The
+; server renders the page in the language of Accept-Language and in UTC.  After init the shim sends "env": the
+; browser's zone and languages.  The page picks the language from them and fetches its zone, one record of the pinned
+; tz database as hex (lib/zone.pure, a few hundred bytes), and shows every time on that zone's clock with the same
+; rules the server uses; the module never holds the whole database.  "in 3 hours" / "il y a 2 jours" is
+; i18n.distance in a template per language, refreshed every minute by an `after` effect.  A language picked by hand
+; wins over the browser's.  In the browser:
+;   pure wasm FILES -o when.wasm --step wn.main;  pure serve FILES wn.serve --frame http.framer --trap http.trap --files ui=DIR
+; tests/when-browser.cjs runs it in Chromium with a Tokyo and a New York clock, in Japanese, French and English.
+(sum wn.msg (heading) (zone (z bytes)) (lang) (in (d bytes)) (ago (d bytes)))
+(def wn.tpl (loc (m wn.msg)) bytes
+  (if (== loc (i18n.fr)) (case wn.msg m (heading () "À venir") (zone (z) "Heures de %1") (lang () "Langue") (in (d) "dans %1") (ago (d) "il y a %1"))
+  (if (== loc (i18n.de)) (case wn.msg m (heading () "Demnächst") (zone (z) "Zeiten in %1") (lang () "Sprache") (in (d) "in %1") (ago (d) "vor %1"))
+  (if (== loc (i18n.es)) (case wn.msg m (heading () "Próximamente") (zone (z) "Horas en %1") (lang () "Idioma") (in (d) "en %1") (ago (d) "hace %1"))
+  (if (== loc (i18n.pt)) (case wn.msg m (heading () "Em breve") (zone (z) "Horários em %1") (lang () "Idioma") (in (d) "em %1") (ago (d) "há %1"))
+  (if (== loc (i18n.ru)) (case wn.msg m (heading () "Скоро") (zone (z) "Время: %1") (lang () "Язык") (in (d) "через %1") (ago (d) "%1 назад"))
+  (if (== loc (i18n.ja)) (case wn.msg m (heading () "予定") (zone (z) "%1の時刻") (lang () "言語") (in (d) "%1後") (ago (d) "%1前"))
+    (case wn.msg m (heading () "Coming up") (zone (z) "Times in %1") (lang () "Language") (in (d) "in %1") (ago (d) "%1 ago")))))))))
+(def wn.t (loc (m wn.msg)) bytes
+  (i18n.fill (wn.tpl loc m) (arr 1 i (case wn.msg m (heading () "") (zone (z) z) (lang () "") (in (d) d) (ago (d) d)))))
+(def wn.langs () bytes "en fr de es pt ru ja")
+(def wn.lang-name (k) bytes
+  (if (== k 0) "English" (if (== k 1) "Français" (if (== k 2) "Deutsch" (if (== k 3) "Español" (if (== k 4) "Português" (if (== k 5) "Русский" "日本語")))))))
+
+(rec wn.item (title bytes) (at int))
+(rec wn.model (items (arr wn.item)) (loc int) (picked int) (zname bytes) (zone bytes) (now int) (asked bytes))
+(def wn.boot ((flags bytes)) wn.model ; flags: {"lang":"fr","items":[{"title":..,"at":ms},..]}
+  (let at (json.field flags 0 "items")
+    (new wn.model (arr (min (max 0 (json.length flags at)) 100) i (let o (json.at flags at i)
+        (new wn.item (json.str-at flags (json.field flags o "title")) (json.int-at flags (json.field flags o "at") 0))))
+      (let c (i18n.code (json.get-str flags "lang")) (if (i18n.in-list (wn.langs) c) c (i18n.en))) 0 "UTC" (zone.utc) 0 "")))
+(sum wn.event (none) (env (zname bytes) (loc int)) (zone (name bytes) (r bytes)) (pick (loc int)) (tick))
+(def wn.decode ((e ui.ev)) wn.event ; the parsing: languages, the zone's hex
+  (if (ui.is e "env") (make wn.event env (. ui.ev arg e) (i18n.negotiate (. ui.ev value e) (wn.langs) (i18n.en)))
+    (if (ui.is e "wn.zone") (make wn.event zone (. ui.ev value e) (zone.read (. ui.ev value e)))
+      (if (ui.is e "wn.lang") (make wn.event pick (i18n.code (. ui.ev value e)))
+        (if (ui.is e "wn.tick") (make wn.event tick) (make wn.event none))))))
+(rec wn.step (model wn.model) (fetch bytes)) ; fetch: a zone name to ask the server for
+(def wn.update ((m wn.model) (e wn.event)) wn.step
+  (case wn.event e
+    (none () (new wn.step m ""))
+    (env (z loc) (let m2 (if (. wn.model picked m) m (with wn.model m (loc loc)))
+      (if (or (== (len z) 0) (bytes-same z (. wn.model zname m))) (new wn.step m2 "") (new wn.step (with wn.model m2 (asked z)) z))))
+    (zone (name r) (if (bytes-same (. wn.model asked m) "") (new wn.step m "") ; only the zone asked for
+      (new wn.step (with wn.model m (zname (. wn.model asked m)) (zone r) (asked "")) "")))
+    (pick (loc) (new wn.step (if (i18n.in-list (wn.langs) loc) (with wn.model m (loc loc) (picked 1)) m) ""))
+    (tick () (new wn.step m ""))))
+
+(def wn.when ((m wn.model) (x wn.item)) bytes ; "in 3 hours" or "2 days ago"
+  (let d (- (. wn.item at x) (. wn.model now m)) (let loc (. wn.model loc m) (let w (i18n.distance loc (if (< d 0) (- 0 d) d))
+    (wn.t loc (if (< d 0) (make wn.msg ago w) (make wn.msg in w)))))))
+(def wn.tree ((m wn.model)) (arr view.node)
+  (let loc (. wn.model loc m) (let xs (. wn.model items m) (let codes (wn.langs)
+    (view.cat4
+      (view.leaf (view.text (view.attr (view.n "h1") "lang" (i18n.tag loc)) (wn.t loc (make wn.msg heading))))
+      (view.cat
+        (view.leaf (view.text (view.id (view.n "p") "wn-zone") (wn.t loc (make wn.msg zone (. wn.model zname m)))))
+        (view.el (view.text (view.attr (view.n "label") "for" "wn-lang") (wn.t loc (make wn.msg lang)))
+          (view.el (view.on (view.id (view.n "select") "wn-lang") "wn.lang")
+            (view.flat (arr 7 k (let c (bytes.split-nth codes 32 k)
+              (view.leaf (view.text (let o (view.attr (view.n "option") "value" c) (if (== (i18n.code c) loc) (view.attr o "selected" "") o)) (wn.lang-name k)))))))))
+      (view.el (view.attr (view.id (view.n "ul") "wn-list") "lang" (i18n.tag loc))
+        (view.flat (arr (len xs) i (let x (get xs i (zero wn.item))
+          (view.el (view.key (view.n "li") (bytes.format-int i))
+            (view.cat3 (view.leaf (view.text (view.n "strong") (. wn.item title x)))
+              (view.leaf (view.text (view.attr (view.n "time") "datetime" (zone.iso (. wn.model zone m) (. wn.item at x))) (zone.format (i18n.format loc 1) (. wn.model zone m) (. wn.item at x) (i18n.names loc))))
+              (view.leaf (view.text (view.attr (view.n "span") "class" "rel") (wn.when m x)))))))))
+      (view.none))))))
+
+(rec wn.in (state wn.model) (in bytes) (now int))
+(rec wn.out (state wn.model) (out bytes))
+(def wn.main ((x wn.in)) wn.out
+  (let e (ui.event (. wn.in in x)) (let now (. wn.in now x)
+    (if (ui.is e "init") (let m (with wn.model (wn.boot (. ui.ev value e)) (now now))
+        (new wn.out m (ui.out (view.html (wn.tree m)) (ui.one (make ui.fx after 60000 "wn.tick")))))
+      (let s (wn.update (with wn.model (. wn.in state x) (now now)) (wn.decode e)) (let m (. wn.step model s) (let f (. wn.step fetch s)
+        (new wn.out m (ui.out (view.html (wn.tree m))
+          (if (> (len f) 0) (ui.one (make ui.fx fetch "wn.zone" "GET" (bytes.concat "/zone?name=" (http.pct-encode f)) "" ""))
+            (if (ui.is e "wn.tick") (ui.one (make ui.fx after 60000 "wn.tick")) (ui.none))))))))))))
+
+; ---- tests
+(def wn.flags () bytes "{\"lang\":\"en\",\"items\":[{\"title\":\"Team call\",\"at\":1765652400000},{\"title\":\"Launch\",\"at\":1765900800000}]}")
+(def wn.at0 () 1765641600000) ; 2025-12-13 16:00 UTC
+(def wn.run ((msgs (arr bytes))) wn.model
+  (for i 0 (len msgs) m (with wn.model (wn.boot (wn.flags)) (now (wn.at0))) (. wn.step model (wn.update m (wn.decode (ui.event (get msgs i "")))))))
+(def wn.page ((m wn.model)) bytes (html.bytes (view.html (wn.tree m))))
+(test wn-boot-utc-english (let p (wn.page (with wn.model (wn.boot (wn.flags)) (now (wn.at0))))
+  (and (bytes.contains p "Times in UTC") (and (bytes.contains p "in about 3 hours") (bytes.contains p "datetime=\"2025-12-13T19:00:00.000+00:00\"")))))
+(test wn-env-asks-for-the-zone (let s (wn.update (with wn.model (wn.boot (wn.flags)) (now (wn.at0))) (wn.decode (ui.event (ui.msg "env" "Asia/Tokyo" "fr-CH,fr;q=0.9,en"))))
+  (and (bytes.eq (. wn.step fetch s) "Asia/Tokyo") (== (. wn.model loc (. wn.step model s)) (i18n.fr)))))
+(test wn-zone-shows-local-times (let p (wn.page (wn.run (arr 2 i (if (== i 0) (ui.msg "env" "Asia/Tokyo" "ja") (ui.msg "wn.zone" "200" (zone.hex-of "Asia/Tokyo"))))))
+  (and (bytes.contains p "Asia/Tokyoの時刻") (bytes.contains p "datetime=\"2025-12-14T04:00:00.000+09:00\""))))
+(test wn-pick-wins (let m (wn.run (arr 2 i (if (== i 0) (ui.msg "wn.lang" "" "de") (ui.msg "env" "Europe/Paris" "fr")))) (== (. wn.model loc m) (i18n.de))))
+(test wn-stray-zone-ignored (bytes.eq (. wn.model zname (wn.run (arr 1 i (ui.msg "wn.zone" "200" (zone.hex-of "Asia/Tokyo"))))) "UTC"))
+(test wn-past-says-ago (bytes.eq (wn.when (with wn.model (wn.boot (wn.flags)) (now 1765660000000) (loc (i18n.fr))) (new wn.item "x" 1765652400000)) "il y a environ 2 heures"))
+(test wn-accessible (bytes.eq (view.a11y (wn.tree (wn.boot (wn.flags)))) ""))
+; the zone shown is only ever one the page asked for, and a language picked by hand stays
+(prove wn-zone-only-asked ((m wn.model) (e wn.event))
+  (let m2 (. wn.step model (wn.update m e)) (or (bytes-same (. wn.model zname m2) (. wn.model zname m)) (bytes-same (. wn.model zname m2) (. wn.model asked m)))))
+(prove wn-picked-stays ((m wn.model) (e wn.event))
+  (or (not (. wn.model picked m)) (or (== (. wn.model loc (. wn.step model (wn.update m e))) (. wn.model loc m)) (case wn.event e (pick (l) 1) (none () 0) (env (z l) 0) (zone (n r) 0) (tick () 0)))))
+(prove wrong-wn-env-keeps-language ((m wn.model) (z bytes) loc) (== (. wn.model loc (. wn.step model (wn.update m (make wn.event env z loc)))) (. wn.model loc m)))
+
+; ---- the server: the page in the request's language, and zone records
+(def wn.items ((now int)) bytes ; three things to come and one past, around the request's time
+  (let h 3600000 (json.bytes (json.obj (json.f "items" (json.list (arr 4 i (let t (+ now (if (== i 0) (* 3 h) (if (== i 1) (* 26 h) (if (== i 2) (* 200 h) (* -50 h)))))
+    (json.obj (json.f+ (json.f "title" (json.str (if (== i 0) "Team call" (if (== i 1) "Launch" (if (== i 2) "Offsite" "Retro"))))) (json.f "at" (json.int t))))))))))))
+(def wn.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss () (let p (. http.request path q) (if (not (bytes.eq (. http.request method q) "GET")) (http.respond 405 "")
+      (if (bytes.eq p "/zone") (http.text 200 (zone.hex-of (http.query q "name")))
+        (if (bytes.eq p "/")
+          (let loc (i18n.negotiate (http.header q "accept-language") (wn.langs) (i18n.en)) (let now (. http.request now q)
+            (let flags (bytes.cat3 "{\"lang\":\"" (i18n.tag loc) (bytes.concat "\"," (bytes.slice (wn.items now) 1 1000000)))
+              (html.page 200 (ui.doc "Coming up" (html.empty) "/ui.js" (ui.mount "/when.wasm" flags now (view.html (wn.tree (with wn.model (wn.boot flags) (now now))))))))))
+          (http.respond 404 "not found\n"))))))))
+(def wn.serve ((x http.in)) http.out (http.send (wn.handle (http.parse x))))
