@@ -364,6 +364,7 @@ static int sv_pair_new(int e, int i) {
 }
 #define SV_TH_CAP 200000
 #define SV_TH_TERMS (8 << 20) /* terms the closure may add (~256 MB): past it the query is unknown, so auto hands it to Z3 instead of running out of memory */
+static int sv_xconst; /* instances only at constant read indices (a cheap attempt before all of them) */
 static int sv_xr, sv_retry, sv_shift, sv_hidden, sv_ext_inc; /* sv_ext_inc: the last unknown rests on extensionality (more rounds may help) */ /* sv_shift: also instance at the offsets lambdas read at (a last attempt) */ /* extensionality rounds for this attempt; whether its unknown may go away with more */
 /* sv_ax: axioms, (bound variable, its sort, Bool body) triples */
 /* Offsets a lambda reads its arrays at: (j - o) or (j + o) in the body of (lambda j ...), o closed.  A concatenation's
@@ -413,6 +414,7 @@ static int sv_th_close(int root) {
             int off[16], noff = is == 64 && sv_shift ? sv_lam_offs(vi.aa, off) : 0; if (is == 64 && sv_shift) noff += sv_lam_offs(vi.ab, off + noff);
             for (int m = 0; m < nrd0 + nwit && !(sv_th_bad = sv_ntm - ntm0 > SV_TH_TERMS); m++) { int i0 = m < nrd0 ? sv_rd[sv_inrd[m]].idx : wit[m - nrd0];
                 if (sv_tsort(i0) != is) continue;
+                if (sv_xconst && !TC(i0)) { sv_th_incomplete = sv_ext_inc = 1; continue; }
                 for (int q = -1; q < noff; q++) { int i = q < 0 ? i0 : sv_tmk(O_ADD, 64, i0, off[q], -1, 0); if (!sv_pair_new(e, i)) continue; changed = 1;
                     int c = sv_tor(sv_tnot(e), sv_veq(sv_asel(vi.aa, i), sv_asel(vi.ab, i))); if (!(TC(c) && sv_tm[c].v)) sv_cadd(c); } } }
     }
