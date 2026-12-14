@@ -1029,8 +1029,18 @@ static int db_smt_call(Buf *b, Node *e) {
         char ks[64], key[16]; snprintf(ks, sizeof ks, "(Array T%d (_ BitVec 1))", T_BYTES); snprintf(key, sizeof key, "T%d", T_BYTES);
         char *ss[2] = { ks, p == DB_NTH ? "(_ BitVec 64)" : key }; int na = p == DB_COUNT ? 1 : 2, opt = p != DB_COUNT && p != DB_RANK;
         smt_uf_need(nm[p], na, ss, opt ? "DbE" : "(_ BitVec 64)"); smt_abs_cur = 1;
+        /* what every database satisfies: 0 <= count <= 2^48 (each key takes at least a byte of a 48-bit address space),
+         * and 0 <= rank <= count of the same key set, instantiated at each application: a fold's iterations are then at
+         * most the count, within the 2^55 steps under which loop invariants hold (fold-count-at-most-all) */
+        if (p == DB_RANK || p == DB_COUNT) { smt_uf_need("qcount", 1, ss, "(_ BitVec 64)"); Buf ax = { 0 };
+            if (!smt_declared("qcount.ax")) bprintf(&ax, "(assert (forall ((sx Uqcount)) (! (and (bvsle #x0000000000000000 (select qcount sx)) (bvsle (select qcount sx) #x0001000000000000)) :pattern ((select qcount sx)))))\n");
+            if (p == DB_RANK && !smt_declared("qrank.ax")) bprintf(&ax, "(assert (forall ((sx Uqrank)) (! (and (bvsle #x0000000000000000 (select qrank sx)) (bvsle (select qrank sx) (select qcount (mkUqcount (Uqrank_0 sx))))) :pattern ((select qrank sx)))))\n");
+            if (ax.n) { bput(&ax, "", 1); fputs(ax.p, z3in); } free(ax.p); }
         if (opt) bprintf(b, "(let ((dq%d ", t);
-        smt_uf_open(b, nm[p], na); bprintf(b, " (lambda ((kq%d T%d)) (ite ((_ is dbsome) (select ", t, T_BYTES); K(0); bprintf(b, " kq%d)) #b1 #b0))", t);
+        /* the key set through one function: the same database gives the same term, so a rank and a count of one database
+         * read the same key set without an array equality between two lambdas */
+        if (!smt_declared("qkeys")) fprintf(z3in, "(define-fun qkeys ((m (Array T%d DbE))) %s (lambda ((kq T%d)) (ite ((_ is dbsome) (select m kq)) #b1 #b0)))\n", T_BYTES, ks, T_BYTES);
+        smt_uf_open(b, nm[p], na); bput(b, " (qkeys ", 8); K(0); bput(b, ")", 1);
         if (na == 2) { bput(b, " ", 1); K(1); } smt_uf_close(b, na);
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }

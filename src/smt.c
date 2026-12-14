@@ -1,5 +1,5 @@
 /* ------------------------------------------------------------ proofs (SMT-LIB over 64-bit bit-vectors; own solver or Z3) */
-static FILE *z3in, *z3out; static double z3_time; static int z3_queries, smt_own;
+static FILE *z3in, *z3out; static double z3_time; static int z3_queries, smt_own, smt_nofb;
 #include <sys/resource.h>
 static void z3_start(void) {
     /* the own solver walks terms recursively, and whole-app queries are deep: let the main stack grow to 1 GB (it is only touched as it is used) */
@@ -188,6 +188,10 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
     /* hi is evaluated once, before the loop, from locals the loop cannot change: the step may assume I < hi for it */
     bprintf(&pre, "(define-fun hiq () (_ BitVec 64) %.*s)\n(define-fun loq () (_ BitVec 64) %.*s)\n(define-fun iniq () (_ BitVec 64) %.*s)\n", (int)hi.n, hi.p, (int)lo.n, lo.p, (int)ini.n, ini.p);
     int withctx = ctx_assume(&pre, seen, d->nloc, iv, acc);
+    /* a template the solver cannot settle is dropped like a refuted one, so inference queries get 2 s of the own solver
+     * and no Z3: one step of template 6 (255 E can wrap past 2^55 steps) ran 10 s, then 20 s in Z3, for nothing
+     * (fold-count-at-most-all: 31 s to 1 s) */
+    if (smt_own) bput(&pre, "(set-option :pure-fallback false)\n(set-option :timeout 2000)\n", 61);
     bput(&pre, "", 1); fputs(pre.p, z3in); free(pre.p); free(seen);
     tpl_body = body.p; tpl_bn = (int)body.n; tpl_iv = iv; tpl_acc = acc;
     /* in context, the loop's context-free invariants still hold (more assumptions only weaken each obligation), so only
@@ -213,7 +217,7 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
             if (strcmp(z3_check(q.p), "unsat")) { live &= ~(1 << k); changed = 1; } free(q.p); fputs("(pop)\n", z3in); }
         fputs("(pop)\n", z3in);
     }
-    fputs("(pop)\n", z3in); fflush(z3in);
+    fputs("(pop)\n", z3in); if (smt_own) fputs(smt_nofb ? "(set-option :timeout 10000)\n" : "(set-option :timeout 10000)\n(set-option :pure-fallback true)\n", z3in); fflush(z3in);
     if (cm) { if (!smt_inl) *cm = live; else if (*cm < 0 || live & ~*cm) smt_gain = 1; }
     if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "invariants of a loop in %s%s: mask %x\n", sym_name[d->sym], withctx ? " (in context)" : "", live);
     free(lo.p); free(hi.p); free(ini.p); free(cond.p); free(body.p); tpl_body = NULL; return live;
@@ -670,7 +674,7 @@ static int run_cex(Def *p) {
     return WEXITSTATUS(st) == 10 ? 1 : WEXITSTATUS(st) == 11 ? 0 : -1;
 }
 /* proves (prove name (x...) e): e != 0 for all inputs.  -> 1 proved, 0 refuted, -1 outside, -2 unknown */
-static int prove_once(Def *p, char *cex, int cexcap); static int smt_nofb;
+static int prove_once(Def *p, char *cex, int cexcap);
 static int prove_go(Def *p, char *cex, int cexcap);
 static int prove(Def *p, char *cex, int cexcap);
 /* Before a claim: the summaries it may assume, each proved first (a proved one becomes an axiom), and its proof
