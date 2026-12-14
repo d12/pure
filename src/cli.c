@@ -41,15 +41,17 @@ static i64 cli_bytes(const char *s, size_t n, int heap) { i64 p = heap ? cli_blo
 /* the zero value of a type: 0, "", [], every field zero, a sum's first variant */
 static i64 cli_zero(int t, int depth) {
     if (depth > 64) die("run: state type nests too deeply");
-    if (tkind[t] == 0) return 0; if (tkind[t] == 1) return cli_block(0, 1); if (tkind[t] == 2) return cli_block(0, 0);
+    if (tkind[t] == 0 || tkind[t] == 4) return 0; if (tkind[t] == 1) return cli_block(0, 1); if (tkind[t] == 2) return cli_block(0, 0);
     Def *r = defs[telem[t]];
     if (r->nv) { i64 p = cli_block(1 + r->vnf[0], 0); ((i64 *)p)[1] = 0; for (int i = 0; i < r->vnf[0]; i++) ((i64 *)p)[2 + i] = cli_zero(r->vfty[0][i], depth + 1); return p; }
     i64 p = cli_block(r->nf, 0); for (int i = 0; i < r->nf; i++) ((i64 *)p)[1 + i] = cli_zero(r->fty[i], depth + 1); return p;
 }
 /* copy a value of type t to the heap, keeping sharing (a DAG stays a DAG) */
 static i64 *cli_memo; static size_t cli_mcap, cli_mused;
+static i64 *cli_dbs[2]; static size_t cli_nd[2], cli_dcap[2]; /* db roots a generation holds: kept on copy, released with it */
 static i64 cli_copy(i64 v, int t) {
     if (tkind[t] == 0) return v;
+    if (tkind[t] == 4) { i64 k = db_keep(v); if (k) { int g = cli_cur; if (cli_nd[g] == cli_dcap[g]) cli_dbs[g] = realloc(cli_dbs[g], (cli_dcap[g] = cli_dcap[g] ? 2 * cli_dcap[g] : 16) * sizeof(i64)); cli_dbs[g][cli_nd[g]++] = k; } return k; }
     size_t h = (size_t)(hfast(&v, sizeof v).a & (cli_mcap - 1));
     for (; cli_memo[2 * h]; h = (h + 1) & (cli_mcap - 1)) if (cli_memo[2 * h] == v) return cli_memo[2 * h + 1];
     i64 n = *(i64 *)v, p;
@@ -336,7 +338,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M)) (dial (arr T))", sym_name[O.r->sym], n); }
     int sty = -1;
     if (I.state >= 0 || O.state >= 0) { if (I.state < 0 || O.state < 0 || I.r->fty[I.state] != O.r->fty[O.state]) die("run: state must be a field of both records, of the same type");
-        sty = I.r->fty[I.state]; if (cli_has_db(sty, 0)) die("run: the state cannot hold a db"); }
+        sty = I.r->fty[I.state]; } /* a db in the state is kept out of the arena like a commit (db_keep), and released with its generation */
     if ((I.files >= 0) != (O.read >= 0) || (I.wrote >= 0) != (O.write >= 0) || (I.dirs >= 0) != (O.list >= 0))
         die("run: files goes with read, wrote with write and dirs with list: name both or neither");
     if ((I.removed >= 0) != (O.remove >= 0) || (I.made >= 0) != (O.mkdir >= 0) || (I.renamed >= 0) != (O.rename >= 0) || (I.stats >= 0) != (O.stat >= 0) || (I.ran >= 0) != (O.exec >= 0) || (I.chunk >= 0) != (O.pull >= 0) || (I.fetched >= 0) != (O.fetch >= 0))
@@ -440,7 +442,8 @@ static int cli_main(Def *d, int argc, char **argv) {
             ran = I.ran >= 0 ? cli_copy(rn, I.r->fty[I.ran]) : 0; chunk = I.chunk >= 0 ? cli_copy(ck, T_BYTES) : 0; fetched = I.fetched >= 0 ? cli_copy(fe, I.r->fty[I.fetched]) : 0; done = I.done >= 0 ? cli_copy(wd, I.r->fty[I.done]) : 0;
             chmodded = I.chmodded >= 0 ? cli_copy(chm, I.r->fty[I.chmodded]) : 0; linked = I.linked >= 0 ? cli_copy(lnk, I.r->fty[I.linked]) : 0;
             dialed = I.dialed >= 0 ? cli_copy(dl, I.r->fty[I.dialed]) : 0;
-            free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0; }
+            free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0;
+            for (size_t i = 0; i < cli_nd[old]; i++) db_release(cli_dbs[old][i]); cli_nd[old] = 0; }
     }
 }
 /* ---- pure build on a program entry: a bundle.  The executable is this pure binary with the program appended:

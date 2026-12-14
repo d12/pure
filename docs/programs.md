@@ -70,7 +70,7 @@ A failure is a value, never an exception: a file that cannot be read is `ok = 0`
 
 ## Memory between steps
 
-Every step starts with an empty arena. Before it is reset, the runtime copies what the next step will see (the state, and the read, write and listing results) out of the arena by its type, keeping sharing, and frees the copy it made the step before. So a program's memory is one step's work plus its state, however many steps it runs. The arguments, environment and stdin are built once, outside the arena, and live for the whole run. A `db` cannot be part of the state yet.
+Every step starts with an empty arena. Before it is reset, the runtime copies what the next step will see (the state, and the read, write and listing results) out of the arena by its type, keeping sharing, and frees the copy it made the step before. So a program's memory is one step's work plus its state, however many steps it runs. The arguments, environment and stdin are built once, outside the arena, and live for the whole run. A `db` in the state (anywhere in its type) is kept out of the arena the way a commit keeps a root (`db_keep`: the nodes the step made are copied to the refcounted heap, older ones gain a reference) and released with the generation it belongs to, so a map can grow across steps while each step's scratch is freed. `examples/uniq.pure` (`awk '!seen[$0]++'`, streaming) keeps the lines seen so far in a db: on 1,000,000 lines (32 MB, 941,725 distinct) it gives awk's output byte for byte in 5.3 s at 141 MB peak, against 2.3 s and 107 MB for awk (sandbox Xeon).
 
 ## Why effects are values
 
@@ -96,6 +96,7 @@ pure run lib/bytes.pure lib/sys.pure examples/grep.pure grep.main PATTERN < FILE
 pure run lib/bytes.pure lib/sys.pure examples/runner.pure run.main [--dir=DIR] CMD ARGS...     # exec, mkdir, write, rename, stat, remove
 pure run lib/bytes.pure lib/sys.pure examples/par.pure par.main [--jobs=N] [--dir=DIR] [--timeout=MS] CMD...  # exec in parallel, env, dir, timeout
 pure run lib/bytes.pure lib/text.pure lib/path.pure lib/sys.pure examples/install.pure inst.main SRC DIR [--mode=755]   # symlink, chmod, lstat modes and targets
+pure run lib/bytes.pure lib/sys.pure examples/uniq.pure uniq.main [--count] < FILE   # a db in the state across streaming steps
 printf 'PING\r\n' | pure run lib/bytes.pure lib/sys.pure examples/nc.pure nc.main HOST PORT [--keep] [--timeout=MS]   # one TCP exchange
 pure run lib/bytes.pure lib/math.pure lib/sys.pure examples/primes.pure primes.main N [--jobs=K]   # parallel work: a worker per processor
 pure run lib/bytes.pure lib/sys.pure examples/wc.pure wc.main [-l] FILES...        # wc: lines, words, bytes
