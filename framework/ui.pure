@@ -63,8 +63,18 @@
 (def ui.on ((kind bytes)) html.attrs (html.attr "data-ev" kind))
 (def ui.on-arg ((kind bytes) (arg bytes)) html.attrs (html.attrs+ (html.attr "data-ev" kind) (html.attr "data-arg" arg)))
 (def ui.key ((k bytes)) html.attrs (html.attr "data-key" k)) ; keeps a list item's node (and its focus) when the list changes
-; ---- the root a page mounts: the server renders the same view inside it (docs/frontend-wasm.md, server rendering)
-(def ui.root ((h html)) html (html.el "div" (html.attr "id" "pure-root") h))
+; ---- server rendering (docs/frontend-wasm.md).  The server runs the app's own first step natively, on the message
+; the shim will send first (ui.init: "init" and the flags) and at the same now, and serves that view inside the mount.
+; The shim then runs the same step in Wasm (same code, same inputs, and the back ends agree: pure wasm-check), gets
+; the same markup, and its patch changes nothing: the page is usable before the module loads, and resumes without a
+; flash, a lost caret or a lost scroll position.  Fields typed into before the module ran are replayed as input events.
+(def ui.init ((flags bytes)) bytes (ui.msg "init" "" flags))
+(def ui.mount ((wasm bytes) (flags bytes) now (view html)) html
+  (html.el "div" (html.attrs+ (html.attrs3 (html.attr "id" "pure-root") (html.attr "data-wasm" wasm) (html.attr "data-flags" flags))
+    (html.attr "data-now" (bytes.format-int now))) view))
+(def ui.doc ((title bytes) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
+  (html.doc title (html.cat (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
+    (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
 
 (test ui-event-splits (let e (ui.event "remove\t2\thello\tworld") (and (ui.is e "remove") (and (== (ui.arg e) 2) (bytes.eq (. ui.ev value e) "hello\tworld")))))
 (test ui-event-bare-kind (let e (ui.event "init") (and (ui.is e "init") (bytes.eq (. ui.ev value e) ""))))
@@ -74,3 +84,6 @@
     (and (bytes.eq (ui.view-of o) "&lt;b&gt;") (bytes.starts-with (ui.fx-of o) "[[\"fetch\"")))))
 (test ui-out-no-fx (bytes.eq (ui.out (html.empty) (ui.none)) "0:[]"))
 (prove bounded-ui-event-kind-has-no-tab ((in bytes)) (< (bytes.index-of-byte (. ui.ev kind (ui.event in)) 9) 0))
+(test ui-mount-carries-the-boot (bytes.eq (html.bytes (ui.mount "/a.wasm" "[\"x\"]" 7 (html.text "<b>")))
+  "<div id=\"pure-root\" data-wasm=\"/a.wasm\" data-flags=\"[&quot;x&quot;]\" data-now=\"7\">&lt;b&gt;</div>"))
+(test ui-doc-loads-the-shim (bytes.contains (html.bytes (ui.doc "T" "/ui.js" (html.empty))) "<script type=\"module\" src=\"/ui.js\"></script></head>"))

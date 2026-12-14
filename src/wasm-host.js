@@ -14,11 +14,11 @@ export async function load(url) {
 export function host(x) {
   return {
     exports: x,
-    step(msg) {
+    step(msg, now = Date.now()) { // now: the server's, for the first step of a server-rendered page
       x.pure_reset();
       const b = enc.encode(msg), p = Number(x.pure_in(BigInt(b.length)));
       new Uint8Array(x.memory.buffer, p + 8, b.length).set(b);
-      const o = Number(x.pure_step(BigInt(p), BigInt(Date.now())));
+      const o = Number(x.pure_step(BigInt(p), BigInt(now)));
       const n = Number(new DataView(x.memory.buffer).getBigInt64(o, true)); // the memory may have grown: a fresh view
       return dec.decode(new Uint8Array(x.memory.buffer, o + 8, n));
     },
