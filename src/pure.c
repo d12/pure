@@ -38,13 +38,29 @@
 #include <ctype.h>
 #include <signal.h>
 #include <setjmp.h>
-
+#ifndef PURE_OWN_CRYPTO /* the vetted library behind src/foreign.c (docs/foreign.md); its headers before any of ours */
+#include <openssl/aead.h>
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
+#include <openssl/ecdsa.h>
+#include <openssl/err.h>
+#include <openssl/hkdf.h>
+#include <openssl/hmac.h>
+#include <openssl/nid.h>
+#include <openssl/rsa.h>
+#include <openssl/sha.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#endif
 
 /* Unity build: each section is its own file so parallel work rarely collides; order matters. */
 #include "base.c"
 #include "os.c"
 #include "blake3.c"
 #include "crypto.c"
+#include "foreign.c"
 #include "ast.c"
 #include "types.c"
 #include "generic.c"
@@ -105,6 +121,7 @@ static void print_val(FILE *f, i64 v, int ty) {
 }
 #include "session.c"
 #include "tls.c"
+#include "foreign_tls.c"
 #include "sign.c"
 #include "migrate.c"
 #include "memo.c"

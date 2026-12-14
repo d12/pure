@@ -359,7 +359,7 @@ static int smt(Buf *b, Node *e) {
             for (int i = 0; i < e->n; i++) { bprintf(b, "(l%d ", i); if (!smt(b, e->kid[i])) return 0; bput(b, ")", 1); bl[i] = i; }
             bput(b, ") ", 2); int n0 = nctx, f0 = ctx_frame; Def *sc = smt_cur; ctx_frame = ++ctx_frames; ctx_push(b->p + at, (int)(b->n - at), e->n, bl);
             int g0 = smt_gain, t0 = smt_tmp, l0 = smt_loop, nab = smt_nabs; smt_gain = 0;
-            smt_cur = c; smt_inl++; int ok = smt(b, c->body); smt_inl--; smt_cur = sc; ctx_frame = f0; ctx_pop(n0);
+            int fg = fx_gen; fx_gen = ++fx_gens; smt_cur = c; smt_inl++; int ok = smt(b, c->body); smt_inl--; smt_cur = sc; fx_gen = fg; ctx_frame = f0; ctx_pop(n0);
             if (ok && smt_gain) { smt_gain = 1; smt_inlined++; bput(b, ")", 1); return 1; }
             b->n = at; smt_gain = g0; smt_tmp = t0; smt_loop = l0; smt_nabs = nab; } /* no gain: the plain application below */
         bput(b, "(", 1); fname(b, c);
@@ -380,7 +380,8 @@ static int smt(Buf *b, Node *e) {
         return 1;
     case K_LET: { size_t at = b->n; int cl = ctx_closed(), n0 = nctx; bprintf(b, "(let ((l%d ", e->a); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3);
         if (cl) ctx_push(b->p + at, (int)(b->n - at), 1, &e->a);
-        int ok = smt(b, e->kid[1]); ctx_pop(n0); if (!ok) return 0; bput(b, ")", 1); return 1; }
+        Node *ov = 0; int og = 0, fa = e->a >= 0 && e->a < 4096; if (fa) { ov = fx_lv[e->a]; og = fx_lg[e->a]; fx_lv[e->a] = e->kid[0]; fx_lg[e->a] = fx_gen; } /* for the foreign laws (db.c) */
+        int ok = smt(b, e->kid[1]); if (fa) { fx_lv[e->a] = ov; fx_lg[e->a] = og; } ctx_pop(n0); if (!ok) return 0; bput(b, ")", 1); return 1; }
     case K_FOR: {
         if (e->kid[0]->k != K_INT || e->kid[1]->k != K_INT || e->kid[1]->v - e->kid[0]->v > smt_unroll) return smt_loop_abs(b, e);
         i64 lo = e->kid[0]->v, hi = e->kid[1]->v;
@@ -440,7 +441,7 @@ static int smt_define(Def *d) {
     u64 sx = smt_xc; smt_xc = 0;
     smt_cur = d; smt_lambda = 0; smt_abs_cur = 0; smt_in_axiom = 0; d->smt_state = -1; /* while encoding: a cycle cannot happen, but be safe */
     int cb = ctx_base, cf = ctx_frame, crf = ctx_rootframe, so = smt_open, si = smt_inl, sn = smt_nabs, sg = smt_gain; Def *cr = ctx_root; ctx_base = nctx; ctx_rootframe = ctx_frame = ++ctx_frames; ctx_root = d; smt_open = 0; smt_inl = 0;
-    Buf body = { 0 }; int ok = smt(&body, d->body); /* smt_nabs is restored: a callee defined mid-traversal is not a nested abstraction of the caller's loop */
+    Buf body = { 0 }; int fg = fx_gen; fx_gen = ++fx_gens; int ok = smt(&body, d->body); fx_gen = fg; /* smt_nabs is restored: a callee defined mid-traversal is not a nested abstraction of the caller's loop */
     ctx_pop(ctx_base); ctx_base = cb; ctx_frame = cf; ctx_rootframe = crf; ctx_root = cr; smt_open = so; smt_inl = si; smt_nabs = sn; smt_gain = sg;
     d->smt_abs = smt_abs_cur; d->smt_x = smt_xc + body.n;
     smt_cur = sc; smt_lambda = sl; smt_abs_cur = sabs; smt_in_axiom = sax; smt_xc = sx;

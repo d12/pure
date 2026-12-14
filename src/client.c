@@ -254,7 +254,7 @@ static int sa_refresh(Endp *e) {
     Endp *te = e->tokep; Buf j = { 0 }, c = { 0 }, body = { 0 }, rq = { 0 }, raw = { 0 }; long t = (long)time(0); u8 sig[512]; size_t sn;
     b64url_put(&j, (const u8 *)"{\"alg\":\"RS256\",\"typ\":\"JWT\"}", 27); bput(&j, ".", 1);
     bprintf(&c, "{\"iss\":\"%s\",\"scope\":\"%s\",\"aud\":\"%s\",\"iat\":%ld,\"exp\":%ld}", e->saemail, e->sascope, e->saaud, t, t + 3600);
-    b64url_put(&j, (u8 *)c.p, c.n); int ok = rsa_pkcs1_sign(e->sa->n, e->sa->nn, e->sa->d, e->sa->dn, (u8 *)j.p, j.n, sig, &sn);
+    b64url_put(&j, (u8 *)c.p, c.n); int ok = rsa_sign256(e->sa, (u8 *)j.p, j.n, sig, &sn);
     bput(&j, ".", 1); b64url_put(&j, sig, sn);
     bput(&body, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=", 75); bput(&body, j.p, j.n);
     Hdr ct = { "content-type", 12, (u8 *)"application/x-www-form-urlencoded", 33 }; build_req(te, "POST", (u8 *)e->tokpath, strlen(e->tokpath), 0, 0, &ct, 1, (u8 *)body.p, body.n, &rq);

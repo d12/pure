@@ -1,0 +1,31 @@
+; load: lib/bytes.pure
+; The foreign boundary (docs/foreign.md): the crypto primitives run in AWS-LC, a vetted C library the prover does not
+; trust.  Each primitive is an unknown function bounded by its contract, so these claims hold for any library output
+; that meets it, and the runtime checks the contract on every call.
+
+; ---- per-call contracts: lengths, ranges and leading bytes, whatever the library computes
+(prove hmac-is-32 ((k bytes) (m bytes)) (== (len (hmac-sha256 k m)) 32))
+(prove sign-is-64 ((n bytes) (m bytes)) (== (len (sign n m)) 64))
+(prove public-key-is-a-point ((n bytes)) (and (== (len (public-key n)) 65) (== (bget (public-key n) 0 0) 4)))
+(prove verify-is-a-bit ((k bytes) (m bytes) (s bytes)) (let v (sig-verify k m s) (or (== v 0) (== v 1))))
+(prove ecdh-is-empty-or-32 ((d bytes) (q bytes)) (let z (len (p256-ecdh d q)) (or (== z 0) (and (== z 32) (== (len d) 32)))))
+(prove gcm-adds-a-tag ((k bytes) (m bytes)) (== (len (aes128gcm k "123456789012" m)) (if (== (len k) 16) (+ (len m) 16) 0)))
+(prove encrypt-adds-33 ((x bytes) (m bytes)) (let c (encrypt "k" x m) (and (== (len c) (+ (len m) 33)) (== (bget c 0 0) 1))))
+(prove decrypt-tags-the-key ((x bytes) (c bytes)) (let p (decrypt "k" x c) (or (== (len p) 0) (or (== (bget p 0 0) 1) (== (bget p 0 0) 2)))))
+; nothing more is assumed: the library could return any 32 bytes
+(prove wrong-hmac-is-zero ((k bytes) (m bytes)) (== (bget (hmac-sha256 k m) 0 0) 0))
+
+; ---- laws relating primitives, checked by the runtime on every call
+(def es256-key ((n bytes)) bytes (bytes.concat "E" (public-key n)))
+(prove own-signature-verifies ((n bytes) (m bytes)) (let s (sign n m) (== (sig-verify (es256-key n) m s) 1)))
+(prove decrypt-undoes-encrypt ((x bytes) (m bytes)) (let c (encrypt "fields" x m) (bytes.eq (decrypt "fields" x c) (bytes.concat "\x01" m))))
+; the laws are no stronger than that: under another context the result is unknown
+(prove wrong-decrypt-other-context ((x bytes) (y bytes) (m bytes)) (let c (encrypt "fields" x m) (bytes.eq (decrypt "fields" y c) (bytes.concat "\x01" m))))
+
+; ---- tests: the same laws on the real library
+(test sign-then-verify (let s (sign "vapid" "payload") (and (== (sig-verify (es256-key "vapid") "payload" s) 1) (== (sig-verify (es256-key "vapid") "payloaD" s) 0))))
+(test sign-deterministic-under-test (bytes.eq (sign "k" "m") (sign "k" "m")))
+(test encrypt-roundtrip (bytes.eq (decrypt "f" "ctx" (encrypt "f" "ctx" "secret")) "\x01secret"))
+(test hmac-rfc4231-2 (bytes.eq (bytes.hex (hmac-sha256 "Jefe" "what do ya want for nothing?")) "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+(test gcm-spec-2 (bytes.eq (bytes.hex (aes128gcm (bytes.unhex "00000000000000000000000000000000") (bytes.unhex "000000000000000000000000") (bytes.unhex "00000000000000000000000000000000")))
+  "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"))

@@ -1,4 +1,6 @@
-/* ------------------------------------------------------------ crypto for outgoing TLS and request signing
+/* ------------------------------------------------------------ in-tree crypto: the oracle behind src/foreign.c
+ * The runtime calls AWS-LC through src/foreign.c (docs/foreign.md); these own_* functions run under
+ * PURE_CRYPTO=own, are compared with it under PURE_CRYPTO=check and by make foreign-check, and serve -DPURE_OWN_CRYPTO builds.
  * In-tree, no dependencies, for src/tls.c (TLS 1.3 client) and src/sign.c (AWS SigV4): SHA-256, SHA-384/512,
  * HMAC, HKDF, AES-128-GCM, X25519, and public-key verification (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256
  * and P-384) over one Montgomery bignum.  Checked against published vectors by `make tls-check`.
@@ -16,7 +18,7 @@ static void wbe32(u8 *p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8;
 static void wbe64(u8 *p, u64 v) { wbe32(p, v >> 32); wbe32(p + 4, (u32)v); }
 
 /* ---- SHA-256 */
-typedef struct { u32 h[8]; u8 b[64]; u64 n; } Sha256;
+typedef struct { u32 h[8]; u8 b[64]; u64 n; } OwnSha256;
 static const u32 K256[64] = { 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
     0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
     0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
@@ -30,21 +32,21 @@ static void sha256_block(u32 *h, const u8 *p) {
         k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2; }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
 }
-static void sha256_init(Sha256 *s) { static const u32 iv[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 }; memcpy(s->h, iv, 32); s->n = 0; }
-static void sha256_up(Sha256 *s, const void *pv, size_t n) {
+static void own_sha256_init(OwnSha256 *s) { static const u32 iv[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 }; memcpy(s->h, iv, 32); s->n = 0; }
+static void own_sha256_up(OwnSha256 *s, const void *pv, size_t n) {
     const u8 *p = pv; size_t f = s->n & 63; s->n += n;
     if (f) { size_t k = 64 - f < n ? 64 - f : n; memcpy(s->b + f, p, k); p += k; n -= k; if (f + k < 64) return; sha256_block(s->h, s->b); }
     for (; n >= 64; p += 64, n -= 64) sha256_block(s->h, p);
     memcpy(s->b, p, n);
 }
-static void sha256_fin(Sha256 *s, u8 *out) { /* s is left as is: a running transcript can be finished more than once */
-    Sha256 t = *s; u64 bits = t.n * 8; u8 pad[72] = { 0x80 }; size_t f = t.n & 63, pn = (f < 56 ? 56 : 120) - f;
-    sha256_up(&t, pad, pn); wbe64(pad, bits); sha256_up(&t, pad, 8); for (int i = 0; i < 8; i++) wbe32(out + 4 * i, t.h[i]);
+static void own_sha256_fin(OwnSha256 *s, u8 *out) { /* s is left as is: a running transcript can be finished more than once */
+    OwnSha256 t = *s; u64 bits = t.n * 8; u8 pad[72] = { 0x80 }; size_t f = t.n & 63, pn = (f < 56 ? 56 : 120) - f;
+    own_sha256_up(&t, pad, pn); wbe64(pad, bits); own_sha256_up(&t, pad, 8); for (int i = 0; i < 8; i++) wbe32(out + 4 * i, t.h[i]);
 }
-static void sha256(const void *p, size_t n, u8 *out) { Sha256 s; sha256_init(&s); sha256_up(&s, p, n); sha256_fin(&s, out); }
+static void own_sha256(const void *p, size_t n, u8 *out) { OwnSha256 s; own_sha256_init(&s); own_sha256_up(&s, p, n); own_sha256_fin(&s, out); }
 
 /* ---- SHA-512 and SHA-384 (certificate and CertificateVerify signatures) */
-typedef struct { u64 h[8]; u8 b[128]; u64 n; int ol; } Sha512;
+typedef struct { u64 h[8]; u8 b[128]; u64 n; int ol; } OwnSha512;
 static const u64 K512[80] = { 0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,0xe9b5dba58189dbbcULL,0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,
     0xd807aa98a3030242ULL,0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,0xc19bf174cf692694ULL,
     0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,0x2de92c6f592b0275ULL,0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
@@ -64,46 +66,46 @@ static void sha512_block(u64 *h, const u8 *p) {
         k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2; }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
 }
-static void sha512_init(Sha512 *s, int ol) {
+static void sha512_init(OwnSha512 *s, int ol) {
     static const u64 iv512[8] = { 0x6a09e667f3bcc908ULL,0xbb67ae8584caa73bULL,0x3c6ef372fe94f82bULL,0xa54ff53a5f1d36f1ULL,0x510e527fade682d1ULL,0x9b05688c2b3e6c1fULL,0x1f83d9abfb41bd6bULL,0x5be0cd19137e2179ULL };
     static const u64 iv384[8] = { 0xcbbb9d5dc1059ed8ULL,0x629a292a367cd507ULL,0x9159015a3070dd17ULL,0x152fecd8f70e5939ULL,0x67332667ffc00b31ULL,0x8eb44a8768581511ULL,0xdb0c2e0d64f98fa7ULL,0x47b5481dbefa4fa4ULL };
     memcpy(s->h, ol == 48 ? iv384 : iv512, 64); s->n = 0; s->ol = ol;
 }
-static void sha512_up(Sha512 *s, const void *pv, size_t n) {
+static void sha512_up(OwnSha512 *s, const void *pv, size_t n) {
     const u8 *p = pv; size_t f = s->n & 127; s->n += n;
     if (f) { size_t k = 128 - f < n ? 128 - f : n; memcpy(s->b + f, p, k); p += k; n -= k; if (f + k < 128) return; sha512_block(s->h, s->b); }
     for (; n >= 128; p += 128, n -= 128) sha512_block(s->h, p);
     memcpy(s->b, p, n);
 }
-static void sha512_fin(Sha512 *s, u8 *out) {
-    Sha512 t = *s; u64 bits = t.n * 8; u8 pad[144] = { 0x80 }; size_t f = t.n & 127, pn = (f < 112 ? 112 : 240) - f;
+static void sha512_fin(OwnSha512 *s, u8 *out) {
+    OwnSha512 t = *s; u64 bits = t.n * 8; u8 pad[144] = { 0x80 }; size_t f = t.n & 127, pn = (f < 112 ? 112 : 240) - f;
     sha512_up(&t, pad, pn); memset(pad, 0, 8); wbe64(pad + 8, bits); sha512_up(&t, pad, 16); u8 full[64]; for (int i = 0; i < 8; i++) wbe64(full + 8 * i, t.h[i]); memcpy(out, full, t.ol);
 }
 /* one hash by output length: 32 SHA-256, 48 SHA-384, 64 SHA-512 */
-static void hash_n(int hl, const void *p, size_t n, u8 *out) { if (hl == 32) { sha256(p, n, out); return; } Sha512 s; sha512_init(&s, hl); sha512_up(&s, p, n); sha512_fin(&s, out); }
+static void own_hash_n(int hl, const void *p, size_t n, u8 *out) { if (hl == 32) { own_sha256(p, n, out); return; } OwnSha512 s; sha512_init(&s, hl); sha512_up(&s, p, n); sha512_fin(&s, out); }
 
 /* ---- HMAC-SHA256 and HKDF (RFC 2104, RFC 5869) */
-static void hmac256(const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) {
-    u8 k[64] = { 0 }, pad[64], ih[32]; if (kn > 64) sha256(key, kn, k); else memcpy(k, key, kn);
-    Sha256 s; for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36; sha256_init(&s); sha256_up(&s, pad, 64); sha256_up(&s, m, mn); sha256_fin(&s, ih);
-    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c; sha256_init(&s); sha256_up(&s, pad, 64); sha256_up(&s, ih, 32); sha256_fin(&s, out);
+static void own_hmac256(const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) {
+    u8 k[64] = { 0 }, pad[64], ih[32]; if (kn > 64) own_sha256(key, kn, k); else memcpy(k, key, kn);
+    OwnSha256 s; for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36; own_sha256_init(&s); own_sha256_up(&s, pad, 64); own_sha256_up(&s, m, mn); own_sha256_fin(&s, ih);
+    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c; own_sha256_init(&s); own_sha256_up(&s, pad, 64); own_sha256_up(&s, ih, 32); own_sha256_fin(&s, out);
 }
 /* HMAC and HKDF over SHA-256 (hl 32), SHA-384 (48) or SHA-512 (64): Lockbox derives its column keys with HKDF-SHA384 */
 static void hmac_n(int hl, const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) {
-    if (hl == 32) { hmac256(key, kn, m, mn, out); return; }
-    u8 k[128] = { 0 }, pad[128], ih[64]; if (kn > 128) hash_n(hl, key, kn, k); else memcpy(k, key, kn);
-    Sha512 s; for (int i = 0; i < 128; i++) pad[i] = k[i] ^ 0x36; sha512_init(&s, hl); sha512_up(&s, pad, 128); sha512_up(&s, m, mn); sha512_fin(&s, ih);
+    if (hl == 32) { own_hmac256(key, kn, m, mn, out); return; }
+    u8 k[128] = { 0 }, pad[128], ih[64]; if (kn > 128) own_hash_n(hl, key, kn, k); else memcpy(k, key, kn);
+    OwnSha512 s; for (int i = 0; i < 128; i++) pad[i] = k[i] ^ 0x36; sha512_init(&s, hl); sha512_up(&s, pad, 128); sha512_up(&s, m, mn); sha512_fin(&s, ih);
     for (int i = 0; i < 128; i++) pad[i] = k[i] ^ 0x5c; sha512_init(&s, hl); sha512_up(&s, pad, 128); sha512_up(&s, ih, hl); sha512_fin(&s, out);
 }
-static void hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t sn, const u8 *info, size_t inn, u8 *out, size_t on) { /* RFC 5869; on <= 255 hl, inn <= 256 */
+static void own_hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t sn, const u8 *info, size_t inn, u8 *out, size_t on) { /* RFC 5869; on <= 255 hl, inn <= 256 */
     u8 prk[64], t[64 + 256 + 1], blk[64]; size_t tn = 0; hmac_n(hl, salt, sn, ikm, in, prk);
     for (u8 c = 1; on; c++) { memcpy(t + tn, info, inn); t[tn + inn] = c; hmac_n(hl, prk, hl, t, tn + inn + 1, blk); size_t k = on < (size_t)hl ? on : (size_t)hl; memcpy(out, blk, k); out += k; on -= k; memcpy(t, blk, hl); tn = hl; }
 }
-static void hkdf_extract(const u8 *salt, size_t sn, const u8 *ikm, size_t in, u8 *prk) { hmac256(salt, sn, ikm, in, prk); }
+static void hkdf_extract(const u8 *salt, size_t sn, const u8 *ikm, size_t in, u8 *prk) { own_hmac256(salt, sn, ikm, in, prk); }
 static void hkdf_expand(const u8 *prk, const u8 *info, size_t inn, u8 *out, size_t on) {
     u8 t[32 + 256 + 1], prev[32]; size_t tn = 0;
     for (u8 c = 1; on; c++) { size_t m = 0; if (c > 1) { memcpy(t, prev, 32); m = 32; } memcpy(t + m, info, inn); m += inn; t[m++] = c;
-        hmac256(prk, 32, t, m, prev); size_t k = on < 32 ? on : 32; memcpy(out + tn, prev, k); tn += k; on -= k; }
+        own_hmac256(prk, 32, t, m, prev); size_t k = on < 32 ? on : 32; memcpy(out + tn, prev, k); tn += k; on -= k; }
 }
 static void hkdf_label(const u8 *secret, const char *label, const u8 *ctx, size_t cn, u8 *out, size_t on) { /* TLS 1.3 HKDF-Expand-Label */
     u8 info[2 + 1 + 6 + 32 + 1 + 64]; size_t ln = strlen(label), n = 0;
@@ -212,19 +214,19 @@ static void ghash(u8 *yb, const u8 *hb, const u8 *p, size_t n) { static int hw =
 #endif
 
 /* ---- AES-GCM with a 12-byte nonce and 16-byte tag (the TLS 1.3 record cipher) */
-typedef struct { Aes aes; u8 h[16]; } Gcm;
-static void gcm_init(Gcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init(&g->aes, key); aes_enc(&g->aes, z, g->h); }
-static void gcm_init256(Gcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init256(&g->aes, key); aes_enc(&g->aes, z, g->h); } /* AES-256-GCM: encrypted fields, Lockbox */
-static void gcm_ctr(const Gcm *g, const u8 *iv, const u8 *in, u8 *out, size_t n) {
+typedef struct { Aes aes; u8 h[16]; } OwnGcm;
+static void own_gcm_init(OwnGcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init(&g->aes, key); aes_enc(&g->aes, z, g->h); }
+static void own_gcm_init256(OwnGcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init256(&g->aes, key); aes_enc(&g->aes, z, g->h); } /* AES-256-GCM: encrypted fields, Lockbox */
+static void gcm_ctr(const OwnGcm *g, const u8 *iv, const u8 *in, u8 *out, size_t n) {
     u8 ctr[16], ks[16]; memcpy(ctr, iv, 12);
     for (u32 c = 2; n; c++) { wbe32(ctr + 12, c); aes_enc(&g->aes, ctr, ks); size_t k = n < 16 ? n : 16; for (size_t i = 0; i < k; i++) out[i] = in[i] ^ ks[i]; in += k; out += k; n -= k; }
 }
-static void gcm_tag(const Gcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *c, size_t cn, u8 *tag) {
+static void gcm_tag(const OwnGcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *c, size_t cn, u8 *tag) {
     u8 y[16] = { 0 }, lens[16], j0[16], ek[16]; ghash(y, g->h, aad, an); ghash(y, g->h, c, cn); wbe64(lens, (u64)an * 8); wbe64(lens + 8, (u64)cn * 8); ghash(y, g->h, lens, 16);
     memcpy(j0, iv, 12); wbe32(j0 + 12, 1); aes_enc(&g->aes, j0, ek); for (int i = 0; i < 16; i++) tag[i] = y[i] ^ ek[i];
 }
-static void gcm_seal(const Gcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *in, size_t n, u8 *out) { gcm_ctr(g, iv, in, out, n); gcm_tag(g, iv, aad, an, out, n, out + n); }
-static int gcm_open(const Gcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *in, size_t n, u8 *out) { /* n includes the tag; 0 if it does not verify */
+static void own_gcm_seal(const OwnGcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *in, size_t n, u8 *out) { gcm_ctr(g, iv, in, out, n); gcm_tag(g, iv, aad, an, out, n, out + n); }
+static int own_gcm_open(const OwnGcm *g, const u8 *iv, const u8 *aad, size_t an, const u8 *in, size_t n, u8 *out) { /* n includes the tag; 0 if it does not verify */
     if (n < 16) return 0; u8 t[16]; gcm_tag(g, iv, aad, an, in, n - 16, t); u8 d = 0; for (int i = 0; i < 16; i++) d |= t[i] ^ in[n - 16 + i];
     if (d) return 0; gcm_ctr(g, iv, in, out, n - 16); return 1;
 }
@@ -316,23 +318,23 @@ static const u8 *digest_info(int hl, size_t *n) {
     static const u8 d512[] = { 0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40 };
     *n = 19; return hl == 32 ? d256 : hl == 48 ? d384 : d512;
 }
-static int rsa_pkcs1_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int hl, const u8 *hash, const u8 *sig, size_t sn) {
+static int own_rsa_pkcs1_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int hl, const u8 *hash, const u8 *sig, size_t sn) {
     u8 em[4 * BN]; size_t k; if (!rsa_public(n, nn, e, en, sig, sn, em, &k)) return 0;
     size_t dn; const u8 *di = digest_info(hl, &dn); if (k < dn + hl + 11) return 0; size_t ps = k - 3 - dn - hl;
     if (em[0] != 0 || em[1] != 1 || em[2 + ps] != 0) return 0; for (size_t i = 0; i < ps; i++) if (em[2 + i] != 0xff) return 0;
     return !memcmp(em + 3 + ps, di, dn) && !memcmp(em + 3 + ps + dn, hash, hl);
 }
-static int rsa_pss_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int hl, const u8 *hash, const u8 *sig, size_t sn) { /* RFC 8017 EMSA-PSS, MGF1 with the same hash */
+static int own_rsa_pss_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int hl, const u8 *hash, const u8 *sig, size_t sn) { /* RFC 8017 EMSA-PSS, MGF1 with the same hash */
     u8 em[4 * BN]; size_t k; if (!rsa_public(n, nn, e, en, sig, sn, em, &k)) return 0;
     while (nn && !*n) { n++; nn--; } int bits = 8 * nn; for (u8 t = n[0]; !(t & 0x80); t <<= 1) bits--;
     size_t emb = bits - 1, emlen = (emb + 7) / 8; u8 *E = em + (k - emlen); if (k > emlen && em[0]) return 0;
     if (emlen < (size_t)hl * 2 + 2 || E[emlen - 1] != 0xbc) return 0;
     size_t dbn = emlen - hl - 1; u8 *H = E + dbn, db[4 * BN];
-    for (size_t off = 0, c = 0; off < dbn; c++) { u8 in[68], m[64]; memcpy(in, H, hl); wbe32(in + hl, c); hash_n(hl, in, hl + 4, m); for (int i = 0; i < hl && off < dbn; i++, off++) db[off] = E[off] ^ m[i]; }
+    for (size_t off = 0, c = 0; off < dbn; c++) { u8 in[68], m[64]; memcpy(in, H, hl); wbe32(in + hl, c); own_hash_n(hl, in, hl + 4, m); for (int i = 0; i < hl && off < dbn; i++, off++) db[off] = E[off] ^ m[i]; }
     int top = 8 * emlen - emb; if (E[0] >> (8 - top)) return 0; db[0] &= 0xff >> top;
     size_t i = 0; while (i < dbn && !db[i]) i++; if (i == dbn || db[i] != 1) return 0; i++;
     u8 mp[8 + 64 + 4 * BN] = { 0 }; size_t sl = dbn - i; memcpy(mp + 8, hash, hl); memcpy(mp + 8 + hl, db + i, sl);
-    u8 h2[64]; hash_n(hl, mp, 8 + hl + sl, h2); return !memcmp(h2, H, hl);
+    u8 h2[64]; own_hash_n(hl, mp, 8 + hl + sl, h2); return !memcmp(h2, H, hl);
 }
 
 /* ---- DER (X.509 in src/tls.c, private keys below) */
@@ -391,7 +393,7 @@ static void ec_add(Pt *r, const Pt *p, const Pt *q) {
     fadd(t, p->z, q->z); fmul(t, t, t); fsub(t, t, z1); fsub(t, t, z2); fmul(o.z, t, h); o.inf = 0; *r = o;
 }
 static void ec_mul(Pt *r, const Pt *p, const u32 *k, int nk) { Pt a; a.inf = 1; for (int i = 32 * nk - 1; i >= 0; i--) { ec_dbl(&a, &a); if (k[i / 32] >> (i % 32) & 1) ec_add(&a, &a, p); } *r = a; }
-static int ecdsa_verify(int cv, const u8 *pub, size_t pn, const u8 *hash, size_t hl, const u8 *r8, size_t rn, const u8 *s8, size_t sn) { /* pub = 04 X Y */
+static int own_ecdsa_verify(int cv, const u8 *pub, size_t pn, const u8 *hash, size_t hl, const u8 *r8, size_t rn, const u8 *s8, size_t sn) { /* pub = 04 X Y */
     const Curve *c = &curves[cv]; int B = c->bytes; if (pn != (size_t)(1 + 2 * B) || pub[0] != 4) return 0;
     u8 pb[48], nb[48]; unhex(pb, c->p, B); unhex(nb, c->n, B); Mont mp, mn; mont_init(&mp, pb, B); mont_init(&mn, nb, B); int k = mp.k;
     while (rn && !*r8) { r8++; rn--; } while (sn && !*s8) { s8++; sn--; } if (!rn || !sn || rn > (size_t)B || sn > (size_t)B) return 0;
@@ -498,37 +500,37 @@ static int p3_load(P3 *r, const u8 *pub, size_t n) { /* uncompressed 04 X Y, che
     u64 l[4], rt[4], t[4]; m4_mul(&p256p, l, r->y, r->y); m4_mul(&p256p, rt, r->x, r->x); m4_mul(&p256p, rt, rt, r->x); /* y^2 = x^3 - 3x + b */
     m4_add(&p256p, t, r->x, r->x); m4_add(&p256p, t, t, r->x); m4_sub(&p256p, rt, rt, t); m4_add(&p256p, rt, rt, p256b); return !memcmp(l, rt, 32);
 }
-static int p256_scalar_ok(const u8 *d) { p256_init(); u64 k[4], z = 0; m4_from_be(k, d); for (int i = 0; i < 4; i++) z |= k[i]; return z && m4_lt(k, p256n.m); } /* 1 <= d < n */
-static int p256_pub(const u8 *d, u8 *pub) { /* 65 bytes 04 X Y for private scalar d (32 bytes, big-endian) */
-    p256_init(); if (!p256_scalar_ok(d)) return 0; P3 G, Q; memcpy(G.x, p256gx, 32); memcpy(G.y, p256gy, 32); memcpy(G.z, p256p.one, 32);
+static int own_p256_scalar_ok(const u8 *d) { p256_init(); u64 k[4], z = 0; m4_from_be(k, d); for (int i = 0; i < 4; i++) z |= k[i]; return z && m4_lt(k, p256n.m); } /* 1 <= d < n */
+static int own_p256_pub(const u8 *d, u8 *pub) { /* 65 bytes 04 X Y for private scalar d (32 bytes, big-endian) */
+    p256_init(); if (!own_p256_scalar_ok(d)) return 0; P3 G, Q; memcpy(G.x, p256gx, 32); memcpy(G.y, p256gy, 32); memcpy(G.z, p256p.one, 32);
     u64 k[4]; m4_from_be(k, d); p3_mul(&Q, &G, k); pub[0] = 4; int ok = p3_affine(&Q, pub + 1, pub + 33); memset(k, 0, 32); return ok;
 }
-static int p256_ecdh(const u8 *d, const u8 *peer, size_t pn, u8 *shared) { /* the x coordinate of d * peer; 0 if peer is not a point of the curve */
-    p256_init(); P3 Q, S; if (!p256_scalar_ok(d) || !p3_load(&Q, peer, pn)) return 0; u64 k[4]; m4_from_be(k, d); p3_mul(&S, &Q, k); memset(k, 0, 32);
+static int own_p256_ecdh(const u8 *d, const u8 *peer, size_t pn, u8 *shared) { /* the x coordinate of d * peer; 0 if peer is not a point of the curve */
+    p256_init(); P3 Q, S; if (!own_p256_scalar_ok(d) || !p3_load(&Q, peer, pn)) return 0; u64 k[4]; m4_from_be(k, d); p3_mul(&S, &Q, k); memset(k, 0, 32);
     return p3_affine(&S, shared, 0);
 }
 /* ES256: r || s (64 bytes, the JOSE form) over SHA-256(msg), with k from RFC 6979 so equal inputs sign equally and no
  * entropy is needed: the signature is a function of the key and the message, which keeps (sign ...) a pure function. */
-static int p256_sign(const u8 *d, const u8 *msg, size_t mn, u8 *sig) {
-    p256_init(); if (!p256_scalar_ok(d)) return 0; u8 h[32], V[32], K[32], buf[32 + 1 + 64], T[32]; sha256(msg, mn, h);
+static int own_p256_sign(const u8 *d, const u8 *msg, size_t mn, u8 *sig) {
+    p256_init(); if (!own_p256_scalar_ok(d)) return 0; u8 h[32], V[32], K[32], buf[32 + 1 + 64], T[32]; own_sha256(msg, mn, h);
     u64 e[4], t[4]; m4_from_be(e, h); if (!m4_sub_raw(t, e, p256n.m)) memcpy(e, t, 32); u8 h2[32]; m4_to_be(h2, e); /* bits2octets: h mod n */
     memset(V, 1, 32); memset(K, 0, 32);
-    for (int round = 0; round < 2; round++) { memcpy(buf, V, 32); buf[32] = round; memcpy(buf + 33, d, 32); memcpy(buf + 65, h2, 32); hmac256(K, 32, buf, 97, K); hmac256(K, 32, V, 32, V); }
-    for (;;) { hmac256(K, 32, V, 32, V); memcpy(T, V, 32);
-        if (p256_scalar_ok(T)) { u64 k[4], x[4], dm[4], em[4], rm[4], ki[4], s[4]; u8 rx[32]; P3 G, R;
+    for (int round = 0; round < 2; round++) { memcpy(buf, V, 32); buf[32] = round; memcpy(buf + 33, d, 32); memcpy(buf + 65, h2, 32); own_hmac256(K, 32, buf, 97, K); own_hmac256(K, 32, V, 32, V); }
+    for (;;) { own_hmac256(K, 32, V, 32, V); memcpy(T, V, 32);
+        if (own_p256_scalar_ok(T)) { u64 k[4], x[4], dm[4], em[4], rm[4], ki[4], s[4]; u8 rx[32]; P3 G, R;
             memcpy(G.x, p256gx, 32); memcpy(G.y, p256gy, 32); memcpy(G.z, p256p.one, 32); m4_from_be(k, T); p3_mul(&R, &G, k); p3_affine(&R, rx, 0);
             m4_from_be(x, rx); if (!m4_sub_raw(t, x, p256n.m)) memcpy(x, t, 32); /* r = x mod n */
             u64 z = x[0] | x[1] | x[2] | x[3];
             if (z) { m4_to(&p256n, rm, x); m4_from_be(dm, d); m4_to(&p256n, dm, dm); m4_to(&p256n, em, e); m4_to(&p256n, ki, k); m4_inv(&p256n, ki, ki);
                 m4_mul(&p256n, s, rm, dm); m4_add(&p256n, s, s, em); m4_mul(&p256n, s, s, ki); m4_out(&p256n, s, s); memset(k, 0, 32); memset(dm, 0, 32); memset(ki, 0, 32);
                 if (s[0] | s[1] | s[2] | s[3]) { m4_to_be(sig, x); m4_to_be(sig + 32, s); return 1; } } }
-        memcpy(buf, V, 32); buf[32] = 0; hmac256(K, 32, buf, 33, K); hmac256(K, 32, V, 32, V); }
+        memcpy(buf, V, 32); buf[32] = 0; own_hmac256(K, 32, buf, 33, K); own_hmac256(K, 32, V, 32, V); }
 }
 /* RSASSA-PKCS1-v1_5 with SHA-256 (RS256: Google service-account tokens, for FCM).  em^d mod n with a ladder that
  * multiplies on every bit and selects under a mask, over the masked Montgomery reduction above. */
-static int rsa_pkcs1_sign(const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *msg, size_t mn, u8 *sig, size_t *sn) {
+static int own_rsa_pkcs1_sign(const u8 *n, size_t nn, const u8 *d, size_t dn, const u8 *msg, size_t mn, u8 *sig, size_t *sn) {
     while (nn && !*n) { n++; nn--; } Mont m; if (nn < 128 || !mont_init(&m, n, nn)) return 0;
-    u8 em[4 * BN], h[32]; size_t dil; const u8 *di = digest_info(32, &dil); sha256(msg, mn, h);
+    u8 em[4 * BN], h[32]; size_t dil; const u8 *di = digest_info(32, &dil); own_sha256(msg, mn, h);
     size_t ps = nn - 3 - dil - 32; em[0] = 0; em[1] = 1; memset(em + 2, 0xff, ps); em[2 + ps] = 0; memcpy(em + 3 + ps, di, dil); memcpy(em + 3 + ps + dil, h, 32);
     u32 x[BN], a[BN], t[BN], o[BN] = { 1 }; bn_from(t, m.k, em, nn); mont_mul(&m, a, t, m.rr); memcpy(x, m.one, m.k * 4);
     for (size_t i = 0; i < dn; i++) for (int b = 7; b >= 0; b--) { mont_mul(&m, x, x, x); mont_mul(&m, t, x, a); u32 mk = 0 - (u32)(d[i] >> b & 1); for (int j = 0; j < m.k; j++) x[j] = (x[j] & ~mk) | (t[j] & mk); }
@@ -536,7 +538,7 @@ static int rsa_pkcs1_sign(const u8 *n, size_t nn, const u8 *d, size_t dn, const 
 }
 /* ---- private keys from PEM: PKCS#8 "PRIVATE KEY" (RSA or EC P-256), SEC1 "EC PRIVATE KEY", PKCS#1 "RSA PRIVATE KEY";
  * or a P-256 scalar as 32 raw bytes or 43 characters of base64url (how web-push tools print VAPID keys). */
-typedef struct { int kind; u8 ec[32]; u8 n[512], d[512]; size_t nn, dn; } PKey; /* kind 1 RSA, 2 EC P-256 */
+typedef struct { int kind; u8 ec[32]; u8 n[512], d[512], e[8]; size_t nn, dn, en; } PKey; /* kind 1 RSA, 2 EC P-256 */
 static size_t pem_b64(const char *s, size_t n, u8 *o, size_t on) { /* base64 or base64url, whitespace skipped */
     size_t k = 0; u32 acc = 0; int bits = 0;
     for (size_t i = 0; i < n; i++) { int c = s[i], v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
@@ -545,14 +547,14 @@ static size_t pem_b64(const char *s, size_t n, u8 *o, size_t on) { /* base64 or 
 }
 static int der_int(Der *in, Der *v) { if (!der_want(in, 2, v)) return 0; while (v->n > 1 && !v->p[0]) { v->p++; v->n--; } return 1; }
 static int pkey_rsa(Der s, PKey *k) { Der seq, v, e; if (!der_want(&s, 0x30, &seq) || !der_int(&seq, &v) || !der_int(&seq, &v) || v.n > 512) return 0; memcpy(k->n, v.p, v.n); k->nn = v.n;
-    if (!der_int(&seq, &e) || !der_int(&seq, &v) || v.n > 512) return 0; memcpy(k->d, v.p, v.n); k->dn = v.n; k->kind = 1; return k->nn >= 128; }
+    if (!der_int(&seq, &e) || e.n > 8 || !der_int(&seq, &v) || v.n > 512) return 0; memcpy(k->e, e.p, e.n); k->en = e.n; memcpy(k->d, v.p, v.n); k->dn = v.n; k->kind = 1; return k->nn >= 128; }
 static int pkey_ec(Der s, PKey *k) { Der seq, v; if (!der_want(&s, 0x30, &seq) || !der_int(&seq, &v) || !der_want(&seq, 4, &v) || v.n > 32) return 0;
-    memset(k->ec, 0, 32); memcpy(k->ec + 32 - v.n, v.p, v.n); k->kind = 2; return p256_scalar_ok(k->ec); }
+    memset(k->ec, 0, 32); memcpy(k->ec + 32 - v.n, v.p, v.n); k->kind = 2; return own_p256_scalar_ok(k->ec); }
 static int pkey_parse(const u8 *b, size_t n, PKey *k) { /* 1 if b holds a key */
     memset(k, 0, sizeof *k); const char *s = (const char *)b, *beg = memmem(s, n, "-----BEGIN ", 11);
     if (!beg) { size_t m = n; while (m && (s[m - 1] == '\n' || s[m - 1] == '\r' || s[m - 1] == ' ')) m--;
-        if (m == 32) { memcpy(k->ec, b, 32); k->kind = 2; return p256_scalar_ok(k->ec); }
-        if (m == 43 || m == 44) { u8 o[33]; if (pem_b64(s, m, o, 33) == 32) { memcpy(k->ec, o, 32); k->kind = 2; return p256_scalar_ok(k->ec); } }
+        if (m == 32) { memcpy(k->ec, b, 32); k->kind = 2; return own_p256_scalar_ok(k->ec); }
+        if (m == 43 || m == 44) { u8 o[33]; if (pem_b64(s, m, o, 33) == 32) { memcpy(k->ec, o, 32); k->kind = 2; return own_p256_scalar_ok(k->ec); } }
         return 0; }
     const char *lab = beg + 11, *le = memmem(lab, n - (lab - s), "-----", 5); if (!le) return 0;
     const char *end = memmem(le + 5, n - (le + 5 - s), "-----END", 8); if (!end) return 0;

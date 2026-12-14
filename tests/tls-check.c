@@ -14,6 +14,22 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netdb.h>
+#ifndef PURE_OWN_CRYPTO
+#include <openssl/aead.h>
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
+#include <openssl/ecdsa.h>
+#include <openssl/err.h>
+#include <openssl/hkdf.h>
+#include <openssl/hmac.h>
+#include <openssl/nid.h>
+#include <openssl/rsa.h>
+#include <openssl/sha.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#endif
 typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
 static void die(const char *f, ...) { va_list a; va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -23,7 +39,9 @@ typedef struct { char *p; size_t n, cap; } Buf;
 static void bput(Buf *b, const void *s, size_t n) { if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); } if (n) memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0; }
 static void bprintf(Buf *b, const char *f, ...) { char tmp[4096]; va_list a; va_start(a, f); int n = vsnprintf(tmp, sizeof tmp, f, a); va_end(a); bput(b, tmp, n); }
 #include "../src/crypto.c"
+#include "../src/foreign.c"
 #include "../src/tls.c"
+#include "../src/foreign_tls.c"
 #include "../src/sign.c"
 static int bad, ok;
 static void hex(const u8 *p, size_t n, char *o) { for (size_t i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", p[i]); }
@@ -78,10 +96,10 @@ static int vectors(void) {
       FILE *f = fopen("tests/ec-test.pem", "rb"); u8 fb[8192]; size_t fn = f ? fread(fb, 1, sizeof fb, f) : 0; if (f) fclose(f);
       if (!pkey_parse(fb, fn, &ka) || ka.kind != 2) { bad++; puts("MISMATCH pkcs8 ec key"); } else check("pkcs8 ec key", ka.ec, 32, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
       f = fopen("tests/rsa-test.pem", "rb"); fn = f ? fread(fb, 1, sizeof fb, f) : 0; if (f) fclose(f); u8 rs[512]; size_t rn;
-      if (!pkey_parse(fb, fn, &ka) || ka.kind != 1 || !rsa_pkcs1_sign(ka.n, ka.nn, ka.d, ka.dn, (const u8 *)"pure rs256 vector", 17, rs, &rn)) { bad++; puts("MISMATCH rsa key or signing"); }
+      if (!pkey_parse(fb, fn, &ka) || ka.kind != 1 || !rsa_sign256(&ka, (const u8 *)"pure rs256 vector", 17, rs, &rn)) { bad++; puts("MISMATCH rsa key or signing"); }
       else { check("rs256 against openssl dgst -sign", rs, rn, "4c852c6e7016c94d0ff6f38a9efdc792d1c512659465c10a2aa60e0c86927a28496137fa331e820bc775557e51e30d4b2b44fd56e37da2d68ece4aae1e48d2ea8d85f5484a9c3084cadf048cff4af81ef9e4743c2d6d61a0a725b98b868118b963169dade160dbbb0974830f56e818c60a6ea445892a49b363e618b3cdfc1a3935d3cf86fc1e2c2e2547e988e1bed06c986b3d93cd98713046b56ce88a66af738a456a33540791937a714f7ef3d508f4d4967a477433869f9457a08932d53ff9354fe8941cd6132f7146dde863c39c843b6dff87d599a4f67ac43c318264a5928d93ae7165d9b082f03853dac6c8c192ea530dbe3c58b9065bfc22e669c4accc"); }
       double t0 = now(); for (int i = 0; i < 100; i++) p256_sign(d, (const u8 *)"x", 1, sig); double t1 = now(); for (int i = 0; i < 100; i++) p256_ecdh(d, pub, 65, z1); double t2 = now();
-      if (ka.kind == 1) for (int i = 0; i < 10; i++) rsa_pkcs1_sign(ka.n, ka.nn, ka.d, ka.dn, (const u8 *)"x", 1, rs, &rn); double t3 = now();
+      if (ka.kind == 1) for (int i = 0; i < 10; i++) rsa_sign256(&ka, (const u8 *)"x", 1, rs, &rn); double t3 = now();
       printf("es256 sign %.0f us, p256 ecdh %.0f us, rs256 sign (2048) %.1f ms\n", (t1 - t0) * 1e4, (t2 - t1) * 1e4, (t3 - t2) * 1e2); }
     { /* the GET example of the S3 SigV4 documentation ("Signature Calculations for the Authorization Header") */
       const char *e = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -91,7 +109,7 @@ static int vectors(void) {
     { u8 mb[1 << 20]; memset(mb, 7, sizeof mb); Gcm g; memset(k, 1, 16); gcm_init(&g, k); u8 *ct = xmalloc(sizeof mb + 16); double t0 = now(); for (int i = 0; i < 64; i++) gcm_seal(&g, iv, 0, 0, mb, sizeof mb, ct);
       double t1 = now(); u8 s[32], p[32]; memset(s, 3, 32); memset(p, 9, 32); for (int i = 0; i < 100; i++) x25519(o, s, p); double t2 = now();
       printf("aes-128-gcm %.0f MB/s, x25519 %.1f us\n", 64 / (t1 - t0), (t2 - t1) * 1e4); free(ct); }
-    printf("tls-check: %d vectors ok, %d bad\n", ok, bad); return bad != 0;
+    printf("tls-check (%s): %d vectors ok, %d bad\n", fx_name(), ok, bad); return bad != 0;
 }
 static int dial(const char *host, const char *port) {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai; if (getaddrinfo(host, port, &hints, &ai)) die("cannot resolve %s", host);
@@ -109,7 +127,7 @@ int main(int argc, char **argv) {
     double t0 = now(); Tls *t = tls_new(name); int sent_req = 0; char rq[512]; snprintf(rq, sizeof rq, "GET / HTTP/1.1\r\nhost: %s\r\nconnection: close\r\n\r\n", name);
     for (;;) {
         if (t->out.n) { if (write(fd, t->out.p, t->out.n) != (ssize_t)t->out.n) die("write"); t->out.n = 0; }
-        if (t->st == 3 && !sent_req) { printf("handshake ok in %.2f ms, %d certificates\n", (now() - t0) * 1e3, t->nchain); tls_send(t, rq, strlen(rq)); sent_req = 1; continue; }
+        if (t->st == 3 && !sent_req) { printf("handshake ok in %.2f ms (%s)\n", (now() - t0) * 1e3, fx_name()); tls_send(t, rq, strlen(rq)); sent_req = 1; continue; }
         u8 b[16384]; ssize_t r = read(fd, b, sizeof b); if (r <= 0) break;
         if (tls_feed(t, b, r)) { printf("TLS FAILED: %s\n", t->err); return 1; }
         if (t->st == 4) break; }

@@ -6,6 +6,7 @@ APP_DIR=${1:?usage: install.sh APP_DIR}
 here=$(cd "$(dirname "$0")" && pwd)
 id pure >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pure --shell /usr/sbin/nologin pure
 install -m 0755 "$here/../build/pure-a64" /usr/local/bin/pure
+install -d -m 0755 /usr/local/share/doc/pure && install -m 0644 "$here"/../build/aws-lc-*/src/LICENSE /usr/local/share/doc/pure/AWS-LC-LICENSE # linked in (docs/foreign.md)
 install -d -o root -g root -m 0755 /srv/pure/app
 install -m 0644 "$APP_DIR"/*.pure /srv/pure/app/
 install -m 0644 "$here/../lib/bytes.pure" "$here/../framework/http.pure" /srv/pure/app/ # the web framework the entry runs on (docs/architecture.md)
