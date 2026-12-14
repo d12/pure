@@ -1,4 +1,4 @@
-; load: lib/bytes.pure
+; load: lib/bytes.pure lib/fm.pure
 ; Pure standard library: floating point.  The type float and its primitives are in the core (docs/float.md):
 ;   (f+ a b) (f- a b) (f* a b) (f/ a b) (fmin a b) (fmax a b) (fneg a) (fabs a) (fsqrt a)
 ;   (ffloor a) (fceil a) (ftrunc a) (fround a) ; round: half away from zero, as Ruby and C round
@@ -42,8 +42,32 @@
     (if (and (>= n 2) (and (== (bget t (- n 1) 0) 48) (== (bget t (- n 2) 0) 46))) (bytes.slice t 0 (- n 2))
       (let e (bytes.find t ".0e") (if (>= e 0) (bytes.concat (bytes.slice t 0 e) (bytes.slice t (+ e 2) n)) t))))))
 
+; printf's %.Nf and %.Ne: the exact binary value rounded half to even (as C and Python print), places in [0, 1100]
+(def float.zero-dg ((x float)) fm.dg (if (f== x 0.0) (new fm.dg (arr 1 i 0) 0) (fm.exact x)))
+(def float.special ((x float)) bytes (if (fnan x) "nan" (if (fm.neg x) "-inf" "inf")))
+(def float.fixed ((x float) places) bytes ; (float.fixed 2.675 2) = "2.67" (2.675 is 2.67499999...), "-0.00" keeps the sign
+  (if (not (float.finite x)) (float.special x) (let p (max 0 (min 1100 places)) (let sg (if (fm.neg x) 1 0)
+    (let g (float.zero-dg x) (let top (+ (. fm.dg e g) 1) (let keep (+ (+ top 1) p) ; a 0 in front takes the carry of 9.99 -> 10.0
+      (let r (if (<= keep 0) (new fm.dg (arr 1 i 0) 0)
+               (fm.round-to (new fm.dg (arr (+ (len (. fm.dg d g)) 1) i (if (== i 0) 0 (get (. fm.dg d g) (- i 1) 0))) top) keep))
+        (let d (. fm.dg d r) (let rt (. fm.dg e r) (let hi (max rt 0) ; digit of 10^k is d[rt - k]
+          (let s (while k 0 (+ hi 1) s hi (and (> s 0) (== (get d (- rt s) 0) 0)) (- s 1)) (let ni (+ s 1)
+            (bytes (+ (+ sg ni) (if (> p 0) (+ p 1) 0)) i (if (< i sg) 45 (let j (- i sg)
+              (if (< j ni) (+ 48 (get d (- rt (- s j)) 0)) (if (== j ni) 46 (+ 48 (get d (+ rt (- j ni)) 0))))))))))))))))))))
+(def float.sci ((x float) places) bytes ; (float.sci 1234.5 2) = "1.23e+03"
+  (if (not (float.finite x)) (float.special x) (let p (max 0 (min 1100 places))
+    (let r (fm.round-to (float.zero-dg x) (+ p 1)) (let d (. fm.dg d r) (let e (if (f== x 0.0) 0 (. fm.dg e r))
+      (let m (bytes (if (> p 0) (+ p 2) 1) i (if (== i 1) 46 (+ 48 (get d (if (== i 0) 0 (- i 1)) 0))))
+        (let ae (if (< e 0) (neg e) e)
+          (bytes.cat3 (if (fm.neg x) (bytes.concat "-" m) m) (if (< e 0) "e-" "e+") (bytes.concat (if (< ae 10) "0" "") (bytes.format-int ae)))))))))))
+
 (test float-basics (and (f== (float.hypot 3.0 4.0) 5.0) (and (== (float.sign -2.5) -1) (not (float.finite (float.inf))))))
 (test float-fmt (and (bytes-same (f->bytes 2.5) "2.5") (and (bytes-same (f->bytes 1e100) "1.0e+100") (bytes-same (float.json (float.nan)) "null"))))
+(test float-fixed (and (bytes-same (float.fixed 2.675 2) "2.67") (and (bytes-same (float.fixed 0.5 0) "0") (and (bytes-same (float.fixed 1.5 0) "2")
+  (and (bytes-same (float.fixed 9.995 2) "9.99") (and (bytes-same (float.fixed 99.5 0) "100") (and (bytes-same (float.fixed -0.001 2) "-0.00")
+  (and (bytes-same (float.fixed 1e22 1) "10000000000000000000000.0") (and (bytes-same (float.fixed 0.0 3) "0.000") (bytes-same (float.fixed (fneg (float.inf)) 2) "-inf"))))))))))
+(test float-sci (and (bytes-same (float.sci 1234.5 2) "1.23e+03") (and (bytes-same (float.sci 9.99 1) "1.0e+01") (and (bytes-same (float.sci 0.0 2) "0.00e+00")
+  (and (bytes-same (float.sci -1e-300 0) "-1e-300") (bytes-same (float.sci 5e-324 3) "4.941e-324"))))))
 (test float-js (and (bytes-same (float.js 3.0) "3") (and (bytes-same (float.js 2.5) "2.5") (bytes-same (float.js 1e21) "1e+21"))))
 (test float-round (and (f== (float.round-to 2.675 2) 2.68) (f== (float.round-to -1.5 0) -2.0)))
 (test float-sum (f== (float.sum (arr 10 i 0.1)) 1.0))
