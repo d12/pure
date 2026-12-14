@@ -1,0 +1,38 @@
+; load: lib/bytes.pure lib/sys.pure
+; sha256sum: the SHA-256 of files of any size, read a span at a time and hashed as they arrive (sha256-more carries the
+; running hash between steps as a value, sha256-end finishes it), so memory is one span whatever the files' sizes.
+;   pure run lib/bytes.pure lib/sys.pure examples/sum.pure sum.main FILE... [--span BYTES]
+(rec sum.st (files (arr bytes)) (i int) (h bytes) (span int))
+(rec sum.in (args (arr bytes)) (step int) (state sum.st) (spans (arr sys.got)))
+(rec sum.out (out bytes) (err bytes) (code int) (again int) (state sum.st) (span (arr sys.span)))
+(def sum.none () (arr sys.span) (arr 0 i (new sys.span "" 0 0)))
+(def sum.ask ((st sum.st) at) (arr sys.span) (arr 1 i (new sys.span (get (. sum.st files st) (. sum.st i st) "") at (. sum.st span st))))
+(def sum.line ((h bytes) (path bytes)) bytes (bytes.join (arr 4 i (if (== i 0) (bytes.hex h) (if (== i 1) "  " (if (== i 2) path "\n"))))))
+(def sum.next ((st sum.st) (out bytes) (err bytes) code) sum.out ; on to the next file, or stop
+  (let n (+ (. sum.st i st) 1) (let s2 (new sum.st (. sum.st files st) n "" (. sum.st span st))
+    (if (< n (len (. sum.st files st))) (new sum.out out err code 1 s2 (sum.ask s2 0)) (new sum.out out err code 0 s2 (sum.none))))))
+(def sum.main ((x sum.in)) sum.out
+  (let st (. sum.in state x)
+    (if (== (. sum.in step x) 0)
+      (let a (. sum.in args x) (let fs (sys.positional a (sys.split "--span" 44))
+        (if (== (len fs) 0) (new sum.out "" "usage: sum FILE... [--span BYTES]\n" 2 0 st (sum.none))
+          (let s0 (new sum.st fs 0 "" (max 1 (sys.option-int a "--span" 4194304))) (new sum.out "" "" 0 1 s0 (sum.ask s0 0))))))
+      (let g (get (. sum.in spans x) 0 (new sys.got "" 0 0 "" 0)) (let path (. sys.got path g)
+        (if (not (. sys.got ok g)) (sum.next st "" (bytes.cat3 "sum: cannot read " path "\n") 1)
+          (let h (sha256-more (. sum.st h st) (. sys.got data g)) (let end (+ (. sys.got at g) (len (. sys.got data g)))
+            (if (>= end (. sys.got size g)) (sum.next st (sum.line (sha256-end h) path) "" 0)
+              (new sum.out "" "" 0 1 (new sum.st (. sum.st files st) (. sum.st i st) h (. sum.st span st)) (sum.ask st end)))))))))))
+
+; the hash in pieces is the hash of the whole, however it is cut
+(def sum.cut ((s bytes) k) bytes ; sha256 of s fed k bytes at a time
+  (sha256-end (for i 0 (/ (+ (len s) (- k 1)) k) h "" (sha256-more h (bytes.slice s (* i k) (+ (* i k) k))))))
+(def sum.text () bytes (bytes 1000 i (+ 97 (% (* i 7) 26))))
+(test sum-pieces-agree (let s (sum.text) (and (bytes.eq (sum.cut s 1000) (sha256 s)) (and (bytes.eq (sum.cut s 1) (sha256 s)) (and (bytes.eq (sum.cut s 63) (sha256 s)) (bytes.eq (sum.cut s 64) (sha256 s)))))))
+(test sum-empty (and (bytes.eq (sha256-end "") (sha256 "")) (bytes.eq (sha256-end (sha256-more "" "")) (sha256 ""))))
+(test sum-state-shape (let h (sha256-more "" "abc") (and (== (len h) 43) (== (len (sha256-more h (sum.text))) (+ 40 (% 1003 64))))))
+(test sum-bad-state-is-fresh (bytes.eq (sha256-end (sha256-more "junk" "abc")) (sha256 "abc")))
+(test sum-steps (let o (sum.main (new sum.in (sys.split "a b" 32) 1 (new sum.st (sys.split "a b" 32) 0 "" 4) (arr 1 i (new sys.got "a" 1 0 "abc" 3))))
+  (and (bytes.eq (. sum.out out o) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a\n") (bytes.eq (. sys.span path (get (. sum.out span o) 0 (new sys.span "" 0 0))) "b"))))
+(prove sum-end-is-32-bytes ((h bytes)) (== (len (sha256-end h)) 32))
+(prove sum-state-length ((h bytes) (m bytes)) (let s (sha256-more h m) (and (>= (len s) 40) (< (len s) 104))))
+(prove wrong-sum-more-is-a-digest ((h bytes) (m bytes)) (== (len (sha256-more h m)) 32))

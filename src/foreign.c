@@ -212,3 +212,19 @@ static int rsa_sign256(const PKey *pk, const u8 *msg, size_t mn, u8 *sig, size_t
     return ok;
 }
 #endif
+/* a running SHA-256 as a value (the sha256-more / sha256-end primitives): the state words, the byte count, then the
+ * count mod 64 bytes not yet compressed, all big-endian; loaded into and saved from both contexts, so check mode
+ * compares AWS-LC's state with the in-tree one after every update */
+static void own_sha256_load(OwnSha256 *o, const u32 *h, u64 cnt, const u8 *pend) { memcpy(o->h, h, 32); o->n = cnt; memcpy(o->b, pend, cnt % 64); }
+#ifdef PURE_OWN_CRYPTO
+static void sha256_load(Sha256 *s, const u32 *h, u64 cnt, const u8 *pend) { own_sha256_load(s, h, cnt, pend); }
+static void sha256_save(Sha256 *s, u32 *h, u64 *cnt, u8 *pend) { memcpy(h, s->h, 32); *cnt = s->n; memcpy(pend, s->b, s->n % 64); }
+#else
+static void sha256_load(Sha256 *s, const u32 *h, u64 cnt, const u8 *pend) { int m = fxm();
+    if (m != 1) { memset(&s->c, 0, sizeof s->c); memcpy(s->c.h, h, 32); s->c.Nl = (u32)(cnt << 3); s->c.Nh = (u32)(cnt >> 29); s->c.num = cnt % 64; memcpy(s->c.data, pend, cnt % 64); s->c.md_len = 32; }
+    if (m) own_sha256_load(&s->o, h, cnt, pend); }
+static void sha256_save(Sha256 *s, u32 *h, u64 *cnt, u8 *pend) { int m = fxm();
+    if (m == 1) { memcpy(h, s->o.h, 32); *cnt = s->o.n; memcpy(pend, s->o.b, s->o.n % 64); return; }
+    memcpy(h, s->c.h, 32); *cnt = (u64)s->c.Nh << 29 | s->c.Nl >> 3; if (s->c.num != *cnt % 64) fx_broke("SHA256_Update", "byte count and pending bytes disagree"); memcpy(pend, s->c.data, *cnt % 64);
+    if (m == 2 && (memcmp(h, s->o.h, 32) || *cnt != s->o.n || memcmp(pend, s->o.b, *cnt % 64))) fx_differ("SHA-256 (streaming)"); }
+#endif
