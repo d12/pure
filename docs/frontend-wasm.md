@@ -66,6 +66,22 @@ Stage 5, Crux screens, has started with the gym's climbs list (`apps/crux/wasm/`
 
   The todo module was 6.9 KB gzipped before the view tree. The tree, with its accessibility attributes, costs about 1.7 KB of that. Preact's todo is 5.8 KB and React's 69.1 KB.
 
+  A second round shrank the generated code itself. Every function still means what it did, and the round is checked by `wasm-check` (0 differ on todo, zip, float, json and zl), 1,600 fuzzed tests and the five browser suites:
+  - A helper is emitted only when some function calls it, and otherwise as `unreachable`. The merge sorts and the 27 float helpers were in every module.
+  - Creating an array, bytes or a record is one helper call instead of about 40 bytes inline (clamp, the 4 GB check, the size, the length store).
+  - A record's block is allocated first and each field is stored as it is computed, without temporaries. Blocks never move, so a field that allocates only lands after its record.
+  - Outside loops, a `get`/`bget` whose default is a constant or a local calls a shared helper. Inside `for`/`while` bodies it stays inline. With the call everywhere, deflating 300 KB took 50% longer in node; with this split, the times are within noise of before.
+  - A condition is computed as an i32: `x == 0` is `eqz`, `and`/`or` stay i32, and a value is tested with `eqz; eqz` instead of a compare with 0.
+  - `local.set x` followed by `local.get x` is `local.tee x`.
+
+  | Module | Before (raw / gz) | After (raw / gz) |
+  |---|---|---|
+  | todo (`examples/ui.pure`) | 23,742 / 8,633 | 17,704 / 7,268 |
+  | sign-up (`examples/signup.pure`) | 27,829 / 10,487 | 21,665 / 9,090 |
+  | notes (`examples/screens.pure`) | 25,909 / 9,401 | 19,288 / 7,870 |
+
+  The todo module is now 0.4 KB above where it was before the view tree, so the tree's cost is mostly won back. It is still 1.5 KB above Preact's whole todo (5.8 KB), and `framework/ui.js` adds 4.0 KB gzipped as served (2.4 KB if minified). What is left is code: `bytes` (4.5 KB raw), `json` (3.4 KB, the effects' JSON and replies) and `view` (2.9 KB). Two steps would close the gap: effects sent to the shim in a flat encoding, so no JSON writer ships, and a minified shim. The time per event in Chromium is unchanged (0.22 ms over 200 events, which varies by ±0.1 ms from run to run).
+
 The Crux port is paused. The next front-end work is the framework and proofs for UIs.
 
 ## The short answer
