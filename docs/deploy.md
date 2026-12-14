@@ -146,7 +146,17 @@ sampling each worker's anonymous memory, descriptors and the database file every
 
 - Reads only (`SOAK_WRITES=0`), 2 minutes, 1.07 million requests: anonymous memory 35.9 MB at every sample, descriptors
   flat.
-- With writes, SOAK_RESULT
+- With writes (25% posts), 15 minutes: 8.73 million requests, 1.79 million commits, the database file from 64 MB to
+  1.24 GB. Anonymous memory rose to 184 MB (both workers) in the first 75 s while the `(cached ...)` caches filled,
+  then 187 MB at 4 minutes, 192 MB at 9 and 197.5 MB at 14: steps, each when the database file had grown by hundreds of
+  MB, flat in between (10 consecutive samples at 192.2 MB over 1.1 GB). Descriptors 30 to 37 throughout, 0 failed
+  requests; p50 128 µs, p99 1 ms from first byte to answer.
+
+The steps are one buffer: a checkpoint's node record (`dbs_em`, `src/dbstore.c`), found with an allocation hook
+(`em_put_leaf` -> `bput` reallocs of 0.86, 1.7, 3.4, 6.9 and 13.9 MB as checkpoints grew). It is filled up to the end
+of an 8 MB segment and then appended, so it doubles to at most twice a segment, and the sizes it passed through stay in
+the malloc heap: about 32 MB per worker at most, whatever the database's size. `tests/soak.py` fails above that, when
+descriptors grow, or when a request fails.
 
 Anonymous memory grows until the `(cached ...)` caches are full (`--cache-mb`, 64 MB per worker by default, CLOCK
 eviction after that) and then stays level; the committed database heap is shared memory and returns to the size-class

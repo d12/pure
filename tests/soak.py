@@ -100,11 +100,13 @@ print("health:", health[:240])
 srv.terminate(); srv.wait(timeout=30)
 after = [s for s in samples if s[0] * 60 >= warm]
 if len(after) < 4: print("soak: too short to judge"); sys.exit(0)
-late = after[len(after) // 2:]  # buffers sized to the largest checkpoint step up while the database grows; a leak keeps growing
+late = after[len(after) // 2:]
 (t1, a1, _, f1, d1, c1), (t2, a2, _, f2, d2, c2) = late[0], late[-1]
-nw = 2
+nw = 2; total = (after[-1][1] - after[0][1]) / nw
 slope = (a2 - a1) / max(t2 - t1, 1e-9) * 10 / nw
-print("second half: anonymous memory %+.2f MB per 10 min per worker (whole run after warm-up: %+.1f MB per worker), descriptors %+d, database %.0f bytes per commit"
-      % (slope, (after[-1][1] - after[0][1]) / nw, f2 - f1, (d2 - d1) * 1048576 / max(c2 - c1, 1)))
-bad = slope > 4.0 or f2 - f1 > 4 or any(isinstance(k, str) for k in count)
+print("after warm-up: anonymous memory %+.1f MB per worker (second half %+.2f MB per 10 min), descriptors %+d, database %.0f bytes per commit"
+      % (total, slope, f2 - f1, (d2 - d1) * 1048576 / max(c2 - c1, 1)))
+# the one buffer known to grow after warm-up is a checkpoint's node record (dbs_em, src/dbstore.c): it doubles up to twice
+# the 8 MB segment it fills, and the sizes it passed through stay in the malloc heap, so about 32 MB per worker at most
+bad = total > 32 or f2 - f1 > 4 or any(isinstance(k, str) for k in count)
 print("soak:", "FAIL" if bad else "PASS"); sys.exit(1 if bad else 0)
