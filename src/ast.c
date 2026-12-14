@@ -210,6 +210,10 @@ static Node *conv(SX *x) {
     if (h == S_dot) { /* (. R field e): naming R keeps the field offset a function of this body and R alone */
         if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e)"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
         add_dep(e->a); e->kid[0] = conv(x->kid[3]); return e; }
+    if (x->n - 1 > 6) { /* a call of a def with more than 6 parameters: the rest go in its NAME%args record (table.c, wide_def) */
+        char nb[512]; snprintf(nb, sizeof nb, "%s%%args", sym_name[h]); int R = intern(nb, strlen(nb));
+        Node *e = mk(K_CALL, 6); e->a = h; add_dep(h); for (int i = 0; i < 5; i++) e->kid[i] = conv(x->kid[i + 1]);
+        Node *r = mk(K_NEW, x->n - 6); r->a = R; add_dep(R); for (int i = 6; i < x->n; i++) r->kid[i - 6] = conv(x->kid[i]); e->kid[5] = r; return e; }
     Node *e = mk(K_CALL, x->n - 1); e->a = h;
     for (int i = 1; i < x->n; i++) e->kid[i - 1] = conv(x->kid[i]);
     add_dep(h); return e;
@@ -271,7 +275,7 @@ static Def *parse_def(SX *f) {
         d->rty = T_INT; body = let;
     } else if (h == S_def || h == S_prove) { /* params: x (an int) or (x T); (def f params T body) gives a result type, default int */
         if ((f->n != 4 && !(h == S_def && f->n == 5)) || f->kid[2]->k != 2) die("(def name (params) [type] body)");
-        d->kind = h == S_def ? D_FN : D_PROVE; d->np = f->kid[2]->n; if (d->np > 6) die("max 6 params");
+        d->kind = h == S_def ? D_FN : D_PROVE; d->np = f->kid[2]->n; if (d->np > 6) die("more than 6 parameters: restart to change this definition (it loads as a record of the rest; edits and reloads take 6 at most)");
         for (int i = 0; i < d->np; i++) { SX *p = f->kid[2]->kid[i]; int ix;
             if (p->k == 2) { if (p->n != 2) die("param: x or (x T)"); d->pty[i] = parse_type(p->kid[1]); p = p->kid[0]; }
             conv_bind(p, 0, &ix); }

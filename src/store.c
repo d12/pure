@@ -26,6 +26,11 @@ static int check_calls(Node *e) {
         if (e->line) err_line = e->line;
         if (!c) { snprintf(eb, sizeof eb, "call to undefined function %s", sym_name[e->a]); err = eb; return 0; }
         if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
+        if (c->np == 6 || e->n == 6) { /* count a wide def's NAME%args record (table.c, wide_def) as the parameters it carries */
+            char nb[512]; snprintf(nb, sizeof nb, "%s%%args", sym_name[e->a]); int R = intern(nb, strlen(nb)), want = c->np, given = e->n;
+            if (c->np == 6 && defs[R] && defs[R]->kind == D_REC && tkind[c->pty[5]] == 3 && telem[c->pty[5]] == R) want = 5 + defs[R]->nf;
+            if (e->n == 6 && e->kid[5]->k == K_NEW && e->kid[5]->a == R) given = 5 + e->kid[5]->n;
+            if (want != given) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], want, given); err = eb; return 0; } }
         if (c->np != e->n) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], c->np, e->n); err = eb; return 0; } }
     if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a]; if (e->line) err_line = e->line;
         if (!r || r->kind != D_REC) { static char rb[256]; snprintf(rb, sizeof rb, "unknown record or sum %s", sym_name[e->a]); err = rb; return 0; }

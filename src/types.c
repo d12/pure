@@ -68,7 +68,9 @@ static int tc_go(Node *e) {
             t = rec_of(e->a); break; }
     { Def *r = defs[e->a]; if (r->nv) { terr = "new takes a record; sums use make"; return -1; }
         for (int i = 0; i < r->nf; i++) if (sym_name[r->fname[i]][0] == '_' && !tc_sealed_ok(r->sym)) return tc_seal_err(r->sym, "build it");
-        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { char w[200]; snprintf(w, sizeof w, "(new %s ...): field %d (%s)", sym_name[r->sym], i + 1, sym_name[r->fname[i]]); return tc_mis(w, r->fty[i], a); } }
+        for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != r->fty[i]) { char w[200]; const char *rn = sym_name[r->sym]; size_t L = strlen(rn);
+                if (L > 5 && !strcmp(rn + L - 5, "%args")) snprintf(w, sizeof w, "argument %d (%s) of %.*s", i + 6, sym_name[r->fname[i]], (int)(L - 5), rn);
+                else snprintf(w, sizeof w, "(new %s ...): field %d (%s)", rn, i + 1, sym_name[r->fname[i]]); return tc_mis(w, r->fty[i], a); } }
         t = rec_of(e->a); break; }
     case K_FIELD: { Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { char w[200]; snprintf(w, sizeof w, "(. %s %s e): e", sym_name[e->a], sym_name[(int)e->v]); return tc_mis(w, rec_of(e->a), a); }
         if (e->op == 1) { e->ix = 0; t = T_INT; break; } /* the tag word */
