@@ -6,8 +6,9 @@
 ; \n \t \r \f \v \0 and \ before any punctuation, groups ( ) and (?: ), alternation |, quantifiers * + ? {m} {m,} {m,n},
 ; ^ at the start and $ at the end of the pattern, and a leading (?i) for ASCII case-insensitive matching.  Bytes, not
 ; code points: a multi-byte UTF-8 character is a sequence of literal bytes (it works as a literal, not inside a class).
-; Semantics are POSIX leftmost-longest: of the matches starting leftmost, the longest.  There are no capture groups,
-; backreferences, lookaround or lazy quantifiers (a ? after a quantifier changes nothing).
+; Semantics are POSIX leftmost-longest: of the matches starting leftmost, the longest.  Capture groups report their last
+; iteration (regex.captures, regex.group, regex.capture-all).  There are no backreferences, lookaround or lazy quantifiers
+; (a ? after a quantifier changes nothing).
 ; Matching runs a Glushkov automaton (one state per atom, at most 63 after {m,n} expansion) as a 64-bit set of states, so
 ; time is linear in the text for any pattern: no backtracking, no catastrophic cases.  regex.ok says whether a pattern
 ; compiled; a bad pattern (unbalanced parentheses, a quantifier with nothing before it, too many atoms) matches nothing.
@@ -61,8 +62,9 @@
     (let t (get o (+ n 1) 0)
       (arr (* 7 t) x (let i (get o (/ x 7) 0) (let w (regex.width p i) (let f (% x 7) (let k (regex.kind p i w)
         (if (== f 0) k (if (< f 5) (if (== k 0) (for b 0 64 v 0 (bor v (shl (regex.atom-has p i w (+ (* 64 (- f 1)) b)) b))) 0)
+          (if (== k 2) (if (and (== f 5) (== w 1)) (for j 0 (+ (/ x 7) 1) c 0 (let ij (get o j 0) (+ c (and (== (bget p ij 0) 40) (== (regex.width p ij) 1))))) 0)
           (if (!= k 7) 0 (let e (regex.digits-end p (+ i 1)) (if (== f 5) (regex.int-at p (+ i 1) e)
-            (if (== (bget p e 0) 125) (regex.int-at p (+ i 1) e) (let e2 (regex.digits-end p (+ e 1)) (if (== e2 (+ e 1)) -1 (regex.int-at p (+ e 1) e2))))))))))))))))))
+            (if (== (bget p e 0) 125) (regex.int-at p (+ i 1) e) (let e2 (regex.digits-end p (+ e 1)) (if (== e2 (+ e 1)) -1 (regex.int-at p (+ e 1) e2)))))))))))))))))))
 
 ; {m,n} expansion: the first quantifier is replaced by m copies of its operand, then either operand* (no limit) or n - m
 ; copies of operand?; repeated once per quantifier.  An operand is an atom or a parenthesised group; kind 99 marks an error.
@@ -82,14 +84,15 @@
   (for k 0 (for j 0 (/ (len ts) 7) c 0 (+ c (== (regex.tk ts j) 7))) t ts (regex.expand-one t)))
 
 ; Infix tokens to postfix by shunting-yard, inserting concatenation and empty operands ("a|", "()").  Output codes: a
-; token index (an atom), or -1 concat, -2 alt, -3 star, -4 plus, -5 opt, -6 empty.  Stack codes: 1 alt, 2 concat, 3 (.
+; token index (an atom), or -1 concat, -2 alt, -3 star, -4 plus, -5 opt, -6 empty, -100 - g the end of group g.  Stack
+; codes: 1 alt, 2 concat, 3 + 16 g an opening parenthesis of group g (0: not capturing).
 (rec regex.sy (out (arr int)) (on int) (st (arr int)) (sn int) (prev int) (bad int))
 (def regex.out ((s regex.sy) c) regex.sy (new regex.sy (set (. regex.sy out s) (. regex.sy on s) c) (+ (. regex.sy on s) 1) (. regex.sy st s) (. regex.sy sn s) (. regex.sy prev s) (. regex.sy bad s)))
 (def regex.push ((s regex.sy) c) regex.sy (new regex.sy (. regex.sy out s) (. regex.sy on s) (set (. regex.sy st s) (. regex.sy sn s) c) (+ (. regex.sy sn s) 1) (. regex.sy prev s) (. regex.sy bad s)))
 (def regex.with-prev ((s regex.sy) pv bad) regex.sy (new regex.sy (. regex.sy out s) (. regex.sy on s) (. regex.sy st s) (. regex.sy sn s) pv (bor (. regex.sy bad s) bad)))
 (def regex.top ((s regex.sy)) (get (. regex.sy st s) (- (. regex.sy sn s) 1) 0))
 (def regex.pop ((s regex.sy) minp) regex.sy ; move operators of precedence >= minp (alt 1, concat 2; never "(") to the output
-  (while k 0 (+ (. regex.sy sn s) 1) x s (and (> (. regex.sy sn x) 0) (let t (regex.top x) (and (!= t 3) (>= t minp))))
+  (while k 0 (+ (. regex.sy sn s) 1) x s (and (> (. regex.sy sn x) 0) (let t (regex.top x) (and (!= (band t 15) 3) (>= t minp))))
     (let o (regex.out x (neg (- 3 (regex.top x)))) (new regex.sy (. regex.sy out o) (. regex.sy on o) (. regex.sy st o) (- (. regex.sy sn o) 1) (. regex.sy prev o) (. regex.sy bad o)))))
 (def regex.operand ((s regex.sy)) regex.sy (if (. regex.sy prev s) s (regex.out s -6))) ; an empty operand where one is missing
 (def regex.cat ((s regex.sy)) regex.sy (if (. regex.sy prev s) (regex.push (regex.pop s 2) 2) s))
@@ -98,11 +101,12 @@
     (let s (for j 0 t s (new regex.sy (arr (+ (* 2 t) 2) i 0) 0 (arr (+ t 1) i 0) 0 0 0)
              (let k (regex.tk ts j)
                (if (== k 0) (regex.with-prev (regex.out (regex.cat s) j) 1 0)
-               (if (== k 2) (regex.with-prev (regex.push (regex.cat s) 3) 0 0)
+               (if (== k 2) (regex.with-prev (regex.push (regex.cat s) (+ 3 (* 16 (get ts (+ (* 7 j) 5) 0)))) 0 0)
                (if (== k 1) (regex.with-prev (regex.push (regex.pop (regex.operand s) 1) 1) 0 0)
                (if (== k 3) (let x (regex.pop (regex.operand s) 1)
-                              (if (and (> (. regex.sy sn x) 0) (== (regex.top x) 3))
-                                (new regex.sy (. regex.sy out x) (. regex.sy on x) (. regex.sy st x) (- (. regex.sy sn x) 1) 1 (. regex.sy bad x))
+                              (if (and (> (. regex.sy sn x) 0) (== (band (regex.top x) 15) 3))
+                                (let g (shr (regex.top x) 4) (let y (if (> g 0) (regex.out x (- -100 g)) x)
+                                  (new regex.sy (. regex.sy out y) (. regex.sy on y) (. regex.sy st y) (- (. regex.sy sn y) 1) 1 (. regex.sy bad y))))
                                 (regex.with-prev x 1 1)))
                (if (and (>= k 4) (<= k 6)) (regex.with-prev (regex.out s (- -3 (- k 4))) 1 (not (. regex.sy prev s)))
                  (regex.with-prev s 1 1))))))))
@@ -110,29 +114,37 @@
 
 ; Glushkov construction over the postfix: each fragment is (nullable, first, last) as bit sets of positions 1..63, and
 ; follow[p] the positions that may come after p.  Position 0 is the start: follow[0] = first of the whole pattern.
-(rec regex.gl (n (arr int)) (f (arr int)) (l (arr int)) (sp int) (fol (arr int)) (np int) (pos (arr int)) (bad int))
+; a[] is every position of each fragment.  Closing group g records its positions and the follow edges among them (the
+; edges inside the group); copies made by {m,n} share their group number, so their records are ORed together.
+(rec regex.gl (n (arr int)) (f (arr int)) (l (arr int)) (a (arr int)) (sp int) (fol (arr int)) (np int) (pos (arr int)) (bad int) (gm (arr int)) (gf (arr int)))
 (def regex.addfol ((fol (arr int)) mask add) (arr int) (arr 64 x (if (band (shr mask x) 1) (bor (get fol x 0) add) (get fol x 0))))
-(def regex.frag ((g regex.gl) at nv fv lv (fol (arr int)) sp) regex.gl
-  (new regex.gl (set (. regex.gl n g) at nv) (set (. regex.gl f g) at fv) (set (. regex.gl l g) at lv) sp fol (. regex.gl np g) (. regex.gl pos g) (. regex.gl bad g)))
-(def regex.gbad ((g regex.gl)) regex.gl (new regex.gl (. regex.gl n g) (. regex.gl f g) (. regex.gl l g) (. regex.gl sp g) (. regex.gl fol g) (. regex.gl np g) (. regex.gl pos g) 1))
+(def regex.frag ((g regex.gl) at nv fv lv av (fol (arr int)) sp) regex.gl
+  (new regex.gl (set (. regex.gl n g) at nv) (set (. regex.gl f g) at fv) (set (. regex.gl l g) at lv) (set (. regex.gl a g) at av) sp fol (. regex.gl np g) (. regex.gl pos g) (. regex.gl bad g) (. regex.gl gm g) (. regex.gl gf g)))
+(def regex.gbad ((g regex.gl)) regex.gl (new regex.gl (. regex.gl n g) (. regex.gl f g) (. regex.gl l g) (. regex.gl a g) (. regex.gl sp g) (. regex.gl fol g) (. regex.gl np g) (. regex.gl pos g) 1 (. regex.gl gm g) (. regex.gl gf g)))
+(def regex.close-group ((g regex.gl) k) regex.gl
+  (if (or (< (. regex.gl sp g) 1) (> k 63)) (regex.gbad g) (let m (get (. regex.gl a g) (- (. regex.gl sp g) 1) 0) (let fol (. regex.gl fol g)
+    (new regex.gl (. regex.gl n g) (. regex.gl f g) (. regex.gl l g) (. regex.gl a g) (. regex.gl sp g) fol (. regex.gl np g) (. regex.gl pos g) (. regex.gl bad g)
+      (set (. regex.gl gm g) k (bor (get (. regex.gl gm g) k 0) m))
+      (let gf (. regex.gl gf g) (arr (len gf) y (if (and (== (shr y 6) k) (band (shr m (band y 63)) 1)) (bor (get gf y 0) (band (get fol (band y 63) 0) m)) (get gf y 0)))))))))
 (def regex.glushkov ((post (arr int)) on) regex.gl
-  (for i 0 on g (new regex.gl (arr (+ on 1) j 0) (arr (+ on 1) j 0) (arr (+ on 1) j 0) 0 (arr 64 j 0) 0 (arr 64 j 0) 0)
-    (let c (get post i 0) (let sp (. regex.gl sp g) (let N (. regex.gl n g) (let F (. regex.gl f g) (let L (. regex.gl l g)
+  (for i 0 on g (new regex.gl (arr (+ on 1) j 0) (arr (+ on 1) j 0) (arr (+ on 1) j 0) (arr (+ on 1) j 0) 0 (arr 64 j 0) 0 (arr 64 j 0) 0 (arr 64 j 0) (arr 4096 j 0))
+    (let c (get post i 0) (let sp (. regex.gl sp g) (let N (. regex.gl n g) (let F (. regex.gl f g) (let L (. regex.gl l g) (let A (. regex.gl a g)
       (if (>= c 0) (let p (+ (. regex.gl np g) 1) (if (> p 63) (regex.gbad g)
-          (let h (regex.frag g sp 0 (shl 1 p) (shl 1 p) (. regex.gl fol g) (+ sp 1))
-            (new regex.gl (. regex.gl n h) (. regex.gl f h) (. regex.gl l h) (. regex.gl sp h) (. regex.gl fol h) p (set (. regex.gl pos h) p c) (. regex.gl bad h)))))
-      (if (== c -6) (regex.frag g sp 1 0 0 (. regex.gl fol g) (+ sp 1))
-      (if (<= c -3) (if (< sp 1) (regex.gbad g) (let a (- sp 1) (let na (get N a 0) (let fa (get F a 0) (let la (get L a 0)
-          (if (== c -5) (regex.frag g a 1 fa la (. regex.gl fol g) sp)
-            (regex.frag g a (if (== c -3) 1 na) fa la (regex.addfol (. regex.gl fol g) la fa) sp)))))))
-      (if (< sp 2) (regex.gbad g) (let a (- sp 2) (let na (get N a 0) (let fa (get F a 0) (let la (get L a 0)
+          (let h (regex.frag g sp 0 (shl 1 p) (shl 1 p) (shl 1 p) (. regex.gl fol g) (+ sp 1))
+            (new regex.gl (. regex.gl n h) (. regex.gl f h) (. regex.gl l h) (. regex.gl a h) (. regex.gl sp h) (. regex.gl fol h) p (set (. regex.gl pos h) p c) (. regex.gl bad h) (. regex.gl gm h) (. regex.gl gf h)))))
+      (if (<= c -100) (regex.close-group g (- -100 c))
+      (if (== c -6) (regex.frag g sp 1 0 0 0 (. regex.gl fol g) (+ sp 1))
+      (if (<= c -3) (if (< sp 1) (regex.gbad g) (let a (- sp 1) (let na (get N a 0) (let fa (get F a 0) (let la (get L a 0) (let aa (get A a 0)
+          (if (== c -5) (regex.frag g a 1 fa la aa (. regex.gl fol g) sp)
+            (regex.frag g a (if (== c -3) 1 na) fa la aa (regex.addfol (. regex.gl fol g) la fa) sp))))))))
+      (if (< sp 2) (regex.gbad g) (let a (- sp 2) (let na (get N a 0) (let fa (get F a 0) (let la (get L a 0) (let aa (bor (get A a 0) (get A (+ a 1) 0))
           (let nb (get N (+ a 1) 0) (let fb (get F (+ a 1) 0) (let lb (get L (+ a 1) 0)
-            (if (== c -2) (regex.frag g a (bor na nb) (bor fa fb) (bor la lb) (. regex.gl fol g) (- sp 1))
-              (regex.frag g a (band na nb) (bor fa (if na fb 0)) (bor lb (if nb la 0)) (regex.addfol (. regex.gl fol g) la fb) (- sp 1)))))))))))))))))))))
+            (if (== c -2) (regex.frag g a (bor na nb) (bor fa fb) (bor la lb) aa (. regex.gl fol g) (- sp 1))
+              (regex.frag g a (band na nb) (bor fa (if na fb 0)) (bor lb (if nb la 0)) aa (regex.addfol (. regex.gl fol g) la fb) (- sp 1))))))))))))))))))))))))
 
 ; The compiled pattern: forward follow sets (fol[0] = first), reverse ones for finding match starts, a mask per byte of
 ; the positions that accept it, and the accepting sets (forward: last, plus the start if the pattern matches "").
-(rec regex.re (ok int) (bol int) (eol int) (fol (arr int)) (rfol (arr int)) (cm (arr int)) (acc int) (racc int))
+(rec regex.re (ok int) (bol int) (eol int) (fol (arr int)) (rfol (arr int)) (cm (arr int)) (acc int) (racc int) (ng int) (gm (arr int)) (gf (arr int)))
 (def regex.other-case (c) (if (and (>= c 65) (<= c 90)) (+ c 32) (if (and (>= c 97) (<= c 122)) (- c 32) c)))
 (def regex.compile ((pattern bytes)) regex.re
   (let ci (bytes.starts-with pattern "(?i)") (let p0 (bytes.slice pattern (* 4 ci) (len pattern))
@@ -147,8 +159,10 @@
       (arr 64 q (if (== q 0) l0 (for x 1 (+ np 1) m 0 (if (band (shr (get fol x 0) q) 1) (bor m (shl 1 x)) m))))
       (arr 256 c (if (not ok) 0 (for x 1 (+ np 1) m 0 (let w (+ (* 7 (get pos x 0)) (+ 1 (shr c 6))) (let w2 (+ (* 7 (get pos x 0)) (+ 1 (shr (regex.other-case c) 6)))
         (if (or (band (shr (get ts w 0) (band c 63)) 1) (and ci (band (shr (get ts w2 0) (band (regex.other-case c) 63)) 1))) (bor m (shl 1 x)) m))))))
-      (bor l0 n0) (bor f0 n0))))))))))))))))))))
+      (bor l0 n0) (bor f0 n0)
+      (for j 0 (/ (len ts) 7) c 0 (max c (if (== (regex.tk ts j) 2) (get ts (+ (* 7 j) 5) 0) 0))) (. regex.gl gm g) (. regex.gl gf g))))))))))))))))))))
 (def regex.ok ((re regex.re)) (. regex.re ok re))
+(def regex.ng ((re regex.re)) (. regex.re ng re)) ; how many capture groups
 
 ; Simulation.  step: the states after reading c from the set cur (a loop over cur's set bits only).
 (def regex.step ((fol (arr int)) cur m) (band (for p (math.ctz cur) (math.bit-len cur) o 0 (if (band (shr cur p) 1) (bor o (get fol p 0)) o)) m))
@@ -190,6 +204,37 @@
     (flat (+ (* 2 c) 1) i (if (band i 1) rep (let k (shr i 1) (bytes.slice s (if (== k 0) 0 (get m (- (* 2 k) 1) 0)) (if (== k c) (len s) (get m (* 2 k) 0))))))))))
 (def regex.split ((re regex.re) (s bytes)) (arr bytes) ; the pieces between matches
   (let m (regex.spans re s) (let c (/ (len m) 2) (arr (+ c 1) k (bytes.slice s (if (== k 0) 0 (get m (- (* 2 k) 1) 0)) (if (== k c) (len s) (get m (* 2 k) 0)))))))
+
+; Capture groups.  Group 0 is the whole match; group k the k-th "(" that is not "(?:".  The match (leftmost-longest, as
+; above) is parsed again: the state sets after each byte, then a walk back from the end that picks, at every byte, the
+; lowest-numbered position that could have read it (so earlier quantifiers take as much as they can, as in Perl).  A group
+; reports its last iteration: a byte read inside the group starts an iteration unless the step to it is an edge inside
+; the group.  A group that took no bytes (did not participate, or matched only "") reports -1, -1.
+(def regex.low-pred ((fol (arr int)) m q) ; the lowest position x >= 1 in m with q in follow[x]
+  (while x 1 64 r -1 (< r 0) (if (and (band (shr m x) 1) (band (shr (get fol x 0) q) 1)) x -1)))
+(def regex.path ((re regex.re) (s bytes) a e) (arr int) ; the position that read each byte of s[a, e)
+  (let fol (. regex.re fol re) (let cm (. regex.re cm re) (let L (- e a)
+    (let st (for i 0 L st (arr (+ L 1) j (== j 0)) (set st (+ i 1) (regex.step fol (get st i 0) (get cm (bget s (+ a i) 0) 0))))
+      (let ql (math.ctz (band (get st L 0) (band (. regex.re acc re) -2)))
+        (for k 0 L pth (arr L j 0) (let i (- (- L 1) k)
+          (set pth i (if (== k 0) ql (regex.low-pred fol (get st (+ i 1) 0) (get pth (+ i 1) 0))))))))))))
+(def regex.group-span ((re regex.re) (pth (arr int)) a k) regex.fw ; cur = start, last = end of group k's last iteration
+  (let gm (get (. regex.re gm re) k 0)
+    (for i 0 (len pth) st (new regex.fw -1 -1)
+      (let q (get pth i 0) (if (not (band (shr gm q) 1)) st
+        (let pv (get pth (- i 1) 0) (let fresh (or (== i 0) (not (band (shr (get (. regex.re gf re) (+ (* 64 k) pv) 0) q) 1)))
+          (new regex.fw (if fresh (+ a i) (. regex.fw cur st)) (+ (+ a i) 1)))))))))
+(def regex.groups-at ((re regex.re) (s bytes) a e) (arr int) ; [start0, end0, start1, end1, ...] for the match s[a, e)
+  (let pth (regex.path re s a e) (arr (* 2 (+ (. regex.re ng re) 1)) x (let k (shr x 1)
+    (if (== k 0) (if (band x 1) e a) (let g (regex.group-span re pth a k) (if (band x 1) (. regex.fw last g) (. regex.fw cur g))))))))
+(def regex.groups ((re regex.re) (s bytes)) (arr int) ; the spans of the first match's groups; all -1 if no match
+  (let m (regex.spans re s) (if (== (len m) 0) (arr (* 2 (+ (. regex.re ng re) 1)) x -1) (regex.groups-at re s (get m 0 0) (get m 1 0)))))
+(def regex.captures ((re regex.re) (s bytes)) (arr bytes) ; group k's text of the first match ("" if unset or no match)
+  (let g (regex.groups re s) (arr (/ (len g) 2) k (let a (get g (* 2 k) -1) (if (< a 0) "" (bytes.slice s a (get g (+ (* 2 k) 1) 0)))))))
+(def regex.group ((re regex.re) (s bytes) k) bytes (get (regex.captures re s) k ""))
+(def regex.capture-all ((re regex.re) (s bytes) k) (arr bytes) ; group k of every match, in order
+  (let m (regex.spans re s) (arr (/ (len m) 2) j (let g (regex.groups-at re s (get m (* 2 j) 0) (get m (+ (* 2 j) 1) 0))
+    (let a (get g (* 2 k) -1) (if (< a 0) "" (bytes.slice s a (get g (+ (* 2 k) 1) 0))))))))
 (def regex.is ((pattern bytes) (s bytes)) (regex.test (regex.compile pattern) s))    ; one-off: compile and test
 (def regex.matches ((pattern bytes) (s bytes)) (regex.full (regex.compile pattern) s)) ; one-off: the whole of s
 
@@ -215,5 +260,14 @@
   (and (not (regex.ok (regex.compile (bytes 64 i 97)))) (and (regex.ok (regex.compile (bytes 63 i 97))) (not (regex.is "(" "(")))))))
 (test regex-no-blowup (let s (bytes 20000 i 97) (and (not (regex.is "(a|aa)*b" s)) (regex.matches "(a*)*" s))))
 
+(test regex-groups (let re (regex.compile "(\\d+)-(\\d+)") (and (and (bytes.eq (regex.show (regex.captures re "tel 555-1234 x")) "555-1234|555|1234|") (bytes.eq (regex.group re "a1-2" 2) "2"))
+  (and (== (len (regex.captures re "nope")) 3) (bytes.eq (regex.show (regex.capture-all re "1-2 33-44" 2)) "2|44|")))))
+(test regex-groups-all (bytes.eq (regex.show (regex.capture-all (regex.compile "(\\w+)=(\\w*)") "a=1 bb=22 c=" 1)) "a|bb|c|"))
+(test regex-groups-repeat (and (and (bytes.eq (regex.group (regex.compile "(ab)+") "xababab" 1) "ab") (bytes.eq (regex.group (regex.compile "(a*)b") "aaab" 1) "aaa"))
+  (and (and (bytes.eq (regex.group (regex.compile "(a|b)*c") "abbac" 1) "a") (bytes.eq (regex.group (regex.compile "(?:x(y))+") "xyxy" 1) "y"))
+    (and (bytes.eq (regex.group (regex.compile "(\\d){3}") "123" 1) "3") (== (regex.ng (regex.compile "(\\d){3}")) 1)))))
+(test regex-groups-optional (let re (regex.compile "(a)?(b)") (let g (regex.groups re "b") (and (and (== (get g 2 0) -1) (== (get g 3 0) -1)) (and (== (get g 4 0) 0) (== (get g 5 0) 1))))))
+(test regex-groups-greedy (let g (regex.captures (regex.compile "(a*)(a*)") "aaa") (and (bytes.eq (get g 1 "?") "aaa") (bytes.eq (get g 2 "?") ""))))
+(test regex-groups-date (let re (regex.compile "^(\\d{4})-(\\d\\d)-(\\d\\d)$") (bytes.eq (regex.show (regex.captures re "2026-12-14")) "2026-12-14|2026|12|14|")))
 (prove regex-in-short-complement (k c) (or (or (< k 1) (> k 3)) (!= (regex.in-short k c) (regex.in-short (+ k 3) c))))
 (prove regex-other-case-involution (c) (== (regex.other-case (regex.other-case c)) c))
