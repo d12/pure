@@ -1,0 +1,86 @@
+; load: lib/bytes.pure framework/http.pure
+; A request that writes the database AND calls another service (docs/effects.md, "Database and calls together").
+; The entry is a db flow: (def orders.main ((d db) (ev E)) T) with T a record of the new db and the next thing to
+; do. Every step is a transaction; the host makes a step's commit durable before its call leaves (an outbox) and
+; feeds the outcome back as the next event, so the order is on disk as pending before the archive hears of it.
+;   pure serve lib/bytes.pure framework/http.pure examples/objstore.pure main --frame http.framer --port 9001 --db /tmp/store
+;   pure serve lib/bytes.pure framework/http.pure examples/orders.pure orders.main --frame http.framer --trap http.trap \
+;     --port 8080 --db /tmp/orders --endpoint archive=127.0.0.1:9001
+;   curl -X POST --data 3 apples localhost:8080/orders/a1   -> 201 order a1 archived   (db: pending, then archived)
+;   curl localhost:8080/orders/a1                           -> 200 archived 3 apples
+;   curl -X POST --data x localhost:8080/orders/a1          -> 409 (no call: the db says it exists)
+;   curl -X POST --data x localhost:8080/orders/secret      -> 502, and the db records the order as failed
+
+; ---- the contract: putting a copy of the order in an archive (an S3-like store)
+(rec archive.req (method bytes) (path bytes) (body bytes) (timeout-ms int))
+(rec archive.raw (transport int) (status int) (body bytes))
+(sum archive.out (stored) (refused (status int)) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
+(def archive.mold ((r archive.raw)) archive.out
+  (let s (. archive.raw status r)
+    (if (!= (. archive.raw transport r) 0) (make archive.out unreachable (. archive.raw transport r))
+    (if (or (== s 200) (== s 204)) (make archive.out stored)
+    (if (and (>= s 400) (< s 600)) (make archive.out refused s)
+      (make archive.out nonconforming s (. archive.raw body r)))))))
+(contract archive.put archive.req archive.out archive.mold)
+
+; ---- the flow: events in, a db and the next thing to do out
+(sum orders.ev (start (x http.in)) (archive.put (id bytes) (o archive.out)))
+(sum orders.wire (reply (o http.out)) (archive.put (id bytes) (call archive.req)))
+(rec orders.res (db db) (next orders.wire))
+
+(def orders.key ((id bytes)) bytes (bytes.concat "order/" id))
+(def orders.reply ((d db) s (b bytes)) orders.res (new orders.res d (make orders.wire reply (http.send (http.respond s b)))))
+(def orders.status ((d db) (id bytes)) bytes (db-get d (orders.key id) ""))
+(def orders.set ((d db) (id bytes) (state bytes) (body bytes)) db
+  (db-put d (orders.key id) (bytes.concat (bytes.concat state " ") body)))
+(def orders.body ((d db) (id bytes)) bytes ; the order's text after its state word
+  (let v (orders.status d id) (let sp (bytes.find v " ") (bytes.slice v (+ sp 1) (len v)))))
+
+(def orders.place ((d db) (id bytes) (body bytes)) orders.res
+  (if (db-has d (orders.key id)) (orders.reply d 409 "order exists\n")
+    (new orders.res (orders.set d id "pending" body) ; committed and durable before the call leaves
+      (make orders.wire archive.put id (new archive.req "PUT" (bytes.concat "/orders/" id) body 2000)))))
+(def orders.archived ((d db) (id bytes) (o archive.out)) orders.res
+  (let b (orders.body d id)
+    (case archive.out o
+      (stored () (orders.reply (orders.set d id "archived" b) 201 (bytes.concat (bytes.concat "order " id) " archived\n")))
+      (refused (s) (orders.reply (orders.set d id "failed" b) 502 "archive refused the order\n"))
+      (unreachable (t) (orders.reply (orders.set d id "failed" b) (if (== t 2) 504 502) "archive unreachable\n"))
+      (nonconforming (s x) (orders.reply (orders.set d id "failed" b) 502 "archive answered outside its contract\n")))))
+(def orders.route ((d db) (r http.request)) orders.res
+  (let p (. http.request path r) (let m (. http.request method r) (let id (bytes.split-nth p 47 2)
+    (if (or (not (bytes.eq (bytes.split-nth p 47 1) "orders")) (or (== (len id) 0) (!= (bytes.split-count p 47) 3))) (orders.reply d 404 "no route\n")
+    (if (bytes.eq m "POST") (orders.place d id (. http.request body r))
+    (if (bytes.eq m "GET")
+      (if (db-has d (orders.key id)) (orders.reply d 200 (bytes.concat (orders.status d id) "\n")) (orders.reply d 404 "no such order\n"))
+      (orders.reply d 405 "GET or POST\n"))))))))
+(def orders.main ((d db) (ev orders.ev)) orders.res
+  (case orders.ev ev (start (x) (orders.route d (http.parse x))) (archive.put (id o) (orders.archived d id o))))
+
+; ---- tests: each step is a pure function of a db and an event
+(def orders.req ((m bytes) (p bytes) (b bytes)) http.in
+  (new http.in (bytes.concat (bytes.concat (bytes.concat (bytes.concat m " ") p) (bytes.concat " HTTP/1.1\r\ncontent-length: " (bytes.format-int (len b)))) (bytes.concat "\r\n\r\n" b)) 0 "" "" "" ""))
+(def orders.go ((d db) (m bytes) (p bytes) (b bytes)) orders.res (orders.main d (make orders.ev start (orders.req m p b))))
+(def orders.code ((r orders.res)) (case orders.wire (. orders.res next r) (reply (o) (bytes.parse-int (bytes.slice (. http.out out o) 9 12))) (archive.put (id c) -1)))
+(def orders.on ((r orders.res) (o archive.out)) orders.res
+  (case orders.wire (. orders.res next r) (reply (x) r) (archive.put (id c) (orders.main (. orders.res db r) (make orders.ev archive.put id o)))))
+
+(test orders-place-writes-then-calls
+  (let r (orders.go (db-empty) "POST" "/orders/a1" "3 apples")
+    (and (== (orders.code r) -1) (bytes.eq (orders.status (. orders.res db r) "a1") "pending 3 apples"))))
+(test orders-call-carries-the-body
+  (case orders.wire (. orders.res next (orders.go (db-empty) "POST" "/orders/a1" "3 apples")) (reply (o) 0)
+    (archive.put (id c) (and (bytes.eq (. archive.req path c) "/orders/a1") (bytes.eq (. archive.req body c) "3 apples")))))
+(test orders-stored-archives
+  (let r (orders.on (orders.go (db-empty) "POST" "/orders/a1" "3 apples") (make archive.out stored))
+    (and (== (orders.code r) 201) (bytes.eq (orders.status (. orders.res db r) "a1") "archived 3 apples"))))
+(test orders-refused-fails
+  (let r (orders.on (orders.go (db-empty) "POST" "/orders/a1" "x") (make archive.out refused 403))
+    (and (== (orders.code r) 502) (bytes.eq (orders.status (. orders.res db r) "a1") "failed x"))))
+(test orders-duplicate-no-call
+  (let d (. orders.res db (orders.go (db-empty) "POST" "/orders/a1" "x")) (== (orders.code (orders.go d "POST" "/orders/a1" "y")) 409)))
+(test orders-get (let d (orders.set (db-empty) "a1" "archived" "x") (== (orders.code (orders.go d "GET" "/orders/a1" "")) 200)))
+
+; ---- proofs: for every db and every outcome, the archive step answers and leaves the order archived or failed
+(prove orders-outcome-replies ((d db) (id bytes) (o archive.out))
+  (case orders.wire (. orders.res next (orders.archived d id o)) (reply (x) 1) (archive.put (i c) 0)))

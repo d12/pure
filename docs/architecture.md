@@ -50,6 +50,7 @@ The entry is one of:
 (def main ((x I)) O ...)            ; a stream or message handler
 (def main ((d db) (x I)) O ...)     ; the same as a database transaction: O also has a db field
 (def main ((ev E)) N ...)           ; a flow step over sums, for contract calls (docs/effects.md)
+(def main ((d db) (ev E)) T ...)    ; a db flow: T is (db db) (next N); each step commits, durable before its call leaves
 ```
 
 Each may take one more parameter, last: the config record (below).
