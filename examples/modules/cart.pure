@@ -1,0 +1,19 @@
+; load: lib/bytes.pure examples/modules/stock.pure
+; A second module with the same short names as stock.pure (item, total, none): .x here is cart.x, and stock's
+; names are reached in full (stock.item).  Sum variants and record fields are not names in the store, so they
+; take no prefix; generics do: .first<int> is cart.first<int>.
+(module cart)
+(rec .item (name bytes) (qty int) (price int))
+(sum .state (open) (paid (amount int)))
+(def .none () .item (new .item "" 0 0))
+(def .total ((xs (arr .item))) (for i 0 (len xs) t 0 (let it (get xs i (.none)) (+ t (* (. .item qty it) (. .item price it))))))
+(def .in-stock ((xs (arr .item)) (s (arr stock.item))) ; every line has enough stock
+  (for i 0 (len xs) ok 1 (let it (get xs i (.none)) (and ok (>= (stock.count-of s (. .item name it)) (. .item qty it))))))
+(def .pay ((xs (arr .item)) (s (arr stock.item))) .state (if (.in-stock xs s) (make .state paid (.total xs)) (make .state open)))
+(def .paid ((st .state)) (case .state st (open () 0) (paid (a) a)))
+(generic (T) (def .first ((xs (arr T)) (d T)) T (get xs 0 d)))
+(def .lines () (arr .item) (arr 2 i (if (== i 0) (new .item "apple" 2 150) (new .item "pear" 1 90))))
+(test .total-prices (== (.total (.lines)) 390))
+(test .pay-needs-stock (and (== (.paid (.pay (arr 1 i (new .item "apple" 2 150)) (stock.demo))) 300) (== (.paid (.pay (.lines) (stock.demo))) 0)))
+(test .first-generic (== (.first<int> (arr 2 i (+ i 5)) 0) 5))
+(test .same-short-names (and (== (stock.total (stock.demo)) 3) (== (cart.total (cart.lines)) 390)))

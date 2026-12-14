@@ -1,0 +1,13 @@
+; load: lib/bytes.pure
+; Modules (docs/modules.md): (module stock) makes .x in this file mean stock.x, so this file and cart.pure can both
+; have an item record and a total function without either knowing the other's names.
+(module stock)
+(rec .item (name bytes) (count int))
+(def .none () .item (new .item "" 0))
+(def .total ((xs (arr .item))) (for i 0 (len xs) t 0 (+ t (. .item count (get xs i (.none))))))
+(def .count-of ((xs (arr .item)) (name bytes)) ; 0 when absent
+  (for i 0 (len xs) c 0 (let it (get xs i (.none)) (if (bytes.eq (. .item name it) name) (. .item count it) c))))
+(def .demo () (arr .item) (arr 2 i (if (== i 0) (new .item "apple" 3) (new .item "pear" 0))))
+(test .total-counts (== (.total (.demo)) 3))
+(test .count-of-absent (== (.count-of (.demo) "plum") 0))
+(prove .total-empty () (== (.total (arr 0 i (.none))) 0))
