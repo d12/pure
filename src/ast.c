@@ -210,7 +210,7 @@ static void own_loop(Node *f) {
             if (!own_app && in->kid[i]->k != (own_byte ? K_BYTES : K_ARR)) continue; /* sets alone need a fresh block, as in conversion */
             own_rspine(f->kid[4], 1);
             if (own_app) { const char *cn = own_copy[4 - own_byte]; Node *c = own_mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); c->kid[0] = in->kid[i]; in->kid[i] = c; }
-            break; }
+            } /* every field that passes is owned: each one's analysis forbids the other fields from reading it */
         own_R = 0; own_nal = 0; return; }
     /* a record accumulator: R must be known here (its field order), its start value a (new R ...) with a fresh block in the owned field */
     own_byte = -1; own_sets = 0; if (!own_find(f->kid[4])) { own_R = 0; return; }
