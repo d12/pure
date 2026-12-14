@@ -1,0 +1,47 @@
+; load: lib/bytes.pure lib/codec.pure lib/svg.pure
+; Pure standard library: bar and line charts as SVG documents (lib/svg.pure, so every label is escaped), for dashboards
+; (framework/admin.pure's admin.chart-of) and mail.  Values are ints (counts, cents) from 0 up: the y axis starts at 0
+; and ends at a round number (1, 2 or 5 times a power of ten per tick, at most 5 ticks); negative values draw as 0.
+; x labels are thinned to at most 8 so they never overlap.  w and h are whole pixels.
+;   (chart.bars labels values w h "#2563eb")    a bar per value
+;   (chart.line labels values w h "#2563eb")    a line through the values, a dot on each
+;   (chart.step mx)                             the tick step for a largest value mx; (chart.top mx) the axis's end
+
+(def chart.pow10 (k) (for i 0 k p 1 (* p 10)))
+(def chart.step (mx) (let m (max mx 1) ; the smallest of 1, 2, 5 x 10^k whose 5 ticks reach m
+  (while k 0 19 s 0 (== s 0) (let p (chart.pow10 k) (if (<= m (* 5 p)) p (if (<= m (* 10 p)) (* 2 p) (if (<= m (* 25 p)) (* 5 p) 0)))))))
+(def chart.top (mx) (let s (chart.step mx) (* s (max 1 (/ (+ (max mx 1) (- s 1)) s)))))
+(def chart.left () 5600) (def chart.bottom () 2800) (def chart.pad () 1200)
+(def chart.label-every (n) (max 1 (/ (+ n 7) 8)))
+(def chart.fmt (v) bytes ; 12500 -> "12.5k", 3000000 -> "3M"
+  (if (>= v 1000000) (bytes.concat (svg.n (/ v 10000)) "M") (if (>= v 10000) (bytes.concat (svg.n (/ v 10)) "k") (bytes.format-int v))))
+(def chart.frame (w h top) svg ; axis lines, gridlines and y labels
+  (let pw (- (svg.px w) (+ (chart.left) (chart.pad))) (let ph (- (svg.px h) (+ (chart.bottom) (chart.pad))) (let s (chart.step top) (let n (/ top s)
+    (svg.cat (svg.all (arr (+ n 1) i (let y (- (+ (chart.pad) ph) (/ (* ph (* i s)) top))
+        (svg.cat (svg.line (chart.left) y (+ (chart.left) pw) y (svg.at+ (svg.stroke (if (== i 0) "#9ca3af" "#e5e7eb") 100) (svg.no)))
+          (svg.text (- (chart.left) 800) (+ y 400) (chart.fmt (* i s)) (svg.at+ (svg.fill "#4b5563") (svg.font "sans-serif" 1100 400 "end")))))))
+      (svg.none)))))))
+(def chart.xs (w n i) (let pw (- (svg.px w) (+ (chart.left) (chart.pad))) (+ (chart.left) (/ (* pw (+ (* 2 i) 1)) (* 2 (max n 1))))))
+(def chart.ys (h top v) (let ph (- (svg.px h) (+ (chart.bottom) (chart.pad))) (- (+ (chart.pad) ph) (/ (* ph (max 0 v)) top))))
+(def chart.xlabels ((labels (arr bytes)) w h) svg (let n (len labels) (let k (chart.label-every n)
+  (svg.all (arr n i (if (!= 0 (% i k)) (svg.none)
+    (svg.text (chart.xs w n i) (- (svg.px h) 900) (get labels i "") (svg.at+ (svg.fill "#4b5563") (svg.font "sans-serif" 1100 400 "middle")))))))))
+(def chart.max ((values (arr int))) (for i 0 (len values) m 0 (max m (get values i 0))))
+(def chart.bars ((labels (arr bytes)) (values (arr int)) w h (color bytes)) bytes
+  (let n (len values) (let top (chart.top (chart.max values)) (let pw (- (svg.px w) (+ (chart.left) (chart.pad)))
+    (let bw (max 100 (/ (* 7 pw) (* 10 (max n 1))))
+      (svg.doc (svg.px w) (svg.px h) (svg.all (arr 3 part (if (== part 0) (chart.frame w h top) (if (== part 1) (chart.xlabels labels w h)
+        (svg.all (arr n i (let v (max 0 (get values i 0)) (let y (chart.ys h top v)
+          (svg.rect (- (chart.xs w n i) (/ bw 2)) y bw (- (chart.ys h top 0) y)
+            (svg.at+ (svg.fill color) (svg.no)))))))))))))))))
+(def chart.line ((labels (arr bytes)) (values (arr int)) w h (color bytes)) bytes
+  (let n (len values) (let top (chart.top (chart.max values))
+    (svg.doc (svg.px w) (svg.px h) (svg.all (arr 4 part (if (== part 0) (chart.frame w h top) (if (== part 1) (chart.xlabels labels w h)
+      (if (== part 2) (if (< n 2) (svg.none) (svg.path (svg.poly-d (arr (* 2 n) k (if (== 0 (band k 1)) (chart.xs w n (shr k 1)) (chart.ys h top (get values (shr k 1) 0)))) 0)
+          (svg.at+ (svg.stroke color 250) (svg.fill "none"))))
+        (svg.all (arr n i (svg.circle (chart.xs w n i) (chart.ys h top (get values i 0)) 300 (svg.fill color)))))))))))))
+
+(test chart-steps (and (and (== (chart.step 7) 2) (== (chart.top 7) 8)) (and (and (== (chart.step 0) 1) (== (chart.top 101) 150)) (== (chart.top 4999) 5000))))
+(test chart-bars-escapes (let d (chart.bars (arr 2 i (if (== i 0) "<Mon>" "Tue")) (arr 2 i (* i 10)) 300 150 "#2563eb")
+  (and (and (bytes.starts-with d "<svg") (bytes.contains d "&lt;Mon&gt;")) (bytes.contains d "<rect"))))
+(test chart-line-path (bytes.contains (chart.line (arr 3 i "d") (arr 3 i (* i i)) 300 150 "#16a34a") "<path"))

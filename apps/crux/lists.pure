@@ -53,8 +53,7 @@
         (bad-list d 400 (arr 1 i "You already have a private list with that name") "base.private_name_taken"))
       (let d1 (lists-ok (climb_lists.save d (with climb_lists l (updated_at (. http.request now q)))) d)
         (ok-json d1 (list-json d1 (climb_lists.get d1 (. climb_lists id l)))))))))))
-(def body-bool ((q http.request) (name bytes)) ; a JSON true (or "true")
-  (let b (. http.request body q) (let at (json.field b 0 name) (or (== (json.bool-at b at 0) 1) (bytes.eq (json.str-at b at) "true")))))
+(def body-bool ((q http.request) (name bytes)) (params.bool q name 0)) ; Rails' boolean cast of a JSON, form or query value
 
 ; ---- the climbs in a list (likes_count follows "My likes")
 (def has-climb ((d db) lid cid) (climb_list_climbs.has-by-climb_list_id-climb_id d lid cid))

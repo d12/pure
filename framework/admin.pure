@@ -121,15 +121,18 @@
   (admin.linked (admin.bytes-cell (bytes.cat3 table " by " ix) "") (bytes.concat (admin.url c table "") (http.qjoin (arr 1 i (http.qparam ix (bytes.format-int id)))))))
 
 ; the dashboard: the app's figures (stats, grouped by panel), every table and its row count, the latest audit entries
-(rec admin.stat (panel bytes) (label bytes) (value bytes) (link bytes)) ; one figure; link "" for none
-(def admin.stat-of ((panel bytes) (label bytes) v (link bytes)) admin.stat (new admin.stat panel label (bytes.format-int v) link))
-(def admin.no-stats () (arr admin.stat) (arr 0 i (new admin.stat "" "" "" "")))
+(rec admin.stat (panel bytes) (label bytes) (value bytes) (link bytes) (chart bytes)) ; one figure; link "" for none; chart: an SVG document (lib/chart.pure) shown under the label, "" for none
+(def admin.stat-of ((panel bytes) (label bytes) v (link bytes)) admin.stat (new admin.stat panel label (bytes.format-int v) link ""))
+(def admin.chart-of ((panel bytes) (label bytes) (doc bytes)) admin.stat (new admin.stat panel label "" "" doc)) ; doc: (chart.bars ...) or (chart.line ...)
+(def admin.no-stats () (arr admin.stat) (arr 0 i (new admin.stat "" "" "" "" "")))
 (def admin.stat-rows ((c admin.ctx) (st (arr admin.stat))) html ; a heading row whenever the panel changes
-  (html.join (arr (len st) i (let x (get st i (new admin.stat "" "" "" "")) (let v (html.text (. admin.stat value x))
+  (html.join (arr (len st) i (let x (get st i (new admin.stat "" "" "" "" "")) (let v (html.text (. admin.stat value x))
     (html.cat (if (and (> i 0) (bytes.eq (. admin.stat panel (get st (- i 1) x)) (. admin.stat panel x))) (html.empty)
         (html.tag "tr" (html.el "th" (html.attr "colspan" "2") (html.text (. admin.stat panel x)))))
-      (html.tag "tr" (html.cat (html.tag "td" (html.text (. admin.stat label x)))
-        (html.tag "td" (if (> (len (. admin.stat link x)) 0) (html.el "a" (html.attr "href" (. admin.stat link x)) v) v))))))))))
+      (if (> (len (. admin.stat chart x)) 0)
+        (html.tag "tr" (html.el "td" (html.attr "colspan" "2") (html.cat (html.tag "div" (html.text (. admin.stat label x))) (html.svg-img (. admin.stat chart x) (. admin.stat label x)))))
+        (html.tag "tr" (html.cat (html.tag "td" (html.text (. admin.stat label x)))
+          (html.tag "td" (if (> (len (. admin.stat link x)) 0) (html.el "a" (html.attr "href" (. admin.stat link x)) v) v)))))))))))
 (def admin.audit-entry ((d db) j) bytes ; the j-th newest audit entry
   (db-get d (db-nth d (- (+ (db-rank d (admin.audit-prefix)) (admin.audit-count d)) (+ j 1)) "") ""))
 (def admin.recent () 5)

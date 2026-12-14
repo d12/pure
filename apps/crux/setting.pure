@@ -6,14 +6,12 @@
 ; served at /dev/images/ID/VARIANT.
 
 (def climbs-ok ((s climbs.saved) (d db)) db (case climbs.saved s (ok (d2) d2) (taken (i) d)))
-(def body-has ((q http.request) (name bytes)) (>= (json.field (. http.request body q) 0 name) 0))
+(def body-has ((q http.request) (name bytes)) (params.has q name))
 (def body-null ((q http.request) (name bytes)) (let b (. http.request body q) (let at (json.field b 0 name) (or (< at 0) (== (bget b (json.skip-ws b at) 0) 110)))))
 (def body-num ((q http.request) (name bytes) dflt) ; an int sent as a number or a string ("" and null give dflt)
-  (let b (. http.request body q) (let at (json.field b 0 name)
-    (if (< at 0) dflt (let s (json.str-at b at) (if (bytes.is-int s) (bytes.parse-int s) (json.int-at b at dflt)))))))
-(def body-ints ((q http.request) (name bytes)) (arr int) ; an array of ints (numbers or strings)
-  (let b (. http.request body q) (let at (json.field b 0 name) (let n (min 200 (json.length b at))
-    (arr n i (let e (json.at b at i) (let s (json.str-at b e) (if (bytes.is-int s) (bytes.parse-int s) (json.int-at b e 0)))))))))
+  (let s (params.str q name) (if (== (len s) 0) dflt (params.to-i s))))
+(def body-ints ((q http.request) (name bytes)) (arr int) ; an array of ints (numbers or strings), at most 200
+  (let a (params.ints q name) (arr (min 200 (len a)) i (get a i 0))))
 (def cast-bool ((q http.request) (name bytes)) ; ActiveModel::Type::Boolean: true, "true", "1", 1
   (let b (. http.request body q) (let at (json.field b 0 name)
     (or (== (json.bool-at b at 0) 1) (let s (json.str-at b at) (or (bytes.eq s "true") (or (bytes.eq s "1") (== (json.int-at b at 0) 1))))))))
