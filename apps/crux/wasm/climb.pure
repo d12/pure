@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/json.pure lib/time.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure
+; load: lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure
 ; Crux's climb page as a Pure front end (apps/crux/wasm/README.md): the photo, grade, wall, setter, set date and
 ; description; sends and rating; your own sends with Mark as sent (Crux's dialog: when, and how many attempts),
 ; Log repeat and Undo; everyone's sends; the comments.  It reads Crux's API (GET /api/climbs/:id, /sends,
@@ -9,7 +9,8 @@
 (rec cp.climb (id int) (name bytes) (grade bytes) (img bytes) (wall bytes) (setter bytes) (kind bytes) (set bytes) (about bytes)
   (sends int) (rating bytes) (mine int) (last-send int) (attempts int))
 (rec cp.model (slug bytes) (gym bytes) (grades (arr cl.grade)) (me int) (today bytes) (c cp.climb) (sends (arr cp.send)) (comments (arr cp.comment))
-  (dialog int) (date bytes) (tries bytes) (busy int) (note bytes) (draft bytes) (cnote bytes))
+  (dialog int) (date bytes) (tries bytes) (busy int) (note int) (draft bytes) (cnote int) (lang int))
+; note: 0 none, 1 invalid date, 2 no attempts, 3 the send failed; cnote: 0 none, 1 no words, 2 the post failed (words in the view)
 ; update sees parsed values only (cp.decode reads the form and the JSON), so its claims need no parser; the sends
 ; list a reply reloads is set by cp.go, outside update
 (sum cp.event (ignore) (open) (close) (date (d bytes)) (tries (n bytes)) (submit (date bytes) (tries int)) (undo) (sent (ok int) (c cp.climb))
@@ -35,7 +36,7 @@
   (let g (json.field s 0 "gym") (let st (cl.starts s (json.field s g "gymGrades"))
     (new cp.model (cl.str s g "url_slug") (cl.str s g "name") (arr (len st) i (cl.grade-at s (get st i -1))) (cl.int s 0 "me") (time.iso-date (time.days now))
       (cp.climb-at s (json.field s 0 "climb")) (cp.sends-of s (json.field s 0 "sends")) (cp.comments-of s (json.field s (json.field s 0 "comments") "comments"))
-      0 "" "1" 0 "" "" ""))))
+      0 "" "1" 0 0 "" 0 (cl.lang s)))))
 (def cp.grades-json ((gs (arr cl.grade))) json
   (json.list (arr (len gs) i (let g (get gs i (zero cl.grade)) (json.obj (json.f+ (json.f "name" (json.str (. cl.grade name g))) (json.f "color" (json.str (. cl.grade color g)))))))))
 (def cp.named ((name bytes)) json (json.obj (json.f "name" (json.str name))))
@@ -56,13 +57,13 @@
     (json.f+ (json.f "body" (json.str (. cp.comment body x))) (json.f "created_at" (json.str (. cp.comment at x)))))))
 (def cp.lean ((m cp.model)) bytes ; what cp.boot reads, in the same shape
   (let ss (. cp.model sends m) (let cs (. cp.model comments m)
-    (json.bytes (json.obj (json.f+
+    (json.bytes (json.obj (json.f+ (json.f "lang" (json.str (i18n.tag (. cp.model lang m)))) (json.f+
       (json.f+ (json.f "gym" (json.obj (json.f+ (json.f+ (json.f "name" (json.str (. cp.model gym m))) (json.f "url_slug" (json.str (. cp.model slug m))))
           (json.f "gymGrades" (cp.grades-json (. cp.model grades m))))))
         (json.f "me" (json.int (. cp.model me m))))
       (json.f+ (json.f "climb" (cp.climb-json (. cp.model c m)))
         (json.f+ (json.f "sends" (json.list (arr (len ss) i (cp.send-json (get ss i (zero cp.send))))))
-          (json.f "comments" (json.obj (json.f "comments" (json.list (arr (len cs) i (cp.comment-json (get cs i (zero cp.comment))))))))))))))))
+          (json.f "comments" (json.obj (json.f "comments" (json.list (arr (len cs) i (cp.comment-json (get cs i (zero cp.comment)))))))))))))))))
 
 ; ---- update
 (def cp.stay ((m cp.model)) cp.step (new cp.step m (make cp.req none)))
@@ -75,25 +76,25 @@
   (let c (. cp.model c m)
     (case cp.event e
       (ignore () (cp.stay m))
-      (open () (cp.stay (with cp.model m (dialog 1) (date (. cp.model today m)) (tries "1") (note ""))))
-      (close () (cp.stay (if (. cp.model busy m) m (with cp.model m (dialog 0) (note "")))))
+      (open () (cp.stay (with cp.model m (dialog 1) (date (. cp.model today m)) (tries "1") (note 0))))
+      (close () (cp.stay (if (. cp.model busy m) m (with cp.model m (dialog 0) (note 0)))))
       (date (d) (cp.stay (with cp.model m (date d))))
       (tries (n) (cp.stay (with cp.model m (tries n))))
       (submit (d n)
         (if (or (. cp.model busy m) (not (. cp.model dialog m))) (cp.stay m)
-          (if (not (cp.date-ok d (. cp.model today m))) (cp.stay (with cp.model m (date d) (note "Invalid date")))
-            (if (< n 1) (cp.stay (with cp.model m (date d) (note "How many attempts did it take?")))
-              (new cp.step (with cp.model m (date d) (busy 1) (note "")) (make cp.req send (. cp.climb id c) d n))))))
+          (if (not (cp.date-ok d (. cp.model today m))) (cp.stay (with cp.model m (date d) (note 1)))
+            (if (< n 1) (cp.stay (with cp.model m (date d) (note 2)))
+              (new cp.step (with cp.model m (date d) (busy 1) (note 0)) (make cp.req send (. cp.climb id c) d n))))))
       (undo () (if (or (. cp.model busy m) (<= (. cp.climb last-send c) 0)) (cp.stay m)
-        (new cp.step (with cp.model m (busy 1) (note "")) (make cp.req unsend (. cp.climb last-send c)))))
-      (sent (ok c2) (if (not ok) (cp.stay (with cp.model m (busy 0) (note "Failed to mark climb as sent, please try again later")))
+        (new cp.step (with cp.model m (busy 1) (note 0)) (make cp.req unsend (. cp.climb last-send c)))))
+      (sent (ok c2) (if (not ok) (cp.stay (with cp.model m (busy 0) (note 3)))
         (new cp.step (with cp.model m (busy 0) (dialog 0) (c c2)) (make cp.req sends (. cp.climb id c)))))
       (draft (t) (cp.stay (with cp.model m (draft t))))
       (post (b) (if (or (. cp.model busy m) (<= (. cp.model me m) 0)) (cp.stay m)
-        (if (== (len b) 0) (cp.stay (with cp.model m (cnote "Must specify a body or attachment.")))
-          (new cp.step (with cp.model m (draft b) (busy 1) (cnote "")) (make cp.req comment (. cp.climb id c) b)))))
-      (posted (ok) (if (not ok) (cp.stay (with cp.model m (busy 0) (cnote "Failed to post, please try again later.")))
-        (new cp.step (with cp.model m (busy 0) (draft "") (cnote "")) (make cp.req comments (. cp.climb id c))))))))
+        (if (== (len b) 0) (cp.stay (with cp.model m (cnote 1)))
+          (new cp.step (with cp.model m (draft b) (busy 1) (cnote 0)) (make cp.req comment (. cp.climb id c) b)))))
+      (posted (ok) (if (not ok) (cp.stay (with cp.model m (busy 0) (cnote 2)))
+        (new cp.step (with cp.model m (busy 0) (draft "") (cnote 0)) (make cp.req comments (. cp.climb id c))))))))
 (def cp.decode ((e ui.ev)) cp.event
   (let v (. ui.ev value e)
     (if (ui.is e "open") (make cp.event open) (if (ui.is e "close") (make cp.event close)
@@ -112,49 +113,55 @@
     (comment (id b) (ui.one (ui.post-json "posted" (bytes.cat3 "/api/climbs/" (bytes.format-int id) "/comments") (json.bytes (json.obj (json.f "body" (json.str b)))))))
     (comments (id) (ui.one (ui.fetch "talked" (bytes.concat "/api/climb_comments/" (bytes.format-int id)))))))
 
-; ---- view
+; ---- view: Crux's words in the model's language (apps/crux/wasm/strings.pure)
+(def cp.say ((m cp.model) (k cp.t)) bytes (i18n.fill (cp.tpl (. cp.model lang m) k) (arr 0 i "")))
+(def cp.s ((m cp.model) (k cp.t)) html (html.text (cp.say m k)))
+(def cp.note ((m cp.model)) html (let n (. cp.model note m)
+  (if (== n 1) (cp.s m (make cp.t invalid-date)) (if (== n 2) (cp.s m (make cp.t attempts)) (if (== n 3) (cp.s m (make cp.t failed-send)) (html.empty))))))
+(def cp.cnote ((m cp.model)) html (let n (. cp.model cnote m)
+  (if (== n 1) (cp.s m (make cp.t no-content)) (if (== n 2) (cp.s m (make cp.t failed-post)) (html.empty)))))
 (def cp.chip ((text bytes)) html (html.el "span" (html.attr "class" "cw-chip") (html.text text)))
 (def cp.section ((title bytes) (body html)) html
   (html.el "section" (html.attr "class" "cw-card") (html.cat (html.el "h2" (html.no-attrs) (html.text title)) body)))
 (def cp.yours ((m cp.model)) html
   (let c (. cp.model c m)
     (if (<= (. cp.model me m) 0)
-      (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" "/login")) (html.text "Sign in to log your sends"))
+      (html.el "a" (html.attrs+ (html.attr "class" "cw-primary") (html.attr "href" "/login")) (cp.s m (make cp.t sign-in)))
       (html.cat (if (> (. cp.climb mine c) 0)
-          (html.el "p" (html.attr "class" "cw-yours") (html.text (bytes.concat "✓ You've sent this" (if (> (. cp.climb mine c) 1) (bytes.cat3 " " (bytes.format-int (. cp.climb mine c)) " times") ""))))
+          (html.el "p" (html.attr "class" "cw-yours") (html.text (bytes.cat3 "✓ " (cl.say (. cp.model lang m) (make cl.t you-sent)) (if (> (. cp.climb mine c) 1) (bytes.cat3 " (×" (bytes.format-int (. cp.climb mine c)) ")") ""))))
           (html.empty))
         (html.el "div" (html.attr "class" "cw-actions") (html.cat
-          (html.el "button" (html.attrs3 (html.attr "type" "button") (html.attr "class" "cw-primary") (ui.on "open")) (html.text (if (> (. cp.climb mine c) 0) "Log repeat" "Mark as sent")))
+          (html.el "button" (html.attrs3 (html.attr "type" "button") (html.attr "class" "cw-primary") (ui.on "open")) (cp.s m (if (> (. cp.climb mine c) 0) (make cp.t log-repeat) (make cp.t mark-as-sent))))
           (if (> (. cp.climb last-send c) 0)
-            (html.el "button" (html.attrs3 (html.attr "type" "button") (ui.on "undo") (if (. cp.model busy m) (html.flag "disabled") (html.no-attrs))) (html.text "Undo last send"))
+            (html.el "button" (html.attrs3 (html.attr "type" "button") (ui.on "undo") (if (. cp.model busy m) (html.flag "disabled") (html.no-attrs))) (cp.s m (make cp.t undo)))
             (html.empty))))))))
 (def cp.dialog ((m cp.model)) html
   (if (not (. cp.model dialog m)) (html.empty)
-    (html.el "div" (html.attrs3 (html.attr "class" "cw-dialog") (html.attr "role" "dialog") (html.attr "aria-label" "Mark as sent"))
+    (html.el "div" (html.attrs3 (html.attr "class" "cw-dialog") (html.attr "role" "dialog") (html.attr "aria-label" (cp.say m (make cp.t mark-as-sent))))
       (html.el "form" (html.attrs+ (ui.on "submit") (html.flag "novalidate")) (html.cat6
-        (html.el "h2" (html.no-attrs) (html.text "You're crushing it!"))
-        (html.el "label" (html.no-attrs) (html.cat (html.text "When did you send this climb?")
+        (html.el "h2" (html.no-attrs) (cp.s m (make cp.t title)))
+        (html.el "label" (html.no-attrs) (html.cat (cp.s m (make cp.t when))
           (html.void "input" (html.attrs+ (html.attrs3 (html.attr "type" "date") (html.attr "name" "date") (html.attr "value" (. cp.model date m)))
             (html.attrs+ (html.attr "max" (. cp.model today m)) (ui.on "date"))))))
-        (html.el "label" (html.no-attrs) (html.cat (html.text (if (> (. cp.climb mine (. cp.model c m)) 0) "How many attempts did it take this time?" "How many attempts did it take?"))
+        (html.el "label" (html.no-attrs) (html.cat (cp.s m (if (> (. cp.climb mine (. cp.model c m)) 0) (make cp.t attempts-again) (make cp.t attempts)))
           (html.void "input" (html.attrs+ (html.attrs3 (html.attr "type" "number") (html.attr "name" "tries") (html.attr "value" (. cp.model tries m)))
             (html.attrs+ (html.attr "min" "1") (ui.on "tries"))))))
-        (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (html.text (. cp.model note m)))
+        (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (cp.note m))
         (html.el "div" (html.attr "class" "cw-actions") (html.cat
-          (html.el "button" (html.attrs+ (html.attr "type" "button") (ui.on "close")) (html.text "Cancel"))
+          (html.el "button" (html.attrs+ (html.attr "type" "button") (ui.on "close")) (cp.s m (make cp.t cancel)))
           (html.el "button" (html.attrs3 (html.attr "type" "submit") (html.attr "class" "cw-primary") (if (. cp.model busy m) (html.flag "disabled") (html.no-attrs)))
-            (html.text (if (> (. cp.climb mine (. cp.model c m)) 0) "Log repeat" "Mark as sent")))))
+            (cp.s m (if (> (. cp.climb mine (. cp.model c m)) 0) (make cp.t submit-repeat) (make cp.t submit-mark))))))
         (html.empty))))))
 (def cp.sends-view ((m cp.model)) html
   (let ss (. cp.model sends m)
-    (if (== (len ss) 0) (html.el "p" (html.attr "class" "cw-muted") (html.text "No sends yet."))
+    (if (== (len ss) 0) (html.el "p" (html.attr "class" "cw-muted") (cp.s m (make cp.t no-sends)))
       (html.el "ul" (html.attr "class" "cw-list") (html.join (arr (len ss) k (let x (get ss (- (- (len ss) 1) k) (zero cp.send)) ; newest first
         (html.el "li" (ui.key (bytes.format-int (. cp.send id x))) (html.cat3 (html.el "strong" (html.no-attrs) (html.text (. cp.send who x)))
           (html.el "span" (html.attr "class" "cw-muted") (html.text (bytes.concat " · " (. cp.send date x))))
-          (if (. cp.send repeat x) (cp.chip "Repeat") (html.empty)))))))))))
+          (if (. cp.send repeat x) (cp.chip (cp.say m (make cp.t repeat))) (html.empty)))))))))))
 (def cp.comments-view ((m cp.model)) html
   (let cs (. cp.model comments m)
-    (if (== (len cs) 0) (html.el "p" (html.attr "class" "cw-muted") (html.text "No comments yet. You could be the first!"))
+    (if (== (len cs) 0) (html.el "p" (html.attr "class" "cw-muted") (cp.s m (make cp.t no-comments)))
       (html.el "ul" (html.attr "class" "cw-list") (html.join (arr (len cs) k (let x (get cs k (zero cp.comment))
         (html.el "li" (ui.key (bytes.format-int (. cp.comment id x))) (html.cat3 (html.el "strong" (html.no-attrs) (html.text (. cp.comment who x)))
           (html.el "span" (html.attr "class" "cw-muted") (html.text (bytes.concat " · " (. cp.comment at x))))
@@ -162,27 +169,27 @@
 (def cp.compose ((m cp.model)) html ; Crux's comment box: signed-in climbers only
   (if (<= (. cp.model me m) 0) (html.empty)
     (html.el "form" (html.attrs+ (html.attr "class" "cw-compose") (html.attrs+ (ui.on "post") (html.flag "novalidate"))) (html.cat3
-      (html.el "textarea" (html.attrs3 (html.attr "name" "body") (html.attr "placeholder" "Share your thoughts on this climb") (html.attrs+ (html.attr "aria-label" "Add a comment") (ui.on "draft")))
+      (html.el "textarea" (html.attrs3 (html.attr "name" "body") (html.attr "placeholder" (cp.say m (make cp.t placeholder))) (html.attrs+ (html.attr "aria-label" (cp.say m (make cp.t add-comment))) (ui.on "draft")))
         (html.text (. cp.model draft m)))
-      (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (html.text (. cp.model cnote m)))
+      (html.el "p" (html.attrs+ (html.attr "class" "cw-note") (html.attr "role" "alert")) (cp.cnote m))
       (html.el "button" (html.attrs3 (html.attr "type" "submit") (html.attr "class" "cw-primary") (if (. cp.model busy m) (html.flag "disabled") (html.no-attrs)))
-        (html.text (if (. cp.model busy m) "Posting..." "Add a comment")))))))
+        (cp.s m (if (. cp.model busy m) (make cp.t posting) (make cp.t add-comment))))))))
 (def cp.view ((m cp.model)) html
-  (let c (. cp.model c m) (let g (. cp.climb grade c) (let title (if (> (len (. cp.climb name c)) 0) (. cp.climb name c) "Untitled climb")
+  (let c (. cp.model c m) (let g (. cp.climb grade c) (let title (if (> (len (. cp.climb name c)) 0) (. cp.climb name c) (cl.say (. cp.model lang m) (make cl.t untitled)))
     (html.el "div" (html.attr "class" "cw-app") (html.cat6
       (html.el "header" (html.attr "class" "cw-bar") (html.cat
-        (html.el "a" (html.attrs3 (html.attr "class" "cw-back") (html.attr "href" (bytes.cat3 "/w/gyms/" (http.pct-encode (. cp.model slug m)) "/climbs")) (html.attr "aria-label" "Back")) (html.text "‹"))
+        (html.el "a" (html.attrs3 (html.attr "class" "cw-back") (html.attr "href" (bytes.cat3 "/w/gyms/" (http.pct-encode (. cp.model slug m)) "/climbs")) (html.attr "aria-label" (cl.say (. cp.model lang m) (make cl.t back)))) (html.text "‹"))
         (html.el "div" (html.no-attrs) (html.cat (html.el "h1" (html.no-attrs) (html.text title)) (html.el "p" (html.no-attrs) (html.text (. cp.model gym m)))))))
       (html.el "div" (html.attr "class" "cw-photo") (html.void "img" (html.attrs+ (html.attr "src" (if (> (len (. cp.climb img c)) 0) (. cp.climb img c) "/climb_image_placeholder.png")) (html.attr "alt" title))))
       (html.el "div" (html.attr "class" "cw-facts") (html.cat6
-        (html.el "span" (html.attrs+ (html.attr "class" "cw-grade cw-grade-inline") (html.attr "style" (cl.grade-style (. cp.model grades m) g))) (html.text (if (> (len g) 0) g "Ungraded")))
+        (html.el "span" (html.attrs+ (html.attr "class" "cw-grade cw-grade-inline") (html.attr "style" (cl.grade-style (. cp.model grades m) g))) (html.text (if (> (len g) 0) g (cl.say (. cp.model lang m) (make cl.t ungraded)))))
         (if (or (== (len (. cp.climb wall c)) 0) (bytes.eq (. cp.climb wall c) "Default")) (html.empty) (cp.chip (. cp.climb wall c)))
-        (if (and (bytes.eq (. cp.climb kind c) "custom") (> (len (. cp.climb setter c)) 0)) (cp.chip (bytes.concat "Set by " (. cp.climb setter c))) (html.empty))
-        (if (> (len (. cp.climb set c)) 0) (cp.chip (bytes.concat "Set " (. cp.climb set c))) (html.empty))
-        (cp.chip (cl.meta (new cl.climb 0 "" "" "" "" (. cp.climb sends c) 0 "" (. cp.climb rating c) "")))
+        (if (and (bytes.eq (. cp.climb kind c) "custom") (> (len (. cp.climb setter c)) 0)) (cp.chip (cl.say1 (. cp.model lang m) (make cl.t set-by) (. cp.climb setter c))) (html.empty))
+        (if (> (len (. cp.climb set c)) 0) (cp.chip (i18n.fill (cp.tpl (. cp.model lang m) (make cp.t set-on)) (arr 1 i (. cp.climb set c)))) (html.empty))
+        (cp.chip (cl.meta (. cp.model lang m) (new cl.climb 0 "" "" "" "" (. cp.climb sends c) 0 "" (. cp.climb rating c) "")))
         (if (> (len (. cp.climb about c)) 0) (html.el "p" (html.attr "class" "cw-about") (html.text (. cp.climb about c))) (html.empty))))
       (html.el "div" (html.attr "class" "cw-card") (cp.yours m))
-      (html.cat (cp.section "Sends" (cp.sends-view m)) (cp.section "Comments" (html.cat (cp.comments-view m) (cp.compose m))))
+      (html.cat (cp.section (cp.say m (make cp.t sends)) (cp.sends-view m)) (cp.section (cp.say m (make cp.t comments)) (html.cat (cp.comments-view m) (cp.compose m))))
       (cp.dialog m)))))))
 
 ; ---- the browser entry: now gives "today" for the date picker (the server's now on a server-rendered first step)
@@ -209,7 +216,7 @@
 (def cp.reply () bytes "{\"id\":3,\"name\":\"Roof\",\"grade\":\"V1\",\"number_of_sends\":2,\"user_send_count\":1,\"most_recent_send_id\":12,\"type\":\"custom\",\"created_send_id\":12}")
 (test cp-shows-the-climb (let p (cp.page (cp.m0))
   (and (and (bytes.contains p "<h1>Roof</h1>") (bytes.contains p "Set by Ada")) (and (bytes.contains p "Set 2026-11-01") (and (bytes.contains p "Nice &lt;b&gt;heel&lt;/b&gt;") (bytes.contains p "<strong>Bo</strong>"))))))
-(test cp-guest-is-asked-to-sign-in (bytes.contains (cp.page (with cp.model (cp.m0) (me 0))) "Sign in to log your sends"))
+(test cp-guest-is-asked-to-sign-in (bytes.contains (cp.page (with cp.model (cp.m0) (me 0))) "href=\"/login\">Sign in</a>"))
 (test cp-press-mark-as-sent-opens-the-dialog (let p (cp.page (cp.run (cp.m0) (ui.msg "open" "" "")))
   (and (bytes.contains p "You&#39;re crushing it!") (bytes.contains p "value=\"2026-12-14\""))))
 (test cp-submit-posts-the-send (let m (cp.run (cp.m0) (ui.msg "open" "" "")) (let o (cp.main (new cp.in m (ui.msg "submit" "" "date=2026-12-10&tries=3") (cp.now)))
@@ -221,7 +228,7 @@
 (test cp-reply-updates-and-reloads-sends (let m (cp.run (cp.run (cp.m0) (ui.msg "open" "" "")) (ui.msg "submit" "" "date=2026-12-10&tries=3"))
   (let st (cp.go m (ui.msg "sent" "200" (cp.reply)) (cp.now))
     (and (and (not (. cp.model dialog (. cp.step model st))) (bytes.contains (cp.page (. cp.step model st)) "✓ You&#39;ve sent this"))
-      (and (bytes.contains (cp.page (. cp.step model st)) "Undo last send") (case cp.req (. cp.step req st) (sends (id) (== id 3)) (none () 0) (send (a b n) 0) (unsend (a) 0) (comment (a b) 0) (comments (a) 0)))))))
+      (and (bytes.contains (cp.page (. cp.step model st)) "Undo recent send") (case cp.req (. cp.step req st) (sends (id) (== id 3)) (none () 0) (send (a b n) 0) (unsend (a) 0) (comment (a b) 0) (comments (a) 0)))))))
 (test cp-undo-removes-the-latest (let m (cp.run (cp.run (cp.run (cp.m0) (ui.msg "open" "" "")) (ui.msg "submit" "" "date=2026-12-10&tries=3")) (ui.msg "sent" "200" (cp.reply)))
   (case cp.req (cp.req-of m (ui.msg "undo" "" "")) (unsend (id) (== id 12)) (none () 0) (send (a b n) 0) (sends (a) 0) (comment (a b) 0) (comments (a) 0))))
 (test cp-failure-says-so-and-keeps-the-dialog (let m (cp.run (cp.run (cp.run (cp.m0) (ui.msg "open" "" "")) (ui.msg "submit" "" "date=2026-12-10&tries=3")) (ui.msg "sent" "500" "{}"))
@@ -240,12 +247,15 @@
   (and (and (not (. cp.model busy m)) (bytes.eq (. cp.model draft m) "Sick")) (bytes.contains (cp.page m) "Failed to post, please try again later."))))
 (test cp-comments-reload (let m (cp.run (cp.m0) (ui.msg "talked" "200" "{\"comments\":[{\"id\":4,\"user\":{\"name\":\"Bo\"},\"body\":\"x\"},{\"id\":5,\"user\":{\"name\":\"Ada\"},\"body\":\"Sick\",\"created_at\":\"2026-12-14T09:00:00Z\"}]}"))
   (and (== (len (. cp.model comments m)) 2) (bytes.contains (cp.page m) "<p>Sick</p>"))))
+(test cp-speaks-french (let m (cp.boot (bytes.concat "{\"lang\":\"fr\"," (bytes.slice (cp.flags) 1 (len (cp.flags)))) (cp.now))
+  (let p (cp.page (cp.run (cp.run m (ui.msg "open" "" "")) (ui.msg "submit" "" "date=2026-12-15&tries=1")))
+    (and (and (bytes.contains p "Marquer comme réussi") (bytes.contains p "Date invalide</p>")) (bytes.contains (cp.lean m) "\"lang\":\"fr\"")))))
 (test cp-lean-boots-the-same (let m (cp.m0) (let l (cp.lean m) (and (bytes.eq (cp.lean (cp.boot l (cp.now))) l) (bytes.eq (cp.page (cp.boot l (cp.now))) (cp.page m))))))
 
 ; ---- claims over every model and event (busy starts at 0 in cp.boot)
 (def cp.m (k (d bytes) (t bytes) b dl) cp.model
   (new cp.model "g" "G" (arr 0 i (zero cl.grade)) 7 "2026-12-14" (new cp.climb 3 "" "" "" "" "" "custom" "" "" 0 "" k (- k 1) 0)
-    (arr 0 i (zero cp.send)) (arr 0 i (zero cp.comment)) dl d t b "" "" ""))
+    (arr 0 i (zero cp.send)) (arr 0 i (zero cp.comment)) dl d t b 0 "" 0 (i18n.en)))
 ; at most one write in flight: no event sends a request while one is pending
 (prove cp-one-write-at-a-time (k (d bytes) (t bytes) b dl (e cp.event))
   (or (== b 0) (case cp.req (. cp.step req (cp.update (cp.m k d t b dl) e)) (none () 1) (send (i x n) 0) (unsend (i) 0) (sends (i) 1) (comment (i x) 0) (comments (i) 1))))

@@ -31,10 +31,10 @@ Templates are not definitions: they are not type-checked until instantiated (lik
 
 ## In the edit loop and under reload
 
-`pure session` takes a new `(generic ...)` as an edit (registered, nothing compiled) and instantiates, compiles and links the instances an edit names before the edit itself. Changing an existing template in a session is refused (reload the program), as is changing a template under `pure serve --reload`; there, template forms in a changed file are kept as they were at start, and an edit that names an instance nothing named before needs a restart.
+`pure session` takes a new `(generic ...)` as an edit (registered, nothing compiled) and instantiates, compiles and links the instances an edit names before the edit itself. A changed template is one atomic group edit (`gen_reinstance`, `src/generic.c`): every instance that exists is re-made from the new text and the group goes through `put_group` like a table edit, so selection reruns the tests whose traces hold a changed instance; if any instance fails to check, the old template comes back and the store is unchanged. `pure serve --reload` and `pure watch` do the same on a save: a new or changed template replaces the old one, its instances join the save's changed definitions, and a refused save puts the old template back. A changed template that now names an instance that does not exist yet is refused (the instance is made when a form names it).
 
 ## Limits
 
 - No inference, no constraints (bounds such as "T is comparable") and no higher-order functions, so generic code can move values of `T` around but not inspect them. Comparison is by key, as above.
 - A template is checked only when instantiated, so an error in one shows up at its first use.
-- Editing a template (session or reload) is not supported yet: it would re-instantiate every instance as one atomic group edit, like a table edit.
+- Changing a template's number of type parameters while instances exist is refused (their names no longer fit).

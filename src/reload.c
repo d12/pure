@@ -68,6 +68,7 @@ static const char *rl_head(const char *s, size_t n, char *o) { size_t i = 0, k =
 /* one reload: every file whose content differs from what is loaded, applied as one edit; 1 if it was installed */
 static u16 *rl_own; static u8 *rl_chg; static int *rl_marks, rl_nmarks; static Def **rl_ds; static int rl_nd, rl_cd;
 static Table rl_tb[16]; static int rl_ntb; static int rl_pf[256]; static const char *rl_pfs[256]; static size_t rl_pfn[256]; static int rl_pffi[256], *rl_pfsym[256], rl_pfns[256], rl_npf;
+static Generic rl_gs[16]; static int rl_ngs, rl_gn0; /* templates a save replaced, and how many there were: put back if it is refused */
 static jmp_buf rl_jb; static char rl_why[480];
 #define RL_FAIL(...) do { snprintf(rl_why, sizeof rl_why, __VA_ARGS__); longjmp(rl_jb, 2); } while (0)
 static void rl_add(Def *d, int fi, const u8 *isch) {
@@ -98,6 +99,7 @@ static void rl_attach(int s, Def *d) { defs[s] = d; all_syms[nall++] = s; for (i
 static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     if (!rl_own) { rl_own = xcalloc(MAXSYM, sizeof *rl_own); rl_chg = xcalloc(MAXSYM, 1); rl_nix = xcalloc(ld_n, sizeof *rl_nix); rl_dln = xcalloc(ld_n, sizeof(int)); rl_tail = xcalloc(ld_n, sizeof(int)); rl_marks = xmalloc(MAXSYM * sizeof(int)); rl_rm = xmalloc(MAXSYM * sizeof(int)); rl_rmd = xmalloc(MAXSYM * sizeof(Def *)); }
     static u8 *isch; if (!isch) isch = xcalloc(ld_n, 1); for (int i = 0; i < ld_n; i++) { isch[i] = !heq(rl_dfh[i], ld_fh[i]); rl_nix[i].nf = 0; rl_dln[i] = 0; }
+    rl_ngs = 0; rl_gn0 = gen_n;
     rl_nmarks = rl_nd = rl_ntb = rl_npf = rl_nrm = 0; rl_parsed = 0; rl_nmv = 0; for (int k = 0; k < ld_nforms; k++) ld_forms[k].seen = 0;
     const char *srp = rp, *srend = rend; jmp_buf dj; volatile int ok = 0, nc = 0, attached = 1;
     int why = setjmp(rl_jb); /* 2: RL_FAIL */
@@ -131,8 +133,17 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
             const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0; nn++;
             const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
             if (!strcmp(xh, "generic")) { int same = 0; for (int k = i0; k < j0 && !same; k++) same = L->f[k].sym == -1 && L->f[k].n == sn && !memcmp(L->t + L->f[k].off, s0, sn);
-                if (!same) RL_FAIL("%s:%d: a (generic ...) template is new or changed: its instances are made once, at load, so restart", ld_paths[fi], src_line(s0));
-                rl_ix(fi, s0 - s, sn, -1); continue; } /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
+                if (!same) { /* a new or changed template: replaced (undone at done: if the save is refused), its existing instances re-made from it */
+                    SX *b = x->n == 3 ? x->kid[2] : NULL; int nm = b && b->k == 2 && b->n >= 2 && b->kid[1]->k == 1 ? b->kid[1]->sym : -1;
+                    if (nm < 0) RL_FAIL("%s:%d: (generic (T ...) FORM)", ld_paths[fi], src_line(s0));
+                    Generic *G = gen_find(sym_name[nm], strlen(sym_name[nm])); if (G) { if (rl_ngs == 16) RL_FAIL("more than 16 templates changed at once"); rl_gs[rl_ngs++] = *G; }
+                    gen_editing = 1; gen_register(x); gen_editing = 0;
+                    Buf g = { 0 }; gen_reinstance(nm, &g); const char *r2 = rp, *e2 = rend; rp = g.p; rend = g.p + g.n; /* g.p stays: defs point into it */
+                    for (;;) { skipws(); if (rp >= rend) break; Def *d = parse_def(readx()); /* an instance keeps the file that first named it */
+                        if (rl_own[d->sym]) RL_FAIL("%s is defined twice", sym_name[d->sym]); rl_own[d->sym] = def_file[d->sym] ? def_file[d->sym] : fi + 1; rl_marks[rl_nmarks++] = d->sym;
+                        if (rl_nd == rl_cd) { rl_cd = rl_cd ? 2 * rl_cd : 256; rl_ds = realloc(rl_ds, rl_cd * sizeof(Def *)); } rl_ds[rl_nd++] = d; }
+                    rp = r2; rend = e2; }
+                rl_ix(fi, s0 - s, sn, -1); continue; }
             if (!wide_def(x) && strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
             int m2 = -1; for (int k = 0; k < ld_nforms && m2 < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m2 = k;
             if (m2 >= 0) { rl_keep(-2 - m2, s0, sn, fi); rl_ix(fi, s0 - s, sn, -2 - m2); continue; } /* unchanged: its definitions stay as they are, wherever it moved */
@@ -202,6 +213,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     Def **fs[] = { &hst_h, &hst_t, &hst_f, &tk_h, &hst_p }; for (size_t i = 0; i < sizeof fs / sizeof *fs; i++) if (*fs[i]) *fs[i] = defs[(*fs[i])->sym];
     ok = 1; *nchanged = nc; *nremoved = rl_nrm; attached = 1;
 done:
+    gen_editing = 0; if (!ok) { for (int i = rl_ngs - 1; i >= 0; i--) *gen_find(sym_name[rl_gs[i].sym], strlen(sym_name[rl_gs[i].sym])) = rl_gs[i]; gen_n = rl_gn0; }
     if (!attached) for (int i = 0; i < rl_nrm; i++) rl_attach(rl_rm[i], rl_rmd[i]);
     for (int i = 0; i < rl_nmarks; i++) { rl_own[rl_marks[i]] = 0; rl_chg[rl_marks[i]] = 0; }
     return ok;

@@ -10,18 +10,20 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "crux-wasm-")), files = path.j
 fs.mkdirSync(w, { recursive: true });
 // the port's files, as apps/crux/README.md lists them (the port adds files as it grows)
 const L = fs.readFileSync("apps/crux/README.md", "utf8").match(/^L="([^"]+)"/m)[1].split(" ");
-const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure apps/crux/wasm/serve.pure".split(" ");
-const C = "lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure".split(" ");
+const W = "lib/list.pure lib/tzdata.pure lib/tz.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure apps/crux/wasm/serve.pure".split(" ");
+const C = "lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure lib/time.pure lib/tzdata.pure lib/tz.pure framework/http.pure framework/html.pure framework/i18n.pure framework/ui.pure apps/crux/wasm/strings.pure apps/crux/wasm/climbs.pure".split(" ");
 const port = 20000 + Math.floor(Math.random() * 20000), base = `http://127.0.0.1:${port}`;
 for (const k of ["skey", "fkey"]) fs.writeFileSync(path.join(dir, k), require("crypto").randomBytes(32));
 fs.writeFileSync(path.join(dir, "one.txt"), "x\n");
 fs.writeFileSync(path.join(dir, "test.conf"), `base-url = ${base}\n`);
 const q = { stdio: ["ignore", "ignore", "inherit"] };
 execFileSync("build/pure", ["load", ...L, "--db", path.join(dir, "db"), "--rows", "demo.load=" + path.join(dir, "one.txt"), "--key", "fields=" + path.join(dir, "fkey")], q);
-execFileSync("build/pure", ["wasm", ...C, "-o", path.join(w, "climbs.wasm"), "--step", "cl.main"], { stdio: "inherit" });
-execFileSync("build/pure", ["wasm", "lib/time.pure", ...C, "apps/crux/wasm/climb.pure", "-o", path.join(w, "climb.wasm"), "--step", "cp.main"], { stdio: "inherit" });
-execFileSync("build/pure", ["wasm", ...C, "apps/crux/wasm/gyms.pure", "-o", path.join(w, "gyms.wasm"), "--step", "gs.main"], { stdio: "inherit" });
-execFileSync("build/pure", ["wasm", ...C, "apps/crux/wasm/gym.pure", "-o", path.join(w, "gym.wasm"), "--step", "gp.main"], { stdio: "inherit" });
+for (const lg of "en fr pt it nl es fi cs vi de".split(" ")) { // one module per screen and language (apps/crux/wasm/strings.LANG.pure)
+  const c = C.map(f => f === "apps/crux/wasm/strings.pure" ? `apps/crux/wasm/strings.${lg}.pure` : f), o = { stdio: lg === "en" ? "inherit" : "ignore" };
+  execFileSync("build/pure", ["wasm", ...c, "-o", path.join(w, `climbs.${lg}.wasm`), "--step", "cl.main"], o);
+  for (const [f, e] of [["climb", "cp"], ["gyms", "gs"], ["gym", "gp"]])
+    execFileSync("build/pure", ["wasm", ...c, `apps/crux/wasm/${f}.pure`, "-o", path.join(w, `${f}.${lg}.wasm`), "--step", `${e}.main`], o);
+}
 for (const f of ["framework/ui.js", "src/wasm-host.js", "apps/crux/wasm/crux.css"]) fs.copyFileSync(f, path.join(w, path.basename(f)));
 const srv = spawn("build/pure", ["serve", ...L, ...W, "cw.main", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--db", path.join(dir, "db"),
   "--config", "apps/crux/crux.conf", "--config", "apps/crux/dev.conf", "--config", path.join(dir, "test.conf"), "--key", "session=" + path.join(dir, "skey"),
@@ -62,7 +64,7 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   check("grade chips in the gym's colours", await page.locator(".cw-grade").first().getAttribute("style") !== null, "");
   check("a tile links to the climb page", await page.locator(".cw-tile").first().getAttribute("href") === "/w/gyms/granite-hall/climbs/3", await page.locator(".cw-tile").first().getAttribute("href"));
   await page.locator("input[type=search]").click(); await page.keyboard.type("cr", { delay: 10 });
-  check("search: by name, as you type", (await names(page)).join("|") === "Crux" && await page.textContent(".cw-count") === "1 of 3 climbs", await names(page));
+  check("search: by name, as you type", (await names(page)).join("|") === "Crux" && await page.textContent(".cw-count") === "Climbs (1/3)", await names(page));
   check("search: in the address", page.url().endsWith("/climbs?q=cr"), page.url());
   await page.locator("input[type=search]").fill(""); await page.locator("input[type=search]").dispatchEvent("input");
   await page.selectOption("select[data-ev=sort]", "grade");
@@ -106,6 +108,14 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   if (process.env.SHOT2) { await page.click("button[data-ev=open]"); await page.screenshot({ path: process.env.SHOT2 }); }
   console.log(`page load to resumed: ${boot} ms; step + patch: ${t.toFixed(3)} ms per event (3 climbs, Chromium ${browser.version()})`);
   if (process.env.SHOT) { await page.goto(list); await page.waitForFunction(() => window.pure); await page.screenshot({ path: process.env.SHOT }); }
+  // Crux's languages: the preferred_app_language cookie picks French; the server and the Wasm module both speak it
+  await page.context().addCookies([{ name: "preferred_app_language", value: "fr", url: base }]);
+  await page.goto(list + "?q=cr"); await page.waitForFunction(() => window.pure);
+  check("French from Crux's cookie, on the server", await page.textContent("h1") === "Blocs" && await page.textContent(".cw-count") === "Blocs (1/3)", await page.textContent(".cw-count"));
+  await page.fill("input[type=search]", "");
+  await page.waitForFunction(() => document.querySelector(".cw-count").textContent === "Blocs (3)", null, { timeout: 3000 }).catch(() => {});
+  check("French in the browser too, after an event", await page.textContent(".cw-count") === "Blocs (3)" && await page.textContent("[aria-pressed=true]") === "Tous les blocs", [await page.textContent(".cw-count"), await page.textContent("[aria-pressed=true]")]);
+  if (process.env.SHOT4) await page.screenshot({ path: process.env.SHOT4 });
   check("no page errors", errors.length === 0, errors);
   await browser.close(); srv.kill(); fs.rmSync(dir, { recursive: true });
   console.log(failed ? `${failed} failed` : "all passed"); process.exit(failed ? 1 : 0);
