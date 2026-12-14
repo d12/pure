@@ -67,7 +67,7 @@ Effort: **S** about one PR, **M** two or three, **L** many.
 | Public API bearer keys, per-key scopes | tables + lookup by hash | **yes** | |
 | Permissions checked per action (gym admin roles, team roles, guardianship) | app code; proofs can state "only X reaches Y" | **yes** | A place where Pure is stronger: authorization claims per route. |
 | Account deletion with a grace period, data purge jobs | jobs + tables | **yes** | No cascades: deletion code must walk every table by hand (`docs/tables.md`, foreign keys missing). |
-| Bot check on public forms (Cloudflare Turnstile) | a contract | **by another route** | One `lib/` contract. |
+| Bot check on public forms (Cloudflare Turnstile) | `lib/turnstile.pure` contract, `--sign NAME=form:secret:ENV` | **yes** | `examples/turnstile.pure`; checked live against Cloudflare's test keys. |
 
 ### Data
 
@@ -165,7 +165,7 @@ The port is paused (Nat, 2026-12-14) at 112 of 844 routes ported and 79 answered
 9. **Admin surfaces and production queries (framework + tool). L.** ActiveAdmin (40 resources, filters, batch actions, dashboards), `bin/prod-admin` operations and the read-only SQL endpoint agents use (`ReadOnlyQuery`) have no Pure counterpart. An admin generator from table declarations, `pure console --db DIR` and a read-only query entry over a snapshot would cover them.
 10. **Cloudflare contracts (lib). S-M.** Images (direct-upload URL pool, signed URLs, private images for team messages, deletes), Stream (tus uploads, status polling, signed webhook), R2 (S3 contract works), Browser Rendering (PDF posters). Each is a contract like `lib/stripe.pure`; none needs the core.
 11. ~~**Canonical JSON (lib). S.**~~ Done: `json.canonical` (RFC 8785, matches Node on 300 random documents; `docs/web.md`). Was: Climb image URLs for the renderer Worker sign the render spec as canonical JSON (sorted keys); `lib/json.pure` has no canonical form, so the port cannot sign them yet.
-12. **Smaller pieces, about a day each (lib):** ~~QR codes for posters~~ (done: `lib/qr.pure`), ~~HMAC-MD5 for Patreon's webhook signature~~ (done: `md5`, `hmac-md5`, `sha1`, `hmac-sha1` on the foreign boundary, `webhooks.patreon-ok`), ~~an MMDB reader for IP-to-country~~ (done: `lib/mmdb.pure`), ~~ICS calendar feeds for teams~~ (done: `lib/ics.pure`), ~~an image metadata stripper and dimension reader~~ (done: `lib/image.pure`), a Turnstile contract, SVG builders for posters and gym art.
+12. **Smaller pieces, about a day each (lib):** ~~QR codes for posters~~ (done: `lib/qr.pure`), ~~HMAC-MD5 for Patreon's webhook signature~~ (done: `md5`, `hmac-md5`, `sha1`, `hmac-sha1` on the foreign boundary, `webhooks.patreon-ok`), ~~an MMDB reader for IP-to-country~~ (done: `lib/mmdb.pure`), ~~ICS calendar feeds for teams~~ (done: `lib/ics.pure`), ~~an image metadata stripper and dimension reader~~ (done: `lib/image.pure`), ~~a Turnstile contract~~ (done: `lib/turnstile.pure`), SVG builders for posters and gym art.
 
 What writing 112 routes found about the language itself, for the hardening track:
 
