@@ -25,13 +25,21 @@
       (bor 128 (band (shr c (* 6 (- (- w 1) i))) 63)))))))
 (def utf8.valid ((s bytes)) (bytes.utf8-ok s))
 
-; One pass over the bytes: at each sequence start, record what it decodes to and where the next one starts.  The output
-; array carries two extra slots, n (the next start) and n + 1 (how many so far), so the loop owns one block and writes in place.
+; One pass over the bytes, writing each code point (or its offset) where the count says, into an array sized by a
+; first count of sequence starts: the record accumulator is updated in place, so it is one store per code point.
+(rec utf8.dec (o (arr int)) (k int) (nx int)) ; output so far, how many, where the next sequence starts
+(def utf8.starts ((s bytes)) ; how many sequences (one per code point, U+FFFD per maximal invalid subpart)
+  (if (bytes.utf8-ok s) (for i 0 (len s) n 0 (+ n (!= (band (bget s i 0) 192) 128)))
+    (. utf8.dec k (for i 0 (len s) st (new utf8.dec (arr 0 j 0) 0 0)
+      (if (< i (. utf8.dec nx st)) st (let w (utf8.width-at s i)
+        (new utf8.dec (. utf8.dec o st) (+ (. utf8.dec k st) 1) (+ i (if (== w 0) (utf8.skip-at s i) w)))))))))
 (def utf8.scan ((s bytes) what) (arr int) ; what = 0: code points, 1: byte offsets of each one
-  (let n (len s) (let o (for i 0 n o (arr (+ n 2) j 0)
-      (if (< i (get o n 0)) o (let w (utf8.width-at s i) (let k (get o (+ n 1) 0)
-        (set (set (set o k (if what i (if (== w 0) 65533 (utf8.cp-at s i w)))) n (+ i (if (== w 0) (utf8.skip-at s i) w))) (+ n 1) (+ k 1))))))
-    (arr (get o (+ n 1) 0) j (get o j 0)))))
+  (. utf8.dec o (for i 0 (len s) st (new utf8.dec (arr (utf8.starts s) j 0) 0 0)
+    (if (< i (. utf8.dec nx st)) st (let c (bget s i 0)
+      (if (< c 128) (new utf8.dec (set (. utf8.dec o st) (. utf8.dec k st) (if what i c)) (+ (. utf8.dec k st) 1) (+ i 1))
+        (let w (utf8.width-at s i)
+          (new utf8.dec (set (. utf8.dec o st) (. utf8.dec k st) (if what i (if (== w 0) 65533 (utf8.cp-at s i w)))) (+ (. utf8.dec k st) 1)
+            (+ i (if (== w 0) (utf8.skip-at s i) w))))))))))
 (def utf8.decode ((s bytes)) (arr int) (utf8.scan s 0))
 (def utf8.offsets ((s bytes)) (arr int) (utf8.scan s 1)) ; the byte index where each code point starts
 (def utf8.encode ((cps (arr int))) bytes (flat (len cps) i (utf8.char (get cps i 0))))
