@@ -1,0 +1,25 @@
+# build/pure for this commit, from the cache when its sources were built before.  The compiler is keyed by every file
+# make reads (src/, the Makefile, the AWS-LC pin), AWS-LC by its pin alone, so a change to src/ rebuilds pure and
+# never AWS-LC, and a change elsewhere rebuilds nothing.  A checkout gives every file a new mtime, so restored
+# outputs are touched to make them newer than their sources, and make finds nothing to do.
+name: Build pure
+description: Restore or build build/pure and AWS-LC
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: build/aws-lc/host
+        key: aws-lc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/aws-lc.sh') }}
+    - uses: actions/cache@v4
+      with:
+        path: |
+          build/pure
+          build/pure-rt
+          build/pure-rt-lite
+        key: pure-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'Makefile', 'tools/aws-lc.sh') }}
+    - shell: bash
+      run: |
+        if [ -d build/aws-lc/host ]; then touch build/aws-lc/host/*.a; fi
+        if [ -f build/pure ]; then touch build/pure-rt build/pure-rt-lite build/pure; fi
+        make -j"$(nproc)" all | tail -n 3

@@ -1,5 +1,5 @@
-# A template for projects written in Pure: copy to .github/workflows/pure.yml.  (Not active in d12/pure itself:
-# no workflow runs there during rapid development.)
+# A template for projects written in Pure: copy to .github/workflows/pure.yml.  (d12/pure's own CI, which builds
+# pure from source with a cached compiler, is .github/workflows/ci.yml.)
 name: pure
 on:
   push:

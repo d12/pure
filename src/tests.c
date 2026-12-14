@@ -88,7 +88,9 @@ static int tcx_restore(int ti) {
 }
 static void tcx_put(int ti) {
     if (!tcx_open) tcx_load(); if (!tcx_on) return; Test *t = &tests[ti];
-    if (!db_reads_empty(ti)) return; for (int j = 0; j < t->ntrace; j++) if (defs[t->trace[j]]->fix) return;
+    /* a database a test reads is one it built (db-empty, commits) or a fixture: only a fixture's data is not in the key,
+     * and only a fixture edit consults read sets (src/session.c), so a test is kept unless it executed a fixture */
+    for (int j = 0; j < t->ntrace; j++) if (defs[t->trace[j]]->fix) return;
     H k = tcx_key(t); u32 n = closure(t->sym), nb = (n + 7) / 8; pack_mark('T', &k);
     bput(&tcx_new, &k, 16); bput(&tcx_new, &t->result, 8); bput(&tcx_new, &t->secs, 8); bput(&tcx_new, &n, 4); bput(&tcx_new, &nb, 4);
     u8 *bits = xcalloc(nb + 1, 1); for (u32 j = 0; j < n; j++) if (trace_has(t, tc_out[j]) >= 0) bits[j / 8] |= 1 << (j & 7);

@@ -23,7 +23,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all draw-aws test prove check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE)
 
@@ -68,12 +68,14 @@ proof-budget: $(PURE)
 	sh tests/proof-budget.sh
 
 prove: $(PURE)
-	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
-	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \
-	  if echo "$$out" | grep -v '^wrong-' | grep -v '^bounded-' | grep -qv ' proved '; then echo "unexpected proof result in $$f"; exit 1; fi; \
-	  if echo "$$out" | grep '^bounded-' | grep -qv ' bounded \| proved '; then echo "a bounded-* claim was neither proved nor bounded in $$f"; exit 1; fi; \
-	  if echo "$$out" | grep '^wrong-' | grep -qv ' REFUTED '; then echo "a wrong-* claim was not refuted in $$f"; exit 1; fi; \
-	done
+	@PURE=$(PURE) sh tests/prove-check.sh $(EXAMPLES)
+
+# The example apps' suites, as CI runs them (.github/workflows/ci.yml): every test of the app and of what it loads,
+# and Pure Draw's claims.  (The feed app's claims take minutes cold; make prove has them.)
+app-feed: $(PURE)
+	@f=examples/app/feed.pure; $(PURE) test $(LOADS) $$f
+app-draw: $(PURE)
+	@f=apps/excalidraw/test.pure; $(PURE) test $(LOADS) $$f && PURE=$(PURE) sh tests/prove-check.sh $$f
 
 check: test prove
 
