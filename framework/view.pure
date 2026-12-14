@@ -90,8 +90,34 @@
       (if (and (bytes.eq tag "img") (and (== (len (view.attr-of nd "alt")) 0) (not (bytes.eq (view.attr-of nd "role") "presentation")))) "img: no alt text"
         (if (and (or (or (bytes.eq tag "input") (bytes.eq tag "select")) (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
           (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") ""))))))
-(def view.a11y ((t (arr view.node))) bytes
-  (while k 0 (len t) p "" (== (len p) 0) (let q (view.problem t k) (if (> (len q) 0) (bytes.concat (bytes.concat (bytes.format-int k) ": ") q) ""))))
+(def view.has-id ((t (arr view.node)) (id bytes)) (>= (view.find t id) 0))
+(def view.refs-ok ((t (arr view.node)) (ids bytes)) ; every space-separated id in ids is on some node
+  (let n (bytes.split-count ids 32) (for k 0 n ok 1 (and ok (let x (bytes.split-nth ids 32 k) (or (== (len x) 0) (view.has-id t x)))))))
+(def view.level ((tag bytes)) (if (and (== (len tag) 2) (and (== (bget tag 0 0) 104) (and (>= (bget tag 1 0) 49) (<= (bget tag 1 0) 54)))) (- (bget tag 1 0) 48) 0))
+(def view.acts ((tag bytes)) ; elements a keyboard can reach and press, so data-ev on them works without a mouse
+  (or (or (or (bytes.eq tag "button") (bytes.eq tag "a")) (or (bytes.eq tag "input") (bytes.eq tag "select")))
+    (or (or (bytes.eq tag "textarea") (bytes.eq tag "form")) (or (bytes.eq tag "summary") (bytes.eq tag "option")))))
+(def view.page-problem ((t (arr view.node)) i) bytes ; what needs the rest of the page: ids, references, heading order
+  (let nd (get t i (zero view.node)) (let tag (. view.node tag nd) (let id (. view.node id nd)
+    (if (and (> (len id) 0) (!= (view.find t id) i)) (bytes.concat "duplicate id " id)
+      (if (not (view.refs-ok t (view.attr-of nd "aria-describedby"))) (bytes.concat tag ": aria-describedby names a missing id")
+        (if (not (view.refs-ok t (view.attr-of nd "aria-labelledby"))) (bytes.concat tag ": aria-labelledby names a missing id")
+          (if (and (bytes.eq tag "label") (not (view.refs-ok t (view.attr-of nd "for")))) "label: for names a missing id"
+            (if (and (> (len (. view.node ev nd)) 0) (and (not (view.acts tag)) (== (len (view.attr-of nd "tabindex")) 0)))
+              (bytes.concat tag ": has an event but no keyboard access (use a button or a link)")
+              (if (and (bytes.eq tag "a") (and (== (len (view.attr-of nd "href")) 0) (> (len (. view.node ev nd)) 0))) "a: an event but no href (use a button)"
+                (if (> (bytes.parse-int (view.attr-of nd "tabindex")) 0) (bytes.concat tag ": positive tabindex (changes the tab order)")
+                  (let lv (view.level tag)
+                    (if (== lv 0) ""
+                      (let prev (for k 0 i p 0 (let l (view.level (. view.node tag (get t k (zero view.node)))) (if (> l 0) l p)))
+                        (if (and (== lv 1) (> (for k 0 i c 0 (+ c (== (view.level (. view.node tag (get t k (zero view.node)))) 1))) 0)) "h1: a second h1 (one per screen)"
+                          (if (> lv (+ prev 1)) (bytes.cat3 tag ": skips a heading level after h" (bytes.format-int prev)) ""))))))))))))))))
+(def view.problems ((t (arr view.node))) bytes ; every problem, one per line ("" when there are none)
+  (bytes.join (arr (len t) k (let q (view.problem t k) (let q (if (> (len q) 0) q (view.page-problem t k))
+    (if (> (len q) 0) (bytes.cat4 (bytes.format-int k) ": " q "\n") ""))))))
+(def view.a11y ((t (arr view.node))) bytes ; "" or the first problem (view.problems lists them all)
+  (while k 0 (len t) p "" (== (len p) 0) (let q (view.problem t k) (let q (if (> (len q) 0) q (view.page-problem t k))
+    (if (> (len q) 0) (bytes.concat (bytes.concat (bytes.format-int k) ": ") q) "")))))
 
 (test view-html-nests (bytes.eq (html.bytes (view.html (view.cat (view.el (view.id (view.n "ul") "l") (view.flat (arr 2 i (view.leaf (view.text (view.key (view.n "li") (bytes.format-int i)) "<x>")))))
     (view.leaf (view.t "end")))))
@@ -110,3 +136,11 @@
     (and (bytes.eq (view.a11y (view.el (view.n "label") (view.cat (view.leaf (view.t "Name")) (view.leaf (view.n "input"))))) "")
       (and (bytes.eq (view.a11y (view.leaf (view.n "input"))) "0: input: no label (aria-label, <label for>, or an enclosing <label>)")
         (bytes.eq (view.a11y (view.el (view.n "button") (view.leaf (view.text (view.n "span") " Save ")))) ""))))))
+(test view-a11y-page (and (bytes.eq (view.a11y (view.cat (view.leaf (view.id (view.n "p") "x")) (view.leaf (view.id (view.n "p") "x")))) "1: duplicate id x")
+  (and (bytes.eq (view.a11y (view.leaf (view.attr (view.label (view.n "input") "A") "aria-describedby" "nope"))) "0: input: aria-describedby names a missing id")
+    (and (bytes.eq (view.a11y (view.leaf (view.text (view.on (view.n "div") "open") "Open"))) "0: div: has an event but no keyboard access (use a button or a link)")
+      (and (bytes.eq (view.a11y (view.cat (view.leaf (view.text (view.n "h1") "A")) (view.leaf (view.text (view.n "h3") "B")))) "1: h3: skips a heading level after h1")
+        (and (bytes.eq (view.a11y (view.cat (view.leaf (view.text (view.n "h1") "A")) (view.leaf (view.text (view.n "h1") "B")))) "1: h1: a second h1 (one per screen)")
+          (and (bytes.eq (view.a11y (view.leaf (view.text (view.attr (view.n "button") "tabindex" "3") "Go"))) "0: button: positive tabindex (changes the tab order)")
+            (and (bytes.eq (view.a11y (view.cat3 (view.leaf (view.text (view.n "h1") "A")) (view.leaf (view.text (view.n "h2") "B")) (view.leaf (view.text (view.on (view.n "button") "x") "Go")))) "")
+              (bytes.eq (view.problems (view.cat (view.leaf (view.n "button")) (view.leaf (view.n "img")))) "0: button: no accessible name (text or aria-label)\n1: img: no alt text\n")))))))))
