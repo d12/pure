@@ -159,6 +159,228 @@ static int sv_tlin(int w, int a, u64 ka, int b, u64 kb) { /* ka*a + kb*b in norm
     c0 &= m; if (r < 0) return sv_tconst(w, c0);
     return c0 ? sv_traw(O_ADD, w, r, sv_tconst(w, c0), -1, 0) : r;
 }
+/* Ranges.  A 64-bit variable declared and bounded in the same frame (smt.c bounds every length to [0, 2^32]) gets a
+ * signed interval, and every 64-bit term an interval derived from its operands (sv_rng: a superset of its values in
+ * every model of the frame's assertions).  Comparisons whose operands' intervals settle them fold at construction:
+ * a byte read inside a concatenation's first part, or a clamp max(0, min(at, len v)) of an in-range offset, then
+ * never reaches the bit-blaster, whose adders cannot see that 24 + n1 + n2 >= 24 + n1 (the codec round trips of typed
+ * tables took 10-20 s each, Z3 18 s).  The frame rule keeps it sound: a variable's terms live only inside the scope
+ * of the assertion that bounds it (variables are never reused after a pop). */
+static int sv_cx_ft[4], sv_cx_fv[4], sv_cx_nf; /* the guards of the ite branches being rebuilt */
+static i64 *sv_vrlo, *sv_vrhi; static u8 *sv_vrset; static int *sv_vdepth, sv_vrcap; static int sv_nsframe;
+static i64 *sv_rglo, *sv_rghi; static u32 *sv_rgst, sv_rgep = 1; static int sv_rgcap;
+#define SV_IMIN ((i64)0x8000000000000000ULL)
+#define SV_IMAX ((i64)0x7fffffffffffffffULL)
+static void sv_vr_grow(int n) { if (n < sv_vrcap) return; int nc = 2 * n + 64;
+    sv_vrlo = realloc(sv_vrlo, nc * sizeof(i64)); sv_vrhi = realloc(sv_vrhi, nc * sizeof(i64)); sv_vrset = realloc(sv_vrset, nc); sv_vdepth = realloc(sv_vdepth, nc * sizeof(int));
+    memset(sv_vrset + sv_vrcap, 0, nc - sv_vrcap); sv_vrcap = nc; }
+static int sv_fit(__int128 lo, __int128 hi, i64 *l, i64 *h) { if (lo < SV_IMIN || hi > SV_IMAX) { *l = SV_IMIN; *h = SV_IMAX; return 0; } *l = (i64)lo; *h = (i64)hi; return 1; }
+static int sv_svar_of(int t);
+static void sv_rng(int t, i64 *lo, i64 *hi, int dep) {
+    SvTm x = sv_tm[t]; *lo = SV_IMIN; *hi = SV_IMAX;
+    if (x.w != 64 || x.par) { if (x.w && x.w < 64 && x.op == O_CONST) *lo = *hi = (i64)x.v; return; }
+    if (x.op == O_CONST) { *lo = *hi = (i64)x.v; return; }
+    if (x.op == O_VAR) { int v = sv_svar_of(t); if (v >= 0 && v < sv_vrcap && sv_vrset[v]) { *lo = sv_vrlo[v]; *hi = sv_vrhi[v]; } return; }
+    if (dep > 48) return;
+    if (t < sv_rgcap && sv_rgst[t] == sv_rgep) { *lo = sv_rglo[t]; *hi = sv_rghi[t]; return; }
+    i64 al, ah, bl, bh; __int128 L = SV_IMIN, H = SV_IMAX;
+    switch (x.op) {
+    case O_ZEXT: { int aw = sv_tm[x.a[0]].w; if (aw < 64) { L = 0; H = (aw ? ((__int128)1 << aw) : 2) - 1; } break; }
+    case O_CONCAT: { int hw = sv_tm[x.a[0]].w; if (sv_tm[x.a[0]].op == O_CONST && !sv_tm[x.a[0]].v && hw > 0) { L = 0; H = ((__int128)1 << (64 - hw)) - 1; } break; }
+    case O_ADD: sv_rng(x.a[0], &al, &ah, dep + 1); sv_rng(x.a[1], &bl, &bh, dep + 1); if ((al != SV_IMIN || ah != SV_IMAX) && (bl != SV_IMIN || bh != SV_IMAX)) { L = (__int128)al + bl; H = (__int128)ah + bh; } break;
+    case O_SUB: sv_rng(x.a[0], &al, &ah, dep + 1); sv_rng(x.a[1], &bl, &bh, dep + 1); if ((al != SV_IMIN || ah != SV_IMAX) && (bl != SV_IMIN || bh != SV_IMAX)) { L = (__int128)al - bh; H = (__int128)ah - bl; } break;
+    case O_NEG: sv_rng(x.a[0], &al, &ah, dep + 1); if (al != SV_IMIN) { L = -(__int128)ah; H = -(__int128)al; } break;
+    case O_MUL: if (sv_tm[x.a[1]].op == O_CONST) { i64 k = (i64)sv_tm[x.a[1]].v; sv_rng(x.a[0], &al, &ah, dep + 1);
+            if (al != SV_IMIN || ah != SV_IMAX) { __int128 p = (__int128)al * k, q = (__int128)ah * k; L = p < q ? p : q; H = p < q ? q : p; } } break;
+    case O_BAND: sv_rng(x.a[0], &al, &ah, dep + 1); sv_rng(x.a[1], &bl, &bh, dep + 1);
+        if (al >= 0 && bl >= 0) { L = 0; H = ah < bh ? ah : bh; } else if (al >= 0) { L = 0; H = ah; } else if (bl >= 0) { L = 0; H = bh; } break;
+    case O_BOR: case O_BXOR: sv_rng(x.a[0], &al, &ah, dep + 1); sv_rng(x.a[1], &bl, &bh, dep + 1);
+        if (al >= 0 && bl >= 0) { u64 m = (u64)(ah > bh ? ah : bh); m |= m >> 1; m |= m >> 2; m |= m >> 4; m |= m >> 8; m |= m >> 16; m |= m >> 32; L = 0; H = (i64)m; } break;
+    case O_LSHR: case O_ASHR: if (sv_tm[x.a[1]].op == O_CONST && sv_tm[x.a[1]].v < 64) { int k = (int)sv_tm[x.a[1]].v; sv_rng(x.a[0], &al, &ah, dep + 1);
+            if (al >= 0 || x.op == O_ASHR) { L = al >> k; H = ah >> k; } else if (k) { L = 0; H = (i64)(~0ULL >> k); } } break;
+    case O_SHL: if (sv_tm[x.a[1]].op == O_CONST && sv_tm[x.a[1]].v < 64) { int k = (int)sv_tm[x.a[1]].v; sv_rng(x.a[0], &al, &ah, dep + 1);
+            if (al >= 0 && al != SV_IMIN && ah != SV_IMAX) { L = (__int128)al << k; H = (__int128)ah << k; } } break;
+    case O_ITE: { int c = x.a[0]; i64 tl, th, el, eh; sv_rng(x.a[1], &tl, &th, dep + 1); sv_rng(x.a[2], &el, &eh, dep + 1);
+        SvTm C = sv_tm[c]; int neg = 0; if (C.op == O_NOT) { neg = 1; C = sv_tm[C.a[0]]; }
+        if ((C.op == O_SLT || C.op == O_ULT) && sv_tm[C.a[0]].w == 64) { /* each branch knows the comparison's outcome */
+            int p = C.a[0], q = C.a[1]; i64 pl, ph, ql, qh; sv_rng(p, &pl, &ph, dep + 1); sv_rng(q, &ql, &qh, dep + 1);
+            if (C.op == O_SLT || (pl >= 0 && ql >= 0)) {
+                int tb = neg ? x.a[2] : x.a[1], eb = neg ? x.a[1] : x.a[2]; i64 *TL = neg ? &el : &tl, *TH = neg ? &eh : &th, *EL = neg ? &tl : &el, *EH = neg ? &th : &eh;
+                if (tb == p && qh != SV_IMIN && qh - 1 < *TH) *TH = qh - 1;     /* p < q */
+                if (tb == q && pl != SV_IMAX && pl + 1 > *TL) *TL = pl + 1;
+                if (eb == p && ql > *EL) *EL = ql;                              /* p >= q */
+                if (eb == q && ph < *EH) *EH = ph; } }
+        L = tl < el ? tl : el; H = th > eh ? th : eh; break; }
+    }
+    i64 l, h; sv_fit(L, H, &l, &h); if (l > h) { l = SV_IMIN; h = SV_IMAX; }
+    if (t >= sv_rgcap) { int nc = 2 * sv_ntm + 1024; sv_rglo = realloc(sv_rglo, nc * sizeof(i64)); sv_rghi = realloc(sv_rghi, nc * sizeof(i64)); sv_rgst = realloc(sv_rgst, nc * sizeof(u32));
+        memset(sv_rgst + sv_rgcap, 0, (nc - sv_rgcap) * sizeof(u32)); sv_rgcap = nc; }
+    sv_rgst[t] = sv_rgep; sv_rglo[t] = l; sv_rghi[t] = h; *lo = l; *hi = h;
+}
+static int sv_tlin(int w, int a, u64 ka, int b, u64 kb);
+/* a < b (signed, 64-bit) decided by intervals: 1 true, 0 false, -1 open.  With both operands bounded so that b - a
+ * cannot wrap, the difference's own interval (its linear form cancels shared atoms) decides it too. */
+static int sv_rg_slt(int a, int b) {
+    i64 al, ah, bl, bh; sv_rng(a, &al, &ah, 0); sv_rng(b, &bl, &bh, 0);
+    if (ah < bl) return 1; if (al >= bh) return 0;
+    if (al == SV_IMIN && ah == SV_IMAX) return -1; if (bl == SV_IMIN && bh == SV_IMAX) return -1;
+    i64 dl, dh; if (!sv_fit((__int128)bl - ah, (__int128)bh - al, &dl, &dh)) return -1;
+    int d = sv_tlin(64, b, 1, a, ~0ULL); if (d < 0) return -1; sv_rng(d, &dl, &dh, 0);
+    if (dl >= 1) return 1; if (dh <= 0) return 0;
+    for (int i = 0; i < sv_cx_nf; i++) { /* a guard v <u t of an enclosing ite: t - v >= 1, so b - a >= 1 + min(b - a - (t - v)) */
+        int e = sv_tlin(64, d, 1, sv_cx_ft[i], ~0ULL); if (e < 0) continue; e = sv_tlin(64, e, 1, sv_cx_fv[i], 1); if (e < 0) continue;
+        i64 el, eh; sv_rng(e, &el, &eh, 0); if (el >= 0 && el != SV_IMIN) return 1; }
+    return -1;
+}
+static int sv_rg_on(void) { static int on = -1; if (on < 0) on = !getenv("PURE_SOLVER_NORANGE"); return on; }
+/* a bound from an assertion: conjuncts (not (slt x k)), (slt k x), ... on a variable of this frame */
+static int sv_rg_tmp, *sv_rg_undo, sv_rg_nundo, sv_rg_capundo; static i64 *sv_rg_undov; /* bounds taken for one check-sat only */
+static int sv_rg_assert(int t) { /* 1 if t (a conjunct) gave a bound */
+    SvTm x = sv_tm[t]; if (!sv_rg_on()) return 0;
+    if (x.op == O_AND && !sv_rg_tmp) { int r = sv_rg_assert(x.a[0]); return sv_rg_assert(x.a[1]) | r; }
+    int neg = 0; if (x.op == O_NOT) { neg = 1; x = sv_tm[x.a[0]]; }
+    if ((x.op != O_SLT && (x.op != O_EQ || neg)) || sv_tm[x.a[0]].w != 64) return 0;
+    int a = x.a[0], b = x.a[1], v, k; i64 c; int var_left;
+    if (sv_tm[a].op == O_VAR && sv_tm[b].op == O_CONST) { v = a; c = (i64)sv_tm[b].v; var_left = 1; }
+    else if (sv_tm[b].op == O_VAR && sv_tm[a].op == O_CONST) { v = b; c = (i64)sv_tm[a].v; var_left = 0; } else return 0;
+    k = sv_svar_of(v); if (k < 0 || k >= sv_vrcap || (!sv_rg_tmp && sv_vdepth[k] != sv_nsframe)) return 0;
+    if (sv_rg_tmp) { if (sv_rg_nundo == sv_rg_capundo) { sv_rg_capundo = 2 * sv_rg_capundo + 64; sv_rg_undo = realloc(sv_rg_undo, sv_rg_capundo * 2 * sizeof(int)); sv_rg_undov = realloc(sv_rg_undov, sv_rg_capundo * 2 * sizeof(i64)); }
+        sv_rg_undo[2 * sv_rg_nundo] = k; sv_rg_undo[2 * sv_rg_nundo + 1] = sv_vrset[k]; sv_rg_undov[2 * sv_rg_nundo] = sv_vrlo[k]; sv_rg_undov[2 * sv_rg_nundo + 1] = sv_vrhi[k]; sv_rg_nundo++; }
+    i64 lo = sv_vrset[k] ? sv_vrlo[k] : SV_IMIN, hi = sv_vrset[k] ? sv_vrhi[k] : SV_IMAX;
+    /* x < c, not (x < c): x >= c, c < x, not (c < x): x <= c, x = c */
+    if (x.op == O_EQ) { if (c > lo) lo = c; if (c < hi) hi = c; }
+    else if (var_left && !neg) { if (c == SV_IMIN) return 0; if (c - 1 < hi) hi = c - 1; }
+    else if (var_left) { if (c > lo) lo = c; }
+    else if (!neg) { if (c == SV_IMAX) return 0; if (c + 1 > lo) lo = c + 1; }
+    else { if (c < hi) hi = c; }
+    if (lo > hi) return 0; /* contradictory: the assertions themselves answer it */
+    sv_vrset[k] = 1; sv_vrlo[k] = lo; sv_vrhi[k] = hi;
+    if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
+    return 1;
+}
+/* Bits.  Extracts, extensions, concatenations, constant shifts and masks are wiring: each result bit is a constant or
+ * one bit of an atom.  When the wiring is a single piece (an atom, a slice of one, or a constant), or a slice under
+ * zeros, the term is rebuilt as that piece, so reading a value back from its big-endian bytes (table.at64 of
+ * table.be64) gives the value itself. */
+static int sv_bits(int t, i64 *bt, int dep) { /* bt[i] = 2*(atom*64+bit)+2 for an atom bit, 0/1 for a constant; 0 if not wiring */
+    SvTm x = sv_tm[t]; int w = x.w; i64 a[64], b[64];
+    if (w == 0 || w > 64) return 0;
+    if (x.op == O_CONST) { for (int i = 0; i < w; i++) bt[i] = (x.v >> i) & 1; return 1; }
+    if (dep > 0) switch (x.op) {
+    case O_EXTRACT: if (!sv_bits(x.a[0], a, dep - 1)) break; for (int i = 0; i < w; i++) bt[i] = a[i + (int)x.v]; return 1;
+    case O_ZEXT: { int aw = sv_tm[x.a[0]].w; if (!sv_bits(x.a[0], a, dep - 1)) break; for (int i = 0; i < w; i++) bt[i] = i < aw ? a[i] : 0; return 1; }
+    case O_CONCAT: { int lw = sv_tm[x.a[1]].w; if (!sv_bits(x.a[0], a, dep - 1) || !sv_bits(x.a[1], b, dep - 1)) break; for (int i = 0; i < w; i++) bt[i] = i < lw ? b[i] : a[i - lw]; return 1; }
+    case O_SHL: case O_LSHR: case O_ASHR: { if (sv_tm[x.a[1]].op != O_CONST || !sv_bits(x.a[0], a, dep - 1)) break; u64 k = sv_tm[x.a[1]].v;
+        for (int i = 0; i < w; i++) { u64 j = x.op == O_SHL ? (u64)i - k : (u64)i + k;
+            bt[i] = x.op == O_SHL ? ((u64)i < k ? 0 : a[j]) : j < (u64)w ? a[j] : x.op == O_LSHR ? 0 : a[w - 1]; } return 1; }
+    case O_BAND: case O_BOR: { if (!sv_bits(x.a[0], a, dep - 1) || !sv_bits(x.a[1], b, dep - 1)) break; int and = x.op == O_BAND;
+        for (int i = 0; i < w; i++) { i64 p = a[i], q = b[i];
+            if (p < 2 && q < 2) bt[i] = and ? p & q : p | q;
+            else if (p < 2) bt[i] = and ? (p ? q : 0) : (p ? 1 : q);
+            else if (q < 2) bt[i] = and ? (q ? p : 0) : (q ? 1 : p);
+            else if (p == q) bt[i] = p; else return 0; } return 1; }
+    default: break; }
+    if (w > 64) return 0;
+    for (int i = 0; i < w; i++) bt[i] = 2 * ((i64)t * 64 + i) + 2; return 1;
+}
+static int sv_slice(int t, int hi, int lo) { int w = sv_tm[t].w; return lo == 0 && hi == w - 1 ? t : sv_traw(O_EXTRACT, hi - lo + 1, t, -1, -1, lo); }
+static int sv_rewire(int op, int w, int a, int b, int c, u64 v) { /* -1: leave the term as it is */
+    i64 bt[64]; int t = sv_traw(op, w, a, b, c, v); if (!sv_bits(t, bt, 6)) return -1;
+    int z = w; while (z > 0 && bt[z - 1] == 0) z--; /* zeros on top */
+    if (z == 0) return sv_tconst(w, 0);
+    int allc = 1; for (int i = 0; i < z; i++) allc &= bt[i] < 2; if (allc) { u64 k = 0; for (int i = 0; i < z; i++) k |= (u64)bt[i] << i; return sv_tconst(w, k); }
+    if (bt[0] < 2) return -1; int at = (int)((bt[0] - 2) / 2 / 64), lo = (int)((bt[0] - 2) / 2 % 64);
+    for (int i = 1; i < z; i++) if (bt[i] != bt[0] + 2 * i) return -1; /* one run of one atom */
+    int p = sv_slice(at, lo + z - 1, lo), r = z == w ? p : sv_traw(O_ZEXT, w, p, -1, -1, 0);
+    return r == t ? -1 : r;
+}
+static int sv_svar_of(int t) { return sv_tm[t].op == O_VAR ? (int)sv_tm[t].v : -1; }
+/* Inside ite(v <u t, x, y), v is in [0, max t - 1]: x is rebuilt with that range (an array index guarded by a length,
+ * as every bget and slice emits), so offsets past the guard fold too.  Only bit-vector structure is rebuilt, at most
+ * SV_CTX_MAX terms, with a memo for this rebuild alone. */
+#define SV_CTX_MAX 4000
+#define SV_CTX_WORK (2 << 20)
+static long sv_cx_work; static int sv_cx_tmp;
+static int sv_cx_lim;
+static jmp_buf sv_jb; static int *sv_cx_memo; static u32 *sv_cx_st, sv_cx_gen, sv_cx_next; static int sv_cx_cap, sv_cx_n, sv_cx_depth;
+static int sv_cx_deep; static int sv_tup_map(int t, int (*f)(int));
+static u32 *sv_fx_st, sv_fx_gen, sv_fx_next; static u8 *sv_fx_v; static int sv_fx_cap; /* Bool terms a root conjunct fixes */
+static int sv_cx_go(int t) {
+    if (sv_fx_gen && t < sv_fx_cap && sv_fx_st[t] == sv_fx_gen) return sv_fx_v[t] ? sv_ttrue() : sv_tfalse();
+    SvTm x = sv_tm[t]; if (x.op <= O_PARAM || (x.op >= O_TUP && !sv_cx_deep) || x.par || x.op == O_BOUND || x.op == O_AVAR) return t;
+    if (t < sv_cx_cap && sv_cx_st[t] == sv_cx_gen) return sv_cx_memo[t];
+    if (++sv_cx_n > sv_cx_lim) sv_fail("ctx"); sv_cx_work++;
+    int r;
+    if (x.op == O_TUP) r = sv_tup_map(t, sv_cx_go); /* structured terms only in the root pass before the theory closure */
+    else { int n = sv_arity(x.op), k[3] = { -1, -1, -1 }; for (int i = 0; i < n; i++) k[i] = sv_cx_go(x.a[i]);
+        r = sv_tmk(x.op, x.w, k[0], k[1], k[2], x.v); }
+    if (t >= sv_cx_cap) { int nc = 2 * sv_ntm + 1024; sv_cx_memo = realloc(sv_cx_memo, nc * sizeof(int)); sv_cx_st = realloc(sv_cx_st, nc * sizeof(u32)); memset(sv_cx_st + sv_cx_cap, 0, (nc - sv_cx_cap) * sizeof(u32)); sv_cx_cap = nc; }
+    sv_cx_st[t] = sv_cx_gen; sv_cx_memo[t] = r; return r;
+}
+static int sv_cx_var, sv_cx_seen;
+static int sv_cx_size_ok(int t, int lim, u32 g) { /* at most lim distinct bit-vector terms below t */
+    static u32 *mk; static int cap; static int cnt; if (lim == -2) return cnt; if (t >= cap) { int nc = 2 * sv_ntm + 1024; mk = realloc(mk, nc * sizeof(u32)); memset(mk + cap, 0, (nc - cap) * sizeof(u32)); cap = nc; }
+    if (lim == -1) { cnt = 0; return 1; }
+    SvTm x = sv_tm[t]; if (mk[t] == g) return 1; mk[t] = g; sv_cx_work++; if (t == sv_cx_var) sv_cx_seen = 1; if (x.op <= O_PARAM || x.op >= O_TUP) return 1; if (++cnt > lim) return 0;
+    int n = sv_arity(x.op); for (int i = 0; i < n; i++) if (!sv_cx_size_ok(x.a[i], lim, g)) return 0; return 1;
+}
+/* At check-sat: conjuncts of the root that bound a variable (s >= 500, s <= 599 from a claim's guard) give ranges for the
+ * rest, which is rebuilt under them (a status-dispatching mold then folds to its 5xx branch, and the JSON reads of the
+ * other branches drop out of the cone).  The bounding conjuncts are kept as they are, so the root stays equivalent. */
+static int sv_rg_root(int root, int deep) {
+    if (!sv_rg_on() || TC(root)) return root;
+    int cap = 4096, n = 0, *cj = malloc(cap * sizeof(int)), st[64], sp = 0; st[sp++] = root;
+    while (sp) { int t = st[--sp]; if (sv_tm[t].op == O_AND && sp < 62) { st[sp++] = sv_tm[t].a[1]; st[sp++] = sv_tm[t].a[0]; continue; } if (n == cap) { cap *= 2; cj = realloc(cj, cap * sizeof(int)); } cj[n++] = t; }
+    u8 *bd = calloc(n, 1); int nb = 0; sv_rg_tmp = 1; sv_rg_nundo = 0;
+    for (int i = 0; i < n; i++) if (sv_rg_assert(cj[i])) { bd[i] = 1; nb++; }
+    sv_rg_tmp = 0; int r = root;
+    /* a Bool conjunct (or a negated one) fixes that term everywhere else: not (owned d j) leaves only the branch
+     * where the job lost its lease, so the other's db writes never reach the bit-blaster */
+    if (!++sv_fx_next) { memset(sv_fx_st, 0, sv_fx_cap * sizeof(u32)); sv_fx_next = 1; } sv_fx_gen = sv_fx_next;
+    for (int i = 0; i < n; i++) { if (bd[i]) continue; int c = cj[i], v = 1; if (sv_tm[c].op == O_NOT) { c = sv_tm[c].a[0]; v = 0; }
+        if (sv_tm[c].w || sv_tm[c].op == O_CONST || sv_tm[c].op == O_AND) continue;
+        if (c >= sv_fx_cap) { int nc = 2 * sv_ntm + 1024; sv_fx_st = realloc(sv_fx_st, nc * sizeof(u32)); sv_fx_v = realloc(sv_fx_v, nc); memset(sv_fx_st + sv_fx_cap, 0, (nc - sv_fx_cap) * sizeof(u32)); sv_fx_cap = nc; }
+        if (sv_fx_st[c] == sv_fx_gen) { if (sv_fx_v[c] != v) { nb = 0; break; } continue; } /* p and not p: the SAT core answers it */
+        sv_fx_st[c] = sv_fx_gen; sv_fx_v[c] = (u8)v; bd[i] = 2; nb++; }
+    if (!nb) sv_fx_gen = 0;
+    if (nb) { u32 og = sv_cx_gen; int on = sv_cx_n, ol = sv_cx_lim; if (!++sv_cx_next) { memset(sv_cx_st, 0, sv_cx_cap * sizeof(u32)); sv_cx_next = 1; } sv_cx_gen = sv_cx_next; sv_cx_n = 0; sv_cx_lim = 1 << 22;
+        jmp_buf save; memcpy(save, sv_jb, sizeof save); sv_cx_deep = deep; sv_cx_tmp++;
+        if (!setjmp(sv_jb)) { int q = sv_ttrue(); for (int i = 0; i < n; i++) q = sv_tand(q, bd[i] ? cj[i] : sv_cx_go(cj[i])); r = q; } else r = root;
+        memcpy(sv_jb, save, sizeof save); sv_cx_tmp--; sv_cx_deep = 0; sv_cx_gen = og; sv_cx_n = on; sv_cx_lim = ol; }
+    sv_fx_gen = 0; /* facts apply to this rebuild only (gen 0: none) */
+    while (sv_rg_nundo) { sv_rg_nundo--; int k = sv_rg_undo[2 * sv_rg_nundo]; sv_vrset[k] = (u8)sv_rg_undo[2 * sv_rg_nundo + 1]; sv_vrlo[k] = sv_rg_undov[2 * sv_rg_nundo]; sv_vrhi[k] = sv_rg_undov[2 * sv_rg_nundo + 1]; }
+    if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
+    free(cj); free(bd); return r;
+}
+/* Work bounds: the size walks and rebuilds of one command (an assert, a check-sat) stop at SV_CTX_WORK terms, and a
+ * guard's rebuild outside any temporary context is remembered by the raw ite (users.save-stays-inside built 160,000
+ * guarded reads, each walked again on every construction) */
+static int *sv_cx_im, sv_cx_imcap;
+static int sv_ite_ctx_go(int a, int b);
+static int sv_ite_ctx(int a, int b, int c, int w) {
+    SvTm C = sv_tm[a]; if (C.op != O_ULT || sv_tm[C.a[0]].op != O_VAR || sv_tm[C.a[0]].w != 64 || sv_cx_depth > 2 || sv_cx_work > SV_CTX_WORK) return -1;
+    if (sv_cx_tmp || sv_cx_depth) return sv_ite_ctx_go(a, b);
+    int key = sv_traw(O_ITE, w, a, b, c, 0); if (key < sv_cx_imcap && sv_cx_im[key]) return sv_cx_im[key] - 2;
+    int r = sv_ite_ctx_go(a, b);
+    if (key >= sv_cx_imcap) { int nc = 2 * key + 1024; sv_cx_im = realloc(sv_cx_im, nc * sizeof(int)); memset(sv_cx_im + sv_cx_imcap, 0, (nc - sv_cx_imcap) * sizeof(int)); sv_cx_imcap = nc; }
+    sv_cx_im[key] = r + 2; return r;
+}
+static int sv_ite_ctx_go(int a, int b) { /* b rebuilt under a = (v <u t); -1 if nothing applies */
+    SvTm C = sv_tm[a];
+    int v = (int)sv_tm[C.a[0]].v; if (v >= sv_vrcap) return -1; i64 tl, th; sv_rng(C.a[1], &tl, &th, 0); if (tl < 0 || th == SV_IMAX || th < 1) return -1;
+    i64 lo = 0, hi = th - 1; if (sv_vrset[v]) { if (sv_vrlo[v] > lo) lo = sv_vrlo[v]; if (sv_vrhi[v] < hi) hi = sv_vrhi[v]; if (lo == sv_vrlo[v] && hi == sv_vrhi[v]) return -1; }
+    static u32 g; sv_cx_size_ok(b, -1, 0); sv_cx_var = C.a[0]; sv_cx_seen = 0; if (!sv_cx_size_ok(b, SV_CTX_MAX, ++g) || !sv_cx_seen) return -1;
+    u8 os = sv_vrset[v]; i64 ol = sv_vrlo[v], oh = sv_vrhi[v]; u32 og = sv_cx_gen; int on = sv_cx_n, olim = sv_cx_lim, odeep = sv_cx_deep; sv_cx_lim = SV_CTX_MAX; sv_cx_deep = 0;
+    sv_cx_ft[sv_cx_nf] = C.a[1]; sv_cx_fv[sv_cx_nf++] = C.a[0];
+    sv_vrset[v] = 1; sv_vrlo[v] = lo; sv_vrhi[v] = hi; if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
+    sv_cx_depth++; if (!++sv_cx_next) { memset(sv_cx_st, 0, sv_cx_cap * sizeof(u32)); sv_cx_next = 1; } sv_cx_gen = sv_cx_next; sv_cx_n = 0;
+    jmp_buf save; memcpy(save, sv_jb, sizeof save); int r;
+    if (!setjmp(sv_jb)) r = sv_cx_go(b); else r = -1;
+    memcpy(sv_jb, save, sizeof save);
+    sv_cx_depth--; sv_cx_nf--; sv_cx_gen = og; sv_cx_n = on; sv_cx_lim = olim; sv_cx_deep = odeep;
+    sv_vrset[v] = os; sv_vrlo[v] = ol; sv_vrhi[v] = oh; if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
+    return r == b ? -1 : r;
+}
 static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
     if (op >= O_TUP || w == 255) return sv_smk(op, w, a, b, c, v);
     int n = sv_arity(op);
@@ -169,6 +391,19 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
     if (op == O_ADD || op == O_SUB || op == O_NEG || (op == O_MUL && TC(b))) {
         int r = op == O_NEG ? sv_tlin(w, a, m, -1, 0) : op == O_MUL ? sv_tlin(w, a, sv_tm[b].v, -1, 0) : sv_tlin(w, a, 1, b, op == O_SUB ? m : 1);
         if (r >= 0) return r;
+    }
+    /* not commutes with slices, and a zero-extended negated bit is 1 minus the bit: popcount(x) + popcount(~x), a sum
+     * of the bits and of their complements, then cancels to 64 in the linear form */
+    if (op == O_EXTRACT && sv_tm[a].op == O_BNOT) return sv_tmk(O_BNOT, w, sv_tmk(O_EXTRACT, w, sv_tm[a].a[0], -1, -1, v), -1, -1, 0);
+    if (op == O_ZEXT && sv_tm[a].op == O_BNOT && sv_tm[a].w == 1) return sv_tmk(O_SUB, w, sv_tconst(w, 1), sv_tmk(O_ZEXT, w, sv_tm[a].a[0], -1, -1, 0), -1, 0);
+    if (sv_rg_on()) {
+        if (op == O_EQ && sv_tm[a].w == 64) { i64 l1, h1, l2, h2; sv_rng(a, &l1, &h1, 0); sv_rng(b, &l2, &h2, 0);
+            if (h1 < l2 || h2 < l1) return sv_tfalse(); }
+        if ((op == O_SLT || op == O_ULT) && sv_tm[a].w == 64) { int r = sv_rg_slt(a, b);
+            if (r >= 0 && op == O_ULT) { i64 l1, h1, l2, h2; sv_rng(a, &l1, &h1, 0); sv_rng(b, &l2, &h2, 0); if (l1 < 0 || l2 < 0) r = -1; }
+            if (r >= 0) return r ? sv_ttrue() : sv_tfalse(); }
+        if (op == O_EXTRACT || op == O_ZEXT || op == O_CONCAT || op == O_BAND || op == O_BOR || ((op == O_SHL || op == O_LSHR || op == O_ASHR) && TC(b))) {
+            int r = sv_rewire(op, w, a, b, c, v); if (r >= 0) return r; }
     }
     switch (op) {
     case O_NOT: if (sv_tm[a].op == O_NOT) return sv_tm[a].a[0]; break;
@@ -186,6 +421,13 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
         if (sv_tm[b].op == O_ITE && sv_tm[b].a[0] == a) b = sv_tm[b].a[1];
         if (sv_tm[c].op == O_ITE && sv_tm[c].a[0] == a) c = sv_tm[c].a[2];
         if (b == c) return b;
+        if (sv_rg_on() && w) { int r = sv_ite_ctx(a, b, c, w); if (r >= 0) return sv_tmk(O_ITE, w, a, r, c, 0); }
+        if (sv_rg_on() && (sv_tm[a].op == O_SLT || sv_tm[a].op == O_ULT) && sv_tm[b].w == 64) { /* min/max of ordered operands */
+            int p = sv_tm[a].a[0], q = sv_tm[a].a[1];
+            if ((b == p && c == q) || (b == q && c == p)) { int r = sv_tm[a].op == O_SLT ? sv_rg_slt(q, p) : -1; /* 0: p <= q */
+                if (r == 0) return b == p ? p : q;
+                r = sv_tm[a].op == O_SLT ? sv_rg_slt(p, q) : -1; /* 0: q <= p, so p < q is false */
+                if (r == 0) return c; } }
         if ((sv_tm[a].op == O_SLT || sv_tm[a].op == O_ULT) && sv_tm[a].a[0] > sv_tm[a].a[1]) { /* min/max: one form for both operand orders */
             int p = sv_tm[a].a[0], q = sv_tm[a].a[1]; /* ite(p<q, p, q) = ite(q<p, q, p) and ite(p<q, q, p) = ite(q<p, p, q), equal also when p = q */
             if ((b == p && c == q) || (b == q && c == p)) return sv_tmk(O_ITE, w, sv_tmk(sv_tm[a].op, 0, q, p, -1, 0), c, b, 0); }
@@ -455,7 +697,7 @@ static void sv_bb_divrem_rel(const int *a, const int *b, int *q, int *r, int w) 
 }
 static void sv_bb_shift(int op, const int *a, const int *s, int *r, int w) {
     int fill = op == O_ASHR ? a[w - 1] : 0, cw[64], t[64];
-    for (int i = 0; i < w; i++) { r[i] = a[i]; cw[i] = (w >> i) & 1 ? 1 : 0; }
+    for (int i = 0; i < w; i++) { r[i] = a[i]; cw[i] = i < 31 && (w >> i) & 1 ? 1 : 0; } /* (w >> i) past 31 is undefined: x86 took it mod 32, so shifts by 64.. were not zero */
     for (int k = 0; (1 << k) < w; k++) {
         int d = 1 << k;
         for (int i = 0; i < w; i++) { int src = op == O_SHL ? i - d : i + d; t[i] = sv_g_mux(s[k], src >= 0 && src < w ? r[src] : fill, r[i]); }
@@ -744,14 +986,30 @@ static int sv_rkey(int root, u64 *ka, u64 *kb) { /* 0: the cone still holds a st
         sv_uh[2 * t] = h1; sv_uh[2 * t + 1] = h2; sv_ug[t] = sv_ugen; }
     u64 bid = PURE_BUILD_ID; *ka = fmix(sv_uh[2 * root] ^ bid) ^ 0x5555; *kb = fmix(sv_uh[2 * root + 1] + bid); return 1;
 }
+/* PURE_SOLVER_DUMP: the root handed to bit-blasting, one shared term per line (debugging rewrites) */
+static void sv_dump(int root) {
+    static const char *nm[] = { "const", "var", "param", "not", "and", "ite", "=", "bvnot", "neg", "+", "-", "*", "udiv", "urem", "sdiv", "srem",
+        "&", "|", "^", "shl", "lshr", "ashr", "ult", "slt", "extract", "concat", "sext", "zext" };
+    u8 *seen = calloc(sv_ntm, 1); int *st = malloc(sizeof(int) * (sv_ntm + 1)), *ord = malloc(sizeof(int) * (sv_ntm + 1)), sp = 0, no = 0; st[sp++] = root;
+    while (sp) { int t = st[sp - 1]; if (seen[t] == 2) { sp--; continue; } if (seen[t] == 1) { seen[t] = 2; ord[no++] = t; sp--; continue; } seen[t] = 1;
+        int n = sv_tm[t].op <= O_PARAM ? 0 : sv_arity(sv_tm[t].op); for (int i = 0; i < n; i++) if (!seen[sv_tm[t].a[i]]) st[sp++] = sv_tm[t].a[i]; }
+    for (int i = 0; i < no; i++) { int t = ord[i]; SvTm x = sv_tm[t]; if (x.op == O_CONST) continue;
+        fprintf(stderr, "t%d:%d = %s", t, x.w, x.op < 28 ? nm[x.op] : "?"); int n = x.op <= O_PARAM ? 0 : sv_arity(x.op);
+        for (int j = 0; j < n; j++) { int a = x.a[j]; if (sv_tm[a].op == O_CONST) fprintf(stderr, " #%llx", (unsigned long long)sv_tm[a].v); else fprintf(stderr, " t%d", a); }
+        if (x.op == O_EXTRACT || x.op == O_VAR) fprintf(stderr, " [%llu]", (unsigned long long)x.v); fputc('\n', stderr); }
+    fprintf(stderr, "root t%d\n", root); free(seen); free(st); free(ord);
+}
 static const char *sv_check_sat_once(void) {
     /* auto mode hands a query to Z3 after 1 s, but a closure retry (hidden reads, shifted instances) is a query only the
      * own solver's theory makes small: Z3 gets the same text without that and can run unbounded, so these get 10 s */
     double base = sv_mode == 3 && (sv_deep || sv_shift) && sv_budget < 10.0 ? 10.0 : sv_budget;
     sv_retry = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < base ? sv_timeout : base; sv_late = 0;
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) { if (sv_stats) fprintf(stderr, "own solver: an assertion is outside the fragment\n"); return "unknown"; } root = sv_tand(root, sv_sasrt[i]); }
+    root = sv_rg_root(root, 1); /* facts and bounds of the root's conjuncts, before reads become constraints */
     if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
+    root = sv_rg_root(root, 0); /* again over the closure's bit-vectors */
     root = sv_th_shrink(root); /* order-only values -> a few bits */
+    if (getenv("PURE_SOLVER_DUMP")) sv_dump(root);
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
     if (sv_uc_on < 0) sv_uc_load(); u64 uka = 0, ukb = 0; int uk = !TC(root) && sv_uc_on && sv_rkey(root, &uka, &ukb);
     if (uk && sv_uc_skip) uk = 0;
@@ -840,6 +1098,7 @@ static void sv_print(Buf *o, SV *x) {
 }
 static int sv_last_sat;
 static void sv_cmd(SV *x, Buf *o) {
+    sv_cx_work = 0;
     if (x->n < 1 || x->kid[0]->n >= 0) return;
     const char *c = sv_name[x->kid[0]->sym];
     if (!strcmp(c, "push")) { int k = x->n > 1 ? atoi(sv_name[x->kid[1]->sym]) : 1;
@@ -854,7 +1113,8 @@ static void sv_cmd(SV *x, Buf *o) {
         int w = sv_sort(x->kid[2 + fun]);
         if (w > 64) { sv_bind(x->kid[1]->sym, sv_vfresh(w, -1) + 1); return; }
         if (sv_nsvars == sv_capvars) { sv_capvars = 2 * sv_capvars + 64; sv_svars = realloc(sv_svars, sv_capvars * sizeof(int)); }
-        sv_svars[sv_nsvars] = sv_traw(O_VAR, w, -1, -1, -1, sv_nsvars); sv_bind(x->kid[1]->sym, sv_svars[sv_nsvars] + 1); sv_nsvars++; return;
+        sv_svars[sv_nsvars] = sv_traw(O_VAR, w, -1, -1, -1, sv_nsvars); sv_bind(x->kid[1]->sym, sv_svars[sv_nsvars] + 1);
+        sv_vr_grow(sv_nsvars); sv_vrset[sv_nsvars] = 0; sv_vdepth[sv_nsvars] = sv_nsframe; sv_nsvars++; return;
     }
     if (!strcmp(c, "define-fun")) {
         static SvSFun f; memset(&f, 0, sizeof f); f.np = x->n == 5 && x->kid[2]->n > 0 ? x->kid[2]->n : 0; f.pw = xmalloc(64 * sizeof(int));
@@ -883,7 +1143,7 @@ static void sv_cmd(SV *x, Buf *o) {
     if (!strcmp(c, "assert")) {
         static int t; t = -1; sv_nlet = 0; if (!setjmp(sv_jb) && x->n == 2) { t = sv_term(x->kid[1]); if (sv_tm[t].w) t = -1; } else if (sv_stats) fprintf(stderr, "own solver: assert outside the fragment: %s\n", sv_err);
         if (sv_nsasrt == sv_capasrt) { sv_capasrt = 2 * sv_capasrt + 64; sv_sasrt = realloc(sv_sasrt, sv_capasrt * sizeof(int)); }
-        sv_sasrt[sv_nsasrt++] = t; sv_nlet = 0; return;
+        sv_sasrt[sv_nsasrt++] = t; sv_nlet = 0; if (t >= 0) (void)sv_rg_assert(t); return;
     }
     if (!strcmp(c, "declare-datatypes")) { if (!setjmp(sv_jb)) sv_datatypes(x); return; }
     if (!strcmp(c, "check-sat")) { const char *r = sv_check_sat(); sv_last_sat = !strcmp(r, "sat"); bprintf(o, "%s\n", r); return; }
@@ -922,8 +1182,9 @@ static int sv_zline_by(char *b, int cap, int ms) {
 }
 /* every write to Z3 goes through here: in auto mode a Z3 that stops reading its input for 20 s (busy on an earlier
  * command) is stopped the same way, so a slow fallback never blocks the proofs; check mode waits for it */
-static void sv_zw(const void *p, size_t n) {
-    const char *c = p; while (n && sv_zlive) { if (sv_mode == 3) { struct pollfd pf = { sv_zfd, POLLOUT, 0 }; if (poll(&pf, 1, 20000) <= 0) { sv_zkill(); return; } }
+static void sv_zw(const void *p, size_t n) { /* non-blocking in auto mode: a write larger than the pipe's free space blocked in write() itself (billing's proofs hung there for good) */
+    const char *c = p; double end = now() + 20.0;
+    while (n && sv_zlive) { if (sv_mode == 3) { int left = (int)((end - now()) * 1e3); struct pollfd pf = { sv_zfd, POLLOUT, 0 }; if (left <= 0 || poll(&pf, 1, left) <= 0) { sv_zkill(); return; } }
         ssize_t w = write(sv_zfd, c, n); if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; sv_die("z3 died"); } c += w; n -= w; }
 }
 static void sv_zs(const char *t) { sv_zw(t, strlen(t)); }
@@ -934,12 +1195,15 @@ static int sv_zspawn(void) {
     pid_t pid = fork(); if (pid < 0) sv_die("fork");
     if (!pid) { dup2(a[0], 0); dup2(b[1], 1); close(a[1]); close(b[0]); execlp("z3", "z3", "-in", "-smt2", NULL); _exit(127); }
     sv_zpid = pid;
-    close(a[0]); close(b[1]); sv_zfd = a[1]; sv_zout = fdopen(b[0], "r"); setvbuf(sv_zout, NULL, _IONBF, 0); sv_zlive = 1;
+    close(a[0]); close(b[1]); sv_zfd = a[1]; if (sv_mode == 3) fcntl(sv_zfd, F_SETFL, fcntl(sv_zfd, F_GETFL) | O_NONBLOCK); sv_zout = fdopen(b[0], "r"); setvbuf(sv_zout, NULL, _IONBF, 0); sv_zlive = 1;
     sv_zs("(set-option :print-success false)\n(set-option :timeout 10000)\n"); sv_zw(sv_log.p, sv_log.n);
     return sv_zlive;
 }
+static int sv_nofb;
 static void sv_run(SV *x, const char *txt, size_t len) {
     const char *c = x->n > 0 && x->kid[0]->n < 0 ? sv_name[x->kid[0]->sym] : "";
+    /* (set-option :pure-fallback false): unknowns stay unknown (smt.c's own option, never forwarded to Z3) */
+    if (!strcmp(c, "set-option") && x->n == 3 && x->kid[1]->n < 0 && !strcmp(sv_name[x->kid[1]->sym], ":pure-fallback")) { sv_nofb = x->kid[2]->n < 0 && !strcmp(sv_name[x->kid[2]->sym], "false"); return; }
     int query = !strcmp(c, "check-sat") || !strcmp(c, "get-value");
     if (sv_trace) { fwrite(txt, 1, len, sv_trace); fputc('\n', sv_trace); fflush(sv_trace); }
     if (!query) { bput(&sv_log, txt, len); bput(&sv_log, "\n", 1); if (sv_zlive) { sv_zw(txt, len); sv_zs("\n"); } }
@@ -949,7 +1213,7 @@ static void sv_run(SV *x, const char *txt, size_t len) {
     if (!strcmp(c, "check-sat") || !strcmp(c, "get-value")) sv_lazy = 0;
     size_t before = sv_out.n; sv_cmd(x, &sv_out);
     if (!strcmp(c, "check-sat")) sv_from_z3 = 0;
-    if (sv_mode == 3 && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
+    if (sv_mode == 3 && !sv_nofb && !strcmp(c, "check-sat") && !strncmp(sv_out.p + before, "unknown", 7) && !sv_late && (sv_zlive || sv_zspawn())) {
         char z[256]; sv_zs("(check-sat)\n"); sv_fallbacks++;
         if (!sv_zlive || !sv_zline_by(z, sizeof z, 20000)) { if (sv_stats) fprintf(stderr, "own solver: z3 gave no answer in 20 s, stopped\n"); return; }
         sv_out.n = before; bprintf(&sv_out, "%s\n", z); sv_from_z3 = 1; return; }
