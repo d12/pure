@@ -68,14 +68,14 @@ static int smp_val(int t, int depth, i64 *out) {
 }
 /* -> 1 a counterexample (printed into cex), 0 every sample held, -1 the parameters cannot be generated, -2 a sample ran
  * past the deadline (a loop bound the inputs made huge); *ran: samples run */
-static int sample_claim(Def *p, int n, char *cex, int cexcap, int *ran) {
+static int sample_claim(Def *p, int n, int secs, char *cex, int cexcap, int *ran) {
     *ran = 0; if (n <= 0) return -1;
     if (!compiled_for_cex) { compiled_for_cex = 1; for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) compile_def(d, 0); } }
     prod_sync(); code_for(p, 0);
     int pn[6] = { 0 }; if (p->src) { const char *srp = rp, *srend = rend; rp = p->src; rend = p->src + strlen(p->src); SX *x = readx(); rp = srp; rend = srend; /* parameter names, for the report */
         if (x && x->k == 2 && x->n > 2 && x->kid[2]->k == 2) for (int i = 0; i < x->kid[2]->n && i < 6; i++) { SX *q = x->kid[2]->kid[i]; pn[i] = q->k == 1 ? q->sym : q->k == 2 && q->n && q->kid[0]->k == 1 ? q->kid[0]->sym : 0; } }
     int fd[2]; if (pipe(fd)) return -1; fflush(stdout); fflush(stderr); pid_t pid = fork(); if (pid < 0) return -1;
-    if (!pid) { close(fd[0]); alarm(20); u64 h = 1469598103934665603ULL; for (const char *q = sym_name[p->sym]; *q; q++) h = (h ^ (u8)*q) * 1099511628211ULL; smp_s = h | 1;
+    if (!pid) { close(fd[0]); alarm(secs); u64 h = 1469598103934665603ULL; for (const char *q = sym_name[p->sym]; *q; q++) h = (h ^ (u8)*q) * 1099511628211ULL; smp_s = h | 1;
         for (int k = 0; k < n; k++) { arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < p->np; i++) if (!smp_val(p->pty[i], 0, &a[i])) _exit(12);
             if (write(fd[1], "+", 1) < 0) _exit(13);
             if (call_fn(p, a, 0) == 0) { char *m = 0; size_t mn = 0; FILE *f = open_memstream(&m, &mn);
@@ -145,9 +145,13 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "prove")) {
         z3_start(); int bad = 0; const char *only = getenv("PURE_PROVE_ONLY"); /* a name prefix: prove only those claims */
         for (int i = 0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind != D_PROVE || (only && strncmp(sym_name[d->sym], only, strlen(only)))) continue;
-            char cex[4096] = ""; double t1 = now(); int r = prove(d, cex, sizeof cex); char note[200] = "";
-            if (r == 2 || r == -1 || r == -2) { /* open: random inputs on the compiled claim (PURE_SAMPLES, default 1000; 0: off) */
-                const char *e = getenv("PURE_SAMPLES"); int ran, sr = sample_claim(d, e ? atoi(e) : 1000, cex, sizeof cex, &ran);
+            char cex[4096] = ""; double t1 = now(); char note[200] = ""; const char *e = getenv("PURE_SAMPLES"); int ns = e ? atoi(e) : 1000, r, ran = 0;
+            /* first a short run of random inputs (at most 200, 1 s): a false claim the solvers cannot settle would otherwise wait
+             * for their timeouts (minutes on whole-page view claims) before the same samples refute it */
+            if (sample_claim(d, ns < 200 ? ns : 200, 1, cex, sizeof cex, &ran) == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
+            else { cex[0] = 0; r = prove(d, cex, sizeof cex); }
+            if (!note[0] && (r == 2 || r == -1 || r == -2)) { /* open: random inputs on the compiled claim (PURE_SAMPLES, default 1000; 0: off) */
+                int sr = sample_claim(d, ns, 20, cex, sizeof cex, &ran);
                 if (sr == 1) { snprintf(note, sizeof note, " by random sample %d on the compiled code:", ran); r = 0; }
                 else if (sr == 0) snprintf(note, sizeof note, "; %d random samples hold", ran);
                 else if (sr == -2) snprintf(note, sizeof note, "; %d random samples held, then one ran past 20 s", ran > 0 ? ran - 1 : 0); }
