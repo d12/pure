@@ -89,6 +89,7 @@ Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >=
 - **Parameters default to int.** A parameter without a type is an int. Give `bytes`, records and arrays an explicit type: `((s bytes) (p lang.pt))`.
 - **Primitives win over definitions.** A definition named after a primitive (`get`, `len`, `set`, `max`, ...) loads, but every call still goes to the primitive. Do not reuse those names.
 - **Fields starting with `_` are sealed.** Only `M.*` definitions in the record's own file may build the record or read those fields. This is how `json`, `html` and `http.response` values stay well-formed.
+- **Loops update in place only when every step ends in `(new R ...)` or `set`.** `(with R acc ...)` on a loop's own accumulator binds the whole record and turns in-place updates off, so a stack or buffer in it is copied every step (`lib/rx.pure` went from out of memory to 10 ns a step by spelling its steps as `new`).
 - **Errors name the fix.** Load errors give `file:line` and the likely repair: a near name, the missing `case` arm, the field list of a `new` with the wrong count, the recursion that is not allowed. Read the error before you look anything up.
 
 ## 5. Tables (`lib/table.pure`, `docs/tables.md`)

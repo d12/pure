@@ -1,0 +1,541 @@
+; load: lib/bytes.pure lib/utf8.pure lib/case.pure lib/ucatdata.pure
+; Pure standard library: regular expressions with Ruby's semantics (Onigmo, as Ruby 3.3 runs them on UTF-8 strings).
+;   (let re (rx.compile "\\A(?<user>[\\w.+-]+)@(?<host>\\p{L}[\\p{L}\\d-]*)\\z") (rx.named re s "host"))
+; lib/regex.pure is POSIX leftmost-longest over bytes with a linear-time automaton; use rx when behaviour must equal a
+; Ruby (or Rails) program's: leftmost-first alternation, lazy and possessive quantifiers, backreferences, lookaround.
+; Syntax: literals (code points), . (not \n; any with the m flag), classes [a-z] [^...] with \d \w \s \h (and complements),
+; \p{L} \p{^Lu} \P{N} (general categories, short and long names, and Alpha Upper Lower Space Alnum Word Punct Graph
+; Print Cntrl XDigit Blank Digit Any ASCII), POSIX brackets [[:alpha:]] [[:^space:]], nested classes as unions;
+; groups ( ), (?: ), (?<name> ) and (?'name' ) (with named groups, plain groups do not capture, as in Ruby);
+; lookaround (?= ) (?! ) (?<= ) (?<! ) (behind may be any length), atomic (?> ), comments (?# ); flags (?imx-imx) and
+; (?imx-imx: ); quantifiers * + ? {n} {n,} {,m} {n,m}, lazy with ?, possessive *+ ++ ?+ ({n,m}+ repeats again, as in
+; Ruby); anchors ^ $ (lines), \A \z \Z, \b \B, \G (where the search began); backreferences \1-\9 and \k<name>;
+; escapes \t \n \r \f \v \a \e \0oo \xHH \x{H..} \uHHHH \u{H..}.  Flags for rx.make: 1 i, 2 m (dot matches \n), 4 x.
+; As in Ruby: \d \w \s \h are ASCII; \b and the POSIX brackets and \p{} are Unicode (tools/ucatgen.py, Unicode 15.0 as
+; in Ruby 3.3); /i compares simple case folds (lib/casedata.pure), so "ß" does not match "ss" (Ruby's multi-character
+; folds are not done).  Not supported (rx.error says so): && in classes, negated nested classes, \K \R \X \g<> \c.
+; Matching is a backtracking machine over code points with an explicit stack, so it always ends: each search has a
+; step budget (rx.budget: 10^6 + 1000 per code point) and reports no match past it (rx.gave-up).
+; tests/rx.rb checks every class against Ruby on every code point and random patterns against Ruby's own matches.
+
+; Unicode properties (lib/ucatdata.pure): category | flags << 8.
+(def rx.u24 ((t bytes) o) (bor (shl (bget t o 0) 16) (bor (shl (bget t (+ o 1) 0) 8) (bget t (+ o 2) 0))))
+(def rx.uprop (cp)
+  (if (< cp 256) (let t (ucatdata.low) (bor (bget t (* 2 cp) 0) (shl (bget t (+ (* 2 cp) 1) 0) 8)))
+  (let t (ucatdata.props) (let n (bor (shl (rx.u24 t 0) 8) (bget t 3 0))
+    (let k (for s 0 13 k 0 (let w (shl 1 (- 12 s)) (if (and (< (+ k w) n) (<= (rx.u24 t (+ 4 (* 5 (+ k w)))) cp)) (+ k w) k)))
+      (let o (+ 4 (* 5 k)) (bor (bget t (+ o 3) 0) (shl (bget t (+ o 4) 0) 8))))))))
+(def rx.digit (c) (and (>= c 48) (<= c 57)))
+(def rx.aword (c) (or (or (rx.digit c) (== c 95)) (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)))))
+(def rx.aspace (c) (or (== c 32) (and (>= c 9) (<= c 13))))
+(def rx.hex (c) (or (rx.digit c) (or (and (>= c 65) (<= c 70)) (and (>= c 97) (<= c 102)))))
+; Property ids: 1-4 \d \w \s \h; 10 + category (0 Cn, 1 Lu, ... 29 Co: tools/ucatgen.py); 40 L 41 M 42 N 43 P 44 S 45 Z
+; 46 C 47 LC; 50 Alpha 51 Upper 52 Lower 53 Space 54 Alnum 55 Word 56 Punct 57 Graph 58 Print 59 Cntrl 60 XDigit
+; 61 Blank 62 Digit 63 Any 64 ASCII.
+(def rx.catmask (id)
+  (if (< id 40) (shl 1 (- id 10)) (if (== id 40) 62 (if (== id 41) 448 (if (== id 42) 3584 (if (== id 43) 520192
+    (if (== id 44) 7864320 (if (== id 45) 58720256 (if (== id 46) 1006632961 14)))))))))
+(def rx.apunct (c) (or (== c 36) (or (== c 43) (or (and (>= c 60) (<= c 62)) (or (== c 94) (or (== c 96) (or (== c 124) (== c 126))))))))
+(def rx.derived (id c m f)
+  (if (== id 50) (band f 1) (if (== id 51) (!= (band f 4) 0) (if (== id 52) (!= (band f 8) 0) (if (== id 53) (!= (band f 2) 0)
+  (if (== id 54) (or (band f 1) (!= (band m 512) 0))
+  (if (== id 55) (or (band f 1) (!= (band m 5056) 0))
+  (if (== id 56) (or (!= (band m 520192) 0) (and (< c 128) (rx.apunct c)))
+  (let g (not (or (!= (band f 2) 0) (!= (band m 335544321) 0)))
+    (if (== id 57) g (if (== id 58) (or g (!= (band m 8388608) 0)) (if (== id 59) (!= (band m 67108864) 0)
+    (if (== id 61) (or (== c 9) (!= (band m 8388608) 0)) (!= (band m 512) 0))))))))))))))
+(def rx.prop (id c) ; is c in property id? 0 or 1
+  (if (< id 10) (if (== id 1) (rx.digit c) (if (== id 2) (rx.aword c) (if (== id 3) (rx.aspace c) (rx.hex c))))
+    (if (== id 63) 1 (if (== id 64) (< c 128) (if (== id 60) (rx.hex c)
+      (let u (rx.uprop c) (let m (shl 1 (band u 255))
+        (if (< id 50) (!= (band m (rx.catmask id)) 0) (rx.derived id c m (shr u 8))))))))))
+
+; Simple case folding for /i.
+(def rx.simple ((t bytes) (lo bytes) c) (let r (case.low t lo c) (if (< r 0) c r)))
+(def rx.fold (c) (if (< c 128) (if (and (>= c 65) (<= c 90)) (+ c 32) c) (rx.simple (casedata.fold) (casedata.fold-low) c)))
+(def rx.up (c) (rx.simple (casedata.upper) (casedata.upper-low) c))
+(def rx.down (c) (rx.simple (casedata.lower) (casedata.lower-low) c))
+(def rx.same (a b f) (or (== a b) (and f (== (rx.fold a) (rx.fold b)))))
+
+; Classes in the class table at offset o: count, negated, then count items of 3: (0 lo hi) a range, (1 id neg) a property.
+(def rx.cls-raw ((cl (arr int)) o c)
+  (let n (get cl o 0) (while j 0 n h 0 (not h) (let b (+ (+ o 2) (* 3 j))
+    (if (== (get cl b 0) 0) (and (>= c (get cl (+ b 1) 0)) (<= c (get cl (+ b 2) 0))) (!= (rx.prop (get cl (+ b 1) 0) c) (get cl (+ b 2) 0)))))))
+(def rx.cls ((cl (arr int)) o c f)
+  (let h (if (rx.cls-raw cl o c) 1 (if f (or (or (rx.cls-raw cl o (rx.fold c)) (rx.cls-raw cl o (rx.up c))) (rx.cls-raw cl o (rx.down c))) 0))
+    (if (get cl (+ o 1) 0) (not h) h)))
+
+; Parsing.  Nodes (8 ints): kind x y z first last next prev.  Kinds: 1 CHAR(cp, fold) 2 ANY(dotall) 3 CLASS(offset, fold)
+; 4 ASSERT(k) 5 BACKREF(group, fold) 6 CAT 7 ALT 8 GROUP(capture or -1) 9 REPEAT(min, max or -1, lazy) 10 LOOK(k: 0 ahead,
+; 1 not ahead, 2 behind, 3 not behind, 4 atomic).  The group stack holds (alt, cat, flags outside, group node).
+; Errors: 1 syntax, 2 too large, 3 unsupported, 4 unknown property, 5 unknown group name.
+(rec rx.ps (nd (arr int)) (gs (arr int)) (cl (arr int)) (i int) (nn int) (gt int) (cn int) (ncap int) (fl int) (err int) (names bytes) (named int))
+(def rx.nf ((nd (arr int)) k f) (get nd (+ (* 8 k) f) -1))
+(def rx.ns ((nd (arr int)) k f v) (arr int) (set nd (+ (* 8 k) f) v))
+(def rx.mk ((p rx.ps) kind x y z) rx.ps
+  (let k (. rx.ps nn p) (let nd (. rx.ps nd p)
+    (if (> (* 8 (+ k 1)) (len nd)) (with rx.ps p (err 2))
+      (with rx.ps p (nd (rx.ns (rx.ns (rx.ns (rx.ns nd k 0 kind) k 1 x) k 2 y) k 3 z)) (nn (+ k 1)))))))
+(def rx.link ((nd (arr int)) q c) (arr int)
+  (let l (rx.nf nd q 5) (if (< l 0) (rx.ns (rx.ns nd q 4 c) q 5 c) (rx.ns (rx.ns (rx.ns nd l 6 c) c 7 l) q 5 c))))
+(def rx.top ((p rx.ps) f) (get (. rx.ps gs p) (+ (* 4 (- (. rx.ps gt p) 1)) f) -1))
+(def rx.atom ((p rx.ps) kind x y z) rx.ps
+  (let k (. rx.ps nn p) (let q (rx.mk p kind x y z) (if (. rx.ps err q) q (with rx.ps q (nd (rx.link (. rx.ps nd q) (rx.top q 1) k)))))))
+(def rx.open ((p rx.ps) kind x nfl) rx.ps ; a group node, its ALT and first CAT; nfl: the flags inside
+  (let g (. rx.ps nn p) (let q (rx.mk (rx.mk (rx.atom p kind x 0 0) 7 0 0 0) 6 0 0 0)
+    (if (. rx.ps err q) q (let nd (rx.link (rx.link (. rx.ps nd q) g (+ g 1)) (+ g 1) (+ g 2)) (let t (. rx.ps gt q) (let o (* 4 t)
+      (if (> (+ o 4) (len (. rx.ps gs q))) (with rx.ps q (err 2))
+        (with rx.ps q (nd nd) (gt (+ t 1)) (fl nfl)
+          (gs (set (set (set (set (. rx.ps gs q) o (+ g 1)) (+ o 1) (+ g 2)) (+ o 2) (. rx.ps fl p)) (+ o 3) g)))))))))))
+(def rx.bar ((p rx.ps)) rx.ps
+  (let c (. rx.ps nn p) (let q (rx.mk p 6 0 0 0) (if (. rx.ps err q) q
+    (with rx.ps q (nd (rx.link (. rx.ps nd q) (rx.top q 0) c)) (gs (set (. rx.ps gs q) (+ (* 4 (- (. rx.ps gt q) 1)) 1) c)))))))
+(def rx.close ((p rx.ps)) rx.ps
+  (if (<= (. rx.ps gt p) 1) (with rx.ps p (err 1)) (with rx.ps p (fl (rx.top p 2)) (gt (- (. rx.ps gt p) 1)))))
+(def rx.wrap ((p rx.ps) kind x y z) rx.ps ; the current concatenation's last atom becomes kind(x y z) over a copy of it
+  (let l (rx.nf (. rx.ps nd p) (rx.top p 1) 5) (if (< l 0) (with rx.ps p (err 1))
+    (let nd (. rx.ps nd p) (let m (. rx.ps nn p) (let q (rx.mk p (rx.nf nd l 0) (rx.nf nd l 1) (rx.nf nd l 2) (rx.nf nd l 3))
+      (if (. rx.ps err q) q
+        (with rx.ps q (nd (rx.ns (rx.ns (rx.ns (rx.ns (rx.ns (rx.ns (rx.ns (rx.ns (. rx.ps nd q) m 4 (rx.nf nd l 4)) m 5 (rx.nf nd l 5))
+          l 0 kind) l 1 x) l 2 y) l 3 z) l 4 m) l 5 m))))))))))
+(def rx.quant ((p rx.ps) (pat (arr int)) lo hi w poss) rx.ps
+  (let i (+ (. rx.ps i p) w) (let d (get pat i -1) (let ps (and poss (== d 43))
+    (let r (rx.wrap (with rx.ps p (i (+ i (or (== d 63) ps)))) 9 lo hi (== d 63)) (if ps (rx.wrap r 10 4 0 0) r))))))
+(rec rx.num (v int) (e int))
+(def rx.digits ((pat (arr int)) i) rx.num
+  (let e (while k i (len pat) e i (and (< e (len pat)) (rx.digit (get pat e 0))) (+ e 1))
+    (new rx.num (if (== e i) -1 (for k i e v 0 (+ (* v 10) (- (get pat k 0) 48)))) e)))
+(def rx.brace ((p rx.ps) (pat (arr int))) rx.ps
+  (let i (. rx.ps i p) (let a (rx.digits pat (+ i 1)) (let ae (. rx.num e a) (let cm (== (get pat ae -1) 44)
+    (let b (if cm (rx.digits pat (+ ae 1)) (new rx.num (. rx.num v a) ae)) (let be (. rx.num e b)
+      (if (or (!= (get pat be -1) 125) (and (< (. rx.num v a) 0) (< (. rx.num v b) 0)))
+        (rx.atom (with rx.ps p (i (+ i 1))) 1 123 0 0)
+        (let lo (max 0 (. rx.num v a)) (let hi (if cm (. rx.num v b) (. rx.num v a))
+          (if (and (>= hi 0) (< hi lo)) (with rx.ps p (err 1)) (if (> (max lo hi) 100000) (with rx.ps p (err 2))
+            (rx.quant p pat lo hi (- (+ be 1) i) 0)))))))))))))
+(def rx.name-end ((pat (arr int)) i close) (while k i (len pat) e i (and (< e (len pat)) (!= (get pat e 0) close)) (+ e 1)))
+(def rx.text ((pat (arr int)) a b) bytes (utf8.encode (arr (- b a) k (get pat (+ a k) 0))))
+(def rx.cap ((p rx.ps) f) rx.ps (let n (+ (. rx.ps ncap p) 1) (rx.open (with rx.ps p (ncap n)) 8 n f)))
+(def rx.named-open ((p rx.ps) (pat (arr int)) a close) rx.ps
+  (let e (rx.name-end pat a close) (if (or (>= e (len pat)) (== e a)) (with rx.ps p (err 1))
+    (let n (+ (. rx.ps ncap p) 1)
+      (rx.open (with rx.ps p (i (+ e 1)) (ncap n) (names (bytes.concat (. rx.ps names p) (bytes.cat3 "\n" (rx.text pat a e) (bytes.concat ":" (bytes.format-int n))))))
+        8 n (. rx.ps fl p))))))
+(rec rx.fs (on int) (off int) (ng int) (e int) (bad int))
+(def rx.flags ((p rx.ps) (pat (arr int))) rx.ps ; (?imx-imx) and (?imx-imx:
+  (let i (. rx.ps i p) (let s (while k (+ i 2) (len pat) s (new rx.fs 0 0 0 (+ i 2) 0)
+      (let c (get pat (. rx.fs e s) -1) (and (and (!= c 41) (!= c 58)) (not (. rx.fs bad s))))
+      (let c (get pat (. rx.fs e s) -1) (let b (if (== c 105) 1 (if (== c 109) 2 (if (== c 120) 4 0)))
+        (if (== c 45) (with rx.fs s (ng 1) (e (+ (. rx.fs e s) 1)))
+          (if (== b 0) (with rx.fs s (bad 1))
+            (if (. rx.fs ng s) (with rx.fs s (off (bor (. rx.fs off s) b)) (e (+ (. rx.fs e s) 1)))
+              (with rx.fs s (on (bor (. rx.fs on s) b)) (e (+ (. rx.fs e s) 1)))))))))
+    (let e (. rx.fs e s) (let c (get pat e -1) (let nf (band (bor (. rx.ps fl p) (. rx.fs on s)) (bxor (. rx.fs off s) -1))
+      (if (or (. rx.fs bad s) (< c 0)) (with rx.ps p (err 1))
+        (if (== c 41) (with rx.ps p (i (+ e 1)) (fl nf)) (rx.open (with rx.ps p (i (+ e 1))) 8 -1 nf)))))))))
+(def rx.paren ((p rx.ps) (pat (arr int))) rx.ps
+  (let i (. rx.ps i p) (let f (. rx.ps fl p)
+    (if (!= (get pat (+ i 1) -1) 63)
+      (if (. rx.ps named p) (rx.open (with rx.ps p (i (+ i 1))) 8 -1 f) (rx.cap (with rx.ps p (i (+ i 1))) f))
+      (let d (get pat (+ i 2) -1) (let e (get pat (+ i 3) -1)
+        (if (== d 58) (rx.open (with rx.ps p (i (+ i 3))) 8 -1 f)
+        (if (== d 61) (rx.open (with rx.ps p (i (+ i 3))) 10 0 f)
+        (if (== d 33) (rx.open (with rx.ps p (i (+ i 3))) 10 1 f)
+        (if (== d 62) (rx.open (with rx.ps p (i (+ i 3))) 10 4 f)
+        (if (and (== d 60) (== e 61)) (rx.open (with rx.ps p (i (+ i 4))) 10 2 f)
+        (if (and (== d 60) (== e 33)) (rx.open (with rx.ps p (i (+ i 4))) 10 3 f)
+        (if (or (== d 60) (== d 39)) (rx.named-open p pat (+ i 3) (if (== d 60) 62 39))
+        (if (== d 35) (let e2 (rx.name-end pat (+ i 3) 41) (if (>= e2 (len pat)) (with rx.ps p (err 1)) (with rx.ps p (i (+ e2 1)))))
+          (rx.flags p pat)))))))))))))))
+
+; Escapes: kind 1 literal v, 2 property v (negated w), 3 assertion v, 4 backreference v, 5 named backreference (pat[v, w)),
+; 6 unsupported, 7 syntax error; e is the index after the escape.
+(rec rx.tk (kind int) (v int) (w int) (e int))
+(def rx.esc-char (c incls) (if (== c 110) 10 (if (== c 116) 9 (if (== c 114) 13 (if (== c 102) 12 (if (== c 118) 11
+  (if (== c 97) 7 (if (== c 101) 27 (if (and incls (== c 98)) 8 c)))))))))
+(def rx.hexv (c) (if (rx.digit c) (- c 48) (if (and (>= c 97) (<= c 102)) (- c 87) (- c 55))))
+(def rx.esc-hex ((pat (arr int)) i mx) rx.tk
+  (if (== (get pat i -1) 123)
+    (let e (while k (+ i 1) (len pat) e (+ i 1) (and (< e (len pat)) (rx.hex (get pat e 0))) (+ e 1))
+      (if (or (== e (+ i 1)) (!= (get pat e -1) 125)) (new rx.tk 7 0 0 e)
+        (new rx.tk 1 (for k (+ i 1) e v 0 (bor (shl v 4) (rx.hexv (get pat k 0)))) 0 (+ e 1))))
+    (let e (while k i (+ i mx) e i (and (< e (+ i mx)) (rx.hex (get pat e -1))) (+ e 1))
+      (if (or (== e i) (and (== mx 4) (!= e (+ i 4)))) (new rx.tk 7 0 0 e)
+        (new rx.tk 1 (for k i e v 0 (bor (shl v 4) (rx.hexv (get pat k 0)))) 0 e)))))
+(def rx.esc-oct ((pat (arr int)) i) rx.tk
+  (let e (while k i (+ i 3) e i (and (< e (+ i 3)) (let c (get pat e -1) (and (>= c 48) (<= c 55)))) (+ e 1))
+    (new rx.tk 1 (for k i e v 0 (+ (* v 8) (- (get pat k 0) 48))) 0 e)))
+(def rx.esc-k ((pat (arr int)) i) rx.tk
+  (let o (get pat (+ i 1) -1) (let cl (if (== o 60) 62 (if (== o 39) 39 -1)) (if (< cl 0) (new rx.tk 7 0 0 i)
+    (let e (rx.name-end pat (+ i 2) cl) (if (or (>= e (len pat)) (== e (+ i 2))) (new rx.tk 7 0 0 e)
+      (let n (rx.digits pat (+ i 2)) (if (== (. rx.num e n) e) (new rx.tk 4 (. rx.num v n) 0 (+ e 1)) (new rx.tk 5 (+ i 2) e (+ e 1))))))))))
+(def rx.norm-name ((s bytes)) bytes
+  (flat (len s) k (let c (bget s k 0) (if (or (or (== c 95) (== c 45)) (== c 32)) "" (bytes 1 j (if (and (>= c 65) (<= c 90)) (+ c 32) c))))))
+(def rx.lookup ((table bytes) (name bytes)) ; the number after ",name:" in table, or -1
+  (let k (bytes.find table (bytes.cat3 "," name ":")) (if (< k 0) -1
+    (let a (+ (+ k (len name)) 2) (while j a (+ a 7) v 0 (rx.digit (bget table j 0)) (+ (* v 10) (- (bget table j 0) 48)))))))
+(def rx.prop-names () bytes ",l:40,letter:40,lu:11,uppercaseletter:11,ll:12,lowercaseletter:12,lt:13,titlecaseletter:13,lm:14,modifierletter:14,lo:15,otherletter:15,m:41,mark:41,combiningmark:41,mn:16,nonspacingmark:16,mc:17,spacingmark:17,me:18,enclosingmark:18,n:42,number:42,nd:19,decimalnumber:19,nl:20,letternumber:20,no:21,othernumber:21,p:43,punctuation:43,pc:22,connectorpunctuation:22,pd:23,dashpunctuation:23,ps:24,openpunctuation:24,pe:25,closepunctuation:25,pi:26,initialpunctuation:26,pf:27,finalpunctuation:27,po:28,otherpunctuation:28,s:44,symbol:44,sm:29,mathsymbol:29,sc:30,currencysymbol:30,sk:31,modifiersymbol:31,so:32,othersymbol:32,z:45,separator:45,zs:33,spaceseparator:33,zl:34,lineseparator:34,zp:35,paragraphseparator:35,c:46,other:46,cn:10,unassigned:10,cc:36,control:36,cf:37,format:37,cs:38,surrogate:38,co:39,privateuse:39,lc:47,casedletter:47,alpha:50,alphabetic:50,upper:51,uppercase:51,lower:52,lowercase:52,space:53,whitespace:53,alnum:54,word:55,punct:43,graph:57,print:58,cntrl:59,xdigit:60,blank:61,digit:62,any:63,ascii:64,")
+(def rx.posix-names () bytes ",alpha:50,alnum:54,ascii:64,blank:61,cntrl:59,digit:62,graph:57,lower:52,print:58,punct:56,space:53,upper:51,xdigit:60,word:55,")
+(def rx.esc-prop ((pat (arr int)) i) rx.tk
+  (if (!= (get pat (+ i 1) -1) 123) (new rx.tk 7 0 0 i)
+    (let ca (== (get pat (+ i 2) -1) 94) (let a (+ (+ i 2) ca) (let e (rx.name-end pat a 125)
+      (if (>= e (len pat)) (new rx.tk 7 0 0 e)
+        (let id (rx.lookup (rx.prop-names) (rx.norm-name (rx.text pat a e))) (if (< id 0) (new rx.tk 8 0 0 e)
+          (new rx.tk 2 id (bxor (== (get pat i 0) 80) ca) (+ e 1))))))))))
+(def rx.esc ((pat (arr int)) i incls) rx.tk
+  (let c (get pat i -1)
+    (if (< c 0) (new rx.tk 7 0 0 i)
+    (let sh (if (== c 100) 1 (if (== c 119) 2 (if (== c 115) 3 (if (== c 104) 4 (if (== c 68) -1 (if (== c 87) -2 (if (== c 83) -3 (if (== c 72) -4 0))))))))
+    (if (!= sh 0) (new rx.tk 2 (max sh (- 0 sh)) (< sh 0) (+ i 1))
+    (if (or (== c 112) (== c 80)) (rx.esc-prop pat i)
+    (let a (if incls 0 (if (== c 98) 6 (if (== c 66) 7 (if (== c 65) 3 (if (== c 122) 4 (if (== c 90) 5 (if (== c 71) 8 0)))))))
+    (if (!= a 0) (new rx.tk 3 a 0 (+ i 1))
+    (if (and (not incls) (and (>= c 49) (<= c 57))) (let n (rx.digits pat i) (new rx.tk 4 (. rx.num v n) 0 (. rx.num e n)))
+    (if (and (not incls) (== c 107)) (rx.esc-k pat i)
+    (if (== c 120) (rx.esc-hex pat (+ i 1) 2)
+    (if (== c 117) (rx.esc-hex pat (+ i 1) 4)
+    (if (and (>= c 48) (<= c 55)) (rx.esc-oct pat i)
+    (if (or (or (== c 99) (== c 67)) (or (== c 77) (or (== c 82) (or (== c 88) (or (== c 75) (== c 103)))))) (new rx.tk 6 0 0 i)
+      (new rx.tk 1 (rx.esc-char c incls) 0 (+ i 1))))))))))))))))
+(def rx.group-num ((names bytes) (name bytes)) (let k (bytes.find names (bytes.cat3 "\n" name ":")) (if (< k 0) -1
+  (let a (+ (+ k (len name)) 2) (while j a (+ a 7) v 0 (rx.digit (bget names j 0)) (+ (* v 10) (- (bget names j 0) 48)))))))
+(def rx.prop-atom ((p rx.ps) id ng) rx.ps
+  (let o (. rx.ps cn p) (if (> (+ o 5) (len (. rx.ps cl p))) (with rx.ps p (err 2))
+    (rx.atom (with rx.ps p (cl (set (set (set (set (set (. rx.ps cl p) o 1) (+ o 1) 0) (+ o 2) 1) (+ o 3) id) (+ o 4) ng)) (cn (+ o 5)))
+      3 o (band (. rx.ps fl p) 1) 0))))
+(def rx.tk-err (k) (if (== k 6) 3 (if (== k 8) 4 1)))
+(def rx.escape ((p rx.ps) (pat (arr int))) rx.ps
+  (let t (rx.esc pat (+ (. rx.ps i p) 1) 0) (let q (with rx.ps p (i (. rx.tk e t))) (let k (. rx.tk kind t) (let f (band (. rx.ps fl p) 1)
+    (if (== k 1) (rx.atom q 1 (. rx.tk v t) f 0)
+    (if (== k 2) (rx.prop-atom q (. rx.tk v t) (. rx.tk w t))
+    (if (== k 3) (rx.atom q 4 (. rx.tk v t) 0 0)
+    (if (== k 4) (rx.atom q 5 (. rx.tk v t) f 0)
+    (if (== k 5) (let g (rx.group-num (bytes.concat (. rx.ps names p) "\n") (rx.text pat (. rx.tk v t) (. rx.tk w t)))
+                   (if (< g 0) (with rx.ps p (err 5)) (rx.atom q 5 g f 0)))
+      (with rx.ps p (err (rx.tk-err k)))))))))))))
+
+; Bracket classes: items written into the class table after a 2-int header.
+(rec rx.ks (cl (arr int)) (i int) (n int) (o int) (depth int) (err int) (done int))
+(def rx.kadd ((s rx.ks) kind a b e) rx.ks
+  (let x (+ (+ (. rx.ks o s) 2) (* 3 (. rx.ks n s)))
+    (if (> (+ x 3) (len (. rx.ks cl s))) (with rx.ks s (err 2))
+      (with rx.ks s (cl (set (set (set (. rx.ks cl s) x kind) (+ x 1) a) (+ x 2) b)) (n (+ (. rx.ks n s) 1)) (i e)))))
+(def rx.klit ((s rx.ks) (pat (arr int)) lo e) rx.ks ; a literal, or a range if "-" follows
+  (let d (get pat (+ e 1) -1)
+    (if (and (== (get pat e -1) 45) (and (!= d 93) (>= d 0)))
+      (let t (if (== d 92) (rx.esc pat (+ e 2) 1) (new rx.tk (if (== d 91) 7 1) d 0 (+ e 2)))
+        (if (or (!= (. rx.tk kind t) 1) (< (. rx.tk v t) lo)) (with rx.ks s (err 1)) (rx.kadd s 0 lo (. rx.tk v t) (. rx.tk e t))))
+      (rx.kadd s 0 lo lo e))))
+(def rx.kstep ((s rx.ks) (pat (arr int))) rx.ks
+  (let j (. rx.ks i s) (let c (get pat j -1) (let d (get pat (+ j 1) -1)
+    (if (< c 0) (with rx.ks s (err 1))
+    (if (== c 93) (if (== (. rx.ks depth s) 0) (with rx.ks s (done 1) (i (+ j 1))) (with rx.ks s (depth (- (. rx.ks depth s) 1)) (i (+ j 1))))
+    (if (and (== c 91) (== d 58))
+      (let ca (== (get pat (+ j 2) -1) 94) (let a (+ (+ j 2) ca) (let e (rx.name-end pat a 58)
+        (if (!= (get pat (+ e 1) -1) 93) (with rx.ks s (err 1))
+          (let id (rx.lookup (rx.posix-names) (rx.text pat a e)) (if (< id 0) (with rx.ks s (err 4)) (rx.kadd s 1 id ca (+ e 2))))))))
+    (if (== c 91) (if (== d 94) (with rx.ks s (err 3)) (with rx.ks s (depth (+ (. rx.ks depth s) 1)) (i (+ j 1))))
+    (if (and (== c 38) (== d 38)) (with rx.ks s (err 3))
+    (if (== c 92) (let t (rx.esc pat (+ j 1) 1) (let k (. rx.tk kind t)
+      (if (== k 1) (rx.klit s pat (. rx.tk v t) (. rx.tk e t)) (if (== k 2) (rx.kadd s 1 (. rx.tk v t) (. rx.tk w t) (. rx.tk e t)) (with rx.ks s (err (rx.tk-err k)))))))
+      (rx.klit s pat c (+ j 1))))))))))))
+(def rx.klass ((p rx.ps) (pat (arr int))) rx.ps
+  (let i (. rx.ps i p) (let ng (== (get pat (+ i 1) -1) 94) (let j (+ (+ i 1) ng) (let o (. rx.ps cn p)
+    (let s0 (new rx.ks (. rx.ps cl p) j 0 o 0 0 0)
+      (let s1 (if (== (get pat j -1) 93) (rx.kadd s0 0 93 93 (+ j 1)) s0)
+        (let s (while k 0 (+ (len pat) 1) s s1 (and (not (. rx.ks done s)) (not (. rx.ks err s))) (rx.kstep s pat))
+          (if (. rx.ks err s) (with rx.ps p (err (. rx.ks err s))) (if (not (. rx.ks done s)) (with rx.ps p (err 1))
+            (let n (. rx.ks n s)
+              (rx.atom (with rx.ps p (cl (set (set (. rx.ks cl s) o n) (+ o 1) ng)) (cn (+ (+ o 2) (* 3 n))) (i (. rx.ks i s)))
+                3 o (band (. rx.ps fl p) 1) 0))))))))))))
+
+(def rx.skipx ((pat (arr int)) i)
+  (if (== (get pat i -1) 35) (while k i (len pat) e i (and (< e (len pat)) (!= (get pat e 0) 10)) (+ e 1)) (+ i 1)))
+(def rx.step1 ((p rx.ps) (pat (arr int))) rx.ps
+  (let i (. rx.ps i p) (let c (get pat i -1) (let f (. rx.ps fl p) (let q (with rx.ps p (i (+ i 1)))
+    (if (and (band f 4) (or (rx.aspace c) (== c 35))) (with rx.ps p (i (rx.skipx pat i)))
+    (if (== c 40) (rx.paren p pat)
+    (if (== c 41) (rx.close q)
+    (if (== c 124) (rx.bar q)
+    (if (or (== c 42) (or (== c 43) (== c 63))) (rx.quant p pat (== c 43) (if (== c 63) 1 -1) 1 1)
+    (if (== c 123) (rx.brace p pat)
+    (if (== c 46) (rx.atom q 2 (!= (band f 2) 0) 0 0)
+    (if (== c 94) (rx.atom q 4 1 0 0)
+    (if (== c 36) (rx.atom q 4 2 0 0)
+    (if (== c 91) (rx.klass p pat)
+    (if (== c 92) (rx.escape p pat)
+      (rx.atom q 1 c (band f 1) 0)))))))))))))))))
+(def rx.has-named ((pat (arr int)))
+  (for k 0 (len pat) h 0 (or h (and (and (== (get pat k 0) 40) (== (get pat (+ k 1) 0) 63))
+    (let d (get pat (+ k 2) 0) (let e (get pat (+ k 3) 0) (or (== d 39) (and (== d 60) (and (!= e 61) (!= e 33))))))))))
+(def rx.parse ((pat (arr int)) flags) rx.ps
+  (let m (len pat)
+    (let p0 (new rx.ps (arr (* 8 (+ (* 4 m) 16)) i -1) (arr (* 4 (+ m 2)) i 0) (arr (+ (* 5 m) 16) i 0) 0 2 1 0 0 flags 0 "" (rx.has-named pat))
+      (let p1 (with rx.ps p0 (nd (rx.link (. rx.ps nd p0) 0 1)) (gs (set (set (set (. rx.ps gs p0) 0 0) 1 1) 3 -1)))
+        (let p1b (with rx.ps p1 (nd (rx.ns (rx.ns (. rx.ps nd p1) 0 0 7) 1 0 6)))
+          (let p (while k 0 (+ m 1) p p1b (and (< (. rx.ps i p) m) (not (. rx.ps err p))) (rx.step1 p pat))
+            (if (and (not (. rx.ps err p)) (!= (. rx.ps gt p) 1)) (with rx.ps p (err 1)) p)))))))
+
+; Compiling to code: instructions of 4 ints (op a b c).  1 CHAR(cp fold dir) 2 ANY(dotall _ dir) 3 CLASS(offset fold dir)
+; 4 ASSERT(k) 5 BACKREF(group fold dir) 6 JMP(to) 7 SAVE(slot) 8 SPLIT(first second) 9 LOOK(k: 0 look, 1 negative,
+; 2 atomic; continuation for negative) 10 LOOKEND(k) 11 CHECK(slot exit: an empty iteration leaves the loop) 12 MATCH.
+; dir 1 reads backwards (inside lookbehind).  The tree is walked with an explicit stack of (node phase a b c dir).
+(rec rx.cs (cd (arr int)) (pc int) (ts (arr int)) (tt int) (nreg int) (err int))
+(rec rx.kp (s rx.cs) (c int))
+(def rx.emit ((s rx.cs) op a b c) rx.cs
+  (let pc (. rx.cs pc s) (let cd (. rx.cs cd s) (let cd2 (if (<= (* 4 (+ pc 1)) (len cd)) cd (arr (* 2 (len cd)) j (get cd j 0)))
+    (if (> pc 1000000) (with rx.cs s (err 2))
+      (with rx.cs s (cd (set (set (set (set cd2 (* 4 pc) op) (+ (* 4 pc) 1) a) (+ (* 4 pc) 2) b) (+ (* 4 pc) 3) c)) (pc (+ pc 1))))))))
+(def rx.patch ((s rx.cs) at f v) rx.cs (with rx.cs s (cd (set (. rx.cs cd s) (+ (* 4 at) f) v))))
+(def rx.push ((s rx.cs) node ph a b c dir) rx.cs
+  (let t (. rx.cs tt s) (let ts (. rx.cs ts s) (let ts2 (if (<= (* 6 (+ t 1)) (len ts)) ts (arr (* 2 (len ts)) j (get ts j 0))) (let o (* 6 t)
+    (with rx.cs s (ts (set (set (set (set (set (set ts2 o node) (+ o 1) ph) (+ o 2) a) (+ o 3) b) (+ o 4) c) (+ o 5) dir)) (tt (+ t 1))))))))
+(def rx.pop ((s rx.cs)) rx.cs (with rx.cs s (tt (- (. rx.cs tt s) 1))))
+(def rx.tf ((s rx.cs) f) (get (. rx.cs ts s) (+ (* 6 (- (. rx.cs tt s) 1)) f) 0))
+(def rx.retop ((s rx.cs) ph a b c) rx.cs
+  (let o (* 6 (- (. rx.cs tt s) 1)) (with rx.cs s (ts (set (set (set (set (. rx.cs ts s) (+ o 1) ph) (+ o 2) a) (+ o 3) b) (+ o 4) c)))))
+(def rx.push-kids ((s rx.cs) (nd (arr int)) k d) rx.cs ; a concatenation's children, so the first to run is on top
+  (. rx.kp s (while j 0 (len nd) st (new rx.kp s (rx.nf nd k (if d 4 5))) (>= (. rx.kp c st) 0)
+    (let c (. rx.kp c st) (new rx.kp (rx.push (. rx.kp s st) c 0 0 0 0 d) (rx.nf nd c (if d 6 7)))))))
+(def rx.fix-chain ((s rx.cs) chain f) rx.cs ; every instruction on the chain (linked through field f) jumps here
+  (let t (. rx.cs pc s)
+    (. rx.kp s (while j 0 (+ t 1) st (new rx.kp s chain) (>= (. rx.kp c st) 0)
+      (let c (. rx.kp c st) (let nx (get (. rx.cs cd (. rx.kp s st)) (+ (* 4 c) f) -1) (new rx.kp (rx.patch (. rx.kp s st) c f t) nx)))))))
+(def rx.alt-child ((s rx.cs) (nd (arr int)) cur chain d) rx.cs
+  (if (>= (rx.nf nd cur 6) 0)
+    (let sp (. rx.cs pc s) (rx.push (rx.retop (rx.emit s 8 (+ sp 1) -1 0) 1 cur chain sp) cur 0 0 0 0 d))
+    (rx.push (rx.retop s 2 cur chain 0) cur 0 0 0 0 d)))
+(def rx.cstep ((s rx.cs) (nd (arr int)) r0) rx.cs ; r0: the first register slot
+  (let k (rx.tf s 0) (let ph (rx.tf s 1) (let a (rx.tf s 2) (let b (rx.tf s 3) (let c (rx.tf s 4) (let d (rx.tf s 5)
+  (let kind (rx.nf nd k 0) (let x (rx.nf nd k 1) (let y (rx.nf nd k 2) (let z (rx.nf nd k 3) (let ch (rx.nf nd k 4)
+    (if (<= kind 5) (rx.emit (rx.pop s) kind x y (if (== kind 4) 0 d))
+    (if (== kind 6) (rx.push-kids (rx.pop s) nd k d)
+    (if (== kind 7)
+      (if (== ch (rx.nf nd k 5)) (rx.push (rx.pop s) ch 0 0 0 0 d)
+        (if (== ph 0) (rx.alt-child s nd ch -1 d)
+          (if (== ph 1) (let j (. rx.cs pc s) (rx.alt-child (rx.patch (rx.emit s 6 b 0 0) c 2 (+ j 1)) nd (rx.nf nd a 6) j d))
+            (rx.pop (rx.fix-chain s b 1)))))
+    (if (== kind 8)
+      (if (< x 0) (rx.push (rx.pop s) ch 0 0 0 0 d)
+        (if (== ph 0) (rx.push (rx.retop (rx.emit s 7 (+ (* 2 x) d) 0 0) 1 0 0 0) ch 0 0 0 0 d)
+          (rx.pop (rx.emit s 7 (- (+ (* 2 x) 1) d) 0 0))))
+    (if (== kind 10)
+      (let kc (if (or (== x 1) (== x 3)) 1 (if (== x 4) 2 0))
+        (if (== ph 0) (let at (. rx.cs pc s) (rx.push (rx.retop (rx.emit s 9 kc -1 0) 1 at 0 0) ch 0 0 0 0 (if (== x 4) d (>= x 2))))
+          (let s2 (rx.emit s 10 kc 0 0) (rx.pop (if (== kc 1) (rx.patch s2 a 2 (. rx.cs pc s2)) s2)))))
+    (if (== kind 9)
+      (if (== ph 0)
+        (if (< a x) (rx.push (rx.retop s 0 (+ a 1) 0 0) ch 0 0 0 0 d)
+          (if (< y 0)
+            (let l (. rx.cs pc s) (let r (+ r0 (. rx.cs nreg s))
+              (rx.push (rx.retop (with rx.cs (rx.emit (rx.emit s 8 (if z -1 (+ l 1)) (if z (+ l 1) -1) 0) 7 r 0 0) (nreg (+ (. rx.cs nreg s) 1))) 2 a r l)
+                ch 0 0 0 0 d)))
+            (if (> y x) (rx.retop s 3 (- y x) -1 0) (rx.pop s))))
+        (if (== ph 2)
+          (let s2 (rx.emit (rx.emit s 11 b -1 0) 6 c 0 0) (let ex (. rx.cs pc s2)
+            (rx.pop (rx.patch (rx.patch s2 (- ex 2) 2 ex) c (if z 1 2) ex))))
+          (if (> a 0)
+            (let sp (. rx.cs pc s) (rx.push (rx.retop (rx.emit s 8 (if z b (+ sp 1)) (if z (+ sp 1) b) 0) 3 (- a 1) sp 0) ch 0 0 0 0 d))
+            (rx.pop (rx.fix-chain s b (if z 1 2))))))
+      (with rx.cs s (err 1))))))))))))))))))))
+
+(rec rx.re (code (arr int)) (cls (arr int)) (ncap int) (nslot int) (names bytes) (err int) (lit int) (anch int)) ; lit: pc of a CHAR or CLASS every match starts with (after assertions), or -1
+(def rx.make ((pattern bytes) flags) rx.re
+  (let pat (utf8.decode pattern) (let p (rx.parse pat flags) (let nd (. rx.ps nd p) (let r0 (* 2 (+ (. rx.ps ncap p) 1))
+    (let s0 (rx.push (rx.emit (new rx.cs (arr 64 i 0) 0 (arr 60 i 0) 0 0 0) 7 0 0 0) 0 0 0 0 0 0)
+      (let s1 (while j 0 4000000 s s0 (and (> (. rx.cs tt s) 0) (not (. rx.cs err s))) (rx.cstep s nd r0))
+        (let s (rx.emit (rx.emit s1 7 1 0 0) 12 0 0 0) (let cd (. rx.cs cd s)
+          (let e (if (. rx.ps err p) (. rx.ps err p) (. rx.cs err s))
+            (new rx.re cd (. rx.ps cl p) (. rx.ps ncap p) (+ r0 (. rx.cs nreg s)) (. rx.ps names p) e
+              (let l (while q 1 (. rx.cs pc s) l 1 (== (get cd (* 4 l) 0) 4) (+ l 1))
+                (if (and (or (== (get cd (* 4 l) 0) 1) (== (get cd (* 4 l) 0) 3)) (== (get cd (+ (* 4 l) 3) 0) 0)) l -1))
+              (and (== (get cd 4 0) 4) (== (get cd 5 0) 3)))))))))))))
+(def rx.compile ((pattern bytes)) rx.re (rx.make pattern 0))
+(def rx.ok ((re rx.re)) (== (. rx.re err re) 0))
+(def rx.error ((re rx.re)) bytes
+  (let e (. rx.re err re) (if (== e 0) "" (if (== e 1) "syntax error" (if (== e 2) "pattern too large" (if (== e 3) "unsupported construct"
+    (if (== e 4) "unknown property" "unknown group name")))))))
+
+; Matching.  Stack frames of 4 ints: (pc sp) an alternative; (-1 slot old) a capture to restore; (-2 sp outer-barrier) a
+; lookaround or atomic group; (-3 sp outer-barrier continuation) a negative one.  Modes: 0 run, 1 backtrack, 2 unwind a
+; negative lookaround whose body matched, 3 compact the stack at the end of a positive one (keeping only restores),
+; 4 grow the stack; 5 matched, 6 no match, 7 gave up (budget).
+(rec rx.vm (st (arr int)) (sl (arr int)) (pc int) (sp int) (top int) (mode int) (bar int) (start int) (steps int) (cr int) (cw int))
+(def rx.backref ((cps (arr int)) f d sp g0 g1)
+  (if (or (< g0 0) (< g1 g0)) -1 (let n (- g1 g0) (let o (if d (- sp n) sp)
+    (if (or (< o 0) (> (+ o n) (len cps))) -1
+      (if (for k 0 n ok 1 (and ok (rx.same (get cps (+ o k) 0) (get cps (+ g0 k) 0) f))) (if d o (+ o n)) -1))))))
+(def rx.adv ((re rx.re) (cps (arr int)) op a b c sp g0 g1) ; sp after a reading instruction, or -1
+  (if (== op 5) (rx.backref cps b c sp g0 g1)
+    (let at (if c (- sp 1) sp) (let ch (get cps at -1)
+      (if (< ch 0) -1
+        (if (if (== op 1) (rx.same ch a b) (if (== op 2) (or a (!= ch 10)) (rx.cls (. rx.re cls re) a ch b))) (if c at (+ sp 1)) -1))))))
+(def rx.wordc (c) ; \b's word characters: Word, and (as Onigmo's Latin-1 table has it) the six No characters below 256
+  (if (< c 0) 0 (if (< c 128) (rx.aword c) (or (rx.prop 55 c) (or (or (== c 178) (== c 179)) (or (== c 185) (and (>= c 188) (<= c 190))))))))
+(def rx.assert ((cps (arr int)) k sp from)
+  (let n (len cps) (if (== k 1) (or (== sp 0) (and (< sp n) (== (get cps (- sp 1) 0) 10)))
+    (if (== k 2) (or (== sp n) (== (get cps sp 0) 10))
+    (if (== k 3) (== sp 0) (if (== k 4) (== sp n)
+    (if (== k 5) (or (== sp n) (and (== sp (- n 1)) (== (get cps sp 0) 10)))
+    (if (== k 8) (== sp from)
+      (let w (!= (rx.wordc (get cps (- sp 1) -1)) (rx.wordc (get cps sp -1))) (if (== k 6) w (not w)))))))))))
+(def rx.scan-lit ((re rx.re) (cps (arr int)) s) ; the first position >= s where the leading CHAR or CLASS (pc lit) can match, or -1
+  (let n (len cps) (let o (* 4 (. rx.re lit re)) (let cd (. rx.re code re) (let op (get cd o 0) (let a (get cd (+ o 1) 0) (let b (get cd (+ o 2) 0)
+    (let e (while k s (+ n 1) e s (and (< e n) (< (rx.adv re cps op a b 0 e -1 -1) 0)) (+ e 1)) (if (< e n) e -1)))))))))
+(def rx.next-start ((re rx.re) (cps (arr int)) s)
+  (if (. rx.re anch re) -1 (if (>= s (len cps)) -1 (if (< (. rx.re lit re) 0) (+ s 1) (rx.scan-lit re cps (+ s 1))))))
+(def rx.first-start ((re rx.re) (cps (arr int)) from)
+  (if (or (< from 0) (> from (len cps))) -1 (if (. rx.re anch re) (if (== from 0) 0 -1)
+    (if (< (. rx.re lit re) 0) from (rx.scan-lit re cps from)))))
+(def rx.run ((re rx.re) (cps (arr int)) from budget (v rx.vm) grow) rx.vm
+  (let n0 (len (. rx.vm st v)) (let ns (len (. rx.vm sl v)) (let code (. rx.re code re)
+  (while k (. rx.vm steps v) budget w
+    (new rx.vm (arr (if grow (* 2 n0) n0) i (get (. rx.vm st v) i 0)) (arr ns i (get (. rx.vm sl v) i -1)) (. rx.vm pc v) (. rx.vm sp v)
+      (. rx.vm top v) (if grow 0 (. rx.vm mode v)) (. rx.vm bar v) (. rx.vm start v) (. rx.vm steps v) (. rx.vm cr v) (. rx.vm cw v))
+    (< (. rx.vm mode w) 4)
+    (let m (. rx.vm mode w) (let top (. rx.vm top w) (let sp (. rx.vm sp w) (let pc (. rx.vm pc w)
+    (if (== m 0)
+      (if (> (+ top 8) (len (. rx.vm st w))) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 4 (. rx.vm bar w) (. rx.vm start w) k (. rx.vm cr w) (. rx.vm cw w))
+      (let o (* 4 pc) (let op (get code o 0) (let a (get code (+ o 1) 0) (let b (get code (+ o 2) 0) (let c (get code (+ o 3) 0)
+        (if (<= op 5)
+          (let nx (if (== op 4) (if (rx.assert cps a sp from) sp -1)
+                    (rx.adv re cps op a b c sp (get (. rx.vm sl w) (* 2 a) -1) (get (. rx.vm sl w) (+ (* 2 a) 1) -1)))
+            (if (< nx 0) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 1 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (+ pc 1) nx (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))))
+        (if (== op 6) (new rx.vm (. rx.vm st w) (. rx.vm sl w) a (. rx.vm sp w) (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+        (if (== op 7) (let old (get (. rx.vm sl w) a -1)
+          (new rx.vm (set (set (set (. rx.vm st w) top -1) (+ top 1) a) (+ top 2) old) (set (. rx.vm sl w) a sp) (+ pc 1) (. rx.vm sp w) (+ top 4) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))
+        (if (== op 8) (new rx.vm (set (set (. rx.vm st w) top b) (+ top 1) sp) (. rx.vm sl w) a (. rx.vm sp w) (+ top 4) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+        (if (== op 9) (let bar (. rx.vm bar w)
+          (new rx.vm (set (set (set (set (. rx.vm st w) top (if (== a 1) -3 -2)) (+ top 1) sp) (+ top 2) bar) (+ top 3) b) (. rx.vm sl w) (+ pc 1) (. rx.vm sp w) (+ top 4) (. rx.vm mode w) top (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))
+        (if (== op 10)
+          (if (== a 1) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 2 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+            (let bi (. rx.vm bar w) (let ssp (get (. rx.vm st w) (+ bi 1) 0) (let pb (get (. rx.vm st w) (+ bi 2) -1)
+              (new rx.vm (. rx.vm st w) (. rx.vm sl w) (+ pc 1) (if (== a 0) ssp sp) (. rx.vm top w) 3 pb (. rx.vm start w) (. rx.vm steps w) (+ bi 4) bi)))))
+        (if (== op 11) (if (== sp (get (. rx.vm sl w) a -1)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) b (. rx.vm sp w) (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (+ pc 1) (. rx.vm sp w) (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))
+          (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 5 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))))))))))))))
+    (if (== m 3)
+      (let r (. rx.vm cr w) (let cw (. rx.vm cw w)
+        (if (>= r top) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) cw 0 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+          (let f0 (get (. rx.vm st w) r 0) (let f1 (get (. rx.vm st w) (+ r 1) 0) (let f2 (get (. rx.vm st w) (+ r 2) 0)
+            (if (== f0 -1) (new rx.vm (set (set (set (. rx.vm st w) cw -1) (+ cw 1) f1) (+ cw 2) f2) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (+ r 4) (+ cw 4))
+              (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (+ r 4) (. rx.vm cw w)))))))))
+    (if (== top 0)
+      (if (== m 2) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 1 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+        (let s2 (rx.next-start re cps (. rx.vm start w)) (if (< s2 0) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) (. rx.vm top w) 6 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) 0 s2 (. rx.vm top w) 0 (. rx.vm bar w) s2 (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))))
+      (let t (- top 4) (let f0 (get (. rx.vm st w) t 0) (let f1 (get (. rx.vm st w) (+ t 1) 0) (let f2 (get (. rx.vm st w) (+ t 2) 0) (let f3 (get (. rx.vm st w) (+ t 3) 0)
+        (if (== f0 -1) (new rx.vm (. rx.vm st w) (set (. rx.vm sl w) f1 f2) (. rx.vm pc w) (. rx.vm sp w) t (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+        (if (== f0 -2) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) t (. rx.vm mode w) f2 (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w))
+        (if (== f0 -3) (if (== m 2) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) t 1 f2 (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) f3 f1 t 0 f2 (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))
+          (if (== m 2) (new rx.vm (. rx.vm st w) (. rx.vm sl w) (. rx.vm pc w) (. rx.vm sp w) t (. rx.vm mode w) (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)) (new rx.vm (. rx.vm st w) (. rx.vm sl w) f0 f1 t 0 (. rx.vm bar w) (. rx.vm start w) (. rx.vm steps w) (. rx.vm cr w) (. rx.vm cw w)))))))))))))))))))))))
+(def rx.exec ((re rx.re) (cps (arr int)) from budget) rx.vm
+  (let s0 (rx.first-start re cps from)
+    (let init (new rx.vm (arr 64 i 0) (arr (. rx.re nslot re) i -1) 0 s0 0 (if (< s0 0) 6 0) -1 s0 0 0 0)
+      (while g 0 48 v init (< (. rx.vm mode v) 5)
+        (let r (rx.run re cps from budget v (== (. rx.vm mode v) 4)) (if (< (. rx.vm mode r) 4) (with rx.vm r (mode 7)) r))))))
+(def rx.budget ((cps (arr int))) (+ 1000000 (* 1000 (len cps))))
+
+; Searching.  rx.search works on code points: the capture slots (start, end of each group, -1 if unset) of the first
+; match starting at or after code point from, or an empty array.
+(def rx.search ((re rx.re) (cps (arr int)) from) (arr int)
+  (if (. rx.re err re) (arr 0 i 0) (let v (rx.exec re cps from (rx.budget cps))
+    (if (== (. rx.vm mode v) 5) (arr (* 2 (+ (. rx.re ncap re) 1)) i (get (. rx.vm sl v) i -1)) (arr 0 i 0)))))
+(def rx.gave-up ((re rx.re) (s bytes)) (let cps (utf8.decode s) (== (. rx.vm mode (rx.exec re cps 0 (rx.budget cps))) 7)))
+(def rx.cp-index ((offs (arr int)) b) (for i 0 (len offs) k 0 (if (< (get offs i 0) b) (+ i 1) k))) ; code points before byte b
+(def rx.byte-of ((offs (arr int)) (s bytes) i) (if (< i 0) -1 (if (>= i (len offs)) (len s) (get offs i 0))))
+(def rx.match-from ((re rx.re) (s bytes) from) (arr int) ; byte spans [start0 end0 start1 end1 ...] of the first match at or after byte from
+  (let offs (utf8.offsets s) (let m (rx.search re (utf8.decode s) (rx.cp-index offs from))
+    (arr (len m) i (rx.byte-of offs s (get m i -1))))))
+(def rx.match ((re rx.re) (s bytes)) (arr int) (rx.match-from re s 0))
+(def rx.test ((re rx.re) (s bytes)) (> (len (rx.match re s)) 0))
+(def rx.index ((re rx.re) (s bytes)) (get (rx.match re s) 0 -1))
+(def rx.piece ((s bytes) (m (arr int)) k) bytes (let a (get m (* 2 k) -1) (if (< a 0) "" (bytes.slice s a (get m (+ (* 2 k) 1) a)))))
+(def rx.first ((re rx.re) (s bytes)) bytes (rx.piece s (rx.match re s) 0))
+(def rx.group ((re rx.re) (s bytes) k) bytes (rx.piece s (rx.match re s) k))
+(def rx.name-index ((re rx.re) (name bytes)) (rx.group-num (bytes.concat (. rx.re names re) "\n") name))
+(def rx.named ((re rx.re) (s bytes) (name bytes)) bytes (let k (rx.name-index re name) (if (< k 0) "" (rx.group re s k))))
+(def rx.captures ((re rx.re) (s bytes)) (arr bytes) (let m (rx.match re s) (arr (if (len m) (+ (. rx.re ncap re) 1) 0) k (rx.piece s m k))))
+(def rx.is ((pattern bytes) (s bytes)) (rx.test (rx.compile pattern) s))
+
+; Every match, as Ruby's scan finds them: after an empty match the next search starts one character on.  rx.all-slots
+; gives each match's slots (code points) one after another, (ncap + 1) * 2 per match.
+(rec rx.sc (out (arr int)) (n int) (at int))
+(def rx.all-slots ((re rx.re) (cps (arr int))) (arr int)
+  (let w (* 2 (+ (. rx.re ncap re) 1)) (let lim (+ (len cps) 2)
+    (let r (while j 0 lim r (new rx.sc (arr (* w lim) i -1) 0 0) (>= (. rx.sc at r) 0)
+      (let m (rx.search re cps (. rx.sc at r))
+        (if (== (len m) 0) (new rx.sc (. rx.sc out r) (. rx.sc n r) -1)
+          (let e (get m 1 0) (let nx (if (== e (get m 0 0)) (+ e 1) e) (let o (* w (. rx.sc n r))
+            (new rx.sc (for i 0 w out (. rx.sc out r) (set out (+ o i) (get m i -1))) (+ (. rx.sc n r) 1) (if (> nx (len cps)) -1 nx))))))))
+      (arr (* w (. rx.sc n r)) i (get (. rx.sc out r) i -1))))))
+(def rx.spans ((re rx.re) (s bytes)) (arr int) ; byte spans of every whole match: [start end start end ...]
+  (let offs (utf8.offsets s) (let m (rx.all-slots re (utf8.decode s)) (let w (* 2 (+ (. rx.re ncap re) 1))
+    (arr (* 2 (/ (len m) (max w 1))) i (rx.byte-of offs s (get m (+ (* w (/ i 2)) (% i 2)) -1)))))))
+(def rx.all ((re rx.re) (s bytes)) (arr bytes) (let m (rx.spans re s) (arr (/ (len m) 2) k (rx.piece s m k))))
+(def rx.count ((re rx.re) (s bytes)) (/ (len (rx.spans re s)) 2))
+
+; Replacement (Ruby's sub and gsub with a string): \0 and \& the match, \1-\9 groups, \k<name>, \\ a backslash;
+; an unset group is "".
+(def rx.expand ((re rx.re) (s bytes) (m (arr int)) (t bytes)) bytes
+  (let n (len t)
+    (. rx.ex out (while j 0 (+ n 1) x (new rx.ex "" 0) (< (. rx.ex i x) n)
+      (let i (. rx.ex i x) (let c (bget t i 0) (let d (bget t (+ i 1) -1)
+        (if (!= c 92) (new rx.ex (bytes.concat (. rx.ex out x) (bytes 1 q c)) (+ i 1))
+        (if (or (== d 38) (rx.digit d)) (new rx.ex (bytes.concat (. rx.ex out x) (rx.piece s m (if (== d 38) 0 (- d 48)))) (+ i 2))
+        (if (and (== d 107) (== (bget t (+ i 2) 0) 60))
+          (let e (bytes.find (bytes.slice t (+ i 3) n) ">") (if (< e 0) (new rx.ex (bytes.concat (. rx.ex out x) "\\") (+ i 1))
+            (let g (rx.name-index re (bytes.slice t (+ i 3) (+ (+ i 3) e))) (new rx.ex (bytes.concat (. rx.ex out x) (if (< g 0) "" (rx.piece s m g))) (+ (+ i 4) e)))))
+        (if (== d 92) (new rx.ex (bytes.concat (. rx.ex out x) "\\") (+ i 2))
+          (new rx.ex (bytes.concat (. rx.ex out x) "\\") (+ i 1)))))))))))))
+(rec rx.ex (out bytes) (i int))
+(def rx.replace-slots ((re rx.re) (s bytes) (sl (arr int)) (t bytes)) bytes ; s with each match (byte slots) replaced
+  (let w (* 2 (+ (. rx.re ncap re) 1)) (let k (/ (len sl) (max w 1))
+    (flat (+ (* 2 k) 1) p (let q (/ p 2) (let prev (if (== q 0) 0 (get sl (+ (* w (- q 1)) 1) 0))
+      (if (% p 2) (rx.expand re s (arr w i (get sl (+ (* w q) i) -1)) t)
+        (bytes.slice s prev (if (< q k) (get sl (* w q) 0) (len s))))))))))
+(def rx.byte-slots ((offs (arr int)) (s bytes) (m (arr int))) (arr int) (arr (len m) i (rx.byte-of offs s (get m i -1))))
+(def rx.gsub ((re rx.re) (s bytes) (t bytes)) bytes
+  (let offs (utf8.offsets s) (rx.replace-slots re s (rx.byte-slots offs s (rx.all-slots re (utf8.decode s))) t)))
+(def rx.sub ((re rx.re) (s bytes) (t bytes)) bytes (rx.replace-slots re s (rx.match re s) t))
+
+(test rx-literal (bytes.eq (rx.first (rx.compile "b+") "aabbbc") "bbb"))
+(test rx-leftmost-first (bytes.eq (rx.first (rx.compile "a|ab") "ab") "a"))
+(test rx-lazy (bytes.eq (rx.first (rx.compile "<.+?>") "<a><b>") "<a>"))
+(test rx-anchors (and (rx.test (rx.compile "\\Afoo\\.bar\\z") "foo.bar") (not (rx.test (rx.compile "\\Afoo\\z") "foo\n"))))
+(test rx-line-anchors (== (rx.index (rx.compile "^y") "x\ny") 2))
+(test rx-Z (rx.test (rx.compile "b\\Z") "ab\n"))
+(test rx-groups (let m (rx.captures (rx.compile "(\\w+)@(\\w+)\\.com") "mail ann@example.com now")
+  (and (bytes.eq (get m 1 "") "ann") (bytes.eq (get m 2 "") "example"))))
+(test rx-named (bytes.eq (rx.named (rx.compile "(?<y>\\d{4})-(?<m>\\d\\d)") "on 2026-12-14" "m") "12"))
+(test rx-named-plain-groups-do-not-capture (== (. rx.re ncap (rx.compile "(?<a>x)(y)")) 1))
+(test rx-backref (and (rx.test (rx.compile "(ab)\\1") "abab") (not (rx.test (rx.compile "(a)?b\\1") "b"))))
+(test rx-backref-fold (rx.test (rx.make "(ab)\\1" 1) "aBAb"))
+(test rx-lookahead (and (bytes.eq (rx.first (rx.compile "a(?=b)") "acab") "a") (== (rx.index (rx.compile "a(?=b)") "acab") 2)))
+(test rx-neg-lookahead (== (rx.index (rx.compile "a(?!b)") "abac") 2))
+(test rx-lookbehind (== (rx.index (rx.compile "(?<=foo)bar") "barfoobar") 6))
+(test rx-neg-lookbehind (== (rx.index (rx.compile "(?<!^)abc") "abcabc") 3))
+(test rx-lookbehind-variable (== (rx.index (rx.compile "(?<=a|bcd)x") "bcdx") 3))
+(test rx-atomic (and (not (rx.test (rx.compile "(?>a+)ab") "aaab")) (not (rx.test (rx.compile "a++ab") "aaab"))))
+(test rx-possessive-match (rx.test (rx.compile "a++b") "aab"))
+(test rx-empty-loop (bytes.eq (rx.group (rx.compile "(a*)+b") "ab" 1) ""))
+(test rx-lazy-empty-loop (bytes.eq (rx.group (rx.compile "(a|)*?$") "aaa" 1) "a"))
+(test rx-counted (and (bytes.eq (rx.first (rx.compile "a{2,3}") "aaaa") "aaa") (bytes.eq (rx.first (rx.compile "a{,2}") "aaa") "aa")))
+(test rx-brace-literal (bytes.eq (rx.first (rx.compile "a{2") "xa{2") "a{2"))
+(test rx-classes (bytes.eq (rx.first (rx.compile "[\\w-]+") "  a-b_c!") "a-b_c"))
+(test rx-class-bracket (bytes.eq (rx.first (rx.compile "[]a]+") "xa]b") "a]"))
+(test rx-negated-class (bytes.eq (rx.first (rx.compile "[^aeiou ]+") "queue strength") "q"))
+(test rx-unicode (and (bytes.eq (rx.first (rx.compile "\\p{L}+") "42 Élan!") "Élan") (not (rx.test (rx.compile "\\w") "é"))))
+(test rx-posix (and (rx.test (rx.compile "[[:alpha:]]") "Ⅳ") (not (rx.test (rx.compile "\\p{L}") "Ⅳ"))))
+(test rx-word-boundary (and (not (rx.test (rx.compile "x\\b") "xé")) (rx.test (rx.compile "\\bé\\b") "é")))
+(test rx-fold (and (rx.test (rx.make "[a-z]" 1) "\xe2\x84\xaa") (rx.test (rx.compile "x(?i:a)y") "xAy")))
+(test rx-flags-scope (not (rx.test (rx.compile "x(?i:a)y") "xaY")))
+(test rx-dot (and (not (rx.test (rx.compile "a.b") "a\nb")) (rx.test (rx.make "a.b" 2) "a\nb")))
+(test rx-extended (bytes.eq (rx.first (rx.make "a b # comment\n c" 4) "xabc") "abc"))
+(test rx-all (let a (rx.all (rx.compile "\\d+") "a1 b22 c333") (and (== (len a) 3) (bytes.eq (get a 2 "") "333"))))
+(test rx-all-empty (== (rx.count (rx.compile "x*") "abc") 4))
+(test rx-gsub (bytes.eq (rx.gsub (rx.compile "(\\w)(\\w*)") "hello big world" "\\2\\1") "elloh igb orldw"))
+(test rx-gsub-named (bytes.eq (rx.gsub (rx.compile "(?<d>\\d)") "a1b2" "<\\k<d>>") "a<1>b<2>"))
+(test rx-sub (bytes.eq (rx.sub (rx.compile "o") "foo" "0") "f0o"))
+(test rx-utf8-offsets (== (rx.index (rx.compile "b") "éb") 2))
+(test rx-errors (and (and (not (rx.ok (rx.compile "(a"))) (not (rx.ok (rx.compile "a)")))) (and (not (rx.ok (rx.compile "[a&&b]"))) (not (rx.ok (rx.compile "\\p{Nope}"))))))
+(test rx-catastrophic-ends (let s (bytes 30 i 97) (not (rx.test (rx.compile "(a*)*b") s))))
+(test rx-long-text (== (rx.count (rx.compile "[a-z]+") (bytes.join (arr 2000 i "word "))) 2000))
