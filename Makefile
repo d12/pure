@@ -1,6 +1,13 @@
 # Build and check the native prototype. `make check` is the gate every change must pass.
 CC       ?= gcc
 CFLAGS   ?= -O2 -w
+# One translation unit (src/pure.c includes the rest), so GCC would optimise it on one core: -flto splits the -O2 back
+# end over every core (link-time partitions of the same unit).  build/pure 24 s -> 10 s on the 4-core sandbox, the
+# same code speed (docs/agent-loop.md).  Clang (macOS) builds as before.
+LTO      ?= $(if $(shell $(CC) --version 2>/dev/null | grep -i 'free software foundation'),-flto=auto)
+NPROC    := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+# the three binaries build at once: `make` alone is parallel
+MAKEFLAGS += -j$(NPROC)
 A64CC    ?= aarch64-linux-gnu-gcc
 PURE      := build/pure
 SRCS     := $(wildcard src/*.c)
@@ -25,27 +32,27 @@ LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 .PHONY: all draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
-all: $(PURE) $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
+all: $(PURE) build/pure-rt build/pure-rt-lite $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
 
 # What browser checks read, for tools/verify.py's selection (LD_PRELOAD, Linux only; docs/agent-loop.md)
 build/deptrace.so: tools/deptrace.c
 	@mkdir -p build
 	$(CC) -O2 -shared -fPIC -o $@ tools/deptrace.c -ldl
 
-$(PURE): $(SRCS) build/aws-lc/host/libcrypto.a build/pure-rt build/pure-rt-lite
+$(PURE): $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Werror=implicit-function-declaration $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host)
+	+$(CC) $(CFLAGS) $(LTO) -Werror=implicit-function-declaration $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host)
 
 # The runtime alone, for programs pure build compiles (src/cli.c, image_write): the same source with PURE_RT, so
 # main only runs an appended image, and the linker drops the reader, compiler and prover it no longer reaches.
 RT_FLAGS = -DPURE_RT -ffunction-sections -fdata-sections
 build/pure-rt: $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
 # and without AWS-LC, for programs that reach no crypto primitive and no fetch (it refuses any other image)
 build/pure-rt-lite: $(SRCS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
 # Pure Draw on AWS (apps/excalidraw/DEPLOY.md): provisions what is missing, then installs or updates; safe to rerun.

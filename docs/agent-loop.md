@@ -67,4 +67,6 @@ Sandbox (4-core Xeon), warm caches, 2026-12-14.
 | all 19, `bytes.ends-with` changed | 36 s | every script (all of them use it) |
 | 28 framework targets' tests, a test added to `lib/bytes.pure` | 1.7 s | 0.86 s |
 
+| a src/ edit, `make` (build/pure, both runtimes) | 29.5 s (`-j4`; 3 single-core -O2 compiles of one unity unit) | 9.7 s: `-flto=auto` spreads the same -O2 back end over the cores, and the Makefile is parallel by itself. Tests (feed 5.0 vs 5.1 s) and proofs (Draw 18.4 vs 18.2 s, cold) run at the same speed |
+
 The first run with no records costs what the whole suite costs (proofs included: minutes cold); after that a run costs what the edit touched.
