@@ -10,7 +10,9 @@ Instructions for AI agents developing Pure. Agents write essentially all of the 
    build/pure map APP.pure                  # one line per definition: file:line, signature, users, header comment
    build/pure map APP.pure NAME...          # source, every use (file:line), tests and claims reaching it, commands to run exactly those
    build/pure map APP.pure REC.FIELD        # every read and with-write of one record field; a record lists its (new R ...) sites
+   build/pure map APP.pure '"WORD'          # every string literal holding WORD: key tables, action words, labels
    ```
+   Each app has a `NOTES.md` beside it (`examples/app/NOTES.md`, `apps/excalidraw/NOTES.md`): how it is wired and the recipe for each common change (an endpoint, a table, a live channel, a shortcut, a menu item, a setting). Read it before planning a change to that app; `pure map` prints its path.
 3. Verify narrowly: a file's `; load:` line loads automatically, so `build/pure test APP.pure` is a whole command; `PURE_TEST_ONLY=a-,b` / `PURE_PROVE_ONLY=...` (comma-separated name prefixes) narrow tests and claims.
 
 ## Current phase: rapid development
