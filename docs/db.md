@@ -1,6 +1,6 @@
 # The database as a persistent value
 
-Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The append-only node log (`src/dbfile.c`, `tests/dbfile-check.c`), fixtures as data and the read-set selection rule (`examples/fixture.pure`, `examples/fixture.edits`) are built; The production database (`pure serve --db DIR --workers N`: durable group commit, checkpoints, crash recovery, many workers on one database) is built in `src/dbstore.c` and described in "The production database" below. Measurements are at the end.
+Status: the in-memory core is implemented (`src/db.c`, `examples/db.pure`, `tests/db-check.c`), and `pure serve` keeps a committed database between requests. The append-only node log (`src/dbfile.c`, `tests/dbfile-check.c`), fixtures as data and the read-set selection rule (`examples/fixture.pure`, `examples/fixture.edits`) are built; The production database (`pure serve --db DIR --workers N`: durable group commit, checkpoints, crash recovery, many workers on one database) is built in `src/dbstore.c` and described in "The production database" below. Measurements are at the end. Over a network (a primary, replicas, application servers on local copies): `docs/db-server.md`.
 
 ## Why a value
 

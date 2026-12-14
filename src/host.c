@@ -141,6 +141,7 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
     return 0;
 }
 #include "client.c"
+#include "dbnet.c"
 typedef struct { int nxv, evv, ncv, origin; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* origin: the request field naming the host, for a public endpoint */ /* xin: the event variant also takes a fresh input (now, entropy) */
 static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16, fl_db = -1, fl_nxf = -1; static Def *fl_ev, *fl_nx; /* fl_db, fl_nxf: a db flow's result record fields */
 #define hst_dbon (hst_o.db >= 0 || fl_db >= 0) /* the entry runs on the database: a handler or a db flow */
@@ -311,6 +312,18 @@ static int tx_db; /* the db field of the result being committed, while a transac
 static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
     i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
+    if (dn_paddr) { /* --primary: run on the local copy; a write commits on the primary or reruns on a newer copy (src/dbnet.c) */
+        typedef i64 (*hfn)(i64, i64, i64); if (dn_read_version()) siglongjmp(hst_jmp, 1);
+        DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+        hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
+        for (int t = 0; nd != v.root; t++) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); u64 s; int c = dn_commit(v.seq, &ws, &s);
+            if (c < 0 || t == 1000) siglongjmp(hst_jmp, 1); /* the outcome is unknown, as with any database whose connection breaks during a commit */
+            dbs_unpin(); if (c == 0 && t >= 1 && dn_lock(&s)) siglongjmp(hst_jmp, 1); /* conflicted twice: rerun holding the commit lock */
+            if (dn_wait(s)) siglongjmp(hst_jmp, 1); if (c) break; /* read your writes: the copy holds the commit before the answer leaves */
+            __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+            hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
+            if (nd == v.root && t >= 1) dn_unlock(); }
+        dbs_unpin(); return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
     typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
     hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
@@ -533,7 +546,7 @@ static void serve_loop(int ls) {
     if (hst_dbon) { if (pipe(sy_pipe)) die("serve: pipe"); fcntl(sy_pipe[0], F_SETFL, O_NONBLOCK); ev_add(ep, sy_pipe[0], OS_IN, &hst_sc);
         sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); /* faults and signals stay with the event loop */
         pthread_t t; if (pthread_create(&t, 0, sy_main, 0)) die("serve: cannot start the sync thread"); pthread_sigmask(SIG_SETMASK, &old, 0); }
-    for (;;) { if (hst_stop) hst_shutdown();
+    for (;;) { if (hst_stop) hst_shutdown(); hst_round++;
         int tw = tk_wait_ms(), fw = fl_on || tk_h ? fl_wait_ms() : -1; if (lv_pending()) tw = 0; int rw = rl_wait_ms(); if (rw >= 0 && (tw < 0 || rw < tw)) tw = rw; int k = ev_wait_ms(ep, evs, 256, tw < 0 ? fw : fw < 0 || tw < fw ? tw : fw); if (k < 0) { if (errno == EINTR) continue; die("waiting for events"); }
         for (int i = 0; i < k; i++) {
             Conn *c = ev_ptr(&evs[i]);
@@ -606,19 +619,21 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
     struct sigaction sa = { 0 }; sa.sa_handler = hst_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
 }
 static void hst_stop_sig(int sig) { (void)sig; hst_stop = 1; }
-static void hst_shutdown(void) { if (hst_dbon || tk_on()) dbs_shutdown(); _exit(0); }
+static void hst_shutdown(void) { if ((hst_dbon || tk_on()) && !dn_paddr) dbs_shutdown(); _exit(0); } /* a copy's follower checkpoints nothing on stop: it catches up on start */
 static const char *hst_push_name; /* --push FN */
 static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname); lv_setup(hst_push_name, workers);
     if (tick) { if (!dbdir) die("serve: --tick needs --db DIR: its work is kept in the database"); tk_setup(tick); }
     if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if (hst_dbon || tick) { if (workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
+        if (dn_paddr) { if (!dbdir) die("serve: --primary needs --db DIR for the local copy"); dn_open(dbdir); } else
         dbstore_open(dbdir, 1, 1, 0, 0); } /* before the fork: every worker maps the same heap, control block and file */
     blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
     double tc; compile_all(0, &tc); pack_flush();
     /* PURE_PERFMAP=1: compile_def has named every function in /tmp/perf-PID.map (src/runtime.c) */
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
-    if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
+    if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
+    else if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_dbon) db_serve_logged();
     rl_setup(); /* the app version, and --reload's view of the files (src/reload.c) */
     signal(SIGPIPE, SIG_IGN);
@@ -627,10 +642,10 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     int ls = srv_listen(port); /* BSD SO_REUSEPORT hands every connection to one socket: the workers share this one */
     if (hport) hst_health = srv_listen(hport);
     for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
-    hst_forked();
+    hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid();
 #else
     for (int w = 1; w < workers; w++) if (fork() == 0) { dbs_w = w; break; }
-    hst_forked(); /* each worker owns its arena copy and its own listening socket */
+    hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid(); /* each worker owns its arena copy and its own listening socket */
     int ls = srv_listen(port); /* SO_REUSEPORT: the kernel balances connections over the workers' sockets */
     if (hport) hst_health = srv_listen(hport);
 #endif
