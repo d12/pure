@@ -142,7 +142,7 @@
 ; least 44 px tall (Apple's guideline, WCAG 2.5.5), check boxes 24 px (WCAG 2.5.8), links in a nav or alone in a list item padded to 44 px.  :where() gives these rules no
 ; specificity, so any rule of the app's own wins.  Text size is not inflated on rotation.
 (def ui.base-css () bytes
-  ":where(html){-webkit-text-size-adjust:100%;text-size-adjust:100%}@media (pointer:coarse){:where(button,input,select,textarea){font-size:max(16px,1em)}:where(button,select,input:not([type=checkbox],[type=radio],[type=range],[type=file]),[role=option]){min-height:44px}:where(input[type=checkbox],input[type=radio]){width:24px;height:24px}:where(nav a,li a:only-child){display:inline-block;padding:12px 4px}}")
+  ":where(html){-webkit-text-size-adjust:100%;text-size-adjust:100%}:where([data-drag]){touch-action:none;cursor:grab}:where(.dragging){position:relative;z-index:1;opacity:.85}@media (pointer:coarse){:where(button,input,select,textarea){font-size:max(16px,1em)}:where(button,select,input:not([type=checkbox],[type=radio],[type=range],[type=file]),[role=option]){min-height:44px}:where(input[type=checkbox],input[type=radio]){width:24px;height:24px}:where(nav a,li a:only-child){display:inline-block;padding:12px 4px}}")
 (def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
   (html.doc title (html.cat4 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
     (html.el "style" (html.no-attrs) (html.text (ui.base-css)))
