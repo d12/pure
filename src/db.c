@@ -297,7 +297,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -414,6 +414,97 @@ static const u8 *sig_key(i64 nm, const char *who, u8 *tk) {
     for (u8 c = 0;; c++) { Sha256 s; sha256_init(&s); sha256_up(&s, "pure test signing key ", 22); sha256_up(&s, ns, nn); sha256_up(&s, &c, 1); sha256_fin(&s, tk); if (p256_scalar_ok(tk)) return tk; }
 }
 static i64 bytes_new(const u8 *p, i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; memcpy((u8 *)r + 8, p, n); if (n & 7) memset((u8 *)r + 8 + n, 0, 8 - (n & 7)); return r; }
+/* float (docs/float.md): IEEE 754 doubles in a word.  Every operation here is exact or correctly rounded (+ - * /
+ * sqrt, the roundings, conversions, strtod), so its result is the same bits on every machine; the C is compiled
+ * without contraction (an fma would round once instead of twice).  In proofs they are functions of their inputs'
+ * bits (uninterpreted), which is sound because they are deterministic. */
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#else
+#pragma GCC optimize("fp-contract=off")
+#endif
+static double fd(i64 v) { double d; memcpy(&d, &v, 8); return d; }
+static i64 df(double d) { i64 v; memcpy(&v, &d, 8); return v; }
+static double flt_min(double a, double b) { return a != a ? b : b != b ? a : a < b ? a : b; }
+static double flt_max(double a, double b) { return a != a ? b : b != b ? a : a > b ? a : b; }
+static i64 flt_toi(double a) { return a != a ? 0 : a >= 9223372036854775807.0 ? INT64_MAX : a <= -9223372036854775808.0 ? INT64_MIN : (i64)a; } /* toward zero, saturating, NaN 0 */
+/* Ruby's Float#to_s: the shortest digits that read back to the same double; fixed notation for 1e-4 <= |x| < 1e16
+ * with at least one digit after the point, else d.ddde+XX */
+static void flt_fmt(i64 v, char *o) {
+    double x = fd(v); if (x != x) { strcpy(o, "NaN"); return; } if (x == 1.0 / 0.0) { strcpy(o, "Infinity"); return; } if (x == -1.0 / 0.0) { strcpy(o, "-Infinity"); return; }
+    char t[40]; int p = 1; for (; p < 17; p++) { snprintf(t, sizeof t, "%.*e", p - 1, x); if (strtod(t, 0) == x) break; } snprintf(t, sizeof t, "%.*e", p - 1, x);
+    char dg[24]; int nd = 0, neg = t[0] == '-'; const char *q = t + neg; for (; *q && *q != 'e'; q++) if (*q != '.') dg[nd++] = *q; int e = atoi(q + 1);
+    while (nd > 1 && dg[nd - 1] == '0') nd--; char *w = o; if (neg) *w++ = '-';
+    if (x == 0) { strcpy(w, "0.0"); return; }
+    if (e >= -4 && e < 16) { if (e < 0) { *w++ = '0'; *w++ = '.'; for (int i = 0; i < -e - 1; i++) *w++ = '0'; for (int i = 0; i < nd; i++) *w++ = dg[i]; }
+        else { for (int i = 0; i <= e; i++) *w++ = i < nd ? dg[i] : '0'; *w++ = '.'; if (nd > e + 1) for (int i = e + 1; i < nd; i++) *w++ = dg[i]; else *w++ = '0'; }
+        *w = 0; return; }
+    *w++ = dg[0]; *w++ = '.'; if (nd > 1) for (int i = 1; i < nd; i++) *w++ = dg[i]; else *w++ = '0'; sprintf(w, "e%c%02d", e < 0 ? '-' : '+', e < 0 ? -e : e);
+}
+static i64 ftos_prim(i64 a) { char t[40]; flt_fmt(a, t); return bytes_new((u8 *)t, strlen(t)); }
+static i64 stof_prim(i64 s, i64 d) { /* the decimal number in s (float_lit's grammar, or an integer), else d */
+    i64 n = *(i64 *)s; if (n < 1 || n > 400) return d; char t[401]; memcpy(t, (u8 *)s + 8, n); t[n] = 0; double x;
+    if (float_lit(t, &x)) return df(x); const char *p = t + (t[0] == '-'); if (!*p) return d; for (; *p; p++) if (*p < '0' || *p > '9') return d; return df(strtod(t, 0));
+}
+static i64 fnan_prim(i64 a) { double x = fd(a); return x != x; }
+static i64 itof_prim(i64 a) { return df((double)a); }
+static i64 ftoi_prim(i64 a) { return flt_toi(fd(a)); }
+static i64 fbits_prim(i64 a) { return a; }
+static i64 fadd_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(a + b); }
+static i64 fsub_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(a - b); }
+static i64 fmul_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(a * b); }
+static i64 fdiv_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(a / b); }
+static i64 fmin_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(flt_min(a, b)); }
+static i64 fmax_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return df(flt_max(a, b)); }
+static i64 fneg_prim(i64 x) { double a = fd(x); return df(-a); }
+static i64 fabs_prim(i64 x) { double a = fd(x); return df(fabs(a)); }
+static i64 fsqrt_prim(i64 x) { double a = fd(x); return df(sqrt(a)); }
+static i64 ffloor_prim(i64 x) { double a = fd(x); return df(floor(a)); }
+static i64 fceil_prim(i64 x) { double a = fd(x); return df(ceil(a)); }
+static i64 ftrunc_prim(i64 x) { double a = fd(x); return df(trunc(a)); }
+static i64 fround_prim(i64 x) { double a = fd(x); return df(round(a)); }
+static i64 flt_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return a < b; }
+static i64 fle_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return a <= b; }
+static i64 feq_prim(i64 x, i64 y) { double a = fd(x), b = fd(y); return a == b; }
+static i64 faddt_prim(i64 x, i64 y) { DB_MARK(DB_FADD); return fadd_prim(x, y); }
+static i64 fsubt_prim(i64 x, i64 y) { DB_MARK(DB_FSUB); return fsub_prim(x, y); }
+static i64 fmult_prim(i64 x, i64 y) { DB_MARK(DB_FMUL); return fmul_prim(x, y); }
+static i64 fdivt_prim(i64 x, i64 y) { DB_MARK(DB_FDIV); return fdiv_prim(x, y); }
+static i64 fmint_prim(i64 x, i64 y) { DB_MARK(DB_FMIN); return fmin_prim(x, y); }
+static i64 fmaxt_prim(i64 x, i64 y) { DB_MARK(DB_FMAX); return fmax_prim(x, y); }
+static i64 fltt_prim(i64 x, i64 y) { DB_MARK(DB_FLT); return flt_prim(x, y); }
+static i64 flet_prim(i64 x, i64 y) { DB_MARK(DB_FLE); return fle_prim(x, y); }
+static i64 feqt_prim(i64 x, i64 y) { DB_MARK(DB_FEQ); return feq_prim(x, y); }
+static i64 fnegt_prim(i64 x) { DB_MARK(DB_FNEG); return fneg_prim(x); }
+static i64 fabst_prim(i64 x) { DB_MARK(DB_FABS); return fabs_prim(x); }
+static i64 fsqrtt_prim(i64 x) { DB_MARK(DB_FSQRT); return fsqrt_prim(x); }
+static i64 ffloort_prim(i64 x) { DB_MARK(DB_FFLOOR); return ffloor_prim(x); }
+static i64 fceilt_prim(i64 x) { DB_MARK(DB_FCEIL); return fceil_prim(x); }
+static i64 ftrunct_prim(i64 x) { DB_MARK(DB_FTRUNC); return ftrunc_prim(x); }
+static i64 froundt_prim(i64 x) { DB_MARK(DB_FROUND); return fround_prim(x); }
+static i64 fnant_prim(i64 a) { DB_MARK(DB_FNAN); return fnan_prim(a); }
+static i64 itoft_prim(i64 a) { DB_MARK(DB_ITOF); return itof_prim(a); }
+static i64 ftoit_prim(i64 a) { DB_MARK(DB_FTOI); return ftoi_prim(a); }
+static i64 fbitst_prim(i64 a) { DB_MARK(DB_FBITS); return a; }
+static i64 bitsft_prim(i64 a) { DB_MARK(DB_BITSF); return a; }
+static i64 ftost_prim(i64 a) { DB_MARK(DB_FTOS); return ftos_prim(a); }
+static i64 stoft_prim(i64 s, i64 d) { DB_MARK(DB_STOF); return stof_prim(s, d); }
+static i64 fsin_prim(i64 x) { return df(fm_sin(fd(x))); }
+static i64 fsint_prim(i64 x) { DB_MARK(DB_FSIN); return df(fm_sin(fd(x))); }
+static i64 fcos_prim(i64 x) { return df(fm_cos(fd(x))); }
+static i64 fcost_prim(i64 x) { DB_MARK(DB_FCOS); return df(fm_cos(fd(x))); }
+static i64 ftan_prim(i64 x) { return df(fm_tan(fd(x))); }
+static i64 ftant_prim(i64 x) { DB_MARK(DB_FTAN); return df(fm_tan(fd(x))); }
+static i64 fatan_prim(i64 x) { return df(fm_atan(fd(x))); }
+static i64 fatant_prim(i64 x) { DB_MARK(DB_FATAN); return df(fm_atan(fd(x))); }
+static i64 fexp_prim(i64 x) { return df(fm_exp(fd(x))); }
+static i64 fexpt_prim(i64 x) { DB_MARK(DB_FEXP); return df(fm_exp(fd(x))); }
+static i64 flog_prim(i64 x) { return df(fm_log(fd(x))); }
+static i64 flogt_prim(i64 x) { DB_MARK(DB_FLOG); return df(fm_log(fd(x))); }
+static i64 fatan2_prim(i64 x, i64 y) { return df(fm_atan2(fd(x), fd(y))); }
+static i64 fatan2t_prim(i64 x, i64 y) { DB_MARK(DB_FATAN2); return df(fm_atan2(fd(x), fd(y))); }
+static i64 fpow_prim(i64 x, i64 y) { return df(fm_pow(fd(x), fd(y))); }
+static i64 fpowt_prim(i64 x, i64 y) { DB_MARK(DB_FPOW); return df(fm_pow(fd(x), fd(y))); }
 /* (set a i v), (bset s i v): a copy with element i (byte i: v's low byte) replaced, or an unchanged copy when i is
  * out of range.  The in-place forms and the copies are what a loop owning its accumulator compiles to (ast.c, own_loop):
  * same meaning, O(1) a write.  In proofs both are a store under the range guard. */
@@ -574,6 +665,37 @@ static void db_init(void) {
         [DB_DECH] = { "decrypt-hkdf384", dech_prim, decht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_ORDI] = { "order-ints", ordi_prim, ordit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
         [DB_ORDB] = { "order-bytes", ordb_prim, ordbt_prim, 1, { T_INT }, T_INT },
+        [DB_FADD] = { "f+", fadd_prim, faddt_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FSUB] = { "f-", fsub_prim, fsubt_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FMUL] = { "f*", fmul_prim, fmult_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FDIV] = { "f/", fdiv_prim, fdivt_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FMIN] = { "fmin", fmin_prim, fmint_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FMAX] = { "fmax", fmax_prim, fmaxt_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FNEG] = { "fneg", fneg_prim, fnegt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FABS] = { "fabs", fabs_prim, fabst_prim, 1, { T_F64 }, T_F64 },
+        [DB_FSQRT] = { "fsqrt", fsqrt_prim, fsqrtt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FFLOOR] = { "ffloor", ffloor_prim, ffloort_prim, 1, { T_F64 }, T_F64 },
+        [DB_FCEIL] = { "fceil", fceil_prim, fceilt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FTRUNC] = { "ftrunc", ftrunc_prim, ftrunct_prim, 1, { T_F64 }, T_F64 },
+        [DB_FROUND] = { "fround", fround_prim, froundt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FLT] = { "f<", flt_prim, fltt_prim, 2, { T_F64, T_F64 }, T_INT },
+        [DB_FLE] = { "f<=", fle_prim, flet_prim, 2, { T_F64, T_F64 }, T_INT },
+        [DB_FEQ] = { "f==", feq_prim, feqt_prim, 2, { T_F64, T_F64 }, T_INT },
+        [DB_FNAN] = { "fnan", fnan_prim, fnant_prim, 1, { T_F64 }, T_INT },
+        [DB_ITOF] = { "int->f", itof_prim, itoft_prim, 1, { T_INT }, T_F64 },
+        [DB_FTOI] = { "f->int", ftoi_prim, ftoit_prim, 1, { T_F64 }, T_INT },
+        [DB_FBITS] = { "f->bits", fbits_prim, fbitst_prim, 1, { T_F64 }, T_INT },
+        [DB_BITSF] = { "bits->f", fbits_prim, bitsft_prim, 1, { T_INT }, T_F64 },
+        [DB_FTOS] = { "f->bytes", ftos_prim, ftost_prim, 1, { T_F64 }, T_BYTES },
+        [DB_STOF] = { "bytes->f", stof_prim, stoft_prim, 2, { T_BYTES, T_F64 }, T_F64 },
+        [DB_FSIN] = { "fsin", fsin_prim, fsint_prim, 1, { T_F64 }, T_F64 },
+        [DB_FCOS] = { "fcos", fcos_prim, fcost_prim, 1, { T_F64 }, T_F64 },
+        [DB_FTAN] = { "ftan", ftan_prim, ftant_prim, 1, { T_F64 }, T_F64 },
+        [DB_FATAN] = { "fatan", fatan_prim, fatant_prim, 1, { T_F64 }, T_F64 },
+        [DB_FEXP] = { "fexp", fexp_prim, fexpt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FLOG] = { "flog", flog_prim, flogt_prim, 1, { T_F64 }, T_F64 },
+        [DB_FATAN2] = { "fatan2", fatan2_prim, fatan2t_prim, 2, { T_F64, T_F64 }, T_F64 },
+        [DB_FPOW] = { "fpow", fpow_prim, fpowt_prim, 2, { T_F64, T_F64 }, T_F64 },
         [DB_SET] = { "set", set_prim, sett_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* (arr T) int T -> (arr T): types.c */
         [DB_BSET] = { "bset", bset_prim, bsett_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_SETI] = { "set in place", seti_prim, setit_prim, 3, { T_INT, T_INT, T_INT }, T_INT },
@@ -702,6 +824,8 @@ static int db_smt_call(Buf *b, Node *e) {
         return 1; }
     case DB_ORDI: case DB_ORDB: return smt_ufcall(b, defs[e->a], e);
     case DB_ACOPY: case DB_BCOPY: K(0); return 1;
+    case DB_FBITS: case DB_BITSF: K(0); return 1;
+    default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */
     case DB_SET: case DB_BSET: case DB_SETI: case DB_BSETI: { int T = e->kid[0]->ty, by = p == DB_BSET || p == DB_BSETI;
         bprintf(b, "(let ((sa%d ", t); K(0); bprintf(b, ") (si%d ", t); K(1); bprintf(b, ") (sv%d ", t); K(2);
         bprintf(b, ")) (ite (bvult si%d (lenT%d sa%d)) (mkT%d (lenT%d sa%d) (store (datT%d sa%d) si%d %ssv%d%s)) sa%d))",

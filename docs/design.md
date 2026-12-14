@@ -122,7 +122,7 @@ The surface syntax is an interchange format for agents. The canonical program is
 (codec S)                   a stable, versioned encoding of sum S (hashed variant ids, S.enc/S.dec/S.kind/S.args, roundtrip claims): job kinds (docs/tables.md)
 (cached NAME F)             NAME is F; pure serve caches it by the bytes of its int/bytes arguments, never invalidating (docs/caching.md)
 (contract C REQ OUT MOLD)   an outgoing call: request record, outcome sum (with a nonconforming variant), mold RAW -> OUT (docs/effects.md)
-T: int | bytes | db | (arr T) | R | S
+T: int | float | bytes | db | (arr T) | R | S   (float: IEEE doubles, literals 1.5 / 2e-3, f+ f- f* f/ fsqrt fsin ... primitives; docs/float.md)
 expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (for i lo hi acc init body)          fold acc over i in [lo, hi)
       (while i lo hi acc init cond body)   same, stopping early once cond = 0

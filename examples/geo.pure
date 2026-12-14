@@ -1,0 +1,12 @@
+; load: lib/bytes.pure lib/float.pure
+; Floating point (docs/float.md): nearest gym by great-circle distance, average rating printed as Ruby prints it.
+(rec geo.gym (name bytes) (lat float) (lon float))
+(def geo.gyms () (arr geo.gym) (arr 3 i (if (== i 0) (new geo.gym "Paris" 48.8566 2.3522) (if (== i 1) (new geo.gym "London" 51.5074 -0.1278) (new geo.gym "Berlin" 52.52 13.405)))))
+(def geo.nearest ((lat float) (lon float)) bytes
+  (let gs (geo.gyms) (let best (for i 1 (len gs) b 0
+      (let g (get gs i (zero geo.gym)) (let h (get gs b (zero geo.gym))
+        (if (f< (float.km lat lon (. geo.gym lat g) (. geo.gym lon g)) (float.km lat lon (. geo.gym lat h) (. geo.gym lon h))) i b))))
+    (. geo.gym name (get gs best (zero geo.gym))))))
+(def geo.average ((stars (arr int))) bytes (f->bytes (float.round-to (float.mean (arr (len stars) i (int->f (get stars i 0)))) 2)))
+(test geo-nearest (and (bytes-same (geo.nearest 50.85 4.35) "Paris") (bytes-same (geo.nearest 53.55 9.99) "Berlin")))
+(test geo-average (and (bytes-same (geo.average (arr 3 i (+ i 3))) "4.0") (bytes-same (geo.average (arr 3 i (if (== i 0) 5 4))) "4.33")))

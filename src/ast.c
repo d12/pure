@@ -6,22 +6,23 @@ enum { K_INT, K_LOC, K_CALL, K_PRIM, K_IF, K_LET, K_FOR, K_AND, K_OR,
  * elements are bytes.  Every operation that reads memory names its element
  * width in the syntax (get vs bget), so the machine code of a definition never
  * depends on another definition's types, only the type check does. */
-enum { T_INT, T_BYTES, T_DB }; /* db: a persistent ordered map (src/db.c), kind 4 */
+enum { T_INT, T_BYTES, T_DB, T_F64 }; /* db: a persistent ordered map (src/db.c), kind 4; float: an IEEE 754 double in a word, kind 0 like int but its own type */
 #define MAXT 4096
-static int tkind[MAXT] = { 0, 1, 4 }, telem[MAXT], ntypes = 3; /* kind: 0 int, 1 bytes, 2 arr, 3 record (telem = its symbol), 4 db */
+static int tkind[MAXT] = { 0, 1, 4, 0 }, telem[MAXT], ntypes = 4; /* kind: 0 int, 1 bytes, 2 arr, 3 record (telem = its symbol), 4 db */
 static int arr_of(int el) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 2 && telem[t] == el) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 2; telem[ntypes] = el; return ntypes++; }
 static int rec_of(int sym) { for (int t = 2; t < ntypes; t++) if (tkind[t] == 3 && telem[t] == sym) return t; if (ntypes == MAXT) die("too many types"); tkind[ntypes] = 3; telem[ntypes] = sym; return ntypes++; }
 static void ser_ref(Buf *b, int sym, int merkle);
-static void ser_type(Buf *b, int t, int merkle) { u8 k = tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
+static void ser_type(Buf *b, int t, int merkle) { u8 k = t == T_F64 ? 5 : tkind[t]; bput(b, &k, 1); if (k == 2) ser_type(b, telem[t], merkle); if (k == 3) ser_ref(b, telem[t], merkle); }
 static void add_dep(int sym);
 static int S_db, S_int, S_bytes, S_arr, S_len, S_get, S_bget, S_rec, S_new, S_dot, S_sum, S_make, S_case, S_contract;
 static int parse_type(SX *x) {
     if (x->k == 1 && x->sym == S_int) return T_INT;
     if (x->k == 1 && x->sym == S_bytes) return T_BYTES;
     if (x->k == 1 && x->sym == S_db) return T_DB;
+    if (x->k == 1 && !strcmp(sym_name[x->sym], "float")) return T_F64;
     if (x->k == 2 && x->n == 2 && x->kid[0]->k == 1 && x->kid[0]->sym == S_arr) return arr_of(parse_type(x->kid[1]));
     if (x->k == 1) { add_dep(x->sym); return rec_of(x->sym); } /* a record, checked to exist by the type check */
-    die("bad type: expected int, bytes, (arr T) or a record name"); return 0;
+    die("bad type: expected int, float, bytes, (arr T) or a record name"); return 0;
 }
 enum { P_ADD, P_SUB, P_MUL, P_DIV, P_MOD, P_BAND, P_BOR, P_BXOR, P_SHL, P_SHR, P_MIN, P_MAX,
        P_EQ, P_NE, P_LT, P_LE, P_GT, P_GE, P_NEG, P_NOT, NPRIM };
@@ -151,6 +152,14 @@ static void own_loop(Node *f) {
         || in->kid[own_pos]->k != (own_byte ? K_BYTES : K_ARR) || !own_reads(f->kid[3])) { own_R = 0; return; }
     own_rspine(f->kid[4], 1); in->aux = 1 + own_pos; in->v = own_f; own_R = 0;
 }
+/* a float literal: -?D+.D+([eE][+-]?D+)? or -?D+[eE][+-]?D+ (a point or an exponent, digits on both sides of the point),
+ * read with strtod, which rounds correctly, so every platform gets the same double */
+static int float_lit(const char *s, double *out) {
+    const char *p = s; if (*p == '-') p++; const char *d0 = p; while (*p >= '0' && *p <= '9') p++; if (p == d0) return 0; int pt = 0, ex = 0;
+    if (*p == '.') { pt = 1; p++; const char *f0 = p; while (*p >= '0' && *p <= '9') p++; if (p == f0) return 0; }
+    if (*p == 'e' || *p == 'E') { ex = 1; p++; if (*p == '+' || *p == '-') p++; const char *e0 = p; while (*p >= '0' && *p <= '9') p++; if (p == e0) return 0; }
+    if (*p || (!pt && !ex)) return 0; *out = strtod(s, 0); return 1;
+}
 static Node *conv(SX *x) {
     if (x->line) diag_line = x->line;
     if (x->k == 0) { Node *e = mk(K_INT, 0); e->v = x->v; return e; }
@@ -159,6 +168,7 @@ static Node *conv(SX *x) {
         for (int i = env_n - 1; i >= 0; i--) if (env_sym[i] == x->sym) { Node *e = mk(K_LOC, 0); e->a = env_idx[i]; return e; }
         if (!strcmp(sym_name[x->sym], "true")) { Node *e = mk(K_INT, 0); e->v = 1; return e; }
         if (!strcmp(sym_name[x->sym], "false")) { Node *e = mk(K_INT, 0); e->v = 0; return e; }
+        { const char *t = sym_name[x->sym]; double d; if (float_lit(t, &d)) { Node *e = mk(K_INT, 0); e->op = 2; memcpy(&e->v, &d, 8); return e; } } /* 1.5, -2.0e-3: a float */
         die("unknown variable %s", sym_name[x->sym]);
     }
     if (!x->n || x->kid[0]->k != 1) die("bad form");

@@ -15,7 +15,7 @@ LD_GC_Darwin := -Wl,-dead_strip
 FX_GC_host   := $(LD_GC_$(shell uname -s))
 FX_GC_a64    := $(LD_GC_Linux)
 FX_GC_macos  := $(LD_GC_Darwin)
-FX_LIBS   = $(call FX,$(1))/libssl.a $(call FX,$(1))/libcrypto.a -lpthread $(FX_GC_$(1))
+FX_LIBS   = $(call FX,$(1))/libssl.a $(call FX,$(1))/libcrypto.a -lpthread -lm $(FX_GC_$(1))
 build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 	tools/aws-lc.sh $* build/aws-lc/$*
 # lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
