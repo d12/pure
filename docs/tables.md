@@ -197,7 +197,7 @@ pure migrate FILES --db DIR --check    # report what would run and T.valid every
 
 `pure migrate` runs every declared migration whose `from` layout is the one stamped and whose `to` is not yet stamped, in declaration order until none applies (so v1 -> v2 -> v3 chains), runs `B.valid` on each table a migration wrote, and commits the result as one transaction, or nothing. Then every live table (one no migration starts from) must be stamped with its own layout or hold no keys at all (then it is stamped); otherwise it refuses: "the database holds another layout and no declared migration leads to this one".
 
-`pure serve --db` makes the same check at startup and refuses to start if a migration is pending or a layout is unknown; it only stamps empty tables (one small commit on a fresh database). Migrations are never run by the server: they are an explicit step, taken after a backup.
+`pure serve --db` makes the same check at startup and refuses to start if a migration is pending or a layout is unknown; it only stamps empty tables (one small commit on a fresh database). Migrations are never run by the server: they are an explicit step, taken after a backup. Against a database served over the network, `pure migrate --primary HOST:PORT` runs them under the primary's commit lock and stops application servers still on the old program (`docs/db-server.md`, Migrations through the primary).
 
 **Backups** are logical copies of keys (`docs/backup.md`), so the layout stamps travel with the data: a restored database is checked and migrated like any other. **Bulk import** (`pure backup import`) takes raw entries; after an import, `pure migrate --check` runs `T.valid` over every table, which finds any row the generator of the entries got wrong.
 
