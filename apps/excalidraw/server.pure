@@ -1,0 +1,121 @@
+; load: lib/bytes.pure lib/json.pure lib/math.pure lib/random.pure lib/sort.pure lib/text.pure lib/blob.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure framework/websocket.pure framework/live.pure apps/excalidraw/scene.pure apps/excalidraw/app.pure
+; The drawing app's server (apps/excalidraw/README.md): one port serves the page (rendered by the app's own first
+; step), its files, and the rooms' WebSocket at /live (framework/live.pure).
+;   pure serve FILES xv.main --frame live.framer --trap live.trap --push xv.push --db DIR --files ui=DIR
+;
+; A room is its elements in the database, each kept as the newest version any editor sent (xs.pick: the same rule
+; the pages apply, so every copy converges), plus a change log: every kept version gets the room's next sequence
+; number, and an element's older log entry is deleted, so the log holds one entry per element, in the order of
+; their last change.  A page subscribes with the last sequence number it has (0 the first time); the host's push
+; sends it what changed after that, a frame at a time, and it resumes from its cursor after a reconnect.
+;   xd/ROOM/e/ID   be64 seq, then the element's line (xs.encode)
+;   xd/ROOM/s/SEQ  the element's id (SEQ big-endian, so the log reads in order)
+;   xd/ROOM#       be64 the last seq
+; Collaborators' pointers are elements too (id "~..."), so they travel the same way and need nothing else.
+(def xv.topic ((room bytes)) (live.topic 1 (band (live.at64 (blake3 room) 0) 72057594037927935)))
+(def xv.ekey ((room bytes) (id bytes)) bytes (bytes.concat (bytes.cat3 "xd/" room "/e/") id))
+(def xv.skey ((room bytes) seq) bytes (bytes.concat (bytes.cat3 "xd/" room "/s/") (live.be64 seq)))
+(def xv.lkey ((room bytes)) bytes (bytes.cat3 "xd/" room "#"))
+(def xv.last ((d db) (room bytes)) (live.at64 (db-get d (xv.lkey room) "") 0))
+(rec xv.tx (d db) (seq int) (n int))
+(def xv.keep ((t xv.tx) (room bytes) (e xs.el)) xv.tx ; e from a page: kept if newer than the stored copy
+  (let d (. xv.tx d t) (let k (xv.ekey room (. xs.el id e)) (let old (db-get d k "")
+    (if (and (> (len old) 0) (not (xs.newer e (xs.decode (bytes.slice old 8 (len old)))))) t
+      (let seq (+ (. xv.tx seq t) 1)
+        (let d1 (if (> (len old) 0) (db-del d (xv.skey room (live.at64 old 0))) d)
+          (new xv.tx (db-put (db-put d1 k (bytes.concat (live.be64 seq) (xs.encode e))) (xv.skey room seq) (. xs.el id e)) seq (+ (. xv.tx n t) 1)))))))))
+(def xv.put ((d db) (room bytes) (lines bytes)) xv.tx
+  (let es (xs.lines lines) (let t (for i 0 (min (len es) 2000) t (new xv.tx d (xv.last d room) 0) (xv.keep t room (get es i (zero xs.el))))
+    (if (== (. xv.tx n t) 0) t (with xv.tx t (d (db-put (. xv.tx d t) (xv.lkey room) (live.be64 (. xv.tx seq t)))))))))
+(rec xv.page (k bytes) (out bytes) (upto int) (n int))
+(def xv.since ((d db) (room bytes) after) xv.page ; what changed after seq after: at most 2000 elements or about 256 KB
+  (let pre (bytes.cat3 "xd/" room "/s/")
+    (while i 0 2000 z (new xv.page (db-seek d (xv.skey room (+ after 1)) "") "" after 0)
+        (and (bytes.starts-with (. xv.page k z) pre) (< (len (. xv.page out z)) 262144))
+      (let k (. xv.page k z) (let v (db-get d (xv.ekey room (db-get d k "")) "")
+        (new xv.page (db-next d k "") (bytes.concat (. xv.page out z) (bytes.concat (bytes.slice v 8 (len v)) "\n")) (live.at64 k (len pre)) (+ (. xv.page n z) 1)))))))
+(def xv.frame (upto (lines bytes)) bytes (ws.text (json.bytes (json.obj (json.f+ (json.f+ (json.f "channel" (json.str "room")) (json.f "upto" (json.int upto))) (json.f "els" (json.str lines)))))))
+(def xv.deliver ((d db) (st bytes) (pre bytes)) live.out ; to a subscribed connection: what is new after its cursor
+  (let room (live.cred st) (let i (live.find st 1 (live.key st 0))
+    (if (or (< i 0) (== (len room) 0)) (live.ws-out d pre st)
+      (let c (live.cursor st i) (let p (xv.since d room c)
+        (if (== (. xv.page n p) 0) (live.ws-out d pre st)
+          (let o (live.ws-out d (bytes.concat pre (xv.frame (. xv.page upto p) (. xv.page out p))) (live.set-cursor st i (. xv.page upto p)))
+            (if (< (. xv.page upto p) (xv.last d room)) (live.with-notify o (live.be64 (xv.topic room))) o)))))))))
+(def xv.room-ok ((r bytes)) (and (xs.id-ok r) (!= (bget r 0 0) 126)))
+(def xv.command ((d db) (st bytes) (m bytes)) live.out
+  (let c (live.command m) (let room (json.get-str m "room")
+    (if (not (and (json.valid m) (and (bytes.eq (live.channel-name m) "room") (xv.room-ok room)))) (live.ws-out d (live.reject (live.channel-name m)) st)
+      (if (bytes.eq c "subscribe")
+        (let s (live.subscribe (live.open 0 room) 1 (band (xv.topic room) 72057594037927935) (max 0 (json.get-int m "after" 0)))
+          (xv.deliver d s (live.confirm "room")))
+        (if (and (bytes.eq c "put") (bytes.eq room (live.cred st)))
+          (let t (xv.put d room (json.get-str m "els"))
+            (if (== (. xv.tx n t) 0) (live.ws-out d "" st) (live.with-notify (live.ws-out (. xv.tx d t) "" st) (live.be64 (xv.topic room)))))
+          (live.ws-out d (live.reject "room") st)))))))
+
+; ---- HTTP: the page (server-rendered by the app's own first step) and its files
+(def xv.origin ((q http.request)) bytes
+  (let p (http.header q "x-forwarded-proto") (bytes.concat (if (bytes.eq p "https") "https://" "http://") (http.header q "host"))))
+(def xv.head () html
+  (html.cat4 (ui.css "/xd.css")
+    (html.void "link" (html.attrs+ (html.attrs3 (html.attr "rel" "preload") (html.attr "href" "/Virgil.woff2") (html.attr "as" "font")) (html.attrs+ (html.attr "type" "font/woff2") (html.attr "crossorigin" ""))))
+    (html.void "link" (html.attrs+ (html.attr "rel" "icon") (html.attr "href" "/favicon.svg")))
+    (html.void "meta" (html.attrs+ (html.attr "name" "description") (html.attr "content" "A hand-drawn whiteboard with live rooms, written in Pure: a port of Excalidraw.")))))
+(def xv.doc ((q http.request) (room bytes)) html ; the page: the app's own first step, rendered here, inside ui.mount
+  (let flags (bytes.cat3 room "\t" (xv.origin q)) (let now (. http.request now q)
+    (ui.doc "Pure Draw" (xv.head) "/ui.js" (ui.mount "/draw.wasm" flags now (xa.view (xa.refresh (. xa.step m (xa.start flags now)))))))))
+(def xv.page-for ((q http.request) (room bytes)) http.response (http.with-header (html.page 200 (xv.doc q room)) "cache-control" "no-cache"))
+(def xv.room-of ((q http.request)) bytes ; the room a GET asks for: "" the home page, "/" none (not a page)
+  (let p (. http.request path q)
+    (if (not (bytes.eq (. http.request method q) "GET")) "/"
+      (if (bytes.eq p "/") "" (if (and (bytes.starts-with p "/r/") (xv.room-ok (bytes.slice p 3 (len p)))) (bytes.slice p 3 (len p)) "/")))))
+(def xv.file ((q http.request)) http.response ; a file of the build; anything framework/assets.pure could answer with 5xx is a 404 here
+  (case assets.hit (assets.try q "ui") (hit (r) (if (< (http.status-code (. http.response status r)) 500) r (http.text 404 "not found\n"))) (miss () (http.text 404 "not found\n"))))
+(def xv.handle ((q http.request)) http.response
+  (let room (xv.room-of q) (if (bytes.eq room "/") (xv.file q) (xv.page-for q room))))
+(def xv.inline ((r http.response)) bytes ; live.out has no out-blob: a file from --files goes in the body
+  (bytes.concat (http.render r 0) (let b (http.out-blob r) (if (== (len b) 48) (blob.all b) ""))))
+(def xv.main ((d db) (x live.in)) live.out
+  (if (live.ws x)
+    (case live.msg (live.read x) (reply (o c) (new live.out d o c (. live.in state x) (live.topics (. live.in state x)) "")) (text (m) (xv.command d (. live.in state x) m)))
+    (let r (http.parse (live.http x))
+      (if (bytes.eq (. http.request path r) "/live")
+        (if (not (and (ws.upgrade r) (ws.same-origin r))) (live.http-out d (http.render (http.text 400 "websocket upgrade expected\n") 0) 0)
+          (live.ws-out d (bytes.concat (ws.handshake r) (live.welcome)) (live.open 0 "")))
+        (live.http-out d (xv.inline (xv.handle r)) 0)))))
+(def xv.push ((d db) (x live.in)) live.out (if (live.ws x) (xv.deliver d (. live.in state x) "") (live.http-out d "" 0)))
+
+; ---- the server never answers 5xx: every page is a 200, every file a status below 500, everything else a 404.  A trap
+; (a resource limit) is the host's, answered by live.trap.
+(summary xv-assets-opaque assets.try ((q http.request) (dir bytes)) r 1) ; what a file answer is does not matter: xv.file bounds its status
+(summary xv-doc-opaque xv.doc ((q http.request) (room bytes)) r 1) ; no status depends on the page's markup
+(summary xv-room-opaque xv.room-of ((q http.request)) r 1)
+(summary xv-page-200 xv.page-for ((q http.request) (room bytes)) r (== (. http.response status r) 200))
+(summary xv-file-status xv.file ((q http.request)) r (< (http.status-code (. http.response status r)) 500))
+(prove xv-never-5xx ((q http.request)) (< (http.status-code (. http.response status (xv.handle q))) 500))
+(prove wrong-xv-always-200 ((q http.request)) (== (http.status-code (. http.response status (xv.handle q))) 200))
+
+; ---- tests
+(def xv.t-up () bytes "GET /live HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n")
+(def xv.t-frame ((d db) (st bytes) (m bytes)) live.out (xv.main d (live.input (ws.client-frame 1 m "k3y!") st 0)))
+(def xv.t-cmd ((c bytes) (room bytes) (f json.fields)) bytes (json.bytes (json.obj (json.f+ (json.f+ (json.f "command" (json.str c)) (json.f "channel" (json.str "room"))) (json.f+ (json.f "room" (json.str room)) f)))))
+(def xv.t-sub ((d db) (room bytes) after) live.out (let o (xv.main d (live.input (xv.t-up) "" 0)) (xv.t-frame (. live.out db o) (. live.out state o) (xv.t-cmd "subscribe" room (json.f "after" (json.int after))))))
+(def xv.t-put ((o live.out) (room bytes) (els (arr xs.el))) live.out (xv.t-frame (. live.out db o) (. live.out state o) (xv.t-cmd "put" room (json.f "els" (json.str (xs.unlines els))))))
+(test xv-put-then-resume (let a (xv.t-sub (db-empty) "room1" 0)
+  (let b (xv.t-put a "room1" (arr 2 i (with xs.el (xs.t-el) (id (if (== i 0) "a" "b")))))
+    (let c (xv.t-sub (. live.out db b) "room1" 0) (let c2 (xv.t-sub (. live.out db b) "room1" 1)
+      (and (and (bytes.eq (. live.out notify b) (live.be64 (xv.topic "room1"))) (bytes.contains (. live.out out c) "\"upto\":2"))
+        (and (bytes.contains (. live.out out c2) "\"upto\":2") (not (bytes.contains (. live.out out c2) "a\\t0")))))))))
+(test xv-older-version-ignored (let a (xv.t-sub (db-empty) "r" 0)
+  (let b (xv.t-put a "r" (arr 1 i (with xs.el (xs.t-el) (ver 5))))
+    (let c (xv.t-put b "r" (arr 1 i (with xs.el (xs.t-el) (ver 4) (stroke "#000000"))))
+      (and (== (len (. live.out notify c)) 0) (and (== (xv.last (. live.out db c) "r") 1) (bytes.contains (db-get (. live.out db c) (xv.ekey "r" "a1") "") "#e03131")))))))
+(test xv-log-one-entry-per-element (let a (xv.t-sub (db-empty) "r" 0)
+  (let d (. live.out db (for i 0 5 o a (xv.t-put o "r" (arr 1 j (with xs.el (xs.t-el) (ver (+ i 10)))))))
+    (and (== (xv.last d "r") 5) (and (== (db-count d) 3) (bytes.eq (db-get d (xv.skey "r" 5) "") "a1"))))))
+(test xv-put-needs-subscription (let o (xv.main (db-empty) (live.input (xv.t-up) "" 0))
+  (bytes.contains (. live.out out (xv.t-put o "r" (arr 1 i (xs.t-el)))) "reject")))
+(test xv-page-renders (let r (xv.handle (new http.request "GET" "/r/abc123" "" "host: draw.example\r\nx-forwarded-proto: https\r\n" "" 5 "" ""))
+  (and (== (http.status-code (. http.response status r)) 200) (and (bytes.contains (. http.response body r) "data-flags=\"abc123\thttps://draw.example\"") (bytes.contains (. http.response body r) "id=\"xd-canvas\"")))))
+(test xv-bad-room-404 (== (http.status-code (. http.response status (xv.handle (new http.request "GET" "/r/a%2Fb" "" "" "" 5 "" "")))) 404))

@@ -1,0 +1,8 @@
+# Pure Draw behind Caddy (apps/excalidraw/deploy/install.sh writes this to /etc/caddy/Caddyfile).  Caddy gets and
+# renews the certificate itself (ports 80 and 443 open), passes WebSockets through, and keeps the Host header, which
+# the server's same-origin check on /live compares with Origin.
+DOMAIN {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	header Strict-Transport-Security "max-age=31536000"
+}
