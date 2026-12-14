@@ -89,7 +89,7 @@ static void jrange(Buf *b, FA *f, int lo, int hi) { int l1, c1, l2, c2; fa_pos(f
 /* ---- names in the text */
 static FA *rs_f; static const char *rs_base; static int rs_sc[4096], rs_scb[4096], rs_nsc, rs_top;
 static int rs_kw(FN *h) { static const char *k[] = { "def", "prove", "test", "summary", "rec", "sum", "table", "migration", "codec", "cached", "contract", "generic", "module", "fixture",
-        "let", "lets", "chain", "if", "and", "or", "for", "while", "arr", "bytes", "flat", "case", "with", "new", "make", ".", "db-fold", "zero", "cond", "arr-of", "str", 0 };
+        "let", "lets", "chain", "if", "and", "or", "for", "while", "arr", "bytes", "flat", "case", "with", "new", "make", ".", "db-fold", "zero", 0 };
     for (int i = 0; k[i]; i++) if (fmt_is(h, k[i])) return i; return -1; }
 static Occ *rs_add(int off, int len, int name, int kind) { FA *f = rs_f; if (f->no == f->co) { f->co = f->co ? 2 * f->co : 256; f->o = realloc(f->o, f->co * sizeof(Occ)); }
     Occ *o = &f->o[f->no++]; memset(o, 0, sizeof *o); o->off = off; o->len = len; o->name = name; o->kind = kind; o->bind = -1; o->top = rs_top; return o; }
@@ -131,9 +131,9 @@ static void rs_expr(FN *n) {
     case 26: /* with R e (f v)... */ rs_type(k1); rs_expr(k2); for (int i = 3; i < nk; i++) { FN *u = rs_kid(n, i); if (u->k == 1 && rs_nk(u) == 2) rs_expr(rs_kid(u, 1)); else rs_expr(u); } break;
     case 27: /* new R v... */ rs_type(k1); for (int i = 2; i < nk; i++) rs_expr(rs_kid(n, i)); break;
     case 28: /* make S V v... */ rs_type(k1); for (int i = 3; i < nk; i++) rs_expr(rs_kid(n, i)); break;
-    case 29: /* . R field e, or . field e (src/sugar.c) */ if (nk == 3) rs_expr(k2); else { rs_type(k1); rs_expr(rs_kid(n, 3)); } break;
+    case 29: /* . R field e */ rs_type(k1); rs_expr(rs_kid(n, 3)); break;
     case 31: /* zero T */ rs_type(k1); break;
-    case 17: case 18: case 19: case 32: case 33: case 34: for (int i = 1; i < nk; i++) rs_expr(rs_kid(n, i)); break;
+    case 17: case 18: case 19: for (int i = 1; i < nk; i++) rs_expr(rs_kid(n, i)); break;
     default: if (h->k == 0) rs_global(h, 0); else rs_expr(h); for (int i = 1; i < nk; i++) rs_expr(rs_kid(n, i)); }
     rs_nsc = save;
 }
@@ -348,7 +348,7 @@ static void req_completion(J *id, J *p) {
         ITEM(lab, ix[i].kind == 'r' ? 22 : ix[i].kind == 't' ? 21 : 3, ix[i].sig); }
     for (int i = 0; i < nfa && n < 300; i++) for (int k = 0; k < fa[i]->no && n < 300; k++) { Occ *q = &fa[i]->o[k]; if (q->kind != 1 || seen[q->name]) continue; const char *nm = sym_name[q->name]; if (strncmp(nm, full, fl)) continue; seen[q->name] = 1;
         char lab[1024]; if (ml && pre[0] == '.' && !strncmp(nm, f->mod, ml)) snprintf(lab, sizeof lab, "%s", nm + ml); else snprintf(lab, sizeof lab, "%s", nm); ITEM(lab, 3, (char *)0); }
-    static const char *kw[] = { "def", "rec", "sum", "test", "prove", "summary", "table", "let", "lets", "chain", "if", "and", "or", "for", "while", "arr", "bytes", "flat", "case", "with", "new", "make", "db-fold", "zero", "len", "get", "bget", "set", "bset", "cond", "arr-of", "str", 0 };
+    static const char *kw[] = { "def", "rec", "sum", "test", "prove", "summary", "table", "let", "lets", "chain", "if", "and", "or", "for", "while", "arr", "bytes", "flat", "case", "with", "new", "make", "db-fold", "zero", "len", "get", "bget", "set", "bset", 0 };
     for (int i = 0; kw[i] && n < 300; i++) if (!strncmp(kw[i], pre, strlen(pre))) ITEM(kw[i], 14, (char *)0);
 #undef ITEM
     free(seen); bput(&b, "]}", 2); lsp_reply(id, b.p); free(b.p); }
