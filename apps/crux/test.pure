@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -185,3 +185,21 @@
 (test crux-board-own-send (let d (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 7))
   (has (get-as d "/api/gyms/granite-hall/leaderboard_last_30_days" "" 7) "],[{\"points\":0,\"userId\":7,\"userName\":\"Ada\",\"userProfilePicUrl\":null}]]")))
 (test crux-board-days (== (http.status (get-as (world) "/api/gyms/granite-hall/leaderboard" "days=9" 7)) 422))
+; ---- setting climbs
+(def t-post-body () bytes (t-body "V1"))
+(def t-body ((g bytes)) bytes (bytes.cat3 "{\"gym_id\":\"1\",\"grade\":\"" g "\",\"wallId\":\"1\",\"angle\":\"\",\"image_id\":null,\"unedited_image_id\":\"photo1\",\"tags\":[1],\"name\":\"Pinch\",\"description\":\"Big pinch\",\"foot_rules\":\"any\",\"custom\":true,\"modifications_json\":\"[]\",\"predicted_holds_json\":null,\"original_image_width\":800,\"original_image_height\":600,\"original_image_crop_x1\":0,\"original_image_crop_y1\":0,\"original_image_crop_x2\":800,\"original_image_crop_y2\":600}"))
+(def t-posted () http.tx (post-as (world) "/api/post_climb" (t-post-body) 8))
+(test crux-post-climb (let r (. http.tx res (t-posted)) (and (== (http.status r) 200) (and (has r "\"id\":5") (has r "\"name\":\"Pinch\"")))))
+(test crux-post-climb-photo (has (. http.tx res (t-posted)) "\"full_image_url\":\"https://images.example/photo1/public\""))
+(test crux-post-climb-tag (has (get-as (. http.tx db (t-posted)) "/api/climbs/5" "" 8) "\"name\":\"Crimpy\""))
+(test crux-post-climb-feed (bytes.eq (. activity_feed_items activity_type (activity_feed_items.by-climb_id.nth (. http.tx db (t-posted)) 5 0)) "new_climb_posted"))
+(test crux-post-climb-grade (has (. http.tx res (post-as (world) "/api/post_climb" (t-body "V9") 8)) "Grade must be one of the gym's grades"))
+(test crux-post-climb-guest (== (http.status (. http.tx res (post-as (world) "/api/post_climb" (t-post-body) 0))) 401))
+(test crux-edit-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/climbs/5/edit" "{\"grade\":\"V2\",\"wallId\":\"1\",\"name\":\"Big pinch\",\"tags\":[],\"modifications_json\":null}" 8))
+  (and (has (get-as d "/api/climbs/5" "" 8) "\"name\":\"Big pinch\"") (not (has (get-as d "/api/climbs/5" "" 8) "\"name\":\"Crimpy\"")))))
+(test crux-edit-climb-others (== (http.status (. http.tx res (post-as (. http.tx db (t-posted)) "/api/climbs/5/edit" "{\"name\":\"x\"}" 7))) 400))
+(test crux-unset-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/mark_climb_unset/5" "" 8))
+  (and (has (get-as d "/api/climbs/5" "" 8) "\"active\":false") (has (get-as d "/api/gyms/granite-hall/activity_feed" "" 0) "{\"items\":[],\"has_more\":false}"))))
+(test crux-draft-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/climbs/5/save_as_draft" "" 8)) (== (http.status (get-as d "/api/climbs/5" "" 7)) 404)))
+(test crux-destroy-climb (let d (. http.tx db (post-as (. http.tx db (t-posted)) "/api/climbs/5/destroy" "" 8)) (== (http.status (get-as d "/api/climbs/5" "" 8)) 404)))
+(test crux-upload-url-prod (== (http.status (. http.tx res (post-as (world) "/api/generate_image_upload_url" "" 7))) 501))

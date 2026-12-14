@@ -61,4 +61,4 @@
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym_slug/leaderboard") (api-leaderboard x)
     (if (route.get q "/api/gyms/:gym_slug/leaderboard_last_30_days") (api-leaderboard x)
-      (profile-calls x)))))
+      (setting-calls x)))))

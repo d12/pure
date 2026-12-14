@@ -18,7 +18,8 @@
   (index by-climb_id-user_id climb_id user_id)
   (index by-climb_session_id climb_session_id)
   (index by-send_id send_id)
-  (index by-user_id-created_at user_id created_at))
+  (index by-user_id-created_at user_id created_at)
+  (index by-climb climb_id))
 (def climb_attempts.blank () climb_attempts (new climb_attempts 0 0 0 1 0 0 0 0 (pg.none)))
 (def load.climb_attempts ((d db) (l bytes)) pg.row
   (case climb_attempts.saved (climb_attempts.save d (new climb_attempts (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.int l 3) (pg.time l 4) (pg.time l 5) (pg.id l 6) (pg.id l 7) (pg.int l 8))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "climb_attempts: a unique index is taken"))))
