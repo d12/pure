@@ -763,7 +763,7 @@
   (same-res (. res http (profile (email.write d (new email id e1)) n)) (. res http (profile (email.write d (new email id e2)) n)) k))
 ; deleting a post someone else wrote changes no key of the database
 (prove bounded-app-delete-others-noop ((d db) uid pid (k bytes))
-  (or (== (. post author (post.get d pid)) uid) (bytes.eq (db-get (after (delete-post d uid pid)) k "?") (db-get d k "?"))))
+  (or (== (. post author (post.get d pid)) uid) (bytes-same (db-get (after (delete-post d uid pid)) k "?") (db-get d k "?"))))
 ; every table is consistent in the test world: each row decodes, each index holds exactly its rows' entries
 (test app-tables-valid (let d (after (call (world) "DELETE" "/posts/1" "" 1 7000))
   (and (and (and (user.valid d) (email.valid d)) (and (token.valid d) (post.valid d))) (and (follows.valid d) (inbox.valid d)))))

@@ -118,7 +118,7 @@
 (prove auth-ok-only-when-matched ((d db) (acct bytes) (stored bytes) now (p auth.policy) matched)
   (or matched (!= (auth-kind (auth.decide d acct stored now p matched)) 1)))
 (prove auth-touches-only-its-key ((d db) (acct bytes) (stored bytes) now (p auth.policy) matched (k bytes))
-  (or (bytes.eq k (auth.lock-key acct)) (bytes.eq (db-get (auth-db (auth.decide d acct stored now p matched)) k "?") (db-get d k "?"))))
+  (or (bytes-same k (auth.lock-key acct)) (bytes-same (db-get (auth-db (auth.decide d acct stored now p matched)) k "?") (db-get d k "?"))))
 (prove auth-max-failures-lock ((d db) (acct bytes) now (p auth.policy))
   (or (or (or (< (. auth.policy lock-ms p) 1) (> (. auth.policy lock-ms p) 4611686018427387903)) (or (< now 0) (> now 4611686018427387903))) (or (< (+ (auth.failures d acct now p) 1) (. auth.policy max-failures p)) (> (auth.locked-until (auth.failed d acct now p) acct) now))))
 (prove auth-be64-roundtrip (n) (== (auth.at64 (auth.be64 n) 0) n))
