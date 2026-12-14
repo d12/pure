@@ -1,0 +1,33 @@
+; load: lib/bytes.pure lib/sys.pure
+; ticker: prints a numbered tick every --every ms (default 1000) until stopped, and stops cleanly: ^C or SIGTERM ends
+; it with a summary and exit 0, SIGHUP starts the count again, SIGUSR1 prints the count on stderr.
+;   pure run lib/bytes.pure lib/sys.pure examples/ticker.pure tk.main [--every MS] [--max N]
+; The (signals int) input carries the signals received since the last step: with it, a signal no longer kills the
+; program but ends the step's wait (sleep) early, so the next step hears of it at once.  A second ^C before a step has
+; seen the first still kills, so a program stuck in a long step can be stopped.
+(rec tk.st (n int) (t0 int))
+(rec tk.in (args (arr bytes)) (now int) (step int) (signals int) (state tk.st))
+(rec tk.out (out bytes) (err bytes) (code int) (again int) (state tk.st) (sleep int))
+(def tk.every ((a (arr bytes))) (max 1 (sys.option-int a "--every" 1000)))
+(def tk.main ((x tk.in)) tk.out
+  (let st (. tk.in state x) (let s (. tk.in signals x) (let a (. tk.in args x)
+    (let st (if (== (. tk.in step x) 0) (new tk.st 0 (. tk.in now x)) st)
+    (let st (if (band s (sys.sig-hup)) (new tk.st 0 (. tk.in now x)) st)
+    (let info (if (band s (sys.sig-usr1)) (bytes.cat3 "ticker: " (bytes.format-int (. tk.st n st)) " ticks\n") "")
+    (if (sys.stopping s)
+      (new tk.out "" (bytes.cat3 info (bytes.cat3 "ticker: stopped after " (bytes.format-int (. tk.st n st)) " ticks") "\n") 0 0 st 0)
+      ; a tick is due when its time has come: a signal may wake the step early, so time decides, not the step count
+      (let due (+ (. tk.st t0 st) (* (. tk.st n st) (tk.every a)))
+      (let tick (>= (. tk.in now x) due)
+      (let st (if tick (new tk.st (+ (. tk.st n st) 1) (. tk.st t0 st)) st)
+      (let done (and tick (== (. tk.st n st) (sys.option-int a "--max" -1)))
+        (new tk.out (if tick (bytes.cat3 "tick " (bytes.format-int (. tk.st n st)) "\n") "") info 0 (not done) st
+          (max 0 (- (+ (. tk.st t0 st) (* (. tk.st n st) (tk.every a))) (. tk.in now x))))))))))))))))
+
+(def tk.step ((args bytes) step now sigs (st tk.st)) tk.out (tk.main (new tk.in (sys.split args 32) now step sigs st)))
+(test tk-first-tick (let o (tk.step "--every 100" 0 5000 0 (new tk.st 0 0)) (and (bytes.eq (. tk.out out o) "tick 1\n") (== (. tk.out sleep o) 100))))
+(test tk-early-wake-no-tick (let o (tk.step "--every 100" 3 5150 0 (new tk.st 2 5000)) (and (bytes.eq (. tk.out out o) "") (== (. tk.out sleep o) 50))))
+(test tk-int-stops (let o (tk.step "" 3 5150 1 (new tk.st 2 5000)) (and (== (. tk.out again o) 0) (and (== (. tk.out code o) 0) (bytes.eq (. tk.out err o) "ticker: stopped after 2 ticks\n")))))
+(test tk-hup-restarts (let o (tk.step "--every 100" 3 7000 4 (new tk.st 9 5000)) (and (bytes.eq (. tk.out out o) "tick 1\n") (== (. tk.st t0 (. tk.out state o)) 7000))))
+(test tk-usr1-reports (bytes.eq (. tk.out err (tk.step "--every 100" 3 5150 16 (new tk.st 2 5000))) "ticker: 2 ticks\n"))
+(test tk-max (== (. tk.out again (tk.step "--every 100 --max 3" 3 5200 0 (new tk.st 2 5000))) 0))

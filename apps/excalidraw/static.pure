@@ -1,0 +1,14 @@
+; load: lib/bytes.pure lib/json.pure lib/math.pure lib/random.pure lib/sort.pure lib/text.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure apps/excalidraw/scene.pure apps/excalidraw/app.pure
+; Pure Draw with no server (GitHub Pages): index.html is the app's first step rendered here, with empty flags, so the
+; page is front end only (xa.solo: no rooms, no Share) and keeps its drawing in localStorage.  Every path is relative,
+; so the files work from any folder.  `sh apps/excalidraw/build.sh --static DIR` writes it with `pure run ... xp.main`.
+(rec xp.in (args (arr bytes)))
+(rec xp.out (out bytes))
+(def xp.head () html
+  (html.cat4 (ui.css "xd.css")
+    (html.void "link" (html.attrs+ (html.attrs3 (html.attr "rel" "preload") (html.attr "href" "Virgil.woff2") (html.attr "as" "font")) (html.attrs+ (html.attr "type" "font/woff2") (html.attr "crossorigin" ""))))
+    (html.void "link" (html.attrs+ (html.attr "rel" "icon") (html.attr "href" "favicon.svg")))
+    (html.void "meta" (html.attrs+ (html.attr "name" "description") (html.attr "content" "A hand-drawn whiteboard written in Pure and running as WebAssembly: a port of Excalidraw.")))))
+(def xp.doc () html (ui.doc "Pure Draw" (xp.head) "ui.js" (ui.mount "draw.wasm" "" 0 (xa.view (xa.refresh (. xa.step m (xa.start "" 0)))))))
+(def xp.main ((x xp.in)) xp.out (new xp.out (html.bytes (xp.doc))))
+(test xp-page-is-solo (let p (html.bytes (xp.doc)) (and (bytes.contains p "data-wasm=\"draw.wasm\"") (and (not (bytes.contains p "xd-share")) (not (bytes.contains p "\"/"))))))

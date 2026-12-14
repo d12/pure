@@ -1,25 +1,27 @@
 ; load: lib/bytes.pure lib/sys.pure
 ; nc: send stdin to HOST PORT over TCP and print what comes back, like `nc -N HOST PORT` (docs/programs.md, Sockets).
 ; The sending half is closed after stdin (--keep: left open), and the answer is read until the server closes, or
-; --timeout=MS passes (what arrived is printed either way).  Exit status 1 if nothing could be exchanged.
+; --timeout=MS passes (what arrived is printed either way); --tls speaks TLS to the host (its certificate checked).  Exit status 1 if nothing could be exchanged.
 ;   printf 'GET / HTTP/1.0\r\n\r\n' | pure run lib/bytes.pure lib/sys.pure examples/nc.pure nc.main example.com 80
+;   printf 'GET /version HTTP/1.0\r\n\r\n' | pure run ... nc.main /var/run/docker.sock 0   # a path: a Unix socket
 (rec nc.in (args (arr bytes)) (stdin bytes) (step int) (dialed (arr sys.dialed)))
 (rec nc.out (out bytes) (err bytes) (code int) (again int) (dial (arr sys.dial)))
 (def nc.pos ((x nc.in) k) bytes (get (sys.positional (. nc.in args x) (arr 0 i "")) k ""))
 (def nc.req ((x nc.in)) sys.dial
   (new sys.dial (nc.pos x 0) (bytes.parse-int (nc.pos x 1)) (. nc.in stdin x) (sys.option-int (. nc.in args x) "--timeout" 0) 0
-    (not (sys.flag (. nc.in args x) "--keep"))))
+    (not (sys.flag (. nc.in args x) "--keep")) (sys.flag (. nc.in args x) "--tls")))
 (def nc.main ((x nc.in)) nc.out
   (if (== (. nc.in step x) 0)
-    (if (== (len (nc.pos x 1)) 0) (new nc.out "" "usage: nc HOST PORT [--keep] [--timeout=MS] < INPUT\n" 2 0 (arr 0 i (nc.req x)))
+    (if (== (len (nc.pos x 1)) 0) (new nc.out "" "usage: nc HOST PORT [--keep] [--tls] [--timeout=MS] < INPUT\n" 2 0 (arr 0 i (nc.req x)))
       (new nc.out "" "" 0 1 (arr 1 i (nc.req x))))
     (let r (get (. nc.in dialed x) 0 (new sys.dialed 0 "" "none"))
       (new nc.out (. sys.dialed data r) (if (. sys.dialed ok r) "" (bytes.cat3 "nc: " (. sys.dialed error r) "\n")) (not (. sys.dialed ok r)) 0 (arr 0 i (nc.req x))))))
 
 (def nc.at ((args bytes) step (r sys.dialed)) nc.out (nc.main (new nc.in (sys.split args 32) "PING\r\n" step (arr 1 i r))))
 (test nc-asks-for-one-exchange
-  (let d (get (. nc.out dial (nc.at "localhost 6379 --timeout=500" 0 (new sys.dialed 0 "" ""))) 0 (new sys.dial "" 0 "" 0 0 0))
+  (let d (get (. nc.out dial (nc.at "localhost 6379 --timeout=500" 0 (new sys.dialed 0 "" ""))) 0 (new sys.dial "" 0 "" 0 0 0 0))
     (and (and (bytes-same (. sys.dial host d) "localhost") (== (. sys.dial port d) 6379))
       (and (and (bytes-same (. sys.dial send d) "PING\r\n") (== (. sys.dial timeout d) 500)) (. sys.dial shut d)))))
+(test nc-tls (. sys.dial tls (get (. nc.out dial (nc.at "example.com 443 --tls" 0 (new sys.dialed 0 "" ""))) 0 (new sys.dial "" 0 "" 0 0 0 0))))
 (test nc-prints-the-answer (let o (nc.at "h 1" 1 (new sys.dialed 1 "+PONG\r\n" "")) (and (bytes-same (. nc.out out o) "+PONG\r\n") (== (. nc.out code o) 0))))
 (test nc-reports-a-failure (let o (nc.at "h 1" 1 (new sys.dialed 0 "" "connect")) (and (bytes-same (. nc.out err o) "nc: connect\n") (== (. nc.out code o) 1))))

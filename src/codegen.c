@@ -196,6 +196,7 @@ static i64 fold(int p, i64 a, i64 b) {
     case P_MIN: return a < b ? a : b; case P_MAX: return a > b ? a : b;
     case P_EQ: return a == b; case P_NE: return a != b; case P_LT: return a < b; case P_LE: return a <= b; case P_GT: return a > b; case P_GE: return a >= b;
     case P_NEG: return (i64)(0 - x); case P_NOT: return a == 0;
+    case P_CLZ: return x ? __builtin_clzll(x) : 64; case P_CTZ: return x ? __builtin_ctzll(x) : 64; case P_POPC: return __builtin_popcountll(x);
     }
     die("fold"); return 0;
 }
@@ -677,14 +678,34 @@ static void inl_replaced(Def *d, Def *old) {
  * results that are ints by construction (arithmetic, comparisons, len, bget, literals), the accumulator or index
  * themselves, or an inner loop of the same kind whose start is one too. */
 static int rc_allocs(Node *e) { if (e->k == K_ARR || e->k == K_BYTES || e->k == K_NEW || e->k == K_CALL) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && rc_allocs(e->kid[i])) return 1; return 0; }
+/* An owning loop's step may end in in-place writes to its accumulator (set/bset in place, src/ast.c own_loop): the block
+ * was made before the loop, and the writes store ints or bytes, so nothing the step made is kept either.  The
+ * accumulators of the loop being decided and of inner loops started from them, with whether `set` stores ints into
+ * them: a fresh (arr N j BODY) whose BODY is an int by construction (the element type is int), or an inner start from
+ * such an accumulator.  `bset` needs only that its base is one of them. */
+static int rc_acc[24], rc_int[24], rc_nacc;
+static int rc_scalar(Node *e, int *ls, int nl);
+static int rc_ielem(Node *init) {
+    if (init->k == K_ARR) { int l1[24] = { init->a }; return rc_scalar(init->kid[1], l1, 1); } /* ls grows in place up to 24 */
+    if (init->k == K_LOC) for (int i = 0; i < rc_nacc; i++) if (rc_acc[i] == init->a) return rc_int[i];
+    return 0; }
+static int rc_inpl(Node *e) {
+    static int si, bi; if (!si) { si = intern("set in place", 12); bi = intern("bset in place", 13); }
+    if (e->k != K_CALL || e->n != 3 || (e->a != si && e->a != bi)) return 0;
+    Node *x = e; while (x->k == K_CALL && x->n == 3 && x->a == e->a) x = x->kid[0];
+    if (x->k != K_LOC) return 0;
+    for (int i = 0; i < rc_nacc; i++) if (rc_acc[i] == x->a) return e->a == bi || rc_int[i];
+    return 0; }
 static int rc_scalar(Node *e, int *ls, int nl) {
     switch (e->k) {
+    case K_CALL: return rc_inpl(e);
     case K_INT: case K_PRIM: case K_LEN: case K_BGET: case K_AND: case K_OR: return 1;
     case K_LOC: for (int i = 0; i < nl; i++) if (ls[i] == e->a) return 1; return 0;
     case K_FIELD: return e->op == 1; /* a sum's tag */
     case K_IF: return rc_scalar(e->kid[1], ls, nl) && rc_scalar(e->kid[2], ls, nl);
     case K_LET: if (nl < 24 && rc_scalar(e->kid[0], ls, nl)) { ls[nl] = e->a; return rc_scalar(e->kid[1], ls, nl + 1); } return rc_scalar(e->kid[1], ls, nl);
-    case K_FOR: if (nl + 2 > 24 || !rc_scalar(e->kid[2], ls, nl)) return 0; ls[nl] = (int)e->v; ls[nl + 1] = e->a; return rc_scalar(e->kid[4], ls, nl + 2);
+    case K_FOR: if (nl + 2 > 24 || rc_nacc >= 24 || !rc_scalar(e->kid[2], ls, nl)) return 0; ls[nl] = (int)e->v; ls[nl + 1] = e->a;
+        { int ie = rc_ielem(e->kid[2]); if (rc_nacc >= 24) return 0; rc_acc[rc_nacc] = (int)e->v; rc_int[rc_nacc++] = ie; } return rc_scalar(e->kid[4], ls, nl + 2);
     default: return 0;
     }
 }
@@ -812,9 +833,15 @@ static Op gen(Node *e, int dst) {
     case K_PRIM: {
         int p = e->op;
         if (p == P_MUL) for (int k = nsr - 1; k >= 0; k--) if (sr[k].mul == e) return VS(sr[k].t);
-        if (p == P_NEG || p == P_NOT) {
+        if (p == P_NEG || p == P_NOT || p >= P_CLZ) {
             Op a = gen(e->kid[0], REGD(RA())); int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
             if (a.k == O_IMM) mov_ri(d, fold(p, a.v, 0));
+            else if (p >= P_CLZ) { /* x86: lzcnt/tzcnt/popcnt (64 for 0, as ARM64 clz); ARM64: clz, rbit+clz, cnt+addv through v31 */
+                if (ARCH == X64) { load(d, a); e8(0xF3); x_rex(d, d); e8(0x0F); e8(p == P_CLZ ? 0xBD : p == P_CTZ ? 0xBC : 0xB8); e8(0xC0 | (d & 7) << 3 | (d & 7)); }
+                else { int ra = opreg(a, AA);
+                    if (p == P_CLZ) ei(0xDAC01000 | ra << 5 | d);
+                    else if (p == P_CTZ) { ei(0xDAC00000 | ra << 5 | d); ei(0xDAC01000 | d << 5 | d); }
+                    else { ei(0x9E67001F | ra << 5); ei(0x0E205BFF); ei(0x0E31BBFF); ei(0x0E013FE0 | d); } } }
             else if (p == P_NEG) { if (ARCH == X64) { load(d, a); x_neg(d); } else { int ra = opreg(a, AA); ei(0xCB0003E0 | ra << 16 | d); } }
             else setcc_to(emit_cmp(C_EQ, a, IMM(0)), d);
             return done(D, d);
@@ -874,7 +901,7 @@ static Op gen(Node *e, int dst) {
         Op hop; if (simple(e->kid[1])) hop = opnd_of(e->kid[1]); else { int h = alloc_tmp(); gen_to(e->kid[1], h); hop = VS(h); }
         gen_to(e->kid[2], acc);
         int mark = -1; /* reclaim: the arena's bump pointer before the first iteration, or 0 when the runtime does not allow it */
-        if (!traced && rc_allocs(e->kid[4]) | (e->kid[3] && rc_allocs(e->kid[3]))) { int ls[24] = { acc, iv }; if (rc_scalar(e->kid[4], ls, 2)) {
+        if (!traced && rc_allocs(e->kid[4]) | (e->kid[3] && rc_allocs(e->kid[3]))) { int ls[24] = { acc, iv }; rc_nacc = 0; int ie = rc_ielem(e->kid[2]); rc_nacc = 0; rc_acc[0] = acc; rc_int[0] = ie; rc_nacc = 1; if (rc_scalar(e->kid[4], ls, 2)) {
             mark = alloc_tmp(); int A = RA(), B = RB(); ld_abs(A, ARENA + 16); ld_abs(B, ARENA); arith(P_MUL, A, RG(A), RG(B)); store_r(mark, A); } }
         int sr0 = nsr, sf0 = nsafe, ng = 0, gt[8]; Op gk[8];
         if (safe_bound(e->kid[0], e->kid[1]) && nsafe < 64) { safe[nsafe].s = e->kid[1]->kid[0]->a; safe[nsafe].i = iv; nsafe++; }

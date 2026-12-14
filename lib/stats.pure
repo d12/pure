@@ -1,0 +1,69 @@
+; load: lib/bytes.pure lib/sort.pure
+; Pure standard library: descriptive statistics over arrays of floats (stats.of-ints converts ints).
+;   pure test lib/bytes.pure lib/sort.pure lib/stats.pure my.pure
+; Sums are compensated (Neumaier), the variance is the corrected two-pass one, so results agree with Python's
+; statistics module to a few units in the last place.  Quantiles interpolate linearly between order statistics, as
+; numpy's default ("linear", the same as Excel's PERCENTILE.INC), bit for bit.  An empty array, or one element for the
+; sample variance, gives NaN (Python raises).
+(rec stats.ks (s float) (c float)) ; running sum and its compensation
+(def stats.add ((k stats.ks) (x float)) stats.ks
+  (let s (. stats.ks s k) (let t (f+ s x) (new stats.ks t (f+ (. stats.ks c k) (if (f<= (fabs x) (fabs s)) (f+ (f- s t) x) (f+ (f- x t) s)))))))
+(def stats.nan () float (f/ 0.0 0.0))
+(def stats.of-ints ((a (arr int))) (arr float) (arr (len a) i (int->f (get a i 0))))
+(def stats.sum ((xs (arr float))) float
+  (let k (for i 0 (len xs) k (new stats.ks 0.0 0.0) (stats.add k (get xs i 0.0))) (f+ (. stats.ks s k) (. stats.ks c k))))
+(def stats.mean ((xs (arr float))) float (if (== (len xs) 0) (stats.nan) (f/ (stats.sum xs) (int->f (len xs)))))
+(def stats.dev ((xs (arr float)) ddof) float ; sum of squared deviations, corrected, over (n - ddof)
+  (let n (len xs) (if (<= n ddof) (stats.nan) (let m (stats.mean xs)
+    (let d (for i 0 n k (new stats.ks 0.0 0.0) (let e (f- (get xs i 0.0) m) (stats.add k (f* e e))))
+      (let e (for i 0 n k (new stats.ks 0.0 0.0) (stats.add k (f- (get xs i 0.0) m)))
+        (let es (f+ (. stats.ks s e) (. stats.ks c e))
+          (f/ (f- (f+ (. stats.ks s d) (. stats.ks c d)) (f/ (f* es es) (int->f n))) (int->f (- n ddof))))))))))
+(def stats.variance ((xs (arr float))) float (stats.dev xs 1))   ; sample variance (n - 1), as statistics.variance
+(def stats.pvariance ((xs (arr float))) float (stats.dev xs 0))  ; population variance (n), as statistics.pvariance
+(def stats.stdev ((xs (arr float))) float (fsqrt (stats.variance xs)))
+(def stats.pstdev ((xs (arr float))) float (fsqrt (stats.pvariance xs)))
+(def stats.min ((xs (arr float))) float (if (== (len xs) 0) (stats.nan) (for i 1 (len xs) m (get xs 0 0.0) (fmin m (get xs i 0.0)))))
+(def stats.max ((xs (arr float))) float (if (== (len xs) 0) (stats.nan) (for i 1 (len xs) m (get xs 0 0.0) (fmax m (get xs i 0.0)))))
+
+; Order statistics.  The sorted copy is the caller's to keep when asking several quantiles: (stats.quantile-of s q).
+(def stats.lerp ((a float) (b float) (t float)) float ; numpy's _lerp: exact at both ends
+  (let d (f- b a) (if (f<= 0.5 t) (f- b (f* d (f- 1.0 t))) (f+ a (f* d t)))))
+(def stats.quantile-of ((s (arr float)) (q float)) float ; s sorted, q in [0, 1]
+  (let n (len s) (if (== n 0) (stats.nan) (let v (f* (int->f (- n 1)) (fmin 1.0 (fmax 0.0 q))) (let lo (f->int (ffloor v))
+    (if (>= lo (- n 1)) (get s (- n 1) 0.0) (stats.lerp (get s lo 0.0) (get s (+ lo 1) 0.0) (f- v (int->f lo)))))))))
+(def stats.quantile ((xs (arr float)) (q float)) float (stats.quantile-of (sort.floats xs) q))
+(def stats.percentile ((xs (arr float)) (p float)) float (stats.quantile xs (f/ p 100.0)))
+(def stats.median ((xs (arr float))) float ; the middle element, or the mean of the middle two
+  (let s (sort.floats xs) (let n (len s) (if (== n 0) (stats.nan)
+    (if (band n 1) (get s (shr n 1) 0.0) (f/ (f+ (get s (- (shr n 1) 1) 0.0) (get s (shr n 1) 0.0)) 2.0))))))
+
+; Two variables: covariance (sample), Pearson's correlation, and the least-squares line y = slope x + intercept.
+(def stats.cross ((xs (arr float)) (ys (arr float))) float ; sum of (x - mx)(y - my) over the shorter length
+  (let n (min (len xs) (len ys)) (let mx (stats.mean (arr n i (get xs i 0.0))) (let my (stats.mean (arr n i (get ys i 0.0)))
+    (let k (for i 0 n k (new stats.ks 0.0 0.0) (stats.add k (f* (f- (get xs i 0.0) mx) (f- (get ys i 0.0) my)))) (f+ (. stats.ks s k) (. stats.ks c k)))))))
+(def stats.covariance ((xs (arr float)) (ys (arr float))) float
+  (let n (min (len xs) (len ys)) (if (< n 2) (stats.nan) (f/ (stats.cross xs ys) (int->f (- n 1))))))
+(def stats.correlation ((xs (arr float)) (ys (arr float))) float
+  (f/ (stats.cross xs ys) (fsqrt (f* (stats.cross xs xs) (stats.cross ys ys)))))
+(rec stats.line (slope float) (intercept float))
+(def stats.fit ((xs (arr float)) (ys (arr float))) stats.line
+  (let n (min (len xs) (len ys)) (let b (f/ (stats.cross xs ys) (stats.cross xs xs))
+    (new stats.line b (f- (stats.mean (arr n i (get ys i 0.0))) (f* b (stats.mean (arr n i (get xs i 0.0)))))))))
+
+; Histograms: counts of xs in bins equal-width bins over [lo, hi] (the last bin includes hi; values outside are left out).
+(def stats.histogram ((xs (arr float)) (lo float) (hi float) bins) (arr int)
+  (let w (f- hi lo) (for i 0 (len xs) h (arr (max 0 bins) j 0)
+    (let x (get xs i 0.0) (if (or (or (f< x lo) (f< hi x)) (or (<= bins 0) (not (f< 0.0 w)))) h
+      (let b (min (- bins 1) (f->int (ffloor (f* (f/ (f- x lo) w) (int->f bins))))) (set h b (+ (get h b 0) 1))))))))
+
+(def stats.t-xs () (arr float) (arr 6 i (if (== i 0) 2.0 (if (== i 1) 4.0 (if (== i 2) 4.0 (if (== i 3) 5.0 (if (== i 4) 7.0 9.0)))))))
+(test stats-moments (let xs (stats.t-xs) (and (and (f== (stats.mean xs) 5.166666666666667) (f== (stats.pvariance xs) 5.138888888888889))
+  (and (f== (stats.variance xs) 6.166666666666667) (f== (stats.median xs) 4.5)))))
+(test stats-quantiles (let xs (stats.t-xs) (and (and (f== (stats.quantile xs 0.0) 2.0) (f== (stats.quantile xs 1.0) 9.0))
+  (and (f== (stats.percentile xs 25.0) 4.0) (f== (stats.percentile xs 90.0) 8.0)))))
+(test stats-empty (and (fnan (stats.mean (arr 0 i 0.0))) (and (fnan (stats.variance (arr 1 i 3.0))) (fnan (stats.median (arr 0 i 0.0))))))
+(test stats-sum-compensated (f== (stats.sum (arr 3 i (if (== i 0) 1e100 (if (== i 1) 1.0 -1e100)))) 1.0))
+(test stats-line (let l (stats.fit (arr 4 i (int->f i)) (arr 4 i (f+ 1.0 (f* 2.0 (int->f i))))) (and (f== (. stats.line slope l) 2.0) (f== (. stats.line intercept l) 1.0))))
+(test stats-correlation (and (f== (stats.correlation (stats.t-xs) (stats.t-xs)) 1.0) (f== (stats.correlation (arr 3 i (int->f i)) (arr 3 i (int->f (neg i)))) -1.0)))
+(test stats-histogram (let h (stats.histogram (stats.t-xs) 0.0 10.0 5) (and (== (get h 1 0) 1) (and (== (get h 2 0) 3) (and (== (get h 3 0) 1) (== (get h 4 0) 1))))))

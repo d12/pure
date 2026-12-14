@@ -95,7 +95,7 @@ static void set_fix_dir(const char *path) { static char b[4096]; const char *s =
 /* What pure serve --reload (src/reload.c) needs to tell what a saved file changed: the file that defined each
  * definition, and the text of each top-level form that expands (table, codec, migration, cached) with the
  * definitions it expanded to, since those forms register state outside the store and load only once. */
-static int ld_fi = -1, ld_depth; static u16 *def_file; /* file index + 1; 0: not from a file */
+static int ld_fi = -1, ld_depth; /* def_file (types.c): file index + 1; 0: not from a file */
 static int trap_where(u64 pc, char *b, int n) { /* in a signal handler: no allocation */
     for (int s = 0; s < nsym; s++) { Def *d = defs[s]; if (!d) continue;
         for (int t = 0; t < 2; t++) if (d->code[t] && pc >= (u64)d->code[t] && pc < (u64)d->code[t] + d->codelen[t]) {

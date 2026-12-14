@@ -27,6 +27,7 @@ static int cl_ep = -1; static int cl_ca_loaded; /* cl_ca (--ca) is declared in s
 static void cl_ca_load(void) {
     if (cl_ca_loaded) return; cl_ca_loaded = 1;
     const char *p = cl_ca[0] ? cl_ca : getenv("SSL_CERT_FILE") ? getenv("SSL_CERT_FILE") : "/etc/ssl/certs/ca-certificates.crt";
+    if (!cl_ca[0] && !getenv("SSL_CERT_FILE") && access(p, R_OK) && !access("/etc/ssl/cert.pem", R_OK)) p = "/etc/ssl/cert.pem"; /* not Debian/Ubuntu: macOS's bundle */
     if (!tls_load_ca(p)) die("no CA certificates in %s (--ca FILE)", p);
 }
 /* "https://host[:port][/path]", "http://host[:port][/path]" or "host:port"; path (if any) into path */
@@ -220,7 +221,7 @@ static int sync_call(Endp *e, const char *method, Buf *req, int tmo_ms, Resp *r,
         if (t) { if (t->st == 3 && !queued) { tls_send(t, req->p, req->n); queued = 1; }
             for (size_t o = 0; o < t->out.n;) { ssize_t w = send(fd, t->out.p + o, t->out.n - o, MSG_NOSIGNAL); if (w <= 0) { tr = queued ? 3 : 1; break; } o += w; if (queued) sent = 1; }
             t->out.n = 0; if (tr) break; }
-        ssize_t n = recv(fd, b, sizeof b, 0);
+        os_quickack(fd); ssize_t n = recv(fd, b, sizeof b, 0);
         if (n < 0) { tr = errno == EAGAIN ? (sent ? 2 : 1) : (sent ? 3 : 1); break; }
         if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; if (getenv("PURE_TLS_DEBUG")) fprintf(stderr, "tls %s: %s\n", e->host, t->err); break; } if (t->app.n) { bput(raw, t->app.p, t->app.n); t->app.n = 0; } }
         else bput(raw, b, n);
@@ -319,6 +320,7 @@ static int out_flush(Out *o) { /* -1 on a write error */
     const char *p; size_t n, *off; size_t z = 0; if (o->t) { p = o->t->out.p; n = o->t->out.n; off = &z; } else { if (o->st != 2) return 0; p = o->req.p; n = o->req.n; off = &o->roff; }
     while (*off < n) { ssize_t w = send(o->fd, p + *off, n - *off, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) break; return -1; } *off += w; if (o->t ? o->queued : 1) o->sent = 1; }
     if (o->t) { memmove(o->t->out.p, o->t->out.p + z, n - z); o->t->out.n = n - z; }
+    if (z || o->roff) os_quickack(o->fd); /* the answer's first segment is ACKed at once (os_quickack) */
     return 0;
 }
 static void out_start(Out *o, void *f, Buf *req, const char *method, int tmo_ms) {
@@ -349,7 +351,7 @@ static void out_event(Out *o, u32 ev) {
     if (o->st == 1 && o->t->st == 3) { tls_send(o->t, o->req.p, o->req.n); o->queued = 1; o->st = 2; }
     if (out_flush(o)) { out_finish(o, o->sent ? 3 : 1, 0); return; }
     if (ev & (EV_IN | EV_HUP)) {
-        u8 b[65536]; int eof = 0;
+        u8 b[65536]; int eof = 0; os_quickack(o->fd);
         for (;;) { ssize_t n = recv(o->fd, b, sizeof b, 0); if (n == 0) { eof = 1; break; } if (n < 0) { if (errno == EAGAIN) break; eof = 2; break; }
             if (o->t) { if (tls_feed(o->t, b, n)) { if (getenv("PURE_TLS_DEBUG")) fprintf(stderr, "tls %s: %s\n", o->e->host, o->t->err); out_finish(o, o->sent ? 3 : 1, 0); return; }
                 if (o->t->app.n) { bput(&o->in, o->t->app.p, o->t->app.n); o->t->app.n = 0; } if (o->t->st == 4) { eof = 1; break; } }

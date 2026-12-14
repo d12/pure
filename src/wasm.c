@@ -44,9 +44,9 @@ static void waddr(int l) { wget(l); wo(W_WRAP); } /* a block's address as the i3
 /* helper functions: fixed indices before the definitions; each takes and returns i64s */
 /* The float primitives from f+ to bits->f (DB_FADD..DB_BITSF, in that order) are helpers WH_F0.. : a float is its
  * IEEE bits in the i64, reinterpreted at each operation, as natively (src/db.c). */
-enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_GET, WH_BGET, WH_NEWA, WH_NEWB, WH_REC, WH_F0,
+enum { WH_ALLOC, WH_RESET, WH_SAME, WH_ACOPY, WH_BCOPY, WH_SETI, WH_BSETI, WH_SET, WH_BSET, WH_FNIL, WH_FLINK, WH_FJOIN, WH_ORDI, WH_ORDB, WH_GET, WH_BGET, WH_NEWA, WH_NEWB, WH_REC, WH_RUNA, WH_RUNB, WH_F0,
        WH_N = WH_F0 + DB_BITSF - DB_FADD + 1 };
-static const int wh_np0[WH_F0] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1, 3, 3, 1, 1, 1 };
+static const int wh_np0[WH_F0] = { 1, 0, 2, 1, 1, 3, 3, 3, 3, 0, 2, 1, 1, 1, 3, 3, 1, 1, 1, 6, 6 };
 static int wh_np(int h) { int p = DB_FADD + h - WH_F0; return h < WH_F0 ? wh_np0[h] : p <= DB_FMAX || (p >= DB_FLT && p <= DB_FEQ) ? 2 : 1; }
 static int wh_of_native(int p) {
     switch (p) { case DB_SAME: return WH_SAME; case DB_ACOPY: return WH_ACOPY; case DB_BCOPY: return WH_BCOPY; case DB_SETI: return WH_SETI; case DB_BSETI: return WH_BSETI;
@@ -130,6 +130,26 @@ static void wh_body(int h) {
           else { wget(a); wget(b); wo(W_ADD); wo(W_WRAP); wget(c); wmem(W_ST8, 0, 8); }
         wo(W_END); wget(a); break;
     case WH_SET: case WH_BSET: wget(a); wi(W_CALL, h == WH_SET ? WH_ACOPY : WH_BCOPY); wget(b); wget(c); wi(W_CALL, h == WH_SET ? WH_SETI : WH_BSETI); break;
+    case WH_RUNA: case WH_RUNB: { /* elements [lo, hi) of p (params 0-2) are s's from `from` on (3, 4), or d (5) past s's
+         * ends: one memory.copy when the whole run is inside s (w_fill's run, shared so each comprehension calls it) */
+        int sh = h == WH_RUNA ? 3 : 0, P = 0, lo = 1, hi = 2, S = 3, from = 4, d = 5, i = wtmp(), k = wtmp();
+        wget(from); wc(0); wo(W_GES); wget(from); waddr(S); wmem(W_LD, 3, 0); wget(hi); wget(lo); wo(W_SUB); wo(W_SUB); wo(W_LES); wo(0x71);
+        wo(W_IF); wo(WT_NONE);
+          wget(P); wget(lo); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); wc32(8); wo(W_I32ADD);
+          wget(S); wget(from); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); wc32(8); wo(W_I32ADD);
+          wget(hi); wget(lo); wo(W_SUB); if (sh) { wc(sh); wo(W_SHL); } wo(W_WRAP); wfc(10);
+        wo(W_ELSE);
+          wget(lo); wset(i);
+          wo(W_BLOCK); wo(WT_NONE); wo(W_LOOP); wo(WT_NONE);
+            wget(i); wget(hi); wo(W_GES); wi(W_BRIF, 1);
+            wget(P); wget(i); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP);
+            wget(from); wget(i); wo(W_ADD); wget(lo); wo(W_SUB); wtee(k); waddr(S); wmem(W_LD, 3, 0); wo(W_LTU); wo(W_IF); wo(WT_I64);
+              wget(S); wget(k); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); if (sh) wmem(W_LD, 3, 8); else wmem(W_LD8U, 0, 8);
+            wo(W_ELSE); wget(d); wo(W_END);
+            if (sh) wmem(W_ST, 3, 8); else wmem(W_ST8, 0, 8);
+            wget(i); wc(1); wo(W_ADD); wset(i); wi(W_BR, 0);
+          wo(W_END); wo(W_END);
+        wo(W_END); wc(0); break; }
     case WH_FNIL: wc(0); break;
     case WH_FLINK: { /* [l][piece][running length] */
         int p = wtmp(); wc(24); w_alloc_call(); wset(p);
@@ -221,6 +241,7 @@ static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, 
 static int w_need_fm;
 static void w_load_fm(int f) { /* lib/fm.pure, lib/zl.pure or lib/grp.pure beside the binary's build/ directory, or under $PURE_LIB */
     const char *nm = f == 2 ? "grp.pure" : f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
+    const char *mk = f == 2 ? "grp.ids" : f ? "zl.crc32" : "fm.fmt"; if (defs[intern(mk, strlen(mk))]) return; /* the program loaded it itself (lib/float.pure needs lib/fm.pure) */
     if (lib) snprintf(path, sizeof path, "%s/%s", lib, nm);
     else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/%s (set PURE_LIB)", nm); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
         snprintf(path, sizeof path, "%s/../lib/%s", exe, nm); }
@@ -237,6 +258,14 @@ static i64 w_str(Node *e) { /* a literal's block in the data segment: [len][byte
     i64 at = w_data.n; bput(&w_data, &e->v, 8); if (e->v) bput(&w_data, e->str, e->v); while (w_data.n & 7) wbyte(&w_data, 0); return w_database + at;
 }
 static void w_expr(Node *e);
+/* Variants no reachable code makes: a sum value is only ever made by (make S V), or is a zero (variant 0), so a case
+ * arm testing for a variant this module never makes cannot run, and neither can what only it calls.  w_live and
+ * w_made come from w_walk, a fixpoint over the module's bodies that skips such arms (docs/frontend-wasm.md, Size). */
+static u64 *w_made; static u8 *w_live; static int w_grew;
+static int w_dead_test(Node *c) {
+    return w_made && c->k == K_PRIM && c->op == P_EQ && c->n == 2 && c->kid[0]->k == K_FIELD && c->kid[0]->op == 1
+        && c->kid[1]->k == K_INT && c->kid[1]->op == 1 && c->kid[1]->v > 0 && c->kid[1]->v < 64 && !(w_made[c->kid[1]->a] >> c->kid[1]->v & 1);
+}
 static void w_cond(Node *e) { /* an i32 that is nonzero when e is */
     static const u8 C[] = { W_EQ, W_NE, W_LTS, W_LES, W_GTS, W_GES };
     if (e->k == K_PRIM && (e->op == P_EQ || e->op == P_NE) && e->kid[1]->k == K_INT && e->kid[1]->v == 0 && !e->kid[1]->op) { /* against 0: eqz */
@@ -274,6 +303,12 @@ static void w_fill(Node *b, int iv, int p, int lo, int hi, int byte, int depth) 
         else if (x->k == K_PRIM && x->op == P_SUB && w_is(x->kid[0], iv) && !w_uses(x->kid[1], iv)) { off = x->kid[1]; neg = 1; run = 1; }
     }
     int sh = byte ? 0 : 3;
+    if (run && !w_uses(b->kid[2], iv)) { /* the run by the shared helper: the default is computed once, which only a
+         * run that leaves s would have done per element (it is pure and terminates, so the result is the same) */
+        wget(p); wget(lo); wget(hi); w_expr(b->kid[0]);
+        if (off) { if (neg) wc(0); w_expr(off); if (neg) wo(W_SUB); } else wc(0); wget(lo); wo(W_ADD);
+        w_expr(b->kid[2]); wi(W_CALL, byte ? WH_RUNB : WH_RUNA); wo(W_DROP); return;
+    }
     if (run) { /* from = lo + c: the run [from, from + hi - lo) is inside s (hi >= lo always: m is clamped) */
         int s = wtmp(), from = wtmp();
         w_expr(b->kid[0]); wset(s);
@@ -300,7 +335,8 @@ static void w_expr(Node *e) {
     case K_LOC: wget(e->a); return;
     case K_STR: wc(w_str(e)); return;
     case K_LET: w_expr(e->kid[0]); wset(e->a); w_expr(e->kid[1]); return;
-    case K_IF: w_cond(e->kid[0]); wo(W_IF); wo(WT_I64); w_expr(e->kid[1]); wo(W_ELSE); w_expr(e->kid[2]); wo(W_END); return;
+    case K_IF: if (w_dead_test(e->kid[0])) { w_expr(e->kid[2]); return; }
+        w_cond(e->kid[0]); wo(W_IF); wo(WT_I64); w_expr(e->kid[1]); wo(W_ELSE); w_expr(e->kid[2]); wo(W_END); return;
     case K_AND: case K_OR: /* 1 or 0, the right side only when it decides */
         w_cond(e->kid[0]); wo(W_IF); wo(WT_I64);
         if (e->k == K_AND) { w_cond(e->kid[1]); wo(W_EXTU); wo(W_ELSE); wc(0); } else { wc(1); wo(W_ELSE); w_cond(e->kid[1]); wo(W_EXTU); }
@@ -308,6 +344,7 @@ static void w_expr(Node *e) {
     case K_PRIM: {
         int p = e->op;
         if (p == P_NEG) { wc(0); w_expr(e->kid[0]); wo(W_SUB); return; }
+        if (p >= P_CLZ) { w_expr(e->kid[0]); wo(p == P_CLZ ? 0x79 : p == P_CTZ ? 0x7A : 0x7B); return; } /* i64.clz/ctz/popcnt: 64 for 0 too */
         if (p == P_NOT || (p >= P_EQ && p <= P_GE)) { w_cond(e); wo(W_EXTU); return; }
         if (p == P_DIV || p == P_MOD || p == P_MIN || p == P_MAX) {
             int x = wtmp(), y = wtmp(); w_expr(e->kid[0]); wset(x); w_expr(e->kid[1]); wset(y);
@@ -462,8 +499,25 @@ static void w_step_check(Def *e) {
 /* ---- the module */
 static void wsec(Buf *m, int id, Buf *s) { wbyte(m, id); wuleb(m, s->n); bput(m, s->p, s->n); free(s->p); memset(s, 0, sizeof *s); }
 static void wname(Buf *b, const char *s) { wuleb(b, strlen(s)); bput(b, s, strlen(s)); }
+static void w_walk(Node *e) {
+    if (!e) return;
+    if (e->k == K_IF && w_dead_test(e->kid[0])) { w_walk(e->kid[2]); return; }
+    if (e->k == K_NEW && e->op == 1 && e->kid[0]->k == K_INT) { int v = (int)e->kid[0]->v; if (v >= 0 && v < 64 && !(w_made[e->a] >> v & 1)) { w_made[e->a] |= 1ULL << v; w_grew = 1; } }
+    if (e->k == K_CALL && !w_live[e->a]) { int s = e->a; w_live[s] = 1; Def *d = defs[s];
+        if (d && d->native && w_fm_name(d->native - 1)) { s = w_fm_sym(d->native - 1); w_live[s] = 1; d = defs[s]; }
+        if (d && !d->native && !d->fix && (d->kind == D_FN || d->kind == D_TEST)) w_walk(d->body); }
+    for (int i = 0; i < e->n; i++) w_walk(e->kid[i]);
+}
+static void w_reach(int *roots, int nroots, Def *step) { /* w_live and w_made, to a fixpoint (w_made only grows) */
+    if (!w_made) { w_made = xcalloc(MAXSYM, sizeof(u64)); w_live = xcalloc(MAXSYM, 1); }
+    memset(w_made, 0, MAXSYM * sizeof(u64));
+    do { w_grew = 0; memset(w_live, 0, MAXSYM);
+        for (int i = 0; i <= nroots; i++) { int r = i < nroots ? roots[i] : step ? step->sym : -1; if (r < 0 || w_live[r]) continue;
+            w_live[r] = 1; Def *d = defs[r]; if (d && !d->native && !d->fix && (d->kind == D_FN || d->kind == D_TEST)) w_walk(d->body); }
+    } while (w_grew);
+}
 static int w_closure(int s, int *order, int n, u8 *seen) {
-    if (seen[s]) return n; seen[s] = 1; Def *d = defs[s];
+    if (seen[s] || (w_made && !w_live[s])) return n; seen[s] = 1; Def *d = defs[s];
     if (d && d->native && w_fm_name(d->native - 1)) { int f = w_fm_sym(d->native - 1); if (!defs[f]) { w_need_fm |= 1 << w_fm_file(d->native - 1); return n; } return w_closure(f, order, n, seen); }
     if (!d || d->kind == D_REC || d->native || d->fix) return n;
     if (d->kind != D_FN && d->kind != D_TEST) die("%s: not a function", sym_name[s]);
@@ -477,7 +531,7 @@ static int w_names; /* --names (and --watch): a name section, so a trap's stack 
 static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
     for (int pass = 0; pass < 3; pass++) { /* again after loading lib/fm.pure or lib/zl.pure, when a pass reached a primitive defined there */
-        n = 0; memset(seen, 0, MAXSYM); w_need_fm = 0;
+        n = 0; memset(seen, 0, MAXSYM); w_need_fm = 0; w_reach(roots, nroots, step);
         for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
         if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
         if (!w_need_fm) break; for (int f = 0; f < 3; f++) if (w_need_fm >> f & 1) w_load_fm(f);

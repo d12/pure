@@ -46,7 +46,11 @@
   (socket (tag bytes) (url bytes))
   (say (tag bytes) (text bytes)) ; send text on socket TAG; dropped unless it is open (the app knows: it saw "open")
   (hangup (tag bytes)) ; close socket TAG for good: no reconnect, no "closed" event
-  (scroll (selector bytes) (top int))) ; scroll the element to top (CSS px); one with data-scroll then sends where it is
+  (scroll (selector bytes) (top int)) ; scroll the element to top (CSS px); one with data-scroll then sends where it is
+  (download (name bytes) (type bytes) (data bytes)) ; offer data as a file download named name, of media type type
+  (png (name bytes) (svg bytes) (scale int) (bg bytes)) ; draw the SVG document svg at scale percent over bg ("" none) and download it as a PNG
+  (copy (text bytes)) ; put text on the clipboard
+  (read (tag bytes) (file bytes))) ; the text of a file the page holds (ui.file id) as event TAG (arg 200, or 0 if it cannot be read)
 (def ui.event ((in bytes)) ui.ev
   (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
     (let b (bytes.index-of-byte rest 9)
@@ -62,6 +66,18 @@
   (if (not (ui.is e tag)) (make ui.sock none)
     (let a (. ui.ev arg e) (if (bytes.eq a "open") (make ui.sock open) (if (bytes.eq a "message") (make ui.sock message (. ui.ev value e))
       (if (bytes.eq a "closed") (make ui.sock closed (bytes.parse-int (. ui.ev value e))) (make ui.sock none)))))))
+; ---- pointer input on a drawing surface (data-pointer, ui.pointer): what = "down" "move" "up" "dbl" "wheel" "leave"
+; "size" (or "" for another event); x y in CSS px from the surface's corner (for "size": width and height); b the button
+; (down, up) or buttons held (move); mods 1 shift, 2 alt, 4 ctrl or meta; dx dy a wheel's deltas in px
+(rec ui.ptr (what bytes) (x int) (y int) (b int) (mods int) (dx int) (dy int))
+(def ui.ptr-of ((kind bytes) (e ui.ev)) ui.ptr
+  (if (not (ui.is e kind)) (zero ui.ptr)
+    (let v (. ui.ev value e) (let w (. ui.ev arg e)
+      (new ui.ptr w (bytes.parse-int (bytes.split-nth v 32 0)) (bytes.parse-int (bytes.split-nth v 32 1))
+        (if (bytes.eq w "wheel") 0 (bytes.parse-int (bytes.split-nth v 32 2)))
+        (bytes.parse-int (bytes.split-nth v 32 (if (bytes.eq w "wheel") 4 3)))
+        (if (bytes.eq w "wheel") (bytes.parse-int (bytes.split-nth v 32 2)) 0) (if (bytes.eq w "wheel") (bytes.parse-int (bytes.split-nth v 32 3)) 0))))))
+(def ui.pointer ((kind bytes)) html.attrs (html.attr "data-pointer" kind))
 ; ---- files the page holds.  preview is a blob: URL for a raster image (png, jpeg, gif, webp, avif), else "": an
 ; <img src> may show it before anything is uploaded (framework/html.pure lets blob: through in src only)
 (rec ui.file (id bytes) (name bytes) (size int) (type bytes) (preview bytes))
@@ -91,7 +107,11 @@
     (socket (t u) (arr 3 i (if (== i 0) "socket" (if (== i 1) t u))))
     (say (t x) (arr 3 i (if (== i 0) "say" (if (== i 1) t x))))
     (hangup (t) (arr 2 i (if (== i 0) "hangup" t)))
-    (scroll (q t) (arr 3 i (if (== i 0) "scroll" (if (== i 1) q (bytes.format-int t)))))))
+    (scroll (q t) (arr 3 i (if (== i 0) "scroll" (if (== i 1) q (bytes.format-int t)))))
+    (download (n t d) (arr 4 i (if (== i 0) "download" (if (== i 1) n (if (== i 2) t d)))))
+    (png (n v k b) (arr 5 i (if (== i 0) "png" (if (== i 1) n (if (== i 2) v (if (== i 3) (bytes.format-int k) b))))))
+    (copy (t) (arr 2 i (if (== i 0) "copy" t)))
+    (read (t f) (arr 3 i (if (== i 0) "read" (if (== i 1) t f))))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes
@@ -143,7 +163,7 @@
 ; specificity, so any rule of the app's own wins.  Text size is not inflated on rotation.
 (def ui.base-css () bytes
   ":where(html){-webkit-text-size-adjust:100%;text-size-adjust:100%}:where([data-drag]){touch-action:none;cursor:grab}:where(.dragging){position:relative;z-index:1;opacity:.85}@media (pointer:coarse){:where(button,input,select,textarea){font-size:max(16px,1em)}:where(button,select,input:not([type=checkbox],[type=radio],[type=range],[type=file]),[role=option]){min-height:44px}:where(input[type=checkbox],input[type=radio]){width:24px;height:24px}:where(nav a,li a:only-child){display:inline-block;padding:12px 4px}}")
-(def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (src/wasm-host.js beside it)
+(def ui.doc ((title bytes) (head html) (js bytes) (mount html)) html ; js: where framework/ui.js is served (served minified: framework/ui.min.js holds the host; ui-x.js, ui-y.js, ui-net.js and ui-dev.js beside it)
   (html.doc title (html.cat4 (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width, initial-scale=1")))
     (html.el "style" (html.no-attrs) (html.text (ui.base-css)))
     head (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" js)) (html.empty))) mount))
@@ -167,6 +187,10 @@
 (test ui-sock-events (and (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "chat" "message" "{\"a\":1}"))) (message (t) (bytes.eq t "{\"a\":1}")) (none () 0) (open () 0) (closed (c) 0))
   (and (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "chat" "closed" "1006"))) (closed (c) (== c 1006)) (none () 0) (open () 0) (message (t) 0))
     (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "other" "open" ""))) (none () 1) (open () 0) (message (t) 0) (closed (c) 0)))))
+(test ui-pointer-events (let p (ui.ptr-of "c" (ui.event (ui.msg "c" "down" "12 -3 0 5"))) (let w (ui.ptr-of "c" (ui.event (ui.msg "c" "wheel" "4 5 -16 120 4")))
+  (and (and (bytes.eq (. ui.ptr what p) "down") (and (== (. ui.ptr y p) -3) (== (. ui.ptr mods p) 5)))
+    (and (and (== (. ui.ptr dy w) 120) (== (. ui.ptr dx w) -16)) (and (== (. ui.ptr mods w) 4) (bytes.eq (. ui.ptr what (ui.ptr-of "d" (ui.event (ui.msg "c" "up" "1 1 0 0")))) "")))))))
+(test ui-download-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx download "a.svg" "image/svg+xml" "x y")))) "[[\"download\",\"a.svg\",\"image/svg+xml\",\"x y\"]]"))
 (test ui-files-none (== (len (ui.files "")) 0))
 (test ui-upload-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx upload "p.sent" "p.progress" "POST" "/photos" "f1" "photo"))))
   "[[\"upload\",\"p.sent\",\"p.progress\",\"POST\",\"/photos\",\"f1\",\"photo\"]]"))

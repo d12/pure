@@ -39,7 +39,7 @@ static u64 os_trap_pc(void *uc) { return (u64)((ucontext_t *)uc)->uc_mcontext->_
 #endif
 #include <sys/sysctl.h>
 static u64 os_memory(void) { u64 m = 0; size_t n = sizeof m; return sysctlbyname("hw.memsize", &m, &n, 0, 0) ? 0 : m; } /* bytes this process may use, 0 if unknown */
-static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; return -1; }
+static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; errno = EOPNOTSUPP; return -1; }
 static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
 static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
 static int os_nonblock(int fd) { if (fd >= 0) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); return fd; }
@@ -138,3 +138,13 @@ static int os_file_same(const struct stat *a, const struct stat *b) { return a->
 #else
 static int os_file_same(const struct stat *a, const struct stat *b) { return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec && a->st_size == b->st_size && a->st_ino == b->st_ino; }
 #endif
+/* ACK at once rather than after the delayed-ACK timer (Linux; macOS has no switch for it): a server that writes a response's
+ * head and body in two small sends under Nagle waits for our ACK of the first, 40 ms per request on a kept connection.
+ * The kernel leaves quick mode again by itself, so it is set before every read. */
+static void os_quickack(int fd) {
+#ifdef TCP_QUICKACK
+    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}

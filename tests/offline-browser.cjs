@@ -8,7 +8,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-offline-")), files = pat
 fs.mkdirSync(files);
 const L = fs.readFileSync("examples/jot.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/jot.pure"]);
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(files, "jot.wasm"), "--step", "jot.main"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(files, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(files, "wasm-host.js"));
+fs.copyFileSync("framework/ui.min.js", path.join(files, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(files, "ui-x.js")); for (const x of ["ui-y", "ui-net", "ui-dev"]) fs.copyFileSync("framework/" + x + ".min.js", path.join(files, x + ".js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(files, "wasm-host.js"));
 fs.copyFileSync("framework/sw.js", path.join(files, "sw.js"));
 const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}/`;
 const serve = () => spawn("build/pure", ["serve", ...L, "jot.serve", "--db", db, "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + files], { stdio: ["ignore", "ignore", "inherit"] });
@@ -21,8 +21,8 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   page.on("pageerror", e => errors.push(String(e)));
   await page.goto(url); await page.waitForFunction(() => window.pure);
   const kept = () => page.evaluate(async () => { const c = await caches.open("pure-pages"); return (await c.keys()).map(r => new URL(r.url).pathname).sort().join(" "); });
-  await page.waitForFunction(async () => { const c = await caches.open("pure-pages"); return (await c.keys()).length >= 4; }, null, { timeout: 5000 }).catch(() => {});
-  check("the worker registers and keeps the page, module and shim", await kept() === "/ /jot.wasm /ui.js /wasm-host.js", await kept());
+  await page.waitForFunction(async () => { const c = await caches.open("pure-pages"); return (await c.keys()).length >= 5; }, null, { timeout: 5000 }).catch(() => {});
+  check("the worker registers and keeps the page, module and shim", await kept() === "/ /jot.wasm /ui-x.js /ui-y.js /ui.js", await kept());
   const items = () => page.locator("#jot-list li").allTextContents().then(x => x.join("|"));
   const add = async t => { await page.fill("#jot-draft", t); await page.press("#jot-draft", "Enter"); };
   await add("milk"); await page.waitForFunction(() => document.querySelector("#jot-status").textContent === "All saved.");

@@ -76,6 +76,7 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 |---|---|---|
 | `hmac-sha256`, `sha256`, `mac`, `blake3` | 32 bytes | the wrapper (HMAC length) |
 | `md5`, `hmac-md5` / `sha1`, `hmac-sha1` | 16 / 20 bytes | the wrapper (HMAC length) |
+| `sha256-more` / `sha256-end` | a running SHA-256: 40 to 103 bytes (the state words, the byte count, then the count mod 64 bytes not yet compressed) / 32 bytes; `""` or any malformed state starts afresh | the state is loaded into AWS-LC's `SHA256_CTX` and saved back from it; a byte count that disagrees with its pending bytes breaks the contract, and check mode compares the whole state with the in-tree context after every update |
 | `scrypt` | 32 bytes when the cost is in range (`scrypt_ok`), else `""` | the range is checked before the call; the library refusing an in-range cost breaks the contract (`docs/passwords.md`) |
 | `sign` | 64 bytes; `(sig-verify (++ "E" (public-key n)) m (sign n m)) = 1` | p256_sign verifies every signature it makes under the key's public key |
 | `public-key`, `p256-public` | 65 bytes starting 04 (`p256-public`: or "" unless a 32-byte scalar) | the wrapper (point encoding) |

@@ -8,7 +8,7 @@ const fs = require("fs"), path = require("path"), os = require("os"), { execFile
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-toasts-"));
 const L = fs.readFileSync("examples/toasts.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/toasts.pure"]);
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "toasts.wasm"), "--step", "tn.main", "--gzip"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js"));
+fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(dir, "ui-x.js")); for (const x of ["ui-y", "ui-net", "ui-dev"]) fs.copyFileSync("framework/" + x + ".min.js", path.join(dir, x + ".js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js"));
 const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}/`;
 const srv = spawn("build/pure", ["serve", ...L, "tn.serve", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -21,7 +21,7 @@ let failed = 0; const check = (name, ok, got) => { console.log(`${ok ? "ok  " : 
   const rows = () => page.evaluate(() => [...document.querySelectorAll("#tn-list li")].map(li => li.firstChild.data + (li.classList.contains("tn-leave") ? "-" : "") + (li.inert ? "!" : "")).join("|"));
   // watch the first notice's class as it arrives: it must start with tn-enter, then lose it
   await page.evaluate(() => { window.seen = []; new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.tagName === "LI") window.seen.push(n.className); }).observe(document.getElementById("tn-list"), { childList: true }); });
-  await page.click("#tn-saved");
+  await page.click("#tn-saved"); await page.waitForFunction(() => window.seen.length > 0, null, { timeout: 3000 }); // the first one waits for ui-x.js
   check("a new notice starts with its enter class", (await page.evaluate(() => window.seen)).join() === "tn-enter", await page.evaluate(() => window.seen));
   await sleep(100);
   check("and loses it two frames later, so the transition runs", await page.getAttribute("#tn-list li", "class") === "" && await page.evaluate(() => getComputedStyle(document.querySelector("#tn-list li")).opacity) !== "0", await page.getAttribute("#tn-list li", "class"));

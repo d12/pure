@@ -31,8 +31,10 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -44,6 +46,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <strings.h>
 #ifndef PURE_OWN_CRYPTO /* the vetted library behind src/foreign.c (docs/foreign.md); its headers before any of ours */
 #include <openssl/aead.h>
@@ -69,7 +74,7 @@
 #include "blake3.c"
 #include "crypto.c"
 #include "foreign.c"
-#include "sugar.c"
+#include "hints.c"
 #include "ast.c"
 #include "types.c"
 #include "generic.c"

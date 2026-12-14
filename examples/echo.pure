@@ -4,8 +4,9 @@
 ;   pure run lib/bytes.pure lib/sys.pure examples/echo.pure echo.main [PORT] [--max N]
 ; Listening sockets last the whole run (listen -> listening); each step waits (wait -1) until a connection opens,
 ; sends bytes or closes (conns) and answers with reply.  Partial lines wait in the state, per connection id.
+; ^C or SIGTERM (signals) ends the wait: the last step answers what came in, closes every connection and stops.
 (rec echo.st (max int) (ended int) (ids (arr int)) (rest (arr bytes))) ; each open connection's unfinished line
-(rec echo.in (args (arr bytes)) (step int) (state echo.st) (listening (arr int)) (conns (arr sys.conn)))
+(rec echo.in (args (arr bytes)) (step int) (state echo.st) (listening (arr int)) (conns (arr sys.conn)) (signals int))
 (rec echo.out (out bytes) (err bytes) (code int) (again int) (state echo.st) (listen (arr sys.listen)) (reply (arr sys.reply)) (wait int))
 (def echo.upper ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (and (>= c 97) (<= c 122)) (- c 32) c))))
 (def echo.rest-of ((st echo.st) id) bytes (get (. echo.st rest st) (while i 0 (len (. echo.st ids st)) r -1 (< r 0) (if (== (get (. echo.st ids st) i 0) id) i -1)) ""))
@@ -22,7 +23,7 @@
       (let cs (. echo.in conns x) (let lp (get (. echo.in listening x) 0 -1)
         (let texts (arr (len cs) i (let c (get cs i (new sys.conn 0 0 "" "" 1)) (bytes.concat (echo.rest-of st (. sys.conn id c)) (. sys.conn data c))))
           (let rep (arr (len cs) i (let c (get cs i (new sys.conn 0 0 "" "" 1)) (let t (get texts i "")
-              (new sys.reply (. sys.conn id c) (echo.answer t) (echo.quits t)))))
+              (new sys.reply (. sys.conn id c) (echo.answer t) (or (echo.quits t) (sys.stopping (. echo.in signals x)))))))
             (let open (sys.where (arr (len cs) i (let c (get cs i (new sys.conn 0 0 "" "" 1)) (and (not (. sys.conn closed c)) (not (echo.quits (get texts i "")))))))
               (let kept (sys.where (arr (len (. echo.st ids st)) j (let id (get (. echo.st ids st) j 0) (== 0 (for i 0 (len cs) h 0 (or h (== (. sys.conn id (get cs i (new sys.conn 0 0 "" "" 1))) id)))))))
                 (let ended (+ (. echo.st ended st) (for i 0 (len cs) n 0 (let c (get cs i (new sys.conn 0 0 "" "" 1)) ; a quit, or a close of a connection still open here
@@ -31,14 +32,16 @@
                       (arr (+ (len kept) (len open)) k (if (< k (len kept)) (get (. echo.st ids st) (get kept k 0) 0) (. sys.conn id (get cs (get open (- k (len kept)) 0) (new sys.conn 0 0 "" "" 1)))))
                       (arr (+ (len kept) (len open)) k (if (< k (len kept)) (get (. echo.st rest st) (get kept k 0) "")
                         (let t (get texts (get open (- k (len kept)) 0) "") (let ls (sys.split t 10) (get ls (- (len ls) 1) ""))))))
-                    (new echo.out "" (if (> lp 0) (bytes.cat3 "listening on " (bytes.format-int lp) "\n") (if (== lp 0) "echo: cannot listen\n" ""))
-                      (== lp 0) (and (!= lp 0) (< ended (. echo.st max st))) st2 (arr 0 i (new sys.listen "" 0)) rep -1)))))))))))))
+                    (new echo.out "" (if (sys.stopping (. echo.in signals x)) "echo: stopping\n" (if (> lp 0) (bytes.cat3 "listening on " (bytes.format-int lp) "\n") (if (== lp 0) "echo: cannot listen\n" "")))
+                      (== lp 0) (and (and (!= lp 0) (< ended (. echo.st max st))) (not (sys.stopping (. echo.in signals x)))) st2 (arr 0 i (new sys.listen "" 0)) rep -1)))))))))))))
 
-(def echo.at ((st echo.st) (cs (arr sys.conn))) echo.out (echo.main (new echo.in (arr 0 i "") 1 st (arr 0 i 0) cs)))
-(test echo-listens (let o (echo.main (new echo.in (sys.split "7000 --max 3" 32) 0 (new echo.st 0 0 (arr 0 i 0) (arr 0 i "")) (arr 0 i 0) (arr 0 i (new sys.conn 0 0 "" "" 0))))
+(def echo.at ((st echo.st) (cs (arr sys.conn))) echo.out (echo.main (new echo.in (arr 0 i "") 1 st (arr 0 i 0) cs 0)))
+(test echo-listens (let o (echo.main (new echo.in (sys.split "7000 --max 3" 32) 0 (new echo.st 0 0 (arr 0 i 0) (arr 0 i "")) (arr 0 i 0) (arr 0 i (new sys.conn 0 0 "" "" 0)) 0))
   (and (== (. sys.listen port (get (. echo.out listen o) 0 (new sys.listen "" 0))) 7000) (== (. echo.st max (. echo.out state o)) 3))))
 (test echo-answers-lines (let o (echo.at (new echo.st 1 0 (arr 1 i 4) (arr 1 i "he")) (arr 1 i (new sys.conn 4 7000 "1.2.3.4:5" "llo\nwor" 0)))
   (let r (get (. echo.out reply o) 0 (new sys.reply 0 "" 0)) (and (bytes-same (. sys.reply data r) "HELLO\n") (bytes-same (get (. echo.st rest (. echo.out state o)) 0 "") "wor")))))
 (test echo-close-after-quit-counts-once (== (. echo.st ended (. echo.out state (echo.at (new echo.st 2 1 (arr 0 i 0) (arr 0 i "")) (arr 1 i (new sys.conn 1 7000 "p" "" 1))))) 1))
+(test echo-stops-on-term (let o (echo.main (new echo.in (arr 0 i "") 1 (new echo.st 5 0 (arr 1 i 4) (arr 1 i "")) (arr 1 i 7000) (arr 1 i (new sys.conn 4 7000 "p" "hi\n" 0)) 2))
+  (and (== (. echo.out again o) 0) (and (. sys.reply close (get (. echo.out reply o) 0 (new sys.reply 0 "" 0))) (bytes-same (. echo.out err o) "echo: stopping\n")))))
 (test echo-quit-ends (let o (echo.at (new echo.st 1 0 (arr 0 i 0) (arr 0 i "")) (arr 1 i (new sys.conn 1 7000 "p" "a\nquit\n" 0)))
   (and (. sys.reply close (get (. echo.out reply o) 0 (new sys.reply 0 "" 0))) (== (. echo.st ended (. echo.out state o)) 1))))

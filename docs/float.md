@@ -14,7 +14,7 @@ Pure has one floating-point type, `float`: an IEEE 754 double in a 64-bit word. 
 | `(fsin a)` `(fcos a)` `(ftan a)` `(fatan a)` `(fatan2 y x)` `(fexp a)` `(flog a)` `(fpow x y)` | elementary functions, below |
 | `(int->f n)` `(f->int a)` | `f->int` truncates toward zero, saturates at the int range, NaN is 0 |
 | `(f->bits a)` `(bits->f n)` | the IEEE bits as an int and back (hashing, storing in a db, codecs) |
-| `(f->bytes a)` `(bytes->f s default)` | Ruby's `Float#to_s` (shortest digits that read back exactly; `1.0`, `0.0001`, `1.0e+16`, `1.0e-05`, `NaN`, `Infinity`); parsing a float literal or an integer, else `default` |
+| `(f->bytes a)` `(bytes->f s default)` | Ruby's `Float#to_s` (shortest digits that read back exactly; `1.0`, `0.0001`, `1.0e+16`, `1.0e-05`, `NaN`, `Infinity`; Ryu's shortest digits (`ry_short` in `src/float.c`), with the digit-by-digit search kept for powers of two, whose rounding interval is lopsided: 59 ns per call, was 3.7 µs; equal to the search on 4M doubles); parsing a float literal or an integer, else `default` |
 | `(zero float)` | `0.0` |
 
 `pure run FILE F ARGS` takes float arguments as decimal text and prints float results as `f->bytes` does.
@@ -51,4 +51,4 @@ The same program gives the same bits on x86-64, ARM64 (Graviton, the M2) and und
 
 ## lib/float.pure
 
-`float.pi`, `float.e`, `float.inf`, `float.nan`, `float.gt`, `float.ge`, `float.finite`, `float.sign`, `float.clamp`, `float.rad`, `float.deg`, `float.asin`, `float.acos`, `float.log10`, `float.log2`, `float.hypot` (no overflow), `float.round-to` (decimal places), `float.sum` (Kahan), `float.mean`, `float.km` (great-circle distance), `float.json` (a JSON number, null for NaN and infinities), `float.js` (JavaScript's digits where its notation agrees with Ruby's). Exact decimals for money stay in `lib/decimal.pure`.
+`float.pi`, `float.e`, `float.inf`, `float.nan`, `float.gt`, `float.ge`, `float.finite`, `float.sign`, `float.clamp`, `float.rad`, `float.deg`, `float.asin`, `float.acos`, `float.log10`, `float.log2`, `float.hypot` (no overflow), `float.round-to` (decimal places), `float.sum` (Kahan), `float.mean`, `float.km` (great-circle distance), `float.json` (a JSON number, null for NaN and infinities), `float.js` (JavaScript's digits where its notation agrees with Ruby's), `float.fixed x places` and `float.sci x places` (C's and Python's `%.Nf` and `%.Ne`: the exact binary value rounded half to even, so `(float.fixed 2.675 2)` is `"2.67"`; `nan`, `inf`, `-0.00` as they print them; equal to Python's `format` on 6,125 random and edge cases, places up to 1100). It loads `lib/fm.pure` (`; load: lib/bytes.pure lib/fm.pure lib/float.pure`), whose exact decimal digits it rounds. Exact decimals for money stay in `lib/decimal.pure`.

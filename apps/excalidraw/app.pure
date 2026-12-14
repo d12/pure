@@ -1,0 +1,644 @@
+; load: lib/bytes.pure lib/json.pure lib/math.pure lib/random.pure lib/sort.pure lib/text.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure apps/excalidraw/scene.pure
+; The drawing app's page (apps/excalidraw/README.md): a Pure step entry compiled to WebAssembly
+;   pure wasm FILES -o draw.wasm --step xa.main
+; The canvas is an <svg> with data-pointer (framework/ui.js sends presses, moves, wheels and its size), every element a
+; keyed group the shim patches in place; tools, styles, undo, export, the .excalidraw file format, and rooms shared
+; live through the server (server.pure).  The model holds the scene in stacking order and, beside it, each element's
+; rendering, made again only when the element's version changes.
+(rec xa.drawn (id bytes) (ver int) (nonce int) (h html))
+(def xa.nodraw () xa.drawn (new xa.drawn "" -1 0 (html.empty)))
+(rec xa.peer (id bytes) (name bytes) (x int) (y int) (t int) (col int))
+(rec xa.model
+  (els (arr xs.el)) (drawn (arr xa.drawn))
+  (tool int) (lock int)                       ; 0 select 1 rectangle 2 diamond 3 ellipse 4 arrow 5 line 6 draw 7 text 8 eraser 9 hand
+  (stroke bytes) (bg bytes) (fill int) (sw int) (rough int) (op int) (size int) ; the style new elements get
+  (sel (arr bytes))
+  (mode int)                                  ; 0 idle 1 creating 2 moving 3 resizing 4 box select 5 panning 6 erasing 7 typing
+  (sx int) (sy int) (px int) (py int)         ; scene point of the press, screen point last seen
+  (cur bytes) (handle int) (orig (arr xs.el)) (moved int)
+  (ox int) (oy int) (zoom int) (vw int) (vh int) ; scene point at the screen's corner, zoom percent, viewport
+  (undo (arr bytes)) (redo (arr bytes))       ; each entry: the elements as they were before a change (xs.unlines)
+  (text bytes) (seed int) (rn int) (now int)
+  (room bytes) (origin bytes) (online int) (cursor int) (me bytes) (name bytes) (peers (arr xa.peer))
+  (out (arr bytes)) (sending int) (sent int)  ; ids to send, a flush timer pending, when the pointer was last sent
+  (mx int) (my int) (panel int) (bgx int) (scale int) (clip bytes) (note bytes)) ; panel: 0 none 1 menu 2 export 3 help 4 share
+(rec xa.step (m xa.model) (fx (arr ui.fx)))
+(def xa.stay ((m xa.model)) xa.step (new xa.step m (ui.none)))
+(def xa.with1 ((m xa.model) (f ui.fx)) xa.step (new xa.step m (ui.one f)))
+(def xa.fx2 ((a ui.fx) (b ui.fx)) (arr ui.fx) (arr 2 i (if (== i 0) a b)))
+(def xa.plus ((s xa.step) (f (arr ui.fx))) xa.step
+  (let a (. xa.step fx s) (new xa.step (. xa.step m s) (arr (+ (len a) (len f)) i (if (< i (len a)) (get a i (make ui.fx title "")) (get f (- i (len a)) (make ui.fx title "")))))))
+
+(def xa.init ((flags bytes) now) xa.model
+  (let room (bytes.split-nth flags 9 0) (let seed (rand.seed (bytes.concat (bytes.format-int now) flags))
+    (new xa.model (arr 0 i (zero xs.el)) (arr 0 i (xa.nodraw)) 0 0 "#1e1e1e" "transparent" 0 2 1 100 20 (arr 0 i "") 0 0 0 0 0 "" 0 (arr 0 i (zero xs.el)) 0
+      0 0 100 1200 800 (arr 0 i "") (arr 0 i "") "" seed 0 now
+      (if (xs.id-ok room) room "") (bytes.split-nth flags 9 1) 0 0 (bytes.concat "~" (xa.rid seed 7 8)) (xa.nick seed) (arr 0 i (zero xa.peer))
+      (arr 0 i "") 0 0 0 0 0 1 200 "" ""))))
+(def xa.rid (seed k n) bytes (bytes n i (bget "0123456789abcdefghijklmnopqrstuvwxyz" (rand.below seed (+ k i) 36) 48)))
+(def xa.nick (seed) bytes
+  (bytes.cat3 (bytes.split-nth "Quick Brave Calm Clever Witty Sunny Lucky Mighty Gentle Bold Swift Merry" 32 (rand.below seed 90 12)) " "
+    (bytes.split-nth "Otter Panda Koala Falcon Lynx Badger Heron Fox Puffin Walrus Gecko Bison" 32 (rand.below seed 91 12))))
+(def xa.rand ((m xa.model) k) (rand.at (. xa.model seed m) (+ (. xa.model rn m) k)))
+(def xa.spend ((m xa.model) k) xa.model (with xa.model m (rn (+ (. xa.model rn m) k))))
+
+; ---- the scene
+(def xa.find ((es (arr xs.el)) (id bytes)) (while k 0 (len es) r -1 (< r 0) (if (bytes-same (. xs.el id (get es k (zero xs.el))) id) k -1)))
+(def xa.get ((m xa.model) (id bytes)) xs.el (get (. xa.model els m) (xa.find (. xa.model els m) id) (zero xs.el)))
+(def xa.zkey ((e xs.el)) bytes (bytes.concat (bytes 8 i (shr (bxor (. xs.el z e) -9223372036854775808) (* 8 (- 7 i)))) (. xs.el id e)))
+(def xa.sorted ((es (arr xs.el))) (arr xs.el) ; stacking order: z, then id, the same on every copy of a room
+  (let p (sort.order-bytes (arr (len es) i (xa.zkey (get es i (zero xs.el))))) (arr (len p) i (get es (get p i 0) (zero xs.el)))))
+(def xa.ztop ((m xa.model)) (+ 1 (for i 0 (len (. xa.model els m)) z 0 (max z (. xs.el z (get (. xa.model els m) i (zero xs.el)))))))
+(def xa.put ((m xa.model) (e xs.el)) xa.model ; set an element (by id): replaced in place, or added in front
+  (let es (. xa.model els m) (let k (xa.find es (. xs.el id e))
+    (if (>= k 0) (with xa.model m (els (set es k e)))
+      (with xa.model m (els (arr (+ (len es) 1) i (if (< i (len es)) (get es i (zero xs.el)) e))))))))
+(def xa.bump ((m xa.model) (e xs.el) k) xs.el (with xs.el e (ver (+ (. xs.el ver e) 1)) (nonce (xa.rand m k)))) ; a new version of e
+(def xa.edit ((m xa.model) (e xs.el)) xa.model ; a local change to e: a new version, kept, and queued for the room
+  (xa.dirty (xa.spend (xa.put m (xs.fix (xa.bump m e 0))) 1) (. xs.el id e)))
+(def xa.dirty ((m xa.model) (id bytes)) xa.model
+  (if (or (== (len (. xa.model room m)) 0) (>= (xa.idx (. xa.model out m) id) 0)) m
+    (let o (. xa.model out m) (with xa.model m (out (arr (+ (len o) 1) i (if (< i (len o)) (get o i "") id)))))))
+(def xa.idx ((a (arr bytes)) (s bytes)) (while k 0 (len a) r -1 (< r 0) (if (bytes-same (get a k "") s) k -1)))
+(def xa.live ((m xa.model)) (arr xs.el) (let es (. xa.model els m) (let ok (sort.starts (arr (len es) i (not (. xs.el del (get es i (zero xs.el)))))) (arr (len ok) i (get es (get ok i 0) (zero xs.el))))))
+(def xa.selected ((m xa.model)) (arr xs.el) (let s (. xa.model sel m) (let ok (sort.starts (arr (len s) i (>= (xa.find (. xa.model els m) (get s i "")) 0))) (arr (len ok) i (xa.get m (get s (get ok i 0) ""))))))
+(def xa.is-sel ((m xa.model) (id bytes)) (>= (xa.idx (. xa.model sel m) id) 0))
+
+; ---- undo: an entry is the elements as they were; undoing puts them back as new versions (so a room follows)
+(def xa.remember ((m xa.model) (before (arr xs.el))) xa.model
+  (if (== (len before) 0) m
+    (let u (. xa.model undo m) (let n (min (len u) 99)
+      (with xa.model m (undo (arr (+ n 1) i (if (< i n) (get u (+ i (- (len u) n)) "") (xs.unlines before)))) (redo (arr 0 i "")))))))
+(def xa.restore ((m xa.model) (entry bytes)) xa.model
+  (let es (xs.lines entry) (for i 0 (len es) m m (let e (get es i (zero xs.el)) (let c (xa.get m (. xs.el id e))
+    (xa.edit m (with xs.el e (ver (max (. xs.el ver e) (. xs.el ver c))))))))))
+(def xa.undo ((m xa.model) back) xa.model ; back: undo, else redo
+  (let from (if back (. xa.model undo m) (. xa.model redo m)) (let n (len from) (if (== n 0) m
+    (let entry (get from (- n 1) "") (let ids (xs.lines entry) (let now (arr (len ids) i (xa.get m (. xs.el id (get ids i (zero xs.el)))))
+      (let ok (sort.starts (arr (len now) i (> (len (. xs.el id (get now i (zero xs.el)))) 0)))
+        (let cur (xs.unlines (arr (len ok) i (get now (get ok i 0) (zero xs.el)))) (let r (xa.restore m entry) (let to (if back (. xa.model redo m) (. xa.model undo m))
+          (let moved (arr (+ (len to) 1) i (if (< i (len to)) (get to i "") cur)) (let left (arr (- n 1) i (get from i ""))
+            (with xa.model r (sel (arr 0 i "")) (undo (if back left moved)) (redo (if back moved left))))))))))))))))
+
+; ---- coordinates: scene = screen * 100 / zoom + o
+(def xa.scx ((m xa.model) x) (+ (. xa.model ox m) (/ (* x 100) (. xa.model zoom m))))
+(def xa.scy ((m xa.model) y) (+ (. xa.model oy m) (/ (* y 100) (. xa.model zoom m))))
+(def xa.tol ((m xa.model)) (max 1 (/ 600 (. xa.model zoom m)))) ; 6 screen px in scene px
+(def xa.hit ((m xa.model) x y) bytes ; the topmost element at scene point (x, y), "" if none
+  (let es (. xa.model els m) (let t (xa.tol m)
+    (let k (while j 0 (len es) r -1 (< r 0) (if (xs.hit (get es (- (- (len es) 1) j) (zero xs.el)) x y t) (- (- (len es) 1) j) -1))
+      (if (< k 0) "" (. xs.el id (get es k (zero xs.el))))))))
+(def xa.sel-box ((m xa.model)) xs.bx (xs.scene-box (xa.selected m)))
+(def xa.on-handle ((m xa.model) x y) ; which corner handle of the single selected element is at (x, y): 0..3, -1 none
+  (let s (xa.selected m) (if (or (!= (len s) 1) (== (. xs.el kind (get s 0 (zero xs.el))) 6)) -1
+    (let b (xa.sel-box m) (let t (/ 800 (. xa.model zoom m)) (let p (xa.pad m)
+      (let x0 (- (. xs.bx x0 b) p) (let y0 (- (. xs.bx y0 b) p) (let x1 (+ (. xs.bx x1 b) p) (let y1 (+ (. xs.bx y1 b) p)
+        (if (xs.inside (new xs.bx x0 y0 x0 y0) x y t) 0 (if (xs.inside (new xs.bx x1 y0 x1 y0) x y t) 1
+          (if (xs.inside (new xs.bx x1 y1 x1 y1) x y t) 2 (if (xs.inside (new xs.bx x0 y1 x0 y1) x y t) 3 -1))))))))))))))
+(def xa.pad ((m xa.model)) (/ 500 (. xa.model zoom m)))
+
+; ---- creating, moving, resizing
+(def xa.new-el ((m xa.model) kind x y) xs.el
+  (new xs.el (xa.rid (xa.rand m 1) 0 10) kind x y 0 0 (if (and (>= kind 3) (<= kind 5)) (arr (if (== kind 5) 2 4) i 0) (arr 0 i 0))
+    (. xa.model stroke m) (if (>= kind 3) "transparent" (. xa.model bg m)) (. xa.model fill m) (. xa.model sw m) (. xa.model rough m) (. xa.model op m)
+    "" (. xa.model size m) (band (xa.rand m 2) 2147483647) 1 (xa.rand m 3) 0 (xa.ztop m)))
+(def xa.kind-of-tool (t) (if (== t 1) 0 (if (== t 2) 1 (if (== t 3) 2 (if (== t 4) 3 (if (== t 5) 4 (if (== t 6) 5 6)))))))
+(def xa.drag-to ((e xs.el) sx sy x y shift) xs.el ; the element being drawn, from the press (sx, sy) to (x, y)
+  (let k (. xs.el kind e)
+    (if (== k 5) (let p (. xs.el pts e) (let n (len p) (let dx (- x sx) (let dy (- y sy)
+        (if (and (< (math.abs (- dx (get p (- n 2) 0))) 2) (< (math.abs (- dy (get p (- n 1) 0))) 2)) e
+          (with xs.el e (pts (arr (+ n 2) i (if (< i n) (get p i 0) (if (== i n) dx dy))))))))))
+      (if (or (== k 3) (== k 4)) (let dx (- x sx) (let dy (- y sy)
+          (let ax (math.abs dx) (let ay (math.abs dy)
+            (let sx2 (if (and shift (< (* ax 5) (* ay 2))) 0 dx) (let sy2 (if (and shift (< (* ay 5) (* ax 2))) 0 dy)
+              (with xs.el e (pts (arr 4 i (if (== i 2) sx2 (if (== i 3) sy2 0)))))))))))
+        (let w (math.abs (- x sx)) (let h (math.abs (- y sy)) (let s (max w h)
+          (let w2 (if shift s w) (let h2 (if shift s h)
+            (with xs.el e (x (if (< x sx) (- sx w2) sx)) (y (if (< y sy) (- sy h2) sy)) (w w2) (h h2)))))))))))
+(def xa.shift ((e xs.el) dx dy) xs.el (with xs.el e (x (+ (. xs.el x e) dx)) (y (+ (. xs.el y e) dy))))
+(def xa.resize ((e xs.el) handle x y) xs.el ; e (as at the press) with corner handle dragged to (x, y); the opposite corner stays
+  (let b (xs.box e) (let ax (if (or (== handle 0) (== handle 3)) (. xs.bx x1 b) (. xs.bx x0 b)) (let ay (if (<= handle 1) (. xs.bx y1 b) (. xs.bx y0 b))
+    (let x0 (min ax x) (let y0 (min ay y) (let w (max 1 (math.abs (- x ax))) (let h (max 1 (math.abs (- y ay)))
+      (if (xs.lined e)
+        (let bw (max 1 (- (. xs.bx x1 b) (. xs.bx x0 b))) (let bh (max 1 (- (. xs.bx y1 b) (. xs.bx y0 b))) (let p (. xs.el pts e)
+          (let fx (+ x0 (/ (* (- (. xs.el x e) (. xs.bx x0 b)) w) bw)) (let fy (+ y0 (/ (* (- (. xs.el y e) (. xs.bx y0 b)) h) bh))
+            (with xs.el e (x fx) (y fy) (pts (arr (len p) i (if (== (band i 1) 0) (/ (* (get p i 0) w) bw) (/ (* (get p i 0) h) bh))))))))))
+        (if (== (. xs.el kind e) 6)
+          (let sz (max 8 (min 200 (/ (* (. xs.el size e) h) (max 1 (- (. xs.bx y1 b) (. xs.bx y0 b))))))
+            (with xs.el e (x x0) (y y0) (size sz) (w (xs.text-w (. xs.el text e) sz)) (h (xs.text-h (. xs.el text e) sz))))
+          (with xs.el e (x x0) (y y0) (w w) (h h))))))))))))
+(def xa.tiny ((e xs.el)) ; a click, not a drag: too small to keep
+  (let b (xs.box e) (and (< (- (. xs.bx x1 b) (. xs.bx x0 b)) 3) (< (- (. xs.bx y1 b) (. xs.bx y0 b)) 3))))
+
+; ---- pointer input
+(def xa.down ((m xa.model) (p ui.ptr)) xa.step
+  (let x (xa.scx m (. ui.ptr x p)) (let y (xa.scy m (. ui.ptr y p)) (let t (. xa.model tool m) (let shift (band (. ui.ptr mods p) 1)
+    (let m0 (with xa.model (xa.end-text m) (sx x) (sy y) (px (. ui.ptr x p)) (py (. ui.ptr y p)) (moved 0) (panel 0))
+      (if (or (== t 9) (== (. ui.ptr b p) 1)) (xa.stay (with xa.model m0 (mode 5)))
+        (if (== t 8) (xa.stay (xa.erase (with xa.model m0 (mode 6) (orig (arr 0 i (zero xs.el)))) x y))
+          (if (== t 7) (xa.stay m0) ; text starts on release (a press would move focus away from the new field)
+            (if (> t 0) (let e (xa.new-el m0 (xa.kind-of-tool t) x y)
+                (xa.stay (xa.spend (with xa.model (xa.put m0 e) (mode 1) (cur (. xs.el id e)) (sel (arr 0 i ""))) 4)))
+              (let h (xa.on-handle m0 x y)
+                (if (>= h 0) (xa.stay (with xa.model m0 (mode 3) (handle h) (orig (xa.selected m0))))
+                  (let id (xa.hit m0 x y)
+                    (if (== (len id) 0) (xa.stay (with xa.model m0 (mode 4) (sel (if shift (. xa.model sel m0) (arr 0 i "")))))
+                      (let s (. xa.model sel m0)
+                        (let s2 (if (xa.is-sel m0 id) (if shift (let k (sort.starts (arr (len s) i (not (bytes-same (get s i "") id)))) (arr (len k) i (get s (get k i 0) ""))) s)
+                                  (if shift (arr (+ (len s) 1) i (if (< i (len s)) (get s i "") id)) (arr 1 i id)))
+                          (let m1 (with xa.model m0 (sel s2))
+                            (xa.stay (with xa.model m1 (mode 2) (orig (xa.selected m1)))))))))))))))))))))
+(def xa.erase ((m xa.model) x y) xa.model
+  (let id (xa.hit m x y) (if (== (len id) 0) m
+    (let e (xa.get m id) (with xa.model (xa.edit m (with xs.el e (del 1))) (orig (let o (. xa.model orig m) (arr (+ (len o) 1) i (if (< i (len o)) (get o i (zero xs.el)) e)))))))))
+(def xa.move ((m xa.model) (p ui.ptr)) xa.step
+  (let x (xa.scx m (. ui.ptr x p)) (let y (xa.scy m (. ui.ptr y p)) (let md (. xa.model mode m) (let shift (band (. ui.ptr mods p) 1)
+    (let m0 (xa.pointer-moved m x y)
+      (if (== md 1) (let e (xa.get m0 (. xa.model cur m0)) (xa.ptr-fx (xa.put m0 (xa.bump m0 (xa.drag-to e (. xa.model sx m0) (. xa.model sy m0) x y shift) 7))))
+        (if (== md 2) (let o (. xa.model orig m0) (let dx (- x (. xa.model sx m0)) (let dy (- y (. xa.model sy m0))
+            (xa.ptr-fx (with xa.model (for i 0 (len o) mm m0 (let e0 (get o i (zero xs.el)) (xa.edit mm (with xs.el (xa.shift e0 dx dy) (ver (. xs.el ver (xa.get mm (. xs.el id e0))))))))
+              (moved (or (. xa.model moved m0) (or (!= dx 0) (!= dy 0)))))))))
+          (if (== md 3) (let e0 (get (. xa.model orig m0) 0 (zero xs.el))
+              (xa.ptr-fx (with xa.model (xa.edit m0 (with xs.el (xa.resize e0 (. xa.model handle m0) x y) (ver (. xs.el ver (xa.get m0 (. xs.el id e0)))))) (moved 1))))
+            (if (== md 4) (let b (new xs.bx (min x (. xa.model sx m0)) (min y (. xa.model sy m0)) (max x (. xa.model sx m0)) (max y (. xa.model sy m0)))
+                (let es (. xa.model els m0) (let k (sort.starts (arr (len es) i (let e (get es i (zero xs.el)) (and (not (. xs.el del e)) (xs.contains b (xs.box e))))))
+                  (xa.ptr-fx (with xa.model m0 (sel (arr (len k) i (. xs.el id (get es (get k i 0) (zero xs.el))))) (moved 1))))))
+              (if (== md 5) (xa.stay (with xa.model m0 (ox (- (. xa.model ox m0) (/ (* (- (. ui.ptr x p) (. xa.model px m0)) 100) (. xa.model zoom m0))))
+                  (oy (- (. xa.model oy m0) (/ (* (- (. ui.ptr y p) (. xa.model py m0)) 100) (. xa.model zoom m0)))) (px (. ui.ptr x p)) (py (. ui.ptr y p))))
+                (if (== md 6) (xa.ptr-fx (xa.erase m0 x y)) (xa.ptr-fx m0)))))))))))))
+(def xa.up ((m xa.model) (p ui.ptr)) xa.step
+  (let md (. xa.model mode m) (let m0 (with xa.model m (mode 0))
+    (if (== md 1) (let e (xa.get m0 (. xa.model cur m0))
+        (if (and (xa.tiny e) (!= (. xs.el kind e) 5))
+          (xa.stay (with xa.model m0 (els (let es (. xa.model els m0) (let k (sort.starts (arr (len es) i (not (bytes-same (. xs.el id (get es i (zero xs.el))) (. xs.el id e))))) (arr (len k) i (get es (get k i 0) (zero xs.el)))))) (cur "")))
+          (xa.saved (with xa.model (xa.remember (xa.edit m0 e) (arr 1 i (with xs.el e (del 1)))) (sel (arr 1 i (. xs.el id e))) (cur "") (tool (if (. xa.model lock m0) (. xa.model tool m0) 0))))))
+      (if (and (or (== md 2) (== md 3)) (. xa.model moved m)) (xa.saved (xa.remember m0 (. xa.model orig m)))
+        (if (and (== md 6) (> (len (. xa.model orig m)) 0)) (xa.saved (xa.remember m0 (. xa.model orig m)))
+          (if (== (. xa.model tool m) 7)
+            (let x (xa.scx m (. ui.ptr x p)) (let y (xa.scy m (. ui.ptr y p)) (let id (xa.hit m x y) (let h (xa.get m id)
+              (if (and (> (len id) 0) (== (. xs.el kind h) 6)) (xa.type m0 h) (xa.type m0 (with xs.el (xa.new-el m0 6 x (- y (/ (. xa.model size m0) 2))) (del 1))))))))
+            (xa.stay m0))))))))
+(def xa.dbl ((m xa.model) (p ui.ptr)) xa.step
+  (let x (xa.scx m (. ui.ptr x p)) (let y (xa.scy m (. ui.ptr y p)) (let id (xa.hit m x y) (let h (xa.get m id)
+    (if (> (. xa.model tool m) 0) (xa.stay m)
+      (if (and (> (len id) 0) (== (. xs.el kind h) 6)) (xa.type m h)
+        (if (> (len id) 0) (xa.stay m) (xa.type m (with xs.el (xa.new-el m 6 x (- y (/ (. xa.model size m) 2))) (del 1)))))))))))
+(def xa.wheel ((m xa.model) (p ui.ptr)) xa.step
+  (if (band (. ui.ptr mods p) 4)
+    (xa.stay (xa.zoom-at m (max 10 (min 3000 (- (. xa.model zoom m) (/ (* (. xa.model zoom m) (. ui.ptr dy p)) 400)))) (. ui.ptr x p) (. ui.ptr y p)))
+    (xa.stay (with xa.model m (ox (+ (. xa.model ox m) (/ (* (. ui.ptr dx p) 100) (. xa.model zoom m)))) (oy (+ (. xa.model oy m) (/ (* (. ui.ptr dy p) 100) (. xa.model zoom m))))))))
+(def xa.zoom-at ((m xa.model) z x y) xa.model ; zoom to z percent keeping the scene point under screen (x, y) in place
+  (let qx (xa.scx m x) (let qy (xa.scy m y) (with xa.model m (zoom z) (ox (- qx (/ (* x 100) z))) (oy (- qy (/ (* y 100) z)))))))
+(def xa.pointer ((m xa.model) (p ui.ptr)) xa.step
+  (let w (. ui.ptr what p)
+    (if (bytes.eq w "down") (if (> (. ui.ptr b p) 1) (xa.stay m) (xa.down m p))
+      (if (bytes.eq w "move") (xa.move m p)
+        (if (bytes.eq w "up") (xa.up m p)
+          (if (bytes.eq w "dbl") (xa.dbl m p)
+            (if (bytes.eq w "wheel") (xa.wheel m p)
+              (if (bytes.eq w "size") (xa.stay (with xa.model m (vw (max 1 (. ui.ptr x p))) (vh (max 1 (. ui.ptr y p)))))
+                (xa.stay m)))))))))
+
+; ---- text: a field over the canvas while typing; the element is kept when the field closes with something in it
+(def xa.type ((m xa.model) (e xs.el)) xa.step
+  (new xa.step (with xa.model (xa.put (xa.spend m 4) e) (mode 7) (cur (. xs.el id e)) (text (. xs.el text e)) (orig (arr 1 i e)) (sel (arr 0 i "")))
+    (ui.one (make ui.fx focus "#xd-text"))))
+(def xa.end-text ((m xa.model)) xa.model
+  (if (!= (. xa.model mode m) 7) m
+    (let e (xa.get m (. xa.model cur m)) (let t (. xa.model text m) (let m0 (with xa.model m (mode 0) (cur "") (tool (if (. xa.model lock m) (. xa.model tool m) 0)))
+      (if (== (len (bytes.trim t)) 0) (if (. xs.el del e) m0 (xa.remember (xa.edit m0 (with xs.el e (del 1))) (. xa.model orig m)))
+        (let sz (. xs.el size e) (xa.remember (xa.edit m0 (with xs.el e (text t) (del 0) (w (xs.text-w t sz)) (h (xs.text-h t sz)))) (. xa.model orig m)))))))))
+
+; ---- the room: what changed goes out at most every 50 ms; what comes in is merged by xs.pick
+(def xa.ptr-fx ((m xa.model)) xa.step ; after a move: send the pointer (at most every 40 ms) and the changes
+  (let s (xa.flush-later m) (let m1 (. xa.step m s)
+    (if (or (or (== (len (. xa.model room m1)) 0) (not (. xa.model online m1))) (< (- (. xa.model now m1) (. xa.model sent m1)) 40)) s
+      (xa.plus (new xa.step (with xa.model m1 (sent (. xa.model now m1))) (ui.none)) (ui.one (xa.say m1 "put" (xa.me-line m1))))))))
+(def xa.pointer-moved ((m xa.model) x y) xa.model (with xa.model m (mx x) (my y)))
+(def xa.me-line ((m xa.model)) bytes (xs.encode (new xs.el (. xa.model me m) 0 (. xa.model mx m) (. xa.model my m) 0 0 (arr 0 i 0) "#000000" "transparent" 0 1 0 100 (. xa.model name m) 20 0 (. xa.model now m) 0 0 0)))
+(def xa.say ((m xa.model) (cmd bytes) (lines bytes)) ui.fx
+  (make ui.fx say "xd.live" (json.bytes (json.obj (json.f+ (json.f+ (json.f "command" (json.str cmd)) (json.f "channel" (json.str "room")))
+    (json.f+ (json.f "room" (json.str (. xa.model room m))) (json.f "els" (json.str lines))))))))
+(def xa.subscribe ((m xa.model)) ui.fx
+  (make ui.fx say "xd.live" (json.bytes (json.obj (json.f+ (json.f+ (json.f "command" (json.str "subscribe")) (json.f "channel" (json.str "room")))
+    (json.f+ (json.f "room" (json.str (. xa.model room m))) (json.f "after" (json.int (. xa.model cursor m)))))))))
+(def xa.flush-later ((m xa.model)) xa.step ; a timer for the queued changes, unless one is pending
+  (if (or (== (len (. xa.model out m)) 0) (. xa.model sending m)) (xa.stay m)
+    (xa.with1 (with xa.model m (sending 1)) (make ui.fx after 50 "xd.flush"))))
+(rec xa.batch (n int) (size int))
+(def xa.flush ((m xa.model)) xa.step ; the queued changes, as many as fit in one frame (about 40 KB); the rest after another 50 ms
+  (let o (. xa.model out m) (let m0 (with xa.model m (sending 0))
+    (if (or (== (len o) 0) (not (. xa.model online m))) (xa.stay m0)
+      (let ls (arr (len o) i (let e (xa.get m (get o i "")) (if (== (len (. xs.el id e)) 0) "" (bytes.concat (xs.encode e) "\n"))))
+        (let k (. xa.batch n (while i 0 (len ls) z (new xa.batch 0 0) (or (== (. xa.batch n z) 0) (< (. xa.batch size z) 40000))
+                   (new xa.batch (+ i 1) (+ (. xa.batch size z) (len (get ls i ""))))))
+          (let rest (arr (- (len o) k) i (get o (+ i k) ""))
+            (xa.plus (xa.flush-later (with xa.model m0 (out rest))) (ui.one (xa.say m "put" (flat k i (get ls i ""))))))))))))
+(def xa.merge ((m xa.model) (e xs.el)) xa.model ; an element from the room: kept if newer (xs.pick); pointers update the peers
+  (if (== (bget (. xs.el id e) 0 0) 126)
+    (if (bytes.eq (. xs.el id e) (. xa.model me m)) m
+      (let ps (. xa.model peers m) (let k (while j 0 (len ps) r -1 (< r 0) (if (bytes.eq (. xa.peer id (get ps j (zero xa.peer))) (. xs.el id e)) j -1))
+        (let p (new xa.peer (. xs.el id e) (. xs.el text e) (. xs.el x e) (. xs.el y e) (. xa.model now m) (band (. xs.el seed e) 7))
+          (if (>= k 0) (if (< (. xs.el ver e) (. xa.peer t (get ps k (zero xa.peer)))) m (with xa.model m (peers (set ps k (with xa.peer p (t (. xs.el ver e)))))))
+            (with xa.model m (peers (arr (+ (len ps) 1) i (if (< i (len ps)) (get ps i (zero xa.peer)) (with xa.peer p (t (. xs.el ver e))))))))))))
+    (let k (xa.find (. xa.model els m) (. xs.el id e))
+      (if (< k 0) (with xa.model m (els (let es (. xa.model els m) (arr (+ (len es) 1) i (if (< i (len es)) (get es i (zero xs.el)) e)))))
+        (let c (get (. xa.model els m) k (zero xs.el)) (if (xs.newer e c) (with xa.model m (els (set (. xa.model els m) k e))) m))))))
+(def xa.received ((m xa.model) (t bytes)) xa.step ; {"channel":"room","upto":N,"els":"LINES"}
+  (if (not (json.valid t)) (xa.stay m)
+    (let at (json.field t 0 "els") (if (< at 0) (xa.stay m)
+      (let es (xs.lines (json.str-at t at)) (let up (json.int-at t (json.field t 0 "upto") 0)
+        (let m1 (for i 0 (len es) mm m (xa.merge mm (get es i (zero xs.el))))
+          (xa.stay (with xa.model m1 (els (xa.sorted (. xa.model els m1))) (cursor (max up (. xa.model cursor m1))))))))))))
+(def xa.live-ev ((m xa.model) (e ui.ev)) xa.step
+  (case ui.sock (ui.sock-of "xd.live" e)
+    (open () (new xa.step (with xa.model m (online 1)) (xa.fx2 (xa.subscribe m) (make ui.fx after 50 "xd.flush"))))
+    (closed (c) (xa.stay (with xa.model m (online 0))))
+    (message (t) (xa.received m t))
+    (none () (xa.stay m))))
+(def xa.solo ((m xa.model)) (== (len (. xa.model origin m)) 0)) ; no server (origin "" in the flags): a static page, no rooms
+(def xa.share ((m xa.model)) xa.step ; start a room: its id is made here; everything drawn so far goes to it
+  (if (xa.solo m) (xa.stay m) (if (> (len (. xa.model room m)) 0) (xa.stay (with xa.model m (panel 4)))
+    (let id (xa.rid (xa.rand m 11) 0 12) (let es (. xa.model els m)
+      (new xa.step (with xa.model (xa.spend m 12) (room id) (panel 4) (out (arr (len es) i (. xs.el id (get es i (zero xs.el))))) (sending 1))
+        (xa.fx2 (make ui.fx go (bytes.concat "/r/" id)) (make ui.fx socket "xd.live" "/live"))))))))
+(def xa.link ((m xa.model)) bytes (bytes.concat (. xa.model origin m) (bytes.concat "/r/" (. xa.model room m))))
+
+; ---- saving: outside a room the page keeps the scene in the browser (localStorage); in a room the server keeps it
+(def xa.saved ((m xa.model)) xa.step
+  (if (> (len (. xa.model room m)) 0) (xa.flush-later m)
+    (xa.with1 m (make ui.fx store "xd.scene" (xs.unlines (xa.live m))))))
+(def xa.loaded ((m xa.model) (t bytes)) xa.step ; reseeded from this step's time: a static page starts every visit from the same init, and new ids must not repeat stored ones
+  (let r (with xa.model m (seed (rand.seed (bytes.concat (bytes.format-int (. xa.model now m)) (. xa.model me m)))) (rn 0))
+    (if (> (len (. xa.model room m)) 0) (xa.stay r) (xa.stay (with xa.model r (els (xa.sorted (xs.lines t))))))))
+
+; ---- styles: buttons say "prop:value"; the default for new elements changes, and so does every selected element
+(def xa.restyle ((e xs.el) (k bytes) (v bytes)) xs.el
+  (let n (bytes.parse-int v)
+    (if (bytes.eq k "stroke") (with xs.el e (stroke v))
+      (if (bytes.eq k "bg") (if (>= (. xs.el kind e) 3) e (with xs.el e (bg v)))
+        (if (bytes.eq k "fill") (with xs.el e (fill n))
+          (if (bytes.eq k "sw") (with xs.el e (sw n))
+            (if (bytes.eq k "rough") (with xs.el e (rough n))
+              (if (bytes.eq k "op") (with xs.el e (op n))
+                (if (and (bytes.eq k "size") (== (. xs.el kind e) 6)) (with xs.el e (size n) (w (xs.text-w (. xs.el text e) n)) (h (xs.text-h (. xs.el text e) n)))
+                  e)))))))))
+(def xa.set-default ((m xa.model) (k bytes) (v bytes)) xa.model
+  (let n (bytes.parse-int v)
+    (if (bytes.eq k "stroke") (with xa.model m (stroke (xs.color v "#1e1e1e")))
+      (if (bytes.eq k "bg") (with xa.model m (bg (xs.color v "transparent")))
+        (if (bytes.eq k "fill") (with xa.model m (fill (xs.clamp n 0 2)))
+          (if (bytes.eq k "sw") (with xa.model m (sw (xs.clamp n 1 16)))
+            (if (bytes.eq k "rough") (with xa.model m (rough (xs.clamp n 0 2)))
+              (if (bytes.eq k "op") (with xa.model m (op (xs.clamp n 0 100)))
+                (if (bytes.eq k "size") (with xa.model m (size (xs.clamp n 8 200)))
+                  (if (bytes.eq k "bgx") (with xa.model m (bgx (not (. xa.model bgx m))))
+                    (if (bytes.eq k "scale") (with xa.model m (scale (xs.clamp n 100 400))) m)))))))))))
+(def xa.style ((m xa.model) (arg bytes)) xa.step
+  (let k (bytes.split-nth arg 58 0) (let v (bytes.split-nth arg 58 1) (let m1 (xa.set-default m k v) (let s (xa.selected m1)
+    (if (or (== (len s) 0) (or (bytes.eq k "bgx") (bytes.eq k "scale"))) (xa.stay m1)
+      (xa.saved (xa.remember (for i 0 (len s) mm m1 (xa.edit mm (xa.restyle (get s i (zero xs.el)) k v))) s))))))))
+(def xa.each-sel ((m xa.model) kind) xa.model ; 0 delete, 1 to front, 2 to back, 3 nudge (sx, sy) by mx: dx, my: dy
+  (let s (xa.selected m) (let top (xa.ztop m) (let low (- (for i 0 (len (. xa.model els m)) z 0 (min z (. xs.el z (get (. xa.model els m) i (zero xs.el))))) (len s))
+    (xa.remember (for i 0 (len s) mm m (let e (get s i (zero xs.el))
+        (xa.edit mm (if (== kind 0) (with xs.el e (del 1)) (if (== kind 1) (with xs.el e (z (+ top i))) (if (== kind 2) (with xs.el e (z (+ low i))) e))))))
+      s)))))
+(def xa.nudge ((m xa.model) dx dy) xa.model
+  (let s (xa.selected m) (xa.remember (for i 0 (len s) mm m (xa.edit mm (xa.shift (get s i (zero xs.el)) dx dy))) s)))
+(def xa.paste ((m xa.model) (lines bytes) off) xa.model ; copies of the elements in lines, new ids, moved by off, selected
+  (let es (xs.lines lines) (let top (xa.ztop m)
+    (let ids (arr (len es) i (xa.rid (xa.rand m (+ 100 i)) 0 10))
+      (let m1 (for i 0 (len es) mm (xa.spend m (+ 200 (len es))) (let e (get es i (zero xs.el))
+          (xa.edit mm (with xs.el (xa.shift e off off) (id (get ids i "")) (z (+ top i)) (del 0) (ver 0)))))
+        (xa.remember (with xa.model m1 (sel ids) (els (xa.sorted (. xa.model els m1)))) (arr (len ids) i (with xs.el (xa.get m1 (get ids i "")) (del 1)))))))))
+(def xa.clear ((m xa.model)) xa.model
+  (let s (xa.live m) (xa.remember (for i 0 (len s) mm (with xa.model m (sel (arr 0 i ""))) (xa.edit mm (with xs.el (get s i (zero xs.el)) (del 1)))) s)))
+(def xa.zoom-by ((m xa.model) z) xa.model (xa.zoom-at m (max 10 (min 3000 z)) (/ (. xa.model vw m) 2) (/ (. xa.model vh m) 2)))
+(def xa.fit ((m xa.model)) xa.model ; zoom and scroll so the whole drawing shows
+  (let b (xs.scene-box (xa.live m)) (if (< (. xs.bx x1 b) (. xs.bx x0 b)) (with xa.model m (ox 0) (oy 0) (zoom 100))
+    (let w (+ 80 (- (. xs.bx x1 b) (. xs.bx x0 b))) (let h (+ 80 (- (. xs.bx y1 b) (. xs.bx y0 b)))
+      (let z (max 10 (min 100 (min (/ (* (. xa.model vw m) 100) w) (/ (* (. xa.model vh m) 100) h))))
+        (with xa.model m (zoom z) (ox (- (/ (+ (. xs.bx x0 b) (. xs.bx x1 b)) 2) (/ (* (/ (. xa.model vw m) 2) 100) z)))
+          (oy (- (/ (+ (. xs.bx y0 b) (. xs.bx y1 b)) 2) (/ (* (/ (. xa.model vh m) 2) 100) z))))))))))
+
+; ---- the .excalidraw file format (JSON, https://docs.excalidraw.com/docs/codebase/json-schema): saved and opened,
+; so drawings move between this app and Excalidraw.  Numbers there are floats; here they are rounded to whole pixels.
+(def xa.types () bytes "rectangle diamond ellipse arrow line freedraw text")
+(def xa.fills () bytes "hachure cross-hatch solid")
+(def xa.word-at ((list bytes) (w bytes)) (while k 0 (bytes.split-count list 32) r -1 (< r 0) (if (bytes.eq (bytes.split-nth list 32 k) w) k -1)))
+(def xa.jnum ((s bytes) at) ; a JSON number rounded to an int (0 if absent; exponents read as 0)
+  (if (< at 0) 0 (let p (json.skip-ws s at) (let ng (== (bget s p 0) 45) (let q (if ng (+ p 1) p)
+    (let z (while i 0 19 z 0 (let c (bget s (+ q i) 0) (and (>= c 48) (<= c 57))) (+ (* z 10) (- (bget s (+ q i) 48) 48)))
+      (let d (while i 0 20 d 0 (let c (bget s (+ q i) 0) (and (>= c 48) (<= c 57))) (+ d 1))
+        (let up (and (== (bget s (+ q d) 0) 46) (>= (bget s (+ (+ q d) 1) 0) 53))
+          (let v (+ z (if up 1 0)) (if (or (== (bget s (+ q d) 0) 101) (== (bget s (+ q d) 0) 69)) 0 (if ng (- 0 v) v)))))))))))
+(def xa.jfield ((s bytes) o (k bytes)) (json.field s o k))
+(def xa.jstr ((s bytes) o (k bytes)) bytes (let a (json.field s o k) (if (< a 0) "" (json.str-at s a))))
+(def xa.from-json ((s bytes) o z) xs.el ; one element object; id "" if its type is not one we draw
+  (let kind (xa.word-at (xa.types) (xa.jstr s o "type")) (let id (xa.jstr s o "id")
+    (if (or (< kind 0) (not (xs.id-ok id))) (zero xs.el)
+      (let pa (json.field s o "points") (let ps (if (< pa 0) (arr 0 i 0) (json.elements s pa)) (let n (min (len ps) 10000)
+        (let x (xa.jnum s (json.field s o "x")) (let y (xa.jnum s (json.field s o "y"))
+          (xs.fix (new xs.el id kind x y (xa.jnum s (json.field s o "width")) (xa.jnum s (json.field s o "height"))
+            (if (or (< kind 3) (> kind 5)) (arr 0 i 0)
+              (arr (* 2 n) i (let pt (get ps (/ i 2) -1) (xa.jnum s (json.at s pt (band i 1))))))
+            (xa.jstr s o "strokeColor") (xa.jstr s o "backgroundColor") (max 0 (xa.word-at (xa.fills) (xa.jstr s o "fillStyle")))
+            (max 1 (xa.jnum s (json.field s o "strokeWidth"))) (xa.jnum s (json.field s o "roughness")) (let a (json.field s o "opacity") (if (< a 0) 100 (xa.jnum s a)))
+            (xa.jstr s o "text") (let f (xa.jnum s (json.field s o "fontSize")) (if (== f 0) 20 f)) (band (xa.jnum s (json.field s o "seed")) 2147483647)
+            (xa.jnum s (json.field s o "version")) (xa.jnum s (json.field s o "versionNonce")) (json.bool-at s (json.field s o "isDeleted") 0) z)))))))))))
+(def xa.import ((m xa.model) (t bytes)) xa.step ; a .excalidraw file replaces the drawing (undo brings the old one back)
+  (if (not (json.valid t)) (xa.stay (with xa.model m (note "That file is not a drawing.")))
+    (let at (json.field t 0 "elements") (if (< at 0) (xa.stay (with xa.model m (note "That file has no elements.")))
+      (let ps (json.elements t at) (let es (arr (len ps) i (xa.from-json t (get ps i 0) i))
+        (let ok (sort.starts (arr (len es) i (let e (get es i (zero xs.el)) (and (> (len (. xs.el id e)) 0) (not (. xs.el del e))))))
+          (let m1 (xa.clear m) (let base (xa.ztop m1)
+            (let m2 (for i 0 (len ok) mm m1 (let e (get es (get ok i 0) (zero xs.el)) (let c (xa.get mm (. xs.el id e))
+                (xa.edit mm (with xs.el e (z (+ base i)) (ver (max (. xs.el ver e) (. xs.el ver c))))))))
+              (xa.saved (xa.fit (with xa.model m2 (els (xa.sorted (. xa.model els m2))) (undo (. xa.model undo m1)) (note ""))))))))))))))
+(def xa.to-json ((e xs.el)) json
+  (let k (. xs.el kind e) (let n (xs.npts e)
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "id" (json.str (. xs.el id e))) (json.f "type" (json.str (bytes.split-nth (xa.types) 32 k))))
+      (json.f+ (json.f+ (json.f "x" (json.int (. xs.el x e))) (json.f "y" (json.int (. xs.el y e)))) (json.f+ (json.f "width" (json.int (if (xs.lined e) (- (. xs.bx x1 (xs.box e)) (. xs.bx x0 (xs.box e))) (. xs.el w e))))
+        (json.f "height" (json.int (if (xs.lined e) (- (. xs.bx y1 (xs.box e)) (. xs.bx y0 (xs.box e))) (. xs.el h e)))))))
+      (json.f+ (json.f+ (json.f+ (json.f "angle" (json.int 0)) (json.f "strokeColor" (json.str (. xs.el stroke e))))
+          (json.f+ (json.f "backgroundColor" (json.str (. xs.el bg e))) (json.f "fillStyle" (json.str (bytes.split-nth (xa.fills) 32 (. xs.el fill e))))))
+        (json.f+ (json.f+ (json.f+ (json.f "strokeWidth" (json.int (. xs.el sw e))) (json.f "strokeStyle" (json.str "solid"))) (json.f+ (json.f "roughness" (json.int (. xs.el rough e))) (json.f "opacity" (json.int (. xs.el op e)))))
+          (json.f+ (json.f+ (json.f+ (json.f "groupIds" (json.empty-arr)) (json.f "frameId" (json.null))) (json.f+ (json.f "roundness" (json.null)) (json.f "seed" (json.int (. xs.el seed e)))))
+            (json.f+ (json.f+ (json.f+ (json.f "version" (json.int (. xs.el ver e))) (json.f "versionNonce" (json.int (band (. xs.el nonce e) 2147483647)))) (json.f+ (json.f "isDeleted" (json.bool 0)) (json.f "boundElements" (json.null))))
+              (json.f+ (json.f+ (json.f "updated" (json.int 1)) (json.f+ (json.f "link" (json.null)) (json.f "locked" (json.bool 0))))
+                (if (== k 6) (json.f+ (json.f+ (json.f+ (json.f "text" (json.str (. xs.el text e))) (json.f "originalText" (json.str (. xs.el text e)))) (json.f+ (json.f "fontSize" (json.int (. xs.el size e))) (json.f "fontFamily" (json.int 1))))
+                    (json.f+ (json.f+ (json.f "textAlign" (json.str "left")) (json.f "verticalAlign" (json.str "top"))) (json.f+ (json.f "containerId" (json.null)) (json.f "lineHeight" (json.num "1.25")))))
+                  (if (xs.lined e)
+                    (json.f+ (json.f "points" (json.list (arr n i (json.ints (arr 2 j (get (. xs.el pts e) (+ (* 2 i) j) 0))))))
+                      (if (== k 5) (json.f+ (json.f "pressures" (json.empty-arr)) (json.f "simulatePressure" (json.bool 1)))
+                        (json.f+ (json.f+ (json.f "startBinding" (json.null)) (json.f "endBinding" (json.null)))
+                          (json.f+ (json.f "startArrowhead" (json.null)) (json.f "endArrowhead" (if (== k 3) (json.str "arrow") (json.null)))))))
+                    (json.nofields)))))))))))))
+(def xa.file ((m xa.model)) bytes
+  (let es (xa.live m)
+    (json.bytes (json.obj (json.f+ (json.f+ (json.f "type" (json.str "excalidraw")) (json.f+ (json.f "version" (json.int 2)) (json.f "source" (json.str (. xa.model origin m)))))
+      (json.f+ (json.f "elements" (json.list (arr (len es) i (xa.to-json (get es i (zero xs.el))))))
+        (json.f+ (json.f "appState" (json.obj (json.f+ (json.f "viewBackgroundColor" (json.str "#ffffff")) (json.f "gridSize" (json.null))))) (json.f "files" (json.empty-obj)))))))))
+
+; ---- buttons and keys
+(def xa.png-fx ((m xa.model)) ui.fx (make ui.fx png "drawing.png" (xs.svg-doc (xa.live m) 20 (if (. xa.model bgx m) "#ffffff" "")) (. xa.model scale m) ""))
+(def xa.act ((m xa.model) (a bytes)) xa.step
+  (if (bytes.eq a "delete") (xa.saved (with xa.model (xa.each-sel m 0) (sel (arr 0 i ""))))
+    (if (bytes.eq a "front") (xa.saved (let r (xa.each-sel m 1) (with xa.model r (els (xa.sorted (. xa.model els r))))))
+      (if (bytes.eq a "back") (xa.saved (let r (xa.each-sel m 2) (with xa.model r (els (xa.sorted (. xa.model els r))))))
+        (if (bytes.eq a "dup") (xa.saved (xa.paste m (xs.unlines (xa.selected m)) 10))
+          (if (bytes.eq a "copy") (xa.stay (with xa.model m (clip (xs.unlines (xa.selected m)))))
+            (if (bytes.eq a "cut") (xa.saved (with xa.model (xa.each-sel (with xa.model m (clip (xs.unlines (xa.selected m)))) 0) (sel (arr 0 i ""))))
+              (if (bytes.eq a "paste") (if (== (len (. xa.model clip m)) 0) (xa.stay m) (xa.saved (xa.paste m (. xa.model clip m) 20)))
+                (if (bytes.eq a "all") (let es (xa.live m) (xa.stay (with xa.model m (tool 0) (sel (arr (len es) i (. xs.el id (get es i (zero xs.el))))))))
+                  (if (or (bytes.eq a "undo") (bytes.eq a "redo")) (xa.saved (xa.undo m (bytes.eq a "undo")))
+                    (if (bytes.eq a "clear") (xa.saved (with xa.model (xa.clear m) (panel 0)))
+                      (if (bytes.eq a "zoom-in") (xa.stay (xa.zoom-by m (+ (. xa.model zoom m) 10)))
+                        (if (bytes.eq a "zoom-out") (xa.stay (xa.zoom-by m (- (. xa.model zoom m) 10)))
+                          (if (bytes.eq a "zoom-reset") (xa.stay (xa.zoom-by m 100))
+                            (if (bytes.eq a "fit") (xa.stay (xa.fit m))
+                              (if (bytes.eq a "lock") (xa.stay (with xa.model m (lock (not (. xa.model lock m)))))
+                                (if (bytes.eq a "menu") (xa.stay (with xa.model m (panel (if (== (. xa.model panel m) 1) 0 1))))
+                                  (if (bytes.eq a "export") (xa.stay (with xa.model m (panel 2)))
+                                    (if (bytes.eq a "help") (xa.stay (with xa.model m (panel 3)))
+                                      (if (bytes.eq a "share") (xa.share m)
+                                        (if (bytes.eq a "close") (xa.stay (with xa.model m (panel 0)))
+                                          (if (bytes.eq a "png") (xa.with1 m (xa.png-fx m))
+                                            (if (bytes.eq a "svg") (xa.with1 m (make ui.fx download "drawing.svg" "image/svg+xml" (xs.svg-doc (xa.live m) 20 (if (. xa.model bgx m) "#ffffff" ""))))
+                                              (if (bytes.eq a "save") (xa.with1 (with xa.model m (panel 0)) (make ui.fx download "drawing.excalidraw" "application/json" (xa.file m)))
+                                                (if (bytes.eq a "link") (xa.with1 (with xa.model m (note "Link copied.")) (make ui.fx copy (xa.link m)))
+                                                  (if (bytes.eq a "leave") (new xa.step (with xa.model m (room "") (online 0) (panel 0) (peers (arr 0 i (zero xa.peer))) (out (arr 0 i "")))
+                                                      (arr 3 i (if (== i 0) (make ui.fx hangup "xd.live") (if (== i 1) (make ui.fx go "/") (make ui.fx store "xd.scene" (xs.unlines (xa.live m)))))))
+                                                    (xa.stay m)))))))))))))))))))))))))))
+(def xa.tool-keys () bytes "v r d o a l p t e h")
+(def xa.key ((m xa.model) (k bytes)) xa.step
+  (let t (xa.word-at (xa.tool-keys) k) (let d (if (== (len k) 1) (- (bget k 0 0) 48) -1)
+    (if (>= t 0) (xa.stay (with xa.model m (tool (if (== t 8) 8 (if (== t 9) 9 t))) (sel (if (== t 0) (. xa.model sel m) (arr 0 i "")))))
+      (if (and (>= d 0) (<= d 8)) (xa.stay (with xa.model m (tool (if (== d 0) 8 d))))
+        (if (or (bytes.eq k "Delete") (bytes.eq k "Backspace")) (xa.act m "delete")
+          (if (bytes.eq k "Escape") (xa.stay (with xa.model m (sel (arr 0 i "")) (panel 0) (tool 0)))
+            (if (bytes.eq k "q") (xa.act m "lock")
+              (if (bytes.eq k "?") (xa.act m "help")
+                (if (bytes.eq k "ctrl+z") (xa.act m "undo")
+                  (if (or (bytes.eq k "ctrl+Z") (bytes.eq k "ctrl+y")) (xa.act m "redo")
+                    (if (bytes.eq k "ctrl+a") (xa.act m "all")
+                      (if (bytes.eq k "ctrl+d") (xa.act m "dup")
+                        (if (bytes.eq k "ctrl+c") (xa.act m "copy")
+                          (if (bytes.eq k "ctrl+x") (xa.act m "cut")
+                            (if (bytes.eq k "ctrl+v") (xa.act m "paste")
+                              (if (bytes.eq k "ctrl+s") (xa.act m "save")
+                                (if (bytes.eq k "ctrl+e") (xa.act m "export")
+                                  (if (or (bytes.eq k "ctrl+=") (bytes.eq k "ctrl++")) (xa.act m "zoom-in")
+                                    (if (bytes.eq k "ctrl+-") (xa.act m "zoom-out")
+                                      (if (bytes.eq k "ctrl+0") (xa.act m "zoom-reset")
+                                        (if (bytes.eq k "!") (xa.act m "fit")
+                                          (if (bytes.starts-with k "Arrow") (xa.saved (xa.arrow m k 1))
+                                            (if (bytes.starts-with k "shift+Arrow") (xa.saved (xa.arrow m (bytes.slice k 6 (len k)) 10))
+                                              (xa.stay m)))))))))))))))))))))))))
+(def xa.arrow ((m xa.model) (k bytes) n) xa.model
+  (xa.nudge m (if (bytes.eq k "ArrowLeft") (- 0 n) (if (bytes.eq k "ArrowRight") n 0)) (if (bytes.eq k "ArrowUp") (- 0 n) (if (bytes.eq k "ArrowDown") n 0))))
+
+; ---- the view
+(def xa.at ((k bytes) (v bytes)) html.attrs (html.attr k v))
+(def xa.cls ((c bytes)) html.attrs (html.attr "class" c))
+(def xa.div ((c bytes) (body html)) html (html.el "div" (xa.cls c) body))
+(def xa.icon ((d bytes)) html
+  (html.el "svg" (html.attrs+ (html.attrs3 (xa.at "viewBox" "0 0 24 24") (xa.at "width" "20") (xa.at "height" "20"))
+      (html.attrs+ (html.attrs3 (xa.at "fill" "none") (xa.at "stroke" "currentColor") (xa.at "stroke-width" "1.75")) (html.attrs+ (xa.at "stroke-linecap" "round") (html.attrs+ (xa.at "stroke-linejoin" "round") (xa.at "aria-hidden" "true")))))
+    (html.el "path" (xa.at "d" d) (html.empty))))
+(def xa.button ((ev bytes) (arg bytes) (label bytes) (c bytes) on (body html)) html
+  (html.el "button" (html.attrs+ (html.attrs3 (xa.at "type" "button") (xa.cls (if on (bytes.concat c " on") c)) (xa.at "data-ev" ev))
+      (html.attrs+ (html.attrs3 (xa.at "data-arg" arg) (xa.at "title" label) (xa.at "aria-label" label)) (xa.at "aria-pressed" (if on "true" "false"))))
+    body))
+(def xa.tool-names () bytes "Selection,Rectangle,Diamond,Ellipse,Arrow,Line,Draw,Text,Eraser,Hand")
+(def xa.tool-icons () bytes "M6 3l11 8.5-4.8 1 3 6-2.2 1.1-3-6L6 17z|M4 6h16v12H4z|M12 3l9 9-9 9-9-9z|M3 12a9 7 0 1 0 18 0a9 7 0 1 0-18 0|M4 20L20 4M20 4h-8M20 4v8|M4 20L20 4|M3 17c3-6 5-6 7-2s4 4 6-2 3-6 5-4|M5 7V4h14v3M12 4v16M9 20h6|M8 20h12M4.5 15.5l9-9 5.5 5.5-8.5 8.5H8z|M8 13V6a1.5 1.5 0 0 1 3 0v5V4a1.5 1.5 0 0 1 3 0v7V5a1.5 1.5 0 0 1 3 0v8c0 4-3 7-7 7-3 0-5-2-6-4l-2-4a1.5 1.5 0 0 1 2.6-1.5L8 13")
+(def xa.tool-key () bytes "1 2 3 4 5 6 7 8 0 H")
+(def xa.toolbar ((m xa.model)) html
+  (html.el "div" (html.attrs+ (xa.cls "xd-tools island") (html.attrs+ (xa.at "role" "toolbar") (xa.at "aria-label" "Tools")))
+    (html.cat (xa.button "xd.act" "lock" "Keep selected tool active after drawing — Q" "xd-lock" (. xa.model lock m) (xa.icon (if (. xa.model lock m) "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5z" "M7 11V8a5 5 0 0 1 9.6-2M5 11h14v10H5z")))
+      (html.join (arr 10 i (xa.button "xd.tool" (bytes.format-int i) (bytes.cat3 (bytes.split-nth (xa.tool-names) 44 i) " — " (bytes.split-nth (xa.tool-key) 32 i)) "xd-tool" (== (. xa.model tool m) i)
+        (html.cat (xa.icon (bytes.split-nth (xa.tool-icons) 124 i)) (html.el "span" (xa.cls "k") (html.text (bytes.split-nth (xa.tool-key) 32 i))))))))))
+(def xa.strokes () bytes "#1e1e1e #e03131 #2f9e44 #1971c2 #f08c00")
+(def xa.bgs () bytes "transparent #ffc9c9 #b2f2bb #a5d8ff #ffec99")
+(def xa.swatch ((k bytes) (c bytes) on) html
+  (xa.button "xd.set" (bytes.cat3 k ":" c) c (if (bytes.eq c "transparent") "sw clear" "sw") on
+    (html.el "span" (xa.at "style" (bytes.concat "background:" c)) (html.empty))))
+(def xa.row ((title bytes) (body html)) html (html.cat (html.el "h3" (html.no-attrs) (html.text title)) (xa.div "row" body)))
+(def xa.choice ((k bytes) (vals bytes) (names bytes) (icons bytes) cur) html
+  (html.join (arr (bytes.split-count vals 32) i (let v (bytes.split-nth vals 32 i)
+    (xa.button "xd.set" (bytes.cat3 k ":" v) (bytes.split-nth names 44 i) "opt" (== (bytes.parse-int v) cur) (xa.icon (bytes.split-nth icons 124 i)))))))
+(def xa.props ((m xa.model)) html ; the style panel: for the tool in hand, or for what is selected
+  (let s (xa.selected m) (let one (get s 0 (zero xs.el)) (let has (> (len s) 0) (let t (. xa.model tool m)
+    (if (or (and (not has) (or (== t 0) (>= t 8))) (== (. xa.model mode m) 2)) (html.empty)
+      (let stroke (if has (. xs.el stroke one) (. xa.model stroke m)) (let bg (if has (. xs.el bg one) (. xa.model bg m)) (let k (if has (. xs.el kind one) (xa.kind-of-tool t))
+        (html.el "aside" (html.attrs+ (xa.cls "xd-props island") (xa.at "aria-label" "Style"))
+          (html.join (arr 8 i
+            (if (== i 0) (xa.row "Stroke" (html.join (arr 5 j (let c (bytes.split-nth (xa.strokes) 32 j) (xa.swatch "stroke" c (bytes.eq c stroke))))))
+              (if (== i 1) (if (>= k 3) (html.empty) (xa.row "Background" (html.join (arr 5 j (let c (bytes.split-nth (xa.bgs) 32 j) (xa.swatch "bg" c (bytes.eq c bg)))))))
+                (if (== i 2) (if (or (>= k 3) (bytes.eq bg "transparent")) (html.empty)
+                    (xa.row "Fill" (xa.choice "fill" "0 1 2" "Hachure,Cross-hatch,Solid" "M4 20L20 4M4 14L14 4M10 20L20 10|M4 20L20 4M4 14L14 4M10 20L20 10M4 4l16 16|M4 4h16v16H4z" (if has (. xs.el fill one) (. xa.model fill m)))))
+                  (if (== i 3) (if (== k 6) (html.empty) (xa.row "Stroke width" (xa.choice "sw" "1 2 4" "Thin,Bold,Extra bold" "M4 12h16|M4 12h16M4 13h16|M4 11h16M4 12h16M4 13h16M4 14h16" (if has (. xs.el sw one) (. xa.model sw m)))))
+                    (if (== i 4) (if (or (== k 5) (== k 6)) (html.empty) (xa.row "Sloppiness" (xa.choice "rough" "0 1 2" "Architect,Artist,Cartoonist" "M4 17c4-1 12-9 16-10|M4 17c3-3 5 1 8-3s5-4 8-7|M4 17c2-5 4 2 6-3s3 4 5-2 3-3 5-5" (if has (. xs.el rough one) (. xa.model rough m)))))
+                      (if (== i 5) (if (!= k 6) (html.empty) (xa.row "Font size" (xa.choice "size" "16 20 28 36" "Small,Medium,Large,Very large" "M9 17l3-9 3 9M10 14h4|M8 18l4-12 4 12M9.5 14h5|M7 19l5-15 5 15M8.6 14h6.8|M6 20l6-17 6 17M8 14h8" (if has (. xs.el size one) (. xa.model size m)))))
+                        (if (== i 6) (xa.row "Opacity" (html.void "input" (html.attrs+ (html.attrs3 (xa.at "type" "range") (xa.at "min" "0") (xa.at "max" "100"))
+                            (html.attrs+ (html.attrs3 (xa.at "step" "10") (xa.at "value" (bytes.format-int (if has (. xs.el op one) (. xa.model op m)))) (xa.at "data-ev" "xd.op")) (xa.at "aria-label" "Opacity")))))
+                          (if (not has) (html.empty)
+                            (xa.row "Actions" (html.cat4 (xa.button "xd.act" "back" "Send to back" "opt" 0 (xa.icon "M8 8h12v12H8zM4 4h12v4M4 4v12h4"))
+                              (xa.button "xd.act" "front" "Bring to front" "opt" 0 (xa.icon "M4 4h12v12H4zM20 8v12H8v-4"))
+                              (xa.button "xd.act" "dup" "Duplicate — Ctrl+D" "opt" 0 (xa.icon "M8 8h12v12H8zM4 16V4h12"))
+                              (xa.button "xd.act" "delete" "Delete — Del" "opt" 0 (xa.icon "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"))))))))))))))))))))))))
+(def xa.menu ((m xa.model)) html
+  (html.cat (xa.button "xd.act" "menu" "Menu" "xd-menu-btn island" (== (. xa.model panel m) 1) (xa.icon "M4 7h16M4 12h16M4 17h16"))
+    (if (!= (. xa.model panel m) 1) (html.empty)
+      (html.el "nav" (html.attrs+ (xa.cls "xd-menu island") (xa.at "aria-label" "Menu"))
+        (html.join (arr 7 i
+          (if (== i 0) (html.el "label" (xa.cls "item") (html.cat (xa.icon "M4 20h16M12 4v12M7 9l5-5 5 5") (html.cat (html.text "Open…")
+              (html.void "input" (html.attrs+ (html.attrs3 (xa.at "type" "file") (xa.at "accept" ".excalidraw,.json,application/json") (xa.at "data-ev" "xd.open")) (xa.at "hidden" ""))))))
+            (if (== i 1) (xa.button "xd.act" "save" "Save to… — Ctrl+S" "item" 0 (html.cat (xa.icon "M4 20h16M12 16V4M7 11l5 5 5-5") (html.text "Save to…")))
+              (if (== i 2) (xa.button "xd.act" "export" "Export image… — Ctrl+E" "item" 0 (html.cat (xa.icon "M4 5h16v14H4zM4 15l5-5 4 4 3-3 4 4") (html.text "Export image…")))
+                (if (== i 3) (if (xa.solo m) (html.empty) (xa.button "xd.act" "share" "Live collaboration…" "item" 0 (html.cat (xa.icon "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21v-1a7 7 0 0 1 14 0v1M17 11a3 3 0 1 0 0-6M22 21v-1a5 5 0 0 0-4-5") (html.text "Live collaboration…"))))
+                  (if (== i 4) (xa.button "xd.act" "help" "Help — ?" "item" 0 (html.cat (xa.icon "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.7M12 17h.01") (html.text "Help")))
+                    (if (== i 5) (xa.button "xd.act" "clear" "Reset the canvas" "item danger" 0 (html.cat (xa.icon "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3") (html.text "Reset the canvas")))
+                      (html.el "p" (xa.cls "about") (html.cat (html.text "A port of ") (html.cat (html.el "a" (html.attrs+ (xa.at "href" "https://github.com/excalidraw/excalidraw") (xa.at "target" "_blank")) (html.text "Excalidraw"))
+                        (html.cat (html.text " to ") (html.el "a" (html.attrs+ (xa.at "href" "https://github.com/d12/pure") (xa.at "target" "_blank")) (html.text "Pure"))))))))))))))))))
+(def xa.colors () bytes "#e03131 #2f9e44 #1971c2 #f08c00 #9c36b5 #0c8599 #e8590c #5c940d")
+(def xa.initials ((name bytes)) bytes (bytes.concat (bytes.slice name 0 1) (bytes.slice (bytes.split-nth name 32 1) 0 1)))
+(def xa.fresh ((m xa.model) (p xa.peer)) (< (- (. xa.model now m) (. xa.peer t p)) 60000))
+(def xa.topright ((m xa.model)) html
+  (if (== (len (. xa.model room m)) 0) (if (xa.solo m) (html.empty) (xa.button "xd.act" "share" "Live collaboration" "xd-share" 0 (html.text "Share")))
+    (let ps (. xa.model peers m)
+      (html.cat (xa.div "xd-peers" (html.cat (html.el "span" (html.attrs+ (xa.cls "av me") (xa.at "title" (bytes.concat (. xa.model name m) " (you)"))) (html.text (xa.initials (. xa.model name m))))
+          (html.join (arr (len ps) i (let p (get ps i (zero xa.peer)) (if (not (xa.fresh m p)) (html.empty)
+            (html.el "span" (html.attrs+ (xa.cls "av") (html.attrs+ (xa.at "title" (. xa.peer name p)) (xa.at "style" (bytes.concat "background:" (bytes.split-nth (xa.colors) 32 (. xa.peer col p))))))
+              (html.text (xa.initials (. xa.peer name p))))))))))
+        (xa.button "xd.act" "share" "Live collaboration" (if (. xa.model online m) "xd-share live" "xd-share") 0 (html.text (if (. xa.model online m) "Live" "Connecting…")))))))
+(def xa.bottom ((m xa.model)) html
+  (xa.div "xd-bottom" (html.cat
+    (xa.div "island zoom" (html.cat3 (xa.button "xd.act" "zoom-out" "Zoom out — Ctrl+-" "opt" 0 (xa.icon "M5 12h14"))
+      (xa.button "xd.act" "zoom-reset" "Reset zoom — Ctrl+0" "pct" 0 (html.text (bytes.concat (bytes.format-int (. xa.model zoom m)) "%")))
+      (xa.button "xd.act" "zoom-in" "Zoom in — Ctrl+=" "opt" 0 (xa.icon "M5 12h14M12 5v14"))))
+    (xa.div "island undo" (html.cat (xa.button "xd.act" "undo" "Undo — Ctrl+Z" "opt" 0 (xa.icon "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"))
+      (xa.button "xd.act" "redo" "Redo — Ctrl+Shift+Z" "opt" 0 (xa.icon "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3")))))))
+(def xa.refresh ((m xa.model)) xa.model ; each element's rendering, made again only when its version changed
+  (let es (. xa.model els m) (let d (. xa.model drawn m)
+    (with xa.model m (drawn (arr (len es) i (let e (get es i (zero xs.el)) (let c (get d i (xa.nodraw))
+      (if (and (bytes-same (. xa.drawn id c) (. xs.el id e)) (and (== (. xa.drawn ver c) (. xs.el ver e)) (== (. xa.drawn nonce c) (. xs.el nonce e)))) c
+        (new xa.drawn (. xs.el id e) (. xs.el ver e) (. xs.el nonce e) (xs.draw e)))))))))))
+(def xa.scene ((m xa.model)) html ; the cached renderings, minus the text being typed
+  (let d (. xa.model drawn m) (let typing (== (. xa.model mode m) 7)
+    (html.join (arr (len d) i (let c (get d i (xa.nodraw)) (if (and typing (bytes-same (. xa.drawn id c) (. xa.model cur m))) (html.empty) (. xa.drawn h c))))))))
+(def xa.rect-at (x0 y0 x1 y1 (a html.attrs)) html
+  (html.el "rect" (html.attrs+ (html.attrs3 (xa.at "x" (bytes.format-int x0)) (xa.at "y" (bytes.format-int y0)) (xa.at "width" (bytes.format-int (- x1 x0)))) (html.attrs+ (xa.at "height" (bytes.format-int (- y1 y0))) a)) (html.empty)))
+(def xa.handles ((m xa.model) (w bytes)) html ; the four corner handles of a single selected element
+  (let b (xa.sel-box m) (let p (xa.pad m) (let hs (/ 400 (. xa.model zoom m))
+    (html.join (arr 4 i
+      (let hx (if (or (== i 0) (== i 3)) (- (. xs.bx x0 b) p) (+ (. xs.bx x1 b) p))
+        (let hy (if (<= i 1) (- (. xs.bx y0 b) p) (+ (. xs.bx y1 b) p))
+          (xa.rect-at (- hx hs) (- hy hs) (+ hx hs) (+ hy hs) (html.attrs+ (xa.cls "handle") (xa.at "stroke-width" w)))))))))))
+(def xa.overlay ((m xa.model)) html ; selection boxes, resize handles, the box being dragged out
+  (let s (xa.selected m) (let p (xa.pad m) (let w (xs.n (/ 10000 (. xa.model zoom m)))
+    (html.cat3
+      (html.join (arr (len s) i (let b (xs.box (get s i (zero xs.el)))
+        (xa.rect-at (- (. xs.bx x0 b) p) (- (. xs.bx y0 b) p) (+ (. xs.bx x1 b) p) (+ (. xs.bx y1 b) p) (html.attrs+ (xa.cls "selbox") (xa.at "stroke-width" w))))))
+      (if (< (xa.on-handle-any m) 0) (html.empty) (xa.handles m w))
+      (if (!= (. xa.model mode m) 4) (html.empty)
+        (xa.rect-at (min (. xa.model sx m) (. xa.model mx m)) (min (. xa.model sy m) (. xa.model my m)) (max (. xa.model sx m) (. xa.model mx m)) (max (. xa.model sy m) (. xa.model my m))
+          (html.attrs+ (xa.cls "boxsel") (xa.at "stroke-width" w)))))))))
+(def xa.on-handle-any ((m xa.model)) (let s (xa.selected m) (if (and (== (len s) 1) (!= (. xs.el kind (get s 0 (zero xs.el))) 6)) 0 -1)))
+(def xa.cursors ((m xa.model)) html ; collaborators' pointers, the same size at any zoom
+  (let ps (. xa.model peers m) (let k (xs.n (/ 10000 (. xa.model zoom m)))
+    (html.join (arr (len ps) i (let p (get ps i (zero xa.peer)) (if (not (xa.fresh m p)) (html.empty)
+      (let c (bytes.split-nth (xa.colors) 32 (. xa.peer col p))
+        (html.el "g" (html.attrs+ (xa.at "data-key" (. xa.peer id p)) (html.attrs+ (xa.cls "peer") (xa.at "transform" (bytes.concat (bytes.cat3 "translate(" (bytes.format-int (. xa.peer x p)) " ") (bytes.cat3 (bytes.format-int (. xa.peer y p)) ") scale(" (bytes.concat k ")"))))))
+          (html.cat (html.el "path" (html.attrs+ (xa.at "d" "M0,0L0,17L4.5,13L8,20.5L10.5,19.5L7,12.2L12.5,12Z") (html.attrs+ (xa.at "fill" c) (xa.at "stroke" "#fff"))) (html.empty))
+            (html.el "text" (html.attrs+ (html.attrs3 (xa.at "x" "14") (xa.at "y" "30") (xa.at "fill" c)) (xa.cls "peer-name")) (html.text (. xa.peer name p)))))))))))))
+(def xa.canvas-keys () bytes "v r d o a l p t e h q 0 1 2 3 4 5 6 7 8 9 ? ! Delete Backspace Escape ctrl+z ctrl+Z ctrl+y ctrl+a ctrl+d ctrl+c ctrl+x ctrl+v ctrl+s ctrl+e ctrl+= ctrl++ ctrl+- ctrl+0 ArrowLeft ArrowRight ArrowUp ArrowDown shift+ArrowLeft shift+ArrowRight shift+ArrowUp shift+ArrowDown")
+(def xa.canvas ((m xa.model)) html
+  (let z (. xa.model zoom m)
+    (html.el "svg" (html.attrs+ (html.attrs3 (xa.at "id" "xd-canvas") (xa.at "data-pointer" "xd.p") (xa.at "data-keydown" "xd.k"))
+        (html.attrs+ (html.attrs3 (xa.at "data-global" "") (xa.at "data-keys" (xa.canvas-keys)) (xa.at "role" "img")) (xa.at "aria-label" "Drawing canvas")))
+      (html.el "g" (xa.at "transform" (bytes.concat (bytes.cat3 "scale(" (xs.n z) ") translate(") (bytes.cat3 (bytes.format-int (- 0 (. xa.model ox m))) " " (bytes.concat (bytes.format-int (- 0 (. xa.model oy m))) ")"))))
+        (html.cat3 (html.el "g" (xa.at "id" "xd-els") (xa.scene m)) (xa.overlay m) (xa.cursors m))))))
+(def xa.text-field ((m xa.model)) html
+  (if (!= (. xa.model mode m) 7) (html.empty)
+    (let e (xa.get m (. xa.model cur m)) (let z (. xa.model zoom m) (let fs (/ (* (. xs.el size e) z) 100)
+      (html.el "textarea" (html.attrs+ (html.attrs3 (xa.at "id" "xd-text") (xa.at "data-ev" "xd.typed") (xa.at "data-blur" "xd.typed-end"))
+          (html.attrs+ (html.attrs3 (xa.at "data-keydown" "xd.typed-end") (xa.at "data-keys" "Escape") (xa.at "aria-label" "Text"))
+            (html.attrs+ (xa.at "spellcheck" "false") (xa.at "style" (bytes.join (arr 10 i (if (== i 0) "left:" (if (== i 1) (bytes.format-int (/ (* (- (. xs.el x e) (. xa.model ox m)) z) 100))
+              (if (== i 2) "px;top:" (if (== i 3) (bytes.format-int (/ (* (- (. xs.el y e) (. xa.model oy m)) z) 100)) (if (== i 4) "px;font-size:" (if (== i 5) (bytes.format-int fs)
+                (if (== i 6) "px;color:" (if (== i 7) (. xs.el stroke e) (if (== i 8) ";font-family:" (xs.font))))))))))))))))
+        (html.text (. xa.model text m))))))))
+(def xa.welcome ((m xa.model)) html
+  (if (or (> (len (xa.live m)) 0) (or (!= (. xa.model mode m) 0) (> (len (. xa.model room m)) 0))) (html.empty)
+    (xa.div "xd-welcome" (html.cat3 (html.el "h1" (html.no-attrs) (html.text "Pure Draw"))
+      (html.el "p" (html.no-attrs) (html.text "A hand-drawn whiteboard, written in Pure and running as WebAssembly. Your drawing stays in this browser."))
+      (html.el "p" (xa.cls "hint") (html.text (if (xa.solo m) "Pick a tool and start drawing. Press ? for shortcuts." "Pick a tool and start drawing. Share starts a live room. Press ? for shortcuts.")))))))
+(def xa.dialog ((title bytes) (body html)) html
+  (html.el "dialog" (html.attrs+ (html.attrs3 (xa.cls "xd-dialog") (xa.at "data-modal" "") (xa.at "data-cancel" "xd.close")) (html.attrs+ (xa.at "aria-labelledby" "xd-dlg-title") (xa.at "aria-modal" "true")))
+    (html.cat3 (html.el "h2" (xa.at "id" "xd-dlg-title") (html.text title)) (xa.button "xd.act" "close" "Close" "close" 0 (xa.icon "M6 6l12 12M18 6L6 18")) body)))
+(def xa.preview ((m xa.model)) html
+  (let b (xs.scene-box (xa.live m)) (let x0 (- (. xs.bx x0 b) 20) (let y0 (- (. xs.bx y0 b) 20)
+    (html.el "svg" (html.attrs+ (html.attrs3 (xa.cls (if (. xa.model bgx m) "xd-preview" "xd-preview clear")) (xa.at "role" "img") (xa.at "aria-label" "Preview"))
+        (xa.at "viewBox" (bytes.join (arr 7 i (if (== i 0) (bytes.format-int x0) (if (== i 2) (bytes.format-int y0) (if (== i 4) (bytes.format-int (+ 40 (- (. xs.bx x1 b) (. xs.bx x0 b))))
+          (if (== i 6) (bytes.format-int (+ 40 (- (. xs.bx y1 b) (. xs.bx y0 b)))) " "))))))))
+      (xa.scene m))))))
+(def xa.shortcuts () bytes "Selection|V or 1,Rectangle|R or 2,Diamond|D or 3,Ellipse|O or 4,Arrow|A or 5,Line|L or 6,Draw|P or 7,Text|T or 8 (double-click the canvas too),Eraser|E or 0,Hand (pan)|H or wheel,Zoom|Ctrl + wheel,Keep tool active|Q,Undo / redo|Ctrl+Z / Ctrl+Shift+Z,Copy / paste / duplicate|Ctrl+C / Ctrl+V / Ctrl+D,Select all|Ctrl+A,Delete|Delete,Move selection|Arrows (Shift: 10 px),Zoom to fit|Shift+1,Save / export|Ctrl+S / Ctrl+E")
+(def xa.panel ((m xa.model)) html
+  (let p (. xa.model panel m)
+    (if (== p 2) (xa.dialog "Export image"
+        (html.cat3 (xa.preview m)
+          (xa.div "row" (html.cat3 (xa.button "xd.set" "bgx:" "Background" "opt wide" (. xa.model bgx m) (html.text "Background"))
+            (html.join (arr 3 i (let s (* 100 (+ i 1)) (xa.button "xd.set" (bytes.concat "scale:" (bytes.format-int s)) (bytes.concat (bytes.format-int (+ i 1)) "× scale") "opt" (== s (. xa.model scale m)) (html.text (bytes.concat (bytes.format-int (+ i 1)) "×"))))))
+            (html.empty)))
+          (xa.div "row" (html.cat3 (xa.button "xd.act" "png" "Download PNG" "primary" 0 (html.text "PNG")) (xa.button "xd.act" "svg" "Download SVG" "primary" 0 (html.text "SVG"))
+            (xa.button "xd.act" "save" "Save as .excalidraw" "primary" 0 (html.text ".excalidraw"))))))
+      (if (== p 3) (xa.dialog "Keyboard shortcuts"
+          (html.el "table" (xa.cls "keys") (html.join (arr (bytes.split-count (xa.shortcuts) 44) i (let r (bytes.split-nth (xa.shortcuts) 44 i)
+            (html.el "tr" (html.no-attrs) (html.cat (html.el "td" (html.no-attrs) (html.text (bytes.split-nth r 124 0))) (html.el "td" (html.no-attrs) (html.el "kbd" (html.no-attrs) (html.text (bytes.split-nth r 124 1)))))))))))
+        (if (== p 4) (xa.dialog "Live collaboration"
+            (if (== (len (. xa.model room m)) 0) (html.empty)
+              (html.cat4 (html.el "p" (html.no-attrs) (html.text "Anyone with this link can draw here with you, live. The room is kept on the server, so the link keeps working."))
+                (html.void "input" (html.attrs+ (html.attrs3 (xa.at "readonly" "") (xa.cls "link") (xa.at "value" (xa.link m))) (xa.at "aria-label" "Link")))
+                (xa.div "row" (html.cat (xa.button "xd.act" "link" "Copy link" "primary" 0 (html.text "Copy link")) (xa.button "xd.act" "leave" "Stop session" "danger" 0 (html.text "Stop session"))))
+                (html.el "p" (xa.cls "you") (html.text (bytes.concat "You are " (. xa.model name m)))))))
+          (html.empty))))))
+(def xa.view ((m xa.model)) html
+  (html.el "div" (html.attrs+ (xa.at "id" "xd") (xa.cls (bytes.concat (bytes.cat3 "xd tool-" (bytes.format-int (. xa.model tool m)) " mode-") (bytes.format-int (. xa.model mode m)))))
+    (html.join (arr 9 i
+      (if (== i 0) (xa.canvas m)
+        (if (== i 1) (xa.welcome m)
+          (if (== i 2) (xa.div "xd-top" (html.cat3 (xa.div "left" (xa.menu m)) (xa.toolbar m) (xa.div "right" (xa.topright m))))
+            (if (== i 3) (xa.props m)
+              (if (== i 4) (xa.bottom m)
+                (if (== i 5) (xa.text-field m)
+                  (if (== i 6) (xa.panel m)
+                    (if (== i 7) (if (== (len (. xa.model note m)) 0) (html.empty) (html.el "div" (html.attrs+ (xa.cls "xd-note") (xa.at "role" "status")) (html.text (. xa.model note m))))
+                      (html.empty)))))))))))))
+
+; ---- the step entry
+(rec xa.in (state xa.model) (in bytes) (now int))
+(rec xa.out (state xa.model) (out bytes))
+(def xa.start ((flags bytes) now) xa.step
+  (let m (xa.init flags now)
+    (if (> (len (. xa.model room m)) 0) (xa.with1 m (make ui.fx socket "xd.live" "/live"))
+      (xa.with1 m (make ui.fx recall "xd.scene" "xd.loaded")))))
+(def xa.go ((m0 xa.model) (msg bytes) now) xa.step
+  (let e (ui.event msg) (let m (with xa.model m0 (now now) (note (if (ui.is e "xd.p") (. xa.model note m0) "")))
+    (if (ui.is e "init") (xa.start (. ui.ev value e) now)
+      (if (ui.is e "xd.p") (xa.pointer m (ui.ptr-of "xd.p" e))
+        (if (ui.is e "xd.k") (xa.key m (. ui.ev value e))
+          (if (ui.is e "xd.tool") (xa.stay (with xa.model (xa.end-text m) (tool (xs.clamp (ui.arg e) 0 9)) (sel (if (== (ui.arg e) 0) (. xa.model sel m) (arr 0 i "")))))
+            (if (ui.is e "xd.set") (xa.style m (. ui.ev arg e))
+              (if (ui.is e "xd.op") (xa.style m (bytes.concat "op:" (. ui.ev value e)))
+                (if (ui.is e "xd.act") (xa.act m (. ui.ev arg e))
+                  (if (ui.is e "xd.typed") (xa.stay (if (== (. xa.model mode m) 7) (with xa.model m (text (bytes.slice (. ui.ev value e) 0 (xs.max-text)))) m))
+                    (if (ui.is e "xd.typed-end") (xa.saved (xa.end-text m))
+                      (if (ui.is e "xd.flush") (xa.flush m)
+                        (if (ui.is e "xd.live") (xa.live-ev m e)
+                          (if (ui.is e "xd.loaded") (xa.loaded m (. ui.ev value e))
+                            (if (ui.is e "xd.open") (let fs (ui.files (. ui.ev value e)) (if (== (len fs) 0) (xa.stay m) (xa.with1 (with xa.model m (panel 0)) (make ui.fx read "xd.file" (. ui.file id (get fs 0 (zero ui.file)))))))
+                              (if (ui.is e "xd.file") (xa.import m (. ui.ev value e))
+                                (xa.stay m))))))))))))))))))
+(def xa.main ((x xa.in)) xa.out
+  (let s (xa.go (. xa.in state x) (. xa.in in x) (. xa.in now x)) (let m (xa.refresh (. xa.step m s))
+    (new xa.out m (ui.out (xa.view m) (. xa.step fx s))))))

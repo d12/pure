@@ -33,6 +33,10 @@
 ; event kind with value = the key (and prevents the browser's own action for it).  Modifiers: ctrl+ alt+ meta+, and
 ; shift+ before named keys ("shift+Tab"); a printed character comes as itself ("A", "?")
 (def view.keys ((n view.node) (kind bytes) (keys bytes)) view.node (view.attr (view.attr n "data-keydown" kind) "data-keys" keys))
+; the same keys also when focus is on nothing (the page's body): an app's shortcuts (a drawing surface, an editor)
+(def view.hotkeys ((n view.node) (kind bytes) (keys bytes)) view.node (view.attr (view.keys n kind keys) "data-global" ""))
+; a drawing surface: pointer presses, moves, double clicks, wheels and its size come as event kind (ui.ptr-of reads them)
+(def view.pointer ((n view.node) (kind bytes)) view.node (view.attr n "data-pointer" kind))
 ; a modal <dialog> (view.n "dialog"): the shim opens it with showModal() when it appears (focus moves in and stays in,
 ; the rest of the page is inert, Escape and a click on the backdrop send event cancel) and returns focus to where it
 ; was when the dialog leaves the view.  The app closes it by no longer rendering it.  labelled: the id of its heading

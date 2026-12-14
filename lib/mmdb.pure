@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/binary.pure lib/ip.pure
 ; Pure standard library: MaxMind DB (.mmdb) files, the format of GeoLite2/GeoIP2 and DB-IP databases (IP address to
 ; country, city, ASN).  Load it beside a program:
 ;   pure test lib/bytes.pure lib/binary.pure lib/ip.pure lib/mmdb.pure my.pure

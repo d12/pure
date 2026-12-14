@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/codec.pure
 ; Pure standard library: SVG drawings (posters, badges, charts, gym art).  Load it beside a program:
 ;   pure test lib/bytes.pure lib/svg.pure my.pure
 ; Every value is sealed (docs/web.md, "Sealed fields"): an `svg` fragment, an attribute list `svg.at` and a path `svg.d`

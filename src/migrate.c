@@ -38,7 +38,7 @@ static int tables_sync(i64 root, int apply, int quiet, i64 *out) {
  * transaction stamps B; a refusal (unique clash, failed check, B.valid) sweeps B's partial copy away, so A is as it was;
  * after the switch A's keys are swept N at a time.  Each step is resumable: the cursor and stamps are in the database. */
 static i64 mg_call2(Def *d, i64 a, i64 b) { return ((i64(*)(i64, i64))d->code[0])(a, b); }
-static i64 mg_commit(DbSnap v, i64 nd) { if (nd != v.root) { u64 c = dbs_commit(v.root, nd); if (c) dbs_sync(c); } return nd; }
+static i64 mg_commit(DbSnap v, i64 nd) { if (nd != v.root) { u64 c = dbs_commit(v.root, nd); if (c == DBS_FULL) die("migrate: disk full: batch not committed (earlier batches are; rerun to resume)"); if (c) dbs_sync(c); } return nd; }
 static void mg_unwind(Migr *m) { const char *M = sym_name[m->sym]; Table *B = table_named(m->to);
     for (;;) { dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 cur = v.root;
         if (mg_call1(mg_fn(sym_name[B->sym], ".empty"), cur)) { mg_commit(v, mg_call1(mg_fn(M, ".forget"), cur)); dbs_unlock(); break; }
@@ -77,7 +77,7 @@ static int batched_migrations(int quiet) {
 static int tables_commit(int apply, int commit, int quiet) {
     dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 nd = 0; int r = tables_sync(v.root, apply, quiet, &nd);
     if (r > 0 && !commit) fprintf(stderr, "migrate: --check: the changes above were not committed\n");
-    if (r > 0 && commit) { u64 c = dbs_commit(v.root, nd); if (c) { dbs_sync(c); if (!quiet) fprintf(stderr, "migrate: committed as %llu\n", (unsigned long long)c); } }
+    if (r > 0 && commit) { u64 c = dbs_commit(v.root, nd); if (c == DBS_FULL) die("migrate: disk full: nothing committed"); if (c) { dbs_sync(c); if (!quiet) fprintf(stderr, "migrate: committed as %llu\n", (unsigned long long)c); } }
     dbs_unlock(); arena_reset(); return r;
 }
 static int migrate_main(const char *dbdir, int check) {
@@ -121,7 +121,7 @@ static int load_main(int argc, char **argv) {
                 n++; i64 *w = (i64 *)F(cur, bytes_new((u8 *)line, len));
                 if (w[1] == 0) { cur = w[2]; put++; } else if (w[1] == 1) skip++;
                 else { bad++; if (bad <= 20) fprintf(stderr, "load: %s: line %lld refused: %.*s\n", nm, n, (int)*(i64 *)w[2], (char *)w[2] + 8); } }
-            if (cur != v.root) { u64 c = dbs_commit(v.root, cur); if (c) dbs_sync(c); }
+            if (cur != v.root) { u64 c = dbs_commit(v.root, cur); if (c == DBS_FULL) die("load: disk full: this batch not committed (earlier ones are)"); if (c) dbs_sync(c); }
             dbs_unlock(); }
         if (f != stdin) fclose(f); u8 d[32]; char hx[65]; sha256_fin(&h, d); for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", d[i]);
         fprintf(stderr, "load: %s: %lld lines, %lld saved, %lld skipped, %lld refused in %.1f ms; input sha256 %s\n", nm, n, put, skip, bad, (now() - t0) * 1e3, hx);

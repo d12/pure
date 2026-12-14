@@ -230,6 +230,9 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
 static void bound_locals(Node *e, u8 *b) { if (!e) return; if (e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) b[e->a] = 1; if (e->k == K_FOR) b[e->v] = 1; for (int i = 0; i < e->n; i++) bound_locals(e->kid[i], b); }
 static int acc_reads(Node *e, int acc, int in) { if (!e) return 0; int n = in && e->k == K_LOC && e->a == acc, w = in || e->k == K_ARR || e->k == K_BYTES;
     for (int i = 0; i < e->n; i++) n += acc_reads(e->kid[i], acc, w); return n; }
+/* a loop in e whose initial accumulator reads acc: an in-place writer (the outer accumulator's block filled by an inner loop) */
+static int acc_nested(Node *e, int acc) { if (!e) return 0; if (e->k == K_FOR && acc_reads(e->kid[2], acc, 1)) return 1;
+    for (int i = 0; i < e->n; i++) if (acc_nested(e->kid[i], acc)) return 1; return 0; }
 static int smt_loop_abs(Buf *b, Node *e) {
     int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc]; Def *d = smt_cur;
     /* a search: a while loop whose body never reads the accumulator and whose condition reads nothing else.  Its result
@@ -263,7 +266,10 @@ static int smt_loop_abs(Buf *b, Node *e) {
       static long cmax = -1; if (cmax < 0) { const char *v = getenv("PURE_SMT_UNROLL_COST"); cmax = v ? atol(v) : 100000; }
       /* an element body reading a block accumulator twice (prefix sums by doubling) doubles the solver's reads per
        * exact iteration once lambdas are beta-reduced: 2^8 per read, whatever the text size */
-      long cost = (long)(t.n + smt_xc); if ((ok && cost > cmax) || acc_reads(e->kid[4], acc, 0) > 1) nun = 0; free(t.p); smt_xc = sx; smt_tmp = st; smt_loop = sl;
+      /* and a body whose inner loop starts from the accumulator nests that loop's exact iterations inside each of these:
+       * 8 x 8 stores per read path, each an ite over the last (json.quote's in-place escaping, PR 247: app-no-5xx went
+       * from 17 s to hours).  Its remainder alone keeps it a function of its inputs, which is all callers' claims used. */
+      long cost = (long)(t.n + smt_xc); if ((ok && cost > cmax) || acc_reads(e->kid[4], acc, 0) > 1 || acc_nested(e->kid[4], acc)) nun = 0; free(t.p); smt_xc = sx; smt_tmp = st; smt_loop = sl;
       if (getenv("PURE_SMT_DEBUG") && !nun) fprintf(stderr, "a loop in %s: body expands to %ld bytes, not unrolled\n", sym_name[d->sym], cost); }
     for (int k = 0; k < nun; k++) {
         bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((go%d (and act%d (bvslt l%d hi%d)", iv, lp, (unsigned long long)k, lp, lp, iv, lp);
@@ -313,7 +319,7 @@ static int smt_ufcall(Buf *b, Def *c, Node *e) {
     int cv = smt_canon_open(b, c->rty);
     smt_uf_open(b, N, e->n); for (int i = 0; i < e->n; i++) { bput(b, " ", 1); if (!smt(b, e->kid[i])) return 0; } smt_uf_close(b, e->n);
     const char *fl = 0, *nm = sym_name[c->sym]; /* natives whose results have a fixed length */
-    if (c->native) fl = !strcmp(nm, "blake3") || !strcmp(nm, "mac") || !strcmp(nm, "hmac-sha256") || !strcmp(nm, "sha256") ? "#x0000000000000020" : !strcmp(nm, "md5") || !strcmp(nm, "hmac-md5") ? "#x0000000000000010" : !strcmp(nm, "sha1") || !strcmp(nm, "hmac-sha1") ? "#x0000000000000014" : !strcmp(nm, "sign") ? "#x0000000000000040" : !strcmp(nm, "public-key") ? "#x0000000000000041" : 0;
+    if (c->native) fl = !strcmp(nm, "blake3") || !strcmp(nm, "mac") || !strcmp(nm, "hmac-sha256") || !strcmp(nm, "sha256") || !strcmp(nm, "sha256-end") ? "#x0000000000000020" : !strcmp(nm, "md5") || !strcmp(nm, "hmac-md5") ? "#x0000000000000010" : !strcmp(nm, "sha1") || !strcmp(nm, "hmac-sha1") ? "#x0000000000000014" : !strcmp(nm, "sign") ? "#x0000000000000040" : !strcmp(nm, "public-key") ? "#x0000000000000041" : 0;
     if (cv) smt_canon_close(b, c->rty, fl, cv); return 1;
 }
 static int smt(Buf *b, Node *e) {
@@ -407,6 +413,12 @@ static int smt(Buf *b, Node *e) {
     case K_PRIM: {
         int p = e->op; static const char *bv[] = { [P_ADD] = "bvadd", [P_SUB] = "bvsub", [P_MUL] = "bvmul", [P_BAND] = "bvand", [P_BOR] = "bvor", [P_BXOR] = "bvxor", [P_MOD] = "bvsrem" };
         if (p == P_NEG) { bput(b, "(bvneg ", 7); if (!smt(b, e->kid[0])) return 0; bput(b, ")", 1); return 1; }
+        if (p >= P_CLZ) { /* no bit-count operator in QF_BV: popcount as a sum of bits, clz/ctz as a chain over bit positions */
+            int t = smt_tmp++; bprintf(b, "(let ((x%d ", t); if (!smt(b, e->kid[0])) return 0; bput(b, ")) ", 3);
+            if (p == P_POPC) { bput(b, "(bvadd", 6); for (int i = 0; i < 64; i++) bprintf(b, " ((_ zero_extend 63) ((_ extract %d %d) x%d))", i, i, t); bput(b, ")", 1); }
+            else { for (int i = 0; i < 64; i++) { int bit = p == P_CLZ ? 63 - i : i; bprintf(b, "(ite (= ((_ extract %d %d) x%d) #b1) (_ bv%d 64) ", bit, bit, t, i); }
+                bput(b, "(_ bv64 64)", 11); for (int i = 0; i < 64; i++) bput(b, ")", 1); }
+            bput(b, ")", 1); return 1; }
         if (p == P_NOT) { bput(b, "(ite (= ", 8); if (!smt(b, e->kid[0])) return 0; bprintf(b, " %s) %s %s)", ZERO, ONE, ZERO); return 1; }
         int t = smt_tmp++;
         bprintf(b, "(let ((x%d ", t); if (!smt(b, e->kid[0])) return 0; bprintf(b, ") (y%d ", t); if (!smt(b, e->kid[1])) return 0; bput(b, ")) ", 3);

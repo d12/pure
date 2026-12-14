@@ -1,3 +1,4 @@
+; load: lib/bytes.pure lib/ints.pure lib/text.pure lib/list.pure lib/table.pure lib/folddata.pure lib/search.pure framework/http.pure framework/html.pure framework/route.pure framework/session.pure
 ; Admin screens for tables (docs/admin.md): the generic half.  tools/admingen.py reads (table ...) declarations and
 ; writes, per table, the code that knows its fields (cells, form parsing, filters, the routes); everything that does
 ; not depend on a table's shape is here: cells, pages, forms, the audit log.

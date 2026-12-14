@@ -5,15 +5,135 @@ Pure is a programming language, toolchain and web framework designed for agents 
 1. **Correctness.** Program behaviour can be proved, fast enough to prove claims on every edit.
 2. **Traceability.** For any change, Pure knows exactly which tests could have changed their result, and runs only those. That selection is sound: it never skips an affected test.
 3. **Build time.** A one-line edit recompiles only the definition it touches, in microseconds.
-4. **Speed.** Ruby is the upper bound to stay under. The target is C.
+4. **Speed.** As close to C as possible. Today Pure is within 1.1× of `gcc -O2` on four of five CPU kernels.
 5. **Size.** The binary, the deploy and each running process are small.
 
-Two usual goals are dropped on purpose. The syntax is an interchange format, not something tuned for human reading: s-expressions, plus a little sugar (`cond`, `str`, `arr-of`, `(. field e)`) that is pure spelling for core forms, so it costs nothing else. And Pure targets only the machines it runs on: AArch64 Linux in production (AWS Graviton4), Apple M2 for development, and x86-64 Linux for the agent sandbox.
+Two usual goals are dropped on purpose. The syntax is an interchange format for agents, not something tuned for human reading or writing, so there is no sugar: one spelling per construct. And Pure targets only the machines it runs on: AArch64 Linux in production (AWS Graviton4), Apple M2 for development, and x86-64 Linux for the agent sandbox.
 
 This README describes what exists today. [`docs/design.md`](docs/design.md) is the full reference. [`docs/PROMPTS.md`](docs/PROMPTS.md) holds the brief, verbatim. [`AGENTS.md`](AGENTS.md) explains how to work in this repository.
 
+## Why not Rust?
+
+Rust is becoming the default answer to "which language should agents write?", because its compiler rejects a class of mistakes before anything runs, and it is as fast as C. Pure starts from the same idea and takes it further. An agent works in a loop of edit, check, repeat, thousands of times a day. The language decides how much each check can tell the agent and how long it takes. Rust's checks stop at memory and types. Pure's checks reach what the program does, and each one is fast enough to run on every edit.
+
+- **Prove that the API cannot answer 500.** `(prove app-no-5xx ((d db) (r req)) (ok-status (handle d r)))` in [`examples/app/feed.pure`](examples/app/feed.pure) states that every request, against every possible database, gets a 2xx–4xx answer. The solver proves it, or returns the request and database that break it, which become a test. The same works for "no S3 answer makes this endpoint fail" and "a mail that may have gone out is never sent again". A small router's `route-never-5xx` proves in 11 ms. In Rust this needs an external verifier (Kani, Prusti, Creusot) with annotations, and almost no web app runs one. What the proof covers when hardware or infrastructure fails is [below](#what-cannot-500-covers).
+- **Rerun only the tests an edit can affect.** Every test is a pure function of the definitions it executes, so Pure knows which tests an edit can change and reruns only those. The selection is sound: it never skips an affected test. `cargo test` rebuilds the crate and runs whatever it is told to.
+- **Edits cost microseconds, not seconds.** At 106,000 definitions, a one-line edit is parsed, hashed, compiled, patched into the running code and its tests rerun in about 13 µs. In the same sandbox, a one-line change to a small Axum app took 0.54 s to rebuild (debug) and 10 s with LTO (release).
+- **Results are never recomputed.** Test and proof results are stored under the hash of the code they ran, so a result that cannot have changed is reused across runs and machines.
+- **Handlers have no hidden inputs.** A handler is a function `(db, request) -> (db', response)`. There are no globals and no I/O, and the clock and randomness arrive as inputs. Tests need no mocks, no shared fixtures and no test database to reset.
+- **The database is a value.** A test builds the database it starts from, proofs quantify over every possible database, writes are serializable because a conflicting handler is simply rerun, and old versions stay readable.
+- **Every outside call goes through a declared contract.** Pure has no I/O primitive. An outgoing call names a contract whose outcomes must include `nonconforming`, so proofs cover every possible response. The crypto library (AWS-LC) is checked against its contract on every call.
+- **Programs cannot hang, panic or hit undefined behaviour.** There is no recursion, loops are bounded, arithmetic wraps, and `x/0 = 0`. If a program type-checks, it runs to an answer. Rust programs can still loop forever, panic on an index, or deadlock.
+- **What an agent writes is what runs.** S-expressions, one spelling per construct, no macros, traits or overloading to resolve.
+
+What Rust has that Pure lacks: ten years of production use, a large crate ecosystem, recursion and general data structures, threads, and a stable language. **Pure has no production deployment yet.** It has not been timed on its production hardware (Graviton), and it changes every week. See [Limits](#limits).
+
+### What "cannot 500" covers
+
+The proof is about the handler: for every request and every database, the code returns a status below 500. It assumes the call finishes. When a call cannot finish, the host answers for it, and here is what a client sees in each case:
+
+| What fails | What the client sees | What happens to the data |
+|---|---|---|
+| A bug in the handler's logic | Cannot happen: that is what the proof rules out | |
+| The database cannot be reached, or a commit's outcome is unknown (the primary is down, a failover is under way, `--primary` lost its connection) | `503` with `retry-after: 1` from `http.trap` | Nothing commits from this call, or the outcome is unknown, as with any database whose connection breaks mid-commit. A cluster elects a new primary in about 2 s (`--failover-ms`). |
+| The request needs more memory than the per-call arena allows, or a flow takes more than `--max-steps` | `500 resource trap`. The proof says nothing about memory use. | The call commits nothing, and the worker carries on. |
+| A memory fault in the C runtime during a call | `500`. This would be a bug in Pure itself, not in the app. | The call commits nothing, and the worker carries on. |
+| The process is killed (OOM killer, `kill -9`), the machine loses power, or a worker dies outside a call | No answer: the connection drops | Every acknowledged commit survives, because its record is `fdatasync`ed before the response leaves. The server exits 70, systemd restarts it, and recovery replays forward from the last checkpoint (1.6 s at 1M users). An unacknowledged write may or may not have committed, so clients retry with idempotency keys (`framework/outbox.pure`). |
+| The disk is full | Writes: `503` with `retry-after: 1` from `http.trap` (a database trap). Reads: answered as usual. | A commit is refused before anything is written unless the file already holds, allocated, its record and a reserve for the next checkpoint (`PURE_DB_RESERVE_MB`, 64), so nothing is half written. Checkpoints wait for room, compaction starts only if a copy fits, and writes resume once there is space, without a restart. The health line counts refused commits (`full N`). On Linux; macOS has no `fallocate`, so a full disk there still stops the server. |
+| `fdatasync` fails (an I/O error) | No answer: the server stops rather than acknowledge a write it could not make durable | Same as a crash: after a failed sync the page cache may have dropped what it held, so recovery from the log is the only safe state. |
+
+Before this was written down, an unreachable database also answered 500. It now answers 503 ([`framework/http.pure`](framework/http.pure), `http.trap`).
+
+## Comparisons
+
+Every number below was measured on the agent sandbox (Intel Xeon, 4 vCPUs, KVM, x86-64 Linux) unless it is marked as an estimate. The load generator ran on the same cores, so req/s figures are floors. Nothing here is from Graviton or the M2 yet.
+
+### Programming language: Pure, C, Rust, Python
+
+| | Pure | C | Rust | Python |
+|---|---|---|---|---|
+| Who it is designed for | agents | people | people | people |
+| CPU kernels (arithmetic, division, calls, branches, strings) | within 1.1× of `gcc -O2` on 4 of 5 kernels | 1× (`gcc -O2`) | ≈ C (not run on these kernels; safe Rust was 10% slower than C on the SAT core, [`docs/rust.md`](docs/rust.md)) | 7–125× slower than Pure |
+| Rebuild after a one-line edit | ~13 µs at 106,000 definitions, patched into the running code | seconds (make) | 0.54 s debug, 10 s release (small Axum app) | none (interpreted) |
+| Tests rerun after an edit | exactly the affected ones, checked sound | the ones you name | the ones you name | the ones you name |
+| Test results reused | yes, keyed by code hash | no | no | no (pytest remembers failures) |
+| Proofs of behaviour for every input | built in, run on save (own SMT solver) | external (CBMC, Frama-C) | external (Kani, Prusti, Creusot) | no |
+| Memory safety | yes (no pointers, bounds-checked) | no | yes, outside `unsafe` | yes |
+| Undefined behaviour, panics | none: every operation is total | many | panics; UB inside `unsafe` | exceptions |
+| Termination | guaranteed | no | no | no |
+| I/O or global state hidden in a function | impossible | possible | possible | possible |
+| Static binary of a numeric kernel | 848 B (ARM64, no libc) | 1 KB with `-nostdlib`, 530 KB static glibc | ~400 KB with std | needs the interpreter |
+| Production use, ecosystem | none yet | vast | large | vast |
+
+Sources: [`docs/design.md`](docs/design.md) (Benchmarks) for Pure, C and Python; [`docs/rust.md`](docs/rust.md) for Rust; the Rust rebuild times are from `bench/web/axum`. The C rebuild time is a typical figure, not measured.
+
+### Web framework: Pure, Rails, Axum, Express
+
+The same endpoint in each: `GET /users/ID` reads one row of a 10,000-row table and answers it as JSON. Pure uses its own database. Rails, Axum and Express read SQLite. Load is `bench/http_load.c` with 16 keep-alive connections; 4 workers or threads each. Rails: [`docs/vs-ruby.md`](docs/vs-ruby.md); Axum and Express: [`bench/web/`](bench/web/).
+
+| | Pure (`pure serve` + `framework/`) | Rails 8.1 (YJIT) | Axum 0.8 (Rust) | Express 5 (Node 22) |
+|---|---|---|---|---|
+| `GET /users/ID`, req/s | **204,000** | 7,100 | 91,700 | 31,200 |
+| p50 / p99 latency | **0.06 / 0.30 ms** | 2.0 / 6.8 ms | 0.16 / 0.53 ms | 0.36 / 4.5 ms |
+| `GET /` hello world, req/s | **203,000** | 11,100 | 122,000 | 35,900 |
+| Memory under load, all workers | 7.6 MB | 351 MB | **3.5 MB** | 340 MB |
+| Boot to first response | 9 ms | 890 ms | **3 ms** | 72 ms |
+| Save to live in development | **1.2 ms** (hot reload of one definition) | 9.2 ms | 0.5–10 s rebuild, then restart | restart (~70 ms) |
+| Rerun the tests an edit affects | **0.08 ms**, 2 of 68 tests, chosen soundly | 0.65 s for one file, chosen by hand | rebuild, then the tests you name | by import graph (`jest --watch`), not sound |
+| Proofs over every request ("never 5xx", "private routes need a session") | yes | no | no | no |
+| Database | built in, a persistent value, serializable, networked with replicas and failover | Postgres, MySQL or SQLite through Active Record | a crate (sqlx, Diesel) | a package |
+| Outgoing calls | declared contracts, every response checked by a mold, tested as values | any gem, mocked in tests | any crate | any package |
+| HTML escaping | by construction: no raw strings reach a page | by default, with `html_safe` | depends on the template crate | depends on the template engine |
+| Jobs, mail, uploads, live updates, i18n, sign-in, admin | in the framework | yes, mature | assembled from crates | assembled from packages |
+| Production use, ecosystem | none yet | huge | growing | huge |
+
+Axum is one process with 4 threads, which is why its memory is lowest. Pure and Express use 4 processes. Each figure is from one 5 s run.
+
+### Frontend framework: Pure, React, Vue, Angular
+
+The same todo app in each (a text field, Add disabled while saving, a list with Remove buttons, one POST per add), built for production and gzipped with `-9`. Pure: [`docs/frontend-wasm.md`](docs/frontend-wasm.md); the others: [`bench/web/todo/`](bench/web/todo/) (esbuild 0.28; Angular CLI 22.3).
+
+| | Pure (`pure wasm` + `framework/ui.pure`) | React 19.3 | Vue 3.5 | Angular 22.3 |
+|---|---|---|---|---|
+| Todo app download, gzipped | **9.5 KB** (6.6 KB module + 2.9 KB shim) | 69.4 KB | 22.7 KB | 36.0 KB |
+| Testing a button press | an ordinary test: microseconds, no browser, no DOM | Testing Library on jsdom, or a browser | Vue Test Utils on jsdom, or a browser | TestBed, in a browser or jsdom |
+| UI tests rerun after an edit | the affected ones (1 of 71 after an edit to the event decoder) | by import graph, not sound | by import graph | by file |
+| Proofs about the page after any event | yes ("at most one save in flight", "Add is disabled while saving") | no | no | no |
+| Server rendering | the same code compiled natively, byte-identical first render, nothing to hydrate | hydration; mismatches possible | hydration; mismatches possible | hydration |
+| One event (update and DOM patch) | 0.11–0.13 ms (Chromium) | not measured here | not measured here | not measured here |
+| Server and page share types | yes: one language, the same records and `html` type | through TypeScript types generated from the API | same | same |
+| Components, devtools, ecosystem | a small framework, no third-party components | vast | large | large |
+
+Size for a very large app is not yet measured for Pure.
+
+### Database: Pure, Postgres, MySQL, SQLite
+
+The social-app workload of [`bench/db/`](bench/db/) (users, sessions, posts, follows, a fan-in feed, multi-key write transactions), 200,000 users, durable commits everywhere. Every engine returns byte-identical answers. ops/s, with p50 / p99 latency in µs. Pure is reached through its application tier over HTTP; Postgres and MySQL get SQL directly over a Unix socket. Details and caveats: [`docs/db-vs-mysql.md`](docs/db-vs-mysql.md), [`docs/db.md`](docs/db.md), [`docs/db-server.md`](docs/db-server.md).
+
+| | Pure | Postgres 16 | MySQL 8.0 | SQLite |
+|---|---|---|---|---|
+| 90% reads, 16 connections | **52,200** (262 / 831) | 26,800 (426 / 2,830) | 10,200 (668 / 11,734) | not run |
+| 50% writes, 16 connections | **21,800** (548 / 1,537) | 20,500 (598 / 3,275) | 7,500 (1,610 / 8,715) | not run |
+| 90% reads, 1 connection | **14,700** (41 / 285) | 6,900 (60 / 597) | 3,100 (153 / 1,217) | not run |
+| The feed query (merge of 20 followees, newest 20), p50 | **105 µs** | 433 µs | 715 µs | not run |
+| Bulk load of 1M users | **25 s** | 66–85 s | 116–121 s | not run |
+| Crash recovery, 1M users | **1.6 s** | 12.4 s | 15.7 s | not run |
+| Size on disk, 1M users, fresh | **2.09 GB** | 4.45 GB + WAL | 3.5 GB + 2 GB redo | not run |
+| Reads, 16 connections, with the database as a separate server | 26,000 (application server on a local copy, [`docs/db-server.md`](docs/db-server.md)) | 23,300 in the same run | not run | embedded only |
+| Transactions | serializable, by rerunning pure handlers | serializable on request (SSI) | repeatable read by default | serializable (one writer) |
+| Proofs about the data ("create never removes a user") | yes, over every database | no | no | no |
+| Tests start from | a value the test builds; selection still exact | a database to reset | a database to reset | a file to copy |
+| Replicas and failover | built in: replicas, synchronous clusters, elections | streaming replication; failover through Patroni and similar | replication, Group Replication | none built in (Litestream and others) |
+| SQL, ad hoc queries | no SQL: `pure query` evaluates Pure over a live snapshot | yes | yes | yes |
+| Write-heavy contention | one commit lock; hot keys serialize | row locks | row locks | one writer |
+| Production use | none yet | decades | decades | decades |
+
+The 1M-user Pure figures use `pure backup import`; under a sustained write mix Pure's file grows to 3.16 GB before cleaning catches up. Where Pure loses: write concurrency ties Postgres at best, and Postgres without fsync is faster still.
+
 ## Contents
 
+- [Why not Rust?](#why-not-rust)
+- [Comparisons](#comparisons)
 - [Quick start](#quick-start)
 - [The language in one screen](#the-language-in-one-screen)
 - [How the guarantees are bought](#how-the-guarantees-are-bought)
@@ -29,8 +149,6 @@ This README describes what exists today. [`docs/design.md`](docs/design.md) is t
 - [Repository map](#repository-map)
 
 ## Quick start
-
-New to Pure? [`docs/tutorial.md`](docs/tutorial.md) walks from a first function to a proof and a command-line program.
 
 You need a C compiler and cmake. The first `make` fetches AWS-LC, a pinned and hash-checked crypto library, and builds it, which takes about 35 s. `z3` is optional: Pure has its own solver, and Z3 is only a fallback (`pip install z3-solver`).
 
@@ -64,10 +182,10 @@ A program is a set of definitions. Each is an s-expression, and each is stored a
 (def clamp (x lo hi) (max lo (min x hi)))                 ; params default to int
 (def penalty (attempts) (clamp (* (- attempts 1) 10) 0 50))
 (def sum-to (n) (for i 0 n acc 0 (+ acc i)))              ; loops always have explicit bounds
-(def grade (score) bytes (cond (>= score 90) "A" (>= score 80) "B" "C"))
+(def grade (score) bytes (if (>= score 90) "A" (if (>= score 80) "B" "C")))
 
 (rec item (name bytes) (qty int) (cents int))             ; a record type
-(def line-total ((it item)) (* (. qty it) (. cents it)))  ; typed params; (. field e) reads a field
+(def line-total ((it item)) (* (. item qty it) (. item cents it)))  ; typed params; (. R field e) reads a field
 
 (test penalty-cap (== (penalty 9) 50))                    ; passes if the expression is nonzero
 (prove penalty-bounded (a)                                ; holds for EVERY 64-bit a
@@ -292,7 +410,9 @@ The core is eleven total primitives over bytes keys and values: `db-empty`, `db-
 - **Backups:** `pure backup` takes full and incremental logical backups from a live server, with hashed, chained frames, and ships them to S3 ([`docs/backup.md`](docs/backup.md)).
 - **Import:** `pure load` brings in rows exported from Postgres ([`docs/import.md`](docs/import.md)).
 
-Today the database runs inside the `pure serve` process on a single node. Its primitives are proved over (put/get/has/del exactly; the ordered queries as functions of the key set). In `examples/db.pure`, "create never removes an existing user" is proved for every database.
+**Over the network** ([`docs/db-server.md`](docs/db-server.md)): `pure db serve` runs the database as a server (the primary), `pure db replica` keeps copies of it, and `pure serve --db DIR --primary HOST:PORT` runs an application server on its own local copy, so reads stay local memory reads. Commits are optimistic: the primary checks a handler's read log (which the language produces for free) against the commits since its snapshot, and a conflicting handler is simply rerun, because it has no side effects. Reads are linearizable by default. `--cluster A,B,C` runs synchronous members that elect a primary among themselves and fail over automatically, with leases so an old primary stops answering. Connections are key-authenticated, optionally over TLS. On the sandbox, a remote application server read 26,000/s at 16 connections against Postgres's 23,300/s on the same workload; remote writes were 0.6–0.9 of Postgres's.
+
+The same store runs inside `pure serve --db DIR` for a single node. Its primitives are proved over (put/get/has/del exactly; the ordered queries as functions of the key set). In `examples/db.pure`, "create never removes an existing user" is proved for every database.
 
 ## Frontend: Pure compiled to WebAssembly
 
@@ -302,7 +422,7 @@ A front end follows the Elm architecture ([`docs/frontend-wasm.md`](docs/fronten
 
 - **`update`** maps `(model, event)` to `(model', effects)`. Effects such as `fetch`, `go`, `after`, `focus` and `store` are values.
 - **`view`** maps the model to `html`, the same sealed type the server uses, so text is escaped by construction.
-- **JavaScript is a fixed shim** ([`framework/ui.js`](framework/ui.js)) that is the same for every app. It delivers events, patches the DOM in place by key, preserves focus and IME composition, and performs the effects. It is 1.8 KB minified and gzipped, together with the host glue.
+- **JavaScript is a fixed shim** ([`framework/ui.js`](framework/ui.js)) that is the same for every app. It delivers events, patches the DOM in place by key, preserves focus and IME composition, and performs the effects. It is 2.9 KB minified and gzipped, together with the host glue; features only some pages use (drawing surfaces, keys, dialogs, files, drags, scroll reports, motion, uploads, sockets, offline) are in separate modules loaded when a page needs them.
 
 What carries over from the backend:
 
@@ -328,7 +448,7 @@ Everything below was measured on the agent sandbox: an Intel Xeon at 2.1 GHz, 4 
 | Boot to the first 200 on a JSON endpoint | 10 ms | Rails 8: 0.89 s |
 | JSON endpoint with a database read, 4 workers | 193,000 req/s, p99 0.35 ms | Rails 8 + YJIT: 7,100 req/s, p99 6.8 ms |
 | Memory per worker under load | 6.9 MB RSS | Rails: 94–98 MB |
-| CPU kernels (arithmetic, division, calls, branches, strings) | within 1.1× of `gcc -O2` | 1.2–92× faster than YJIT |
+| CPU kernels (arithmetic, division, calls, branches, strings) | within 1.1× of `gcc -O2` on 4 of 5 | Python: 7–125× slower |
 | Durable `POST` (read-modify-write plus insert, fdatasync), 1 worker | 42,800/s | |
 | `GET` by key, 4 workers | 266,000/s | |
 | 1M-key tree: get / put in committed transactions | 1.1 µs / 3.6 µs | |
@@ -348,7 +468,7 @@ Current limitations, stated plainly:
   - Symbol and trace tables hold up to 1M entries.
   - The code region and replaced definitions are never freed in a long-running process.
 - **Selection:** the unit is a definition, not a branch. Trace cost scales with a test's static closure, not with what it actually executed.
-- **Proofs:** see [What doesn't prove](#proofs). Non-linear 64-bit arithmetic, whole-sort properties and per-element loop facts are the weak spots, and summaries trade completeness for scale.
+- **Proofs, generally:** see [What doesn't prove](#proofs). Non-linear 64-bit arithmetic, whole-sort properties and per-element loop facts are the weak spots, and summaries trade completeness for scale.
 - **Network:**
   - Outgoing calls are HTTP/1.1 only, to IPv4 addresses.
   - No backoff delay between retries yet.
@@ -357,7 +477,9 @@ Current limitations, stated plainly:
   - No chunked request bodies.
   - The S3, Gmail, Stripe and push integrations have been run only against local HTTPS stand-ins that check signatures with independent code, not against the real services.
 - **Database:**
-  - It is embedded in `pure serve` on one node.
+  - Over the network, every application server holds a full copy of the database, and a new copy is built in memory before it is written.
+  - Cluster membership is fixed at start, and synchronous commits wait for the primary's own `fdatasync` before shipping.
+  - The networked numbers are from one 4-vCPU machine, never from separate hosts.
   - Writes to one hot key serialize, and the optimistic run is wasted on conflict.
   - Checkpoints pause commits (about 1 MB of nodes per ms).
   - A crash in C while holding the commit lock needs a restart of all workers.

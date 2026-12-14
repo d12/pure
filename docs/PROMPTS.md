@@ -64,3 +64,7 @@
 ## 4 (sent mid-task)
 
 > Quick thing, I'd like you to actually dump everything you have in a directory in a branch (code, examples, tests, markdown files, etc), I'm going to continue development work in another session. Also include my prompts in there please.
+
+## 2026-12-14 (Nat, on PR 258)
+
+> Hi, why are we making pure easier to write by hand?? This was explicitly a project goal, we're not devoting resources to improving human experience that could have gone towards improving agentic experience. Ensure this is codified and this sort of work is not done again. And if that work was at the expense of performance or features, it must be undone.

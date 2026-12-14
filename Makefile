@@ -23,7 +23,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all draw-aws test prove check wasm-check wasm-fuzz arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE)
 
@@ -43,6 +43,11 @@ build/pure-rt-lite: $(SRCS)
 	$(CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
+# Pure Draw on AWS (apps/excalidraw/DEPLOY.md): provisions what is missing, then installs or updates; safe to rerun.
+# Options: make draw-aws ARGS="--domain draw.example.com --region eu-west-1"
+draw-aws: $(PURE)
+	$(PURE) run lib/bytes.pure lib/json.pure lib/sys.pure apps/excalidraw/deploy/aws.pure dp.main $(ARGS)
+
 test: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
 
@@ -58,6 +63,10 @@ wasm-fuzz: $(PURE)
 # Run proofs (own solver; z3 on PATH is only a fallback for queries it leaves unknown). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be
 # refuted; every other claim must be proved.
+# Proof-time sentinels (tests/proof-budget.sh): claims that once went from seconds to hours unnoticed, under budgets.
+proof-budget: $(PURE)
+	sh tests/proof-budget.sh
+
 prove: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; \
 	  out=$$($(PURE) prove $(LOADS) $$f || true); echo "$$out"; \
