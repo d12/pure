@@ -27,6 +27,7 @@ static int cl_ep = -1; static int cl_ca_loaded; /* cl_ca (--ca) is declared in s
 static void cl_ca_load(void) {
     if (cl_ca_loaded) return; cl_ca_loaded = 1;
     const char *p = cl_ca[0] ? cl_ca : getenv("SSL_CERT_FILE") ? getenv("SSL_CERT_FILE") : "/etc/ssl/certs/ca-certificates.crt";
+    if (!cl_ca[0] && !getenv("SSL_CERT_FILE") && access(p, R_OK) && !access("/etc/ssl/cert.pem", R_OK)) p = "/etc/ssl/cert.pem"; /* not Debian/Ubuntu: macOS's bundle */
     if (!tls_load_ca(p)) die("no CA certificates in %s (--ca FILE)", p);
 }
 /* "https://host[:port][/path]", "http://host[:port][/path]" or "host:port"; path (if any) into path */

@@ -5,7 +5,7 @@ WebAssembly, the server is `pure serve` with the Pure database, and live rooms g
 It is a port of [Excalidraw](https://github.com/excalidraw/excalidraw) (MIT); see `NOTICE` for the licences of the
 works it reimplements. It is not affiliated with the Excalidraw project and uses none of its branding.
 
-Deploying it on AWS: `DEPLOY.md`.
+Deploying it on AWS: `make draw-aws` provisions and deploys everything in one command (`DEPLOY.md`).
 
 ## What it does
 
@@ -33,7 +33,7 @@ Deploying it on AWS: `DEPLOY.md`.
 | `server.pure` | `xv.` | The page (server-rendered by the app's own first step), static files, and the room service over `framework/live.pure`: `xv.main`, `xv.push`. |
 | `static/` | | `xd.css`, the Virgil font and its licence, the favicon. |
 | `build.sh` | | Builds the browser files into a directory; `--files` prints the server's load list. |
-| `deploy/` | | `install.sh` (one EC2 instance from nothing), `release.sh`, `update.sh`, `pure-serve`, `Caddyfile`. |
+| `deploy/` | | `aws.pure` (the one-command AWS deploy, `make draw-aws`), `install.sh` (one EC2 instance from nothing), `release.sh`, `update.sh`, `pure-serve`, `Caddyfile`. |
 
 The framework gained only generic pieces for this (`framework/ui.js`, `ui.pure`, `view.pure`): pointer surfaces
 (`view.pointer`: `data-pointer`, coalesced per frame, with sizes), page-wide shortcuts (`view.hotkeys`:

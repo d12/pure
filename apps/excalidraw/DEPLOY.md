@@ -8,7 +8,43 @@ requests per second.
 Estimated cost in us-east-1, on demand: t4g.small $0.0168/h (about $12.30/month), its public IPv4 address
 $0.005/h (about $3.65/month), 20 GB gp3 about $1.60/month, S3 a few cents. About $18/month in all.
 
-## Checklist for the AWS console
+## One command
+
+With the `aws` CLI installed and signed in (any of its usual ways: `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`,
+`AWS_PROFILE`, `aws sso login`), from a checkout of this repository:
+
+```sh
+make draw-aws                                   # or: make draw-aws ARGS="--domain draw.example.com --region eu-west-1"
+```
+
+That builds Pure and runs `apps/excalidraw/deploy/aws.pure`, a Pure program (`pure run`) that drives the CLI. It looks
+up each resource below by name and creates only what is missing, so running it again is the update:
+
+1. S3 bucket `pure-draw-backups-ACCOUNT-REGION`: public access blocked, versioning on.
+2. IAM role and instance profile `pure-draw-node`: `s3:PutObject` and `s3:ListBucket` under `draw/` only, plus
+   `AmazonSSMManagedInstanceCore`.
+3. Security group `pure-draw` in the default VPC (created if the account has none): 80 and 443 open, no SSH.
+4. Instance tagged `pure-draw`: Ubuntu 24.04 arm64, t4g.small, 20 GB encrypted gp3, IMDSv2 only (started if stopped).
+5. Elastic IP tagged `pure-draw`, associated with the instance.
+6. The name: `--domain` (its A record is set when a Route 53 zone in the account holds it; otherwise point it at the
+   printed IP yourself), else `IP.sslip.io`.
+7. Over SSM Run Command (no SSH, no keys): clone or fetch `--ref` (default `main`) into `/opt/pure`, then the first
+   time `install.sh`, after that a rebuild and a zero-downtime release (with rollback). The first install compiles
+   AWS-LC and takes 15-25 minutes; the command reports progress every minute and prints the log's tail.
+8. Checks that `https://NAME/` answers 200, then prints the address.
+
+Options: `--region` (else `AWS_REGION`, `AWS_DEFAULT_REGION`, the CLI's configured region, us-east-1), `--domain`
+(or `PURE_DRAW_DOMAIN`), `--name` (prefix of every resource; default `pure-draw`), `--type` (default `t4g.small`;
+an x86 type picks the amd64 image), `--ref`, `--repo`. The credentials need rights to create the resources above
+(an administrator, or EC2, S3, IAM, SSM and Route 53 full access). `tests/excalidraw-aws.py` runs it against a fake
+CLI: an empty account, a rerun, a stopped instance, a Route 53 domain and its failure paths.
+
+To remove everything: terminate the instance, release the Elastic IP, then delete the security group, the instance
+profile and role, and (once you no longer want the backups) the bucket.
+
+## The same by hand, in the AWS console
+
+### Checklist
 
 1. **S3 bucket** for backups, e.g. `pure-draw-backups-<something unique>`, in the instance's region.
    - Block all public access (the default). Turn on versioning.
