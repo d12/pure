@@ -83,6 +83,21 @@ static char *cli_slurp(int fd, const char *path, size_t *n) { /* the whole file,
     for (;;) { if (k == cap) b = realloc(b, cap *= 2); ssize_t r = read(fd, b + k, cap - k); if (r < 0 && errno == EINTR) continue; if (r < 0) { if (path) close(fd); free(b); return NULL; } if (!r) break; k += r; }
     if (path) close(fd); *n = k; return b;
 }
+/* a whole file (path) or stream (fd) as a bytes block, in the arena or (heap) the current generation: a regular file is
+ * read straight into a block of its size, anything else through cli_slurp.  -1 if it cannot be read */
+static i64 cli_readb(int fd, const char *path, int heap) {
+    if (path && (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return -1;
+    struct stat st; if (fstat(fd, &st) || S_ISDIR(st.st_mode)) { if (path) close(fd); return -1; }
+    if (S_ISREG(st.st_mode) && st.st_size > 0) { i64 n = st.st_size, p = heap ? cli_block(n, 1) : arena_block(n, 1), k = 0;
+        while (k < n) { ssize_t r = read(fd, (char *)p + 8 + k, n - k); if (r < 0 && errno == EINTR) continue; if (r < 0) { if (path) close(fd); return -1; } if (!r) break; k += r; }
+        *(i64 *)p = k; if (path) close(fd); return p; }
+    /* a pipe: 1 MB pieces, then one copy into a block of the total (no doubling copies, peak twice the data) */
+    char **pc = NULL; size_t np = 0, last = 0, tot = 0; int bad = 0;
+    for (;;) { if (!np || last == 1 << 20) { pc = realloc(pc, (np + 1) * sizeof *pc); pc[np++] = xmalloc(1 << 20); last = 0; }
+        ssize_t r = read(fd, pc[np - 1] + last, (1 << 20) - last); if (r < 0 && errno == EINTR) continue; if (r < 0) { bad = 1; break; } if (!r) break; last += r; tot += r; }
+    if (path) close(fd); i64 p = -1;
+    if (!bad) { p = heap ? cli_block(tot, 1) : arena_block(tot, 1); for (size_t i = 0, o = 0; i < np; i++) { size_t k = i + 1 < np ? (size_t)1 << 20 : last; memcpy((char *)p + 8 + o, pc[i], k); o += k; } }
+    for (size_t i = 0; i < np; i++) free(pc[i]); free(pc); return p; }
 static void cli_put(int fd, i64 b) { const char *p = (const char *)b + 8; i64 n = *(i64 *)b; while (n > 0) { ssize_t r = write(fd, p, n); if (r < 0 && errno == EINTR) continue; if (r <= 0) return; p += r; n -= r; } }
 static int cli_strcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int cli_namecmp(const void *a, const void *b) { return strcmp(*(char *const *)a + 1, *(char *const *)b + 1); } /* listed names, after their kind byte */
@@ -701,7 +716,7 @@ static int cli_main(Def *d, int argc, char **argv) {
     if (I.args >= 0) { args = cli_block(argc, 0); for (int i = 0; i < argc; i++) ((i64 *)args)[1 + i] = cli_bytes(argv[i], strlen(argv[i]), 1); }
     if (I.env >= 0) { extern char **environ; int n = 0; while (environ[n]) n++; char **e = xmalloc((n + 1) * sizeof(char *)); memcpy(e, environ, n * sizeof(char *));
         qsort(e, n, sizeof(char *), cli_strcmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
-    if (I.in >= 0) { size_t n = 0; char *s = cli_slurp(0, NULL, &n); in = cli_bytes(s ? s : "", s ? n : 0, 1); free(s); }
+    if (I.in >= 0) { in = cli_readb(0, NULL, 1); if (in < 0) in = cli_bytes("", 0, 1); }
     cli_ng[0] = 0; cli_bp[0] = cli_be[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
     i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, locked = 0, dialed = 0, spans = 0, kids = 0, lsn = 0, conns = 0; int eof = 0;
     const char *ms = getenv("PURE_MAX_STEPS"); i64 max = ms ? atoll(ms) : 100000000; int Fty = I.files >= 0 ? telem[I.r->fty[I.files]] : 0, Dty = I.dirs >= 0 ? telem[I.r->fty[I.dirs]] : 0;
@@ -765,10 +780,10 @@ static int cli_main(Def *d, int argc, char **argv) {
             if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000 }; while (!cli_sigs && nanosleep(&ts, &ts) && errno == EINTR) {} } }
         i64 rd = O.read >= 0 ? FLD(o, O.read) : 0, nr = rd ? *(i64 *)rd : 0; i64 fs = 0;
         if (I.files >= 0) { Def *F = defs[telem[Fty]]; fs = arena_block(nr, 0);
-            for (i64 i = 0; i < nr; i++) { i64 p = ((i64 *)rd)[1 + i], pn = *(i64 *)p, e = arena_block(F->nf, 0); char path[4096]; size_t n = 0; char *s = NULL;
-                if (pn > 0 && pn < (i64)sizeof path && !memchr((char *)p + 8, 0, pn)) { memcpy(path, (char *)p + 8, pn); path[pn] = 0; s = cli_slurp(-1, path, &n); }
-                if (fidx[0] >= 0) FLD(e, fidx[0]) = p; if (fidx[1] >= 0) FLD(e, fidx[1]) = s != NULL; if (fidx[2] >= 0) FLD(e, fidx[2]) = cli_bytes(s ? s : "", s ? n : 0, 0);
-                free(s); ((i64 *)fs)[1 + i] = e; } }
+            for (i64 i = 0; i < nr; i++) { i64 p = ((i64 *)rd)[1 + i], pn = *(i64 *)p, e = arena_block(F->nf, 0); char path[4096];
+                i64 b = -1; if (pn > 0 && pn < (i64)sizeof path && !memchr((char *)p + 8, 0, pn)) { memcpy(path, (char *)p + 8, pn); path[pn] = 0; b = cli_readb(-1, path, 0); }
+                if (fidx[0] >= 0) FLD(e, fidx[0]) = p; if (fidx[1] >= 0) FLD(e, fidx[1]) = b >= 0; if (fidx[2] >= 0) FLD(e, fidx[2]) = b >= 0 ? b : cli_bytes("", 0, 0);
+                ((i64 *)fs)[1 + i] = e; } }
         i64 ls = O.list >= 0 ? FLD(o, O.list) : 0, nl = ls ? *(i64 *)ls : 0, ds = 0;
         if (I.dirs >= 0) { Def *D = defs[telem[Dty]]; ds = arena_block(nl, 0);
             for (i64 i = 0; i < nl; i++) { i64 p = ((i64 *)ls)[1 + i], pn = *(i64 *)p, e = arena_block(D->nf, 0); char path[4096]; DIR *dr = NULL; int cnt = 0, cap = 0; char **names = NULL;
