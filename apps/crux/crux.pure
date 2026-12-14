@@ -253,17 +253,60 @@
 (def page-limit ((s bytes)) (let n (if (bytes.is-int s) (bytes.parse-int s) 0) (if (<= n 0) 15 (min n 500))))
 (def cursor-id ((s bytes)) (let at (bytes.index-of-byte s 124) (if (< at 0) 9223372036854775807 (bytes.parse-int (bytes.slice s (+ at 1) (len s))))))
 (def active-of ((s bytes)) (if (bytes.eq s "Inactive") 0 1))
-(def api-climbs-page ((x cx)) http.tx ; GET /api/gyms/:gym_slug/custom_climbs_paginated: newest first, by id (set date)
-  (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (route.seg q 3))
+; GET /api/gyms/:gym_slug/custom_climbs_paginated (ClimbsController#index_custom_by_gym_paginated): the gym's climbs that
+; pass the filters, sorted in memory, paged by the "value|id" cursor of the last climb of the previous page.
+(def in-csv ((list bytes) (v bytes)) (bytes.contains (bytes.cat3 "," list ",") (bytes.cat3 "," v ","))) ; v is one of a,b,c
+(def has-tag ((d db) cid (names bytes)) (for i 0 (climb_tags_climbs.climb_id.count d cid) h 0
+  (or h (in-csv names (. climb_tags name (climb_tags.get d (. climb_tags_climbs climb_tag_id (climb_tags_climbs.climb_id.nth d cid i))))))))
+(def wall-name ((d db) (c climbs)) bytes (if (gym_walls.has d (. climbs gym_wall_id c)) (. gym_walls name (gym_walls.get d (. climbs gym_wall_id c))) ""))
+(rec cf (sent bytes) (area bytes) (grade bytes) (tags bytes) (name bytes) (circuits int)) ; the list's filters
+(def filters-of ((q http.request)) cf (new cf (http.query q "user_sent") (http.query q "area") (http.query q "grade") (http.query q "tags") (search.fold (http.query q "name")) (bytes.eq (http.query q "only_circuits") "true")))
+(def passes ((d db) (c climbs) uid (f cf)) ; Climb.gym_public, the viewer's drafts, and every filter given
+  (let n (sends.by-user-climb.count d uid (. climbs id c))
+    (and (and (<= (. climbs team_id c) 0) (visible c uid))
+      (and (and (if (bytes.eq (. cf sent f) "Sent") (> n 0) (if (bytes.eq (. cf sent f) "Unsent") (== n 0) 1)) (or (not (. cf circuits f)) (. climbs has_circuit c)))
+        (and (and (or (== (len (. cf area f)) 0) (in-csv (. cf area f) (wall-name d c))) (or (== (len (. cf grade f)) 0) (in-csv (. cf grade f) (. climbs grade c))))
+          (and (or (== (len (. cf tags f)) 0) (has-tag d (. climbs id c) (. cf tags f)))
+            (or (== (len (. cf name f)) 0) (or (bytes.contains (search.fold (. climbs name c)) (. cf name f)) (bytes.contains (search.fold (. users name (user-row d (. climbs poster_id c)))) (. cf name f))))))))))
+(def rating-milli ((s bytes)) ; "4.25" -> 4250, "" -> 0
+  (let dot (bytes.index-of-byte s 46) (let w (if (< dot 0) s (bytes.slice s 0 dot)) (let fr (if (< dot 0) "" (bytes.slice s (+ dot 1) (min (len s) (+ dot 4))))
+    (+ (* (if (bytes.is-int w) (bytes.parse-int w) 0) 1000) (for i 0 3 v 0 (+ (* v 10) (let ch (bget fr i 48) (if (and (>= ch 48) (<= ch 57)) (- ch 48) 0)))))))))
+(def rank-bytes ((keys (arr bytes))) (arr int) (let u (sort.unique-bytes keys) (arr (len keys) i (sort.lower-bytes u (get keys i ""))))) ; byte order as ints
+(def grade-key ((names (arr bytes)) (g bytes) rev) ; position in the gym's grades; Ungraded last (first reversed); unknown sorts last
+  (if (bytes.eq g "Ungraded") (if rev -1 1000) (for i 0 (len names) r 1099511627776 (if (and (== r 1099511627776) (bytes.eq (get names i "") g)) i r))))
+(def sort-key ((d db) (c climbs) (sort bytes) (names (arr bytes)) rev)
+  (if (bytes.eq sort "sends") (nz (. climbs sends_count c)) (if (bytes.eq sort "angle") (nz (. climbs angle c)) (if (bytes.eq sort "rating") (rating-milli (. climbs aggregate_rating c))
+    (if (bytes.eq sort "grade") (grade-key names (. climbs grade c) rev) (. climbs created_at c))))))
+(def cursor-val ((d db) (c climbs) (sort bytes)) bytes
+  (if (bytes.eq sort "wall") (wall-name d c) (if (bytes.eq sort "rating") (. climbs aggregate_rating c) (if (bytes.eq sort "sends") (bytes.format-int (nz (. climbs sends_count c)))
+    (if (bytes.eq sort "grade") (. climbs grade c) (if (bytes.eq sort "angle") (if (== (. climbs angle c) (pg.none)) "" (bytes.format-int (. climbs angle c)))
+      (if (bytes.eq sort "alphabetical") (. climbs name c) (iso (. climbs created_at c)))))))))
+(def sorted ((d db) (cs (arr climbs)) (sort bytes) (names (arr bytes)) rev) (arr int) ; the order of cs, as Crux's ORDER BY
+  (let n (len cs) (let iddesc (or (bytes.eq sort "grade") (not rev)) (let primary-asc (if (or (bytes.eq sort "wall") (or (bytes.eq sort "alphabetical") (bytes.eq sort "grade"))) (not rev) rev)
+    (let ids (arr n i (. climbs id (get cs i (zero climbs)))) (let o1 (if iddesc (sort.order-ints-desc ids) (sort.order-ints ids))
+      (let keys (if (bytes.eq sort "wall") (rank-bytes (arr n i (wall-name d (get cs (get o1 i 0) (zero climbs)))))
+                  (if (bytes.eq sort "alphabetical") (rank-bytes (arr n i (search.fold (. climbs name (get cs (get o1 i 0) (zero climbs))))))
+                    (arr n i (sort-key d (get cs (get o1 i 0) (zero climbs)) sort names rev))))
+        (let o2 (if primary-asc (sort.order-ints keys) (sort.order-ints-desc keys)) (arr n i (get o1 (get o2 i 0) 0))))))))))
+(def sort-name ((s bytes)) bytes (let l (search.fold s) (if (or (== (len l) 0) (bytes.eq l "set date")) "set_date" l)))
+(def api-climbs-page ((x cx)) http.tx
+  (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (route.seg q 3)) (let uid (. cx uid x)
     (if (== gid 0) (fail d 404 "Couldn't find that gym")
-      (let kind (or-default (http.query q "type") "custom") (let act (active-of (http.query q "active")) (let limit (page-limit (http.query q "limit"))
-        (let rows (climbs.by-list.before d gid act kind (cursor-id (http.query q "cursor")) (+ limit 1))
-          (let keep (search.compact (arr (min (len rows) limit) i i) (arr (min (len rows) limit) i (visible (get rows i (zero climbs)) (. cx uid x))))
-            (let last (get rows (- (min (len rows) limit) 1) (zero climbs)) (let more (> (len rows) limit)
-              (ok-json d (json.obj (json.f+ (json.f+ (json.f "data" (json.list (arr (len keep) i (outline-json d (get rows (get keep i 0) (zero climbs)) (. cx uid x) (imgs x)))))
-                  (json.f "cursor" (if more (json.str (bytes.cat3 (iso (. climbs created_at last)) "|" (bytes.format-int (. climbs id last)))) (json.null))))
-                (json.f+ (json.f "hasMore" (json.bool more)) (json.f "total" (json.int (climbs.by-list.count d gid act kind))))))))))))))))))
-)
+      (let kind (or-default (http.query q "type") "custom") (let act (http.query q "active") (let limit (page-limit (http.query q "limit"))
+      (let on (if (bytes.eq act "All") 0 (active-of act)) (let n1 (min (climbs.by-list.count d gid on kind) 20000) (let n0 (if (bytes.eq act "All") (min (climbs.by-list.count d gid 1 kind) 20000) 0)
+      (let all (arr (+ n1 n0) i (if (< i n1) (climbs.by-list.nth d gid on kind i) (climbs.by-list.nth d gid 1 kind (- i n1))))
+      (let f (filters-of q) (let none (or (> (len (http.query q "list")) 0) (or (> (len (http.query q "photo")) 0) (bytes.eq (http.query q "only_with_beta_videos") "true"))) ; lists, photos, beta videos: not ported
+      (let ok (if none (arr 0 i 0) (search.compact (arr (len all) i i) (arr (len all) i (passes d (get all i (zero climbs)) uid f))))
+      (let cs (arr (len ok) i (get all (get ok i 0) (zero climbs)))
+      (let sort (sort-name (http.query q "sort")) (let rev (bytes.eq (http.query q "reverse") "true")
+      (let names (let g (grades d gid) (arr (len g) i (. gym_grades name (get g i (zero gym_grades)))))
+      (let o (sorted d cs sort names rev)
+      (let cid (cursor-id (http.query q "cursor")) (let at (for i 0 (len o) p -1 (if (and (< p 0) (== (. climbs id (get cs (get o i 0) (zero climbs))) cid)) i p))
+      (let start (+ at 1) (let take (max 0 (min limit (- (len o) start))) (let more (> (- (len o) start) limit)
+      (let last (get cs (get o (- (+ start take) 1) 0) (zero climbs))
+        (ok-json d (json.obj (json.f+ (json.f+ (json.f "data" (json.list (arr take i (outline-json d (get cs (get o (+ start i) 0) (zero climbs)) uid (imgs x)))))
+            (json.f "cursor" (if more (json.str (bytes.cat3 (cursor-val d last sort) "|" (bytes.format-int (. climbs id last)))) (json.null))))
+          (json.f+ (json.f "hasMore" (json.bool more)) (json.f "total" (json.int (len cs))))))))))))))))))))))))))))))))))
 ; writes
 (def follow-ok ((s gym_follows.saved) (d db)) db (case gym_follows.saved s (ok (d2) d2) (taken (i) d)))
 (def follow ((d db) uid gid now) db
