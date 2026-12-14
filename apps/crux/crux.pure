@@ -8,7 +8,7 @@
 ;     --config apps/crux/crux.conf --files public=PATH/TO/crux-app/public --key session=KEYFILE --key apple=AuthKey.p8 \
 ;     --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
 
-(rec config (base-url bytes) (files bytes) (google-client-id bytes) (apple-service-id bytes) (vapid-public-key bytes))
+(rec config (base-url bytes) (files bytes) (google-client-id bytes) (apple-service-id bytes) (vapid-public-key bytes) (dev-sign-in int))
 ; one request: the database, the request, the viewer (users.id, -1 the guest) and the settings
 (rec cx (db db) (q http.request) (uid int) (c config))
 
@@ -296,7 +296,8 @@
             (ok (x) x) (taken (i) d2))
   (let d4 (case climbs.saved (climbs.save d3 (with climbs c (sends_count (+ (nz (. climbs sends_count c)) 1)))) (ok (x) x) (taken (i) d3))
     (new sent d4 id)))))))))))
-(def day-of ((s bytes)) (let t (time.parse-utc s (pg.none)) (if (== t (pg.none)) (pg.none) (time.days t))))
+(def day-of ((s bytes)) ; Date.parse: ISO dates, and the app's Date#toDateString ("Mon Dec 14 2026")
+  (let t (time.parse-utc s (time.parse-date-string s (pg.none))) (if (== t (pg.none)) (pg.none) (time.days t))))
 (def api-send ((x cx)) http.tx ; POST /api/send_climb/:id {send_date, send_attempts_count}
   (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x) (let b (. http.request body q)
     (if (not (and (climbs.has d (. climbs id c)) (visible c uid))) (fail d 404 (bytes.concat "Could not find climb " (route.seg q 3)))
@@ -312,6 +313,52 @@
       (let c (climbs.get d (. sends climb_id s))
         (let d1 (case climbs.saved (climbs.save (sends.del d (. sends id s)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d))
           (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid)))))))))
+(def api-latest-climb ((x cx)) http.tx ; GET /api/gyms/:gym_slug/latest_custom_climb: the newest active custom climb the viewer can see
+  (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
+    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+      (let rows (climbs.by-list.before d gid 1 "custom" 9223372036854775807 50)
+        (let keep (search.compact (arr (len rows) i i) (arr (len rows) i (visible (get rows i (zero climbs)) (. cx uid x))))
+          (ok-json d (json.obj (json.f "id" (if (> (len keep) 0) (json.int (. climbs id (get rows (get keep 0 0) (zero climbs)))) (json.null)))))))))))
+(def api-activity-feed ((x cx)) http.tx ; GET /api/gyms/:gym_slug/activity_feed: activity items are not ported yet, an empty feed
+  (let d (. cx db x) (if (== (find-gym d (route.seg (. cx q x) 3)) 0) (fail d 404 "Couldn't find that gym")
+    (ok-json d (json.obj (json.f+ (json.f "items" (json.empty-arr)) (json.f "has_more" (json.bool 0))))))))
+; ---- the climb page's other calls.  Comments, notes, ratings, grade proposals and climb lists are not ported yet: they
+; answer as Crux does for a climb that has none, so the page loads whole.
+(def seen-climb ((x cx)) climbs ; the climb in the path when the viewer may see it, else a row with id 0
+  (let c (climbs.get (. cx db x) (route.id (. cx q x) 3)) (if (and (climbs.has (. cx db x) (. climbs id c)) (visible c (. cx uid x))) c (zero climbs))))
+(def no-climb ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find climb " (route.seg (. cx q x) 3))))
+(def on-climb ((x cx) (v json)) http.tx (if (> (. climbs id (seen-climb x)) 0) (ok-json (. cx db x) v) (no-climb x)))
+(def send-shape ((d db) (s sends)) S.SerializedSend ; SendBlueprint internal, with_user
+  (with S.SerializedSend (S.SerializedSend.default) (id (. sends id s)) (angle (. sends angle s)) (climb_id (. sends climb_id s))
+    (comment_replies_count (nz (. sends comment_replies_count s))) (created_at (iso (. sends created_at s)))
+    (number_of_fistbumps (nz (. sends fist_bumps_count s))) (repeat (. sends repeat s))
+    (send_date (time.iso-date (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s)))))
+    (user (S.SerializedUser.json (user-shape (user-row d (. sends user_id s)))))))
+(def api-climb-sends ((x cx)) http.tx ; GET /api/climbs/:id/sends: everyone's sends of it, oldest first
+  (let d (. cx db x) (let c (seen-climb x) (if (== (. climbs id c) 0) (no-climb x)
+    (let n (min (sends.by-climb_id.count d (. climbs id c)) 1000)
+      (ok-json d (json.list (arr n i (S.SerializedSend.json (send-shape d (sends.by-climb_id.nth d (. climbs id c) i)))))))))))
+(def api-grade-suggestions ((x cx)) http.tx ; GET /api/climbs/:id/grade_suggestions_by_user: the setter's own grade (proposals not ported)
+  (let c (seen-climb x) (let g (. climbs author_proposed_grade c)
+    (if (== (. climbs id c) 0) (no-climb x)
+      (ok-json (. cx db x) (if (or (== (len g) 0) (bytes.eq g "Ungraded")) (json.empty-arr)
+        (json.list (arr 1 i (json.obj (json.f+ (json.f "grade" (json.str g)) (json.f "user_id" (json.int (. climbs poster_id c)))))))))))))
+(def api-viewed ((x cx)) http.tx ; POST /api/climbs/:id/viewed: the climb-viewed webhook is not ported
+  (if (== (. cx uid x) (guest-id)) (tx (. cx db x) (http.json 401 "{}")) (on-climb x (json.empty-obj))))
+(def climb-extras ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (route.get q "/api/climbs/:id/sends") (api-climb-sends x)
+    (if (route.get q "/api/climbs/:id/grade_suggestions_by_user") (api-grade-suggestions x)
+    (if (route.post q "/api/climbs/:id/viewed") (api-viewed x)
+    (if (route.get q "/api/climbs/:id/private_comments") (on-climb x (json.empty-arr))
+    (if (route.get q "/api/climbs/:id/lists") (on-climb x (json.empty-arr))
+    (if (route.get q "/api/climbs/:id/get_badge_list_that_climb_is_in") (on-climb x (json.empty-obj))
+    (if (route.get q "/api/climbs/:id/get_rating") (ok-json (. cx db x) (json.obj (json.f "rating" (json.int 0))))
+    (if (route.get q "/api/climbs/:id/get_grade_proposal") (on-climb x (json.obj (json.f "grade" (json.null))))
+    (if (route.get q "/api/climb_comments/:id") (on-climb x (json.obj (json.f "comments" (json.empty-arr))))
+    (if (route.get q "/api/gyms/:gym_slug/badged_climbs")
+      (if (== (find-gym (. cx db x) (route.seg q 3)) 0) (fail (. cx db x) 404 "Couldn't find that gym") (ok-json (. cx db x) (json.empty-arr)))
+      (fail (. cx db x) 404 "Not found")))))))))))))
 (def api-notifications ((x cx)) http.tx ; GET /api/notifications: not ported yet, an empty list
   (ok-json (. cx db x) (json.obj (json.f+ (json.f "notifications" (json.empty-arr)) (json.f "hasMore" (json.bool 0))))))
 
@@ -362,6 +409,9 @@
         (new account (users-ok (users.save d (with users (users.blank) (id id) (email (oidc.email w))
             (name (if (or (== (len nm) 0) (bytes.eq nm (oidc.email w))) "Unknown" nm)) (created_at now) (updated_at now) (provider p) (uid (oidc.sub w))
             (theme "classic") (mentionable 1))) d) id)))))))
+(def dev-sign-in ((x cx)) http.response ; development only (crux.dev.conf): sign in as any user without Google or Apple
+  (let q (. cx q x) (session.save (http.redirect "/app") (cookie-name)
+    (session.new (. http.request entropy q) (bytes.format-int (route.id q 3)) (+ (. http.request now q) 86400000)) (. http.request now q))))
 (def signed-in ((d db) (w oidc.identity) (back bytes) now (entropy bytes)) http.tx
   (let a (account-for d w now)
     (new http.tx (. account db a) (oidc.done (session.save (http.redirect (if (bytes.eq back "/") "/app" back)) (cookie-name)
@@ -386,15 +436,17 @@
     (if (route.get q "/api/gym_by_slug/:gym_slug") (api-gym-by-slug x)
     (if (route.get q "/api/gyms/:gym_slug/custom_climbs_paginated") (api-climbs-page x)
     (if (route.get q "/api/gyms/:gym_slug/gym_walls") (api-walls x)
+    (if (route.get q "/api/gyms/:gym_slug/latest_custom_climb") (api-latest-climb x)
+    (if (route.get q "/api/gyms/:gym_slug/activity_feed") (api-activity-feed x)
     (if (route.get q "/api/climbs/:id") (api-climb x)
     (if (route.get q "/api/notifications") (api-notifications x)
     (if (route.post q "/api/select_gym") (api-select-gym x) ; guests may pick a gym too
-    (if (== (. cx uid x) (guest-id)) (tx d (http.respond 401 "")) ; ensure_user_is_authenticated: writes need an account
+    (if (and (unsafe q) (== (. cx uid x) (guest-id))) (tx d (http.json 401 "{}")) ; ensure_user_is_authenticated: writes need an account
     (if (route.post q "/api/gyms/:gym_slug/follow") (api-follow x 1)
     (if (route.post q "/api/gyms/:gym_slug/unfollow") (api-follow x 0)
     (if (route.post q "/api/send_climb/:id") (api-send x)
     (if (route.post q "/api/destroy_send/:id") (api-unsend x)
-      (fail d 404 "Not found")))))))))))))))))
+      (climb-extras x)))))))))))))))))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
     (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms/")))))))
@@ -404,7 +456,8 @@
     (if (route.get q "/login") (tx d (login-page x))
     (if (or (route.get q "/logout") (route.is q "DELETE" "/logout")) (tx d (cookie.clear (http.with-header (http.respond 302 "") "location" "/login?logged_out=true") (cookie-name)))
     (if (route.get q "/app/*") (tx d (shell x "Crux"))
-      (fail d 404 "Not found"))))))))
+    (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/sign_in/:id")) (tx d (dev-sign-in x))
+      (fail d 404 "Not found")))))))))
 (def handle ((d db) (q http.request) (c config)) http.tx
   (if (route.get q "/up") (tx d (http.text 200 "OK\n"))
   (if (route.get q "/serviceworker.js")
