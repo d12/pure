@@ -1,0 +1,91 @@
+; load: lib/bytes.pure
+; Pure standard library: Ruby's Random, draw for draw.  A port that must draw the same pictures, demo data or game
+; rolls as a Ruby app seeded them (Random.new(gym_id), Random.new(crc32(...)), arr.shuffle(random: r)) needs the same
+; generator and the same ways of turning its words into numbers: MT19937 seeded as Ruby seeds it (one 32-bit word:
+; init_genrand; more: init_by_array over the seed's 32-bit words, least significant first; the sign is ignored), and
+; Ruby's rand, rand(n), rand(a..b), rand(a...b), rand(x.y..z.w), shuffle and sample(random:).  Checked against Ruby 3.3
+; on random seeds and calls (tests/rbrand.rb).
+; A generator is a value: each draw returns a rbrand.draw with the number and the generator after it.
+;   (let d (rbrand.int (rbrand.new 42) 10) ... (. rbrand.draw v d) ... (. rbrand.draw g d))
+;   (rbrand.new seed)            Random.new(seed), seed a signed int (its absolute value, as Ruby)
+;   (rbrand.new-u64 seed)        Random.new of the unsigned 64-bit value of seed's bits (unpack1("Q>") seeds)
+;   (rbrand.new-words ws)        Random.new of a bignum given as 32-bit words, least significant first
+;   (rbrand.float g)             rand          -> f in [0, 1)
+;   (rbrand.int g n)             rand(n)       -> v in [0, n) (n > 0)
+;   (rbrand.range g a b)         rand(a..b)    -> v in [a, b];   rand(a...b) is (rbrand.range g a (- b 1))
+;   (rbrand.frange g a b)        rand(a..b) with floats -> f in [a, b];  (rbrand.frange-excl g a b): rand(a...b)
+;   (rbrand.shuffle g n)         the permutation arr.shuffle(random: g) applies: element i of the result is arr[p[i]]
+;   (rbrand.sample g n)          arr.sample(random: g): an index into an array of n (n > 0)
+
+(rec rbrand.gen (mt (arr int)) (i int))
+(rec rbrand.draw (v int) (f float) (g rbrand.gen))
+(rec rbrand.perm (p (arr int)) (g rbrand.gen))
+
+(def rbrand.m32 (x) (band x 4294967295))
+(def rbrand.ushr (x k) (band (shr x k) (- (shl 1 (- 64 k)) 1)))
+(def rbrand.genrand (s) (arr int) ; init_genrand
+  (for i 1 624 a (let x (arr 624 j 0) (set x 0 (rbrand.m32 s)))
+    (let p (get a (- i 1) 0) (set a i (rbrand.m32 (+ (* 1812433253 (bxor p (shr p 30))) i))))))
+(rec rbrand.ia (mt (arr int)) (i int) (j int))
+(def rbrand.by-array ((key (arr int))) (arr int) ; init_by_array
+  (let n (len key) (let s1 (for k 0 (max 624 n) st (new rbrand.ia (rbrand.genrand 19650218) 1 0)
+      (let mt (. rbrand.ia mt st) (let i (. rbrand.ia i st) (let j (. rbrand.ia j st) (let p (get mt (- i 1) 0)
+        (let m1 (set mt i (rbrand.m32 (+ (+ (bxor (get mt i 0) (* (bxor p (shr p 30)) 1664525)) (rbrand.m32 (get key j 0))) j)))
+          (let i2 (+ i 1) (let m2 (if (>= i2 624) (set m1 0 (get m1 623 0)) m1)
+            (new rbrand.ia m2 (if (>= i2 624) 1 i2) (if (>= (+ j 1) n) 0 (+ j 1)))))))))))
+    (let s2 (for k 0 623 st s1
+        (let mt (. rbrand.ia mt st) (let i (. rbrand.ia i st) (let p (get mt (- i 1) 0)
+          (let m1 (set mt i (rbrand.m32 (- (bxor (get mt i 0) (* (bxor p (shr p 30)) 1566083941)) i)))
+            (let i2 (+ i 1) (let m2 (if (>= i2 624) (set m1 0 (get m1 623 0)) m1)
+              (new rbrand.ia m2 (if (>= i2 624) 1 i2) 0))))))))
+      (set (. rbrand.ia mt s2) 0 2147483648)))))
+(def rbrand.new-words ((ws (arr int))) rbrand.gen
+  (let n (for k 0 (len ws) n 0 (if (!= (rbrand.m32 (get ws k 0)) 0) (+ k 1) n))
+    (let m (if (and (> n 1) (== (rbrand.m32 (get ws (- n 1) 0)) 1)) (- n 1) n) ; Ruby drops a top word of 1 ("leading-zero-guard")
+      (new rbrand.gen (if (<= n 1) (rbrand.genrand (get ws 0 0)) (rbrand.by-array (arr m k (get ws k 0)))) 624))))
+(def rbrand.new-u64 (s) rbrand.gen (rbrand.new-words (arr 2 k (if (== k 0) (rbrand.m32 s) (rbrand.ushr s 32)))))
+(def rbrand.new (s) rbrand.gen (rbrand.new-u64 (if (< s 0) (neg s) s)))
+
+(def rbrand.twist ((m (arr int))) (arr int)
+  (for k 0 624 a m (let y (bor (band (get a k 0) 2147483648) (band (get a (% (+ k 1) 624) 0) 2147483647))
+    (set a k (bxor (bxor (get a (% (+ k 397) 624) 0) (shr y 1)) (if (band y 1) 2567483615 0))))))
+(def rbrand.ready ((g rbrand.gen)) rbrand.gen (if (< (. rbrand.gen i g) 624) g (new rbrand.gen (rbrand.twist (. rbrand.gen mt g)) 0)))
+(def rbrand.temper (y) (let a (bxor y (shr y 11)) (let b (bxor a (band (shl a 7) 2636928640)) (let c (bxor b (band (shl b 15) 4022730752)) (bxor c (shr c 18))))))
+(def rbrand.u32 ((g rbrand.gen)) rbrand.draw ; genrand_int32
+  (let h (rbrand.ready g) (let i (. rbrand.gen i h)
+    (new rbrand.draw (rbrand.temper (get (. rbrand.gen mt h) i 0)) 0.0 (new rbrand.gen (. rbrand.gen mt h) (+ i 1))))))
+(def rbrand.float ((g rbrand.gen)) rbrand.draw ; genrand_res53
+  (let a (rbrand.u32 g) (let b (rbrand.u32 (. rbrand.draw g a))
+    (new rbrand.draw 0 (f/ (int->f (+ (* (shr (. rbrand.draw v a) 5) 67108864) (shr (. rbrand.draw v b) 6))) 9007199254740992.0) (. rbrand.draw g b)))))
+(def rbrand.incl ((g rbrand.gen)) rbrand.draw ; int_pair_to_real_inclusive: ((a << 32 | b) * (2^53 + 1)) >> 64, times 2^-53
+  (let a (rbrand.u32 g) (let b (rbrand.u32 (. rbrand.draw g a)) (let x (bor (shl (. rbrand.draw v a) 32) (. rbrand.draw v b))
+    (let lo (shl x 53) (let sum (+ lo x) (let carry (< (bxor sum -9223372036854775808) (bxor x -9223372036854775808))
+      (new rbrand.draw 0 (f/ (int->f (+ (rbrand.ushr x 11) carry)) 9007199254740992.0) (. rbrand.draw g b)))))))))
+(def rbrand.mask (limit) (let m (bor limit (rbrand.ushr limit 1)) (let m2 (bor m (rbrand.ushr m 2)) (let m3 (bor m2 (rbrand.ushr m2 4))
+  (let m4 (bor m3 (rbrand.ushr m3 8)) (let m5 (bor m4 (rbrand.ushr m4 16)) (bor m5 (rbrand.ushr m5 32))))))))
+(def rbrand.ult (a b) (< (bxor a -9223372036854775808) (bxor b -9223372036854775808)))
+(def rbrand.limited ((g rbrand.gen) limit) rbrand.draw ; limited_rand: v in [0, limit], limit read as unsigned, by rejection
+  (if (== limit 0) (new rbrand.draw 0 0.0 g)
+    (let mask (rbrand.mask limit) (let hi (!= (rbrand.ushr mask 32) 0)
+      (while t 0 1000000 d (new rbrand.draw -1 0.0 g) (== (. rbrand.draw v d) -1)
+        (let h (if hi (rbrand.u32 (. rbrand.draw g d)) (new rbrand.draw 0 0.0 (. rbrand.draw g d)))
+          (let v1 (band (shl (. rbrand.draw v h) 32) mask)
+            (if (rbrand.ult limit v1) (new rbrand.draw -1 0.0 (. rbrand.draw g h))
+              (let l (rbrand.u32 (. rbrand.draw g h)) (let v2 (band (bor v1 (. rbrand.draw v l)) mask)
+                (new rbrand.draw (if (rbrand.ult limit v2) -1 v2) 0.0 (. rbrand.draw g l))))))))))))
+(def rbrand.int ((g rbrand.gen) n) rbrand.draw (rbrand.limited g (- n 1)))
+(def rbrand.range ((g rbrand.gen) a b) rbrand.draw (let d (rbrand.limited g (- b a)) (with rbrand.draw d (v (+ a (. rbrand.draw v d))))))
+(def rbrand.frange ((g rbrand.gen) (a float) (b float)) rbrand.draw (let d (rbrand.incl g) (with rbrand.draw d (f (f+ a (f* (. rbrand.draw f d) (f- b a)))))))
+(def rbrand.frange-excl ((g rbrand.gen) (a float) (b float)) rbrand.draw (let d (rbrand.float g) (with rbrand.draw d (f (f+ a (f* (. rbrand.draw f d) (f- b a)))))))
+(def rbrand.sample ((g rbrand.gen) n) rbrand.draw (rbrand.int g n))
+(def rbrand.shuffle ((g rbrand.gen) n) rbrand.perm ; Ruby's Fisher-Yates from the end: j = rand(i), swap [i - 1] and [j]
+  (for k 0 n st (new rbrand.perm (arr n i i) g) (let i (- n k)
+    (let d (rbrand.limited (. rbrand.perm g st) (- i 1)) (let j (. rbrand.draw v d) (let p (. rbrand.perm p st) (let x (get p (- i 1) 0) (let y (get p j 0)
+      (new rbrand.perm (set (set p (- i 1) y) j x) (. rbrand.draw g d))))))))))
+
+(test rbrand-ruby-42 (let d1 (rbrand.float (rbrand.new 42)) (let d2 (rbrand.int (. rbrand.draw g d1) 10) (let d3 (rbrand.range (. rbrand.draw g d2) 5 9)
+  (let d4 (rbrand.frange (. rbrand.draw g d3) 0.0 1.0)
+    (and (and (f== (. rbrand.draw f d1) 0.3745401188473625) (== (. rbrand.draw v d2) 7)) (and (== (. rbrand.draw v d3) 9) (f== (. rbrand.draw f d4) 0.5968501614769964))))))))
+(test rbrand-big-seeds (and (f== (. rbrand.draw f (rbrand.float (rbrand.new 20015998341291))) 0.9499690417741931)
+  (and (f== (. rbrand.draw f (rbrand.float (rbrand.new-u64 -5))) 0.02309888160478102) (f== (. rbrand.draw f (rbrand.float (rbrand.new -7))) 0.07630828937395717))))
+(test rbrand-shuffle (let p (. rbrand.perm p (rbrand.shuffle (rbrand.new 9) 10)) (bytes.eq (bytes 10 i (+ 48 (get p i 0))) "8472193065")))
