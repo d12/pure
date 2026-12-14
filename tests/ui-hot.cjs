@@ -51,13 +51,15 @@ const save = s => { fs.writeFileSync(src + ".tmp", s); fs.renameSync(src + ".tmp
 
   // a save that does not build: the page keeps working on the old module; the fix arrives
   const good = fs.readFileSync(src, "utf8");
-  save(good + "\n(def todo.oops (\n"); await sleep(1200);
+  save(good + "\n(def todo.oops (\n");
+  for (let i = 0; i < 100 && !builds.some(b => b.includes("not built")); i++) await sleep(20); // the watcher's report
+  await p.waitForSelector("#pure-dev-error", { timeout: 3000 }).catch(() => {});
   check("a broken save: reported, the page unchanged", builds.some(b => b.includes("not built")) && await p.evaluate(() => window.pure.swaps) === 1, builds.slice(-2));
   check("the build error is shown over the page, with the file and line", await p.locator("#pure-dev-error").count() === 1 && /ui\.pure:\d+/.test(await p.textContent("#pure-dev-error")), await p.locator("#pure-dev-error").count() && await p.textContent("#pure-dev-error"));
   save(good.replace('"Add item")', '"Save")'));
   await p.waitForFunction(() => document.querySelector("form button").textContent === "Save", null, { timeout: 5000 });
   check("the fix arrives, the items still there", await items() === after && await p.evaluate(() => window.pure.swaps) === 2, await items());
-  await sleep(700);
+  await p.waitForFunction(() => !document.getElementById("pure-dev-error"), null, { timeout: 3000 }).catch(() => {});
   check("and the error box goes away", await p.locator("#pure-dev-error").count() === 0, await p.locator("#pure-dev-error").count());
   await p.reload(); await p.waitForFunction(() => window.pure);
   check("a fresh load is rendered on the server by the new code (pure serve --reload)", await p.textContent("form button") === "Save", await p.textContent("form button"));
