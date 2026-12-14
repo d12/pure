@@ -227,8 +227,12 @@
 (def http.send-logged ((req http.request) (r http.response) (log bytes)) http.lout (let o (http.send r) (new http.lout (. http.out out o) (. http.out close o) (. http.out out-blob o) log)))
 (def http.send-tx-logged ((req http.request) (t http.tx) (log bytes)) http.dblout (let o (http.send-tx t) (new http.dblout (. http.dbout db o) (. http.dbout out o) (. http.dbout out-blob o) log)))
 (test http-access-line (bytes.eq (http.access-line (new http.request "GET" "/a b\n\"x" "" "" "" 0 "" "") (http.respond 404 "nope")) "method=GET path=\"/a b \\\"x\" status=404 bytes=4"))
-(def http.trap ((x http.in)) http.out ; --trap http.trap: a trap is a 500; a request whose wanted version cannot run is a 409 saying why
-  (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n")) (http.text 500 "resource trap\n")) 1) 1 "")))
+(def http.trap ((x http.in)) http.out ; --trap http.trap: a request whose wanted version cannot run is a 409 saying why; a database that could not be reached or
+  ; whose commit outcome is unknown is a 503 to retry (the handler did nothing wrong); arena, steps and faults are a 500
+  (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n"))
+    (if (bytes.eq (. http.in error x) "database") (http.with-header (http.text 503 "database unavailable\n") "retry-after" "1") (http.text 500 "resource trap\n"))) 1) 1 "")))
+(test http-trap-database-503 (bytes.starts-with (. http.out out (http.trap (new http.in "GET / HTTP/1.1\r\n\r\n" 0 "" "" "" "" "" "database" ""))) "HTTP/1.1 503 "))
+(test http-trap-arena-500 (bytes.starts-with (. http.out out (http.trap (new http.in "GET / HTTP/1.1\r\n\r\n" 0 "" "" "" "" "" "arena" ""))) "HTTP/1.1 500 "))
 ; the response with "pure-version: V" after its status line, V the app version that answered (docs/reload.md)
 (def http.versioned ((v bytes) (out bytes)) bytes
   (let e (bytes.find out "\r\n") (if (or (== (len v) 0) (< e 0)) out (http.cat3 (bytes.slice out 0 (+ e 2)) (http.cat3 "pure-version: " v "\r\n") (bytes.slice out (+ e 2) (len out))))))
