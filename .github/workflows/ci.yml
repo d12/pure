@@ -1,0 +1,37 @@
+# Pure's test suite and the example apps' suites (docs/ci-cache.md).  Each job restores the compiler built for these
+# sources (.github/actions/compiler) and the test and proof results earlier runs recorded (ci/github), so a job reruns
+# only what the change reaches.  Pull requests read main's results but never write them (actions/cache's ref scopes).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  core:
+    name: Pure (every example's tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - uses: ./ci/github
+      - run: make test
+  feed:
+    name: Feed app (examples/app)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - uses: ./ci/github
+      - run: make app-feed
+  draw:
+    name: Pure Draw (apps/excalidraw)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - uses: ./ci/github
+      - run: make app-draw

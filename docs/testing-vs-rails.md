@@ -61,7 +61,7 @@ PURE_CACHE=/tmp/pc build/pure prove $L FILE                          # claims
 | feed app + its libraries | 367 (90 app) | 4.2 s | 4.1 s | |
 | feed's libraries alone | 277 | | 1.26 s | |
 
-The Crux app's tests cost about 0.7 ms each including building the world. The feed app's cost about 32 ms each; they were not profiled here, but 23 of them sign up or log in, which hashes a password with scrypt at the test cost. Recorded results are not reused for tests that read a database (`tcx_put` in `src/tests.c`: the read set would have to be stored too), so every Crux test reruns in every new process; inside a session they are selected precisely.
+The Crux app's tests cost about 0.7 ms each including building the world. The feed app's cost about 32 ms each; they were not profiled here, but 23 of them sign up or log in, which hashes a password with scrypt at the test cost. Recorded results are reused for tests that read a database they build themselves (since the CI work: only a fixture's data is outside a test's key, so only tests that execute a fixture are not recorded; `tcx_put` in `src/tests.c`): the feed app's 378 tests take 5 ms warm instead of 4.7 s.
 
 **Edit loop on Crux** (`pure session ... --no-prove`, 3 edits: an error message in `api-send`, an equivalent rewrite of `day-of`, `api-send` restored). Session start 0.13 s (load 3,707 definitions 36 ms, code from the pack 9 ms, tests 82 ms). Each edit: parse, hash, codegen and patch under 0.5 ms, selection 40-105 µs, 16 of 359 tests rerun in 12.7 ms, against 140 ms for a full rerun; the full-rerun check agreed on every edit. With proofs on (the default), the same session did not finish within 300 s (gap 2).
 
