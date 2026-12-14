@@ -67,6 +67,7 @@
 ; the input is built in two steps: an inclusive prefix sum of the pieces' widths (lg n passes of n, Hillis-Steele,
 ; so O(n log n) with no array-building fold), then for each output byte a binary search for its piece (lg n steps).
 (def bytes.lg (n) (while p 0 63 k 0 (< (shl 1 k) n) (+ k 1))) ; ceil(log2 n), 0 for n <= 1 (stops at the answer)
+(rec bytes.out (b bytes) (o int)) ; output being filled and where its next byte goes: a loop's accumulator, owned so written in place
 (def bytes.scan-sum ((a (arr int))) (arr int) ; s[i] = a[0] + ... + a[i]
   (let n (len a) (for p 0 (bytes.lg n) s a (let w (shl 1 p) (arr n i (+ (get s i 0) (if (>= i w) (get s (- i w) 0) 0)))))))
 (def bytes.scan-max ((a (arr int))) (arr int) ; s[i] = max(a[0], ..., a[i])
