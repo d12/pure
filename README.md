@@ -95,7 +95,7 @@ The same todo app in each (a text field, Add disabled while saving, a list with 
 
 | | Pure (`pure wasm` + `framework/ui.pure`) | React 19.3 | Vue 3.5 | Angular 22.3 |
 |---|---|---|---|---|
-| Todo app download, gzipped | **10.3 KB** (7.2 KB module + 3.1 KB shim) | 69.4 KB | 22.7 KB | 36.0 KB |
+| Todo app download, gzipped | **9.5 KB** (6.6 KB module + 2.9 KB shim) | 69.4 KB | 22.7 KB | 36.0 KB |
 | Testing a button press | an ordinary test: microseconds, no browser, no DOM | Testing Library on jsdom, or a browser | Vue Test Utils on jsdom, or a browser | TestBed, in a browser or jsdom |
 | UI tests rerun after an edit | the affected ones (1 of 71 after an edit to the event decoder) | by import graph, not sound | by import graph | by file |
 | Proofs about the page after any event | yes ("at most one save in flight", "Add is disabled while saving") | no | no | no |
@@ -422,7 +422,7 @@ A front end follows the Elm architecture ([`docs/frontend-wasm.md`](docs/fronten
 
 - **`update`** maps `(model, event)` to `(model', effects)`. Effects such as `fetch`, `go`, `after`, `focus` and `store` are values.
 - **`view`** maps the model to `html`, the same sealed type the server uses, so text is escaped by construction.
-- **JavaScript is a fixed shim** ([`framework/ui.js`](framework/ui.js)) that is the same for every app. It delivers events, patches the DOM in place by key, preserves focus and IME composition, and performs the effects. It is 1.8 KB minified and gzipped, together with the host glue.
+- **JavaScript is a fixed shim** ([`framework/ui.js`](framework/ui.js)) that is the same for every app. It delivers events, patches the DOM in place by key, preserves focus and IME composition, and performs the effects. It is 2.9 KB minified and gzipped, together with the host glue; features only some pages use (drawing surfaces, keys, dialogs, files, drags, scroll reports, motion, uploads, sockets, offline) are in separate modules loaded when a page needs them.
 
 What carries over from the backend:
 
