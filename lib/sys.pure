@@ -25,22 +25,28 @@
 (def sys.ok ((out bytes)) sys.out (new sys.out out "" 0))
 (def sys.fail ((err bytes) code) sys.out (new sys.out "" err code))
 
-; Indices i with keep[i] != 0, in order: running counts, then one pass placing each kept index (both loops own
-; their arrays, so every set is in place: O(n)).
-(def sys.where ((keep (arr int))) (arr int)
-  (let n (len keep) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
-    (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) i) o)))))
+; Indices i with keep[i] != 0, in order: a count, then one pass placing each kept index (the loop owns its record's
+; array, so every set is in place: O(n)).
+(rec sys.cuts (at (arr int)) (k int)) ; positions found so far, written in place (an owned record accumulator)
+(def sys.where ((keep (arr int))) (arr int) ; one count, then one pass writing each position: memory for the result only
+  (. sys.cuts at (for i 0 (len keep) st (new sys.cuts (arr (for i 0 (len keep) c 0 (+ c (!= (get keep i 0) 0))) j 0) 0)
+    (if (!= (get keep i 0) 0) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
+(def sys.seps ((s bytes) c) (arr int) ; the positions of byte c in s (no array as long as s, as sys.where would need)
+  (. sys.cuts at (for i 0 (len s) st (new sys.cuts (arr (bytes.count-byte s c) j 0) 0)
+    (if (== (bget s i 0) c) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
 (def sys.pick ((a (arr bytes)) (ix (arr int))) (arr bytes) (arr (len ix) k (get a (get ix k 0) "")))
 
-; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n log n).
+; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n).
 (def sys.split ((s bytes) c) (arr bytes)
-  (let pos (sys.where (arr (len s) i (== (bget s i 0) c))) (let m (len pos)
+  (let pos (sys.seps s c) (let m (len pos)
     (arr (+ m 1) k (bytes.slice s (if (== k 0) 0 (+ 1 (get pos (- k 1) 0))) (if (== k m) (len s) (get pos k 0)))))))
 (def sys.lines ((s bytes)) (arr bytes) ; lines without their \n (or \r\n); a final \n ends the last line, so "" has none
   (let a (sys.split s 10) (let n (- (len a) (== (len (get a (- (len a) 1) "")) 0))
     (arr n k (let l (get a k "") (if (== (bget l (- (len l) 1) 0) 13) (bytes.slice l 0 (- (len l) 1)) l))))))
+(def sys.word-at ((s bytes) i) (and (not (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))) ; a word starts at i
 (def sys.words ((s bytes)) (arr bytes) ; maximal runs of non-space bytes
-  (let st (sys.where (arr (len s) i (and (not (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))))
+  (let st (. sys.cuts at (for i 0 (len s) w (new sys.cuts (arr (for i 0 (len s) c 0 (+ c (sys.word-at s i))) j 0) 0)
+      (if (sys.word-at s i) (new sys.cuts (set (. sys.cuts at w) (. sys.cuts k w) i) (+ (. sys.cuts k w) 1)) w)))
     (arr (len st) k (let b (get st k 0)
       (bytes.slice s b (while i b (len s) e (len s) (== e (len s)) (if (bytes.is-space (bget s i 0)) i (len s))))))))
 (def sys.unlines ((a (arr bytes))) bytes ; each line followed by \n

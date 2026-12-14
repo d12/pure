@@ -5,23 +5,24 @@
 ; (docs/programs.md, State).  --count prints "N lines, M distinct" to stderr at the end.
 ;   pure run lib/bytes.pure lib/sys.pure examples/uniq.pure uniq.main [--count] < FILE
 (rec uniq.st (rest bytes) (seen db) (lines int))
+(rec uniq.acc (seen db) (out bytes))
 (rec uniq.in (args (arr bytes)) (step int) (state uniq.st) (chunk bytes) (eof int))
 (rec uniq.out (out bytes) (err bytes) (again int) (state uniq.st) (pull int))
 (def uniq.cut ((text bytes) done) ; where the last complete line ends
   (if done (len text) (+ 1 (while i 0 (len text) r -1 (< r 0) (if (== (bget text (- (- (len text) 1) i) 0) 10) (- (- (len text) 1) i) -1)))))
-(def uniq.mark ((d db) (ls (arr bytes)) base) db ; each line not seen before maps to its number in the whole input
-  (for i 0 (len ls) e d (let l (get ls i "") (if (db-has e l) e (db-put e l (bytes.format-int (+ base i)))))))
-(def uniq.firsts ((d db) (ls (arr bytes)) base) (arr bytes) ; the lines whose first appearance is here
-  (sys.pick ls (sys.where (arr (len ls) i (bytes-same (db-get d (get ls i "") "") (bytes.format-int (+ base i)))))))
+(def uniq.mark ((d db) (ls (arr bytes))) uniq.acc ; the lines not seen before, each once, and the lines seen
+  (for i 0 (len ls) a (new uniq.acc d "")
+    (let l (get ls i "") (if (db-has (. uniq.acc seen a) l) a
+      (new uniq.acc (db-put (. uniq.acc seen a) l "") (bytes.concat (bytes.concat (. uniq.acc out a) l) "\n"))))))
 (def uniq.report ((st uniq.st)) bytes
   (bytes.join (arr 5 i (if (== i 0) (bytes.format-int (. uniq.st lines st)) (if (== i 1) " lines, " (if (== i 2) (bytes.format-int (db-count (. uniq.st seen st))) (if (== i 3) " distinct" "\n")))))))
 (def uniq.main ((x uniq.in)) uniq.out
   (let st (. uniq.in state x)
     (if (== (. uniq.in step x) 0) (new uniq.out "" "" 1 st 65536)
       (let text (bytes.concat (. uniq.st rest st) (. uniq.in chunk x)) (let done (. uniq.in eof x) (let cut (uniq.cut text done)
-        (let ls (sys.lines (bytes.slice text 0 cut)) (let base (. uniq.st lines st) (let d (uniq.mark (. uniq.st seen st) ls base)
-          (let st2 (new uniq.st (bytes.slice text cut (len text)) d (+ base (len ls)))
-            (new uniq.out (sys.unlines (uniq.firsts d ls base)) (if (and done (sys.flag (. uniq.in args x) "--count")) (uniq.report st2) "") (not done) st2 65536)))))))))))
+        (let ls (sys.lines (bytes.slice text 0 cut)) (let base (. uniq.st lines st) (let m (uniq.mark (. uniq.st seen st) ls)
+          (let st2 (new uniq.st (bytes.slice text cut (len text)) (. uniq.acc seen m) (+ base (len ls)))
+            (new uniq.out (. uniq.acc out m) (if (and done (sys.flag (. uniq.in args x) "--count")) (uniq.report st2) "") (not done) st2 65536)))))))))))
 
 (def uniq.feed ((st uniq.st) (chunk bytes) eof) uniq.out (uniq.main (new uniq.in (sys.split "--count" 32) 1 st chunk eof)))
 (test uniq-first-occurrences
