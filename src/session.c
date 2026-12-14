@@ -122,6 +122,7 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
     int ne = 0, nrej = 0, sel_total = 0, full_total = 0, ncut = 0, ntry = 0, bad = 0, nskip = 0, nlate = 0;
     double tproof = 0, saved = 0, wasted = 0; /* proof time; reruns avoided; failed proof time */
     double *ts[NT]; int nts[NT] = { 0 }; for (int k = 0; k < NT; k++) ts[k] = xmalloc(sizeof(double) * (n / 4 + 1));
+    int gedit = -1; Buf gbuf = { 0 }; Generic gsave; (void)gsave;
     for (;;) {
         skipws(); if (rp >= rend) break; ne++;
         double t[NT] = { 0 }, a = now(), e0 = a; /* edit: the whole edit as the agent waits for it, without the soundness check */
@@ -130,21 +131,28 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
         if (!strcmp(xh, "migration") || !strcmp(xh, "codec") || !strcmp(xh, "cached")) { nrej++; printf("#%d (%s ...): rejected (not editable in a session yet: reload the program); store unchanged\n", ne, xh); continue; }
         if (!strcmp(xh, "generic")) { /* a new template; instances are made when an edit names them (src/generic.c) */
             SX *b = x->n == 3 ? x->kid[2] : NULL; int nm = b && b->k == 2 && b->n >= 2 && b->kid[1]->k == 1 ? b->kid[1]->sym : -1;
-            if (nm < 0 || gen_find(sym_name[nm], strlen(sym_name[nm]))) { nrej++; printf("#%d (generic ...): rejected (%s); store unchanged\n", ne, nm < 0 ? "(generic (T ...) FORM)" : "editing a generic is not supported in a session yet: reload the program"); continue; }
-            gen_register(x); printf("#%d generic %s: registered\n", ne, sym_name[nm]); continue; }
-        { int a0 = nall; const char *s0 = x->src; /* instances the edit names are loaded, compiled and linked first */
+            if (nm < 0) { nrej++; printf("#%d (generic ...): rejected ((generic (T ...) FORM)); store unchanged\n", ne); continue; }
+            Generic *G = gen_find(sym_name[nm], strlen(sym_name[nm]));
+            if (!G) { gen_register(x); printf("#%d generic %s: registered\n", ne, sym_name[nm]); continue; }
+            /* a changed template: its instances are re-made from the new text and edited as one group below */
+            gsave = *G; gen_editing = 1; gen_register(x); gen_editing = 0; G = gen_find(sym_name[nm], strlen(sym_name[nm]));
+            gbuf = (Buf){ 0 }; if (!gen_reinstance(nm, &gbuf)) { printf("#%d generic %s: replaced (no instances yet)\n", ne, sym_name[nm]); continue; }
+            gedit = nm; }
+        if (gedit < 0) { int a0 = nall; const char *s0 = x->src; /* instances the edit names are loaded, compiled and linked first */
             if (gen_pending(x, edits)) { rp = s0; x = readx(); xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : ""; }
             for (int i = a0; i < nall; i++) { Def *d = defs[all_syms[i]]; if (d->kind == D_FN) { code_for(d, 0); code_for(d, 1); slots[0][d->sym] = (u64)d->code[0]; slots[1][d->sym] = (u64)d->code[1]; } } }
-        if (!strcmp(xh, "table")) { /* one edit of every definition the table expands to (docs/tables.md), all or none */
-            Buf g = { 0 }; tb_editing = 1; tb_pending = -1; expand_form(x, &g); tb_editing = 0; int tsym = tbls[tb_pending].sym; /* g.p stays: defs point into it */
+        if (!strcmp(xh, "table") || gedit >= 0) { /* one edit of every definition the table expands to (docs/tables.md), or of a template's instances; all or none */
+            Buf g = { 0 }; int tsym; const char *kind = gedit >= 0 ? "generic" : "table";
+            if (gedit >= 0) { g = gbuf; tsym = gedit; } else { tb_editing = 1; tb_pending = -1; expand_form(x, &g); tb_editing = 0; tsym = tbls[tb_pending].sym; } /* g.p stays: defs point into it */
             const char *srp = rp, *srend = rend; rp = g.p; rend = g.p + g.n; int nd = 0, cap = 64, nested = 0; Def **ds = xmalloc(cap * sizeof(Def *));
             for (;;) { skipws(); if (rp >= rend) break; SX *y = readx(); if (y->k == 2 && y->n >= 1 && y->kid[0]->k == 1 && (!strcmp(sym_name[y->kid[0]->sym], "codec") || !strcmp(sym_name[y->kid[0]->sym], "table"))) { nested = 1; break; }
                 if (nd == cap) ds = realloc(ds, (cap *= 2) * sizeof(Def *)); ds[nd++] = parse_def(y); }
             rp = srp; rend = srend;
             int ok = !nested && put_group(ds, nd); if (nested) err = "the expansion holds a form that expands again";
             a = now(); t[T_HASH] = a - b;
-            if (!ok) { nrej++; tb_pending = -1; printf("#%d table %s: rejected (%s); store unchanged\n", ne, sym_name[tsym], err); free(ds); continue; }
-            tb_commit();
+            if (!ok) { nrej++; tb_pending = -1; if (gedit >= 0) *gen_find(sym_name[gedit], strlen(sym_name[gedit])) = gsave; gedit = -1;
+                printf("#%d %s %s: rejected (%s); store unchanged\n", ne, kind, sym_name[tsym], err); free(ds); continue; }
+            if (gedit < 0) tb_commit(); gedit = -1;
             int nrb = ndirty, nnew = 0, nchg = 0;
             for (int i = 0; i < nd; i++) { Def *d = ds[i]; int fn = d->kind == D_FN, tst = d->kind == D_TEST, rec = d->kind == D_REC; nnew += !d->prev; nchg += d->prev && !heq(d->prev->sh, d->sh);
                 if (fn) code_for(d, 0); if (fn || tst) code_for(d, 1);
@@ -163,7 +171,7 @@ static int session(char **files, int nfiles, const char *edits, int check, int p
             if (np) { a = now(); t[T_PROOF] = a - b; }
             t[T_EDIT] = now() - e0;
             int ebad = 0; if (check) { double c = now(); ebad = check_all(); t[T_FULL] = now() - c; bad += ebad; }
-            printf("#%d table %s: %d definitions (%d new, %d changed): expand+check %.1f codegen %.1f select %.1f (%d of %d) run %.1f us", ne, sym_name[tsym], nd, nnew, nchg, t[T_HASH] * 1e6, t[T_GEN] * 1e6, t[T_SEL] * 1e6, ns, ntests, t[T_RUN] * 1e6);
+            printf("#%d %s %s: %d definitions (%d new, %d changed): expand+check %.1f codegen %.1f select %.1f (%d of %d) run %.1f us", ne, kind, sym_name[tsym], nd, nnew, nchg, t[T_HASH] * 1e6, t[T_GEN] * 1e6, t[T_SEL] * 1e6, ns, ntests, t[T_RUN] * 1e6);
             if (np) printf("; %d of %d claims proved (%.2f ms)", npr, np, t[T_PROOF] * 1e3);
             if (nrb) printf("; %d inlining callers to rebuild", nrb); if (nf) printf("; %d newly failing", nf);
             if (check) printf("; full rerun %.1f us %s", t[T_FULL] * 1e6, ebad ? "UNSOUND" : "agrees");

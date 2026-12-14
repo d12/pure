@@ -11,15 +11,17 @@ static Generic *gen_t; static int gen_n, gen_cap;
 static void load_forms(const char *text, size_t n, const char *path); static int ld_depth;
 static Generic *gen_find(const char *s, size_t n) { for (int i = 0; i < gen_n; i++) { const char *g = sym_name[gen_t[i].sym]; if (strlen(g) == n && !memcmp(g, s, n)) return &gen_t[i]; } return NULL; }
 static int gen_is(SX *f) { return f->k == 2 && f->n == 3 && f->kid[0]->k == 1 && !strcmp(sym_name[f->kid[0]->sym], "generic"); }
+static int gen_editing; /* a session or reload replaces a template (gen_reinstance) */
 static void gen_register(SX *f) {
     SX *ps = f->kid[1], *b = f->kid[2];
     if (ps->k != 2 || !ps->n || ps->n > 8) die("(generic (T ...) FORM): one to eight type parameters");
     if (b->k != 2 || b->n < 3 || b->kid[0]->k != 1 || b->kid[1]->k != 1) die("(generic (T ...) FORM): FORM is a def, rec or sum");
     const char *h = sym_name[b->kid[0]->sym]; if (strcmp(h, "def") && strcmp(h, "rec") && strcmp(h, "sum")) die("(generic (T ...) FORM): FORM is a def, rec or sum, not %s", h);
     if (strchr(sym_name[b->kid[1]->sym], '<')) die("a generic's name cannot contain <");
-    if (gen_find(sym_name[b->kid[1]->sym], strlen(sym_name[b->kid[1]->sym])) || defs[b->kid[1]->sym]) die("%s is already defined", sym_name[b->kid[1]->sym]);
-    if (gen_n == gen_cap) gen_t = realloc(gen_t, (gen_cap = gen_cap ? 2 * gen_cap : 16) * sizeof *gen_t);
-    Generic *g = &gen_t[gen_n++]; g->sym = b->kid[1]->sym; g->np = ps->n;
+    Generic *g = gen_find(sym_name[b->kid[1]->sym], strlen(sym_name[b->kid[1]->sym]));
+    if (g && !gen_editing) die("%s is already defined", sym_name[b->kid[1]->sym]); if (!g && defs[b->kid[1]->sym]) die("%s is already defined", sym_name[b->kid[1]->sym]);
+    if (!g) { if (gen_n == gen_cap) gen_t = realloc(gen_t, (gen_cap = gen_cap ? 2 * gen_cap : 16) * sizeof *gen_t); g = &gen_t[gen_n++]; }
+    g->sym = b->kid[1]->sym; g->np = ps->n;
     for (int i = 0; i < ps->n; i++) { if (ps->kid[i]->k != 1) die("(generic (T ...) FORM): type parameters are names"); g->par[i] = ps->kid[i]->sym; }
     g->n = b->srclen; g->text = xmalloc(g->n); memcpy(g->text, b->src, g->n);
 }
@@ -79,6 +81,18 @@ static int gen_pending(SX *x, const char *path) { /* instantiate what x names; 1
     int k = 0; for (int i = 0; i < n; i++) if (syms[i] != self) syms[k++] = syms[i]; n = k;
     for (int i = 0; i < n; i++) gen_instance(syms[i], path, line);
     return n > 0;
+}
+/* A changed template: the text of every instance that exists, from the new template, as one group of ordinary edits
+ * (a session's or a reload's; all or none).  Instances stay what they were, monomorphic definitions named by their
+ * arguments, so the edit is exactly the edit of those definitions and selection, proofs and inlining see nothing new. */
+static int *all_syms; static int nall; /* src/store.c */
+static int gen_reinstance(int tsym, Buf *o) {
+    Generic *g = gen_find(sym_name[tsym], strlen(sym_name[tsym])); if (!g) return 0; size_t L = strlen(sym_name[tsym]); int k = 0;
+    for (int i = 0; i < nall; i++) { int s = all_syms[i]; const char *nm = sym_name[s]; size_t n = strlen(nm);
+        if (!defs[s] || n <= L + 2 || memcmp(nm, sym_name[tsym], L) || nm[L] != '<' || nm[n - 1] != '>') continue;
+        const char *a[8]; size_t an[8]; if (gen_args(nm + L + 1, n - L - 2, a, an, 8) != g->np) die("%s: %s now takes %d type arguments", nm, sym_name[tsym], g->np);
+        gen_subst(g, a, an, nm, o); bput(o, "\n", 1); k++; }
+    return k;
 }
 /* (zero T): the zero value of a type, as ordinary nodes: 0, "", an empty array, a record of zeros, a sum's first variant */
 static Node *zero_node(int t, int depth) {
