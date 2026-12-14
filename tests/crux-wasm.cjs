@@ -24,7 +24,7 @@ for (const lg of "en fr pt it nl es fi cs vi de".split(" ")) { // one module per
   for (const [f, e] of [["climb", "cp"], ["gyms", "gs"], ["gym", "gp"]])
     execFileSync("build/pure", ["wasm", ...c, `apps/crux/wasm/${f}.pure`, "-o", path.join(w, `${f}.${lg}.wasm`), "--step", `${e}.main`], o);
 }
-for (const [f, as] of [["framework/ui.min.js", "ui.js"], ["framework/ui-x.min.js", "ui-x.js"], ["framework/wasm-host.min.js", "wasm-host.js"], ["apps/crux/wasm/crux.css", "crux.css"]]) fs.copyFileSync(f, path.join(w, as));
+for (const [f, as] of [["framework/ui.min.js", "ui.js"], ["framework/ui-x.min.js", "ui-x.js"], ["framework/ui-y.min.js", "ui-y.js"], ["framework/ui-net.min.js", "ui-net.js"], ["framework/ui-dev.min.js", "ui-dev.js"], ["framework/wasm-host.min.js", "wasm-host.js"], ["apps/crux/wasm/crux.css", "crux.css"]]) fs.copyFileSync(f, path.join(w, as));
 const srv = spawn("build/pure", ["serve", ...L, ...W, "cw.main", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--db", path.join(dir, "db"),
   "--config", "apps/crux/crux.conf", "--config", "apps/crux/dev.conf", "--config", path.join(dir, "test.conf"), "--key", "session=" + path.join(dir, "skey"),
   "--key", "fields=" + path.join(dir, "fkey"), "--files", "public=" + path.resolve(process.env.CRUX || "../crux-app", "public"), "--files", "w=" + files], q);

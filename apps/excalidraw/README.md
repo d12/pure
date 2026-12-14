@@ -78,8 +78,8 @@ node tests/excalidraw-browser.cjs                                  # the real se
 
 ## Sizes
 
-The editor module is 87.5 KB (35.1 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` 3.6 KB and
-`ui-x.js` 4.7 KB gzipped) and the Virgil font (61 KB).
+The editor module is 87.5 KB (35.1 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` 2.9 KB and
+`ui-x.js` 2.1 KB gzipped; `ui-net.js`, 0.7 KB, for rooms) and the Virgil font (61 KB).
 
 ## Not ported
 
