@@ -312,6 +312,17 @@ static void w_expr(Node *e) {
         if (f < 0) { wo(W_UNREACH); return; } wi(W_CALL, f); return; }
     case K_NEW: { /* fields first (they may allocate), then [n][fields] */
         int t[256], p = wtmp(); if (e->n > 256) die("too many fields");
+        /* (with R r ...): the fields kept are reads of one local at their own index, so the whole block (header
+         * included: same record, same count) is one memory.copy and only the replaced fields are stored, which is
+         * smaller than a load and store per field once a few are kept */
+        int src = -1, kept = 0; if (!e->op) for (int i = 0; i < e->n; i++) { Node *k = e->kid[i];
+            if (k->k == K_FIELD && !k->op && k->a == e->a && k->ix == i && k->kid[0]->k == K_LOC && (src < 0 || src == k->kid[0]->a)) { src = k->kid[0]->a; kept++; } }
+        if (kept >= 3) {
+            for (int i = 0; i < e->n; i++) { Node *k = e->kid[i]; t[i] = -1; if (k->k == K_FIELD && !k->op && k->a == e->a && k->ix == i && k->kid[0]->k == K_LOC && k->kid[0]->a == src) continue; t[i] = wtmp(); w_expr(k); wset(t[i]); }
+            wc(8 + 8LL * e->n); w_alloc_call(); wset(p);
+            waddr(p); waddr(src); wc32(8 + 8 * e->n); wfc(10);
+            for (int i = 0; i < e->n; i++) if (t[i] >= 0) { waddr(p); wget(t[i]); wmem(W_ST, 3, 8 + 8 * i); }
+            wget(p); return; }
         for (int i = 0; i < e->n; i++) { t[i] = wtmp(); w_expr(e->kid[i]); wset(t[i]); }
         wc(8 + 8LL * e->n); w_alloc_call(); wset(p);
         waddr(p); wc(e->n); wmem(W_ST, 3, 0);
@@ -437,6 +448,7 @@ static int w_closure(int s, int *order, int n, u8 *seen) {
 }
 /* the module for roots: returns its size; *bad lists definitions that cannot run in Wasm (they trap there) */
 typedef struct { int nfn, code, data; } WStat;
+static int *w_fsz, *w_fsym, w_nfsz; /* --sizes: each function's code bytes, and its definition (-1: a helper or a copy) */
 static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int quiet, Def *step) {
     int *order = xmalloc(MAXSYM * sizeof(int)), n = 0; u8 *seen = xcalloc(MAXSYM, 1);
     for (int pass = 0; pass < 2; pass++) { /* again after loading lib/fm.pure, when the first pass reached a primitive defined there */
@@ -464,7 +476,9 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
         wo(W_END);
         int np = f < WH_N ? wh_np(f) : f >= WH_N + n ? (f - WH_N - n == w_ntypes ? 2 : 1) : defs[order[f - WH_N]]->np, nl = w_nloc + w_ntmp - np;
         Buf fn = { 0 }; if (nl) { wuleb(&fn, 1); wuleb(&fn, nl); wbyte(&fn, WT_I64); } else wuleb(&fn, 0);
-        bput(&fn, wb.p, wb.n); wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n; free(fn.p);
+        bput(&fn, wb.p, wb.n); wuleb(&code, fn.n); bput(&code, fn.p, fn.n); codebytes += fn.n;
+        if (f == 0) { free(w_fsz); free(w_fsym); w_fsz = xmalloc((WH_N + n + nx) * sizeof(int)); w_fsym = xmalloc((WH_N + n + nx) * sizeof(int)); w_nfsz = WH_N + n + nx; }
+        w_fsz[f] = (int)fn.n; w_fsym[f] = f >= WH_N && f < WH_N + n ? order[f - WH_N] : -1; free(fn.p);
     }
     static const u8 magic[8] = { 0, 'a', 's', 'm', 1, 0, 0, 0 }; bput(&m, magic, 8);
     for (int k = 0; k <= 6; k++) { if (!k) wuleb(&s, 7); wbyte(&s, 0x60); wuleb(&s, k); for (int i = 0; i < k; i++) wbyte(&s, WT_I64); wuleb(&s, 1); wbyte(&s, WT_I64); }
@@ -485,17 +499,40 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
     if (st) { st->nfn = n; st->code = codebytes; st->data = (int)w_data.n; }
     free(order); free(seen); return m;
 }
+static int w_bysz(const void *a, const void *b) { return w_fsz[*(const int *)b] - w_fsz[*(const int *)a]; }
+static void w_sizes(void) { /* where the code bytes go: per name prefix (the part before the first dot), then the largest functions */
+    char *pf[512]; int pb[512], pn[512], np = 0, *ix = xmalloc(w_nfsz * sizeof(int));
+    for (int f = 0; f < w_nfsz; f++) { ix[f] = f; const char *nm = w_fsym[f] < 0 ? "(runtime: helpers and state copies)" : sym_name[w_fsym[f]]; const char *dot = w_fsym[f] < 0 ? NULL : strchr(nm, '.');
+        int l = dot ? (int)(dot - nm) : (int)strlen(nm), k = 0; for (; k < np; k++) if ((int)strlen(pf[k]) == l && !strncmp(pf[k], nm, l)) break;
+        if (k == np && np < 512) { pf[np] = strndup(nm, l); pb[np] = pn[np] = 0; np++; } if (k < np) { pb[k] += w_fsz[f]; pn[k]++; } }
+    for (int i = 0; i < np; i++) for (int j = i + 1; j < np; j++) if (pb[j] > pb[i]) { int t = pb[i]; pb[i] = pb[j]; pb[j] = t; t = pn[i]; pn[i] = pn[j]; pn[j] = t; char *c = pf[i]; pf[i] = pf[j]; pf[j] = c; }
+    fprintf(stderr, "code bytes by prefix:\n"); for (int i = 0; i < np; i++) { fprintf(stderr, "  %7d  %4d fns  %s\n", pb[i], pn[i], pf[i]); free(pf[i]); }
+    qsort(ix, w_nfsz, sizeof(int), w_bysz); fprintf(stderr, "largest functions:\n");
+    for (int i = 0; i < w_nfsz && i < 20; i++) fprintf(stderr, "  %7d  %s\n", w_fsz[ix[i]], w_fsym[ix[i]] < 0 ? "(runtime)" : sym_name[w_fsym[ix[i]]]);
+    free(ix);
+}
 static int wasm_main(int argc, char **argv) { /* pure wasm FILES -o OUT ROOT... */
     if (argc < 6 || strcmp(argv[3], "-o")) usage(); /* pure wasm FILES -o OUT [--step ENTRY] [FN...] */
     int nr = 0, *roots = xmalloc(argc * sizeof(int)); Def *step = NULL;
     for (int i = 5; i < argc; i++) { if (!strcmp(argv[i], "--step") && i + 1 < argc) { int s = intern(argv[i + 1], strlen(argv[i + 1])); step = defs[s]; if (!step) die("no function %s", argv[i + 1]); i++; continue; }
-        if (!strcmp(argv[i], "--watch")) continue;
+        if (!strcmp(argv[i], "--watch") || !strcmp(argv[i], "--sizes") || !strcmp(argv[i], "--gzip")) continue;
         int s = intern(argv[i], strlen(argv[i])); Def *d = defs[s]; if (!d || d->kind != D_FN) die("no function %s", argv[i]); roots[nr++] = s; }
     double t0 = now(); WStat st; Buf m = w_module(roots, nr, NULL, &st, 0, step);
     /* written beside and renamed over: pure serve --files maps the old file, which must not change under it (src/blob.c) */
     char tp[4200]; snprintf(tp, sizeof tp, "%s.%d.tmp", argv[4], (int)getpid());
     FILE *f = fopen(tp, "wb"); if (!f || fwrite(m.p, 1, m.n, f) != m.n || fclose(f) || rename(tp, argv[4])) { unlink(tp); die("cannot write %s", argv[4]); }
     fprintf(stderr, "%s: WebAssembly module, %zu bytes (%d of code in %d functions, %d of data), built in %.3f ms\n", argv[4], m.n, st.code, st.nfn, st.data, (now() - t0) * 1e3);
+    /* OUT.gz beside it (--gzip), for framework/assets.pure's precompressed variants; without --gzip an old OUT.gz is
+     * removed, since assets would keep serving it in place of the new module */
+    int gz = 0; for (int i = 5; i < argc; i++) { if (!strcmp(argv[i], "--sizes")) w_sizes(); if (!strcmp(argv[i], "--gzip")) gz = 1; }
+    char gp[4200]; snprintf(gp, sizeof gp, "%s.gz", argv[4]);
+    if (!gz) unlink(gp);
+    else { zl_tables(); u8 *o = xmalloc(zl_bound(m.n) + 18); static const u8 hd[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 3 }; memcpy(o, hd, 10);
+        size_t z = 10 + zl_deflate((u8 *)m.p, m.n, 9, o + 10); u32 c = ~0u; for (size_t i = 0; i < m.n; i++) { c ^= (u8)m.p[i]; for (int k = 0; k < 8; k++) c = c >> 1 ^ (0xedb88320u & -(c & 1)); } c = ~c;
+        for (int k = 0; k < 4; k++) o[z++] = (u8)(c >> 8 * k); for (int k = 0; k < 4; k++) o[z++] = (u8)((u32)m.n >> 8 * k);
+        snprintf(tp, sizeof tp, "%s.%d.tmp", gp, (int)getpid()); f = fopen(tp, "wb");
+        if (!f || fwrite(o, 1, z, f) != z || fclose(f) || rename(tp, gp)) { unlink(tp); die("cannot write %s", gp); }
+        fprintf(stderr, "%s: %zu bytes\n", gp, z); free(o); }
     free(m.p); return 0;
 }
 /* pure wasm FILES -o OUT ... --watch: build, then again on every save of FILES, each build in a fresh child (a build

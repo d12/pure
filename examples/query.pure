@@ -16,3 +16,7 @@
 (def shop.d ((r pg.row)) db (case pg.row r (put (d) d) (skip () (db-empty)) (bad (w) (db-empty))))
 (def shop.three () db (shop.d (shop.row (shop.d (shop.row (shop.d (shop.row (shop.customer.stamp (db-empty)) "1\tAda\t3")) "2\tBob\t0")) "3\tCy\t12")))
 (test shop-busy (let b (shop.busy (shop.three) 3) (and (== (len b) 2) (and (bytes.eq (get b 0 "") "Ada") (bytes.eq (get b 1 "") "Cy")))))
+(def shop.rename ((d db) id (name bytes)) db ; an operation for pure query --write: the database after the change, unchanged if no such row
+  (if (not (shop.customer.has d id)) d (let r (shop.customer.get d id)
+    (case shop.customer.saved (shop.customer.save d (new shop.customer id name (. shop.customer orders r))) (ok (d2) d2) (taken (x) d)))))
+(test shop-rename (let d (shop.rename (shop.three) 2 "Bea") (and (bytes.eq (. shop.customer name (shop.customer.get d 2)) "Bea") (bytes-same (db-get (shop.rename (shop.three) 9 "x") "q" "") ""))))
