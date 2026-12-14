@@ -110,6 +110,9 @@ def gen(tables, a):
         T = t["name"]
         if only and T not in only:
             continue
+        gone = {d.split(".", 1)[1] for d in a.drop if d.split(".", 1)[0] == T}
+        if gone:
+            t = dict(t, cols=[c for c in t["cols"] if c["name"] not in gone], idx=[ix for ix in t["idx"] if not gone & set(ix["cols"])])
         cols = t["cols"]
         if not t["id"]:
             key = None
@@ -209,6 +212,7 @@ def main():
     ap.add_argument("--lockbox", default="lockbox", help="the key name holding LOCKBOX_MASTER_KEY at load")
     ap.add_argument("--pad", action="append", default=[], help="TABLE.ATTRIBUTE=SIZE for a Lockbox attribute with padding")
     ap.add_argument("--only", help="comma-separated tables")
+    ap.add_argument("--drop", action="append", default=[], help="TABLE.COLUMN to leave out, with the indexes over it")
     ap.add_argument("--clause", action="append", default=[], help="TABLE=(CLAUSE): add an app's clause to a table, e.g. 'gyms=(search by-name name location)'")
     a = ap.parse_args()
     pure, sh, loads, skipped = gen(parse(a.schema), a)
