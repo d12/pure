@@ -18,6 +18,8 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `env` | `(arr bytes)` | the environment as `NAME=value` entries, sorted bytewise (so the order never depends on the shell) |
 | `stdin` | `bytes` | all of stdin, read once before the first step |
 | `now` | `int` | wall-clock milliseconds, per step |
+| `clock` | `int` | a monotonic clock in nanoseconds, per step: for durations (it never jumps when the wall clock is set; `examples/timeit.pure`) |
+| `pid` | `int` | the program's process id (lock files, unique temporary names with `entropy`) |
 | `entropy` | `bytes` | 32 random bytes, per step |
 | `tty` | `int` | which of stdin, stdout and stderr are terminals: bits 1, 2 and 4 (`sys.color-ok tty env`: stdout is one and `NO_COLOR` is unset; `sys.paint sgr s on` wraps `s` in an ANSI style) |
 | `cols`, `rows` | `int` | the terminal's size (stdout's, else stderr's or stdin's), asked each step so a resize shows; 0 without a terminal (`examples/columns.pure`) |
@@ -135,6 +137,7 @@ pure run lib/bytes.pure lib/sys.pure examples/ticker.pure tk.main [--every MS]  
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
 printf 'widget,3,19.99\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825   # exact money
 pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.main [--top N] < FILE   # the most frequent words
+pure run lib/bytes.pure lib/sys.pure lib/sort.pure lib/stats.pure lib/fm.pure lib/float.pure examples/timeit.pure ti.main --runs 20 'CMD'   # min/median/mean/max wall time (clock, exec)
 seq 1 1000 | pure run lib/bytes.pure lib/sys.pure lib/sort.pure lib/stats.pure lib/fm.pure lib/float.pure examples/summary.pure sm.main   # count, mean, stdev, percentiles
 ```
 
