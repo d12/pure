@@ -144,7 +144,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
                         if (rl_nd == rl_cd) { rl_cd = rl_cd ? 2 * rl_cd : 256; rl_ds = realloc(rl_ds, rl_cd * sizeof(Def *)); } rl_ds[rl_nd++] = d; }
                     rp = r2; rend = e2; }
                 rl_ix(fi, s0 - s, sn, -1); continue; }
-            if (!wide_def(x) && strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
+            if (!wide_def(x) && strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); mod_check(fi, d->sym); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
             int m2 = -1; for (int k = 0; k < ld_nforms && m2 < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m2 = k;
             if (m2 >= 0) { rl_keep(-2 - m2, s0, sn, fi); rl_ix(fi, s0 - s, sn, -2 - m2); continue; } /* unchanged: its definitions stay as they are, wherever it moved */
             if (strcmp(xh, "table")) RL_FAIL("a (%s ...) form changed: it is loaded once, so restart pure serve", xh);
@@ -229,6 +229,7 @@ static void rl_check(int force) {
         FILE *f = fopen(ld_paths[i], "rb"); if (!f) continue; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         char *s = xmalloc(n + 1); if (n < 0 || fread(s, 1, n, f) != (size_t)n) { fclose(f); free(s); continue; } fclose(f); s[n] = 0;
         rl_seen[i] = st; H h = hbytes(s, n); if (heq(h, rl_dfh[i])) { free(s); continue; }
+        { char *m0 = 0; size_t mn = n; s = mod_rewrite(s, &mn, &m0); n = (long)mn; if ((m0 == 0) != (ld_mod[i] == 0) || (m0 && strcmp(m0, ld_mod[i]))) { free(ld_mod[i]); ld_mod[i] = m0; } else free(m0); } /* the module form changed: every name changed too */
         rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = s; rl_dlen[i] = n; } else free(s); /* kept while it differs: a later save of another file reloads it too (defs point into it) */
         any = 1; }
     if (!any) return;

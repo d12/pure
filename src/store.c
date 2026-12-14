@@ -103,6 +103,7 @@ static void ld_note(int fi, const char *s, size_t n, const int *syms, int ns) {
     if (ld_nforms == ld_capforms) { ld_capforms = ld_capforms ? 2 * ld_capforms : 16; ld_forms = realloc(ld_forms, ld_capforms * sizeof *ld_forms); }
     LdForm *f = &ld_forms[ld_nforms++]; f->fi = fi; f->s = s; f->n = n; f->nsyms = ns; f->seen = 0; f->syms = xmalloc((ns + 1) * sizeof(int)); memcpy(f->syms, syms, ns * sizeof(int));
 }
+static void mod_check(int fi, int sym);
 static void load_forms(const char *text, size_t n, const char *path) {
     set_fix_dir(path); rp = text; rend = text + n;
     const char *o_base = rl_base, *o_end = rl_end, *o_ptr = rl_ptr, *o_path = rl_path; int o_line = rl_line;
@@ -113,11 +114,13 @@ static void load_forms(const char *text, size_t n, const char *path) {
         { Buf g = { 0 }; int a = nall; if (expand_form(x, &g)) { /* a table or migration: load the definitions it expands to */
             if (getenv("PURE_SHOW_TABLES")) fputs(g.p, stderr);
             const char *srp = rp, *srend = rend; int ofix = rl_fixed; if (!rl_fixed) rl_fixed = x->line; ld_depth++; load_forms(g.p, g.n, path); ld_depth--; rl_fixed = ofix; rp = srp; rend = srend;
+            if (!ld_depth) for (int k = a; k < nall; k++) { diag_line = x->line; mod_check(ld_fi, all_syms[k]); }
             if (!ld_depth && ld_fi >= 0) { ld_note(ld_fi, s0, sn, all_syms + a, nall - a); if (ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, -2 - (ld_nforms - 1)); }
             continue; } } /* g.p stays: defs point into it */
         Def *d = parse_def(x);
         if (path && defs[d->sym]) { diag_line = d->line; die("%s is already defined%s%s (names are global across the files loaded)", sym_name[d->sym],
             def_file && def_file[d->sym] && ld_paths ? " in " : "", def_file && def_file[d->sym] && ld_paths ? ld_paths[def_file[d->sym] - 1] : ""); }
+        if (!ld_depth) { diag_line = d->line; mod_check(ld_fi, d->sym); }
         if (!put_def(d, 0)) { diag_line = err_line; die("%s: %s", sym_name[d->sym], err); }
         if (def_file && ld_fi >= 0) def_file[d->sym] = ld_fi + 1;
         if (!ld_depth && ld_fi >= 0 && ld_file) ldf_add(&ld_file[ld_fi], s0 - text, sn, d->sym); }
@@ -158,11 +161,40 @@ static char *read_file(const char *path, size_t *n) {
  * prints and pure serve reports); the files' names, times and anything else on disk play no part */
 static H files_version(const H *fh, int n) { return hbytes(fh, (size_t)n * sizeof(H)); }
 static void hex_h(H h, char *o) { snprintf(o, 33, "%016llx%016llx", (unsigned long long)h.a, (unsigned long long)h.b); }
+/* (module P) as a file's first form: in that file a name written .x means P.x, wherever a name goes (a definition, a
+ * call, a type, a generic argument after < or ,), and every top-level definition must be in P.  It is spelling only:
+ * the text is rewritten once as it is read, before anything parses it, so the store, hashes, code and traces are
+ * exactly those of the file written out with P. in full, and no name's meaning depends on load order or on the file
+ * system.  Strings and comments are left alone; the (module P) form becomes spaces, so lines stay where they were. */
+static char **ld_mod; /* per file: its module prefix "P." or 0 */
+static int mod_sym(u8 c) { return c > ' ' && c != '(' && c != ')' && c != ';' && c != '"' && c != 127; }
+static char *mod_rewrite(char *t, size_t *n, char **mod) {
+    size_t i = 0; *mod = 0;
+    for (;;) { while (i < *n && (t[i] == ' ' || t[i] == '\n' || t[i] == '\t' || t[i] == '\r')) i++; if (i < *n && t[i] == ';') { while (i < *n && t[i] != '\n') i++; continue; } break; }
+    if (*n - i < 9 || memcmp(t + i, "(module", 7) || mod_sym((u8)t[i + 7])) return t;
+    size_t a = i + 7; while (a < *n && (t[a] == ' ' || t[a] == '\t')) a++; size_t b = a; while (b < *n && mod_sym((u8)t[b])) b++;
+    size_t e = b; while (e < *n && (t[e] == ' ' || t[e] == '\t')) e++;
+    if (b == a || e >= *n || t[e] != ')' || t[a] == '.' || t[b - 1] == '.') { diag_line = 0; die("(module P) takes one name, without a leading or trailing dot"); }
+    char *P = xmalloc(b - a + 2); memcpy(P, t + a, b - a); P[b - a] = '.'; P[b - a + 1] = 0; *mod = P; size_t pl = b - a;
+    for (size_t k = i; k <= e; k++) t[k] = ' ';
+    Buf o = { 0 }; size_t last = 0; int str = 0;
+    for (size_t k = 0; k < *n; k++) { char c = t[k];
+        if (str) { if (c == '\\') k++; else if (c == '"') str = 0; continue; }
+        if (c == '"') { str = 1; continue; } if (c == ';') { while (k < *n && t[k] != '\n') k++; continue; }
+        if (c != '.' || k + 1 >= *n || !mod_sym((u8)t[k + 1]) || t[k + 1] == '.' || (t[k + 1] >= '0' && t[k + 1] <= '9')) continue;
+        char p = k ? t[k - 1] : ' '; if (mod_sym((u8)p) && p != '<' && p != ',') continue; /* only at the start of a name */
+        bput(&o, t + last, k - last); bput(&o, P, pl); last = k; } /* the dot stays: .x becomes P.x */
+    bput(&o, t + last, *n - last); bput(&o, "", 1); free(t); *n = o.n - 1; return o.p;
+}
+static void mod_check(int fi, int sym) { /* a module file defines only names in its module */
+    if (!ld_mod || fi < 0 || !ld_mod[fi] || !strncmp(sym_name[sym], ld_mod[fi], strlen(ld_mod[fi]))) return;
+    die("%s: a file in (module %.*s) defines only names in it: write .%s", sym_name[sym], (int)strlen(ld_mod[fi]) - 1, ld_mod[fi], sym_name[sym]);
+}
 static void load_files(char **paths, int nfiles) {
     ld_paths = paths; ld_n = nfiles; ld_fh = xcalloc(nfiles, sizeof(H)); ld_st = xcalloc(nfiles, sizeof(struct stat)); if (!def_file) def_file = xcalloc(MAXSYM, sizeof *def_file);
-    if (nfiles > 65534) die("at most 65534 files"); ld_file = xcalloc(nfiles, sizeof *ld_file);
+    if (nfiles > 65534) die("at most 65534 files"); ld_file = xcalloc(nfiles, sizeof *ld_file); ld_mod = xcalloc(nfiles, sizeof *ld_mod);
     for (int i = 0; i < nfiles; i++) { size_t n; stat(paths[i], &ld_st[i]); /* before the read: a save after it shows as a later change */
-        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; ld_file[i].t = src; ld_file[i].n = n; load_forms(src, n, paths[i]); ld_fi = -1; }
+        char *src = read_file(paths[i], &n); ld_fh[i] = hbytes(src, n); ld_fi = i; src = mod_rewrite(src, &n, &ld_mod[i]); ld_file[i].t = src; ld_file[i].n = n; load_forms(src, n, paths[i]); ld_fi = -1; }
     load_finish();
 }
 
