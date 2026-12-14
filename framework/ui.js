@@ -17,8 +17,8 @@ function split(out) {
 const LOG = 5000; // messages kept for hot reload; past that a new module reloads the page instead
 
 // What makes a page load ui-x.js: elements that use its features (and any effect ui.js does not do, hot mode, ui.offline)
-const EXTRA = "[data-drag],[data-keydown],[data-scroll],[data-drop],[data-enter],[data-leave],dialog,input[type=file]";
-const EXTRA_IN = ["data-drag=", "data-keydown=", "data-scroll=", "data-drop=", "data-enter=", "data-leave=", "<dialog", "type=\"file\""];
+const EXTRA = "[data-drag],[data-pointer],[data-keydown],[data-scroll],[data-drop],[data-enter],[data-leave],dialog,input[type=file]";
+const EXTRA_IN = ["data-drag=", "data-pointer=", "data-keydown=", "data-scroll=", "data-drop=", "data-enter=", "data-leave=", "<dialog", "type=\"file\""];
 let X = null; // ui-x.js once attached: the patcher below calls its enter/drop
 const going = new WeakSet(); // nodes leaving with a transition (ui-x.js): the patcher skips them
 export async function start(root, url, flags = "", now, hot = false) {
@@ -27,7 +27,7 @@ export async function start(root, url, flags = "", now, hot = false) {
   const after = () => { if (X) X.after(); else if (root.querySelector(EXTRA)) need(); };
   if (hot || root.querySelector(EXTRA) || document.querySelector('meta[name="pure-sw"]')) need(); // while the module loads
   let app = await load(url);
-  let busy = false; const queue = [], log = [];
+  let busy = false, shown = null; const queue = [], log = [];
   function send(kind, arg, value) {
     queue.push(kind + "\t" + arg + "\t" + value); drain();
   }
@@ -38,7 +38,7 @@ export async function start(root, url, flags = "", now, hot = false) {
       try { out = app.step(m, t); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e);
         if (hot) shout("The step trapped; the state is unchanged.", "message: " + m.split("\t").join(" | ") + "\n\n" + (e && e.stack || e)); continue; }
       if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
-      const [view, fx] = split(out), show = () => { morph(root, view); after(); for (const f of fx) effect(f); };
+      const [view, fx] = split(out), show = () => { if (view !== shown) { morph(root, view); shown = view; } after(); for (const f of fx) effect(f); };
       // a view that uses ui-x.js (motion: a node entering must start with its class) waits for it, and the queue with it
       if (!X && EXTRA_IN.some(a => view.includes(a))) { need().then(() => { show(); busy = false; drain(); }); return; }
       show();
@@ -57,7 +57,7 @@ export async function start(root, url, flags = "", now, hot = false) {
     try { for (const [m, t] of log) out = x.step(m, t); }
     catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e);
       shout("The new module trapped replaying this page's messages; the old one keeps running.", String(e && e.stack || e)); busy = false; drain(); return; }
-    app = x; swaps++; shout(); if (out) { morph(root, split(out)[0]); after(); } busy = false;
+    app = x; swaps++; shout(); if (out) { shown = split(out)[0]; morph(root, shown); after(); } busy = false;
     drain();
   }
   function effect(f) {

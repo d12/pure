@@ -1,4 +1,4 @@
-// The less common half of framework/ui.js: dialogs, keys, scroll reports, files and uploads, WebSockets, drags,
+// The less common half of framework/ui.js: dialogs, keys, scroll reports, drawing surfaces, downloads, files and uploads, WebSockets, drags,
 // enter/leave motion, hot reload's error box and the offline worker.  ui.js loads it the first time a page needs it
 // (an element that uses one of these, an effect it does not do itself, hot mode, ui.offline), so a page that needs
 // none of it downloads only ui.js.  attach gets what it shares with ui.js: the root, send, the set of leaving nodes,
@@ -50,6 +50,7 @@ export function attach({ root, send, going, hot, url, swap }) {
     o.stop = () => { o.done = true; clearTimeout(o.timer); if (o.ws) o.ws.close(1000); };
     connect(); return o;
   }
+  const save = (name, blob) => { const a = document.createElement("a"), u = URL.createObjectURL(blob); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1000); };
   function effect(f) {
     switch (f[0]) {
       case "upload": { // XMLHttpRequest, not fetch: only it reports upload progress
@@ -67,6 +68,16 @@ export function attach({ root, send, going, hot, url, swap }) {
       case "socket": { const [, tag, url] = f, o = socks.get(tag); if (o && o.url === url) break; if (o) o.stop(); socks.set(tag, sock(tag, url)); break; }
       case "say": { const o = socks.get(f[1]); if (o && o.ws && o.ws.readyState === 1) o.ws.send(f[2]); break; }
       case "scroll": { const el = root.querySelector(f[1]); if (el) el.scrollTop = +f[2]; break; }
+      case "download": save(f[1], new Blob([f[3]], { type: f[2] })); break; // a file the app made, offered as a download
+      case "png": { // an SVG document the app made, drawn at scale (percent) on a canvas over a background ("" none), downloaded as PNG
+        const [, name, svg, scale, bg] = f, img = new Image(), u = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+        img.onload = () => { const c = document.createElement("canvas"), k = (+scale || 100) / 100; c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+          const g = c.getContext("2d"); if (bg) { g.fillStyle = bg; g.fillRect(0, 0, c.width, c.height); } g.drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+          c.toBlob(b => b && save(name, b), "image/png"); };
+        img.onerror = () => URL.revokeObjectURL(u); img.src = u; break;
+      }
+      case "copy": try { navigator.clipboard.writeText(f[1]).catch(() => {}); } catch (e) {} break; // text to the clipboard
+      case "read": { const file = files.get(f[2]); if (!file) { send(f[1], 0, ""); break; } file.text().then(t => send(f[1], 200, t), () => send(f[1], 0, "")); break; } // a held file's text, as event TAG
       case "hangup": { const o = socks.get(f[1]); if (o) { o.stop(); socks.delete(f[1]); } break; }
     }
   }
@@ -84,6 +95,15 @@ export function attach({ root, send, going, hot, url, swap }) {
     const r = d.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) d.close(); });
   // data-keydown=KIND data-keys="Escape ArrowDown ctrl+s": those keys, pressed on the element or inside it, are sent
   // as KIND with the key as value, and the browser's own action for them is prevented.  The nearest such element wins.
+  // An element with data-keydown and data-global gets its keys wherever focus is, except in a field (an input, a
+  // select, a text area, an editable element) and except where a nearer data-keydown took the key: the shortcuts of a
+  // drawing surface or an editor, which work after a click on one of its buttons too.
+  addEventListener("keydown", e => {
+    const f = e.target;
+    if (e.isComposing || !e.key || e.defaultPrevented || (f && (f.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(f.tagName)))) return;
+    const k = (e.ctrlKey || e.metaKey ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.shiftKey && e.key.length > 1 ? "shift+" : "") + e.key;
+    for (const t of root.querySelectorAll("[data-keydown][data-global]")) if ((t.dataset.keys || "").split(" ").includes(k)) { e.preventDefault(); send(t.dataset.keydown, t.dataset.arg || "", k); return; }
+  });
   root.addEventListener("keydown", e => {
     if (e.isComposing || !e.key) return;
     const k = (e.ctrlKey ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.metaKey ? "meta+" : "") + (e.shiftKey && e.key.length > 1 ? "shift+" : "") + e.key;
@@ -95,8 +115,9 @@ export function attach({ root, send, going, hot, url, swap }) {
   // the app learns its viewport without asking)
   const frame = new Set(), seen = new WeakSet();
   const where = t => { if (frame.has(t)) return; frame.add(t); requestAnimationFrame(() => { frame.delete(t); if (t.isConnected) send(t.dataset.scroll, t.dataset.arg || "", Math.round(t.scrollTop) + " " + t.clientHeight); }); };
-  const sizes = typeof ResizeObserver !== "undefined" ? new ResizeObserver(es => { for (const e of es) if (e.target.dataset.scroll) where(e.target); }) : null;
-  function watch() { if (sizes) for (const t of root.querySelectorAll("[data-scroll]")) if (!seen.has(t)) { seen.add(t); sizes.observe(t); } }
+  const sizes = typeof ResizeObserver !== "undefined" ? new ResizeObserver(es => { for (const e of es) { const t = e.target; if (t.dataset.scroll) where(t);
+    if (t.dataset.pointer && t.isConnected) send(t.dataset.pointer, "size", Math.round(t.clientWidth || t.getBoundingClientRect().width) + " " + Math.round(t.clientHeight || t.getBoundingClientRect().height)); } }) : null;
+  function watch() { if (sizes) for (const t of root.querySelectorAll("[data-scroll],[data-pointer]")) if (!seen.has(t)) { seen.add(t); sizes.observe(t); } }
   root.addEventListener("scroll", e => { const t = e.target; if (t.dataset && t.dataset.scroll && root.contains(t)) where(t); }, true);
   // data-drop=KIND: files dropped on the element are sent as event KIND, as a file input's are
   const zone = e => { const t = e.target.closest && e.target.closest("[data-drop]"); return t && root.contains(t) ? t : null; };
@@ -128,6 +149,33 @@ export function attach({ root, send, going, hot, url, swap }) {
     if (d.moved) { const eat = x => { x.stopPropagation(); x.preventDefault(); }; addEventListener("click", eat, { capture: true, once: true }); setTimeout(() => removeEventListener("click", eat, { capture: true }), 0); send(d.kind, d.row.getAttribute("data-key"), String(d.at)); }
   });
   root.addEventListener("pointercancel", unhold);
+  // data-pointer=KIND: a drawing surface.  Pointer input on it is sent as event KIND with arg = what happened and value =
+  // where, in CSS px from the element's top left corner, rounded: "down" and "up" with "x y button mods", "move" with
+  // "x y buttons mods" (with or without a button held: hover too), "dbl" (a double click) with "x y 0 mods", "wheel"
+  // with "x y dx dy mods" (dx dy in px), "leave" when the pointer leaves it, and "size" with "width height" when it
+  // appears and whenever its size changes.  mods: 1 shift, 2 alt, 4 ctrl or meta.  Moves and wheels are sent at most
+  // once per frame (the last move; wheels summed), and a move or wheel waiting is sent before a down, up or dbl, so
+  // the app sees every press at the place it happened.  After a down the surface keeps the pointer until the up even
+  // outside it.  The browser's own panning and zooming on the surface are turned off (touch-action, ctrl+wheel).
+  const pmods = e => (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey || e.metaKey ? 4 : 0);
+  const pxy = (t, e) => { const r = t.getBoundingClientRect(); return Math.round(e.clientX - r.left) + " " + Math.round(e.clientY - r.top); };
+  const surface = e => { for (let t = e.target; t && t.nodeType === 1; t = t === root ? null : t.parentNode) if (t.dataset && t.dataset.pointer) return t; return null; };
+  let pmove = null, pwheel = null, pframe = 0, pheld = null;
+  const pflush = () => { cancelAnimationFrame(pframe); pframe = 0;
+    if (pmove) { const m = pmove; pmove = null; if (m.t.isConnected) send(m.t.dataset.pointer, "move", m.v); }
+    if (pwheel) { const w = pwheel; pwheel = null; if (w.t.isConnected) send(w.t.dataset.pointer, "wheel", w.xy + " " + Math.round(w.dx) + " " + Math.round(w.dy) + " " + w.m); } };
+  const plater = () => { if (!pframe) pframe = requestAnimationFrame(pflush); };
+  root.addEventListener("pointerdown", e => { const t = surface(e); if (!t) return; pflush(); pheld = t;
+    try { t.setPointerCapture(e.pointerId); } catch (x) {}
+    send(t.dataset.pointer, "down", pxy(t, e) + " " + e.button + " " + pmods(e)); });
+  root.addEventListener("pointermove", e => { const t = pheld || surface(e); if (!t) return; pmove = { t, v: pxy(t, e) + " " + e.buttons + " " + pmods(e) }; plater(); });
+  root.addEventListener("pointerup", e => { const t = pheld || surface(e); pheld = null; if (!t) return; pflush(); send(t.dataset.pointer, "up", pxy(t, e) + " " + e.button + " " + pmods(e)); });
+  root.addEventListener("pointercancel", e => { const t = pheld; pheld = null; if (t) { pflush(); send(t.dataset.pointer, "up", pxy(t, e) + " 0 0"); } });
+  root.addEventListener("pointerout", e => { const t = surface(e); if (t && !pheld && !t.contains(e.relatedTarget)) { pflush(); send(t.dataset.pointer, "leave", ""); } });
+  root.addEventListener("dblclick", e => { const t = surface(e); if (!t) return; pflush(); send(t.dataset.pointer, "dbl", pxy(t, e) + " 0 " + pmods(e)); });
+  root.addEventListener("wheel", e => { const t = surface(e); if (!t) return; e.preventDefault();
+    const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    if (!pwheel || pwheel.t !== t) pwheel = { t, dx: 0, dy: 0 }; pwheel.xy = pxy(t, e); pwheel.m = pmods(e); pwheel.dx += e.deltaX * k; pwheel.dy += e.deltaY * k; plater(); }, { passive: false });
 // ---- motion: data-enter names a class a new node starts with, taken off two frames later so CSS transitions run from
 // it; data-leave names a class put on a removed node, which stays (inert, hidden from screen readers) until its
 // transition or animation has run, then goes.  With prefers-reduced-motion neither happens: nodes come and go at once.
