@@ -273,6 +273,49 @@
 (def regex.replace ((re regex.re) (s bytes) (rep bytes)) bytes ; every match replaced by rep
   (let m (regex.spans re s) (let c (/ (len m) 2) (if (== c 0) s
     (flat (+ (* 2 c) 1) i (if (band i 1) rep (let k (shr i 1) (bytes.slice s (if (== k 0) 0 (get m (- (* 2 k) 1) 0)) (if (== k c) (len s) (get m (* 2 k) 0))))))))))
+; A replacement template's parts, as pairs: (a, b) for the literal t[a, b), or (-1 - k, 0) for a reference \k (k a digit,
+; group 0 the whole match); "\\" is one backslash, and any other backslash is literal.
+(def regex.tmpl ((t bytes)) (arr int)
+  (let n (len t) (let L (+ (* 2 n) 2)
+    (let a (for i 0 (+ n 1) a (arr (+ L 3) j 0)
+             (let c (get a L 0) (let st (get a (+ L 1) 0) (let sk (get a (+ L 2) 0) (let f (> i st)
+               (if sk (set a (+ L 2) 0)
+               (if (== i n) (set (set (set a (* 2 c) st) (+ (* 2 c) 1) i) L (+ c f))
+                 (let b (bget t i 0) (let nx (bget t (+ i 1) 0)
+                   (if (and (== b 92) (or (== nx 92) (and (>= nx 48) (<= nx 57))))
+                     (let e (+ c f)
+                       (set (set (set (set (set (set (set a (* 2 c) st) (+ (* 2 c) 1) i) (* 2 e) (if (== nx 92) (+ i 1) (- 47 nx))) (+ (* 2 e) 1) (if (== nx 92) (+ i 2) 0))
+                         L (+ e 1)) (+ L 1) (+ i 2)) (+ L 2) 1))
+                     a))))))))))
+      (arr (* 2 (get a L 0)) j (get a j 0))))))
+(rec regex.sb (m (arr int)) (g (arr int)) (tp (arr int)) (w int) (p int) (c int)) ; a substitution: spans, groups (w per match), template parts
+(def regex.piece ((x regex.sb) i n) ; piece i of the output: a<<32|b of s, or -1 - (a<<32|b) of the template
+  (let P (. regex.sb p x) (let m (. regex.sb m x) (let c (. regex.sb c x) (let j (/ i (+ P 1)) (let r (% i (+ P 1))
+    (if (== r 0) (bor (shl (if (== j 0) 0 (get m (- (* 2 j) 1) 0)) 32) (if (== j c) n (get m (* 2 j) 0)))
+      (let tp (. regex.sb tp x) (let a (get tp (* 2 (- r 1)) 0)
+        (if (>= a 0) (- -1 (bor (shl a 32) (get tp (+ (* 2 (- r 1)) 1) 0)))
+          (let k (- -1 a)
+            (if (== k 0) (bor (shl (get m (* 2 j) 0) 32) (get m (+ (* 2 j) 1) 0))
+              (let g (. regex.sb g x) (let w (. regex.sb w x) (let ga (if (< (* 2 k) w) (get g (+ (* j w) (* 2 k)) -1) -1)
+                (if (< ga 0) 0 (bor (shl ga 32) (get g (+ (* j w) (+ (* 2 k) 1)) 0))))))))))))))))))
+(def regex.sub ((re regex.re) (s bytes) (tmpl bytes)) bytes ; every match replaced by tmpl, with \0 .. \9 its groups ("" if unset)
+  (let m (regex.spans re s) (let c (/ (len m) 2) (if (== c 0) s
+    (let tp (regex.tmpl tmpl) (let P (/ (len tp) 2) (let W (* 2 (+ (. regex.re ng re) 1)) (let n (len s)
+      (let need (for i 0 P g 0 (bor g (< (get tp (* 2 i) 0) -1)))
+        (let G (if need (for j 0 c G (arr (* c W) x 0) ; each match's group spans, written in place (the parse's garbage is reclaimed per match)
+                          (let g (regex.groups-at re s (get m (* 2 j) 0) (get m (+ (* 2 j) 1) 0)) (for x 0 W G2 G (set G2 (+ (* j W) x) (get g x -1)))))
+                   (arr 0 x 0))
+          (let x (new regex.sb m G tp W P c) (let N (+ (* c (+ P 1)) 1)
+            (let tot (for i 0 N t 0 (let v (regex.piece x i n) (let u (if (< v 0) (- -1 v) v) (+ t (- (band u 4294967295) (shr u 32))))))
+              (. bytes.out b (for i 0 N st (new bytes.out (bytes tot k 0) 0)
+                (let v (regex.piece x i n) (let u (if (< v 0) (- -1 v) v) (let a (shr u 32) (let w (- (band u 4294967295) a) (let o (. bytes.out o st)
+                  (new bytes.out (if (< v 0) (for k 0 w b (. bytes.out b st) (bset b (+ o k) (bget tmpl (+ a k) 0)))
+                                   (for k 0 w b (. bytes.out b st) (bset b (+ o k) (bget s (+ a k) 0)))) (+ o w))))))))))))))))))))))
+(test regex-sub-groups (bytes.eq (regex.sub (regex.compile "([a-z]+)@([a-z]+)") "x foo@bar y a@b" "\\2 at \\1") "x bar at foo y b at a"))
+(test regex-sub-whole-and-escapes (bytes.eq (regex.sub (regex.compile "[0-9]+") "a1b22c" "<\\0\\\\\\q>") "a<1\\\\q>b<22\\\\q>c"))
+(test regex-sub-unset-and-none (and (bytes.eq (regex.sub (regex.compile "(a)|b") "ab" "[\\1]") "[a][]") (bytes.eq (regex.sub (regex.compile "z") "ab" "\\0") "ab")))
+(test regex-sub-group-past-the-last (bytes.eq (regex.sub (regex.compile "[0-9]+") "a1b22" "[\\1\\0]") "a[1]b[22]"))
+(test regex-sub-empty-matches (bytes.eq (regex.sub (regex.compile "x*") "ab" "-") "-a-b-"))
 (def regex.split ((re regex.re) (s bytes)) (arr bytes) ; the pieces between matches
   (let m (regex.spans re s) (let c (/ (len m) 2) (arr (+ c 1) k (bytes.slice s (if (== k 0) 0 (get m (- (* 2 k) 1) 0)) (if (== k c) (len s) (get m (* 2 k) 0)))))))
 
