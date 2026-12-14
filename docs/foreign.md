@@ -106,6 +106,11 @@ Limits:
   the own solver and Z3). This is the known weakness with uninterpreted functions over arrays in
   `docs/effects.md`, not something the contract adds.
 
+Found along the way: the solver query cache (#122) answered a recorded *retry* as `unknown` straight away. That
+skipped the escalation that follows a retry (wider closure rounds, then the Z3 fallback), so a `wrong-*` claim
+refuted on the first run came back `unknown` on the next. Recorded retries are now tried again, as unknowns
+always were. Cached unsat and sat answers are unchanged.
+
 ## Determinism
 
 Tests must be pure functions of the code they run, and signing with a random nonce would break that. So outside

@@ -760,7 +760,8 @@ static const char *sv_check_sat_once(void) {
      * the query is sat, whatever model this run would find; a model asked for later is found then (sv_lazy) */
     /* a model the structured terms refused (an incomplete closure, or an array equality the model cannot back): the
      * root is all the SAT core sees, so the same root gets the same retry; unknown never proves anything */
-    if (uk && sv_uc_has(uka, ukb ^ 0xE77)) { sv_uc_hits++; sv_retry = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, retry from the cache\n", sv_ntm); return "unknown"; }
+    /* (a recorded retry is not answered from here: the escalation after it (sv_ext_inc, sv_hidden, the Z3 fallback) needs
+     * the state this run's attempt sets, and answering unknown early turned refutations into unknowns, docs/foreign.md) */
     if (uk && !sv_th_incomplete && sv_uc_has(uka, ukb ^ 0x5A7)) { sv_uc_hits++; sv_lazy = 1; if (sv_stats) fprintf(stderr, "own solver: %d terms, sat from the cache\n", sv_ntm); return "sat"; }
     if (TC(root)) { if (sv_tm[root].v && sv_th_incomplete) { sv_retry = 1; return "unknown"; } return sv_tm[root].v ? "sat" : "unsat"; }
     if (sv_simulate(root) && (sv_th_model_fix(), sv_th_model_ok())) { /* a hit resting on an array equality goes to the SAT core */
