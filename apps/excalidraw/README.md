@@ -11,16 +11,31 @@ Deploying it on AWS: `make draw-aws` provisions and deploys everything in one co
 
 ## What it does
 
-- Tools: selection, rectangle, diamond, ellipse, arrow, line, free draw, text, eraser, hand (keys `v r d o a l p t e h`
-  or `1`-`9`, `0`), with tool lock.
+- Tools: selection, rectangle, diamond, ellipse, arrow, line, free draw, text, image, eraser, hand, frame, laser
+  pointer (keys `v r d o a l p t e h f k` or `1`-`8`, `0`), with tool lock.
 - Hand-drawn rendering in the style of Rough.js: double-stroked wobbly lines from each element's seed, hachure,
-  cross-hatch and solid fills, roughness, stroke width, opacity, stroke and background colours, Virgil text in
-  four sizes. Free draw is smoothed (Catmull-Rom); arrows get heads.
-- Editing: click/shift-click/box selection, move, resize by 8 handles, double-click to edit text, duplicate,
-  delete, bring to front/back, copy/cut/paste within the page, select all, undo/redo, arrow-key nudging,
-  pan (hand tool, wheel, middle button) and zoom at the pointer (ctrl+wheel, `+`/`-`, fit `!`).
-- Files: open and save `.excalidraw` JSON (the scene's elements in Excalidraw's own format), export PNG (1x-3x,
-  with or without background) and SVG. The scene is kept in `localStorage` between visits.
+  cross-hatch and solid fills, roughness, stroke width, solid/dashed/dotted strokes, sharp or round edges, opacity,
+  stroke and background colours (swatches or any colour from the picker), text in three fonts, four sizes and three
+  alignments. Free draw is smoothed (Catmull-Rom).
+- Arrows and lines: placed point by point (click, click, Enter or double-click) or dragged; sharp, curved or elbow
+  routes; arrowheads at either end (arrow, bar, dot, triangle); arrows bind to the shapes they start or end on and
+  follow them when they move; double-click (or Enter) edits the points, with midpoints to add more.
+- Editing: click/shift-click/box selection, move (alt-drag duplicates), resize by 8 handles (shift keeps
+  proportions), rotate by the handle above (shift: 15 degree steps), double-click to edit text or to type inside a
+  shape (the text stays centred in it), duplicate, delete, layer forward/backward/front/back, group and ungroup,
+  lock and unlock, align and distribute, flip, copy and paste styles, links on elements, copy/cut/paste within the
+  page, select all, undo/redo, arrow-key nudging, a context menu (right click), pan and zoom at the pointer
+  (ctrl+wheel, `+`/`-`, fit `!`, zoom to selection).
+- Frames: named regions that hold what is drawn inside them and move it with them; export of a selected frame
+  exports what is in it.
+- Images: PNG, JPEG, GIF and WebP from the toolbar or dropped on the canvas, scaled in the browser and kept as data
+  URLs with the drawing (only `data:image/...;base64` URLs are ever drawn: `html.data-image`).
+- Library: selections saved for reuse (kept in the browser), inserted with a click; `.excalidrawlib` files open.
+- Page: grid with snapping, dark mode, zen mode, view mode, canvas background colour, stats for the scene and the
+  selection, find on canvas (texts and frame names), the keyboard shortcuts list.
+- Files: open and save `.excalidraw` JSON (Excalidraw's own format, with bindings, groups, roundness, angles, frames
+  and image files), export PNG (1x-3x, with or without background) and SVG of everything or the selection. The
+  scene, images, library and page settings are kept in `localStorage` between visits.
 - Live rooms: Share makes a room at `/r/ID` (12 random characters); everyone at that link draws together, sees each
   other's pointers, and the room is stored in the database so it outlives every browser. Copy link puts the room's
   address on the clipboard. Edits made while the socket is down are sent when it reconnects.
@@ -40,12 +55,14 @@ Deploying it on AWS: `make draw-aws` provisions and deploys everything in one co
 The framework gained only generic pieces for this (`framework/ui.js`, `ui.pure`, `view.pure`): pointer surfaces
 (`view.pointer`: `data-pointer`, coalesced per frame, with sizes), page-wide shortcuts (`view.hotkeys`:
 `data-global`), and the effects `download`, `png` (SVG rasterised in the browser), `copy` (clipboard) and `read`
-(a picked file's text).
+(a picked file's text), `dataurl` (a picked or dropped image as a data URL, scaled down), and the
+context menu kept from the browser on drawing surfaces. `framework/html.pure` gained `html.data-image`.
 
 ## Rooms and the database
 
 Every element is one line (`xs.encode`): id, kind, geometry, style, seed, version, nonce, deleted flag, z order,
-text and points. A room keeps, per element, its newest version under `xd/ROOM/e/ID` and an index by commit sequence
+text and points, then the newer fields (stroke style, edges, heads, font, alignment, angle, group, lock, link,
+bindings, container, frame, image file). Lines written before those fields existed still read. A room keeps, per element, its newest version under `xd/ROOM/e/ID` and an index by commit sequence
 under `xd/ROOM/s/SEQ`, so a client that reconnects asks for everything after the last sequence it saw (`xv.since`)
 and nothing is sent twice. A `put` keeps an element only if it is newer by the merge rule; then the room's topic is
 notified and `xv.push` sends each subscriber what changed after its cursor. Pointers are not stored.
@@ -69,20 +86,21 @@ sh apps/excalidraw/build.sh build/draw
 build/pure serve $(sh apps/excalidraw/build.sh --files) xv.main --frame live.framer --trap live.trap \
   --push xv.push --db /tmp/draw-db --files ui=build/draw --port 8080
 # open http://localhost:8080 ; Share makes a room
-build/pure test $(sh apps/excalidraw/build.sh --files)          # 232 tests
+build/pure test $(sh apps/excalidraw/build.sh --files)          # 250 tests
 node tests/excalidraw-browser.cjs                                  # the real server in Chromium (23 checks)
+node tests/excalidraw-editor.cjs                                   # the editing features on the static build (38 checks)
 ```
 
-`pure wasm-check` of the app's files agrees with the native results on every test. ARM64: all tests pass on
-`build/pure-a64` under qemu, also with `PURE_TEST_PROD=1`.
+`pure wasm-check` of the app's files agrees with the native results on every test (the 4 that trap use
+server-only natives).
 
 ## Sizes
 
-The editor module is 87.5 KB (35.1 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` 2.9 KB and
-`ui-x.js` 2.1 KB gzipped; `ui-net.js`, 0.7 KB, for rooms) and the Virgil font (61 KB).
+The editor module is 166 KB (60.9 KB gzipped, served as `draw.wasm.gz`), plus the shim (`ui.js` 2.9 KB and
+`ui-x.js` 2.3 KB gzipped; `ui-net.js`, 0.7 KB, for rooms) and the Virgil font (61 KB).
 
 ## Not ported
 
-Images, frames, libraries, laser pointer, collaboration end-to-end encryption (rooms are private by their
-unguessable link; the server can read them), element binding of arrows to shapes, grid and snapping, dark mode,
-mobile toolbar layout, localisation.
+Collaboration end-to-end encryption (rooms are private by their unguessable link; the server can read them), images
+in rooms (they stay in the browser that added them), clipping of elements at their frame's edge, embedded web pages,
+the mobile toolbar layout, localisation, and the AI features (text to diagram).
