@@ -298,6 +298,7 @@ static void merkle(Def *d) {
     d->mk_state = 1; for (int i = 0; i < d->ncallees; i++) merkle(defs[d->callees[i]]);
     d->mk = def_hash(d, 1); d->mk_state = 2;
 }
+static char **test_src; /* a test's body as source text, for explaining a failure (src/drivers.c, test_why); never hashed */
 static Def *parse_def(SX *f) {
     if (f->line) diag_line = f->line;
     if (f->k != 2 || f->n < 3 || f->kid[0]->k != 1) die("top-level form expected: (def ...), (rec ...), (sum ...), (test ...), (prove ...), ...");
@@ -342,7 +343,8 @@ static Def *parse_def(SX *f) {
         if (f->n != 5) die("(contract name request-record outcome-sum mold)"); d->kind = D_CONTRACT;
         for (int i = 2; i < 5; i++) { if (f->kid[i]->k != 1) die("contract: names expected"); int before = cl_n; add_dep(f->kid[i]->sym); if (cl_n == before) die("contract: request, outcome and mold must differ"); }
         body = NULL;
-    } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2]; }
+    } else if (h == S_test) { if (f->n != 3) die("(test name expr)"); d->kind = D_TEST; body = f->kid[2];
+        if (!test_src) test_src = xcalloc(MAXSYM, sizeof(char *)); free(test_src[d->sym]); test_src[d->sym] = strndup(body->src, body->srclen); }
     else if (!strcmp(sym_name[h], "fixture")) { if (f->kid[1]->k != 1) die("(fixture name \"path\")"); db_fixture_parse(d, f);
         d->src = xmalloc(f->srclen + 1); memcpy(d->src, f->src, f->srclen); d->src[f->srclen] = 0; return d; }
     else die("unknown top-level form %s", sym_name[h]);

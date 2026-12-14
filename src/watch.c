@@ -6,6 +6,7 @@
  * definition are proved again.  A save that is refused (syntax, types, a removed definition still in use) says why, with
  * the file and line, and nothing else changes.  Results land in $PURE_CACHE/tests as `pure test` records them, so the
  * next `pure test` restores them.  Each save prints one line, then a line per failing test or claim. */
+static void test_why_fork(int sym); /* src/drivers.c */
 static int wt_proofs = 1; static int *wt_sel; static u8 *wt_pick; static int *wt_cl; static u32 *wt_seen, wt_ep;
 static const char *wt_where(int sym, char *b, size_t n) { Def *d = defs[sym]; int f = def_file ? def_file[sym] : 0;
     if (f && d && d->line) snprintf(b, n, " (%s:%d)", ld_paths[f - 1], d->line); else *b = 0; return b; }
@@ -34,7 +35,7 @@ static void wt_after(int nc) {
     tcx_flush(); double t2 = now();
     printf("%.12s: %d definitions changed, %llu forms parsed; reran %d of %d tests in %.2f ms", rl_hex, nc, (unsigned long long)rl_parsed, nrun, ntests, (t2 - t1) * 1e3);
     if (nrun) printf(nfail ? ": %d FAILING" : ": all pass", nfail); printf(" (reload %.2f ms)\n", rl_last_ms + (t1 - t0) * 1e3);
-    for (int i = 0; i < ns; i++) { Test *t = &tests[wt_sel[i]]; Def *d = defs[t->sym]; if (d && d->kind == D_TEST && !t->ok) printf("  FAIL %s => %lld%s\n", sym_name[t->sym], (long long)t->result, wt_where(t->sym, w, sizeof w)); }
+    for (int i = 0; i < ns; i++) { Test *t = &tests[wt_sel[i]]; Def *d = defs[t->sym]; if (d && d->kind == D_TEST && !t->ok) { printf("  FAIL %s => %lld%s\n", sym_name[t->sym], (long long)t->result, wt_where(t->sym, w, sizeof w)); test_why_fork(t->sym); } }
     fflush(stdout);
     if (ncl) wt_prove(wt_cl, ncl);
 }
@@ -55,7 +56,7 @@ static int watch_main(int proofs) {
     double t0 = now(); int fail = 0; char w[600];
     for (int i = 0; i < ntests; i++) { run_or_restore(i); fail += !tests[i].ok; } tcx_flush();
     printf("watching %d files: %d definitions, %d tests in %.1f ms (%llu results reused), %d failing\n", ld_n, nall, ntests, (now() - t0) * 1e3, (unsigned long long)tcx_hits, fail);
-    for (int i = 0; i < ntests; i++) if (!tests[i].ok) printf("  FAIL %s => %lld%s\n", sym_name[tests[i].sym], (long long)tests[i].result, wt_where(tests[i].sym, w, sizeof w));
+    for (int i = 0; i < ntests; i++) if (!tests[i].ok) { printf("  FAIL %s => %lld%s\n", sym_name[tests[i].sym], (long long)tests[i].result, wt_where(tests[i].sym, w, sizeof w)); test_why_fork(tests[i].sym); }
     wt_proofs = proofs; fflush(stdout);
     if (proofs) { int *cl = xmalloc((nall + 1) * sizeof(int)), n = 0; for (int i = 0; i < nall; i++) if (defs[all_syms[i]]->kind == D_PROVE) cl[n++] = all_syms[i]; if (n) wt_prove(cl, n); free(cl); }
     rl_on = 1; rl_who = "pure watch"; rl_after = wt_after; rl_setup(); rl_watch(-1);

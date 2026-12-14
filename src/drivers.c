@@ -1,5 +1,43 @@
 /* Command-line drivers. */
 static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] [--watch] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--log FILE] [--log-rate N] [--log-format FN] [--limit NAME=N/MS]... [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure backup (export|verify|restore|list) ... | pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--key FILE] (pure serve ... --db DIR --primary HOST:PORT [--follow HOST:PORT] [--db-key FILE] [--stale-reads]: docs/db-server.md)\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+/* Why a test failed: its body is read again and walked down the path that made it 0: the first false operand of an
+ * and, the branch an if took, the body of a let (kept as a prefix, so every subexpression evaluated is closed).  At the
+ * first expression that is none of those, it and each operand that is not a literal are evaluated, each as a
+ * zero-parameter definition of the type the checker infers, and printed.  Runs only after a failure, outside the
+ * test (whose trace and recorded result are unchanged), so it costs nothing on a passing run. */
+typedef struct WN { char *t; int n, nk, head; struct WN **k; } WN;
+static WN *why_tree(SX *x) { WN *w = xcalloc(1, sizeof *w); w->t = strndup(x->src, x->srclen); w->n = x->srclen; w->head = -1;
+    if (x->k == 2) { w->nk = x->n; w->k = xcalloc(x->n + 1, sizeof(WN *)); for (int i = 0; i < x->n; i++) w->k[i] = why_tree(x->kid[i]); if (x->n && x->kid[0]->k == 1) w->head = x->kid[0]->sym; }
+    return w; }
+static Buf why_pre; static int why_close, why_n; static const char *why_ind = "";
+static int why_eval(WN *e, i64 *out, int *ty) { /* 0 if it cannot be evaluated alone */
+    Buf b = { 0 }; bprintf(&b, "(def %%why ()  "); bput(&b, why_pre.p, why_pre.n); bput(&b, e->t, e->n); for (int i = 0; i < why_close; i++) bput(&b, ")", 1); bput(&b, ")", 1);
+    const char *srp = rp, *srend = rend; rp = b.p; rend = b.p + b.n; SX *x = readx(); Def *d = parse_def(x); rp = srp; rend = srend;
+    d->rty = T_INT; d->lty = xcalloc(d->nloc + 1, sizeof(int)); tc_lty = d->lty; tc_sym = d->sym; tc_line = 0; int t = tc(d->body);
+    if (t < 0) return 0; d->rty = t; if (!put_def(d, 1)) return 0; compile_def(d, 1); /* traced: what pure test compiled for every callee */
+    arena_reset(); db_rlog_reset(); blob_reset(); *out = ((i64(*)(void))d->code[1])(); *ty = t; why_n++; return 1;
+}
+static void why_show(const char *lead, WN *e, i64 v, int ty) {
+    char *m = 0; size_t mn = 0; FILE *f = open_memstream(&m, &mn); print_val(f, v, ty); fclose(f);
+    printf("%s%s%.*s%s = %.*s%s\n", why_ind, lead, e->n > 120 ? 117 : e->n, e->t, e->n > 120 ? "..." : "", mn > 300 ? 297 : (int)mn, m, mn > 300 ? "..." : ""); free(m);
+}
+static void why_walk(WN *e) {
+    i64 v; int ty; const char *h = e->head >= 0 ? sym_name[e->head] : "";
+    if (!strcmp(h, "and") && e->nk == 3) { if (why_eval(e->k[1], &v, &ty) && v == 0) why_walk(e->k[1]); else why_walk(e->k[2]); return; }
+    if (!strcmp(h, "if") && e->nk == 4 && why_eval(e->k[1], &v, &ty)) { why_walk(e->k[v ? 2 : 3]); return; }
+    if (!strcmp(h, "let") && e->nk == 4 && e->k[1]->head < 0 && !e->k[1]->nk) { size_t n0 = why_pre.n; bprintf(&why_pre, "(let %.*s %.*s ", e->k[1]->n, e->k[1]->t, e->k[2]->n, e->k[2]->t); why_close++;
+        why_walk(e->k[3]); why_pre.n = n0; why_close--; return; }
+    if (why_eval(e, &v, &ty)) why_show("  false: ", e, v, ty); else printf("%s  false: %.*s\n", why_ind, e->n > 120 ? 120 : e->n, e->t);
+    for (int i = e->head >= 0 ? 1 : 0; i < e->nk; i++) { WN *a = e->k[i]; if (!a->nk && (a->t[0] == '"' || a->t[0] == '-' || (a->t[0] >= '0' && a->t[0] <= '9'))) continue;
+        if (why_eval(a, &v, &ty)) why_show("    ", a, v, ty); }
+}
+static void test_why(int sym) {
+    if (!test_src || !test_src[sym] || getenv("PURE_WHY")) return; /* PURE_WHY=off (any value): only FAIL lines */
+    const char *t = test_src[sym], *srp = rp, *srend = rend; rp = t; rend = t + strlen(t); WN *w = why_tree(readx()); rp = srp; rend = srend;
+    why_pre.n = 0; why_close = 0; why_walk(w);
+}
+/* pure watch: the explanation adds definitions, so it runs in a child and the watched store stays as it was */
+static void test_why_fork(int sym) { fflush(stdout); pid_t p = fork(); if (p == 0) { why_ind = "  "; test_why(sym); fflush(stdout); _exit(0); } if (p > 0) waitpid(p, NULL, 0); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     { int r = bundle_main(argc, argv); if (r >= 0) return r; } /* a program built by pure build (src/cli.c) */
@@ -41,7 +79,7 @@ int main(int argc, char **argv) {
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */
         if (reads) tcx_open = 1; /* read sets are only known from a run */
-        for (int i = 0; i < ntests; i++) { run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); } }
+        for (int i = 0; i < ntests; i++) { run_or_restore(i); if (reads) db_print_test_reads(i); if (!tests[i].ok) { fail++; printf("FAIL %s => %lld\n", sym_name[tests[i].sym], (long long)tests[i].result); test_why(tests[i].sym); } }
         double tr = now() - t1; double avg = 0; for (int i = 0; i < ntests; i++) avg += tests[i].ntrace;
         tcx_flush();
         printf("%d tests, %d failed; compile %.3f ms, run %.3f ms, mean %.1f definitions executed per test; code cache %llu hits, %llu misses (%llu from pack); %llu results reused\n", ntests, fail, tc * 1e3, tr * 1e3, ntests ? avg / ntests : 0, (unsigned long long)cache_hits, (unsigned long long)cache_misses, (unsigned long long)pack_loaded, (unsigned long long)tcx_hits);
