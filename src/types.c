@@ -31,7 +31,7 @@ static int tc_go(Node *e) {
 #define WANT(i, ty, msg) do { if (SUB(i) < 0) return -1; if (a != (ty)) return tc_mis(msg, ty, a); } while (0)
     switch (e->k) {
     case K_INT: if (e->op == 1) { Def *r = defs[e->a]; e->v = -1; for (int v = 0; v < r->nv; v++) if (r->vname[v] == e->ix) e->v = v;
-            if (e->v < 0) { terr = "no such variant"; return -1; } } t = T_INT; break;
+            if (e->v < 0) { terr = "no such variant"; return -1; } } t = e->op == 2 ? T_F64 : T_INT; break;
     case K_STR: t = T_BYTES; break;
     case K_LOC: t = tc_lty[e->a]; break;
     case K_PRIM: for (int i = 0; i < e->n; i++) { if (SUB(i) < 0) return -1; if (a != T_INT) { char w[200]; snprintf(w, sizeof w, "argument %d of %s (primitives take ints%s)", i + 1, prim_names[e->op],

@@ -72,6 +72,7 @@
 #include "tests.c"
 #include "solver.c"
 #include "smt.c"
+#include "float.c"
 #include "db.c"
 #include "dbfile.c"
 #include "dbstore.c"
@@ -102,6 +103,7 @@ static i64 call_fn(Def *d, i64 *a, int trc) {
 /* blocks built and printed by the drivers, in the same layout the generated code uses */
 static i64 arena_block(i64 len, int byte) { u64 *c = arena_ctl; i64 p = c[0]; c[0] += byte ? (len + 15) & ~7 : 8 + 8 * len; if (c[0] > c[1]) die("arena exhausted"); *(i64 *)p = len; return p; }
 static i64 parse_arg(const char *s, int ty) {
+    if (ty == T_F64) { double d = strtod(s, 0); i64 v; memcpy(&v, &d, 8); return v; }
     if (tkind[ty] == 0) return strtoll(s, 0, 10);
     if (ty == T_BYTES) { i64 n = strlen(s), p = arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
     if (tkind[ty] >= 3 || tkind[telem[ty]] != 0) die("only int, bytes and (arr int) arguments can be given on the command line");
@@ -109,6 +111,7 @@ static i64 parse_arg(const char *s, int ty) {
     for (i64 i = 0; i < n; i++) { ((i64 *)p)[1 + i] = strtoll(e, &e, 10); if (*e == ',') e++; } return p;
 }
 static void print_val(FILE *f, i64 v, int ty) {
+    if (ty == T_F64) { char t[40]; flt_fmt(v, t); fputs(t, f); return; }
     if (tkind[ty] == 0) { fprintf(f, "%lld", (long long)v); return; }
     if (tkind[ty] == 4) { db_print(f, v); return; }
     i64 n = *(i64 *)v; i64 v0 = v;

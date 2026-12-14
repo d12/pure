@@ -97,7 +97,7 @@ static int gen_reinstance(int tsym, Buf *o) {
 /* (zero T): the zero value of a type, as ordinary nodes: 0, "", an empty array, a record of zeros, a sum's first variant */
 static Node *zero_node(int t, int depth) {
     if (depth > 32) die("(zero T): the type nests too deeply");
-    if (tkind[t] == 0) { Node *e = mk(K_INT, 0); e->v = 0; return e; }
+    if (tkind[t] == 0) { Node *e = mk(K_INT, 0); e->v = 0; e->op = t == T_F64 ? 2 : 0; return e; }
     if (tkind[t] == 1) { Node *e = mk(K_STR, 0); e->v = 0; e->str = (u8 *)""; return e; }
     if (tkind[t] == 4) die("(zero db): use (db-empty)");
     if (tkind[t] == 2) { Node *e = mk(K_ARR, 2); e->kid[0] = zero_node(T_INT, depth + 1); e->a = cur_nloc++; e->kid[1] = zero_node(telem[t], depth + 1); return e; }

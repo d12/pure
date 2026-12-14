@@ -1,0 +1,52 @@
+; load: lib/bytes.pure
+; Pure standard library: floating point.  The type float and its primitives are in the core (docs/float.md):
+;   (f+ a b) (f- a b) (f* a b) (f/ a b) (fmin a b) (fmax a b) (fneg a) (fabs a) (fsqrt a)
+;   (ffloor a) (fceil a) (ftrunc a) (fround a) ; round: half away from zero, as Ruby and C round
+;   (f< a b) (f<= a b) (f== a b) (fnan a)     ; ints: 1 or 0; NaN compares unequal to everything
+;   (fsin a) (fcos a) (ftan a) (fatan a) (fatan2 y x) (fexp a) (flog a) (fpow x y)
+;   (int->f n) (f->int a) ; f->int truncates toward zero, saturates, NaN is 0
+;   (f->bits a) (bits->f n) (f->bytes a) (bytes->f s default)
+; Literals: 1.5, -2.0e-3, 1e10 (a point or an exponent makes a float).  Every result is the same bits on x86-64
+; and ARM64.  Helpers here, prefixed float.
+(def float.pi () float 3.141592653589793)
+(def float.e () float 2.718281828459045)
+(def float.inf () float (f/ 1.0 0.0))
+(def float.nan () float (f/ 0.0 0.0))
+(def float.gt ((a float) (b float)) (f< b a))
+(def float.ge ((a float) (b float)) (f<= b a))
+(def float.finite ((a float)) (f== (f- a a) 0.0)) ; not NaN, not infinite
+(def float.sign ((a float)) (- (f< 0.0 a) (f< a 0.0)))
+(def float.clamp ((a float) (lo float) (hi float)) float (fmax lo (fmin a hi)))
+(def float.rad ((deg float)) float (f* deg (f/ (float.pi) 180.0)))
+(def float.deg ((rad float)) float (f* rad (f/ 180.0 (float.pi))))
+(def float.asin ((a float)) float (fatan2 a (fsqrt (f* (f- 1.0 a) (f+ 1.0 a)))))
+(def float.acos ((a float)) float (fatan2 (fsqrt (f* (f- 1.0 a) (f+ 1.0 a))) a))
+(def float.log10 ((a float)) float (f/ (flog a) 2.302585092994046))
+(def float.log2 ((a float)) float (f/ (flog a) 0.6931471805599453))
+(def float.hypot ((a float) (b float)) float ; without overflow for large a, b
+  (let x (fabs a) (let y (fabs b) (let m (fmax x y) (if (f== m 0.0) 0.0 (let p (f/ (fmin x y) m) (f* m (fsqrt (f+ 1.0 (f* p p))))))))))
+(def float.round-to ((a float) places) float ; a rounded to places decimals (half away from zero), places in [0, 15]
+  (let k (fpow 10.0 (int->f (max 0 (min 15 places)))) (f/ (fround (f* a k)) k)))
+(def float.sum ((xs (arr float))) float ; Kahan-compensated, so the order of a long sum loses little
+  (let n (len xs) (let s (for i 0 n acc (arr 2 j 0.0)
+    (let y (f- (get xs i 0.0) (get acc 1 0.0)) (let t (f+ (get acc 0 0.0) y) (set (set acc 1 (f- (f- t (get acc 0 0.0)) y)) 0 t))))
+    (get s 0 0.0))))
+(def float.mean ((xs (arr float))) float (if (== (len xs) 0) 0.0 (f/ (float.sum xs) (int->f (len xs)))))
+(def float.km ((lat1 float) (lon1 float) (lat2 float) (lon2 float)) float ; great-circle distance (haversine, mean Earth radius 6371 km)
+  (let a (f+ (fpow (fsin (f/ (float.rad (f- lat2 lat1)) 2.0)) 2.0)
+             (f* (f* (fcos (float.rad lat1)) (fcos (float.rad lat2))) (fpow (fsin (f/ (float.rad (f- lon2 lon1)) 2.0)) 2.0)))
+    (f* 12742.0 (fatan2 (fsqrt a) (fsqrt (f- 1.0 a))))))
+(def float.json ((a float)) bytes (if (float.finite a) (f->bytes a) "null")) ; a JSON number ("1.0", "2.5e-07"), null for NaN and infinities
+(def float.js ((a float)) bytes ; as JavaScript prints it where the two notations agree on where exponents start (1e-4 <= |a| < 1e16): no ".0" on integral values; outside, Ruby's digits with a JS-style exponent
+  (let t (f->bytes a) (let n (len t)
+    (if (and (>= n 2) (and (== (bget t (- n 1) 0) 48) (== (bget t (- n 2) 0) 46))) (bytes.slice t 0 (- n 2))
+      (let e (bytes.find t ".0e") (if (>= e 0) (bytes.concat (bytes.slice t 0 e) (bytes.slice t (+ e 2) n)) t))))))
+
+(test float-basics (and (f== (float.hypot 3.0 4.0) 5.0) (and (== (float.sign -2.5) -1) (not (float.finite (float.inf))))))
+(test float-fmt (and (bytes-same (f->bytes 2.5) "2.5") (and (bytes-same (f->bytes 1e100) "1.0e+100") (bytes-same (float.json (float.nan)) "null"))))
+(test float-js (and (bytes-same (float.js 3.0) "3") (and (bytes-same (float.js 2.5) "2.5") (bytes-same (float.js 1e21) "1e+21"))))
+(test float-round (and (f== (float.round-to 2.675 2) 2.68) (f== (float.round-to -1.5 0) -2.0)))
+(test float-sum (f== (float.sum (arr 10 i 0.1)) 1.0))
+(test float-trig (and (f< (fabs (f- (float.asin 1.0) (f/ (float.pi) 2.0))) 1e-15) (f== (float.deg (float.pi)) 180.0)))
+(test float-km (let d (float.km 48.8566 2.3522 51.5074 -0.1278) (and (f< 343.0 d) (f< d 344.0))))
+(test float-parse (and (f== (bytes->f "1e3" 0.0) 1000.0) (fnan (bytes->f "nope" (float.nan)))))
