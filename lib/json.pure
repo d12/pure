@@ -372,3 +372,8 @@
 (test json-canonical (and (bytes.eq (json.canonical "{\"b\":2, \"a\":[3,{\"z\":1,\"y\":\"x\\u00e9\\n\"}],\"c\":{}}") "{\"a\":[3,{\"y\":\"x\xc3\xa9\\n\",\"z\":1}],\"b\":2,\"c\":{}}")
   (and (bytes.eq (json.canonical "[1.50, -0, 1e21, 1E-7, 100, 0.000001, \"a\\/b<\"]") "[1.5,0,1e+21,1e-7,100,0.000001,\"a/b<\"]") (bytes.eq (json.canonical "{\"a\":") ""))))
 (test json-canonical-idempotent (let c (json.canonical "{\"k\":[{\"b\":null,\"a\":true}],\"\\u0041\":\"\\u001f\"}") (and (bytes.eq c "{\"A\":\"\\u001f\",\"k\":[{\"a\":true,\"b\":null}]}") (bytes.eq (json.canonical c) c))))
+; Escaping and unescaping are opaque to other claims (uninterpreted functions of their input): what callers prove
+; (statuses, authorization) never depends on the escaped bytes, and the in-place loops of PRs 247/252, when expanded
+; into every handler that builds or reads JSON, took app-no-5xx from 17 s to hours (tests/proof-budget.sh).
+(summary json-quote-opaque json.quote ((s bytes)) v 1)
+(summary json-unescape-opaque json.unescape ((r bytes)) v 1)

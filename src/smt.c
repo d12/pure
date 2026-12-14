@@ -230,6 +230,9 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
 static void bound_locals(Node *e, u8 *b) { if (!e) return; if (e->k == K_LET || e->k == K_FOR || e->k == K_ARR || e->k == K_BYTES) b[e->a] = 1; if (e->k == K_FOR) b[e->v] = 1; for (int i = 0; i < e->n; i++) bound_locals(e->kid[i], b); }
 static int acc_reads(Node *e, int acc, int in) { if (!e) return 0; int n = in && e->k == K_LOC && e->a == acc, w = in || e->k == K_ARR || e->k == K_BYTES;
     for (int i = 0; i < e->n; i++) n += acc_reads(e->kid[i], acc, w); return n; }
+/* a loop in e whose initial accumulator reads acc: an in-place writer (the outer accumulator's block filled by an inner loop) */
+static int acc_nested(Node *e, int acc) { if (!e) return 0; if (e->k == K_FOR && acc_reads(e->kid[2], acc, 1)) return 1;
+    for (int i = 0; i < e->n; i++) if (acc_nested(e->kid[i], acc)) return 1; return 0; }
 static int smt_loop_abs(Buf *b, Node *e) {
     int acc = (int)e->v, iv = e->a, lp = smt_loop++, opened = 0, at = smt_cur->lty[acc]; Def *d = smt_cur;
     /* a search: a while loop whose body never reads the accumulator and whose condition reads nothing else.  Its result
@@ -263,7 +266,10 @@ static int smt_loop_abs(Buf *b, Node *e) {
       static long cmax = -1; if (cmax < 0) { const char *v = getenv("PURE_SMT_UNROLL_COST"); cmax = v ? atol(v) : 100000; }
       /* an element body reading a block accumulator twice (prefix sums by doubling) doubles the solver's reads per
        * exact iteration once lambdas are beta-reduced: 2^8 per read, whatever the text size */
-      long cost = (long)(t.n + smt_xc); if ((ok && cost > cmax) || acc_reads(e->kid[4], acc, 0) > 1) nun = 0; free(t.p); smt_xc = sx; smt_tmp = st; smt_loop = sl;
+      /* and a body whose inner loop starts from the accumulator nests that loop's exact iterations inside each of these:
+       * 8 x 8 stores per read path, each an ite over the last (json.quote's in-place escaping, PR 247: app-no-5xx went
+       * from 17 s to hours).  Its remainder alone keeps it a function of its inputs, which is all callers' claims used. */
+      long cost = (long)(t.n + smt_xc); if ((ok && cost > cmax) || acc_reads(e->kid[4], acc, 0) > 1 || acc_nested(e->kid[4], acc)) nun = 0; free(t.p); smt_xc = sx; smt_tmp = st; smt_loop = sl;
       if (getenv("PURE_SMT_DEBUG") && !nun) fprintf(stderr, "a loop in %s: body expands to %ld bytes, not unrolled\n", sym_name[d->sym], cost); }
     for (int k = 0; k < nun; k++) {
         bprintf(b, "(let ((l%d (bvadd lo%d #x%016llx))) (let ((go%d (and act%d (bvslt l%d hi%d)", iv, lp, (unsigned long long)k, lp, lp, iv, lp);
