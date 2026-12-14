@@ -76,4 +76,4 @@
     (if (route.post q "/api/gym_walls/:wall_id/edit_gym_wall") (api-edit-wall x)
     (if (route.post q "/api/gym_walls/:wall_id/destroy_gym_wall") (api-remove-wall x)
     (if (route.get q "/api/gyms/:gym_slug/retired_gym_walls") (api-retired-walls x)
-      (profile-calls x)))))))
+      (staff-calls x)))))))

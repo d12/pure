@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -172,7 +172,7 @@
 (test crux-list-default-locked (== (http.status (. http.tx res (post-as (world) "/api/climb_lists/1/destroy" "" 7))) 400))
 (test crux-list-destroy (let d (. http.tx db (post-as (t-listed) "/api/climb_lists/5/destroy" "" 7)) (== (http.status (get-as d "/api/climb_lists/5" "" 7)) 404)))
 (test crux-list-pin (let d (. http.tx db (post-as (t-listed) "/api/climb_lists/5/pin" "" 7)) (has (get-as d "/api/climb_lists/5" "" 7) "\"pinned\":true")))
-(def t-staff () db (case gym_admins.saved (gym_admins.save (world) (with gym_admins (gym_admins.blank) (id 1) (gym_id 1) (user_id 8))) (ok (z) z) (taken (i) (world))))
+(def t-staff () db (case gym_admins.saved (gym_admins.save (world) (with gym_admins (gym_admins.blank) (id 1) (gym_id 1) (user_id 8) (role "admin") (created_at 1700000000000))) (ok (z) z) (taken (i) (world))))
 (test crux-badges (let d (. http.tx db (post-as (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/climb_lists/create_public" "{\"name\":\"Classics\",\"icon\":\"⭐\",\"list_is_owned_by_gym\":true,\"list_gives_climbs_badges\":true}" 8))
     "/api/climb_lists/5/add_climb/1" "" 8))
   (and (has (get-as d "/api/gyms/granite-hall/badged_climbs" "" 0) "[{\"badge\":\"⭐\",\"climb_id\":1}]") (has (get-as d "/api/climbs/1/get_badge_list_that_climb_is_in" "" 0) "\"name\":\"Classics\""))))
@@ -214,3 +214,16 @@
 (test crux-wall-edit (has (. http.tx res (post-as (t-staff) "/api/gym_walls/1/edit_gym_wall" "{\"name\":\"Big cave\"}" 8)) "\"name\":\"Big cave\""))
 (test crux-wall-remove (let d (. http.tx db (post-as (t-staff) "/api/gym_walls/1/destroy_gym_wall" "" 8))
   (not (has (get-as d "/api/gyms/granite-hall/gym_walls" "" 0) "\"name\":\"Cave\""))))
+; ---- staff and gym details
+(test crux-staff-list (has (get-as (t-staff) "/api/gyms/granite-hall/admins" "" 8) "[{\"id\":8,\"canManageGym\":true,\"createdAt\":1700000000,\"name\":\"Bo\""))
+(test crux-staff-list-refused (== (http.status (get-as (t-staff) "/api/gyms/granite-hall/admins" "" 7)) 403))
+(test crux-staff-add (let d (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7,\"role\":\"setter\"}" 8))
+  (has (get-as d "/api/gyms/granite-hall/admins" "" 8) "\"name\":\"Ada\",\"profile_image_url\":null,\"role\":\"setter\"")))
+(test crux-staff-bad-role (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7,\"role\":\"boss\"}" 8))) 422))
+(test crux-staff-first-stays (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/remove_admin" "{\"user_id\":8}" 8))) 403))
+(test crux-staff-no-self-demote (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/update_admin_role" "{\"user_id\":8,\"role\":\"staff\"}" 8))) 403))
+(test crux-staff-remove (let d (. http.tx db (post-as (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7}" 8)) "/api/gyms/granite-hall/remove_admin" "{\"user_id\":7}" 8))
+  (not (has (get-as d "/api/gyms/granite-hall/admins" "" 8) "\"name\":\"Ada\""))))
+(test crux-gym-info (let d (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/update_info" "{\"name\":\"Granite Hall East\",\"description\":\"Bouldering\",\"location\":\"Testville\"}" 8))
+  (has (get-as d "/api/gym_by_slug/granite-hall" "" 0) "Granite Hall East")))
+(test crux-gym-info-name (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/update_info" "{\"name\":\"\"}" 8))) 400))
