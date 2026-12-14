@@ -170,13 +170,20 @@ static int smt_invariants(Node *e) { /* bit k set: template k is an inductive in
     int nab0 = smt_nabs, abs0 = smt_abs_cur; Buf lo = { 0 }, hi = { 0 }, ini = { 0 }, cond = { 0 }, body = { 0 };
     int ok = smt(&lo, e->kid[0]) && smt(&hi, e->kid[1]) && smt(&ini, e->kid[2]);
     u64 x0 = smt_xc; smt_open++; ok = ok && (!e->kid[3] || smt(&cond, e->kid[3])) && smt(&body, e->kid[4]); smt_open--;
+    /* a body (if C A B) whose test does not read the accumulator (an index-of: the test compares element data) is
+     * checked with C as a free boolean: a template that holds for either branch whatever C is holds for the real C,
+     * and the solver never decides C (deep byte comparisons over free arrays cost it seconds a query) */
+    Node *bd = e->kid[4]; int freec = 0;
+    if (ok && bd->k == K_IF) { u8 *fc = xcalloc(d->nloc + 1, 1); free_locals(bd->kid[0], fc); int ra = fc[acc]; free(fc);
+        Buf t = { 0 }; smt_open++; int ok2 = !ra && (bput(&t, "(ite cqf ", 9), smt(&t, bd->kid[1])) && (bput(&t, " ", 1), smt(&t, bd->kid[2])); smt_open--;
+        if (ok2) { bput(&t, ")", 1); free(body.p); body = t; freec = 1; } else free(t.p); }
     smt_abs_cur = abs0; u64 cost = smt_xc - x0 + body.n + cond.n; smt_xc = x0;
     /* each template costs solver queries over the body: past PURE_SMT_INFER_COST (expanded bytes) inference is skipped,
      * as exact iterations are past PURE_SMT_UNROLL_COST (JSON field lookups would cost seconds per loop) */
     static long imax = -1; if (imax < 0) { const char *v = getenv("PURE_SMT_INFER_COST"); imax = v ? atol(v) : 20000; }
     if (!ok || smt_nabs != nab0 || (long)cost > imax) { free(lo.p); free(hi.p); free(ini.p); free(cond.p); free(body.p); return 0; } /* nested abstraction: no inference */
     u8 *seen = xcalloc(d->nloc + 1, 1); seen[acc] = seen[iv] = 1; for (int i = 0; i < 5; i++) free_locals(e->kid[i], seen);
-    Buf pre = { 0 }; bput(&pre, "(push)\n", 7);
+    Buf pre = { 0 }; bput(&pre, "(push)\n", 7); if (freec) bput(&pre, "(declare-const cqf Bool)\n", 25);
     for (int i = 0; i < d->nloc; i++) if (seen[i]) { bprintf(&pre, "(declare-const l%d ", i); smt_sort(&pre, d->lty[i]); bput(&pre, ")\n", 2); }
     /* hi is evaluated once, before the loop, from locals the loop cannot change: the step may assume I < hi for it */
     bprintf(&pre, "(define-fun hiq () (_ BitVec 64) %.*s)\n(define-fun loq () (_ BitVec 64) %.*s)\n(define-fun iniq () (_ BitVec 64) %.*s)\n", (int)hi.n, hi.p, (int)lo.n, lo.p, (int)ini.n, ini.p);

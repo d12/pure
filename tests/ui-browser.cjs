@@ -7,7 +7,7 @@
 const { chromium } = require("playwright");
 const fs = require("fs"), path = require("path"), os = require("os"), { execFileSync, spawn } = require("child_process");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-ui-"));
-const L = "lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/assets.pure examples/ui.pure".split(" ");
+const L = "lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/view.pure framework/assets.pure examples/ui.pure".split(" ");
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "todo.wasm"), "--step", "todo.main"], { stdio: "inherit" });
 fs.copyFileSync("framework/ui.js", path.join(dir, "ui.js")); fs.copyFileSync("src/wasm-host.js", path.join(dir, "wasm-host.js"));
 const port = 20000 + Math.floor(Math.random() * 20000);
