@@ -1,0 +1,118 @@
+; load: lib/bytes.pure
+; Pure standard library: arbitrary-precision integers.  Load with lib/bytes.pure:
+;   pure test lib/bytes.pure lib/bigint.pure my.pure
+;   (big.format (big.pow (big.of 2) 200))
+; A big is a sign and a magnitude in base 10^9 limbs, least significant first, with no leading zero limbs (zero has
+; none and is never negative), so equal numbers have equal representations.  Limbs of 10^9 keep every limb product and
+; carry inside 63 bits and make decimal text a matter of padding.  Division truncates toward zero like the hardware's
+; (div and mod), and floor-div/floor-mod round down; dividing by zero gives 0 (and mod gives a), as for ints.
+; Costs: add/sub O(n), mul O(n m), divmod O(n m log 10^9) (schoolbook with a binary search per quotient limb).
+
+(rec big (neg int) (d (arr int)))
+(def big.base () 1000000000)
+(def big.trim ((a (arr int))) (arr int) ; drop leading zero limbs
+  (let n (while k 0 (len a) r (len a) (and (> r 0) (== (get a (- r 1) 0) 0)) (- r 1)) (if (== n (len a)) a (arr n i (get a i 0)))))
+(def big.mk (neg (d (arr int))) big (let t (big.trim d) (new big (and neg (> (len t) 0)) t)))
+(def big.zero () big (new big 0 (arr 0 i 0)))
+(def big.of (n) big ; any int, MIN included (limbs taken from the negative side, which has room for it)
+  (let m (if (< n 0) n (neg n)) (let k (for i 0 3 k 0 (if (!= (/ m (for j 0 i p 1 (* p (big.base)))) 0) (+ i 1) k))
+    (big.mk (< n 0) (arr k i (neg (% (/ m (for j 0 i p 1 (* p (big.base)))) (big.base))))))))
+(def big.is-zero ((a big)) (== (len (. big d a)) 0))
+(def big.sign ((a big)) (if (big.is-zero a) 0 (if (. big neg a) -1 1)))
+(def big.negate ((a big)) big (big.mk (not (. big neg a)) (. big d a)))
+(def big.abs ((a big)) big (new big 0 (. big d a)))
+
+; Magnitudes.
+(def big.mcmp ((a (arr int)) (b (arr int))) ; -1, 0, 1
+  (if (!= (len a) (len b)) (if (< (len a) (len b)) -1 1)
+    (let r (while k 0 (len a) r 0 (== r 0) (let i (- (- (len a) 1) k) (let x (get a i 0) (let y (get b i 0) (if (< x y) -1 (if (> x y) 1 0)))))) r)))
+(def big.madd ((a (arr int)) (b (arr int))) (arr int) ; slot n holds the carry as the loop goes
+  (let n (+ (max (len a) (len b)) 1) (big.trim (let o (for i 0 n o (arr (+ n 1) j 0)
+      (let t (+ (+ (get a i 0) (get b i 0)) (get o n 0)) (set (set o i (% t (big.base))) n (/ t (big.base)))))
+    (arr n i (get o i 0))))))
+(def big.msub ((a (arr int)) (b (arr int))) (arr int) ; a - b for a >= b; slot n holds the borrow
+  (let n (len a) (big.trim (let o (for i 0 n o (arr (+ n 1) j 0)
+      (let t (- (- (get a i 0) (get b i 0)) (get o n 0)) (if (< t 0) (set (set o i (+ t (big.base))) n 1) (set (set o i t) n 0))))
+    (arr n i (get o i 0))))))
+(def big.mmul ((x (arr int)) (y (arr int))) (arr int) (if (> (len x) (len y)) (big.mmul1 y x) (big.mmul1 x y))) ; shorter one outside
+(def big.mmul1 ((a (arr int)) (b (arr int))) (arr int) ; schoolbook, row by row so every t = out + a b + carry < 2^63
+  ; the row loop starts from the outer block, so both loops update one array in place; slot w carries within a row
+  (let n (len a) (let m (len b) (if (== n 0) (arr 0 i 0) (let w (+ n m)
+    (big.trim (let o (for i 0 n o (arr (+ w 1) j 0)
+        (for j 0 m r o (let c (if (== j 0) 0 (get r w 0)) (let t (+ (+ (get r (+ i j) 0) (* (get a i 0) (get b j 0))) c)
+          (if (== j (- m 1)) (set (set r (+ i j) (% t (big.base))) (+ i m) (/ t (big.base))) (set (set r (+ i j) (% t (big.base))) w (/ t (big.base))))))))
+      (arr w i (get o i 0)))))))))
+(def big.mmul-small ((a (arr int)) q) (arr int) ; a q for 0 <= q < 10^9
+  (big.mmul a (if (== q 0) (arr 0 i 0) (arr 1 i q))))
+(def big.shift-in ((r (arr int)) x) (arr int) (big.trim (arr (+ (len r) 1) i (if (== i 0) x (get r (- i 1) 0))))) ; r B + x
+(rec big.qr (q (arr int)) (r (arr int)))
+(def big.mdivmod ((a (arr int)) (b (arr int))) big.qr ; long division from the top limb; each quotient limb by binary search
+  (if (== (len b) 0) (new big.qr (arr 0 i 0) a)
+    (let n (len a) (let s (for k 0 n s (new big.qr (arr n i 0) (arr 0 i 0))
+        (let i (- (- n 1) k) (let r (big.shift-in (. big.qr r s) (get a i 0))
+          (let q (for t 0 30 lo 0 (let c (+ lo (shl 1 (- 29 t))) (if (and (< c (big.base)) (<= (big.mcmp (big.mmul-small b c) r) 0)) c lo)))
+            (new big.qr (set (. big.qr q s) i q) (big.msub r (big.mmul-small b q)))))))
+      (new big.qr (big.trim (. big.qr q s)) (. big.qr r s))))))
+
+; Signed arithmetic.
+(def big.cmp ((a big) (b big))
+  (let sa (big.sign a) (let sb (big.sign b) (if (!= sa sb) (if (< sa sb) -1 1)
+    (let c (big.mcmp (. big d a) (. big d b)) (if (< sa 0) (neg c) c))))))
+(def big.eq ((a big) (b big)) (== (big.cmp a b) 0))
+(def big.add ((a big) (b big)) big
+  (if (== (. big neg a) (. big neg b)) (big.mk (. big neg a) (big.madd (. big d a) (. big d b)))
+    (let c (big.mcmp (. big d a) (. big d b)) (if (>= c 0) (big.mk (. big neg a) (big.msub (. big d a) (. big d b))) (big.mk (. big neg b) (big.msub (. big d b) (. big d a)))))))
+(def big.sub ((a big) (b big)) big (big.add a (big.negate b)))
+(def big.mul ((a big) (b big)) big (big.mk (!= (. big neg a) (. big neg b)) (big.mmul (. big d a) (. big d b))))
+(def big.divmod ((a big) (b big)) big.qr ; truncated: q rounds toward zero, r has a's sign; b = 0 gives q = 0, r = a
+  (if (big.is-zero b) (new big.qr (arr 0 i 0) (arr 0 i 0))
+    (big.mdivmod (. big d a) (. big d b))))
+(def big.div ((a big) (b big)) big (big.mk (!= (. big neg a) (. big neg b)) (. big.qr q (big.divmod a b))))
+(def big.mod ((a big) (b big)) big (if (big.is-zero b) a (big.mk (. big neg a) (. big.qr r (big.divmod a b)))))
+(def big.floor-div ((a big) (b big)) big
+  (let q (big.div a b) (if (and (not (big.is-zero (big.mod a b))) (!= (. big neg a) (. big neg b))) (big.sub q (big.of 1)) q)))
+(def big.floor-mod ((a big) (b big)) big
+  (let r (big.mod a b) (if (and (not (big.is-zero r)) (!= (. big neg r) (. big neg b))) (big.add r b) r)))
+(rec big.pw (r big) (b big))
+(def big.pow ((a big) e) big ; e < 0 gives 0 (1 for a = 1)
+  (if (< e 0) (if (big.eq a (big.of 1)) a (big.zero))
+    (. big.pw r (for k 0 63 s (new big.pw (big.of 1) a) (if (== (shr e k) 0) s
+      (new big.pw (if (band (shr e k) 1) (big.mul (. big.pw r s) (. big.pw b s)) (. big.pw r s)) (if (== (shr e (+ k 1)) 0) (. big.pw b s) (big.mul (. big.pw b s) (. big.pw b s)))))))))
+(def big.gcd ((a big) (b big)) big ; of the absolute values
+  (. big.pw r (while k 0 100000 s (new big.pw (big.abs a) (big.abs b)) (not (big.is-zero (. big.pw b s))) (new big.pw (. big.pw b s) (big.abs (big.mod (. big.pw r s) (. big.pw b s)))))))
+(def big.factorial (n) big (for i 2 (+ n 1) r (big.of 1) (big.mul r (big.of i))))
+
+; Conversions.  fits: the value is an int; to-int wraps like the hardware otherwise.
+(def big.fits ((a big)) (and (>= (big.cmp a (big.of -9223372036854775808)) 0) (<= (big.cmp a (big.of 9223372036854775807)) 0)))
+(def big.to-int ((a big)) (let m (for k 0 (len (. big d a)) v 0 (let i (- (- (len (. big d a)) 1) k) (- (* v (big.base)) (get (. big d a) i 0)))) (if (. big neg a) m (neg m))))
+(def big.limb9 (x) bytes (bytes 9 i (+ 48 (% (/ x (for j 0 (- 8 i) p 1 (* p 10))) 10)))) ; a limb as 9 digits
+(def big.format ((a big)) bytes
+  (let d (. big d a) (let n (len d) (if (== n 0) "0"
+    (flat (+ n 1) i (if (== i 0) (if (. big neg a) "-" "") (if (== i 1) (bytes.format-int (get d (- n 1) 0)) (big.limb9 (get d (- n i) 0)))))))))
+(def big.valid ((s bytes)) (bytes.is-int s))
+(def big.parse ((s bytes)) big ; [+-]?[0-9]+, else 0
+  (if (not (bytes.is-int s)) (big.zero) (let st (bytes.sign-len s) (let k (- (len s) st) (let n (/ (+ k 8) 9)
+    (big.mk (== (bget s 0 0) 45) (arr n i (let hi (- (len s) (* 9 i)) (let lo (max st (- hi 9)) (for j lo hi v 0 (+ (* v 10) (- (bget s j 0) 48))))))))))))
+
+(def big.p ((s bytes)) big (big.parse s))
+(def big.is ((a big) (s bytes)) (bytes.eq (big.format a) s))
+(test big-of-format (and (and (and (big.is (big.of 0) "0") (big.is (big.of -1) "-1")) (and (big.is (big.of 1000000000) "1000000000") (big.is (big.of 999999999) "999999999")))
+  (and (and (big.is (big.of -9223372036854775808) "-9223372036854775808") (big.is (big.of 9223372036854775807) "9223372036854775807")) (big.is (big.p "-000123") "-123"))))
+(test big-parse (and (and (big.is (big.p "123456789012345678901234567890") "123456789012345678901234567890") (big.is (big.p "-0") "0")) (and (big.is (big.p "x1") "0") (big.is (big.p "+1000000000000000000") "1000000000000000000"))))
+(test big-add-sub (and (and (big.is (big.add (big.p "999999999999999999") (big.of 1)) "1000000000000000000") (big.is (big.sub (big.of 5) (big.of 7)) "-2"))
+  (and (and (big.is (big.sub (big.p "1000000000000000000000") (big.of 1)) "999999999999999999999") (big.is (big.add (big.of -5) (big.of 5)) "0")) (big.is (big.add (big.of -9) (big.of 4)) "-5"))))
+(test big-mul (and (big.is (big.mul (big.p "123456789123456789") (big.p "-987654321987654321")) "-121932631356500531347203169112635269")
+  (and (big.is (big.pow (big.of 2) 200) "1606938044258990275541962092341162602522202993782792835301376") (big.is (big.factorial 30) "265252859812191058636308480000000"))))
+; Python: divmod(10**40 + 12345, 98765432109876543) and the truncated signs
+(test big-divmod (let a (big.add (big.pow (big.of 10) 40) (big.of 12345)) (let b (big.p "98765432109876543")
+  (and (and (big.is (big.div a b) "101249999988609375216437") (big.is (big.mod a b) "68668044025675054"))
+    (and (and (big.is (big.div (big.negate a) b) "-101249999988609375216437") (big.is (big.mod (big.negate a) b) "-68668044025675054"))
+      (and (and (big.is (big.floor-div (big.negate a) b) "-101249999988609375216438") (big.is (big.floor-mod (big.negate a) b) "30097388084201489"))
+        (and (big.is (big.div a (big.zero)) "0") (big.is (big.mod (big.of 7) (big.zero)) "7"))))))))
+(test big-div-identity (== 0 (for k 1 40 bad 0 (bor bad (let a (big.sub (big.pow (big.of 7) (* k 5)) (big.of k)) (let b (big.add (big.pow (big.of 3) (* k 2)) (big.of (* k k)))
+  (let q (big.div a b) (let r (big.mod a b) (or (not (big.eq (big.add (big.mul q b) r) a)) (>= (big.cmp r b) 0))))))))))
+(test big-cmp (and (and (== (big.cmp (big.of -2) (big.of 1)) -1) (== (big.cmp (big.of -2) (big.of -3)) 1)) (and (== (big.cmp (big.p "10000000000") (big.p "9999999999")) 1) (big.eq (big.of 0) (big.negate (big.of 0))))))
+(test big-int (and (and (big.fits (big.of -9223372036854775808)) (not (big.fits (big.p "9223372036854775808")))) (and (== (big.to-int (big.p "-9223372036854775808")) -9223372036854775808) (== (big.to-int (big.of 1234567890123)) 1234567890123))))
+(test big-gcd (and (big.is (big.gcd (big.factorial 25) (big.pow (big.of 2) 100)) "4194304") (big.is (big.gcd (big.of 0) (big.of -12)) "12")))
+
+(prove big-of-zero-sign (n) (== (big.sign (big.of n)) (- (> n 0) (< n 0))))
