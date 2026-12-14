@@ -165,6 +165,51 @@ static void w_cond(Node *e) { /* an i32 that is nonzero when e is */
     if (e->k == K_PRIM && e->op == P_NOT) { w_expr(e->kid[0]); wo(W_EQZ); return; }
     w_expr(e); wc(0); wo(W_NE);
 }
+static int w_uses(Node *e, int loc) { if (!e) return 0; if (e->k == K_LOC) return e->a == loc; for (int i = 0; i < e->n; i++) if (w_uses(e->kid[i], loc)) return 1; return 0; }
+static int w_is(Node *e, int loc) { return e->k == K_LOC && e->a == loc; }
+/* The stores of a fill, element i = b for i in [lo, hi) of block p, as the native back end compiles them
+ * (codegen.c, split_cond/blkcopy): (if (< i X) A B) with X not reading i is A over [lo, m) then B over [m, hi),
+ * m = X clamped to [lo, hi]; (bget s (+ i c) d), s and c not reading i, is one memory.copy when the run is
+ * inside s, else the plain loop.  So bytes.concat, cat3, slice and join copy blocks instead of bytes.  Pure
+ * expressions have no effects, so evaluating X, s and c once instead of per element gives the same block. */
+static void w_fill(Node *b, int iv, int p, int lo, int hi, int byte, int depth) {
+    if (depth < 8 && b->k == K_IF && b->kid[0]->k == K_PRIM && (b->kid[0]->op == P_LT || b->kid[0]->op == P_GE)
+        && w_is(b->kid[0]->kid[0], iv) && !w_uses(b->kid[0]->kid[1], iv)) {
+        int m = wtmp(), lt = b->kid[0]->op == P_LT;
+        w_expr(b->kid[0]->kid[1]); wset(m);
+        wget(m); wget(lo); wget(m); wget(lo); wo(W_GTS); wo(W_SELECT); wset(m);
+        wget(m); wget(hi); wget(m); wget(hi); wo(W_LTS); wo(W_SELECT); wset(m);
+        w_fill(lt ? b->kid[1] : b->kid[2], iv, p, lo, m, byte, depth + 1); w_fill(lt ? b->kid[2] : b->kid[1], iv, p, m, hi, byte, depth + 1); return;
+    }
+    Node *off = NULL; int neg = 0, run = 0;
+    if (b->k == (byte ? K_BGET : K_GET) && !w_uses(b->kid[0], iv)) {
+        Node *x = b->kid[1];
+        if (w_is(x, iv)) run = 1;
+        else if (x->k == K_PRIM && x->op == P_ADD && w_is(x->kid[0], iv) && !w_uses(x->kid[1], iv)) { off = x->kid[1]; run = 1; }
+        else if (x->k == K_PRIM && x->op == P_ADD && w_is(x->kid[1], iv) && !w_uses(x->kid[0], iv)) { off = x->kid[0]; run = 1; }
+        else if (x->k == K_PRIM && x->op == P_SUB && w_is(x->kid[0], iv) && !w_uses(x->kid[1], iv)) { off = x->kid[1]; neg = 1; run = 1; }
+    }
+    int sh = byte ? 0 : 3;
+    if (run) { /* from = lo + c: the run [from, from + hi - lo) is inside s (hi >= lo always: m is clamped) */
+        int s = wtmp(), from = wtmp();
+        w_expr(b->kid[0]); wset(s);
+        if (off) { if (neg) wc(0); w_expr(off); if (neg) wo(W_SUB); } else wc(0); wget(lo); wo(W_ADD); wset(from);
+        wget(from); wc(0); wo(W_GES); wget(from); waddr(s); wmem(W_LD, 3, 0); wget(hi); wget(lo); wo(W_SUB); wo(W_SUB); wo(W_LES); wo(0x71); /* i32.and */
+        wo(W_IF); wo(WT_NONE);
+          wget(p); wget(lo); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); wc32(8); wo(W_I32ADD);
+          wget(s); wget(from); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP); wc32(8); wo(W_I32ADD);
+          wget(hi); wget(lo); wo(W_SUB); if (sh) { wc(sh); wo(W_SHL); } wo(W_WRAP); wfc(10);
+        wo(W_ELSE);
+    }
+    wget(lo); wset(iv);
+    wo(W_BLOCK); wo(WT_NONE); wo(W_LOOP); wo(WT_NONE);
+      wget(iv); wget(hi); wo(W_GES); wi(W_BRIF, 1);
+      wget(p); wget(iv); if (sh) { wc(sh); wo(W_SHL); } wo(W_ADD); wo(W_WRAP);
+      w_expr(b); if (byte) wmem(W_ST8, 0, 8); else wmem(W_ST, 3, 8);
+      wget(iv); wc(1); wo(W_ADD); wset(iv); wi(W_BR, 0);
+    wo(W_END); wo(W_END);
+    if (run) wo(W_END);
+}
 static void w_expr(Node *e) {
     switch (e->k) {
     case K_INT: wc(e->v); return;
@@ -224,13 +269,8 @@ static void w_expr(Node *e) {
         wget(n); wc(MAXLEN); wo(W_GTS); wo(W_IF); wo(WT_NONE); wo(W_UNREACH); wo(W_END);
         if (byte) { wget(n); wc(15); wo(W_ADD); wc(~7LL); wo(W_AND); } else { wget(n); wc(3); wo(W_SHL); wc(8); wo(W_ADD); }
         w_alloc_call(); wset(p); waddr(p); wget(n); wmem(W_ST, 3, 0);
-        wc(0); wset(iv);
-        wo(W_BLOCK); wo(WT_NONE); wo(W_LOOP); wo(WT_NONE);
-          wget(iv); wget(n); wo(W_GES); wi(W_BRIF, 1);
-          wget(p); wget(iv); if (!byte) { wc(3); wo(W_SHL); } wo(W_ADD); wo(W_WRAP);
-          w_expr(e->kid[1]); if (byte) wmem(W_ST8, 0, 8); else wmem(W_ST, 3, 8);
-          wget(iv); wc(1); wo(W_ADD); wset(iv); wi(W_BR, 0);
-        wo(W_END); wo(W_END); wget(p); return; }
+        { int lo = wtmp(); wc(0); wset(lo); w_fill(e->kid[1], iv, p, lo, n, byte, 0); }
+        wget(p); return; }
     }
     die("wasm: bad node %d", e->k);
 }
