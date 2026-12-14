@@ -1,0 +1,10 @@
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure framework/replay.pure
+; The port's adapter for tools/replay.py (docs/porting-equivalence.md): a request recorded from Crux's request specs,
+; replayed through `handle` with the settings Crux's test environment has.  The signed-in user becomes the session
+; cookie Crux's sign-in sets; a guest sends none.
+(def rp.cfg () config (new config "http://www.example.com" "public" "test-google-client-id" "test.apple.service.id" "" 0 "https://imagedelivery.net/ACCOUNT_HASH/"))
+(def rp.cookie (uid) bytes (if (<= uid 0) ""
+  (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n"))))
+(def replay.run ((d db) (r replay.req)) bytes
+  (let t (handle d (replay.request r (bytes.concat (rp.cookie (. replay.req viewer r)) (. replay.req headers r))) (rp.cfg))
+    (replay.out t (dump.all (. http.tx db t)))))
