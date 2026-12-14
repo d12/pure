@@ -345,7 +345,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -577,6 +577,15 @@ static i64 bappi_prim(i64 a, i64 b) {
     if (n > ((i64 *)a)[-1]) a = broom_new((u8 *)a + 8, la, 2 * n);
     u8 *d = (u8 *)a + 8; memcpy(d + la, (u8 *)b + 8, lb); if (n & 7) memset(d + n, 0, 8 - (n & 7)); *(i64 *)a = n; return a;
 }
+/* the same for arrays (words): [capacity][len][elements] */
+static i64 aroom_new(const i64 *p, i64 n, i64 cap) { i64 *q = db_alloc(16 + 8 * cap); q[0] = cap; q[1] = n; memcpy(q + 2, p, 8 * n); return (i64)(q + 1); }
+static i64 aroom_prim(i64 a) { i64 n = *(i64 *)a; return aroom_new((i64 *)a + 1, n, n < 8 ? 16 : 2 * n); }
+static i64 aappi_prim(i64 a, i64 b) {
+    i64 la = *(i64 *)a, lb = *(i64 *)b, n = la + lb; if (!lb) return a;
+    if (n > ((i64 *)a)[-1]) a = aroom_new((i64 *)a + 1, la, 2 * n);
+    memcpy((i64 *)a + 1 + la, (i64 *)b + 1, 8 * lb); *(i64 *)a = n; return a;
+}
+static i64 apushi_prim(i64 a, i64 x) { i64 la = *(i64 *)a; if (la + 1 > ((i64 *)a)[-1]) a = aroom_new((i64 *)a + 1, la, 2 * la + 2); ((i64 *)a)[1 + la] = x; *(i64 *)a = la + 1; return a; }
 static i64 bset_prim(i64 s, i64 i, i64 v) { return bseti_prim(bcopy_prim(s), i, v); }
 static i64 sett_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SET); return set_prim(a, i, v); }
 static i64 bsett_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSET); return bset_prim(s, i, v); }
@@ -799,6 +808,9 @@ static void db_init(void) {
         [DB_DCOPY] = { "copy db", dbi_copy, dbit_copy, 1, { T_DB }, T_DB },
         [DB_BROOM] = { "copy bytes room", broom_prim, broom_prim, 1, { T_BYTES }, T_BYTES }, /* production code only: never traced or proved */
         [DB_BAPPI] = { "append in place", bappi_prim, bappi_prim, 2, { T_BYTES, T_BYTES }, T_BYTES },
+        [DB_AROOM] = { "copy arr room", aroom_prim, aroom_prim, 1, { T_INT }, T_INT },
+        [DB_AAPPI] = { "arr append in place", aappi_prim, aappi_prim, 2, { T_INT, T_INT }, T_INT },
+        [DB_APUSHI] = { "push in place", apushi_prim, apushi_prim, 2, { T_INT, T_INT }, T_INT },
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
