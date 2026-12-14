@@ -18,13 +18,13 @@ row framework/oidc.pure oidc-bad-token-never-signs-in 30
 row examples/app/feed.pure bounded-user-v1.codec-pw 20
 row lib/turnstile.pure turnstile-only-passed-is-ok 30     # contract molds: over 120 s each before PR 299
 row lib/gmail.pure gmail-5xx-maybe-sent 20                 # decided by the guard's range alone (14 s by search luck)
-row lib/jobs.pure jobs-lost-lease-noop 40                  # not owned fixes the branch (25-32 s, in every app with jobs)
+row lib/jobs.pure jobs-lost-lease-noop 10                  # 25-32 s, then 6 s; 19 ms once compared with bytes-same
 row framework/ui.pure bounded-ui-event-kind-has-no-tab 20  # bounded-*: no Z3 on the full attempts (20-80 s)
 row lib/math.pure math-popcount-complement 10              # unknown before the negated-bit rewrite
 # keys of one table told apart past their shared literal prefix; Z3 proved it only early in a run (own: unknown)
 row apps/crux/test.pure climb_list_climbs.save-finds 30 own
 row examples/fold.pure fold-count-at-most-all 20         # rank/count bounds as axioms; inference queries 2 s, no Z3 (31 s)
-row examples/app/feed.pure storage 30                     # after the first Z3 fallback every later definition waited on Z3 (38 s)
+row examples/app/feed.pure storage 10                     # 38 s: Z3 fed every definition after a fallback; lost-lease via bytes.eq
 # the Crux edit loop with proofs on: 3 edits (an error message, an equivalent rewrite, the message restored)
 f=apps/crux/test.pure; L=$(sed -n '1s/^; load: //p' $f); c=$(mktemp -d); e=$(mktemp); s=$(date +%s.%N)
 python3 - apps/crux/crux.pure $e <<'PY'

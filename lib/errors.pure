@@ -68,4 +68,4 @@
   (<= (errors.pending (errors.record d now mx id l k m w x)) (max (errors.pending d) mx)))
 ; an outcome for a run that lost its lease changes nothing
 (prove errors-lost-lease-noop ((d db) (j jobs.job) (o sentry.out) now (k bytes))
-  (or (jobs.owned d j) (bytes.eq (db-get (errors.after d j o now) k "?") (db-get d k "?"))))
+  (or (jobs.owned d j) (bytes-same (db-get (errors.after d j o now) k "?") (db-get d k "?"))))

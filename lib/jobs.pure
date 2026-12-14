@@ -118,12 +118,12 @@
 ; ---- proofs
 ; an idle pick hands back the database it was given: committing (jobs.after p) never loses a key
 (prove jobs-idle-keeps-db ((d db) now lease (k bytes))
-  (let p (jobs.pick d now lease) (or (< (jobs.waits p) 0) (bytes.eq (db-get (jobs.after p) k "?") (db-get d k "?")))))
+  (let p (jobs.pick d now lease) (or (< (jobs.waits p) 0) (bytes-same (db-get (jobs.after p) k "?") (db-get d k "?")))))
 (prove jobs-done-removes ((d db) (j jobs.job)) (not (jobs.owned (jobs.done d j) j)))
 (prove jobs-backoff-range (a id) (let b (jobs.backoff a id) (and (>= b 1000) (<= b 4500000))))
 ; an outcome recorded after the lease was lost changes nothing at any key
 (prove jobs-lost-lease-noop ((d db) (j jobs.job) now m (k bytes))
-  (or (jobs.owned d j) (and (bytes.eq (db-get (jobs.retry d j now m) k "?") (db-get d k "?")) (bytes.eq (db-get (jobs.fail d j) k "?") (db-get d k "?")))))
+  (or (jobs.owned d j) (and (bytes-same (db-get (jobs.retry d j now m) k "?") (db-get d k "?")) (bytes-same (db-get (jobs.fail d j) k "?") (db-get d k "?")))))
 ; a job at its last attempt goes to the dead set, never back to the queue
 (prove jobs-last-attempt-dead ((d db) (j jobs.job) now m)
   (or (or (not (jobs.owned d j)) (< (. jobs.job attempt j) m))
