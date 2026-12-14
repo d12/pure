@@ -15,4 +15,4 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/proofs
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
-        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}
+        key: pure-results-v1-${{ env.PURE_CACHE_SCOPE }}-${{ github.run_id }}-${{ github.run_attempt }}

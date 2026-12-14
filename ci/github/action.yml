@@ -11,6 +11,9 @@ inputs:
   trim-mb:
     description: A log larger than this is trimmed to the records the last saved run used
     default: "32"
+  scope:
+    description: Keeps this job's results apart from other jobs' in the same run (each job saves its own entry)
+    default: ${{ github.job }}
 runs:
   using: composite
   steps:
@@ -18,9 +21,10 @@ runs:
       run: |
         case "${{ inputs.dir }}" in /*) d="${{ inputs.dir }}" ;; *) d="$GITHUB_WORKSPACE/${{ inputs.dir }}" ;; esac
         echo "PURE_CACHE=$d" >> "$GITHUB_ENV"; echo "PURE_CACHE_MARK=1" >> "$GITHUB_ENV"
-        echo "PURE_CACHE_DIR=$d" >> "$GITHUB_ENV"
-    # Each run saves under a new key, and restore takes the newest with the prefix.  actions/cache scopes entries by
-    # ref: a pull request reads its own, its base's and the default branch's, but writes only its own, so a fork can
+        echo "PURE_CACHE_DIR=$d" >> "$GITHUB_ENV"; echo "PURE_CACHE_SCOPE=${{ inputs.scope }}" >> "$GITHUB_ENV"
+    # Each run saves under a new key, and restore takes the newest with the prefix.  The key names the job (scope):
+    # jobs of one run would otherwise race for one key, and every job but the first would lose its results.
+    # actions/cache scopes entries by ref: a pull request reads its own, its base's and the default branch's, but writes only its own, so a fork can
     # never put a verdict in front of main.  pull_request_target and workflow_run run in the default branch's
     # scope, often on a pull request's code, so there results are only restored.
     - if: "!contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
@@ -31,8 +35,8 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/proofs
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
-        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: pure-results-v1-
+        key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: pure-results-v1-${{ inputs.scope }}-
     - if: "contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
       uses: actions/cache/restore@v4
       with:
@@ -41,7 +45,7 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/proofs
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
-        key: pure-results-v1-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: pure-results-v1-
+        key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: pure-results-v1-${{ inputs.scope }}-
     - shell: bash
       run: python3 "$GITHUB_ACTION_PATH/../pure-cache.py" prepare --dir "$PURE_CACHE_DIR" --trim-mb "${{ inputs.trim-mb }}"
