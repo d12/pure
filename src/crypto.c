@@ -88,6 +88,17 @@ static void hmac256(const u8 *key, size_t kn, const void *m, size_t mn, u8 *out)
     Sha256 s; for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36; sha256_init(&s); sha256_up(&s, pad, 64); sha256_up(&s, m, mn); sha256_fin(&s, ih);
     for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c; sha256_init(&s); sha256_up(&s, pad, 64); sha256_up(&s, ih, 32); sha256_fin(&s, out);
 }
+/* HMAC and HKDF over SHA-256 (hl 32), SHA-384 (48) or SHA-512 (64): Lockbox derives its column keys with HKDF-SHA384 */
+static void hmac_n(int hl, const u8 *key, size_t kn, const void *m, size_t mn, u8 *out) {
+    if (hl == 32) { hmac256(key, kn, m, mn, out); return; }
+    u8 k[128] = { 0 }, pad[128], ih[64]; if (kn > 128) hash_n(hl, key, kn, k); else memcpy(k, key, kn);
+    Sha512 s; for (int i = 0; i < 128; i++) pad[i] = k[i] ^ 0x36; sha512_init(&s, hl); sha512_up(&s, pad, 128); sha512_up(&s, m, mn); sha512_fin(&s, ih);
+    for (int i = 0; i < 128; i++) pad[i] = k[i] ^ 0x5c; sha512_init(&s, hl); sha512_up(&s, pad, 128); sha512_up(&s, ih, hl); sha512_fin(&s, out);
+}
+static void hkdf_n(int hl, const u8 *ikm, size_t in, const u8 *salt, size_t sn, const u8 *info, size_t inn, u8 *out, size_t on) { /* RFC 5869; on <= 255 hl, inn <= 256 */
+    u8 prk[64], t[64 + 256 + 1], blk[64]; size_t tn = 0; hmac_n(hl, salt, sn, ikm, in, prk);
+    for (u8 c = 1; on; c++) { memcpy(t + tn, info, inn); t[tn + inn] = c; hmac_n(hl, prk, hl, t, tn + inn + 1, blk); size_t k = on < (size_t)hl ? on : (size_t)hl; memcpy(out, blk, k); out += k; on -= k; memcpy(t, blk, hl); tn = hl; }
+}
 static void hkdf_extract(const u8 *salt, size_t sn, const u8 *ikm, size_t in, u8 *prk) { hmac256(salt, sn, ikm, in, prk); }
 static void hkdf_expand(const u8 *prk, const u8 *info, size_t inn, u8 *out, size_t on) {
     u8 t[32 + 256 + 1], prev[32]; size_t tn = 0;
@@ -100,40 +111,49 @@ static void hkdf_label(const u8 *secret, const char *label, const u8 *ctx, size_
     info[n++] = cn; memcpy(info + n, ctx, cn); n += cn; hkdf_expand(secret, info, n, out, on);
 }
 
-/* ---- AES-128 in the hardware AES unit */
+/* ---- AES-128 and AES-256 in the hardware AES unit */
 #if defined(__x86_64__)
 #include <immintrin.h>
-typedef struct { __m128i rk[11]; } Aes;
+typedef struct { __m128i rk[15]; int nr; } Aes; /* nr: 10 rounds for a 16-byte key, 14 for a 32-byte one */
 #define AES_ATTR __attribute__((target("aes,sse4.1")))
-#define AES_EXP(i, rc) { __m128i t = _mm_shuffle_epi32(_mm_aeskeygenassist_si128(k, rc), 0xff); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); \
-    k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); k = _mm_xor_si128(k, t); a->rk[i] = k; }
+AES_ATTR static __m128i aes_mix(__m128i k, __m128i t) { k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); return _mm_xor_si128(_mm_xor_si128(k, _mm_slli_si128(k, 4)), t); }
+#define AES_EXP(i, rc) { k = aes_mix(k, _mm_shuffle_epi32(_mm_aeskeygenassist_si128(k, rc), 0xff)); a->rk[i] = k; }
 AES_ATTR static void aes_init(Aes *a, const u8 *key) {
-    __m128i k = _mm_loadu_si128((const __m128i *)key); a->rk[0] = k;
+    __m128i k = _mm_loadu_si128((const __m128i *)key); a->rk[0] = k; a->nr = 10;
     AES_EXP(1, 0x01) AES_EXP(2, 0x02) AES_EXP(3, 0x04) AES_EXP(4, 0x08) AES_EXP(5, 0x10) AES_EXP(6, 0x20) AES_EXP(7, 0x40) AES_EXP(8, 0x80) AES_EXP(9, 0x1b) AES_EXP(10, 0x36)
+}
+/* AES-256: round keys alternate between RotWord+SubWord+rcon of the odd key (0xff lane) and SubWord alone of the even one (0xaa) */
+#define AES_EXP2(i, rc) { k = aes_mix(k, _mm_shuffle_epi32(_mm_aeskeygenassist_si128(l, rc), 0xff)); a->rk[i] = k; if (i < 14) { l = aes_mix(l, _mm_shuffle_epi32(_mm_aeskeygenassist_si128(k, 0), 0xaa)); a->rk[i + 1] = l; } }
+AES_ATTR static void aes_init256(Aes *a, const u8 *key) {
+    __m128i k = _mm_loadu_si128((const __m128i *)key), l = _mm_loadu_si128((const __m128i *)(key + 16)); a->rk[0] = k; a->rk[1] = l; a->nr = 14;
+    AES_EXP2(2, 0x01) AES_EXP2(4, 0x02) AES_EXP2(6, 0x04) AES_EXP2(8, 0x08) AES_EXP2(10, 0x10) AES_EXP2(12, 0x20) AES_EXP2(14, 0x40)
 }
 AES_ATTR static void aes_enc(const Aes *a, const u8 *in, u8 *out) {
     __m128i b = _mm_xor_si128(_mm_loadu_si128((const __m128i *)in), a->rk[0]);
-    for (int r = 1; r < 10; r++) b = _mm_aesenc_si128(b, a->rk[r]);
-    _mm_storeu_si128((__m128i *)out, _mm_aesenclast_si128(b, a->rk[10]));
+    for (int r = 1; r < a->nr; r++) b = _mm_aesenc_si128(b, a->rk[r]);
+    _mm_storeu_si128((__m128i *)out, _mm_aesenclast_si128(b, a->rk[a->nr]));
 }
 #elif defined(__aarch64__)
 #include <arm_neon.h>
-typedef struct { uint8x16_t rk[11]; } Aes;
+typedef struct { uint8x16_t rk[15]; int nr; } Aes;
 #if defined(__clang__)
 #define AES_ATTR __attribute__((target("aes")))
 #else
 #define AES_ATTR __attribute__((target("+crypto")))
 #endif
 AES_ATTR static u32 aes_subword(u32 w) { return vgetq_lane_u32(vreinterpretq_u32_u8(vaeseq_u8(vreinterpretq_u8_u32(vdupq_n_u32(w)), vdupq_n_u8(0))), 0); } /* every column equal, so ShiftRows is the identity */
-AES_ATTR static void aes_init(Aes *a, const u8 *key) {
-    static const u8 rc[10] = { 1, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36 }; u32 w[44]; memcpy(w, key, 16);
-    for (int i = 4; i < 44; i++) { u32 t = w[i - 1]; if (i % 4 == 0) t = aes_subword(t >> 8 | t << 24) ^ rc[i / 4 - 1]; w[i] = w[i - 4] ^ t; }
-    for (int r = 0; r < 11; r++) a->rk[r] = vld1q_u8((const u8 *)(w + 4 * r));
+AES_ATTR static void aes_init_nk(Aes *a, const u8 *key, int nk) { /* FIPS 197 key expansion, nk 4 or 8 words */
+    static const u8 rc[10] = { 1, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36 }; u32 w[60]; int nr = nk + 6, nw = 4 * (nr + 1); memcpy(w, key, 4 * nk);
+    for (int i = nk; i < nw; i++) { u32 t = w[i - 1]; if (i % nk == 0) t = aes_subword(t >> 8 | t << 24) ^ rc[i / nk - 1]; else if (nk > 6 && i % nk == 4) t = aes_subword(t); w[i] = w[i - nk] ^ t; }
+    for (int r = 0; r <= nr; r++) a->rk[r] = vld1q_u8((const u8 *)(w + 4 * r));
+    a->nr = nr;
 }
+static void aes_init(Aes *a, const u8 *key) { aes_init_nk(a, key, 4); }
+static void aes_init256(Aes *a, const u8 *key) { aes_init_nk(a, key, 8); }
 AES_ATTR static void aes_enc(const Aes *a, const u8 *in, u8 *out) {
     uint8x16_t b = vld1q_u8(in);
-    for (int r = 0; r < 9; r++) b = vaesmcq_u8(vaeseq_u8(b, a->rk[r]));
-    vst1q_u8(out, veorq_u8(vaeseq_u8(b, a->rk[9]), a->rk[10]));
+    for (int r = 0; r < a->nr - 1; r++) b = vaesmcq_u8(vaeseq_u8(b, a->rk[r]));
+    vst1q_u8(out, veorq_u8(vaeseq_u8(b, a->rk[a->nr - 1]), a->rk[a->nr]));
 }
 #else
 #error "AES needs AES-NI or the Armv8 crypto extension"
@@ -191,9 +211,10 @@ static void ghash(u8 *yb, const u8 *hb, const u8 *p, size_t n) { static int hw =
 #define ghash ghash_ct
 #endif
 
-/* ---- AES-128-GCM with a 12-byte nonce and 16-byte tag (the TLS 1.3 record cipher) */
+/* ---- AES-GCM with a 12-byte nonce and 16-byte tag (the TLS 1.3 record cipher) */
 typedef struct { Aes aes; u8 h[16]; } Gcm;
 static void gcm_init(Gcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init(&g->aes, key); aes_enc(&g->aes, z, g->h); }
+static void gcm_init256(Gcm *g, const u8 *key) { u8 z[16] = { 0 }; aes_init256(&g->aes, key); aes_enc(&g->aes, z, g->h); } /* AES-256-GCM: encrypted fields, Lockbox */
 static void gcm_ctr(const Gcm *g, const u8 *iv, const u8 *in, u8 *out, size_t n) {
     u8 ctr[16], ks[16]; memcpy(ctr, iv, 12);
     for (u32 c = 2; n; c++) { wbe32(ctr + 12, c); aes_enc(&g->aes, ctr, ks); size_t k = n < 16 ? n : 16; for (size_t i = 0; i < k; i++) out[i] = in[i] ^ ks[i]; in += k; out += k; n -= k; }

@@ -1,0 +1,49 @@
+; load: lib/bytes.pure lib/time.pure
+; Pure standard library: rows exported from Postgres, for `pure load` (docs/import.md).  Each line of a COPY in text
+; format (psql: \copy (SELECT cols...) TO 'file') is one row: columns separated by tabs, NULL written \N, and a
+; backslash escaping a backslash, tab, newline, carriage return, backspace, form feed or vertical tab.  A row
+; function ((d db) (line bytes)) pg.row reads its columns by position with these and saves a row of a typed table;
+; pure load calls it on every line and commits in batches.
+;   put: the row was saved (d is the new database)   skip: the line is deliberately not loaded   bad: refused, with why
+; Conventions for NULL: an int column reads as pg.none (the most negative int) unless read with pg.id (0: Rails'
+; nil foreign key, ids start at 1) or pg.bool (0); a text column reads as "".
+(sum pg.row (put (d db)) (skip) (bad (why bytes)))
+(def pg.none () -9223372036854775808)
+(def pg.start ((l bytes) i) (if (<= i 0) 0 (+ 1 (bytes.nth-byte-pos l 9 i))))   ; first byte of column i
+(def pg.raw ((l bytes) i) bytes (bytes.slice l (pg.start l i) (bytes.nth-byte-pos l 9 (+ i 1)))) ; as written, escapes kept
+(def pg.cols ((l bytes)) (+ 1 (bytes.count-byte l 9)))
+(def pg.null ((l bytes) i) (bytes.eq (pg.raw l i) "\\N"))
+; backslashes just before position i (an odd count means the byte at i is escaped)
+(def pg.run ((s bytes) i) (while j 0 i c 0 (== c j) (if (== (bget s (- (- i 1) j) 0) 92) (+ c 1) c)))
+(def pg.esc (c) (if (== c 98) 8 (if (== c 102) 12 (if (== c 110) 10 (if (== c 114) 13 (if (== c 116) 9 (if (== c 118) 11 c)))))))
+(def pg.unescape ((s bytes)) bytes
+  (if (< (bytes.index-of-byte s 92) 0) s
+    (flat (len s) i (if (== (band (pg.run s i) 1) 1) "" (let c (bget s i 0) (bytes 1 k (if (== c 92) (pg.esc (bget s (+ i 1) 0)) c)))))))
+(def pg.text ((l bytes) i) bytes (if (pg.null l i) "" (pg.unescape (pg.raw l i))))
+(def pg.int ((l bytes) i) (let s (pg.raw l i) (if (bytes.is-int s) (bytes.parse-int s) (pg.none))))
+(def pg.id ((l bytes) i) (let s (pg.raw l i) (if (bytes.is-int s) (bytes.parse-int s) 0)))
+(def pg.bool ((l bytes) i) (bytes.eq (pg.raw l i) "t"))
+; timestamp (Rails' datetime, stored as UTC) or timestamptz: milliseconds since the epoch, as lib/time.pure's instants
+(def pg.time ((l bytes) i) (if (pg.null l i) (pg.none) (time.parse-utc (pg.raw l i) (pg.none))))
+; date: a day number (days since 1970-01-01), as lib/time.pure's dates
+(def pg.date ((l bytes) i) (let s (pg.raw l i) (let y (time.digits s 0 4) (let m (time.digits s 5 2) (let d (time.digits s 8 2)
+  (if (or (!= (len s) 10) (not (time.valid-date y m d))) (pg.none) (time.days-from-civil y m d)))))))
+; numeric or float as a fixed-point int with p decimal places ("12.5" with 2 is 1250; extra places are cut off)
+(def pg.fixed ((l bytes) i p) (let s (pg.raw l i) (let dot (bytes.index-of-byte s 46)
+  (let w (if (< dot 0) s (bytes.slice s 0 dot)) (let f (if (< dot 0) "" (bytes.slice s (+ dot 1) (len s)))
+    (let fp (bytes.slice f 0 p) (let fd (bytes.concat fp (bytes (- p (len fp)) k 48))
+      (if (or (not (or (bytes.is-int w) (bytes.eq w "-"))) (and (> (len fd) 0) (not (bytes.is-int fd)))) (pg.none)
+        (let iv (bytes.parse-int w) (let fv (if (== p 0) 0 (bytes.parse-int fd))
+          (if (== (bget s 0 0) 45) (- (* iv (bytes.pow10 p)) fv) (+ (* iv (bytes.pow10 p)) fv))))))))))))
+; bytea in hex output (\x...): the bytes; COPY writes the leading backslash doubled
+(def pg.bytea ((l bytes) i) bytes (let s (pg.unescape (pg.raw l i)) (if (bytes.starts-with s "\\x") (bytes.unhex (bytes.slice s 2 (len s))) "")))
+
+(test pg-columns (let l "7\tAda \\\\ \\tB\t\\N\tt\t2026-12-13 23:44:01.123456\t2026-02-28\t-12.5"
+  (and (and (and (== (pg.cols l) 7) (== (pg.int l 0) 7)) (and (bytes.eq (pg.text l 1) "Ada \\ \tB") (pg.null l 2)))
+       (and (and (bytes.eq (pg.text l 2) "") (== (pg.int l 2) (pg.none))) (and (== (pg.id l 2) 0) (pg.bool l 3))))))
+(test pg-time (let l "1\t2026-12-13 23:44:01.123456\t\\N\t2026-12-13 23:44:01+00"
+  (and (and (== (pg.time l 1) 1797205441123) (== (pg.time l 2) (pg.none))) (== (pg.time l 3) 1797205441000))))
+(test pg-date (and (== (pg.date "1970-01-02" 0) 1) (and (== (pg.date "2026-02-30" 0) (pg.none)) (== (pg.date "\\N" 0) (pg.none)))))
+(test pg-fixed (and (and (== (pg.fixed "-12.5" 0 2) -1250) (== (pg.fixed "3" 0 2) 300)) (and (== (pg.fixed "0.129" 0 2) 12) (== (pg.fixed "x" 0 2) (pg.none)))))
+(test pg-unescape (and (and (bytes.eq (pg.unescape "a\\\\nb") "a\\nb") (bytes.eq (pg.unescape "a\\nb\\\\") "a\nb\\")) (bytes.eq (pg.unescape "\\r\\v\\b\\f") "\r\x0b\x08\x0c")))
+(test pg-bytea (bytes.eq (pg.bytea "\\\\x00ff41" 0) "\x00\xffA"))
