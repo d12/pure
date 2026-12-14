@@ -129,4 +129,6 @@ static void print_val(FILE *f, i64 v, int ty) {
 #include "watch.c"
 #include "blob.c"
 #include "cli.c"
+static void usage(void);
+#include "wasm.c"
 #include "drivers.c"

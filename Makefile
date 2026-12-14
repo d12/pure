@@ -23,7 +23,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all test prove check arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all test prove check wasm-check arm64 macos blake3-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE)
 
@@ -34,6 +34,11 @@ $(PURE): $(SRCS) build/aws-lc/host/libcrypto.a
 # Run every example's tests natively.
 test: $(PURE)
 	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) test $(LOADS) $$f; done
+
+# Every example's tests natively and in WebAssembly (src/wasm.c) under node: results must agree word for word.
+# Tests that reach a primitive with no Wasm version (database, crypto, blobs) trap there and are counted apart.
+wasm-check: $(PURE)
+	@set -e; for f in $(EXAMPLES); do echo "== $$f"; $(PURE) wasm-check $(LOADS) $$f 2>/dev/null; done
 
 # Run proofs (own solver; z3 on PATH is only a fallback for queries it leaves unknown). Claims named bounded-* may be proved only up to the
 # unrolling bound (loops over lengths need induction). Claims named wrong-* are expected to be

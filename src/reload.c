@@ -87,6 +87,9 @@ static void rl_keep(int sym, const char *s0, size_t sn, int fi) {
 }
 /* the new index of each changed file, installed with the reload */
 static LdFile *rl_nix; static u64 rl_parsed; static int *rl_dln, *rl_tail; static void (*rl_after)(int nc); static const char *rl_who = "pure serve";
+static int *rl_mv, rl_nmv, rl_cmv; /* kept forms that moved within the changed span: symbol, new line (set on commit) */
+static void rl_mvl(int sym, int line) { if (rl_nmv + 2 > rl_cmv) { rl_cmv = rl_cmv ? 2 * rl_cmv : 256; rl_mv = realloc(rl_mv, rl_cmv * sizeof(int)); } rl_mv[rl_nmv++] = sym; rl_mv[rl_nmv++] = line; }
+static u64 rl_fh(const char *p, size_t n) { u64 h = 0xcbf29ce484222325ULL; for (size_t i = 0; i < n; i++) h = (h ^ (u8)p[i]) * 0x100000001b3ULL; return fmix(h); }
 static void rl_ix(int fi, u64 off, size_t n, int sym) { ldf_add(&rl_nix[fi], (u32)off, (u32)n, sym); }
 static int *rl_rm; static Def **rl_rmd; static int rl_nrm;
 static void rl_detach(int s) { Def *d = defs[s]; for (int i = 0; i < d->ncallees; i++) del_rdep(d->callees[i], s);
@@ -95,7 +98,7 @@ static void rl_attach(int s, Def *d) { defs[s] = d; all_syms[nall++] = s; for (i
 static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     if (!rl_own) { rl_own = xcalloc(MAXSYM, sizeof *rl_own); rl_chg = xcalloc(MAXSYM, 1); rl_nix = xcalloc(ld_n, sizeof *rl_nix); rl_dln = xcalloc(ld_n, sizeof(int)); rl_tail = xcalloc(ld_n, sizeof(int)); rl_marks = xmalloc(MAXSYM * sizeof(int)); rl_rm = xmalloc(MAXSYM * sizeof(int)); rl_rmd = xmalloc(MAXSYM * sizeof(Def *)); }
     static u8 *isch; if (!isch) isch = xcalloc(ld_n, 1); for (int i = 0; i < ld_n; i++) { isch[i] = !heq(rl_dfh[i], ld_fh[i]); rl_nix[i].nf = 0; rl_dln[i] = 0; }
-    rl_nmarks = rl_nd = rl_ntb = rl_npf = rl_nrm = 0; rl_parsed = 0; for (int k = 0; k < ld_nforms; k++) ld_forms[k].seen = 0;
+    rl_nmarks = rl_nd = rl_ntb = rl_npf = rl_nrm = 0; rl_parsed = 0; rl_nmv = 0; for (int k = 0; k < ld_nforms; k++) ld_forms[k].seen = 0;
     const char *srp = rp, *srend = rend; jmp_buf dj; volatile int ok = 0, nc = 0, attached = 1;
     int why = setjmp(rl_jb); /* 2: RL_FAIL */
     if (!why) why = setjmp(dj) ? 1 : 0; /* 1: die() while parsing */
@@ -114,12 +117,22 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
         for (int k = 0; k < i0; k++) { rl_keep(L->f[k].sym, s + L->f[k].off, L->f[k].n, fi); rl_ix(fi, L->f[k].off, L->f[k].n, L->f[k].sym); }
         size_t st0 = i0 ? L->f[i0 - 1].off + L->f[i0 - 1].n : 0; rp = s + st0; rend = s + m; int j = j0;
         rl_base = rl_ptr = s; rl_end = s + m; rl_line = 1; rl_path = ld_paths[fi]; /* diagnostics name the file and line */
+        /* the definitions between the first and the last changed byte, by text: a save with edits far apart (a rename and
+         * its uses) leaves most of them as they were, and those need no parse */
+        static int *mid; static u32 mcap; u32 nm = 0; if (j0 - i0 > 8) { nm = 16; while (nm < 2 * (u32)(j0 - i0)) nm *= 2;
+            if (nm > mcap) { mcap = nm; mid = realloc(mid, mcap * sizeof(int)); } for (u32 q = 0; q < nm; q++) mid[q] = -1;
+            for (int k = i0; k < j0; k++) if (L->f[k].sym >= 0 && L->f[k].n >= 24 && L->t[L->f[k].off] == '(' && L->t[L->f[k].off + L->f[k].n - 1] == ')') { u32 q = rl_fh(L->t + L->f[k].off, 24) & (nm - 1); while (mid[q] >= 0) q = (q + 1) & (nm - 1); mid[q] = k; } }
         for (;;) { skipws(); if (rp >= rend) break; i64 pos = rp - s;
             while (j < L->nf && (i64)L->f[j].off + dl < pos) j++;
             if (j < L->nf && (i64)L->f[j].off + dl == pos) break; /* the rest of the file is as loaded */
+            if (nm && *rp == '(' && rend - rp >= 24) { u64 h = rl_fh(rp, 24); for (u32 q = h & (nm - 1); mid[q] >= 0; q = (q + 1) & (nm - 1)) { LdIx *o = &L->f[mid[q]];
+                    /* a balanced form ends at its own closing paren, so text equal to a loaded form is that form: kept unread */
+                    if (o->n <= (size_t)(rend - rp) && !memcmp(L->t + o->off, rp, o->n)) { rl_keep(o->sym, rp, o->n, fi); rl_mvl(o->sym, src_line(rp)); rl_ix(fi, rp - s, o->n, o->sym); rp += o->n; goto next; } } }
             const char *s0 = rp; SX *x = readx(); size_t sn = rp - s0; nn++;
             const char *xh = x->k == 2 && x->n >= 1 && x->kid[0]->k == 1 ? sym_name[x->kid[0]->sym] : "";
-            if (!strcmp(xh, "generic")) { rl_ix(fi, s0 - s, sn, -1); continue; } /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
+            if (!strcmp(xh, "generic")) { int same = 0; for (int k = i0; k < j0 && !same; k++) same = L->f[k].sym == -1 && L->f[k].n == sn && !memcmp(L->t + L->f[k].off, s0, sn);
+                if (!same) RL_FAIL("%s:%d: a (generic ...) template is new or changed: its instances are made once, at load, so restart", ld_paths[fi], src_line(s0));
+                rl_ix(fi, s0 - s, sn, -1); continue; } /* templates are kept from the start (docs/generics.md: a changed template needs a restart) */
             if (!wide_def(x) && strcmp(xh, "table") && strcmp(xh, "codec") && strcmp(xh, "migration") && strcmp(xh, "cached")) { Def *d = parse_def(x); rl_add(d, fi, isch); rl_ix(fi, s0 - s, sn, d->sym); continue; }
             int m2 = -1; for (int k = 0; k < ld_nforms && m2 < 0; k++) if (!ld_forms[k].seen && isch[ld_forms[k].fi] && ld_forms[k].n == sn && !memcmp(ld_forms[k].s, s0, sn)) m2 = k;
             if (m2 >= 0) { rl_keep(-2 - m2, s0, sn, fi); rl_ix(fi, s0 - s, sn, -2 - m2); continue; } /* unchanged: its definitions stay as they are, wherever it moved */
@@ -140,7 +153,8 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
             rp = r2; rend = e2;
             int *ss = xmalloc((rl_nd - a + 1) * sizeof(int)); for (int i = a; i < rl_nd; i++) ss[i - a] = rl_ds[i]->sym;
             rl_pf[rl_npf] = mt; rl_pfs[rl_npf] = s0; rl_pfn[rl_npf] = sn; rl_pffi[rl_npf] = fi; rl_pfsym[rl_npf] = ss; rl_pfns[rl_npf] = rl_nd - a; rl_npf++;
-            rl_ix(fi, s0 - s, sn, -2 - mt); }
+            rl_ix(fi, s0 - s, sn, -2 - mt);
+            next:; }
         { size_t oe = j < L->nf ? L->f[j].off : n, ne = j < L->nf ? (size_t)(L->f[j].off + dl) : m; int lo = 0, ln = 0; /* lines the kept tail moved by */
             for (size_t k = st0; k < oe; k++) lo += L->t[k] == '\n'; for (size_t k = st0; k < ne; k++) ln += s[k] == '\n'; rl_dln[fi] = ln - lo; rl_tail[fi] = j; }
         for (int k = j; k < L->nf; k++) { rl_keep(L->f[k].sym, s + L->f[k].off + dl, L->f[k].n, fi); rl_ix(fi, L->f[k].off + dl, L->f[k].n, L->f[k].sym); }
@@ -157,6 +171,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
         rl_chg[d->sym] = 1; rl_ds[nc++] = d; }
     /* what was removed: nothing left may call it, and the host must not need it */
     for (int i = 0; i < nall; i++) { int s = all_syms[i], f = def_file[s]; if (!f || !isch[f - 1] || rl_own[s]) continue;
+        { const char *nm = sym_name[s]; size_t n = strlen(nm); if (n && nm[n - 1] == '>' && strchr(nm, '<')) continue; } /* a generic's instance: made by the forms that name it, kept */
         if (rl_bnd[s]) RL_FAIL("%s was removed, but the host uses it", sym_name[s]); rl_rm[rl_nrm++] = s; }
     for (int i = 0; i < rl_nrm; i++) { int s = rl_rm[i]; for (int k = 0; k < nrdeps[s]; k++) { int u = rdeps[s][k]; if (!rl_chg[u] && !(def_file[u] && isch[def_file[u] - 1] && !rl_own[u])) RL_FAIL("%s was removed, but %s still uses it", sym_name[s], sym_name[u]); } }
     /* install: removed definitions leave the store first, so a changed user that still calls one is refused by the check */
@@ -178,6 +193,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     for (int i = 0; i < rl_npf; i++) { LdForm *f = &ld_forms[rl_pf[i]]; f->fi = rl_pffi[i]; f->s = rl_pfs[i]; f->n = rl_pfn[i]; if (rl_pfsym[i]) { free(f->syms); f->syms = rl_pfsym[i]; f->nsyms = rl_pfns[i]; } }
     for (int i = 0; i < ld_n; i++) if (isch[i] && rl_dln[i]) for (int k = rl_tail[i]; k < ld_file[i].nf; k++) { int y = ld_file[i].f[k].sym; /* kept forms below an edit: their lines moved */
         if (y >= 0) { if (defs[y]) defs[y]->line += rl_dln[i]; } else if (y <= -2) { LdForm *f = &ld_forms[-2 - y]; for (int q = 0; q < f->nsyms; q++) if (defs[f->syms[q]] && !rl_chg[f->syms[q]]) defs[f->syms[q]]->line += rl_dln[i]; } }
+    for (int i = 0; i < rl_nmv; i += 2) if (defs[rl_mv[i]]) defs[rl_mv[i]]->line = rl_mv[i + 1];
     for (int i = 0; i < ld_n; i++) if (isch[i]) { LdFile *L = &ld_file[i], *N = &rl_nix[i]; LdIx *f = L->f; int c = L->cap;
         L->t = rl_dtxt[i]; L->n = rl_dlen[i]; L->f = N->f; L->nf = N->nf; L->cap = N->cap; N->f = f; N->cap = c; N->nf = 0; } /* the texts stay: definitions point into them */
     for (int i = 0; i < rl_nrm; i++) def_file[rl_rm[i]] = 0;

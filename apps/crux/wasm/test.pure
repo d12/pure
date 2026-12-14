@@ -1,0 +1,18 @@
+; Tests of the Pure screens served beside Crux (apps/crux/wasm/serve.pure) on the fictional demo world (apps/crux/demo.pure).
+; Load after apps/crux's files, lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure.
+(def cwt.cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "/dev/images/"))
+(def cwt.get ((d db) (path bytes) (query bytes) uid) http.response
+  (. http.tx res (cw.handle d (new http.request "GET" path query
+    (if (> uid 0) (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n")) "")
+    "" 1765000000000 "0123456789abcdef0123456789abcdef" "") (cwt.cfg))))
+(def cwt.has ((r http.response) (s bytes)) (bytes.contains (http.body r) s))
+(test cw-climbs-page-renders-the-list (let r (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 7)
+  (and (== (http.status r) 200) (and (cwt.has r "<h1>Climbs</h1><p>Granite Hall</p>")
+    (and (cwt.has r "aria-label=\"Roof\"") (and (cwt.has r "data-wasm=\"/w/climbs.wasm\"") (cwt.has r "<link rel=\"stylesheet\" href=\"/w/crux.css\">")))))))
+(test cw-climbs-page-is-the-first-step (let r (cwt.get (world) "/w/gyms/granite-hall/climbs" "sent=Unsent" 7)
+  (let f (cl.lean (cl.boot (cw.climbs-flags (world) (new http.request "GET" "/w/gyms/granite-hall/climbs" "sent=Unsent" "" "" 0 "" "") (cwt.cfg) "granite-hall")))
+    (cwt.has r (ui.view-of (. cl.out out (cl.main (new cl.in (zero cl.model) (ui.init f)))))))))
+(test cw-climbs-page-hides-drafts-of-others (and (not (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 7) "aria-label=\"Secret\""))
+  (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 8) "aria-label=\"Secret\"")))
+(test cw-climbs-page-404 (== (http.status (cwt.get (world) "/w/gyms/nope/climbs" "" 0)) 404))
+(test cw-other-paths-are-crux (cwt.has (cwt.get (world) "/up" "" 0) "OK"))

@@ -1,5 +1,5 @@
 /* Command-line drivers. */
-static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
+static void usage(void) { die("usage: pure run FILES FN [ARGS...] | pure test FILES [--reads] | pure prove FILES | pure disasm FILES FN | pure build FILES FN -o OUT [--target linux|macos] | pure wasm FILES -o OUT.wasm [--step ENTRY] [FN...] | pure wasm-check FILES | pure session FILES EDITS [--no-check] [--no-prove | --prove-always] [--serial-proofs] | pure watch FILES [--no-prove] | pure version FILES | pure migrate FILES --db DIR [--check] [--key NAME=FILE]... | pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] | pure serve FILES ENTRY [--reload [--reload-ms N] [--reload-wait-ms N]] [--port N] [--cache-mb N] [--frame FN] [--trap FN] [--push FN] [--health-port N] [--workers N] [--key NAME=FILE]... [--files NAME=DIR]... [--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT | NAME=public]... [--allow-net CIDR]... [--sign NAME=aws4:REGION:SERVICE | NAME=bearer:ENVVAR | NAME=header:HEADER:ENVVAR | NAME=oauth2:TOKEN_URL | NAME=gcp-sa:FILE[:SCOPE]]... [--ca FILE] [--max-steps N] [--violations FILE] [--db DIR] [--config FILE]... [--tick FN [--tick-ms N] [--jobs N] [--tick-workers N]] [--blobs DIR] [--blob-ttl SECONDS] [--max-spool BYTES] | pure backup (export|verify|restore|list) ...\nFILES: one or more .pure files, loaded into one store (each name defined once across them)\n(code cache: $PURE_CACHE, default .pure-cache; PURE_CACHE=off disables)"); }
 static int is_pure(const char *s) { size_t n = strlen(s); return n > 5 && !strcmp(s + n - 5, ".pure"); }
 int main(int argc, char **argv) {
     { int r = bundle_main(argc, argv); if (r >= 0) return r; } /* a program built by pure build (src/cli.c) */
@@ -19,6 +19,8 @@ int main(int argc, char **argv) {
         char hx[33]; hex_h(files_version(fh, nf), hx); printf("%s\n", hx); return 0; }
     double t0 = now(); load_files(files, nf); double tload = now() - t0;
     if (!strcmp(argv[1], "watch")) { int proofs = 1; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-prove")) proofs = 0; else usage(); } return watch_main(proofs); } /* src/watch.c */
+    if (!strcmp(argv[1], "wasm")) return wasm_main(argc, argv); /* src/wasm.c */
+    if (!strcmp(argv[1], "wasm-check")) return wasm_check();
     if (!strcmp(argv[1], "run")) {
         if (argc < 4) usage();
         double tc; int bytes = compile_all(0, &tc); pack_flush();
@@ -48,6 +50,7 @@ int main(int argc, char **argv) {
             printf("%-28s %s %s (%.1f ms)\n", sym_name[d->sym], r == 1 ? "proved" : r == 2 ? "bounded (proved for blocks of length <= 8; longer ones need induction)" : r == 0 ? "REFUTED" : r == -1 ? "outside fragment" : r == -3 ? "MISMATCH (solver model not refuted by the machine code: encoding bug)" : "unknown", (r == 0 || getenv("PURE_SHOW_MODEL")) ? cex : "", (now() - t1) * 1e3);
             bad += r != 1; }
         if (pcx_hits) fprintf(stderr, "%llu verdicts reused from the proof cache\n", (unsigned long long)pcx_hits);
+        if (sv_uc_hits) fprintf(stderr, "%llu solver queries answered from the query cache\n", (unsigned long long)sv_uc_hits);
         return bad != 0;
     } else if (!strcmp(argv[1], "migrate")) { /* src/migrate.c, docs/tables.md */
         const char *dbdir = NULL; int check = 0;

@@ -1,0 +1,198 @@
+; Crux on Pure: climb lists (ClimbList, ClimbListClimb, Api::ClimbListsController), likes (the "My likes" list) and the
+; badges gym-owned lists give their climbs.  Every climber has "My projects" and "My likes" from sign-up.
+
+(def projects-name () bytes "My projects")
+(def likes-name () bytes "My likes")
+(def lists-ok ((s climb_lists.saved) (d db)) db (case climb_lists.saved s (ok (d2) d2) (taken (i) d)))
+(def lcs-ok ((s climb_list_climbs.saved) (d db)) db (case climb_list_climbs.saved s (ok (d2) d2) (taken (i) d)))
+(def new-list ((d db) uid (name bytes) (icon bytes) now) climb_lists
+  (with climb_lists (climb_lists.blank) (id (climb_lists.next-id d)) (user_id uid) (name name) (icon icon) (created_at now) (updated_at now)))
+(def default-lists ((d db) uid now) db ; User#create_default_lists
+  (let d1 (lists-ok (climb_lists.save d (new-list d uid (projects-name) "💪" now)) d)
+    (lists-ok (climb_lists.save d1 (new-list d1 uid (likes-name) "❤️" now)) d1)))
+(def default-list ((l climb_lists)) (or (bytes.eq (. climb_lists name l) (projects-name)) (bytes.eq (. climb_lists name l) (likes-name))))
+(def users-list ((d db) uid (name bytes)) climb_lists ; climb_lists.find_by(name:), id 0 if none
+  (if (> (climb_lists.by-user_id-name.count d uid name) 0) (climb_lists.by-user_id-name.nth d uid name 0) (zero climb_lists)))
+
+; ---- the JSON (ClimbListBlueprint :internal)
+(def list-shape ((d db) (l climb_lists)) S.SerializedClimbList
+  (with S.SerializedClimbList (S.SerializedClimbList.default) (id (. climb_lists id l)) (climb_count (climb_list_climbs.by-climb_list_id.count d (. climb_lists id l)))
+    (created_at (iso (. climb_lists created_at l))) (gives_climbs_badges (. climb_lists gives_climbs_badges l))
+    (gym_id (if (> (. climb_lists gym_id l) 0) (. climb_lists gym_id l) (json.none))) (icon (. climb_lists icon l)) (name (. climb_lists name l))
+    (owned_by_gym (. climb_lists owned_by_gym l)) (pinned (!= (. climb_lists pinned_at l) (pg.none))) (pinned_at (iso (. climb_lists pinned_at l)))
+    (public (. climb_lists is_public l)) (user_id (. climb_lists user_id l)) (user_name (. users name (users.get d (. climb_lists user_id l))))))
+(def list-json ((d db) (l climb_lists)) json (S.SerializedClimbList.json (list-shape d l)))
+(def lists-json ((d db) (ids (arr int))) json (json.list (arr (len ids) i (list-json d (climb_lists.get d (get ids i 0))))))
+
+; ---- validation: name 1..100 characters, unique among the user's private lists or the gym's public ones; the icon one emoji
+(def chars ((s bytes)) (for i 0 (len s) n 0 (if (== (band (bget s i 0) 192) 128) n (+ n 1)))) ; UTF-8 code points
+(def cp-len ((s bytes) i) (let b (bget s i 0) (if (< b 128) 1 (if (< b 224) 2 (if (< b 240) 3 4)))))
+(def cp-at ((s bytes) i) (let b (bget s i 0) (let n (cp-len s i)
+  (if (== n 1) b (for k 1 n v (band b (shr 255 (+ n 1))) (bor (shl v 6) (band (bget s (+ i k) 0) 63)))))))
+(def joins ((c int)) (or (== c 65039) (or (== c 8419) (or (and (>= c 127995) (<= c 127999)) (and (>= c 917536) (<= c 917631)))))) ; VS16, keycap, skin tones, tags
+(def first-emoji ((s bytes)) bytes ; Unicode::Emoji::REGEX's first match, roughly: a pictograph and what joins it
+  (if (or (== (len s) 0) (< (cp-at s 0) 8192)) "📝"
+    (let e (while i (cp-len s 0) (len s) at (cp-len s 0) (== at i)
+             (let c (cp-at s i) (if (joins c) (+ i (cp-len s i)) (if (and (== c 8205) (< (+ i 3) (len s))) (+ (+ i 3) (cp-len s (+ i 3))) i))))
+      (bytes.slice s 0 e))))
+(def name-taken ((d db) (l climb_lists))
+  (let ids (if (. climb_lists is_public l)
+             (arr (climb_lists.by-gym_id.count d (. climb_lists gym_id l)) i (. climb_lists id (climb_lists.by-gym_id.nth d (. climb_lists gym_id l) i)))
+             (arr (climb_lists.by-user_id-name.count d (. climb_lists user_id l) (. climb_lists name l)) i (. climb_lists id (climb_lists.by-user_id-name.nth d (. climb_lists user_id l) (. climb_lists name l) i))))
+    (for i 0 (len ids) f 0 (or f (let o (climb_lists.get d (get ids i 0))
+      (and (!= (. climb_lists id o) (. climb_lists id l)) (and (== (. climb_lists is_public o) (. climb_lists is_public l)) (bytes.eq (. climb_lists name o) (. climb_lists name l)))))))))
+(def bad-list ((d db) status (msgs (arr bytes)) (code bytes)) http.tx
+  (tx d (http.json status (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs msgs)) (json.f "code" (json.str code))))))))
+(def save-list ((d db) (l0 climb_lists) (q http.request)) http.tx ; validates, then answers the list
+  (let l (with climb_lists l0 (icon (first-emoji (. climb_lists icon l0)))) (let n (chars (. climb_lists name l))
+    (if (== (len (bytes.trim (. climb_lists name l))) 0)
+      (bad-list d 400 (if (== n 0) (arr 2 i (if (== i 0) "Name can't be blank" "Name is too short (minimum is 1 character)")) (arr 1 i "Name can't be blank")) "name.blank")
+    (if (> n 100) (bad-list d 400 (arr 1 i "Name is too long (maximum is 100 characters)") "name.too_long")
+    (if (name-taken d l)
+      (if (. climb_lists is_public l) (bad-list d 400 (arr 1 i "This gym already has a public list with that name") "base.public_name_taken")
+        (bad-list d 400 (arr 1 i "You already have a private list with that name") "base.private_name_taken"))
+      (let d1 (lists-ok (climb_lists.save d (with climb_lists l (updated_at (. http.request now q)))) d)
+        (ok-json d1 (list-json d1 (climb_lists.get d1 (. climb_lists id l)))))))))))
+(def body-bool ((q http.request) (name bytes)) ; a JSON true (or "true")
+  (let b (. http.request body q) (let at (json.field b 0 name) (or (== (json.bool-at b at 0) 1) (bytes.eq (json.str-at b at) "true")))))
+
+; ---- the climbs in a list (likes_count follows "My likes")
+(def has-climb ((d db) lid cid) (climb_list_climbs.has-by-climb_list_id-climb_id d lid cid))
+(def like-count ((d db) (l climb_lists) cid by) db
+  (if (not (bytes.eq (. climb_lists name l) (likes-name))) d
+    (case climbs.saved (climbs.save d (with climbs (climbs.get d cid) (likes_count (+ (nz (. climbs likes_count (climbs.get d cid))) by)))) (ok (z) z) (taken (i) d))))
+(def add-climb ((d db) (l climb_lists) cid now) db
+  (if (has-climb d (. climb_lists id l) cid) d
+    (like-count (lcs-ok (climb_list_climbs.save d (new climb_list_climbs (climb_list_climbs.next-id d) (. climb_lists id l) cid now now)) d) l cid 1)))
+(def remove-climb ((d db) (l climb_lists) cid) db
+  (if (not (has-climb d (. climb_lists id l) cid)) d
+    (like-count (climb_list_climbs.del d (. climb_list_climbs id (climb_list_climbs.by-climb_list_id-climb_id d (. climb_lists id l) cid))) l cid -1)))
+(def empty-list ((d db) lid) db (let n (climb_list_climbs.by-climb_list_id.count d lid) (let ids (arr n i (. climb_list_climbs id (climb_list_climbs.by-climb_list_id.nth d lid i)))
+  (for i 0 n e d (climb_list_climbs.del e (get ids i 0))))))
+
+; ---- which lists
+(def sees-list ((l climb_lists) uid) (or (== (. climb_lists user_id l) uid) (. climb_lists is_public l))) ; ClimbList#visible_to?
+(def user-lists ((d db) uid gid) (arr int) ; the user's lists at the gym or at none, by id
+  (let n (climb_lists.by-user_id.count d uid) (let all (arr n i (climb_lists.by-user_id.nth d uid i))
+    (let k (search.compact (arr n i i) (arr n i (let g (. climb_lists gym_id (get all i (zero climb_lists))) (if (or (== g gid) (<= g 0)) 1 0))))
+      (sort.ints (arr (len k) i (. climb_lists id (get all (get k i 0) (zero climb_lists)))))))))
+(def gym-lists ((d db) gid (owned int)) (arr int) ; the gym's lists (owned: only gym-owned ones), by id
+  (let n (climb_lists.by-gym_id.count d gid) (let all (arr n i (climb_lists.by-gym_id.nth d gid i))
+    (let k (search.compact (arr n i i) (arr n i (if (or (not owned) (. climb_lists owned_by_gym (get all i (zero climb_lists)))) 1 0)))
+      (sort.ints (arr (len k) i (. climb_lists id (get all (get k i 0) (zero climb_lists)))))))))
+(def append-new ((a (arr int)) (b (arr int))) (arr int) ; a, then b's ids a lacks
+  (let k (search.compact (arr (len b) i i) (arr (len b) i (if (in-ints a (get b i 0)) 0 1)))
+    (arr (+ (len a) (len k)) i (if (< i (len a)) (get a i 0) (get b (get k (- i (len a)) 0) 0)))))
+(def with-climb ((d db) (ids (arr int)) cid) (arr int) (search.compact ids (arr (len ids) i (if (has-climb d (get ids i 0) cid) 1 0))))
+
+; ---- the API
+(def on-gym ((x cx)) ; the gym in the path (/api/gyms/:gym_slug/...), 0 if none
+  (find-gym (. cx db x) (route.seg (. cx q x) 3)))
+(def api-list ((x cx)) http.tx ; GET /api/climb_lists/:id
+  (let d (. cx db x) (let l (climb_lists.get d (route.id (. cx q x) 3))
+    (if (and (climb_lists.has d (. climb_lists id l)) (sees-list l (. cx uid x))) (ok-json d (list-json d l))
+      (fail d 404 (bytes.concat "Could not find list " (route.seg (. cx q x) 3)))))))
+(def api-lists-to-add-to ((x cx)) http.tx ; GET /api/gyms/:gym_slug/climb_lists_to_add_to
+  (let d (. cx db x) (let gid (on-gym x) (let uid (. cx uid x)
+    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+      (ok-json d (lists-json d (if (is-admin d uid gid) (append-new (user-lists d uid gid) (gym-lists d gid 1)) (user-lists d uid gid)))))))))
+(def api-gym-lists ((x cx)) http.tx ; GET /api/gyms/:gym_slug/list_of_lists_for_gym: the gym's, and the viewer's own lists at no gym
+  (let d (. cx db x) (let gid (on-gym x) (let uid (. cx uid x)
+    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+      (let mine (user-lists d uid -1)
+        (ok-json d (lists-json d (sort.unique-ints (append-new (gym-lists d gid 0) mine))))))))))
+(def api-climb-lists ((x cx)) http.tx ; GET /api/climbs/:id/lists: the viewer's lists holding the climb, and gym-owned ones for staff
+  (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let gid (. climbs gym_id c)
+    (if (== (. climbs id c) 0) (no-climb x)
+      (let mine (with-climb d (user-lists d uid gid) (. climbs id c))
+        (ok-json d (lists-json d (if (is-admin d uid gid) (append-new mine (with-climb d (gym-lists d gid 1) (. climbs id c))) mine))))))))))
+(def badge-list ((d db) (c climbs)) climb_lists ; the gym's public badge list holding the climb, id 0 if none
+  (let n (climb_list_climbs.by-climb_id.count d (. climbs id c))
+    (let k (search.compact (arr n i i) (arr n i (let l (climb_lists.get d (. climb_list_climbs climb_list_id (climb_list_climbs.by-climb_id.nth d (. climbs id c) i)))
+             (if (and (. climb_lists gives_climbs_badges l) (and (. climb_lists is_public l) (== (. climb_lists gym_id l) (. climbs gym_id c)))) 1 0))))
+      (if (== (len k) 0) (zero climb_lists) (climb_lists.get d (. climb_list_climbs climb_list_id (climb_list_climbs.by-climb_id.nth d (. climbs id c) (get k 0 0))))))))
+(def api-badge-list ((x cx)) http.tx ; GET /api/climbs/:id/get_badge_list_that_climb_is_in
+  (let d (. cx db x) (let c (seen-climb x)
+    (if (== (. climbs id c) 0) (no-climb x)
+      (let l (badge-list d c) (ok-json d (if (== (. climb_lists id l) 0) (json.empty-obj) (list-json d l))))))))
+(def api-badged-climbs ((x cx)) http.tx ; GET /api/gyms/:gym_slug/badged_climbs: newest list first, each list's climbs as added
+  (let d (. cx db x) (let gid (on-gym x)
+    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+      (let all (gym-lists d gid 1) (let ls (search.compact all (arr (len all) i (if (. climb_lists gives_climbs_badges (climb_lists.get d (get all i 0))) 1 0)))
+        (let o (sort.order-ints-desc (arr (len ls) i (. climb_lists created_at (climb_lists.get d (get ls i 0)))))
+          (let sizes (arr (len ls) i (min 2000 (climb_list_climbs.by-climb_list_id.count d (get ls (get o i 0) 0))))
+            (let pre (bytes.scan-sum sizes) (let tot (get pre (- (len ls) 1) 0) (let st (bytes.lg (+ (len ls) 1))
+              (ok-json d (json.list (arr tot k (let j (bytes.locate pre st k) (let lid (get ls (get o j 0) 0)
+                (let lc (climb_list_climbs.by-climb_list_id.nth d lid (- k (if (== j 0) 0 (get pre (- j 1) 0))))
+                  (S.SerializedBadgedClimb.json (new S.SerializedBadgedClimb (. climb_lists icon (climb_lists.get d lid)) (. climb_list_climbs climb_id lc))))))))))))))))))))
+(def api-create-private ((x cx)) http.tx ; POST /api/climb_lists/create_private {name, icon}
+  (let d (. cx db x) (let q (. cx q x) (save-list d (new-list d (. cx uid x) (body-str q "name") (body-str q "icon") (. http.request now q)) q))))
+(def api-create-public ((x cx)) http.tx ; POST /api/gyms/:gym_slug/climb_lists/create_public {name, icon, list_is_owned_by_gym, list_gives_climbs_badges}
+  (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let uid (. cx uid x)
+    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+      (if (bytes.eq (. gyms gym_type (gyms.get d gid)) "partnered_free") (fail d 400 "Public lists are not supported for free tier gyms")
+        (let staff (is-admin d uid gid) (let owned (and staff (body-bool q "list_is_owned_by_gym"))
+          (save-list d (with climb_lists (new-list d uid (body-str q "name") (body-str q "icon") (. http.request now q)) (gym_id gid) (is_public 1)
+            (owned_by_gym owned) (gives_climbs_badges (and staff (body-bool q "list_gives_climbs_badges"))) (pinned_at (if owned (. http.request now q) (pg.none)))) q))))))))))
+(def find-list ((x cx)) climb_lists (let l (climb_lists.get (. cx db x) (route.id (. cx q x) 3)) (if (climb_lists.has (. cx db x) (. climb_lists id l)) l (zero climb_lists))))
+(def list-404 ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find list " (route.seg (. cx q x) 3))))
+(def staff-of ((d db) (l climb_lists) uid) (and (> (. climb_lists gym_id l) 0) (and (gym_admins.has-by-gym_id-user_id d (. climb_lists gym_id l) uid) (. climb_lists is_public l))))
+(def may-edit ((d db) (l climb_lists) uid) (or (== (. climb_lists user_id l) uid) (or (staff-of d l uid) (. users admin (user-row d uid)))))
+(def api-list-destroy ((x cx)) http.tx ; POST /api/climb_lists/:id/destroy
+  (let d (. cx db x) (let l (find-list x) (let uid (. cx uid x)
+    (if (== (. climb_lists id l) 0) (list-404 x)
+    (if (default-list l) (fail d 400 "Cannot delete default list")
+    (if (not (may-edit d l uid)) (fail d 403 "You do not have permission to delete this list")
+      (ok-json (climb_lists.del (empty-list d (. climb_lists id l)) (. climb_lists id l)) (json.obj (json.f "success" (json.bool 1)))))))))))
+(def api-list-update ((x cx)) http.tx ; POST /api/climb_lists/:id/update {name, icon, list_is_owned_by_gym, list_gives_climbs_badges}
+  (let d (. cx db x) (let q (. cx q x) (let l (find-list x) (let uid (. cx uid x)
+    (if (== (. climb_lists id l) 0) (list-404 x)
+    (if (default-list l) (fail d 400 "Cannot update default list")
+    (if (not (may-edit d l uid)) (fail d 403 "You do not have permission to update this list")
+      (let staff (and (or (staff-of d l uid) (. users admin (user-row d uid))) (. climb_lists is_public l))
+        (save-list d (with climb_lists l (name (body-str q "name")) (icon (body-str q "icon"))
+          (owned_by_gym (if staff (body-bool q "list_is_owned_by_gym") (. climb_lists owned_by_gym l)))
+          (gives_climbs_badges (if staff (body-bool q "list_gives_climbs_badges") (. climb_lists gives_climbs_badges l)))) q))))))))))
+(def api-list-pin ((x cx) on) http.tx ; POST /api/climb_lists/:id/pin|unpin
+  (let d (. cx db x) (let l (find-list x) (let uid (. cx uid x)
+    (if (== (. climb_lists id l) 0) (list-404 x)
+    (if (default-list l) (fail d 400 "Cannot update default list")
+    (if (if (. climb_lists is_public l) (not (is-admin d uid (. climb_lists gym_id l))) (!= (. climb_lists user_id l) uid)) (fail d 403 "You do not have permission to pin this list")
+      (ok-json (lists-ok (climb_lists.save d (with climb_lists l (pinned_at (if on (. http.request now (. cx q x)) (pg.none))) (updated_at (. http.request now (. cx q x))))) d) (json.empty-obj)))))))))
+(def api-list-climb ((x cx) add) http.tx ; POST /api/climb_lists/:list_id/add_climb|remove_climb/:climb_id
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (climbs.get d (route.id q 5)) (let l (find-list x)
+    (if (or (not (climbs.has d (. climbs id c))) (and add (not (visible c uid)))) (fail d 404 (bytes.concat "Could not find climb " (route.seg q 5)))
+    (if (== (. climb_lists id l) 0) (list-404 x)
+    (if (not (or (== (. climb_lists user_id l) uid) (is-admin d uid (. climb_lists gym_id l))))
+      (fail d 403 (if add "You do not have permission to add to this list" "You do not have permission to remove from this list"))
+    (if (not add) (let d1 (remove-climb d l (. climbs id c)) (ok-json d1 (list-json d1 l)))
+    (if (bytes.eq (. climbs climb_type c) "competition") (fail d 400 "Competition climbs can't be added to lists")
+    (if (and (> (. climbs team_id c) 0) (or (. climb_lists is_public l) (or (. climb_lists owned_by_gym l) (!= (. climb_lists user_id l) uid)))) (fail d 400 "Team climbs can only be added to your own private lists")
+    (if (has-climb d (. climb_lists id l) (. climbs id c)) (fail d 400 "Climb is already in list")
+      (let d1 (add-climb d l (. climbs id c) (. http.request now q)) (ok-json d1 (list-json d1 l))))))))))))))))
+(def api-like ((x cx)) http.tx ; POST /api/like_climb/:id {liked}
+  (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x) (let on (body-bool q "liked")
+    (if (not (and (climbs.has d (. climbs id c)) (visible c uid))) (no-climb x)
+      (if (and on (bytes.eq (. climbs climb_type c) "competition")) (fail d 400 "Competition climbs can't be liked until their competition finishes")
+        (let l0 (users-list d uid (likes-name)) (let d0 (if (== (. climb_lists id l0) 0) (default-lists d uid (. http.request now q)) d) (let l (users-list d0 uid (likes-name))
+          (let d1 (if on (add-climb d0 l (. climbs id c) (. http.request now q)) (remove-climb d0 l (. climbs id c)))
+            (ok-json d1 (json.obj (json.f+ (json.f "likeList" (list-json d1 l)) (json.f "liked" (json.bool on)))))))))))))))))
+
+(def list-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (route.get q "/api/climb_lists/:id") (api-list x)
+    (if (route.get q "/api/gyms/:gym_slug/climb_lists_to_add_to") (api-lists-to-add-to x)
+    (if (route.get q "/api/gyms/:gym_slug/list_of_lists_for_gym") (api-gym-lists x)
+    (if (route.post q "/api/climb_lists/create_private") (api-create-private x)
+    (if (route.post q "/api/gyms/:gym_slug/climb_lists/create_public") (api-create-public x)
+    (if (route.post q "/api/climb_lists/:id/destroy") (api-list-destroy x)
+    (if (route.post q "/api/climb_lists/:id/update") (api-list-update x)
+    (if (route.post q "/api/climb_lists/:id/pin") (api-list-pin x 1)
+    (if (route.post q "/api/climb_lists/:id/unpin") (api-list-pin x 0)
+    (if (route.post q "/api/climb_lists/:list_id/add_climb/:climb_id") (api-list-climb x 1)
+    (if (route.post q "/api/climb_lists/:list_id/remove_climb/:climb_id") (api-list-climb x 0)
+    (if (route.get q "/api/climbs/:id/lists") (api-climb-lists x)
+    (if (route.get q "/api/climbs/:id/get_badge_list_that_climb_is_in") (api-badge-list x)
+    (if (route.get q "/api/gyms/:gym_slug/badged_climbs") (api-badged-climbs x)
+    (if (route.post q "/api/like_climb/:id") (api-like x)
+      (leader-calls x))))))))))))))))))

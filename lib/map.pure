@@ -1,0 +1,95 @@
+; load: lib/bytes.pure lib/sort.pure
+; Pure standard library: typed maps, generic in the value type.  Load with lib/bytes.pure and lib/sort.pure:
+;   pure test lib/bytes.pure lib/sort.pure lib/map.pure my.pure
+;   (map.get<int> (map.of<int> names ages) "ann" -1)
+; map<V> has bytes keys, imap<V> int keys; both keep their keys sorted (bytewise, numerically) in one array and the
+; values beside them, so get and has are binary searches, keys/vals walk in key order, and building from whole arrays
+; (of, put-all) is one sort.  put and del copy the arrays (O(n)): build big maps with of or put-all, not key by key.
+; For a map edited one key at a time inside a long loop, or one that lives in the database, use a db value (bytes to bytes,
+; O(log n) persistent updates; docs/db.md).  Duplicate keys in of and put-all: the last value wins, as in a dict literal.
+
+(generic (V) (rec map (keys (arr bytes)) (vals (arr V))))
+(generic (V) (rec imap (keys (arr int)) (vals (arr V))))
+(def map.last-of-runs-bytes ((k (arr bytes)) (p (arr int))) (arr int) ; for keys k in order p: 1 at the last entry of each run of equal keys
+  (arr (len p) j (or (== j (- (len p) 1)) (not (bytes.eq (get k (get p j 0) "") (get k (get p (+ j 1) 0) ""))))))
+(def map.last-of-runs-ints ((k (arr int)) (p (arr int))) (arr int)
+  (arr (len p) j (or (== j (- (len p) 1)) (!= (get k (get p j 0) 0) (get k (get p (+ j 1) 0) 0)))))
+(def map.where ((keep (arr int))) (arr int) ; the indices with keep != 0, in order
+  (let n (len keep) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0))))
+    (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) i) o)))))
+
+; bytes keys
+(generic (V) (def map.empty () map<V> (new map<V> (arr 0 i "") (arr 0 i (zero V)))))
+(generic (V) (def map.of ((keys (arr bytes)) (vals (arr V))) map<V> ; pairs keys[i] -> vals[i] (extra keys or values are dropped)
+  (let n (min (len keys) (len vals)) (let k (arr n i (get keys i "")) (let p (sort.order-bytes k) (let ix (map.where (map.last-of-runs-bytes k p))
+    (new map<V> (arr (len ix) j (get k (get p (get ix j 0) 0) "")) (arr (len ix) j (get vals (get p (get ix j 0) 0) (zero V))))))))))
+(generic (V) (def map.size ((m map<V>)) (len (. map<V> keys m))))
+(generic (V) (def map.find ((m map<V>) (k bytes)) ; the index of k, or -1
+  (let ks (. map<V> keys m) (let i (sort.lower-bytes ks k) (if (and (< i (len ks)) (bytes.eq (get ks i "") k)) i -1)))))
+(generic (V) (def map.has ((m map<V>) (k bytes)) (>= (map.find<V> m k) 0)))
+(generic (V) (def map.get ((m map<V>) (k bytes) (d V)) V (get (. map<V> vals m) (map.find<V> m k) d)))
+(generic (V) (def map.put ((m map<V>) (k bytes) (v V)) map<V>
+  (let ks (. map<V> keys m) (let vs (. map<V> vals m) (let i (sort.lower-bytes ks k)
+    (if (and (< i (len ks)) (bytes.eq (get ks i "") k)) (new map<V> ks (set vs i v))
+      (new map<V> (arr (+ (len ks) 1) j (if (< j i) (get ks j "") (if (== j i) k (get ks (- j 1) ""))))
+                  (arr (+ (len ks) 1) j (if (< j i) (get vs j (zero V)) (if (== j i) v (get vs (- j 1) (zero V))))))))))))
+(generic (V) (def map.del ((m map<V>) (k bytes)) map<V>
+  (let i (map.find<V> m k) (if (< i 0) m (let ks (. map<V> keys m) (let vs (. map<V> vals m)
+    (new map<V> (arr (- (len ks) 1) j (get ks (+ j (>= j i)) "")) (arr (- (len ks) 1) j (get vs (+ j (>= j i)) (zero V))))))))))
+(generic (V) (def map.put-all ((m map<V>) (keys (arr bytes)) (vals (arr V))) map<V> ; the new pairs win over m's
+  (let n (min (len keys) (len vals)) (let a (len (. map<V> keys m))
+    (map.of<V> (arr (+ a n) i (if (< i a) (get (. map<V> keys m) i "") (get keys (- i a) "")))
+               (arr (+ a n) i (if (< i a) (get (. map<V> vals m) i (zero V)) (get vals (- i a) (zero V)))))))))
+(generic (V) (def map.range ((m map<V>) (lo bytes) (hi bytes)) map<V> ; the entries with lo <= key < hi
+  (let ks (. map<V> keys m) (let a (sort.lower-bytes ks lo) (let b (max a (sort.lower-bytes ks hi))
+    (new map<V> (arr (- b a) j (get ks (+ a j) "")) (arr (- b a) j (get (. map<V> vals m) (+ a j) (zero V)))))))))
+
+; int keys
+(generic (V) (def imap.empty () imap<V> (new imap<V> (arr 0 i 0) (arr 0 i (zero V)))))
+(generic (V) (def imap.of ((keys (arr int)) (vals (arr V))) imap<V>
+  (let n (min (len keys) (len vals)) (let k (arr n i (get keys i 0)) (let p (sort.order-ints k) (let ix (map.where (map.last-of-runs-ints k p))
+    (new imap<V> (arr (len ix) j (get k (get p (get ix j 0) 0) 0)) (arr (len ix) j (get vals (get p (get ix j 0) 0) (zero V))))))))))
+(generic (V) (def imap.size ((m imap<V>)) (len (. imap<V> keys m))))
+(generic (V) (def imap.find ((m imap<V>) k) (let ks (. imap<V> keys m) (let i (sort.lower-int ks k) (if (and (< i (len ks)) (== (get ks i 0) k)) i -1)))))
+(generic (V) (def imap.has ((m imap<V>) k) (>= (imap.find<V> m k) 0)))
+(generic (V) (def imap.get ((m imap<V>) k (d V)) V (get (. imap<V> vals m) (imap.find<V> m k) d)))
+(generic (V) (def imap.put ((m imap<V>) k (v V)) imap<V>
+  (let ks (. imap<V> keys m) (let vs (. imap<V> vals m) (let i (sort.lower-int ks k)
+    (if (and (< i (len ks)) (== (get ks i 0) k)) (new imap<V> ks (set vs i v))
+      (new imap<V> (arr (+ (len ks) 1) j (if (< j i) (get ks j 0) (if (== j i) k (get ks (- j 1) 0))))
+                   (arr (+ (len ks) 1) j (if (< j i) (get vs j (zero V)) (if (== j i) v (get vs (- j 1) (zero V))))))))))))
+(generic (V) (def imap.del ((m imap<V>) k) imap<V>
+  (let i (imap.find<V> m k) (if (< i 0) m (let ks (. imap<V> keys m) (let vs (. imap<V> vals m)
+    (new imap<V> (arr (- (len ks) 1) j (get ks (+ j (>= j i)) 0)) (arr (- (len ks) 1) j (get vs (+ j (>= j i)) (zero V))))))))))
+(generic (V) (def imap.put-all ((m imap<V>) (keys (arr int)) (vals (arr V))) imap<V>
+  (let n (min (len keys) (len vals)) (let a (len (. imap<V> keys m))
+    (imap.of<V> (arr (+ a n) i (if (< i a) (get (. imap<V> keys m) i 0) (get keys (- i a) 0)))
+                (arr (+ a n) i (if (< i a) (get (. imap<V> vals m) i (zero V)) (get vals (- i a) (zero V)))))))))
+(generic (V) (def imap.range ((m imap<V>) lo hi) imap<V>
+  (let ks (. imap<V> keys m) (let a (sort.lower-int ks lo) (let b (max a (sort.lower-int ks hi))
+    (new imap<V> (arr (- b a) j (get ks (+ a j) 0)) (arr (- b a) j (get (. imap<V> vals m) (+ a j) (zero V)))))))))
+; Grouping: each distinct key with the positions where it occurs.
+(def map.group ((keys (arr bytes))) map<[int]> ; key -> the indices i (ascending) with keys[i] = key
+  (let p (sort.order-bytes keys) (let st (sort.runs-bytes (arr (len p) j (get keys (get p j 0) "")))
+    (new map<[int]> (arr (len st) r (get keys (get p (get st r 0) 0) ""))
+      (arr (len st) r (let a (get st r 0) (let b (get st (+ r 1) (len p)) (arr (- b a) j (get p (+ a j) 0)))))))))
+
+(def map.names () (arr bytes) (arr 4 i (if (== i 0) "cy" (if (== i 1) "ann" (if (== i 2) "bo" "ann")))))
+(test map-of (let m (map.of<int> (map.names) (arr 4 i (* 10 i)))
+  (and (and (== (map.size<int> m) 3) (== (map.get<int> m "ann" -1) 30)) (and (== (map.get<int> m "cy" -1) 0) (and (== (map.get<int> m "dee" -1) -1) (bytes-same (get (. map<int> keys m) 0 "") "ann"))))))
+(test map-put-del (let m (map.put<bytes> (map.put<bytes> (map.empty<bytes>) "b" "B") "a" "A")
+  (and (and (bytes-same (map.get<bytes> m "a" "") "A") (bytes-same (map.get<bytes> (map.put<bytes> m "a" "Z") "a" "") "Z"))
+    (and (and (== (map.size<bytes> (map.put<bytes> m "a" "Z")) 2) (not (map.has<bytes> (map.del<bytes> m "a") "a"))) (and (== (map.size<bytes> (map.del<bytes> m "x")) 2) (map.has<bytes> (map.del<bytes> m "a") "b"))))))
+(test map-put-all (let m (map.put-all<int> (map.of<int> (map.names) (arr 4 i i)) (arr 2 i (if (== i 0) "bo" "eve")) (arr 2 i (+ i 100)))
+  (and (== (map.size<int> m) 4) (and (== (map.get<int> m "bo" 0) 100) (and (== (map.get<int> m "eve" 0) 101) (== (map.get<int> m "ann" 0) 3))))))
+(test map-range (let m (map.of<int> (map.names) (arr 4 i i)) (and (== (map.size<int> (map.range<int> m "ann" "c")) 2) (== (map.size<int> (map.range<int> m "z" "a")) 0))))
+(test imap-ops (let m (imap.of<bytes> (arr 5 i (% (* i 7) 5)) (arr 5 i (bytes.format-int i)))
+  (and (and (and (== (imap.size<bytes> m) 5) (bytes-same (imap.get<bytes> m 2 "") "1")) (and (sort.ints-ok (. imap<bytes> keys m)) (bytes-same (imap.get<bytes> m 9 "-") "-")))
+    (and (and (bytes-same (imap.get<bytes> (imap.put<bytes> m -3 "neg") -3 "") "neg") (== (imap.size<bytes> (imap.del<bytes> m 0)) 4))
+      (and (== (imap.size<bytes> (imap.range<bytes> m 1 3)) 2) (bytes-same (imap.get<bytes> (imap.put-all<bytes> m (arr 1 i 2) (arr 1 i "two")) 2 "") "two"))))))
+(test map-nested (let m (map.of<[int]> (map.names) (arr 4 i (arr i j j))) (== (len (map.get<[int]> m "ann" (arr 0 i 0))) 3)))
+(test map-group (let g (map.group (map.names)) (and (== (map.size<[int]> g) 3) (let a (map.get<[int]> g "ann" (arr 0 i 0)) (and (== (len a) 2) (and (== (get a 0 -1) 1) (== (get a 1 -1) 3)))))))
+(test map-big (let ks (sort.lcg 20000 3) (let m (imap.of<int> ks (arr 20000 i i)) (and (== (imap.size<int> m) 1000) (== 0 (for i 0 20000 bad 0 (bor bad (not (imap.has<int> m (get ks i 0))))))))))
+
+(prove map-last-of-runs-len ((k (arr int)) (p (arr int))) (== (len (map.last-of-runs-ints k p)) (len p)))
+(prove imap-put-has (k v) (imap.has<int> (imap.put<int> (imap.empty<int>) k v) k))
