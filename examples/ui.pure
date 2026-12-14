@@ -1,12 +1,14 @@
-; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/assets.pure
 ; A browser front end as Pure (docs/frontend-wasm.md): the Elm architecture, (model, event) -> (model', effects),
 ; and view : model -> html.  Nothing here knows about a browser: framework/ui.js turns DOM events into messages that
 ; todo.decode reads, performs the effect (a fetch) and morphs the page to todo.view.  Because update and view are
 ; ordinary definitions, "press Add -> the item appears and one POST goes out" is a test, test selection by trace
 ; covers it, and claims about every event sequence are proofs.  In the browser it is `todo.main`, compiled with
-;   pure wasm lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure examples/ui.pure \
-;     -o todo.wasm --step todo.main
-; and run by tests/ui-browser.mjs in Chromium.
+;   pure wasm lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure \
+;     framework/assets.pure examples/ui.pure -o todo.wasm --step todo.main
+; and served, rendered first on the server by the same view, by `todo.serve` (the end of this file):
+;   pure serve FILES todo.serve --frame http.framer --trap http.trap --files ui=DIR   (DIR: todo.wasm, ui.js, wasm-host.js)
+; tests/ui-browser.cjs runs that in Chromium.
 (rec todo.model (items (arr bytes)) (draft bytes) (saving int) (note bytes))
 (sum todo.event (ignore) (typed (text bytes)) (add) (remove (i int)) (saved (ok int)))
 (sum todo.fx (none) (post (url bytes) (body bytes)))
@@ -56,8 +58,14 @@
 (rec todo.out (state todo.model) (out bytes))
 (def todo.wire ((f todo.fx)) (arr ui.fx)
   (case todo.fx f (none () (ui.none)) (post (u b) (ui.one (ui.post-json "saved" u (json.bytes (json.obj (json.f "title" (json.str b)))))))))
+; the first message carries the flags the server rendered with: here the saved items, a JSON array of strings.
+; init is Elm's init, apart from update, so the claims below (about update) need no JSON parser
+(def todo.boot ((flags bytes)) todo.model
+  (with todo.model (todo.init) (items (arr (min (json.length flags 0) 1000) k (json.str-at flags (json.at flags 0 k))))))
+(def todo.go ((m todo.model) (msg bytes)) todo.step
+  (let e (ui.event msg) (if (ui.is e "init") (todo.stay (todo.boot (. ui.ev value e))) (todo.update m (todo.decode e)))))
 (def todo.main ((x todo.in)) todo.out
-  (let st (todo.update (. todo.in state x) (todo.decode (ui.event (. todo.in in x))))
+  (let st (todo.go (. todo.in state x) (. todo.in in x))
     (new todo.out (. todo.step model st) (ui.out (todo.view (. todo.step model st)) (todo.wire (. todo.step fx st))))))
 
 ; ---- "press X -> Y": a list of events from the initial model
@@ -109,3 +117,27 @@
     (post (u b) (and (> (len b) 0) (bytes-same b (get (. todo.model items (. todo.step model st)) (len (. todo.model items m)) ""))))))))
 (prove wrong-todo-add-always-posts (k (x bytes) (d bytes) s (n bytes))
   (case todo.fx (. todo.step fx (todo.update (todo.m k x d s n) (make todo.event add))) (none () 0) (post (u b) 1)))
+
+; ---- the server: the page rendered by the same first step the browser runs, the module and shim as static files,
+; and a stand-in for the API (a real app saves to its db; "fail" answers 500, for the error path)
+(def todo.saved () bytes "[\"bread\"]") ; what a real server would read from its database
+(def todo.first ((flags bytes)) html (todo.view (. todo.step model (todo.go (todo.init) (ui.init flags)))))
+(def todo.page-at ((flags bytes) now) html (ui.doc "Todo" "/ui.js" (ui.mount "/todo.wasm" flags now (todo.first flags))))
+(def todo.handle ((q http.request)) http.response
+  (case assets.hit (assets.try q "ui")
+    (hit (r) r)
+    (miss ()
+      (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
+        (html.page 200 (todo.page-at (todo.saved) (. http.request now q)))
+        (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/todos"))
+          (http.json (if (bytes.eq (json.get-str (. http.request body q) "title") "fail") 500 201) "{}")
+          (http.respond 404 "not found\n"))))))
+(def todo.serve ((x http.in)) http.out (http.send (todo.handle (http.parse x))))
+
+;; server rendering resumes: the server's markup is exactly what the module's first step shows
+(test todo-server-view-is-the-first-step (let f (todo.saved)
+  (bytes.eq (html.bytes (todo.first f)) (ui.view-of (. todo.out out (todo.main (new todo.in (zero todo.model) (ui.init f))))))))
+(test todo-boot-reads-the-items (let m (todo.boot "[\"a\",\"b\\\"c\"]")
+  (and (== (len (. todo.model items m)) 2) (bytes.eq (get (. todo.model items m) 1 "") "b\"c"))))
+(test todo-page-is-served (let p (html.bytes (todo.page-at (todo.saved) 0))
+  (and (bytes.contains p "data-flags=\"[&quot;bread&quot;]\"") (bytes.contains p "<li>bread<button"))))

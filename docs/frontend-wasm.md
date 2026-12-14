@@ -18,7 +18,14 @@ Stage 2 has landed too, and the todo app runs in Chromium:
 - **In a browser:** `node tests/ui-browser.cjs` builds `todo.main` to Wasm and serves it with a stand-in for `POST /todos`. In Chromium 158 it types key by key, presses Add and Enter, waits on the reply, makes a save fail and removes an item. All 10 checks pass: focus and value survive every keystroke's patch, exactly one POST is sent, the button is disabled while saving, and markup typed into the field stays text. One event (step plus patch) costs **0.11 to 0.13 ms** (200 events, sandbox).
 - **Size:** `todo.main`'s module with the JSON effects is 14,578 bytes, 5.8 KB gzipped. The shim and the host are 3.0 KB gzipped together as written, 1832 bytes minified and gzipped (esbuild).
 
-Stages 3 to 5 (server rendering, browser hot reload, Crux screens) follow this document's plan.
+Stage 3, server rendering, has landed:
+
+- **How.** The server runs the app's own first step natively. That is the message the shim will send first (`ui.init flags`, with `"init"` and the flags), at the same `now`, starting from the zero state. The server serves the resulting view inside `ui.mount` (`<div id="pure-root" data-wasm data-flags data-now>`) in a page from `ui.doc`, whose one `<script type="module" src="/ui.js">` is the whole boot. The shim then runs that same step in Wasm and gets the same markup, because it is the same code with the same inputs and the back ends agree (`pure wasm-check`). Its patch changes nothing. No model is serialized into the page: the flags are the server data the app starts from (the todo app's saved items, as JSON), and init (`todo.boot`) stays apart from `update`, so the claims about `update` need no JSON parser.
+- **What a user sees.** The page works before the module loads: with JavaScript off it shows the items and the form. When the module arrives, no node is added, removed or changed, so focus, the caret and scroll positions survive. Text typed into a field before the module ran is kept and replayed as that field's input event, so the model has it.
+- **Checked.** `todo-server-view-is-the-first-step` asserts that the server's markup is byte for byte the view in the module's first `out`. `node tests/ui-browser.cjs` now runs the app under `pure serve` itself (`todo.serve`: the page, the module, `ui.js` and `wasm-host.js` through `framework/assets.pure`, and `POST /todos`), with no Node stand-in server. It has 15 checks, all passing in Chromium 158. Three are new for this stage. The page without JavaScript shows the saved items. A MutationObserver sees no change to the page while the module resumes, apart from the replayed field's `value`, and the server's first `<li>` is the same node afterwards. Text typed while the module download is held back is kept, and Add sends it.
+- **Cost.** The server-rendered page serves at 49,700 req/s on one worker (p50 135 us, p99 319 us; `bench/http_load.c`, 8 connections, sandbox). The module grew to 18,281 bytes, 6.9 KB gzipped, because it now reads JSON flags.
+
+Stages 4 and 5 (browser hot reload, Crux screens) follow this document's plan.
 
 ## The short answer
 
@@ -193,7 +200,7 @@ The Pure design crosses the boundary once per event in each direction, with one 
 
 This is where the design is strongest. The same `view` definition runs natively on the server and as Wasm in the browser. They are the same definition with the same Merkle hash, so a hydration mismatch (server and client rendering different markup) is ruled out by construction. That holds as long as the back ends agree, and keeping them in agreement is already an invariant: the SMT encoding must match the generated machine code, and the Wasm back end joins that rule.
 
-There is nothing to hydrate in React's sense. The server embeds the model, encoded with the existing codecs, and the markup in the page. The shim attaches its delegated listeners and the module reads the model, with no re-render. The module can even load on first interaction or when the browser is idle, because until then links and forms work as server round trips. This is "resumability" (Qwik's term), and Pure gets it because the model is plain data and the view is a function of it.
+There is nothing to hydrate in React's sense. As built (Status, stage 3), the server embeds the flags the app starts from and the markup of its first step, and the module re-runs that one step. The shim attaches its delegated listeners and the module reads the model, with no re-render. The module can even load on first interaction or when the browser is idle, because until then links and forms work as server round trips. This is "resumability" (Qwik's term), and Pure gets it because the model is plain data and the view is a function of it.
 
 ## What it would take
 

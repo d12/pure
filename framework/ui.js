@@ -4,7 +4,7 @@
 // in every node that stays), and performs the effects, whose results come back as messages.
 import { load } from "./wasm-host.js";
 
-export async function start(root, url, flags = "") {
+export async function start(root, url, flags = "", now) {
   const app = await load(url);
   let busy = false; const queue = [];
   function send(kind, arg, value) {
@@ -12,7 +12,7 @@ export async function start(root, url, flags = "") {
     if (busy) return; busy = true; // effects that finish while a step runs wait their turn
     while (queue.length) {
       let out;
-      try { out = app.step(queue.shift()); } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
+      try { out = app.step(queue.shift(), now ?? Date.now()); now = undefined; } catch (e) { console.error("pure: the step trapped; the state is unchanged", e); continue; }
       const c = out.indexOf(":"), n = +out.slice(0, c);
       // n counts bytes; decode the markup by bytes so multi-byte text cannot shift the split
       const b = new TextEncoder().encode(out.slice(c + 1)), view = new TextDecoder().decode(b.subarray(0, n)), fx = new TextDecoder().decode(b.subarray(n));
@@ -56,9 +56,25 @@ export async function start(root, url, flags = "") {
   root.addEventListener("change", e => { const t = e.target; if (t.type === "checkbox" || t.type === "radio" || t.tagName === "SELECT") field(e); });
   root.addEventListener("compositionend", e => field({ type: "compositionend", target: e.target }));
   addEventListener("popstate", () => send("url", 0, location.pathname + location.search));
+  // A server-rendered page was usable before the module ran: keep what was typed meanwhile.  The first step shows
+  // the server's view again (its patch changes nothing), then each changed field is replayed as its input event.
+  const typed = [...root.querySelectorAll("input,textarea,select")].filter(t => t.dataset.ev &&
+    (t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
+    .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.value]);
   send("init", "", flags);
+  for (const [t, v] of typed) if (root.contains(t)) {
+    if (typeof v === "boolean") t.checked = v; else t.value = v;
+    field({ type: "change", target: t });
+  }
   return { send };
 }
+
+// A page from ui.mount (framework/ui.pure) starts itself: <script type="module" src="ui.js"> is the whole boot.
+const mount = typeof document !== "undefined" && document.getElementById("pure-root");
+export const ready = mount && mount.dataset.wasm
+  ? start(mount, mount.dataset.wasm, mount.dataset.flags || "", mount.dataset.now ? +mount.dataset.now : undefined)
+      .then(app => (window.pure = app), e => console.error("pure: the module did not start; the page stays as served", e))
+  : null;
 
 // ---- patching: walk old and new children in step, keyed by data-key where given
 const composing = new WeakSet();
