@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Replays traces recorded from a Rails app (tools/railsrecord.rb) through a Pure port and says where they differ.
+
+  python3 tools/replay.py --sql apps/crux/schema.sh --app apps/crux/replay.pure TRACE.json|DIR... [--json] [--keep DIR]
+      [--ignore-json PATH]... [--ignore-col TABLE.COLUMN]...
+
+For each trace:
+  1. the rows before the request are loaded into a new database with `pure load` and the port's row functions;
+  2. the request runs through the port (`pure query`, its adapter's replay.run: framework/replay.pure), at the trace's
+     clock, as the trace's user, and the port answers its response and every table after it (dump.all);
+  3. the rows Rails left are loaded too and dumped the same way, so both sides pass through the same readers;
+  4. compared: the status, Location, the body (as JSON when both are JSON: key order is not compared), and every row of
+     every table, by column.  Separately, the rows Rails left are compared with their own dump: a difference there is
+     the row mapping losing something (fidelity), not behaviour.
+Exit status 0 when every trace matches.  docs/porting-equivalence.md has the method.
+"""
+import argparse, glob, json, os, re, secrets, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PURE = os.path.join(ROOT, "build", "pure")
+
+
+def columns(sql):
+    """table -> column names, from the \\copy lines tools/railsschema.py writes"""
+    out = {}
+    for m in re.finditer(r'^\\copy \(SELECT (.*?) FROM "([^"]+)" ORDER BY', open(sql).read(), re.M):
+        out[m.group(2)] = re.findall(r'"([^"]+)"', m.group(1))
+    return out
+
+
+def files_of(app):
+    first = open(app).readline()
+    libs = first[len("; load:"):].split() if first.startswith("; load:") else []
+    return [os.path.join(ROOT, f) for f in libs] + [app]
+
+
+def load(files, db, tables, keys, tmp, tag):
+    rows = []
+    for t, text in tables.items():
+        if not text:
+            continue
+        p = os.path.join(tmp, f"{tag}.{t}.copy")
+        open(p, "w", encoding="utf-8").write(text)
+        rows += ["--rows", f"load.{t}={p}"]
+    if not rows:  # pure load needs one file: an empty one stamps the tables
+        p = os.path.join(tmp, f"{tag}.empty")
+        open(p, "w").close()
+        rows = ["--rows", f"load.{next(iter(tables))}={p}"]
+    r = subprocess.run([PURE, "load", *files, "--db", db, *keys, *rows], capture_output=True, text=True)
+    if r.returncode != 0:
+        return (r.stdout + r.stderr).strip()
+    return None
+
+
+def query(files, db, keys, form):
+    r = subprocess.run([PURE, "query", *files, "--db", db, *keys, form], capture_output=True, text=True)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out.startswith('"'):
+        raise RuntimeError((r.stdout + r.stderr).strip()[-2000:])
+    return bytes.fromhex(out.strip('"')).decode("utf-8", "replace")
+
+
+def tables_of(text):
+    out, cur = {}, None
+    for line in text.split("\n"):
+        if line.startswith("== "):
+            cur = line[3:]
+            out[cur] = []
+        elif line and cur:
+            out[cur].append(line)
+    return out
+
+
+def pstr(s):
+    return '"' + "".join(c if c.isalnum() or c in " -_./:%=&+,;@" else "".join(f"\\x{b:02x}" for b in c.encode()) for c in s) + '"'
+
+
+def jdiff(a, b, path, ignore, out):
+    if path in ignore:
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            p = f"{path}.{k}"
+            if k not in a:
+                out.append(f"{p}: only Pure has it ({json.dumps(b[k])[:80]})") if p not in ignore else None
+            elif k not in b:
+                out.append(f"{p}: Pure leaves it out (Rails: {json.dumps(a[k])[:80]})") if p not in ignore else None
+            else:
+                jdiff(a[k], b[k], p, ignore, out)
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            out.append(f"{path}: {len(a)} items in Rails, {len(b)} in Pure")
+        for i, (x, y) in enumerate(zip(a, b)):
+            jdiff(x, y, f"{path}[{i}]", ignore, out)
+    elif a != b or type(a) is not type(b):
+        out.append(f"{path}: Rails {json.dumps(a)[:80]}, Pure {json.dumps(b)[:80]}")
+
+
+def rowdiff(cols, want, got, ignore, label):
+    out = []
+    for t in sorted(set(want) | set(got)):
+        cs = cols.get(t, [])
+        key = (lambda l: l.split("\t", 1)[0]) if cs and cs[0] == "id" else (lambda l: l)
+        w = {key(l): l for l in want.get(t, [])}
+        g = {key(l): l for l in got.get(t, [])}
+        for k in sorted(set(w) | set(g), key=lambda x: (len(x), x)):
+            if k not in g:
+                out.append(f"{t} {k}: {label[0]} has the row, {label[1]} not")
+            elif k not in w:
+                out.append(f"{t} {k}: {label[1]} has the row, {label[0]} not")
+            elif w[k] != g[k]:
+                a, b = w[k].split("\t"), g[k].split("\t")
+                for i, (x, y) in enumerate(zip(a, b)):
+                    c = cs[i] if i < len(cs) else str(i)
+                    if x != y and f"{t}.{c}" not in ignore:
+                        out.append(f"{t} {k}.{c}: {label[0]} {x[:60]!r}, {label[1]} {y[:60]!r}")
+    return out
+
+
+def run(trace, a, cols, files, keys):
+    text = open(trace, encoding="utf-8").read()
+    for al in a.alias:
+        old, _, new = al.partition("=")
+        text = text.replace(old, new)
+    tr = json.loads(text)
+    tmp = tempfile.mkdtemp(prefix="replay-", dir=a.keep)
+    res = {"dir": tmp, "trace": trace, "spec": tr.get("spec"), "request": f"{tr['request']['method']} {tr['request']['path']}"}
+    err = load(files, os.path.join(tmp, "pre"), tr["pre"], keys, tmp, "pre") or load(files, os.path.join(tmp, "post"), tr["post"], keys, tmp, "post")
+    if err:
+        res["error"] = "load: " + err[-600:]
+        return res
+    q = tr["request"]
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie")
+    form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
+            f"{pstr(q['body'])} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
+    try:
+        out = query(files, os.path.join(tmp, "pre"), keys, form)
+        rails_post = tables_of(query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))"))
+    except RuntimeError as e:
+        res["error"] = "query: " + str(e)
+        return res
+    status, hx, bx, rest = out.split("\n", 3)
+    headers = bytes.fromhex(hx).decode("utf-8", "replace")
+    body = bytes.fromhex(bx).decode("utf-8", "replace")
+    diffs = []
+    rs = tr["response"]
+    if int(status) != rs["status"]:
+        diffs.append(f"status: Rails {rs['status']}, Pure {status}")
+    ploc = next((l.split(":", 1)[1].strip() for l in headers.split("\r\n") if l.lower().startswith("location:")), None)
+    rloc = rs["headers"].get("location")
+    if rloc and ploc != rloc and not (ploc and rloc.endswith(ploc)):
+        diffs.append(f"location: Rails {rloc}, Pure {ploc}")
+    try:
+        jdiff(json.loads(rs["body"]), json.loads(body), "$", set(a.ignore_json), diffs)
+    except ValueError:
+        if rs["body"].strip() != body.strip():
+            diffs.append(f"body: Rails {rs['body'][:80]!r}, Pure {body[:80]!r}")
+    diffs += rowdiff(cols, rails_post, tables_of(rest), set(a.ignore_col), ("Rails", "Pure"))
+    raw = {t: [l for l in v.split("\n") if l] for t, v in tr["post"].items()}
+    res["fidelity"] = rowdiff(cols, raw, rails_post, set(), ("Postgres", "load+dump"))
+    res["diffs"] = diffs
+    # why it differs, for the summary: the port does not answer the route; the request is encoded as the SPA never sends
+    # it (a spec's form params); or the port answers it differently
+    ct = q["headers"].get("content-type", "")
+    res["kind"] = ("same" if not diffs else "not ported" if int(status) == 404 and rs["status"] != 404 and body.strip() in ('{"errors":["Not found"]}', '')
+                   else "form params" if q["body"] and "urlencoded" in ct else "differs")
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("traces", nargs="+")
+    ap.add_argument("--sql", required=True, help="the export tools/railsschema.py wrote (OUT.sh): table columns")
+    ap.add_argument("--app", required=True, help="the port's adapter defining replay.run, with a ; load: line")
+    ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at")
+    ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
+    ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
+    ap.add_argument("--keep", help="keep each trace's databases under this directory")
+    ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
+    a = ap.parse_args()
+    cols = columns(a.sql)
+    files = files_of(a.app)
+    kd = tempfile.mkdtemp(prefix="replay-keys-")
+    keys = []
+    for name in ("fields", "lockbox", "session"):
+        p = os.path.join(kd, name)
+        open(p, "w").write(secrets.token_hex(32))
+        keys += ["--key", f"{name}={p}"]
+    traces = sorted(t for x in a.traces for t in (glob.glob(os.path.join(x, "*.json")) if os.path.isdir(x) else [x]))
+    results = []
+    for t in traces:
+        results.append(run(t, a, cols, files, keys))
+        if not a.keep:
+            shutil.rmtree(results[-1].pop("dir"), ignore_errors=True)
+    shutil.rmtree(kd, ignore_errors=True)
+    ok = [r for r in results if not r.get("error") and not r["diffs"]]
+    if a.json:
+        print(json.dumps({"traces": len(results), "match": len(ok), "results": results}, indent=1))
+    else:
+        for r in results:
+            mark = "error" if r.get("error") else r["kind"]
+            print(f"{os.path.basename(r['trace'])} {r['request']}: {mark}   ({r['spec']})")
+            for d in ([r["error"]] if r.get("error") else r["diffs"] if r["kind"] == "differs" else []):
+                print("   ", d)
+        lossy = sorted({f"{d.split(' ')[0]}.{d.split(':')[0].rsplit('.', 1)[-1]}" for r in results for d in r.get("fidelity", []) if "." in d.split(":")[0]})
+        if lossy:
+            print("row mapping folds (Postgres vs load+dump):", ", ".join(lossy))
+        kinds = {}
+        for r in results:
+            k = "error" if r.get("error") else r["kind"]
+            kinds[k] = kinds.get(k, 0) + 1
+        print(f"{len(ok)} of {len(results)} traces behave the same; " + ", ".join(f"{k} {v}" for k, v in sorted(kinds.items())))
+    sys.exit(0 if len(ok) == len(results) else 1)
+
+
+if __name__ == "__main__":
+    main()
