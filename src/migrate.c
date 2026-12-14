@@ -46,3 +46,46 @@ static int migrate_main(const char *dbdir, int check) {
     if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n");
     return r < 0;
 }
+/* ------------------------------------------------------------ pure load: rows exported from another database
+ * pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] (docs/import.md).  PATH ("-": standard
+ * input) holds one row per line, as Postgres writes COPY in text format; FN is ((d db) (line bytes)) pg.row
+ * (lib/pgcopy.pure), the program's own mapping from a line to rows of its typed tables, so every index, check,
+ * rollup and encrypted field is kept by the same generated save as at run time.  Lines go through FN in order and
+ * commit every N rows (default 20000: one transaction is bounded by the arena), each commit durable.  A bad row is
+ * reported and skipped and makes the exit status 1.  Before the first row empty tables are stamped (a pending
+ * migration refuses the load); after the last, T.valid runs over every table, as pure migrate --check does.  Keys
+ * are real (--key, as pure serve): encrypted fields are encrypted under them, Lockbox columns read with them. */
+static int load_main(int argc, char **argv) {
+    const char *dbdir = NULL, *rows[256]; int nrows = 0; long batch = 20000;
+    for (int i = 3; i < argc; i++) { if (i + 1 >= argc) die("usage: pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]");
+        if (!strcmp(argv[i], "--db")) dbdir = argv[++i]; else if (!strcmp(argv[i], "--rows") && nrows < 256) rows[nrows++] = argv[++i];
+        else if (!strcmp(argv[i], "--key")) mac_add_key(argv[++i]); else if (!strcmp(argv[i], "--batch")) { batch = atol(argv[++i]); if (batch < 1) batch = 1; }
+        else die("pure load: unknown option %s", argv[i]); }
+    if (!dbdir || !nrows) die("usage: pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]");
+    int rs = intern("pg.row", 6); if (!defs[rs] || defs[rs]->kind != D_REC) die("pure load: pg.row is not defined (load lib/pgcopy.pure)");
+    Def *fn[256]; for (int r = 0; r < nrows; r++) { const char *eq = strchr(rows[r], '='); if (!eq || eq == rows[r]) die("--rows FN=PATH");
+        Def *d = defs[intern(rows[r], eq - rows[r])]; if (!d || d->kind != D_FN || d->np != 2 || d->pty[0] != T_DB || d->pty[1] != T_BYTES || d->rty != rec_of(rs))
+            die("pure load: %.*s must be ((d db) (line bytes)) pg.row", (int)(eq - rows[r]), rows[r]); fn[r] = d; }
+    double tc; compile_all(0, &tc); mac_serving = 1; dbstore_open(dbdir, 0, 1, 0, 0);
+    if (tables_commit(0, 1, 1) < 0) return 1;
+    long long bad_all = 0; char *line = NULL; size_t cap = 0;
+    for (int r = 0; r < nrows; r++) { const char *path = strchr(rows[r], '=') + 1, *nm = sym_name[fn[r]->sym];
+        FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin; if (!f) die("pure load: cannot open %s", path);
+        Sha256 h; sha256_init(&h); long long n = 0, put = 0, skip = 0, bad = 0; double t0 = now(); int eof = 0;
+        i64 (*F)(i64, i64) = (i64 (*)(i64, i64))fn[r]->code[0];
+        while (!eof) { dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 cur = v.root;
+            for (long b = 0; b < batch; b++) { ssize_t len = getline(&line, &cap, f); if (len <= 0) { eof = 1; break; }
+                sha256_up(&h, line, len); if (line[len - 1] == '\n') len--; if (len == 2 && line[0] == '\\' && line[1] == '.') { eof = 1; break; } /* psql's end-of-data marker */
+                n++; i64 *w = (i64 *)F(cur, bytes_new((u8 *)line, len));
+                if (w[1] == 0) { cur = w[2]; put++; } else if (w[1] == 1) skip++;
+                else { bad++; if (bad <= 20) fprintf(stderr, "load: %s: line %lld refused: %.*s\n", nm, n, (int)*(i64 *)w[2], (char *)w[2] + 8); } }
+            if (cur != v.root) { u64 c = dbs_commit(v.root, cur); if (c) dbs_sync(c); }
+            dbs_unlock(); }
+        if (f != stdin) fclose(f); u8 d[32]; char hx[65]; sha256_fin(&h, d); for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", d[i]);
+        fprintf(stderr, "load: %s: %lld lines, %lld saved, %lld skipped, %lld refused in %.1f ms; input sha256 %s\n", nm, n, put, skip, bad, (now() - t0) * 1e3, hx);
+        bad_all += bad; }
+    free(line); verify_all = 1;
+    if (tables_commit(0, 1, 0) < 0) return 1;
+    fprintf(stderr, "load: every table is valid%s\n", bad_all ? "; some lines were refused" : "");
+    return bad_all != 0;
+}
