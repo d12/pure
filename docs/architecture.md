@@ -157,3 +157,7 @@ Then live updates: connection `state`, `topics`, `notify` and `--push` in the ho
 Then a front end and sign-in: `--files`, `file-ref` and `out-blob` in the host, `(sig-verify ...)` in the core, static files in `framework/assets.pure` (`docs/assets.md`), JWTs in `lib/jwt.pure` and Google/Apple sign-in in `framework/oidc.pure` (`docs/signin.md`).
 
 Next, all in `framework/`: routing helpers and chunked request bodies. These are the Rails-parity items in `docs/dogfood.md`. In the core: inbound TLS, as a host option that is protocol-neutral, since TLS wraps any byte stream.
+
+## In the browser
+
+A front end compiled to WebAssembly (`docs/frontend-wasm.md`) keeps the same line. The core's browser host (`pure wasm --step ENTRY`, `src/wasm.c`, `src/wasm-host.js`) runs a step entry over messages of bytes and keeps its typed `state`. It knows no DOM, no event names and no effects. `framework/ui.pure` and `framework/ui.js` are the framework: the event and effect formats, the view, and patching the page.

@@ -1,0 +1,76 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure
+; Front ends in the browser (docs/frontend-wasm.md).  An app is a step entry the browser host runs
+; (`pure wasm FILES -o app.wasm --step main`, src/wasm.c): `(def main ((x IN)) OUT)` with IN = (state M) (in bytes)
+; and OUT = (state M) (out bytes).  This file gives `in` and `out` their meaning; framework/ui.js is the JS side.
+;
+;   in   one event from the page: kind TAB arg TAB value (ui.event).  The shim sends
+;          "init"   once at start, value = the flags the page was served with (server data, the URL)
+;          KIND     what an element's data-ev names: click on buttons and links, submit on forms (value = the form's
+;                   fields, urlencoded), input on text fields and change on selects and checkboxes (value = the
+;                   field's value; checkboxes "1" or ""), with arg = its data-arg
+;          TAG      a fetch's reply (arg = the HTTP status, 0 if the network failed; value = the body), a timer
+;          "url"    the back and forward buttons (value = path and query)
+;   out  the new view and the effects (ui.out): the view's length in decimal, ":", the view's markup, then the
+;        effects as a JSON array [[name, args...], ...].  The markup goes as it is, not as a JSON string, which
+;        would escape every < and > again.
+;
+; Effects are values (ui.fx), as everywhere in Pure: the shim performs them and the results come back as events, so
+; a test runs an app on literal events and inspects every request it would make.  The view is framework/html.pure's
+; sealed html, so a front end cannot write markup from data unescaped, nor an on* attribute.
+(rec ui.ev (kind bytes) (arg bytes) (value bytes))
+(sum ui.fx
+  (fetch (tag bytes) (method bytes) (url bytes) (body bytes) (type bytes)) ; the reply comes back as event TAG
+  (go (url bytes))       ; history.pushState, then event "url"
+  (replace (url bytes))  ; history.replaceState, no event
+  (after (ms int) (tag bytes)) ; event TAG after ms milliseconds
+  (focus (selector bytes))
+  (title (text bytes))
+  (store (key bytes) (value bytes))) ; localStorage
+(def ui.event ((in bytes)) ui.ev
+  (let a (bytes.index-of-byte in 9) (let rest (if (< a 0) "" (bytes.slice in (+ a 1) (len in)))
+    (let b (bytes.index-of-byte rest 9)
+      (new ui.ev (if (< a 0) in (bytes.slice in 0 a)) (if (< b 0) rest (bytes.slice rest 0 b)) (if (< b 0) "" (bytes.slice rest (+ b 1) (len rest))))))))
+(def ui.is ((e ui.ev) (kind bytes)) (bytes.eq (. ui.ev kind e) kind))
+(def ui.arg ((e ui.ev)) (bytes.parse-int (. ui.ev arg e)))
+(def ui.ok ((e ui.ev)) (let s (ui.arg e) (and (>= s 200) (< s 300)))) ; a fetch reply with a 2xx status
+(def ui.msg ((kind bytes) (arg bytes) (value bytes)) bytes (bytes.join (arr 5 i (if (== i 0) kind (if (== i 1) "\t" (if (== i 2) arg (if (== i 3) "\t" value))))))) ; what the shim sends: for tests
+
+; ---- effects
+(def ui.fetch ((tag bytes) (url bytes)) ui.fx (make ui.fx fetch tag "GET" url "" ""))
+(def ui.post-json ((tag bytes) (url bytes) (body bytes)) ui.fx (make ui.fx fetch tag "POST" url body "application/json"))
+(def ui.send ((tag bytes) (method bytes) (url bytes) (body bytes)) ui.fx (make ui.fx fetch tag method url body "application/json"))
+(def ui.fx-json ((f ui.fx)) json
+  (case ui.fx f
+    (fetch (t m u b ty) (json.list (arr 6 i (json.str (if (== i 0) "fetch" (if (== i 1) t (if (== i 2) m (if (== i 3) u (if (== i 4) b ty)))))))))
+    (go (u) (json.strs (arr 2 i (if (== i 0) "go" u))))
+    (replace (u) (json.strs (arr 2 i (if (== i 0) "replace" u))))
+    (after (ms t) (json.list (arr 3 i (if (== i 0) (json.str "after") (if (== i 1) (json.int ms) (json.str t))))))
+    (focus (s) (json.strs (arr 2 i (if (== i 0) "focus" s))))
+    (title (s) (json.strs (arr 2 i (if (== i 0) "title" s))))
+    (store (k v) (json.strs (arr 3 i (if (== i 0) "store" (if (== i 1) k v)))))))
+; ---- out: the view and the effects
+(def ui.out ((h html) (fx (arr ui.fx))) bytes
+  (let m (html.bytes h)
+    (bytes.join (arr 4 i (if (== i 0) (bytes.format-int (len m)) (if (== i 1) ":" (if (== i 2) m
+      (json.bytes (json.list (arr (len fx) k (ui.fx-json (get fx k (make ui.fx title "")))))))))))))
+(def ui.view-of ((out bytes)) bytes ; the markup in an out message (for tests)
+  (let c (bytes.index-of-byte out 58) (bytes.slice out (+ c 1) (+ (+ c 1) (bytes.parse-int (bytes.slice out 0 c))))))
+(def ui.fx-of ((out bytes)) bytes ; the effects in an out message, as JSON (for tests)
+  (let c (bytes.index-of-byte out 58) (bytes.slice out (+ (+ c 1) (bytes.parse-int (bytes.slice out 0 c))) (len out))))
+(def ui.none () (arr ui.fx) (arr 0 i (make ui.fx title "")))
+(def ui.one ((f ui.fx)) (arr ui.fx) (arr 1 i f))
+; ---- attributes the shim reads
+(def ui.on ((kind bytes)) html.attrs (html.attr "data-ev" kind))
+(def ui.on-arg ((kind bytes) (arg bytes)) html.attrs (html.attrs+ (html.attr "data-ev" kind) (html.attr "data-arg" arg)))
+(def ui.key ((k bytes)) html.attrs (html.attr "data-key" k)) ; keeps a list item's node (and its focus) when the list changes
+; ---- the root a page mounts: the server renders the same view inside it (docs/frontend-wasm.md, server rendering)
+(def ui.root ((h html)) html (html.el "div" (html.attr "id" "pure-root") h))
+
+(test ui-event-splits (let e (ui.event "remove\t2\thello\tworld") (and (ui.is e "remove") (and (== (ui.arg e) 2) (bytes.eq (. ui.ev value e) "hello\tworld")))))
+(test ui-event-bare-kind (let e (ui.event "init") (and (ui.is e "init") (bytes.eq (. ui.ev value e) ""))))
+(test ui-msg-roundtrip (let e (ui.event (ui.msg "saved" "201" "{}")) (and (ui.ok e) (bytes.eq (. ui.ev value e) "{}"))))
+(test ui-out-view-then-fx (let o (ui.out (html.text "<b>") (ui.one (ui.post-json "saved" "/todos" "{\"a\":1}")))
+  (and (bytes.eq o "9:&lt;b&gt;[[\"fetch\",\"saved\",\"POST\",\"/todos\",\"{\\\"a\\\":1}\",\"application/json\"]]")
+    (and (bytes.eq (ui.view-of o) "&lt;b&gt;") (bytes.starts-with (ui.fx-of o) "[[\"fetch\"")))))
+(test ui-out-no-fx (bytes.eq (ui.out (html.empty) (ui.none)) "0:[]"))
+(prove bounded-ui-event-kind-has-no-tab ((in bytes)) (< (bytes.index-of-byte (. ui.ev kind (ui.event in)) 9) 0))
