@@ -152,6 +152,8 @@ static Endp fl_eps[64]; static int fl_neps;
 typedef struct Flow { Conn *c; int slot, steps, insync, tick; u64 bump; i64 ev, nx; FlowK *k; Out *o; } Flow; /* tick: a --tick run, no connection */
 static int tk_live; /* --tick runs in flight */
 static Flow *fl_live[FL_SLOTS]; static int fl_free[FL_SLOTS], fl_nfree; static size_t fl_slice;
+static u64 pl_end; /* the end of the arena for calls outside flows, once flows hold slices */
+static void hst_plain(void) { arena_reset(); if (pl_end) arena_ctl[1] = pl_end; }
 static void fl_enter(Flow *f) { arena_ctl[0] = f->bump; arena_ctl[1] = (u64)arena_base + (u64)(f->slot + 1) * fl_slice; }
 static void fl_leave(Flow *f) { f->bump = arena_ctl[0]; }
 static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code ends the flow with a 500 */
@@ -257,7 +259,11 @@ static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and -
         for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
         if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }
     if (!fl_vlog) fl_vlog = stderr;
-    fl_slice = (arena_size / FL_SLOTS) & ~(size_t)4095; for (int i = FL_SLOTS - 1; i >= 0; i--) fl_free[fl_nfree++] = i;
+    /* calls that are not flows (requests when only --tick makes calls, --push, a trap answered outside a flow) start
+     * at arena_base, so the slices a parked flow keeps its state in must lie above them: slot 0 when every request is a
+     * flow, the lower half when only ticks are */
+    fl_slice = (arena_size / FL_SLOTS) & ~(size_t)4095; int lo = fl_on ? 1 : FL_SLOTS / 2; for (int i = FL_SLOTS - 1; i >= lo; i--) fl_free[fl_nfree++] = i;
+    pl_end = (u64)arena_base + (u64)lo * fl_slice;
 }
 /* every variant of N but `skip` names a contract C and is (C (st T) (call Q)); E then has (C (st T) (o OUT)), or,
  * when xin is given, (C (st T) (o OUT) (x I)) with I its input record, filled afresh when the outcome arrives */
@@ -330,7 +336,7 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
 /* after a trap (or a flow over its step limit): --trap FN answers in a fresh arena, else the connection closes */
 static void trapped(Conn *c, Flow *f) {
     if (!hst_t) { c->close = 1; return; }
-    if (f) { arena_ctl[0] = (u64)arena_base + (u64)f->slot * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else arena_reset(); /* a flow's own slice: others are live */
+    if (f) { arena_ctl[0] = (u64)arena_base + (u64)f->slot * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else hst_plain(); /* a flow's own slice: others are live */
     hst_bref = c->bready ? c->bref : 0; i64 x = mk_input(c->in, c->mlen), rs; hst_bref = 0;
     if (!fl_call(hst_t->code[0], x, &rs)) { c->close = 1; return; }
     if (apply_out(c, rs, &hst_to, c->mlen)) c->need = 0;
@@ -343,7 +349,7 @@ static int frame(Conn *c) {
     c->mlen = c->nin; if (!hst_f) return 1; i64 rs;
     for (int again = 0;; again++) {
     if (fl_on) { if (!fl_nfree) { fl_busy++; c->close = 1; return 0; } /* scratch in the slice the flow will take */
-        arena_ctl[0] = (u64)arena_base + (u64)fl_free[fl_nfree - 1] * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else arena_reset();
+        arena_ctl[0] = (u64)arena_base + (u64)fl_free[fl_nfree - 1] * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else hst_plain();
     if (!fl_call(hst_f->code[0], mk_input(c->in, c->nin), &rs)) { c->close = 1; return 0; }
     i64 n = FLD(rs, hst_fo.used);
     if (n <= 0) { apply_out(c, rs, &hst_fo, c->nin); return 0; } /* consumes nothing: an error reply and close, or wait for `need` */
@@ -374,7 +380,7 @@ static void process(Conn *c) {
             i64 ev = sum_block(fl_start_v, 1); ((i64 *)ev)[2] = mk_input(c->in, c->mlen); hst_bref = 0; fl->ev = ev; fl_leave(fl); c->flow = fl; fl->insync = 1;
             fl_advance(fl); /* runs until it replies or parks on a call; a parked flow answers later, through conn_resume */
             if (c->flow) { c->flow->insync = 0; return; } continue; }
-        arena_reset(); i64 rs = guarded(mk_input(c->in, c->mlen)); hst_bref = 0;
+        hst_plain(); i64 rs = guarded(mk_input(c->in, c->mlen)); hst_bref = 0;
         if (!rs) { trapped(c, 0); continue; }
         if (!apply_out(c, rs, &hst_o, c->mlen)) return;
     }

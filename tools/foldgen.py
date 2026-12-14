@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Generate lib/folddata.pure: the fold used by search (lib/search.pure), as one Pure bytes literal.
+
+    python3 -I tools/foldgen.py > lib/folddata.pure
+
+The fold of a code point is what Postgres's lower(unaccent(x)) gives, with search's normalisation on top
+(Crux compares gym names that way, then strips punctuation and collapses whitespace):
+  - tools/unaccent.rules (PostgreSQL contrib/unaccent, copied 2026-12-13; PostgreSQL licence) maps a
+    character to its unaccented form ("é" -> "e", "ß" -> "ss", "Œ" -> "OE", Greek and Cyrillic letters
+    with diacritics to their base letters, combining marks to nothing); then Python's str.lower(), which
+    follows the Unicode version Python ships (unicodedata.unidata_version, written in the header);
+  - punctuation and symbols (categories P*, S*), controls and format characters (Cc, Cf) and combining
+    diacritics (U+0300-036F, 1AB0-1AFF, 1DC0-1DFF, 20D0-20FF, FE20-FE2F) fold to nothing, so decomposed
+    input (NFD, what macOS keyboards may send) folds like precomposed input;
+  - whitespace (Z*, and anything str.isspace() accepts) folds to one space;
+  - the mapping is applied until it is stable, so the fold of a fold is itself (Postgres's single pass
+    leaves "Ǆ" as "dž", whose "ž" would fold again; the query and the stored text must fold alike).
+ASCII is folded in lib/search.pure directly; this table covers code points from U+0080.
+
+Layout (big-endian), read by search.lookup:
+  u32 n, then n entries of 8 bytes sorted by start: u24 start code point, u8 kind, u32 data;
+  an entry covers [start, next start).  kind 0: unchanged, 1: nothing, 2: one space, 3: the code point
+  plus data (signed), 4: the pool string at data >> 8 of length data & 255.  Then the string pool (UTF-8).
+"""
+import os, sys, unicodedata as u
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+rules = {}
+for line in open(os.path.join(HERE, 'unaccent.rules'), encoding='utf8'):
+    line = line.rstrip('\n')
+    if line:
+        p = line.split('\t'); rules[p[0]] = p[1] if len(p) > 1 else ''
+COMB = [(0x300, 0x36f), (0x1ab0, 0x1aff), (0x1dc0, 0x1dff), (0x20d0, 0x20ff), (0xfe20, 0xfe2f)]
+
+def one(c):
+    cp = ord(c); cat = u.category(c)
+    if c.isspace() or cat[0] == 'Z': return ' '
+    if cat[0] in 'PS' or cat in ('Cc', 'Cf'): return ''
+    if any(a <= cp <= b for a, b in COMB): return ''
+    s = rules.get(c, c).lower()
+    return c if s == c else ''.join(one(x) for x in s)
+
+def fold(c):
+    s = one(c)
+    for _ in range(8):
+        t = ''.join(one(x) for x in s)
+        if t == s: return s
+        s = t
+    raise SystemExit('fold of U+%04X does not settle' % ord(c))
+
+def fold_text(s):  # the whole fold as lib/search.pure computes it, for the check below
+    out = []
+    for c in s:
+        if ord(c) < 128:
+            o = ord(c)
+            if 65 <= o <= 90: out.append(chr(o + 32))
+            elif o == 32 or 9 <= o <= 13: out.append(' ')
+            elif o < 32 or o == 127 or (33 <= o <= 47) or (58 <= o <= 64) or (91 <= o <= 96) or (123 <= o <= 126): pass
+            else: out.append(c)
+        else: out.append(fold(c))
+    return ' '.join(w for w in ''.join(out).split(' ') if w)
+
+KINDS = ['id', 'del', 'sp', 'delta', 'str']
+ents, pool, prev = [], bytearray(), None
+for cp in range(0x80, 0x110000):
+    if 0xd800 <= cp < 0xe000: k = ('id',)
+    else:
+        c = chr(cp); s = fold(c)
+        if s == c: k = ('id',)
+        elif s == '': k = ('del',)
+        elif s == ' ': k = ('sp',)
+        elif len(s) == 1: k = ('delta', ord(s) - cp)
+        else: k = ('str', s)
+    if k != prev or k[0] == 'str': ents.append((cp, k)); prev = k
+blob = bytearray(len(ents).to_bytes(4, 'big'))
+for cp, k in ents:
+    if k[0] == 'str':
+        b = k[1].encode(); assert len(b) < 256; data = len(pool) << 8 | len(b); pool += b
+    else: data = (k[1] if k[0] == 'delta' else 0) & 0xffffffff
+    blob += cp.to_bytes(3, 'big') + bytes([KINDS.index(k[0])]) + data.to_bytes(4, 'big')
+base = len(blob)  # pool offsets are relative to the pool; lib/search.pure adds its start, 4 + 8n
+blob += pool
+
+# self-check: decode the table the way lib/search.pure does and compare with fold() on every code point
+def lookup(cp):
+    lo, hi = 0, len(ents) - 1
+    while lo < hi:
+        m = (lo + hi + 1) // 2
+        if ents[m][0] <= cp: lo = m
+        else: hi = m - 1
+    o = 4 + 8 * lo; kind = blob[o + 3]; data = int.from_bytes(blob[o + 4:o + 8], 'big')
+    if kind == 0: return chr(cp)
+    if kind == 1: return ''
+    if kind == 2: return ' '
+    if kind == 3: return chr(cp + (data - (1 << 32) if data >= 1 << 31 else data))
+    return bytes(blob[base + (data >> 8):base + (data >> 8) + (data & 255)]).decode()
+for cp in range(0x80, 0x110000):
+    if 0xd800 <= cp < 0xe000: continue
+    assert lookup(cp) == fold(chr(cp)), hex(cp)
+
+def lit(b):
+    out = []
+    for c in b:
+        if 32 <= c < 127 and c not in (34, 92): out.append(chr(c))
+        else: out.append('\\x%02x' % c)
+    return ''.join(out)
+
+print('; Generated by tools/foldgen.py from tools/unaccent.rules (PostgreSQL contrib/unaccent) and Unicode %s' % u.unidata_version)
+print('; (Python %d.%d unicodedata): do not edit.  %d ranges, %d pool bytes, %d bytes.  Layout in tools/foldgen.py;'
+      % (sys.version_info[0], sys.version_info[1], len(ents), len(pool), len(blob)))
+print('; lib/search.pure reads it.  Regenerate with:  python3 -I tools/foldgen.py > lib/folddata.pure')
+print('(def folddata.unicode () bytes "%s")' % u.unidata_version)
+print('(def folddata.blob () bytes "%s")' % lit(blob))
+for s in ['Smíchoff', 'Joe’s  GYM ', 'Straße', 'Œuvre', 'Ελλάδα', 'Ёлка', 'Łódź', 'été', 'Ǆungla', 'Café—Bloc']:
+    print('; fold %r = %r' % (s, fold_text(s)), file=sys.stderr)

@@ -19,6 +19,7 @@ This document draws the line, names the interface between the two layers, and li
 - the database as a value (`db`), its durable store, backups and restore;
 - typed tables and migrations (`(table ...)`, `(migration ...)`, `lib/table.pure`, `pure migrate`; `docs/tables.md`): storage structure is not web-specific, so it lives here and the framework and apps build on it;
 - the standard library (`lib/`): bytes, integers, hashing, codecs;
+- **command-line programs** (`pure run` on a program entry, `src/cli.c`, `lib/sys.pure`; `docs/programs.md`): arguments, environment, stdin/stdout/stderr, exit codes, and files and directory listings as effects a step returns;
 - **the host** (`src/host.c`, `pure serve`): a long-running process that runs a Pure entry point over byte streams. It owns everything that cannot be a pure function: sockets, the event loop (epoll/kqueue), worker processes, per-call arenas, trap recovery, database transactions and group commit, the clock and entropy as inputs, and the operations port;
 - **contracts and flows** (`docs/effects.md`): the language-level mechanism for reaching other services, and the outgoing transport that performs contract calls (`src/client.c`, `src/tls.c`, `src/sign.c`, `src/crypto.c`). This is HTTP/1.1 and HTTPS today.
 

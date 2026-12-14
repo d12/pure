@@ -750,5 +750,9 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
     dbs->end = off; dbs->prev = prev; dbs->root = root; dbs->seq = dbs->written = dbs->durable = seq; dbsf.end = off;
     if (dbs->acct) for (u64 s = 0; s < dbs->ck_begin >> dbs->fsh; s++) if (!(dbs_segt[s] & DBS_LIVE)) dbs_sst[s] = 1; /* dead: punched after the next checkpoint (again, if they were) */
     dbs_usage();
+    /* a long replay is checkpointed now, before any worker serves: otherwise the first commit would write it under
+     * the commit lock while every other writer waits (1M users: about 50,000 commits' worth, a 9 ms p99 for seconds) */
+    if (writable && !at_seq && dbs->nsince >= 1000) { double t1 = now(); dbs_checkpoint(); root = dbs->root;
+        if (!quiet) fprintf(stderr, "%s: checkpointed the replayed commits in %.2f s\n", path, now() - t1); }
     return root;
 }
