@@ -38,7 +38,7 @@
 (def work ((d db) (e tev) (c cfg)) tres
   (case tev e
     (tick (x) (let now (. tick.in now x) (let ds (rate.sweep d now 60000 100) (let p (jobs.pick ds now 60000)
-      (case jobs.picked p (idle (w) (tdone ds w "")) ; (jobs.after p) of an idle pick is an empty db: never commit it
+      (case jobs.picked p (idle (w d0) (tdone d0 w ""))
         (run (j d2) (case errors.go (errors.start d2 j (. cfg sentry-project c) (. cfg env c) "")
           (send (q d3) (new tres d3 0 (make tnext sentry.send j q) ""))
           (skip (d3) (tdone d3 0 (log.kvi "job" (. jobs.job kind j)))))))))))

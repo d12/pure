@@ -427,7 +427,7 @@
 (def work ((d db) (ev work-ev) (c config)) work-out
   (case work-ev ev
     (tick (x) (let now (. tick.in now x) (let d0 (jobs.ensure d "sweep" now (job.kind (make job sweep 0)) (job.args (make job sweep 0)))
-      (case jobs.picked (jobs.pick d0 now (lease)) (idle (w) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
+      (case jobs.picked (jobs.pick d0 now (lease)) (idle (w di) (new work-out d0 w (make work-next done))) (run (jb d1) (perform d1 jb now c))))))
     (gmail.send (jb o x) (finished (mailer.after d jb o (. tick.in now x))))
     (s3.put-blob (jb o x) (finished (storage.after-put d jb o (. tick.in now x))))
     (s3.head (jb o x) (finished (storage.after-head d jb o (. tick.in now x))))

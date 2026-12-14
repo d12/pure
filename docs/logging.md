@@ -87,7 +87,7 @@ Together: a window admits at most `limit` hits however they interleave. A fixed 
 - `/boom` (a 100 GB allocation): 500 in 0.2 ms, the log line `level=error error=arena ...`, and within 0.1 s the tick's `job=error-report attempt=1 outcome=sent`; a Python stand-in for Sentry received one envelope with the `X-Sentry-Auth` header, `"transaction":"GET /boom"` and `"type":"trap.arena"`.
 - A CORS preflight from the listed origin got 204 with the allow headers.
 - `--workers 2 --log-rate 50` and 120 concurrent requests: 98 lines and one `level=warn source=host msg="log lines dropped" dropped=22`.
-- Found on the way: `jobs.after` of an idle pick is an empty database, so a tick that commits it wipes everything. `examples/ops.pure` commits its own db on idle and `ops-idle-tick-keeps-db` checks it.
+- Found on the way: `jobs.after` of an idle pick used to be an empty database, so a tick that committed it wiped everything. Fixed in `lib/jobs.pure`: `idle` now carries the database it was given, and `jobs-idle-keeps-db` proves committing `jobs.after` loses no key.
 
 ## Not yet
 
