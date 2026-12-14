@@ -143,14 +143,26 @@ static int cl_eq(DN *x, int i, i64 k) { const u8 *sp; u64 sl; cl_suf(x, i, &sp, 
 static void entries(DN *x, i64 *s) { for (int i = 0; i < x->n; i++) { s[2 * i] = dk(x, i); s[2 * i + 1] = dv(x, i); } }
 /* how many keys of x are < k (up = 0) or <= k (up = 1).  A key that leaves the shared prefix is below or
  * above every key; inside it, the slices decide unless they tie. */
+/* a prefix compare of m bytes without a libc call for the short prefixes of a node's keys */
+static inline int pcmp(const u8 *a, const u8 *b, i64 m) {
+    while (m >= 8) { u64 u, v; memcpy(&u, a, 8); memcpy(&v, b, 8); if (u != v) { u = __builtin_bswap64(u); v = __builtin_bswap64(v); return u < v ? -1 : 1; } a += 8; b += 8; m -= 8; }
+    for (; m; a++, b++, m--) if (*a != *b) return *a < *b ? -1 : 1; return 0;
+}
+/* a and b agree on their first t bytes (the prefix and an equal slice, zero-padded): when neither is longer than t,
+ * the shorter is the smaller (the padding is not part of it), so no byte compare is needed */
+static inline int kcmp_tail(i64 a, i64 b, i64 t) { i64 la = *(i64 *)a, lb = *(i64 *)b; if (la <= t && lb <= t) return (la > lb) - (la < lb); return kcmp(a, b); }
 static int rank(DN *x, i64 k, int up) {
     if (x->pad == 2) return cl_rank(x, k, up);
     i64 lk = *(i64 *)k, cp = x->cp, m = lk < cp ? lk : cp; const u8 *kd = (u8 *)k + 8;
-    int c = memcmp(kd, (u8 *)DK(x, 0) + 8, m); if (c < 0 || (!c && lk < cp)) return 0; if (c > 0) return x->n;
-    u64 q = slice(kd, lk, cp); int lo = 0, hi = x->n;
-    while (lo < hi) { int mid = (lo + hi) / 2; u64 s = DS(x, mid); int r = s < q ? -1 : s > q ? 1 : kcmp(DK(x, mid), k);
-        if (r < 0 || (up && !r)) lo = mid + 1; else hi = mid; }
-    return lo;
+    int c = m ? pcmp(kd, (u8 *)DK(x, 0) + 8, m) : 0; if (c < 0 || (!c && lk < cp)) return 0; if (c > 0) return x->n;
+    /* the first entry whose slice is >= q, by a binary search with no data-dependent branch (a conditional move a
+     * level: a mispredicted branch per level cost more than the compares), then the entries whose slice ties */
+    u64 q = slice(kd, lk, cp); const i64 *e = x->e; int n = x->n, b = 0, len = n;
+    if (!n) return 0;
+    while (len > 1) { int h = len >> 1; b = (u64)e[3 * (b + h - 1)] < q ? b + h : b; len -= h; }
+    b += (u64)e[3 * b] < q;
+    while (b < n && (u64)e[3 * b] == q) { int r = kcmp_tail(DK(x, b), k, cp + 8); if (r < 0 || (up && !r)) b++; else break; }
+    return b;
 }
 static int lower(DN *x, i64 k) { return rank(x, k, 0); }
 static int child_ix(DN *x, i64 k) { int r = rank(x, k, 1); return r ? r - 1 : 0; }
@@ -265,7 +277,7 @@ static i64 db_find(i64 d, i64 k) { /* the stored value block, or 0 */
     DN *x = (DN *)d; if (!x) return 0;
     while (!x->leaf) x = (DN *)DV(x, child_ix(x, k));
     int i = lower(x, k); if (x->pad == 2) return i < x->n && cl_eq(x, i, k) ? dv(x, i) : 0;
-    return i < x->n && !kcmp(DK(x, i), k) ? DV(x, i) : 0;
+    return i < x->n && *(i64 *)DK(x, i) == *(i64 *)k && !pcmp((u8 *)DK(x, i) + 8, (u8 *)k + 8, *(i64 *)k) ? DV(x, i) : 0;
 }
 /* db_find's walk without copying anything out: safe beside the owner's arena (recovery's prefetch threads) */
 static i64 db_touch(i64 d, i64 k) { DN *x = (DN *)d; if (!x) return 0; while (!x->leaf) x = (DN *)DV(x, child_ix(x, k)); return lower(x, k); }
