@@ -50,12 +50,13 @@
 (def sys.lines ((s bytes)) (arr bytes) ; lines without their \n (or \r\n); a final \n ends the last line, so "" has none
   (let a (sys.split s 10) (let n (- (len a) (== (len (get a (- (len a) 1) "")) 0))
     (arr n k (let l (get a k "") (if (== (bget l (- (len l) 1) 0) 13) (bytes.slice l 0 (- (len l) 1)) l))))))
-(def sys.word-at ((s bytes) i) (and (not (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))) ; a word starts at i
-(def sys.words ((s bytes)) (arr bytes) ; maximal runs of non-space bytes
-  (let st (. sys.cuts at (for i 0 (len s) w (new sys.cuts (arr (for i 0 (len s) c 0 (+ c (sys.word-at s i))) j 0) 0)
-      (if (sys.word-at s i) (new sys.cuts (set (. sys.cuts at w) (. sys.cuts k w) i) (+ (. sys.cuts k w) 1)) w)))
-    (arr (len st) k (let b (get st k 0)
-      (bytes.slice s b (while i b (len s) e (len s) (== e (len s)) (if (bytes.is-space (bget s i 0)) i (len s))))))))
+(def sys.word-at ((s bytes) i) (band (- 1 (bytes.is-space (bget s i 32))) (bytes.is-space (bget s (- i 1) 32)))) ; a word starts at i
+(rec sys.wcut (at (arr bytes)) (k int) (b int)) ; words so far, how many, where the current one began (-1: between words)
+(def sys.words ((s bytes)) (arr bytes) ; maximal runs of non-space bytes: one count, then one pass slicing each word as it ends
+  (let n (len s) (. sys.wcut at (for i 0 (+ n 1) st (new sys.wcut (arr (for i 0 n c 0 (+ c (sys.word-at s i))) j "") 0 -1)
+    (let sp (bor (== i n) (bytes.is-space (bget s i 0))) (let b (. sys.wcut b st)
+      (if (< b 0) (if sp st (new sys.wcut (. sys.wcut at st) (. sys.wcut k st) i))
+        (if sp (new sys.wcut (set (. sys.wcut at st) (. sys.wcut k st) (bytes.slice s b i)) (+ (. sys.wcut k st) 1) -1) st))))))))
 (def sys.unlines ((a (arr bytes))) bytes ; each line followed by \n
   (bytes.join (arr (* 2 (len a)) i (if (== (band i 1) 0) (get a (shr i 1) "") "\n"))))
 

@@ -33,7 +33,7 @@
   (if (< n 0) ""
     (bytes.slice s (if (== n 0) 0 (+ 1 (bytes.nth-byte-pos s c n))) (bytes.nth-byte-pos s c (+ n 1)))))
 
-(def bytes.is-space (c) (or (== c 32) (and (>= c 9) (<= c 13)))) ; space \t \n \v \f \r
+(def bytes.is-space (c) (bor (== c 32) (band (>= c 9) (<= c 13)))) ; space \t \n \v \f \r (bor/band: no branches in byte loops)
 (def bytes.trim ((s bytes)) bytes
   (let lo (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i))
     (let hi (while i 0 (len s) r 0 (== r 0) (if (bytes.is-space (bget s (- (- (len s) 1) i) 0)) 0 (- (len s) i)))
