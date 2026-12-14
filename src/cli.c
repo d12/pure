@@ -34,10 +34,18 @@ static int cli_has_db(int t, int depth) { if (depth > 64) die("run: state type n
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; if (r->nv) { for (int v = 0; v < r->nv; v++) for (int i = 0; i < r->vnf[v]; i++) if (cli_has_db(r->vfty[v][i], depth + 1)) return 1; }
         else for (int i = 0; i < r->nf; i++) if (cli_has_db(r->fty[i], depth + 1)) return 1; } return 0; }
 /* blocks outside the arena (malloc), same layout; a generation is freed once the next state is copied out */
-static void **cli_gen[2]; static size_t cli_ng[2], cli_cap[2]; static int cli_cur;
-static i64 cli_block(i64 len, int byte) { size_t sz = byte ? (len + 15) & ~7 : 8 + 8 * len; i64 *p = xmalloc(sz < 16 ? 16 : sz); memset(p, 0, sz < 16 ? 16 : sz); *p = len;
-    if (cli_ng[cli_cur] == cli_cap[cli_cur]) { cli_cap[cli_cur] = cli_cap[cli_cur] ? 2 * cli_cap[cli_cur] : 256; cli_gen[cli_cur] = realloc(cli_gen[cli_cur], cli_cap[cli_cur] * sizeof(void *)); }
-    cli_gen[cli_cur][cli_ng[cli_cur]++] = p; return (i64)p; }
+/* blocks outside the arena (malloc), same layout; a generation is freed once the next state is copied out.  A
+ * generation is a list of 1 MB chunks filled by a bump pointer (larger blocks get their own), so copying a state of a
+ * million small values costs no malloc each and freeing it a few frees */
+static void **cli_gen[2]; static size_t cli_ng[2], cli_cap[2]; static int cli_cur; static char *cli_bp[2], *cli_be[2];
+static void *cli_gnew(size_t sz) { int g = cli_cur; void *p = xmalloc(sz);
+    if (cli_ng[g] == cli_cap[g]) { cli_cap[g] = cli_cap[g] ? 2 * cli_cap[g] : 256; cli_gen[g] = realloc(cli_gen[g], cli_cap[g] * sizeof(void *)); }
+    cli_gen[g][cli_ng[g]++] = p; return p; }
+static i64 cli_block(i64 len, int byte) { size_t sz = byte ? (len + 15) & ~7 : 8 + 8 * len; if (sz < 16) sz = 16; int g = cli_cur; i64 *p;
+    if (sz > 65536) p = cli_gnew(sz);
+    else { if ((size_t)(cli_be[g] - cli_bp[g]) < sz) { cli_bp[g] = cli_gnew(1 << 20); cli_be[g] = cli_bp[g] + (1 << 20); } p = (i64 *)cli_bp[g]; cli_bp[g] += sz; }
+    memset(p, 0, sz); *p = len; return (i64)p; }
+static size_t cli_mh(i64 v) { u64 x = (u64)v * 0x9E3779B97F4A7C15ull; return (size_t)(x ^ x >> 29); } /* memo slot of a pointer */
 static i64 cli_bytes(const char *s, size_t n, int heap) { i64 p = heap ? cli_block(n, 1) : arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
 /* the zero value of a type: 0, "", [], every field zero, a sum's first variant */
 static i64 cli_zero(int t, int depth) {
@@ -53,7 +61,7 @@ static i64 *cli_dbs[2]; static size_t cli_nd[2], cli_dcap[2]; /* db roots a gene
 static i64 cli_copy(i64 v, int t) {
     if (tkind[t] == 0) return v;
     if (tkind[t] == 4) { i64 k = db_keep(v); if (k) { int g = cli_cur; if (cli_nd[g] == cli_dcap[g]) cli_dbs[g] = realloc(cli_dbs[g], (cli_dcap[g] = cli_dcap[g] ? 2 * cli_dcap[g] : 16) * sizeof(i64)); cli_dbs[g][cli_nd[g]++] = k; } return k; }
-    size_t h = (size_t)(hfast(&v, sizeof v).a & (cli_mcap - 1));
+    size_t h = cli_mh(v) & (cli_mcap - 1);
     for (; cli_memo[2 * h]; h = (h + 1) & (cli_mcap - 1)) if (cli_memo[2 * h] == v) return cli_memo[2 * h + 1];
     i64 n = *(i64 *)v, p;
     if (tkind[t] == 1) p = cli_bytes((const char *)v + 8, n, 1);
@@ -61,10 +69,10 @@ static i64 cli_copy(i64 v, int t) {
         if (r && r->nv) { i64 tag = ((i64 *)v)[1]; ((i64 *)p)[1] = tag; for (int i = 0; i < r->vnf[tag]; i++) ((i64 *)p)[2 + i] = cli_copy(((i64 *)v)[2 + i], r->vfty[tag][i]); }
         else for (i64 i = 0; i < n; i++) ((i64 *)p)[1 + i] = cli_copy(((i64 *)v)[1 + i], r ? r->fty[i] : telem[t]); }
     /* the table may have grown during the recursive copy: probe again */
-    h = (size_t)(hfast(&v, sizeof v).a & (cli_mcap - 1)); while (cli_memo[2 * h]) h = (h + 1) & (cli_mcap - 1);
+    h = cli_mh(v) & (cli_mcap - 1); while (cli_memo[2 * h]) h = (h + 1) & (cli_mcap - 1);
     cli_memo[2 * h] = v; cli_memo[2 * h + 1] = p;
     if (++cli_mused * 2 > cli_mcap) { /* rehash */ i64 *o = cli_memo; size_t oc = cli_mcap; cli_mcap *= 2; cli_memo = calloc(2 * cli_mcap, sizeof(i64)); cli_mused = 0;
-        for (size_t i = 0; i < oc; i++) if (o[2 * i]) { size_t g = (size_t)(hfast(&o[2 * i], 8).a & (cli_mcap - 1)); while (cli_memo[2 * g]) g = (g + 1) & (cli_mcap - 1); cli_memo[2 * g] = o[2 * i]; cli_memo[2 * g + 1] = o[2 * i + 1]; cli_mused++; }
+        for (size_t i = 0; i < oc; i++) if (o[2 * i]) { size_t g = cli_mh(o[2 * i]) & (cli_mcap - 1); while (cli_memo[2 * g]) g = (g + 1) & (cli_mcap - 1); cli_memo[2 * g] = o[2 * i]; cli_memo[2 * g + 1] = o[2 * i + 1]; cli_mused++; }
         free(o); }
     return p;
 }
@@ -76,7 +84,8 @@ static char *cli_slurp(int fd, const char *path, size_t *n) { /* the whole file,
     if (path) close(fd); *n = k; return b;
 }
 static void cli_put(int fd, i64 b) { const char *p = (const char *)b + 8; i64 n = *(i64 *)b; while (n > 0) { ssize_t r = write(fd, p, n); if (r < 0 && errno == EINTR) continue; if (r <= 0) return; p += r; n -= r; } }
-static int cli_namecmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int cli_strcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int cli_namecmp(const void *a, const void *b) { return strcmp(*(char *const *)a + 1, *(char *const *)b + 1); } /* listed names, after their kind byte */
 static int cli_cpath(i64 p, char *path);
 /* one span read: len bytes of a file from byte at (at < 0: from the end), clamped to the file; v = path ok at data size.
  * Only the asked bytes are read (pread), so a program can walk a file of any size, or its end, a span at a time. */
@@ -691,9 +700,9 @@ static int cli_main(Def *d, int argc, char **argv) {
     cli_cur = 0; i64 args = 0, env = 0, in = 0;
     if (I.args >= 0) { args = cli_block(argc, 0); for (int i = 0; i < argc; i++) ((i64 *)args)[1 + i] = cli_bytes(argv[i], strlen(argv[i]), 1); }
     if (I.env >= 0) { extern char **environ; int n = 0; while (environ[n]) n++; char **e = xmalloc((n + 1) * sizeof(char *)); memcpy(e, environ, n * sizeof(char *));
-        qsort(e, n, sizeof(char *), cli_namecmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
+        qsort(e, n, sizeof(char *), cli_strcmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
     if (I.in >= 0) { size_t n = 0; char *s = cli_slurp(0, NULL, &n); in = cli_bytes(s ? s : "", s ? n : 0, 1); free(s); }
-    cli_ng[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
+    cli_ng[0] = 0; cli_bp[0] = cli_be[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
     i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, locked = 0, dialed = 0, spans = 0, kids = 0, lsn = 0, conns = 0; int eof = 0;
     const char *ms = getenv("PURE_MAX_STEPS"); i64 max = ms ? atoll(ms) : 100000000; int Fty = I.files >= 0 ? telem[I.r->fty[I.files]] : 0, Dty = I.dirs >= 0 ? telem[I.r->fty[I.dirs]] : 0;
     for (i64 step = 0;; step++) {
@@ -765,10 +774,11 @@ static int cli_main(Def *d, int argc, char **argv) {
             for (i64 i = 0; i < nl; i++) { i64 p = ((i64 *)ls)[1 + i], pn = *(i64 *)p, e = arena_block(D->nf, 0); char path[4096]; DIR *dr = NULL; int cnt = 0, cap = 0; char **names = NULL;
                 if (pn > 0 && pn < (i64)sizeof path && !memchr((char *)p + 8, 0, pn)) { memcpy(path, (char *)p + 8, pn); path[pn] = 0; dr = opendir(path); }
                 if (dr) { struct dirent *de; while ((de = readdir(dr))) { if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                        if (cnt == cap) names = realloc(names, (cap = cap ? 2 * cap : 64) * sizeof(char *)); names[cnt++] = strdup(de->d_name); } closedir(dr); }
+                        if (cnt == cap) names = realloc(names, (cap = cap ? 2 * cap : 64) * sizeof(char *)); size_t nl = strlen(de->d_name); char *nm = xmalloc(nl + 2);
+                        nm[0] = de->d_type == DT_DIR ? 'd' : de->d_type == DT_UNKNOWN ? '?' : 'f'; memcpy(nm + 1, de->d_name, nl + 1); names[cnt++] = nm; } closedir(dr); } /* the kind from d_type, lstat only where the file system leaves it unknown */
                 qsort(names, cnt, sizeof(char *), cli_namecmp); i64 a = arena_block(cnt, 0), kd = arena_block(cnt, 0);
-                for (int k = 0; k < cnt; k++) { ((i64 *)a)[1 + k] = cli_bytes(names[k], strlen(names[k]), 0);
-                    if (didx[3] >= 0) { char full[8192]; struct stat st; snprintf(full, sizeof full, "%s/%s", path, names[k]); ((i64 *)kd)[1 + k] = !lstat(full, &st) && S_ISDIR(st.st_mode); }
+                for (int k = 0; k < cnt; k++) { ((i64 *)a)[1 + k] = cli_bytes(names[k] + 1, strlen(names[k] + 1), 0);
+                    if (didx[3] >= 0) { int dir = names[k][0] == 'd'; if (names[k][0] == '?') { char full[8192]; struct stat st; snprintf(full, sizeof full, "%s/%s", path, names[k] + 1); dir = !lstat(full, &st) && S_ISDIR(st.st_mode); } ((i64 *)kd)[1 + k] = dir; }
                     free(names[k]); } free(names);
                 if (didx[0] >= 0) FLD(e, didx[0]) = p; if (didx[1] >= 0) FLD(e, didx[1]) = dr != NULL; if (didx[2] >= 0) FLD(e, didx[2]) = a; if (didx[3] >= 0) FLD(e, didx[3]) = kd; ((i64 *)ds)[1 + i] = e; } }
         i64 sts = 0; if (O.stat >= 0) { i64 a = FLD(o, O.stat), n = *(i64 *)a; Def *S = defs[telem[telem[I.r->fty[I.stats]]]]; sts = arena_block(n, 0);
@@ -805,7 +815,7 @@ static int cli_main(Def *d, int argc, char **argv) {
             chmodded = I.chmodded >= 0 ? cli_copy(chm, I.r->fty[I.chmodded]) : 0; linked = I.linked >= 0 ? cli_copy(lnk, I.r->fty[I.linked]) : 0;
             dialed = I.dialed >= 0 ? cli_copy(dl, I.r->fty[I.dialed]) : 0; spans = I.spans >= 0 ? cli_copy(sps, I.r->fty[I.spans]) : 0; kids = I.kids >= 0 ? cli_copy(kd, I.r->fty[I.kids]) : 0;
             lsn = I.listening >= 0 ? cli_copy(ln ? ln : arena_block(0, 0), I.r->fty[I.listening]) : 0; conns = I.conns >= 0 ? cli_copy(cs, I.r->fty[I.conns]) : 0;
-            free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0;
+            free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0; cli_bp[old] = cli_be[old] = 0;
             for (size_t i = 0; i < cli_nd[old]; i++) db_release(cli_dbs[old][i]); cli_nd[old] = 0; }
     }
 }
