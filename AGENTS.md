@@ -32,7 +32,7 @@ Two conventional concessions are deliberately dropped:
   - Developer: Apple M2 Pro, arm64-apple-darwin.
   - Agent sandbox: x86-64 Linux (Intel Xeon, KVM). x86-64 exists for development and testing here; ARM64 is the real target.
 
-Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). Z3 is a temporary external dependency: every claim in the repository is answered by the own solver (`src/solver.c`, `src/theory.c`); Z3 remains the fallback for queries the own solver leaves `unknown` and the `PURE_SOLVER=check` oracle. Nothing in prior literature is assumed true: question it and test it with experiments.
+Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver, binary writers, eventually the database). The one deliberate exception is cryptography and TLS (Nat, 2026-12-14): unreviewed home-made crypto is the larger risk, so they come from AWS-LC behind a contract-checked boundary (`docs/foreign.md`); keep other code off that boundary. Z3 is a temporary external dependency: every claim in the repository is answered by the own solver (`src/solver.c`, `src/theory.c`); Z3 remains the fallback for queries the own solver leaves `unknown` and the `PURE_SOLVER=check` oracle. Nothing in prior literature is assumed true: question it and test it with experiments.
 
 ## Repository map
 
@@ -68,8 +68,9 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `src/reload.c` | `pure serve --reload` (`#include`d by `host.c`; `docs/reload.md`): each worker watches its files (inotify, or a stat poll) and applies a save as one incremental edit (only the changed forms parsed, changed definitions only, `put_group`, code cache, slot stores) between calls; refused saves keep the old version; the app version (`pure version FILES`), the framer's `want`, a version history shared by the workers, parked messages. |
 | `src/watch.c` | `pure watch FILES`: on every save, the reload of `src/reload.c` (file events, only changed forms parsed, one `put_group`), then the tests whose trace holds a changed definition rerun and the claims that reach one re-proved in a forked child (`docs/reload.md`). |
 | `src/live.c` | Long-lived connections for `pure serve` (`#include`d by `host.c`; `docs/live.md`): per-connection `state`, `topics` indexed per worker, `notify` published through a shared-memory ring and per-worker pipes, `--push FN` run on woken connections. Protocol-neutral. |
-| `src/crypto.c` | In-tree crypto for TLS and signing: SHA-2, HMAC and HKDF over SHA-256/384, AES-128/256-GCM (hardware AES), X25519, RSA/ECDSA verification, constant-time P-256 (ECDH, ES256 signing with RFC 6979), RS256 signing, PEM private keys. |
-| `src/tls.c` | TLS 1.3 client (sans-I/O engine): handshake, records, X.509 chain and host checks against a PEM trust store. `make tls-check`. |
+| `src/foreign.c`, `src/foreign_tls.c` | The foreign boundary (`docs/foreign.md`): every crypto primitive and TLS goes through AWS-LC (fetched and pinned by `tools/aws-lc.sh`, built into `build/aws-lc/`), each call checked against the contract the prover assumes (`fx_smt_call` in `src/db.c`); `PURE_CRYPTO=vetted|own|check`; `-DPURE_OWN_CRYPTO` builds without the library. `make foreign-check`: Wycheproof on both. |
+| `src/crypto.c` | The in-tree crypto, now the oracle behind `src/foreign.c` (`own_*`): SHA-2, HMAC and HKDF over SHA-256/384, AES-128/256-GCM (hardware AES), X25519, RSA/ECDSA verification, constant-time P-256 (ECDH, ES256 signing with RFC 6979), RS256 signing, PEM private keys. |
+| `src/tls.c` | The in-tree TLS 1.3 client (sans-I/O engine; `PURE_CRYPTO=own`, otherwise `src/foreign_tls.c` serves the same interface over AWS-LC): handshake, records, X.509 chain and host checks against a PEM trust store. `make tls-check`. |
 | `src/sign.c` | AWS SigV4 request signing (runtime-side: keys and clock never become values). |
 | `src/client.c` | Outgoing HTTP(S) for contracts: endpoints, non-blocking pooled connections in the serve loop, response framing, OAuth 2 and Google service-account tokens, public endpoints (hosts from data: address policy, non-blocking DNS, pinned IPs, per-host pools), a blocking client for runtime calls. |
 | `src/blob.c` | Blobs (`docs/storage.md`): content-addressed files in the blob directory (memory under test), the `blob-of`/`blob-read`/`blob-find` primitives, spooling a body as it arrives (the framer's `spool` field), and `presign` (SigV4 presigned URLs with a runtime-held key). |
@@ -101,6 +102,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `lib/` | The standard library in Pure (`bytes`, `text` (replace, split/join on strings, padding, bases, templates, edit distance), `utf8` (code points), `math` (integer math, overflow checks, bits, primes), `random` (counter-based PRNG, shuffles), `uuid` (v4/v7), `csv`, `path` (POSIX paths, normalize, within), `glob` (wildcards, `**`), `sets` (sorted-array sets, dedupe, tallies), `binary` (fixed-width ints, varints), `ints`, `hash`, `codec`, `json`, `jwt` (JWS verify against a JWKS, ES256 signing), `jobs`, `blob`, `table` (encodings behind typed tables), `search` and `folddata` (accent-insensitive text search, `docs/search.md`), `decimal` (exact decimals for money: 128-bit multiply/divide, rounding modes), `list` (generic arrays, `option<T>`, `result<T,E>`; `docs/generics.md`), `sort` (sorting any array by key: stable permutations, binary search, unique), `sys` (command-line programs: the records `pure run` binds, arguments, environment, splitting lines and words; `docs/programs.md`), `time` and `tz` (calendar, formatting, parsing, time zones; `docs/time.md`), `pgcopy` and `lockbox` (Postgres COPY rows and Lockbox columns for `pure load`; `docs/import.md`); `s3` and `gmail` contracts; `webhooks`, `webpush` and `fcm` for signed webhooks and push notifications; `stripe` (`docs/payments.md`) and `postmark` (`docs/mail.md`)), with tests and proofs; run by `make check` too. Several files load into one store: `pure test lib/bytes.pure my.pure`. `lib/tzdata.pure` is generated by `tools/tzgen.py` from a tzdata release and `lib/folddata.pure` by `tools/foldgen.py`: never edit them by hand. |
 | `docs/PROMPTS.md` | Nat's prompts, verbatim. The source of truth for goals. |
 | `docs/macos.md` | Building and running on Apple silicon: what was ported, how it was checked without a Mac, the steps to confirm on the M2. |
+| `docs/foreign.md` | Vetted crypto behind a foreign boundary: why AWS-LC, the build, contracts and how the prover models them, determinism, TLS policy, Wycheproof results, sizes and speeds. |
 | `docs/effects.md` | Outgoing calls: contracts, molds, flow handlers, how tests, selection and proofs cover external services. |
 | `docs/design.md` | Language reference, guarantees, measurements, known limits and the roadmap. |
 | `docs/fuzz.md` | Sanitizers and the in-tree fuzzer (`tests/fuzz.c`): targets, the hash-fixup boundary, findings. |
@@ -114,14 +116,15 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ## Build, test, prove
 
 ```bash
-make            # build/pure
+make            # build/pure (the first build fetches and builds AWS-LC: needs cmake, docs/foreign.md)
 make test       # run tests in every examples/*.pure
 make prove      # run proofs; own solver, z3 on PATH only as a fallback for unknowns
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
-make tls-check     # crypto/TLS/SigV4 vectors, then TLS 1.3 interop against OpenSSL (tests/tls-interop.sh)
+make tls-check     # crypto/TLS/SigV4 vectors on AWS-LC, in-tree and check modes, then TLS interop against OpenSSL (tests/tls-interop.sh)
+make foreign-check # Wycheproof vectors on AWS-LC and the in-tree oracle (docs/foreign.md)
 tests/billing.sh   # examples/billing.pure live: Stripe Checkout, idempotent retry, verified webhooks, events once, Postmark mail against stand-ins (python3 only)
 tests/push.sh      # examples/notify.pure live: webhooks, Web Push, FCM and the address policy against stand-ins (needs cryptography)
 tests/services.sh  # examples/receipts.pure and backup ship/fetch live against HTTPS stand-ins for S3, Gmail, OAuth, IMDS (needs botocore)

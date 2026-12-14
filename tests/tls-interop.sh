@@ -36,11 +36,11 @@ expect() { # WANT PORT CA NAME
   out=$(build/tls-check 127.0.0.1 $2 $3 $4 2>&1 || true)
   if echo "$out" | grep -q "$1"; then echo "ok   $2 $4: $(echo "$out" | head -1)"; else echo "FAIL $2 $4 (wanted '$1'): $out" | head -3; fail=1; fi
 }
-expect "TLS_AES_128_GCM_SHA256" 19441 $D/rsa-ca.pem localhost
-expect "TLS_AES_128_GCM_SHA256" 19441 $D/rsa-ca.pem 127.0.0.1
-expect "TLS_AES_128_GCM_SHA256" 19442 $D/rsa4k-ca.pem api.example.test
-expect "TLS_AES_128_GCM_SHA256" 19443 $D/ec-ca.pem localhost
-expect "TLS_AES_128_GCM_SHA256" 19444 $D/ec384-ca.pem localhost
+expect "hello over TLS 1.3" 19441 $D/rsa-ca.pem localhost
+expect "hello over TLS 1.3" 19441 $D/rsa-ca.pem 127.0.0.1
+expect "hello over TLS 1.3" 19442 $D/rsa4k-ca.pem api.example.test
+expect "hello over TLS 1.3" 19443 $D/ec-ca.pem localhost
+expect "hello over TLS 1.3" 19444 $D/ec384-ca.pem localhost
 expect "does not name the host" 19441 $D/rsa-ca.pem otherhost
 expect "does not name the host" 19442 $D/rsa4k-ca.pem a.b.example.test
 expect "not signed by a trusted root" 19441 $D/ec-ca.pem localhost

@@ -472,7 +472,8 @@ static i64 enc_prim(i64 nm, i64 cx, i64 m) {
     i64 n = *(i64 *)m, cn = *(i64 *)cx; u8 *t = xmalloc(16 + cn + n); wbe64(t, (u64)cn); memcpy(t + 8, (u8 *)cx + 8, cn); memcpy(t + 8 + cn, (u8 *)m + 8, n); hmac256(nk, 32, t, 8 + cn + n, iv);
     i64 r = bytes_alloc(33 + n); u8 *o = (u8 *)r + 8; o[0] = 1; memcpy(o + 1, kid, 4); memcpy(o + 5, iv, 12);
     memcpy(t, o, 5); memcpy(t + 5, (u8 *)cx + 8, cn); Gcm g; gcm_init256(&g, ek); gcm_seal(&g, iv, t, 5 + cn, (u8 *)m + 8, n, o + 17);
-    free(t); memset(ek, 0, 32); memset(&g, 0, sizeof g); return r;
+    u8 *back = xmalloc(n + 1); if (!gcm_open(&g, iv, t, 5 + cn, o + 17, n + 16, back) || memcmp(back, (u8 *)m + 8, n)) fx_broke("encrypt", "what it sealed does not open"); /* the decrypt law (fx_smt_call) */
+    memset(back, 0, n); free(back); free(t); memset(ek, 0, 32); memset(&g, 0, sizeof g); return r;
 }
 static i64 dec_prim(i64 nm, i64 cx, i64 cv) {
     const u8 *k[16]; int kn[16]; u8 tk[32], ek[32], nk[32], kid[4]; int c = keys_for(nm, "decrypt", k, kn, tk); i64 n = *(i64 *)cv, cn = *(i64 *)cx; const u8 *p = (u8 *)cv + 8;
@@ -612,6 +613,59 @@ static void db_smt_sort(Buf *b) {
     bprintf(b, "(Array T%d DbE)", T_BYTES);
 }
 static void db_smt_dflt(Buf *b) { Buf t = { 0 }; db_smt_sort(&t); bprintf(b, "((as const %.*s) dbnone)", (int)t.n, t.p); free(t.p); }
+/* ---- contracts of the foreign primitives (src/foreign.c, docs/foreign.md).  Each is an uninterpreted function of its
+ * arguments, and its value is made canonical to exactly what the contract allows (a length, a first byte, 0 or 1),
+ * so a proof holds for every output the library could give within the contract.  Two laws relate primitives:
+ *   (sig-verify K M S) = 1 when S is (sign N M2), M = M2 and K = "E" ++ (public-key N)
+ *   (decrypt N X C) = 01 ++ P when C is (encrypt N2 X2 P), N = N2 and X = X2
+ * S and C are matched by form (through lets), K, M, N and X by value.  The runtime checks each law on every call
+ * (p256_sign verifies its signature; enc_prim opens what it sealed), so a library that broke one would stop the
+ * program rather than make a proof wrong. */
+static Node *fx_see(Node *e) { for (int i = 0; i < 16 && e->k == K_LOC && e->a >= 0 && e->a < 4096 && fx_lv[e->a] && fx_lg[e->a] == fx_gen; i++) e = fx_lv[e->a]; return e; }
+static int fx_is(Node *e, int p) { return e->k == K_CALL && defs[e->a] && defs[e->a]->native == 1 + p; }
+static int fx_uf(Buf *b, int p, const char *args) { /* the canonical value of primitive p over the argument names args */
+    Def *c = defs[db_sym[p]]; char N[96]; smt_uf_fn(c, N, sizeof N); smt_abs_cur = 1; int t = smt_tmp++, T = T_BYTES;
+    bprintf(b, "(let ((cv%d ", t); smt_uf_open(b, N, c->np); bprintf(b, " %s", args); smt_uf_close(b, c->np); bput(b, ")) ", 3);
+    if (p == DB_SIGV) { bprintf(b, "(ite (= cv%d %s) %s %s))", t, ZERO, ZERO, ONE); return 1; }
+    char L[8][48], LC[48]; const char *a = args; for (int i = 0; i < c->np && i < 8; i++) { while (*a == ' ') a++; int k = 0; while (a[k] && a[k] != ' ') k++; snprintf(L[i], sizeof L[i], "(lenT%d %.*s)", T, k, a); a += k; }
+    snprintf(LC, sizeof LC, "(lenT%d cv%d)", T, t);
+    char c12[24], c16[24], c27[24], c28[24], c32[24], c33[24], c64[24], c65[24];
+#define X(o, v) snprintf(o, sizeof o, "#x%016llx", (unsigned long long)(v))
+    X(c12, 12); X(c16, 16); X(c27, 27); X(c28, 28); X(c32, 32); X(c33, 33); X(c64, 64); X(c65, 65);
+#undef X
+    Buf n = { 0 }; const char *first = 0;
+    switch (p) {
+    case DB_B3: case DB_MAC: case DB_HMAC: bprintf(&n, "%s", c32); break;
+    case DB_SIGN: bprintf(&n, "%s", c64); break;
+    case DB_PUBKEY: bprintf(&n, "%s", c65); first = "#x04"; break;
+    case DB_ECDH: bprintf(&n, "(ite (and (= %s %s) (= %s %s)) %s %s)", L[0], c32, LC, c32, c32, ZERO); break;
+    case DB_ECPUB: bprintf(&n, "(ite (and (= %s %s) (= %s %s)) %s %s)", L[0], c32, LC, c65, c65, ZERO); first = "#x04"; break;
+    case DB_GCM: bprintf(&n, "(ite (and (= %s %s) (= %s %s)) (bvadd %s %s) %s)", L[0], c16, L[1], c12, L[2], c16, ZERO); break;
+    case DB_ENC: bprintf(&n, "(bvadd %s %s)", L[2], c33); first = "#x01"; break;
+    case DB_DEC: bprintf(&n, "(ite (and (bvuge %s %s) (= %s (bvsub %s %s))) (bvsub %s %s) %s)", L[2], c33, LC, L[2], c32, L[2], c32, ZERO); break;
+    case DB_DECH: bprintf(&n, "(ite (and (bvuge %s %s) (= %s (bvsub %s %s))) (bvsub %s %s) %s)", L[3], c28, LC, L[3], c27, L[3], c27, ZERO); first = "#x01"; break;
+    default: free(n.p); return 0; }
+    Buf d = { 0 }; char F[96]; snprintf(F, sizeof F, "(ite (= (select (datT%d cv%d) %s) #x02) #x02 #x01)", T, t, ZERO); if (p == DB_DEC) first = F; /* 01 current key, 02 an older one */
+    if (first) bprintf(&d, "(ite (= cj%d %s) %s (select (datT%d cv%d) cj%d))", t, ZERO, first, T, t, t); else bprintf(&d, "(select (datT%d cv%d) cj%d)", T, t, t);
+    bprintf(b, "(let ((cn%d %.*s)) (mkT%d cn%d (lambda ((cj%d (_ BitVec 64))) (ite (bvult cj%d cn%d) %.*s #x00)))))", t, (int)n.n, n.p, T, t, t, t, t, (int)d.n, d.p);
+    free(n.p); free(d.p); return 1;
+}
+static int fx_smt_call(Buf *b, Node *e) {
+    Def *c = defs[e->a]; int p = c->native - 1, t = smt_tmp++, T = T_BYTES; Buf args = { 0 };
+    bput(b, "(let (", 6); for (int i = 0; i < e->n; i++) { bprintf(b, "(fa%d_%d ", t, i); if (!smt(b, e->kid[i])) return 0; bput(b, ")", 1); bprintf(&args, " fa%d_%d", t, i); } bput(b, ") ", 2);
+    Node *y; int law = 0;
+    if (p == DB_SIGV && fx_is(y = fx_see(e->kid[2]), DB_SIGN)) { /* K = "E" ++ (public-key N), M = M2 */
+        bprintf(b, "(let ((fn%d ", t); if (!smt(b, y->kid[0])) return 0; bprintf(b, ") (fm%d ", t); if (!smt(b, y->kid[1])) return 0; bprintf(b, ")) (let ((fk%d ", t);
+        char a1[32]; snprintf(a1, sizeof a1, " fn%d", t); if (!fx_uf(b, DB_PUBKEY, a1)) return 0;
+        bprintf(b, ")) (ite (and (= fa%d_1 fm%d) (= fa%d_0 (mkT%d (bvadd (lenT%d fk%d) %s) (lambda ((fj%d (_ BitVec 64))) (ite (= fj%d %s) #x45 (select (datT%d fk%d) (bvsub fj%d %s))))))) %s ",
+            t, t, t, T, T, t, ONE, t, t, ZERO, T, t, t, ONE, ONE); law = 2; }
+    if (p == DB_DEC && fx_is(y = fx_see(e->kid[2]), DB_ENC)) { /* N = N2, X = X2: 01 ++ P */
+        bprintf(b, "(ite (and (= fa%d_0 ", t); if (!smt(b, y->kid[0])) return 0; bprintf(b, ") (= fa%d_1 ", t); if (!smt(b, y->kid[1])) return 0;
+        bprintf(b, ")) (let ((fp%d ", t); if (!smt(b, y->kid[2])) return 0;
+        bprintf(b, ")) (mkT%d (bvadd (lenT%d fp%d) %s) (lambda ((fj%d (_ BitVec 64))) (ite (= fj%d %s) #x01 (select (datT%d fp%d) (bvsub fj%d %s)))))) ", T, T, t, ONE, t, t, ZERO, T, t, t, ONE); law = 1; }
+    int ok = fx_uf(b, p, args.p); free(args.p); if (!ok) return 0;
+    if (law) bput(b, law == 2 ? ")))" : ")", law == 2 ? 3 : 1); bput(b, ")", 1); return 1;
+}
 static int db_smt_call(Buf *b, Node *e) {
     int p = defs[e->a]->native - 1, t = smt_tmp++; Buf s0 = { 0 }; db_smt_sort(&s0); free(s0.p);
 #define K(i) do { if (!smt(b, e->kid[i])) return 0; } while (0)
@@ -622,7 +676,8 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_FILE_REF: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_ENC: case DB_DEC: case DB_DECH: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_ENC: case DB_DEC: case DB_DECH: return fx_smt_call(b, e);
+    case DB_FILE_REF: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;
     case DB_FLINK: { int T = T_BYTES; /* concatenation; both data arrays are canonical, so the result's is too */

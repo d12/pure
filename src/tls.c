@@ -1,4 +1,5 @@
 /* ------------------------------------------------------------ TLS 1.3 client (RFC 8446), in-tree
+ * The oracle engine: src/foreign_tls.c serves the same interface over AWS-LC and runs this one only under PURE_CRYPTO=own.
  * Only what outgoing calls to services like S3 and Google APIs need, and nothing a server can steer
  * into a weaker mode: TLS 1.3 only, TLS_AES_128_GCM_SHA256 (the suite every TLS 1.3 server must
  * offer), X25519 key exchange, server certificates signed with RSA (PKCS#1 v1.5 or PSS) or ECDSA on
@@ -7,7 +8,7 @@
  * No resumption, 0-RTT, client certificates or renegotiation.  A HelloRetryRequest (a server that
  * wants another group) fails the handshake: nothing has been sent, so the call reports transport 1.
  *
- * The engine does no I/O ("sans-I/O"): tls_feed takes bytes read from the socket, t->out holds bytes
+ * The engine does no I/O ("sans-I/O"): own_tls_feed takes bytes read from the socket, t->out holds bytes
  * to write, t->app collects decrypted application data.  The same engine therefore serves the
  * non-blocking epoll client in src/client.c and the blocking one used by `pure backup` (src/s3.c). */
 /* a public key: RSA (n, e) or an EC point on curve 0 (P-256) or 1 (P-384) */
@@ -51,11 +52,11 @@ static int cert_parse(const u8 *p, size_t n, Cert *c) {
 /* does the signature on c verify with key k?  hash and padding from c's signature algorithm */
 static int cert_sig_ok(const Cert *c, const PubKey *k) {
     int hl = oid_is(c->sigalg, OID_RSA256) || oid_is(c->sigalg, OID_ECDSA256) ? 32 : oid_is(c->sigalg, OID_RSA384) || oid_is(c->sigalg, OID_ECDSA384) ? 48 : oid_is(c->sigalg, OID_RSA512) ? 64 : 0;
-    if (!hl) return 0; u8 h[64]; hash_n(hl, c->tbs.p, c->tbs.n, h);
-    if (k->kind == 1 && (oid_is(c->sigalg, OID_RSA256) || oid_is(c->sigalg, OID_RSA384) || oid_is(c->sigalg, OID_RSA512))) return rsa_pkcs1_verify(k->n.p, k->n.n, k->e.p, k->e.n, hl, h, c->sig.p, c->sig.n);
+    if (!hl) return 0; u8 h[64]; own_hash_n(hl, c->tbs.p, c->tbs.n, h);
+    if (k->kind == 1 && (oid_is(c->sigalg, OID_RSA256) || oid_is(c->sigalg, OID_RSA384) || oid_is(c->sigalg, OID_RSA512))) return own_rsa_pkcs1_verify(k->n.p, k->n.n, k->e.p, k->e.n, hl, h, c->sig.p, c->sig.n);
     if (k->kind == 2 && (oid_is(c->sigalg, OID_ECDSA256) || oid_is(c->sigalg, OID_ECDSA384))) {
         Der s = c->sig, seq, r, ss; if (!der_want(&s, 0x30, &seq) || !der_want(&seq, 0x02, &r) || !der_want(&seq, 0x02, &ss)) return 0;
-        return ecdsa_verify(k->curve, k->pt.p, k->pt.n, h, hl, r.p, r.n, ss.p, ss.n); }
+        return own_ecdsa_verify(k->curve, k->pt.p, k->pt.n, h, hl, r.p, r.n, ss.p, ss.n); }
     return 0;
 }
 
@@ -68,7 +69,7 @@ static size_t b64dec(const char *s, size_t n, u8 *o) {
         if (v < 0) continue; acc = acc << 6 | v; bits += 6; if (bits >= 8) { bits -= 8; o[k++] = acc >> bits; } }
     return k;
 }
-static int tls_load_ca(const char *path) { /* returns how many certificates were loaded */
+static int own_tls_load_ca(const char *path) { /* returns how many certificates were loaded */
     FILE *f = fopen(path, "rb"); if (!f) return 0; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     char *s = xmalloc(n + 1); if (fread(s, 1, n, f) != (size_t)n) n = 0; s[n] = 0; fclose(f);
     for (char *p = s; (p = strstr(p, "-----BEGIN CERTIFICATE-----"));) { p += 27; char *e = strstr(p, "-----END CERTIFICATE-----"); if (!e) break;
@@ -101,23 +102,23 @@ static const char *chain_verify(Cert *cs, int n, const char *host, i64 now) {
 }
 
 /* ---- the connection */
-typedef struct { Gcm g; u8 iv[12]; u64 seq; } Dir;
+typedef struct { OwnGcm g; u8 iv[12]; u64 seq; } Dir;
 typedef struct {
     char host[256]; int st; const char *err; /* st: 1 awaiting ServerHello, 2 encrypted handshake, 3 established, 4 closed by close_notify, -1 failed */
-    u8 priv[32], hs[32], chs[32], shs[32], cats[32], sats[32]; Sha256 tr; Dir rd, wr; int rd_on;
+    u8 priv[32], hs[32], chs[32], shs[32], cats[32], sats[32]; OwnSha256 tr; Dir rd, wr; int rd_on;
     Buf in, hsb, app, out; size_t in_off, app_off; /* in: undecoded records; hsb: handshake bytes not yet a whole message */
     Cert chain[10]; int nchain; u8 *certmsg; int verified;
-} Tls;
-static void dir_set(Dir *d, const u8 *secret) { u8 k[16]; hkdf_label(secret, "key", 0, 0, k, 16); hkdf_label(secret, "iv", 0, 0, d->iv, 12); gcm_init(&d->g, k); d->seq = 0; }
+} OwnTls;
+static void dir_set(Dir *d, const u8 *secret) { u8 k[16]; hkdf_label(secret, "key", 0, 0, k, 16); hkdf_label(secret, "iv", 0, 0, d->iv, 12); own_gcm_init(&d->g, k); d->seq = 0; }
 static void nonce(const Dir *d, u8 *n) { memcpy(n, d->iv, 12); for (int i = 0; i < 8; i++) n[4 + i] ^= d->seq >> (56 - 8 * i); }
-static void rec_send(Tls *t, int type, const u8 *p, size_t n) { /* encrypted under wr */
+static void rec_send(OwnTls *t, int type, const u8 *p, size_t n) { /* encrypted under wr */
     while (n || type != 23) { size_t k = n > 16384 ? 16384 : n; u8 hdr[5] = { 23, 3, 3, (k + 17) >> 8, (u8)(k + 17) }, nn[12], *buf = xmalloc(k + 1 + 16);
-        memcpy(buf, p, k); buf[k] = type; u8 *ct = xmalloc(k + 17); nonce(&t->wr, nn); gcm_seal(&t->wr.g, nn, hdr, 5, buf, k + 1, ct); t->wr.seq++;
+        memcpy(buf, p, k); buf[k] = type; u8 *ct = xmalloc(k + 17); nonce(&t->wr, nn); own_gcm_seal(&t->wr.g, nn, hdr, 5, buf, k + 1, ct); t->wr.seq++;
         bput(&t->out, hdr, 5); bput(&t->out, ct, k + 17); free(buf); free(ct); p += k; n -= k; if (type != 23) break; }
 }
-static int tls_fail(Tls *t, const char *e) { if (t->st != -1) t->err = e; t->st = -1; return -1; }
-static Tls *tls_new(const char *host) {
-    Tls *t = xcalloc(1, sizeof *t); snprintf(t->host, sizeof t->host, "%s", host); t->st = 1; sha256_init(&t->tr);
+static int own_tls_fail(OwnTls *t, const char *e) { if (t->st != -1) t->err = e; t->st = -1; return -1; }
+static OwnTls *own_tls_new(const char *host) {
+    OwnTls *t = xcalloc(1, sizeof *t); snprintf(t->host, sizeof t->host, "%s", host); t->st = 1; own_sha256_init(&t->tr);
     u8 rnd[32], sid[32], pub[32], nine[32] = { 9 }; rand_bytes(rnd, 32); rand_bytes(sid, 32); rand_bytes(t->priv, 32); x25519(pub, t->priv, nine);
     u8 m[512]; size_t n = 4; size_t hn = strlen(t->host);
 #define P8(v) m[n++] = (u8)(v)
@@ -133,97 +134,97 @@ static Tls *tls_new(const char *host) {
     P16(51); P16(38); P16(36); P16(0x001d); P16(32); PB(pub, 32);                                      /* key_share */
     P16(16); P16(11); P16(9); P8(8); PB("http/1.1", 8);                                                 /* ALPN */
     m[el] = (n - el - 2) >> 8; m[el + 1] = n - el - 2;
-    m[0] = 1; m[1] = (n - 4) >> 16; m[2] = (n - 4) >> 8; m[3] = n - 4; sha256_up(&t->tr, m, n);
+    m[0] = 1; m[1] = (n - 4) >> 16; m[2] = (n - 4) >> 8; m[3] = n - 4; own_sha256_up(&t->tr, m, n);
     u8 hdr[5] = { 22, 3, 1, n >> 8, (u8)n }; bput(&t->out, hdr, 5); bput(&t->out, m, n);
 #undef P8
 #undef P16
 #undef PB
     return t;
 }
-static void tls_free(Tls *t) { if (!t) return; free(t->in.p); free(t->hsb.p); free(t->app.p); free(t->out.p); free(t->certmsg); free(t); }
+static void own_tls_free(OwnTls *t) { if (!t) return; free(t->in.p); free(t->hsb.p); free(t->app.p); free(t->out.p); free(t->certmsg); free(t); }
 static const u8 HRR[32] = { 0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C };
-static int on_server_hello(Tls *t, const u8 *b, size_t n) {
-    if (n < 2 + 32 + 1) return tls_fail(t, "short ServerHello"); if (!memcmp(b + 2, HRR, 32)) return tls_fail(t, "server asked for another key exchange group (HelloRetryRequest)");
-    size_t o = 34, sl = b[o++]; o += sl; if (o + 3 + 2 > n) return tls_fail(t, "short ServerHello");
-    if (b[o] != 0x13 || b[o + 1] != 0x01) return tls_fail(t, "server chose another cipher suite"); o += 3;
-    size_t el = b[o] << 8 | b[o + 1]; o += 2; if (o + el > n) return tls_fail(t, "short ServerHello");
+static int on_server_hello(OwnTls *t, const u8 *b, size_t n) {
+    if (n < 2 + 32 + 1) return own_tls_fail(t, "short ServerHello"); if (!memcmp(b + 2, HRR, 32)) return own_tls_fail(t, "server asked for another key exchange group (HelloRetryRequest)");
+    size_t o = 34, sl = b[o++]; o += sl; if (o + 3 + 2 > n) return own_tls_fail(t, "short ServerHello");
+    if (b[o] != 0x13 || b[o + 1] != 0x01) return own_tls_fail(t, "server chose another cipher suite"); o += 3;
+    size_t el = b[o] << 8 | b[o + 1]; o += 2; if (o + el > n) return own_tls_fail(t, "short ServerHello");
     const u8 *spub = 0; int v13 = 0;
-    for (size_t e = o; e + 4 <= o + el;) { int ty = b[e] << 8 | b[e + 1]; size_t ln = b[e + 2] << 8 | b[e + 3]; const u8 *d = b + e + 4; if (e + 4 + ln > o + el) return tls_fail(t, "bad extension");
+    for (size_t e = o; e + 4 <= o + el;) { int ty = b[e] << 8 | b[e + 1]; size_t ln = b[e + 2] << 8 | b[e + 3]; const u8 *d = b + e + 4; if (e + 4 + ln > o + el) return own_tls_fail(t, "bad extension");
         if (ty == 43 && ln == 2 && d[0] == 3 && d[1] == 4) v13 = 1;
         if (ty == 51 && ln == 36 && d[0] == 0 && d[1] == 0x1d && d[2] == 0 && d[3] == 32) spub = d + 4;
         e += 4 + ln; }
-    if (!v13) return tls_fail(t, "server does not speak TLS 1.3"); if (!spub) return tls_fail(t, "no X25519 key share");
-    u8 ss[32], z[32] = { 0 }, early[32], der[32], h0[32], th[32]; x25519(ss, t->priv, spub); u8 acc = 0; for (int i = 0; i < 32; i++) acc |= ss[i]; if (!acc) return tls_fail(t, "degenerate key share");
-    sha256("", 0, h0); hkdf_extract(z, 32, z, 32, early); hkdf_label(early, "derived", h0, 32, der, 32); hkdf_extract(der, 32, ss, 32, t->hs);
-    sha256_fin(&t->tr, th); hkdf_label(t->hs, "c hs traffic", th, 32, t->chs, 32); hkdf_label(t->hs, "s hs traffic", th, 32, t->shs, 32);
+    if (!v13) return own_tls_fail(t, "server does not speak TLS 1.3"); if (!spub) return own_tls_fail(t, "no X25519 key share");
+    u8 ss[32], z[32] = { 0 }, early[32], der[32], h0[32], th[32]; x25519(ss, t->priv, spub); u8 acc = 0; for (int i = 0; i < 32; i++) acc |= ss[i]; if (!acc) return own_tls_fail(t, "degenerate key share");
+    own_sha256("", 0, h0); hkdf_extract(z, 32, z, 32, early); hkdf_label(early, "derived", h0, 32, der, 32); hkdf_extract(der, 32, ss, 32, t->hs);
+    own_sha256_fin(&t->tr, th); hkdf_label(t->hs, "c hs traffic", th, 32, t->chs, 32); hkdf_label(t->hs, "s hs traffic", th, 32, t->shs, 32);
     dir_set(&t->rd, t->shs); dir_set(&t->wr, t->chs); t->rd_on = 1; t->st = 2; return 0;
 }
-static int on_certificate(Tls *t, const u8 *b, size_t n) {
-    if (n < 4) return tls_fail(t, "bad Certificate"); size_t o = 1 + b[0]; if (o + 3 > n) return tls_fail(t, "bad Certificate");
-    size_t ll = b[o] << 16 | b[o + 1] << 8 | b[o + 2]; o += 3; if (o + ll > n) return tls_fail(t, "bad Certificate");
+static int on_certificate(OwnTls *t, const u8 *b, size_t n) {
+    if (n < 4) return own_tls_fail(t, "bad Certificate"); size_t o = 1 + b[0]; if (o + 3 > n) return own_tls_fail(t, "bad Certificate");
+    size_t ll = b[o] << 16 | b[o + 1] << 8 | b[o + 2]; o += 3; if (o + ll > n) return own_tls_fail(t, "bad Certificate");
     free(t->certmsg); t->certmsg = xmalloc(n); memcpy(t->certmsg, b, n); b = t->certmsg; t->nchain = 0; /* the chain points into this copy */
-    for (size_t e = o; e + 3 <= o + ll && t->nchain < 10;) { size_t cl = b[e] << 16 | b[e + 1] << 8 | b[e + 2]; e += 3; if (e + cl + 2 > o + ll) return tls_fail(t, "bad Certificate");
-        if (!cert_parse(b + e, cl, &t->chain[t->nchain++])) return tls_fail(t, "unparseable certificate"); e += cl; size_t xl = b[e] << 8 | b[e + 1]; e += 2 + xl; }
-    const char *err = chain_verify(t->chain, t->nchain, t->host, time(0)); if (err) return tls_fail(t, err);
-    if (t->chain[0].key.kind <= 0) return tls_fail(t, "unsupported server key"); t->verified = 1; return 0;
+    for (size_t e = o; e + 3 <= o + ll && t->nchain < 10;) { size_t cl = b[e] << 16 | b[e + 1] << 8 | b[e + 2]; e += 3; if (e + cl + 2 > o + ll) return own_tls_fail(t, "bad Certificate");
+        if (!cert_parse(b + e, cl, &t->chain[t->nchain++])) return own_tls_fail(t, "unparseable certificate"); e += cl; size_t xl = b[e] << 8 | b[e + 1]; e += 2 + xl; }
+    const char *err = chain_verify(t->chain, t->nchain, t->host, time(0)); if (err) return own_tls_fail(t, err);
+    if (t->chain[0].key.kind <= 0) return own_tls_fail(t, "unsupported server key"); t->verified = 1; return 0;
 }
-static int on_cert_verify(Tls *t, const u8 *b, size_t n, const u8 *th) {
-    if (n < 4 || !t->verified) return tls_fail(t, "CertificateVerify out of order"); int alg = b[0] << 8 | b[1]; size_t sl = b[2] << 8 | b[3]; if (4 + sl != n) return tls_fail(t, "bad CertificateVerify");
+static int on_cert_verify(OwnTls *t, const u8 *b, size_t n, const u8 *th) {
+    if (n < 4 || !t->verified) return own_tls_fail(t, "CertificateVerify out of order"); int alg = b[0] << 8 | b[1]; size_t sl = b[2] << 8 | b[3]; if (4 + sl != n) return own_tls_fail(t, "bad CertificateVerify");
     u8 msg[64 + 34 + 32]; memset(msg, 32, 64); memcpy(msg + 64, "TLS 1.3, server CertificateVerify", 34); memcpy(msg + 98, th, 32);
     const PubKey *k = &t->chain[0].key; int hl = alg == 0x0403 || alg == 0x0804 ? 32 : alg == 0x0503 || alg == 0x0805 ? 48 : alg == 0x0806 ? 64 : 0; u8 h[64];
-    if (!hl) return tls_fail(t, "unsupported CertificateVerify algorithm"); hash_n(hl, msg, sizeof msg, h); int ok = 0;
-    if (k->kind == 1 && alg >= 0x0804) ok = rsa_pss_verify(k->n.p, k->n.n, k->e.p, k->e.n, hl, h, b + 4, sl);
+    if (!hl) return own_tls_fail(t, "unsupported CertificateVerify algorithm"); own_hash_n(hl, msg, sizeof msg, h); int ok = 0;
+    if (k->kind == 1 && alg >= 0x0804) ok = own_rsa_pss_verify(k->n.p, k->n.n, k->e.p, k->e.n, hl, h, b + 4, sl);
     if (k->kind == 2 && (alg == 0x0403 || alg == 0x0503) && k->curve == (alg == 0x0503)) { Der s = { b + 4, sl }, seq, r, ss;
-        if (der_want(&s, 0x30, &seq) && der_want(&seq, 0x02, &r) && der_want(&seq, 0x02, &ss)) ok = ecdsa_verify(k->curve, k->pt.p, k->pt.n, h, hl, r.p, r.n, ss.p, ss.n); }
-    return ok ? (t->verified = 2, 0) : tls_fail(t, "server signature does not verify");
+        if (der_want(&s, 0x30, &seq) && der_want(&seq, 0x02, &r) && der_want(&seq, 0x02, &ss)) ok = own_ecdsa_verify(k->curve, k->pt.p, k->pt.n, h, hl, r.p, r.n, ss.p, ss.n); }
+    return ok ? (t->verified = 2, 0) : own_tls_fail(t, "server signature does not verify");
 }
-static int on_finished(Tls *t, const u8 *b, size_t n, const u8 *th) {
-    if (t->verified != 2) return tls_fail(t, "Finished before CertificateVerify");
-    u8 fk[32], want[32]; hkdf_label(t->shs, "finished", 0, 0, fk, 32); hmac256(fk, 32, th, 32, want); u8 d = n != 32; for (size_t i = 0; i < 32 && i < n; i++) d |= want[i] ^ b[i];
-    if (d) return tls_fail(t, "server Finished does not verify");
+static int on_finished(OwnTls *t, const u8 *b, size_t n, const u8 *th) {
+    if (t->verified != 2) return own_tls_fail(t, "Finished before CertificateVerify");
+    u8 fk[32], want[32]; hkdf_label(t->shs, "finished", 0, 0, fk, 32); own_hmac256(fk, 32, th, 32, want); u8 d = n != 32; for (size_t i = 0; i < 32 && i < n; i++) d |= want[i] ^ b[i];
+    if (d) return own_tls_fail(t, "server Finished does not verify");
     return 0;
 }
-static void after_finished(Tls *t) { /* transcript now runs through the server Finished */
-    u8 th[32], fk[32], vd[32], der[32], ms[32], h0[32], z[32] = { 0 }; sha256_fin(&t->tr, th);
-    sha256("", 0, h0); hkdf_label(t->hs, "derived", h0, 32, der, 32); hkdf_extract(der, 32, z, 32, ms);
+static void after_finished(OwnTls *t) { /* transcript now runs through the server Finished */
+    u8 th[32], fk[32], vd[32], der[32], ms[32], h0[32], z[32] = { 0 }; own_sha256_fin(&t->tr, th);
+    own_sha256("", 0, h0); hkdf_label(t->hs, "derived", h0, 32, der, 32); hkdf_extract(der, 32, z, 32, ms);
     hkdf_label(ms, "c ap traffic", th, 32, t->cats, 32); hkdf_label(ms, "s ap traffic", th, 32, t->sats, 32);
-    hkdf_label(t->chs, "finished", 0, 0, fk, 32); hmac256(fk, 32, th, 32, vd);
+    hkdf_label(t->chs, "finished", 0, 0, fk, 32); own_hmac256(fk, 32, th, 32, vd);
     u8 fin[36] = { 20, 0, 0, 32 }; memcpy(fin + 4, vd, 32); static const u8 ccs[6] = { 20, 3, 3, 0, 1, 1 }; bput(&t->out, ccs, 6); /* middlebox compatibility */
     rec_send(t, 22, fin, 36); dir_set(&t->rd, t->sats); dir_set(&t->wr, t->cats); t->st = 3;
 }
-static int on_handshake_msgs(Tls *t) {
-    while (t->hsb.n >= 4) { const u8 *m = (const u8 *)t->hsb.p; size_t ln = m[1] << 16 | m[2] << 8 | m[3]; if (ln > (1 << 18)) return tls_fail(t, "handshake message too large"); if (t->hsb.n < 4 + ln) break;
-        int ty = m[0]; u8 th[32]; sha256_fin(&t->tr, th); /* transcript before this message */
-        if (t->st == 1) { if (ty != 2) return tls_fail(t, "expected ServerHello"); sha256_up(&t->tr, m, 4 + ln); if (on_server_hello(t, m + 4, ln)) return -1; }
-        else if (t->st == 2) { sha256_up(&t->tr, m, 4 + ln);
+static int on_handshake_msgs(OwnTls *t) {
+    while (t->hsb.n >= 4) { const u8 *m = (const u8 *)t->hsb.p; size_t ln = m[1] << 16 | m[2] << 8 | m[3]; if (ln > (1 << 18)) return own_tls_fail(t, "handshake message too large"); if (t->hsb.n < 4 + ln) break;
+        int ty = m[0]; u8 th[32]; own_sha256_fin(&t->tr, th); /* transcript before this message */
+        if (t->st == 1) { if (ty != 2) return own_tls_fail(t, "expected ServerHello"); own_sha256_up(&t->tr, m, 4 + ln); if (on_server_hello(t, m + 4, ln)) return -1; }
+        else if (t->st == 2) { own_sha256_up(&t->tr, m, 4 + ln);
             if (ty == 8) {} else if (ty == 11) { if (on_certificate(t, m + 4, ln)) return -1; } else if (ty == 15) { if (on_cert_verify(t, m + 4, ln, th)) return -1; }
             else if (ty == 20) { if (on_finished(t, m + 4, ln, th)) return -1; after_finished(t); }
-            else if (ty == 13) return tls_fail(t, "server wants a client certificate"); else return tls_fail(t, "unexpected handshake message"); }
+            else if (ty == 13) return own_tls_fail(t, "server wants a client certificate"); else return own_tls_fail(t, "unexpected handshake message"); }
         else { if (ty == 4) {} /* NewSessionTicket: no resumption */
             else if (ty == 24 && ln == 1) { hkdf_label(t->sats, "traffic upd", 0, 0, t->sats, 32); dir_set(&t->rd, t->sats);
                 if (m[4] == 1) { u8 ku[5] = { 24, 0, 0, 1, 0 }; rec_send(t, 22, ku, 5); hkdf_label(t->cats, "traffic upd", 0, 0, t->cats, 32); dir_set(&t->wr, t->cats); } }
-            else return tls_fail(t, "unexpected post-handshake message"); }
+            else return own_tls_fail(t, "unexpected post-handshake message"); }
         memmove(t->hsb.p, t->hsb.p + 4 + ln, t->hsb.n - 4 - ln); t->hsb.n -= 4 + ln; }
     return 0;
 }
 /* bytes from the socket; -1 on a failed handshake or a bad record (t->err says why) */
-static int tls_feed(Tls *t, const u8 *p, size_t n) {
+static int own_tls_feed(OwnTls *t, const u8 *p, size_t n) {
     if (t->st < 0) return -1; bput(&t->in, p, n);
-    while (t->in.n - t->in_off >= 5) { u8 *h = (u8 *)t->in.p + t->in_off; size_t ln = h[3] << 8 | h[4]; if (ln > 16384 + 256) return tls_fail(t, "record too large"); if (t->in.n - t->in_off < 5 + ln) break;
+    while (t->in.n - t->in_off >= 5) { u8 *h = (u8 *)t->in.p + t->in_off; size_t ln = h[3] << 8 | h[4]; if (ln > 16384 + 256) return own_tls_fail(t, "record too large"); if (t->in.n - t->in_off < 5 + ln) break;
         int ty = h[0]; u8 *body = h + 5; t->in_off += 5 + ln;
         if (ty == 20) continue; /* change_cipher_spec: compatibility noise */
-        if (ty == 21 && !t->rd_on) return tls_fail(t, "alert from server");
-        if (ty == 23 && t->rd_on) { u8 nn[12], *pt = xmalloc(ln); nonce(&t->rd, nn); if (!gcm_open(&t->rd.g, nn, h, 5, body, ln, pt)) { free(pt); return tls_fail(t, "record does not authenticate"); }
-            t->rd.seq++; size_t k = ln - 16; while (k && !pt[k - 1]) k--; if (!k) { free(pt); return tls_fail(t, "empty inner record"); } ty = pt[--k];
-            if (ty == 23) { if (t->st != 3) { free(pt); return tls_fail(t, "data before the handshake finished"); } bput(&t->app, pt, k); }
+        if (ty == 21 && !t->rd_on) return own_tls_fail(t, "alert from server");
+        if (ty == 23 && t->rd_on) { u8 nn[12], *pt = xmalloc(ln); nonce(&t->rd, nn); if (!own_gcm_open(&t->rd.g, nn, h, 5, body, ln, pt)) { free(pt); return own_tls_fail(t, "record does not authenticate"); }
+            t->rd.seq++; size_t k = ln - 16; while (k && !pt[k - 1]) k--; if (!k) { free(pt); return own_tls_fail(t, "empty inner record"); } ty = pt[--k];
+            if (ty == 23) { if (t->st != 3) { free(pt); return own_tls_fail(t, "data before the handshake finished"); } bput(&t->app, pt, k); }
             else if (ty == 22) { bput(&t->hsb, pt, k); if (on_handshake_msgs(t)) { free(pt); return -1; } }
-            else if (ty == 21) { int desc = k >= 2 ? pt[1] : -1; free(pt); if (desc == 0) { t->st = 4; return 0; } return tls_fail(t, "alert from server"); }
-            else { free(pt); return tls_fail(t, "unexpected record type"); }
+            else if (ty == 21) { int desc = k >= 2 ? pt[1] : -1; free(pt); if (desc == 0) { t->st = 4; return 0; } return own_tls_fail(t, "alert from server"); }
+            else { free(pt); return own_tls_fail(t, "unexpected record type"); }
             free(pt); continue; }
         if (ty == 22 && !t->rd_on) { bput(&t->hsb, body, ln); if (on_handshake_msgs(t)) return -1; continue; }
-        return tls_fail(t, "unexpected record"); }
+        return own_tls_fail(t, "unexpected record"); }
     if (t->in_off == t->in.n) t->in.n = t->in_off = 0; else if (t->in_off > 65536) { memmove(t->in.p, t->in.p + t->in_off, t->in.n - t->in_off); t->in.n -= t->in_off; t->in_off = 0; }
     return 0;
 }
-static void tls_send(Tls *t, const void *p, size_t n) { rec_send(t, 23, p, n); }
-static void tls_close(Tls *t) { if (t->st == 3) { u8 a[2] = { 1, 0 }; rec_send(t, 21, a, 2); } }
+static void own_tls_send(OwnTls *t, const void *p, size_t n) { rec_send(t, 23, p, n); }
+static void own_tls_close(OwnTls *t) { if (t->st == 3) { u8 a[2] = { 1, 0 }; rec_send(t, 21, a, 2); } }

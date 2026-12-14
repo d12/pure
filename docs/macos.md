@@ -33,7 +33,7 @@ Apple silicon runs no unsigned code. The file therefore carries an ad-hoc signat
 
 ## Confirming on the M2 (one session)
 
-Prerequisites: Xcode Command Line Tools (`xcode-select --install`; brings clang, make, git, `codesign`). Z3 is optional, because every claim in the repository is answered by the own solver (`brew install z3` only for the fallback).
+Prerequisites: Xcode Command Line Tools (`xcode-select --install`; brings clang, make, git, `codesign`) and cmake (`brew install cmake`), which builds AWS-LC, the vetted crypto library, once on the first `make` (`docs/foreign.md`). Z3 is optional, because every claim in the repository is answered by the own solver (`brew install z3` only for the fallback).
 
 ```bash
 git clone https://github.com/d12/pure && cd pure     # or: git pull

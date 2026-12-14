@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--max-spool")) blob_max_spool = strtoull(argv[i + 1], 0, 10);
             else if (!strcmp(argv[i], "--config")) { if (cf_n == 16) die("at most 16 --config files"); cf_files[cf_n++] = argv[i + 1]; }
             else if (!strcmp(argv[i], "--violations")) { if (!(fl_vlog = fopen(argv[i + 1], "a"))) die("cannot open %s", argv[i + 1]); } else usage(); }
-        mac_serving = 1; return serve(argv[3], port, workers < 1 ? 1 : workers, dbdir, trap, frm, hport, tick);
+        mac_serving = 1; fx_hedged = 1; return serve(argv[3], port, workers < 1 ? 1 : workers, dbdir, trap, frm, hport, tick);
     } else if (!strcmp(argv[1], "build")) {
 #if defined(__APPLE__)
         int target = T_MACOS;
