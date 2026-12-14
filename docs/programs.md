@@ -26,7 +26,7 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `dirs` | `(arr D)` | one entry per path in the previous step's `list` |
 | `removed`, `made`, `renamed` | `(arr int)` | 1 or 0 for each entry of the previous step's `remove`, `mkdir`, `rename` |
 | `stats` | `(arr S)` | one entry per path in the previous step's `stat` |
-| `ran` | `(arr Q)` | one entry per process in the previous step's `exec` |
+| `ran` | `(arr Q)` | one entry per process in the previous step's `exec`, in its order |
 | `chunk` | `bytes` | the next bytes of stdin, as many as the previous step's `pull` asked for (fewer only at the end) |
 | `eof` | `int` | 1 once stdin has ended |
 | `fetched` | `(arr R)` | one response per request in the previous step's `fetch` |
@@ -46,12 +46,15 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `mkdir` | `(arr bytes)` | directories to create, parents too (`mkdir -p`); first of all the effects |
 | `remove` | `(arr bytes)` | files or empty directories to remove, after the writes and renames |
 | `rename` | `(arr M)` | moves, after the writes |
-| `exec` | `(arr P)` | processes to run, in order, each to completion, after the removes |
+| `exec` | `(arr P)` | processes to run after the removes, each to completion; results in this order |
+| `jobs` | `int` | how many of the `exec` processes may run at once (default 1: one after another) |
 | `stat` | `(arr bytes)` | paths to describe (`lstat`) before the next step |
 | `pull` | `int` | how many bytes of stdin the next step's `chunk` should hold |
 | `fetch` | `(arr H)` | HTTP(S) requests to make, all at once, after the processes |
 
 Effects run in this order after a step: `mkdir`, `write`, `rename`, `remove`, `exec`, `fetch`, then `read`, `list`, `stat` and `pull`. `M` is `(from bytes) (to bytes)`. `S` is `(path bytes) (ok int) (kind int) (size int) (mtime int)` (kind 0 file, 1 directory, 2 symlink, 3 other; mtime in milliseconds). `P` is `(argv (arr bytes)) (stdin bytes)` (`argv[0]` is searched in `PATH`), and `Q` is `(code int) (out bytes) (err bytes)`: the exit status, 128 + a signal, or -1 if it could not start; stdin is written while stdout and stderr are read, so large outputs cannot deadlock. A program that has `chunk` and `pull` streams its input instead of naming `stdin`. The element records are bound by name too: `F` has `(path bytes) (ok int) (data bytes)`, `W` has `(path bytes) (data bytes) (append int)` (create or truncate, or append), and `D` has `(path bytes) (ok int) (names (arr bytes)) (kinds (arr int))` (names sorted bytewise without `.` and `..`; kind 1 for a directory, 0 for anything else, symlinks included, so a walk never loops). `lib/sys.pure` declares them as `sys.file`, `sys.write` and `sys.dir`, with `sys.in`/`sys.out` for one-step programs. The pairs go together: a program with `files` must have `read`, `wrote` goes with `write`, and `dirs` with `list`.
+
+**Processes.** `P` is any of `(argv (arr bytes)) (stdin bytes) (env (arr bytes)) (dir bytes) (timeout int)` (`lib/sys.pure`'s `sys.cmd`, or `sys.job` with all five): `argv[0]` is searched in `PATH`; `stdin` is fed as the process reads; `env` entries `"NAME=VALUE"` set and `"NAME"` unset, over the program's own environment; `dir` is the working directory (`""`: the program's); `timeout` in milliseconds (0: none) kills the process and everything it started (it runs in its own process group). `Q` is any of `(code int) (out bytes) (err bytes) (timedout int)` (`sys.ran`, `sys.done`): the exit status, 128 + a signal (137 after a timeout), or -1 if it did not start (no such program, or no such `dir`). With `jobs` above 1, up to that many run at once (at most 64), their output collected separately; `ran` is still in the order of `exec`. `examples/par.pure` is `xargs -P` in 25 lines: four `sleep 1` commands with `--jobs=4` take 1.02 s.
 
 **HTTP.** `H` is any of `(url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)` (`lib/sys.pure`'s `sys.req`; method `""` is GET, a header is `"name: value"`, timeout in milliseconds, 0 for 30 s, at most 10 minutes) and `R` any of `(ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)` (`sys.resp`; header names lower-cased, `sys.header r "content-type"` reads one). All of a step's requests run at once, a thread each (64 at a time), through the runtime's own client: HTTP/1.1, TLS 1.3 and 1.2 over AWS-LC checked against the system's CA store (`SSL_CERT_FILE`), IPv4, bodies up to 32 MB. Redirects are not followed (the program sees the 3xx and its `location`). `ok = 0` means no response, and `error` says why: `bad url`, `bad method`, `bad header`, `resolve`, `connect`, `timeout` or `protocol`. A program is its user's own tool, like curl, so the address policy of `pure serve`'s public endpoints does not apply. `examples/fetch.pure` is a small curl: 20 requests to a server that waits 0.5 s on each took 1.75 s in all (sandbox).
 
@@ -83,6 +86,7 @@ Typed maps built from whole arrays are `lib/map.pure` (`map<V>`, `imap<V>`), pri
 ```
 pure run lib/bytes.pure lib/sys.pure examples/grep.pure grep.main PATTERN < FILE                  # streaming filter (pull/chunk)
 pure run lib/bytes.pure lib/sys.pure examples/runner.pure run.main [--dir=DIR] CMD ARGS...     # exec, mkdir, write, rename, stat, remove
+pure run lib/bytes.pure lib/sys.pure examples/par.pure par.main [--jobs=N] [--dir=DIR] [--timeout=MS] CMD...  # exec in parallel, env, dir, timeout
 pure run lib/bytes.pure lib/sys.pure examples/wc.pure wc.main [-l] FILES...        # wc: lines, words, bytes
 pure run lib/bytes.pure lib/sys.pure examples/tree.pure tree.main [DIR] [--depth N] [--out=FILE]
 printf 'widget,3,19.99\n' | pure run lib/bytes.pure lib/sys.pure lib/decimal.pure examples/invoice.pure inv.main --rate 0.0825   # exact money
@@ -95,4 +99,4 @@ pure run lib/bytes.pure lib/sys.pure lib/sort.pure examples/wordfreq.pure wf.mai
 
 - `pure build` of a program entry writes a **bundle**: this `pure` binary with the program's source and entry appended (`src/cli.c`). Only what the entry can execute goes in: its static closure of definitions and records, the expansions that make them, and the templates (tests, claims and unused library code stay out). Started, it finds its payload, loads and compiles that source in memory (no code cache on disk) and runs the entry with `argv[1..]` as `args`, exactly as `pure run` does: `pure build lib/bytes.pure lib/sys.pure examples/wc.pure wc.main -o wc && ./wc FILES`. Built by the static ARM64 compiler (`make arm64`, `build/pure-a64`), the bundle is a statically linked ARM64 Linux executable with no dependencies (checked under qemu: `wc` 4.7 MB, same counts as on x86-64). On the sandbox Xeon a run of `wc` on `AGENTS.md` takes 4.4 ms from exec to exit (7.0 ms before pruning; 24 definitions compiled instead of about 90); a program that prints one line takes 2.5 ms in the same shell loop, where `/bin/true` takes 1.35 ms. A bundle targets the machine it was built on. Not done: an executable without the compiler inside (the step loop and effects in `_start`, as `pure build` does for int functions), which would cut the size from about 4 MB to the program's own code; the C primitives (`set`, sorting, crypto) would need a freestanding runtime for that.
 - Streaming: `pull`/`chunk` read stdin in pieces (`examples/grep.pure` filters 15 MB in 0.41 s holding one 64 KB chunk plus a partial line), and `out` is written after every step.
-- No raw sockets, permissions, environment changes for child processes, or concurrent processes yet: `exec` runs one process at a time to completion. Each would be one more output field and input field pair.
+- No raw sockets or permission changes yet. Processes are run to completion within a step: a long-lived child that the program talks to step by step is not supported.
