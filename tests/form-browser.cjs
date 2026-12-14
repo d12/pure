@@ -8,7 +8,7 @@ const fs = require("fs"), path = require("path"), os = require("os"), { execFile
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-form-"));
 const L = fs.readFileSync("examples/signup.pure", "utf8").split("\n")[0].replace("; load: ", "").split(" ").concat(["examples/signup.pure"]);
 execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, "signup.wasm"), "--step", "su.main", "--gzip"], { stdio: "inherit" });
-fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(dir, "ui-x.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js")); // as served: minified (tools/jsmin.py)
+fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(dir, "ui-x.js")); for (const x of ["ui-y", "ui-net", "ui-dev"]) fs.copyFileSync("framework/" + x + ".min.js", path.join(dir, x + ".js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js")); // as served: minified (tools/jsmin.py)
 const port = 20000 + Math.floor(Math.random() * 20000);
 const srv = spawn("build/pure", ["serve", ...L, "su.serve", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
 const sleep = ms => new Promise(r => setTimeout(r, ms));

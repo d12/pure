@@ -118,6 +118,23 @@ Stage 5, Crux screens, has started with the gym's climbs list (`apps/crux/wasm/`
 
   Shim, gzipped: core with the host 3,508 bytes (was 6,087 + 393 in two files), `ui-x.js` 3,695 bytes when a page needs it. The todo page now downloads **10.1 KB gzipped** (6.6 KB module + 3.5 KB shim), against 13.9 KB before, Preact's 5.8 KB and React's 69.1 KB: about a seventh of React, 4.3 KB above Preact. wasm-check on `examples/ui.pure` is unchanged (128 agree, 0 differ, 11 traps, the server-only ones), and every browser test passes. What is left is the app's own code in Pure where a JS app borrows the browser's (JSON reading the flags and writing the POST body: about 3 KB raw; number and string building) and the shim's local names (renaming locals, as esbuild does, would save about 0.7 KB).
 
+- **The shim pushed down (round 9).** The shim is the one fixed cost every Pure front end pays, so it was cut again, with nothing moved out of Pure (JSON and text stay in the module, where the proofs see them):
+  - **A minifier that renames.** `tools/jsmin.py` now renames every variable, parameter and function a file declares to the shortest free name, most used first, and joins statements (a line break is dropped, made `;`, or kept only where a restricted production needs it), drops `;` before `}`, merges `const a; const b`, and writes `true`/`false`/`undefined` as `!0`/`!1`/`void 0`. Renaming is one map per file, so shadowing between scopes is exactly what it was; two names may share a new name only if neither occurs in a region where the other can be bound. Property names never change (`{n}` becomes `{n:new}`). Its output is within 1 to 3% of esbuild's (`ui.js` 2,854 bytes against 2,785).
+  - **A tighter core.** The host returns the reply's bytes, so the reply is no longer decoded and encoded again; `fetch` relies on the default `same-origin` credentials; the text typed before a server-rendered page resumes is replayed by comparing each field with what it held before the first patch (fewer special cases); a dead rule in the click handler went (a submit button without `data-ev` never reached it).
+  - **Finer modules.** The extras are four modules now, each loaded only when used: `ui-x.js` (drawing surfaces, keys, dialogs, files picked or dropped, downloads, the clipboard), `ui-y.js` (drags, scroll reports, enter/leave motion, the offline worker), `ui-net.js` (uploads and WebSockets, imported by `ui-x.js` on the first such effect) and `ui-dev.js` (hot reload). The core decides which by parsing a view into its template before patching: a view with an element a module handles waits for that module, so the strings it used to search the markup for are gone. Each module fills a hooks object (`H` in `framework/ui.js`: effects by kind, work after each patch, motion's enter and drop, file lines).
+
+  | Gzipped bytes | Before | After |
+  |---|---|---|
+  | `ui.js`, every page (host folded in) | 3,565 | 2,854 |
+  | the live todo demo's shim (pages branch, an older build: `ui.js` + `wasm-host.js`) | 6,486 | 2,854 |
+  | Pure Draw's shim (`ui.js` + `ui-x.js`) | 8,273 | 4,947 |
+  | `ui-x.js` | 4,705 | 2,093 |
+  | `ui-y.js` (toasts, order, biglist, offline pages) | in `ui-x.js` | 1,396 |
+  | `ui-net.js` (uploads, sockets) | in `ui-x.js` | 739 |
+  | `ui-dev.js` (development only) | in `ui-x.js` | 990 |
+
+  The todo page now downloads **9.5 KB gzipped** (6.6 KB module + 2.9 KB shim). All browser checks pass on the minified copies (`tests/*-browser.cjs`, `tests/ui-hot.cjs`, `tests/crux-wasm.cjs`, `tests/excalidraw-browser.cjs`, `tests/excalidraw-static.cjs`). What is left in the core is the work every page needs: reading replies, the keyed patcher, delegated events with IME care, fetch, history, timers, focus, storage, the network and locale events, and resuming a server-rendered page.
+
 The Crux port is paused. The next front-end work is the framework and proofs for UIs.
 
 ## The short answer
