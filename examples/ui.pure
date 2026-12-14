@@ -100,23 +100,31 @@
 (test todo-main-reply-unlocks (let o (todo.main (new todo.in (todo.run (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add)))) (ui.msg "saved" "201" "{}")))
   (== (. todo.model saving (. todo.out state o)) 0)))
 
-; ---- claims about every event, so (by induction from todo.init) about every sequence of presses.  A claim
-; cannot take a free (arr bytes) yet (docs/frontend-wasm.md, "What the prover lacks"), so the model is built from
-; free scalars and a list of k copies of a free item x; none of these claims depends on the items.
-(def todo.m (k (x bytes) (d bytes) s (n bytes)) todo.model (new todo.model (arr (min k 8) i x) d s n))
+; ---- claims about every event in every model, so (by induction from todo.init) about every sequence of presses.  The
+; model is a claim's free parameter, its list of items included (src/smt.c builds a free (arr bytes) element by element).
 ; saving stays a flag: with the initial model's 0, it is 0 or 1 after any sequence of events
-(prove todo-saving-is-a-flag (k (x bytes) (d bytes) s (n bytes) (e todo.event))
-  (let s2 (. todo.model saving (. todo.step model (todo.update (todo.m k x d s n) e)))
-    (or (not (or (== s 0) (== s 1))) (or (== s2 0) (== s2 1)))))
+(prove todo-saving-is-a-flag ((m todo.model) (e todo.event))
+  (let s (. todo.model saving m) (let s2 (. todo.model saving (. todo.step model (todo.update m e)))
+    (or (not (or (== s 0) (== s 1))) (or (== s2 0) (== s2 1))))))
 ; at most one save in flight: no event sends a request while one is pending
-(prove todo-one-save-at-a-time (k (x bytes) (d bytes) s (n bytes) (e todo.event))
-  (or (== s 0) (case todo.fx (. todo.step fx (todo.update (todo.m k x d s n) e)) (none () 1) (post (u b) 0))))
+(prove todo-one-save-at-a-time ((m todo.model) (e todo.event))
+  (or (== (. todo.model saving m) 0) (case todo.fx (. todo.step fx (todo.update m e)) (none () 1) (post (u b) 0))))
 ; a request is never blank, and it carries exactly the item the list gained
-(prove todo-post-is-the-new-item (k (x bytes) (d bytes) s (n bytes) (e todo.event))
-  (let m (todo.m k x d s n) (let st (todo.update m e) (case todo.fx (. todo.step fx st) (none () 1)
-    (post (u b) (and (> (len b) 0) (bytes-same b (get (. todo.model items (. todo.step model st)) (len (. todo.model items m)) ""))))))))
-(prove wrong-todo-add-always-posts (k (x bytes) (d bytes) s (n bytes))
-  (case todo.fx (. todo.step fx (todo.update (todo.m k x d s n) (make todo.event add))) (none () 0) (post (u b) 1)))
+(prove todo-post-is-the-new-item ((m todo.model) (e todo.event))
+  (let st (todo.update m e) (case todo.fx (. todo.step fx st) (none () 1)
+    (post (u b) (and (> (len b) 0) (bytes-same b (get (. todo.model items (. todo.step model st)) (len (. todo.model items m)) "")))))))
+; no event but remove loses or changes an item: every item before is still there, at the same place
+(def todo.removes ((e todo.event)) (case todo.event e (remove (i) 1) (ignore () 0) (typed (t) 0) (add () 0) (saved (ok) 0)))
+(prove todo-items-kept ((m todo.model) (e todo.event) i)
+  (let a (. todo.model items m) (let b (. todo.model items (. todo.step model (todo.update m e)))
+    (or (or (todo.removes e) (or (< i 0) (>= i (len a)))) (and (>= (len b) (len a)) (bytes-same (get a i "") (get b i "")))))))
+; remove i takes out item i and nothing else: the items after it move up by one
+(prove todo-remove-drops-one ((m todo.model) i j)
+  (let a (. todo.model items m) (let b (. todo.model items (. todo.step model (todo.update m (make todo.event remove i))))
+    (or (or (< i 0) (>= i (len a))) (and (== (len b) (- (len a) 1))
+      (or (or (< j 0) (>= j (len b))) (bytes-same (get b j "") (get a (if (< j i) j (+ j 1)) ""))))))))
+(prove wrong-todo-add-always-posts ((m todo.model))
+  (case todo.fx (. todo.step fx (todo.update m (make todo.event add))) (none () 0) (post (u b) 1)))
 
 ; ---- the server: the page rendered by the same first step the browser runs, the module and shim as static files,
 ; and a stand-in for the API (a real app saves to its db; "fail" answers 500, for the error path)

@@ -506,6 +506,23 @@ static void z3_model(char *out, int cap) { /* reads one balanced s-expression */
  * record from its fields.  Arrays of blocks would need every element to be
  * canonical, which needs a quantifier: outside the fragment for now. */
 static Buf cex_vars; static u64 smt_maxlen = 1ULL << 32; /* bounded mode lowers it */
+/* term x of type t made canonical as smt_canon builds a parameter: lengths clamped to [0, max], data past the length the
+ * default, records field by field, arrays of blocks element by element (a lambda per level, so no quantifier).  Sums are
+ * not yet: a free tag would need a tester per variant. */
+static int smt_canon_term(Buf *b, int t, const char *x) {
+    static int k; if (tkind[t] == 0) { bprintf(b, "%s", x); return 1; }
+    if (tkind[t] == 3 && defs[telem[t]]->nv) return 0;
+    if (tkind[t] == 4) return 0;
+    int n = k++;
+    if (tkind[t] == 3) { Def *r = defs[telem[t]]; bprintf(b, "(let ((cc%d %s)) (mkT%d", n, x, t);
+        for (int f = 0; f < r->nf; f++) { char sub[64]; snprintf(sub, sizeof sub, "(fT%d_%d cc%d)", t, f, n); bput(b, " ", 1); if (!smt_canon_term(b, r->fty[f], sub)) return 0; }
+        bput(b, "))", 2); return 1; }
+    bprintf(b, "(let ((cc%d %s)) (let ((cl%d (ite (bvule (lenT%d cc%d) #x%016llx) (lenT%d cc%d) %s))) (mkT%d cl%d (lambda ((ck%d (_ BitVec 64))) (ite (bvult ck%d cl%d) ",
+            n, x, n, t, n, (unsigned long long)smt_maxlen, t, n, ZERO, t, n, n, n, n);
+    char sub[64]; snprintf(sub, sizeof sub, "(select (datT%d cc%d) ck%d)", t, n, n);
+    if (t == T_BYTES || tkind[telem[t]] == 0) bput(b, sub, strlen(sub)); else if (!smt_canon_term(b, telem[t], sub)) return 0;
+    bput(b, " ", 1); if (t == T_BYTES) bput(b, "#x00", 4); else smt_dflt(b, telem[t]); bput(b, ")))))", 5); return 1;
+}
 static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
     if (tkind[t] == 0) { bprintf(decl, "(declare-const %s (_ BitVec 64))\n", path); bprintf(val, "%s", path); bprintf(&cex_vars, " %s", path); return 1; }
     if (tkind[t] == 3 && defs[telem[t]]->nv) { Def *r = defs[telem[t]]; /* a free tag in [0, nv) picks the variant */
@@ -518,7 +535,13 @@ static int smt_canon(Buf *decl, Buf *val, int t, const char *path) {
         for (int f = 0; f < r->nf; f++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, f); bput(val, " ", 1); if (!smt_canon(decl, val, r->fty[f], sub)) return 0; }
         bput(val, ")", 1); return 1; }
     if (tkind[t] == 4) return db_smt_canon(decl, val, path);
-    if (t != T_BYTES && tkind[telem[t]] != 0) return 0;
+    if (t != T_BYTES && tkind[telem[t]] != 0) { /* an array of blocks: a free array of elements, each made canonical where it is read */
+        int e = telem[t]; Buf c = { 0 }; char x[300]; snprintf(x, sizeof x, "(select %s_d j%s)", path, path);
+        if (!smt_canon_term(&c, e, x)) { free(c.p); return 0; }
+        bprintf(decl, "(declare-const %s_n (_ BitVec 64))\n(declare-const %s_d (Array (_ BitVec 64) ", path, path); smt_sort(decl, e);
+        bprintf(decl, "))\n(assert (and (bvsge %s_n %s) (bvsle %s_n #x%016llx)))\n(define-fun %s_v () ", path, ZERO, path, (unsigned long long)smt_maxlen, path); smt_sort(decl, t);
+        bprintf(decl, " (mkT%d %s_n (lambda ((j%s (_ BitVec 64))) (ite (bvult j%s %s_n) %.*s ", t, path, path, path, path, (int)c.n, c.p); smt_dflt(decl, e); bput(decl, "))))\n", 5);
+        bprintf(val, "%s_v", path); bprintf(&cex_vars, " %s_n %s_d", path, path); free(c.p); return 1; }
     const char *es = t == T_BYTES ? "(_ BitVec 8)" : "(_ BitVec 64)";
     bprintf(decl, "(declare-const %s_n (_ BitVec 64))\n(declare-const %s_d (Array (_ BitVec 64) %s))\n(assert (and (bvsge %s_n %s) (bvsle %s_n #x%016llx)))\n", path, path, es, path, ZERO, path, (unsigned long long)smt_maxlen);
     bprintf(val, "(mkT%d %s_n (lambda ((j (_ BitVec 64))) (ite (bvult j %s_n) (select %s_d j) %s)))", t, path, path, path, t == T_BYTES ? "#x00" : ZERO);
@@ -580,6 +603,22 @@ static MX *model_of(const char *var) { /* (get-value (var)) -> its term */
     char q[300], buf[1 << 16]; snprintf(q, sizeof q, "(get-value (%s))\n", var); fputs(q, z3in); fflush(z3in); z3_model(buf, sizeof buf);
     char *keep = strdup(buf); mx_p = keep; MX *m = mx_read(); if (m->nk == 1 && m->k[0]->nk == 2) return m->k[0]->k[1]; return NULL;
 }
+/* a value from the model by asking for its parts as terms (an array of blocks: smt_canon's P_v), each block small */
+static int build_term(int t, const char *x, i64 *out) {
+    MX *m; u64 v; char *sub = xmalloc(strlen(x) + 80); int ok = 0;
+    if (tkind[t] == 0) { m = model_of(x); ok = m && mx_bv(m, &v); *out = (i64)v; free(sub); return ok; }
+    if (tkind[t] == 3 && !defs[telem[t]]->nv) { Def *r = defs[telem[t]]; i64 f[256];
+        for (int i = 0; i < r->nf; i++) { sprintf(sub, "(fT%d_%d %s)", t, i, x); if (!build_term(r->fty[i], sub, &f[i])) { free(sub); return 0; } }
+        u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * r->nf; *(i64 *)p = r->nf; memcpy((i64 *)p + 1, f, 8 * r->nf); *out = p; free(sub); return 1; }
+    if (tkind[t] != 1 && tkind[t] != 2) { free(sub); return 0; }
+    sprintf(sub, "(lenT%d %s)", t, x); m = model_of(sub); u64 n; if (!m || !mx_bv(m, &n) || n > 4096) { free(sub); return 0; }
+    int byte = t == T_BYTES, blk = !byte && tkind[telem[t]] != 0; i64 *el = xmalloc((n + 1) * 8);
+    for (u64 j = 0; j < n; j++) { sprintf(sub, "(select (datT%d %s) #x%016llx)", t, x, (unsigned long long)j);
+        if (blk) { if (!build_term(telem[t], sub, &el[j])) { free(el); free(sub); return 0; } } else { m = model_of(sub); if (!m || !mx_bv(m, &v)) { free(el); free(sub); return 0; } el[j] = (i64)v; } }
+    u64 *c = arena_ctl; i64 p = c[0]; c[0] += byte ? (n + 15) & ~7 : 8 + 8 * n; *(i64 *)p = n;
+    for (u64 j = 0; j < n; j++) { if (byte) ((u8 *)p)[8 + j] = (u8)el[j]; else ((i64 *)p)[1 + j] = el[j]; }
+    free(el); free(sub); *out = p; return 1;
+}
 static int build_val(int t, const char *path, i64 *out) {
     if (tkind[t] == 4) return 0; /* reading a database back from a model: not yet */
     if (tkind[t] == 0) { MX *m = model_of(path); u64 v; if (!m || !mx_bv(m, &v)) return 0; *out = (i64)v; return 1; }
@@ -590,6 +629,7 @@ static int build_val(int t, const char *path, i64 *out) {
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; i64 f[256];
         for (int i = 0; i < r->nf; i++) { char sub[256]; snprintf(sub, sizeof sub, "%s_f%d", path, i); if (!build_val(r->fty[i], sub, &f[i])) return 0; }
         u64 *c = arena_ctl; i64 p = c[0]; c[0] += 8 + 8 * r->nf; *(i64 *)p = r->nf; memcpy((i64 *)p + 1, f, 8 * r->nf); *out = p; return 1; }
+    if (t != T_BYTES && tkind[telem[t]] != 0) { char v[300]; snprintf(v, sizeof v, "%s_v", path); return build_term(t, v, out); }
     char sub[256]; snprintf(sub, sizeof sub, "%s_n", path); MX *mn = model_of(sub); u64 n; if (!mn || !mx_bv(mn, &n) || n > (1 << 24)) return 0;
     snprintf(sub, sizeof sub, "%s_d", path); MX *md = model_of(sub); if (!md) return 0;
     int byte = t == T_BYTES; u64 *c = arena_ctl; i64 p = c[0]; c[0] += byte ? (n + 15) & ~7 : 8 + 8 * n; *(i64 *)p = n;
@@ -714,7 +754,7 @@ static int prove_once(Def *p, char *cex, int cexcap) {
     const char *r = z3_check(b.p); free(b.p); int res = !strcmp(r, "unsat") ? 1 : !strcmp(r, "sat") ? 0 : -2;
     if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "claim %s: solver says %s\n", sym_name[p->sym], r);
     if (res == 0 && cex) get_cex(p, cex, cexcap);
-    if (res == 0) { int m = run_cex(p), abs = p->smt_abs;
+    if (res == 0) { int m = run_cex(p), abs = p->smt_abs; if (getenv("PURE_SMT_DEBUG")) fprintf(stderr, "claim %s: the model on the machine %s\n", sym_name[p->sym], m > 0 ? "refutes it" : m == 0 ? "does not refute it" : "could not be rebuilt");
         if (m == 0) res = abs ? -2 : -3;       /* spurious: from the abstraction, or an encoding bug */
         else if (m < 0 && abs) res = -2; }     /* cannot confirm a model that may rely on the abstraction */
     fputs("(pop)\n", z3in); fflush(z3in); return res;
