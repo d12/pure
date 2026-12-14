@@ -184,7 +184,7 @@
   (let n (len a) (fm.btrim (let o (for i 0 n o (arr (+ n 1) j 0)
       (let t (- (- (get a i 0) (get b i 0)) (get o n 0)) (if (< t 0) (set (set o i (+ t 4294967296)) n 1) (set (set o i t) n 0))))
     (arr n i (get o i 0))))))
-(def fm.ibits (x) (for i 0 64 c 0 (if (!= (fm.lsr x i) 0) (+ i 1) c))) ; bit length of an int, as unsigned
+(def fm.ibits (x) (- 64 (clz x))) ; bit length of an int, as unsigned
 (def fm.bbits ((a (arr int))) (if (== (len a) 0) 0 (+ (* 32 (- (len a) 1)) (fm.ibits (get a (- (len a) 1) 0)))))
 (def fm.bpow10 (k) (arr int) ; 10^k, base 2^32
   (fm.btrim (fm.bmul (for i 0 (/ k 9) a (arr 1 j 1) (fm.btrim (fm.bmul a 1000000000 0 4294967296))) (for i 0 (% k 9) p 1 (* p 10)) 0 4294967296)))
