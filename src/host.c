@@ -26,7 +26,7 @@ struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struc
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
     char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; } Conn; /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy, blob, state, version, stale; } InK;           /* field indices, -1 when the record lacks one */
-typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob; } OutK;
+typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob, log; } OutK;
 /* a slice of a --files mapping (src/blob.c, never unmapped) to send after the first `at` bytes of out: no copy */
 typedef struct Tail { size_t at; const u8 *p; size_t n; } Tail;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
@@ -44,6 +44,21 @@ static void cbuf(char **p, size_t *n, size_t *cap, const void *s, size_t k) { if
 static int hname_eq(const char *h, size_t hn, const char *f) { size_t fn = strlen(f); if (hn != fn) return 0; for (size_t i = 0; i < hn; i++) if (tolower((u8)h[i]) != f[i]) return 0; return 1; }
 static i64 mkbytes(const char *s, size_t n) { i64 p = arena_block(n, 1); memcpy((u8 *)p + 8, s, n); return p; }
 #define FLD(v, i) (((i64 *)(v))[1 + (i)])
+/* --log FILE (default stderr): the bytes a call returns in its (log bytes) field, written as they are, one write per
+ * call with a newline added if missing, so lines from several workers never interleave (O_APPEND; a write of up to
+ * 64 KB to a file is one append).  The host adds nothing: what a line says is the program's, which keeps request logs,
+ * audit events and their format in Pure (framework/http.pure has an access line).  At most --log-rate N lines a
+ * second per worker (default 1000): past that, lines are counted, not written, and one line says how many. */
+static int lg_fd = 2, lg_rate = 1000; static double lg_t0; static long lg_n; static u64 lg_drop, lg_lines;
+static double now(void);
+static void lg_open(const char *path) { lg_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644); if (lg_fd < 0) die("serve: cannot open --log %s", path); }
+static void lg_write(i64 b) {
+    i64 n = *(i64 *)b; if (n <= 0) return; const char *p = (const char *)b + 8; if (n > 65535) n = 65535; long k = 0; for (i64 i = 0; i < n; i++) k += p[i] == '\n'; if (p[n - 1] != '\n') k++;
+    double t = now(); if (t - lg_t0 >= 1.0) { if (lg_drop) { char m[128]; int l = snprintf(m, sizeof m, "pure serve: %llu log lines dropped (over --log-rate %d a second)\n", (unsigned long long)lg_drop, lg_rate); if (write(lg_fd, m, l) < 0) {} lg_drop = 0; } lg_t0 = t; lg_n = 0; }
+    if (lg_n + k > lg_rate) { lg_drop += k; return; } lg_n += k; lg_lines += k;
+    if (p[n - 1] == '\n') { if (write(lg_fd, p, n) < 0) {} return; }
+    char *q = xmalloc(n + 1); memcpy(q, p, n); q[n] = '\n'; if (write(lg_fd, q, n + 1) < 0) {} free(q);
+}
 /* binding by name: every field of the record must be one the host fills (or reads), with the right type */
 static int bind_field(Def *r, int i, const char *n, int ty, const char *f) { if (strcmp(sym_name[r->fname[i]], n)) return 0; if (r->fty[i] != ty) die("serve: field %s of %s must be %s", n, sym_name[r->sym], f); return 1; }
 static void in_bind_opt(InK *k, Def *r, int need_in) {
@@ -59,13 +74,14 @@ static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
-    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = k->oblob = -1; const char *un = mode == 2 ? "len" : "used";
+    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = k->oblob = k->log = -1; const char *un = mode == 2 ? "len" : "used";
     for (int i = 0; i < r->nf; i++) { if (mode != 1 && bind_field(r, i, un, T_INT, "int")) k->used = i; else if (bind_field(r, i, "out", T_BYTES, "bytes")) k->out = i;
         else if (bind_field(r, i, "close", T_INT, "int")) k->close = i; else if (mode != 1 && bind_field(r, i, "need", T_INT, "int")) k->need = i;
         else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i; else if (mode == 2 && bind_field(r, i, "want", T_BYTES, "bytes")) k->want = i;
         else if (mode != 2 && bind_field(r, i, "state", T_BYTES, "bytes")) k->state = i; else if (mode != 2 && bind_field(r, i, "topics", T_BYTES, "bytes")) k->topics = i;
+        else if (bind_field(r, i, "log", T_BYTES, "bytes")) k->log = i;
         else if (mode != 2 && bind_field(r, i, "notify", T_BYTES, "bytes")) k->notify = i; else if (mode != 2 && bind_field(r, i, "out-blob", T_BYTES, "bytes")) k->oblob = i;
-        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, out-blob, close, need, state, topics, notify and a db" : mode == 1 ? "out, out-blob, close, state, topics, notify and a db (with --frame or for --push)" : "len, out, close, need, spool and want (a --frame result)"); }
+        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, out-blob, close, need, state, topics, notify, log and a db" : mode == 1 ? "out, out-blob, close, state, topics, notify, log and a db (with --frame or for --push)" : "len, out, close, need, spool, want and log (a --frame result)"); }
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
@@ -355,7 +371,7 @@ static void out_blob(Conn *c, i64 r) {
 /* send `out`, consume `used`; 1 if the host should call again on what is left */
 static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     i64 used = o->used >= 0 ? FLD(rs, o->used) : (i64)rem, w = FLD(rs, o->out), need = o->need >= 0 ? FLD(rs, o->need) : 0; /* framed: the message */
-    cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (o->oblob >= 0) out_blob(c, FLD(rs, o->oblob)); lv_apply(c, rs, o);
+    cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (o->oblob >= 0) out_blob(c, FLD(rs, o->oblob)); lv_apply(c, rs, o); if (o->log >= 0) lg_write(FLD(rs, o->log));
     if (hst_f && c->mclose) { c->close = 1; c->mclose = 0; } /* the framer said this message ends the connection */
     if (o != &hst_fo) c->bready = 0; /* the message, and its spooled body, are done */
     if (used < 0) used = 0; if ((size_t)used > rem) used = rem;
@@ -433,7 +449,7 @@ static void process(Conn *c) {
  * it finds the claim and takes the next piece of work.  Up to --jobs N
  * (default 16) ticks may be parked on calls at once; a tick that starts a call is followed at once by another,
  * which picks the next piece of work.  The host knows nothing of queues: lib/jobs.pure is one in Pure. */
-static Def *tk_h; static InK tk_in; static FlowK tk_k[64]; static int tk_nk, tk_tick_v, tk_done_v, tk_db, tk_wait, tk_next, tk_notify;
+static Def *tk_h; static InK tk_in; static FlowK tk_k[64]; static int tk_nk, tk_tick_v, tk_done_v, tk_db, tk_wait, tk_next, tk_notify, tk_log = -1;
 static int tk_max = 16, tk_poll = 100, tk_again, tk_nw = 1 << 30; /* tk_nw: --tick-workers, how many workers tick */ static double tk_at, tk_last; static u64 tk_seen, tk_runs, tk_traps;
 static double now_ms(void) { return now() * 1e3; }
 static void tk_setup(const char *n) {
@@ -446,7 +462,8 @@ static void tk_setup(const char *n) {
         if (R->fty[i] == T_DB) tk_db = i; else if (!strcmp(f, "wait") && R->fty[i] == T_INT) tk_wait = i;
         else if (!strcmp(f, "next") && tkind[R->fty[i]] == 3 && defs[telem[R->fty[i]]]->nv) tk_next = i;
         else if (!strcmp(f, "notify") && R->fty[i] == T_BYTES) tk_notify = i; /* topics to publish after the commit (docs/live.md) */
-        else die("serve: --tick %s: result record %s has field %s; the host reads only a db, (wait int), (next N) with N a sum and (notify bytes)", n, sym_name[R->sym], f); }
+        else if (!strcmp(f, "log") && R->fty[i] == T_BYTES) tk_log = i;
+        else die("serve: --tick %s: result record %s has field %s; the host reads only a db, (wait int), (next N) with N a sum, (notify bytes) and (log bytes)", n, sym_name[R->sym], f); }
     if (tk_db < 0 || tk_wait < 0 || tk_next < 0) die("serve: --tick %s: result record %s needs (db db), (wait int) and (next N)", n, sym_name[R->sym]);
     Def *N = defs[telem[R->fty[tk_next]]]; tk_tick_v = variant_named(E, "tick"); tk_done_v = variant_named(N, "done");
     if (tk_tick_v < 0 || E->vnf[tk_tick_v] != 1 || tkind[E->vfty[tk_tick_v][0]] != 3) die("serve: --tick %s: its event sum needs (tick (x I)) with an input record I", n);
@@ -465,7 +482,7 @@ static void tk_advance(Flow *f) {
     for (;;) {
         if (f->steps++ >= fl_max) { tk_finish(f, "a run exceeded --max-steps"); return; }
         i64 rs = txn(tk_h->code[0], tk_db, f->ev); if (!rs) { tk_finish(f, "trap (arena exhausted or a resource limit)"); return; }
-        if (tk_notify >= 0) lv_publish(FLD(rs, tk_notify));
+        if (tk_notify >= 0) lv_publish(FLD(rs, tk_notify)); if (tk_log >= 0) lg_write(FLD(rs, tk_log));
         i64 nx = FLD(rs, tk_next), tag = ((i64 *)nx)[1];
         if (tag == tk_done_v) { if (f->steps == 1) { i64 w = FLD(rs, tk_wait); tk_at = now_ms() + (w < 1 ? 1 : w > 3600000 ? 3600000 : w); } tk_finish(f, 0); return; }
         if (f->steps == 1) tk_again = 1; /* it found work: look for more at once */
