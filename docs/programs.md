@@ -19,6 +19,8 @@ When `ENTRY` takes one record and returns a record, `pure run` treats it as a pr
 | `stdin` | `bytes` | all of stdin, read once before the first step |
 | `now` | `int` | wall-clock milliseconds, per step |
 | `entropy` | `bytes` | 32 random bytes, per step |
+| `tty` | `int` | which of stdin, stdout and stderr are terminals: bits 1, 2 and 4 (`sys.color-ok tty env`: stdout is one and `NO_COLOR` is unset; `sys.paint sgr s on` wraps `s` in an ANSI style) |
+| `cols`, `rows` | `int` | the terminal's size (stdout's, else stderr's or stdin's), asked each step so a resize shows; 0 without a terminal (`examples/columns.pure`) |
 | `step` | `int` | 0, 1, 2, ... |
 | `state` | any `T` | the previous step's `state`; the zero value of `T` on step 0 (0, `""`, `[]`, every field zero, a sum's first variant) |
 | `files` | `(arr F)` | one entry per path in the previous step's `read` |
