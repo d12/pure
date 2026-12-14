@@ -1,8 +1,8 @@
-; load: lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure
+; load: lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure
 ; Serves the Pure screens of Crux beside the React app (apps/crux/wasm/README.md).  An entry around apps/crux's own
 ; `handle`: the Pure pages and their files, else everything as before.  Load it after the app's files:
 ;   pure serve $L lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure cw.main ... --files w=DIR
-; where DIR/w/ holds climbs.wasm (--step cl.main), climb.wasm (--step cp.main), gyms.wasm (--step gs.main), ui.js, wasm-host.js and crux.css.
+; where DIR/w/ holds climbs.wasm (--step cl.main), climb.wasm (--step cp.main), gyms.wasm (--step gs.main), gym.wasm (--step gp.main), ui.js, wasm-host.js and crux.css.
 ;
 ; A page is rendered on the server by the screen's own first step (framework/ui.pure, server rendering).  Its flags
 ; come from the JSON Crux's API answers for the same viewer, got by calling the app's `api` in-process, so the screen
@@ -42,11 +42,19 @@
     (let f (bytes.join (arr 5 i (if (== i 0) "{\"query\":" (if (== i 1) (json.bytes (json.str qs))
              (if (== i 2) (if (== (len qs) 0) "" ",\"found\":") (if (== i 3) (if (== (len qs) 0) "" (cw.api d q c "/api/search_gym_by_name" (bytes.concat "query=" (http.pct-encode qs)))) "}"))))))
       (tx d (cw.page "Find your gym · Crux" "/w/gyms.wasm" f (. http.request now q) (gs.view (. gs.step model (gs.go (zero gs.model) (ui.init f)))))))))
+(def cw.gym ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms/:gym
+  (let slug (route.seg q 3) (let s (http.pct-encode slug)
+    (if (== (find-gym d slug) 0) (fail d 404 "Couldn't find that gym")
+      (let f (gp.lean (gp.boot (bytes.join (arr 7 i (if (== i 0) "{\"gym\":" (if (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
+               (if (== i 2) ",\"feed\":" (if (== i 3) (cw.api d q c (bytes.cat3 "/api/gyms/" s "/activity_feed") "")
+                 (if (== i 4) ",\"me\":" (if (== i 5) (bytes.format-int (cw.me q)) "}"))))))))))
+        (tx d (cw.page (bytes.concat (. gp.model name (gp.boot f)) " · Crux") "/w/gym.wasm" f (. http.request now q) (gp.view (. gp.step model (gp.go (zero gp.model) (ui.init f)))))))))))
 (def cw.handle ((d db) (q http.request) (c config)) http.tx
   (if (route.get q "/w/gyms") (cw.gyms d q c)
+  (if (route.get q "/w/gyms/:gym") (cw.gym d q c)
   (if (route.get q "/w/gyms/:gym/climbs") (cw.climbs d q c)
   (if (route.get q "/w/gyms/:gym/climbs/:id") (cw.climb d q c)
     (if (bytes.starts-with (. http.request path q) "/w/")
       (case assets.hit (assets.try q "w") (hit (r) (tx d r)) (miss () (fail d 404 "Not found")))
-      (handle d q c))))))
+      (handle d q c)))))))
 (def cw.main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (cw.handle d (http.parse x) c)))

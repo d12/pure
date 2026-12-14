@@ -10,7 +10,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "crux-wasm-")), files = path.j
 fs.mkdirSync(w, { recursive: true });
 // the port's files, as apps/crux/README.md lists them (the port adds files as it grows)
 const L = fs.readFileSync("apps/crux/README.md", "utf8").match(/^L="([^"]+)"/m)[1].split(" ");
-const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/serve.pure".split(" ");
+const W = "lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/gym.pure apps/crux/wasm/serve.pure".split(" ");
 const C = "lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure".split(" ");
 const port = 20000 + Math.floor(Math.random() * 20000), base = `http://127.0.0.1:${port}`;
 for (const k of ["skey", "fkey"]) fs.writeFileSync(path.join(dir, k), require("crypto").randomBytes(32));
@@ -21,6 +21,7 @@ execFileSync("build/pure", ["load", ...L, "--db", path.join(dir, "db"), "--rows"
 execFileSync("build/pure", ["wasm", ...C, "-o", path.join(w, "climbs.wasm"), "--step", "cl.main"], { stdio: "inherit" });
 execFileSync("build/pure", ["wasm", "lib/time.pure", ...C, "apps/crux/wasm/climb.pure", "-o", path.join(w, "climb.wasm"), "--step", "cp.main"], { stdio: "inherit" });
 execFileSync("build/pure", ["wasm", ...C, "apps/crux/wasm/gyms.pure", "-o", path.join(w, "gyms.wasm"), "--step", "gs.main"], { stdio: "inherit" });
+execFileSync("build/pure", ["wasm", ...C, "apps/crux/wasm/gym.pure", "-o", path.join(w, "gym.wasm"), "--step", "gp.main"], { stdio: "inherit" });
 for (const f of ["framework/ui.js", "src/wasm-host.js", "apps/crux/wasm/crux.css"]) fs.copyFileSync(f, path.join(w, path.basename(f)));
 const srv = spawn("build/pure", ["serve", ...L, ...W, "cw.main", "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--db", path.join(dir, "db"),
   "--config", "apps/crux/crux.conf", "--config", "apps/crux/dev.conf", "--config", path.join(dir, "test.conf"), "--key", "session=" + path.join(dir, "skey"),
@@ -44,6 +45,16 @@ const names = p => p.locator(".cw-tile strong").allTextContents();
   await page.waitForFunction(() => document.querySelector(".cw-gym strong")?.textContent === "Granite Hall", null, { timeout: 3000 });
   await page.click(".cw-gym"); await page.waitForURL(/granite-hall\/climbs$/);
   check("gym search: a gym opens its climbs", page.url().endsWith("/w/gyms/granite-hall/climbs"), page.url());
+  // the gym page: from the list's back arrow; follow, survives a reload, unfollow
+  await page.waitForFunction(() => window.pure); await page.click(".cw-back"); await page.waitForURL(/\/w\/gyms\/granite-hall$/); await page.waitForFunction(() => window.pure);
+  check("gym page: from the list's back arrow", await page.textContent("h1") === "Granite Hall", await page.textContent("h1"));
+  await page.click("button[data-ev=follow]");
+  check("press Follow: Following at once", await page.textContent("button[data-ev=follow]") === "Following", await page.textContent("button[data-ev=follow]"));
+  await page.waitForTimeout(300); await page.reload(); await page.waitForFunction(() => window.pure);
+  check("after a reload: still Following (Crux saved it)", await page.textContent("button[data-ev=follow]") === "Following", await page.textContent("button[data-ev=follow]"));
+  await page.click("button[data-ev=follow]"); await page.waitForTimeout(300); await page.reload(); await page.waitForFunction(() => window.pure);
+  check("press Following: unfollowed, also after a reload", await page.textContent("button[data-ev=follow]") === "Follow", await page.textContent("button[data-ev=follow]"));
+  if (process.env.SHOT3) await page.screenshot({ path: process.env.SHOT3 });
   const list = base + "/w/gyms/granite-hall/climbs";
   const t0 = Date.now(); await page.goto(list); await page.waitForFunction(() => window.pure); const boot = Date.now() - t0;
   check("server-rendered list, newest first, no one else's draft", (await names(page)).join("|") === "Roof|Crux|Warmup", await names(page));
