@@ -557,10 +557,10 @@ static void dn_collect(void) {
     int n = dn_np; dn_np = 0; u64 mx = 0; DnHdr h; static u64 seqs[DN_NP]; static int kind[DN_NP]; static Buf outs[DN_NP], encs[DN_NP]; static Conn *cs[DN_NP];
     for (int i = 0; i < n; i++) { cs[i] = dn_pq[i].c; Buf t = encs[i]; encs[i] = dn_pq[i].enc; dn_pq[i].enc = t; } /* run_conn below queues the next turn's commits */
     for (int i = 0; i < n; i++) { kind[i] = -1;
-        if (dn_fd < 0 || dn_recv(dn_fd, &h, &dn_rb)) { if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; fprintf(stderr, "pure db: lost the primary %s\n", dn_paddr); } continue; }
+        if (dn_fd < 0 || dn_recv(dn_fd, &h, &dn_rb)) { if (dn_fd >= 0) { dn_close(dn_fd); dn_fd = -1; fprintf(stderr, "pure db: lost the primary %s\n", dn_paddr); } continue; }
         if (h.type == DN_DONE) { seqs[i] = h.a; kind[i] = h.b & 1; if (h.a > mx) mx = h.a; if (kind[i]) { outs[i].n = 0; bput(&outs[i], dn_rb.p, dn_rb.n); } }
         else if (h.type == DN_CONFLICT) kind[i] = 2;
-        else { close(dn_fd); dn_fd = -1; } }
+        else { dn_close(dn_fd); dn_fd = -1; } }
     int waited = 1; if (mx && dn_linear) { if (mx > dn_floor) dn_floor = mx; } else if (mx) waited = !dn_wait(mx); /* linearizable: answers need not wait for the copy (dn_read_version) */
     for (int i = 0; i < n; i++) { Conn *c = cs[i]; c->dnwait = 0; hst_cur = c; hst_plain(); i64 rs = 0;
         if (kind[i] == 2) rs = guarded(mk_input(c->in, c->mlen)); /* dn_pipe is 0: the blocking path, which reruns or locks */
@@ -684,7 +684,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     memo_install(); /* (cached NAME F): NAME's production slot looks its arguments up first (src/memo.c) */
     if (dn_paddr) { dn_entry_add(hst_h); dn_entry_add(tk_h); dn_entry_add(hst_p); }
     if (dn_paddr) dn_follow_start();
-    if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
+    if (dn_paddr && hst_dbon) { dn_tables(); if (dn_fd >= 0) { dn_close(dn_fd); dn_fd = -1; } } /* each worker dials its own */
     else if (hst_dbon && tables_commit(0, 1, 1) < 0) die("serve: the database does not match the program's tables (docs/tables.md)");
     if (hst_dbon) db_serve_logged();
     rl_setup(); /* the app version, and --reload's view of the files (src/reload.c) */

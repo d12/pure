@@ -35,7 +35,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
-enum { DN_CHAL = 1, DN_AUTH, DN_OK, DN_ERR, DN_COMMIT, DN_DONE, DN_CONFLICT, DN_SEQ, DN_SUB, DN_REC, DN_SNAP, DN_KV, DN_SNAPEND, DN_BEHIND, DN_LOCK, DN_LOCKED, DN_UNLOCK };
+enum { DN_CHAL = 1, DN_AUTH, DN_OK, DN_ERR, DN_COMMIT, DN_DONE, DN_CONFLICT, DN_SEQ, DN_SUB, DN_REC, DN_SNAP, DN_KV, DN_SNAPEND, DN_BEHIND, DN_LOCK, DN_LOCKED, DN_UNLOCK, DN_CODE };
 typedef struct { u32 len; u8 type, pad[3]; u64 a, b; } DnHdr;
 #define DN_VER 1
 #define DN_MAXF (256u << 20)
@@ -102,6 +102,7 @@ static H dn_rec_hash(DbRec *r) { return hbytes((u8 *)(r + 1), r->len - r->pad); 
  * which is what the worker would compute on the version the primary ran it on, because the entry is a pure function
  * of (db, input, config) and both sides run the same code with the same config and keys. */
 static H rl_live; /* src/reload.c: the live app version */
+static H *rl_dfh; static char **rl_dtxt; static size_t *rl_dlen; static u8 *rl_bnd; static char rl_err[480]; static u64 rl_parsed; static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt);
 static H dn_fp; static int dn_fp_ok, dn_app; static H dn_fp_srv; /* ours; whether the server's (from the handshake) is ours */
 static H dn_fingerprint(H files) {
     Buf b = { 0 }; bput(&b, &files, sizeof files);
@@ -282,7 +283,7 @@ static int dn_commit(u64 snap, DbWs *w, u64 *seq, Def *ent, i64 x) {
     if (dn_fd < 0 || ent) { DnHdr h0; if (dn_fd < 0 && dn_rpc(DN_SEQ, 0, 0, 0, 0, &h0)) return -1; } /* dialled: the handshake says whether the primary can rerun */
     if (ent && !dn_fp.a && !dn_fp.b) dn_fp = dn_fingerprint(rl_live); dn_fp_ok = ent && heq(dn_fp, dn_fp_srv);
     int rr = dn_body(&dn_cb, w, ent, x); DnHdr h; dn_out = 0; if (dn_rpc(DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n, &h)) return -1;
-    if (h.type != DN_DONE && h.type != DN_CONFLICT) return -1; *seq = h.a;
+    if (h.type != DN_DONE && h.type != DN_CONFLICT) return -1; *seq = h.a; if (h.type == DN_CONFLICT && dn_rb.n == 16) memcpy(&dn_fp_srv, dn_rb.p, 16);
     if (h.type == DN_DONE && (h.b & 1)) { const u8 *p = (u8 *)dn_rb.p; if (dn_dec(&p, p + dn_rb.n, ent->rty, &dn_out, 0)) return -1; }
     return h.type == DN_DONE;
 }
@@ -389,6 +390,29 @@ static int dn_rerun(DnC *c, const u8 *p, const u8 *e, DbSnap cur) {
     static Buf ob; ob.n = 0; if (dn_enc(&ob, rs, d->rty, 0)) return 0; /* cannot fail after the commit: the types are the program's */
     u64 at = s ? s : cur.seq; dn_nrerun++; dn_answer(c, DN_DONE, at, 1, ob.p, (u32)ob.n); if (at > c->need) c->need = at; arena_reset(); return 1;
 }
+/* pure db deploy: the application's files, in --app order, applied as one reload (src/reload.c: only changed forms are
+ * parsed, only changed definitions compiled, all or nothing), then written over the --app files so a restart loads the
+ * same.  From the next commit on, workers running these files (same fingerprint) get conflicts rerun here again */
+static void dn_deploy(DnC *c, const u8 *p, u32 n) {
+    if (!dn_app || dn_rep) { dn_err(c, "this server runs no application code (pure db serve --app FILES)"); return; }
+    const u8 *e = p + n; if (n < 8 || *(u64 *)p != (u64)ld_n) { char m[200]; snprintf(m, sizeof m, "the primary runs %d files; a deploy sends the same files in the same order (restart the primary for another set)", ld_n); dn_err(c, m); return; }
+    if (!rl_dfh) { rl_dfh = xmalloc(ld_n * sizeof(H)); rl_dtxt = xcalloc(ld_n, sizeof(char *)); rl_dlen = xcalloc(ld_n, sizeof(size_t)); rl_bnd = xcalloc(MAXSYM, 1); }
+    memcpy(rl_dfh, ld_fh, ld_n * sizeof(H)); char **raw = xcalloc(ld_n, sizeof(char *)); size_t *rawn = xcalloc(ld_n, sizeof(size_t)); p += 8;
+    for (int i = 0; i < ld_n; i++) { if (e - p < 8 || *(u64 *)p > (u64)(e - p) - 8) { dn_err(c, "a malformed deploy"); goto out; }
+        size_t m = *(u64 *)p; char *t = xmalloc(m + 1); memcpy(t, p + 8, m); t[m] = 0; p += 8 + ((m + 7) & ~7UL);
+        raw[i] = xmalloc(m + 1); memcpy(raw[i], t, m + 1); rawn[i] = m; H h = hbytes(t, m);
+        char *m0 = 0; size_t mn = m; t = mod_rewrite(t, &mn, &m0); if ((m0 == 0) != (ld_mod[i] == 0) || (m0 && strcmp(m0, ld_mod[i]))) { free(ld_mod[i]); ld_mod[i] = m0; } else free(m0);
+        rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = t; rl_dlen[i] = mn; } else free(t); }
+    H v = files_version(rl_dfh, ld_n); char hex[33]; hex_h(v, hex); double t0 = now(); int nc = 0, nr = 0, nb = 0;
+    if (heq(v, rl_live)) { dn_answer(c, DN_OK, 0, 0, &dn_fp, 16); fprintf(stderr, "pure db: deploy of %.12s: already running it\n", hex); goto out; }
+    if (!rl_apply(&nc, &nr, &nb)) { char m[600]; snprintf(m, sizeof m, "rejected %.12s: %s", hex, rl_err); dn_err(c, m); fprintf(stderr, "pure db: deploy %s; still running %s\n", m, "the previous files"); goto out; }
+    memcpy(ld_fh, rl_dfh, ld_n * sizeof(H)); rl_live = v; hst_cfr = 0; dn_fp = dn_fingerprint(v); /* the config record is bound again at the next rerun */
+    for (int i = 0; i < ld_n; i++) { char q[4200]; snprintf(q, sizeof q, "%s.deploy", ld_paths[i]); FILE *f = fopen(q, "wb");
+        if (!f || fwrite(raw[i], 1, rawn[i], f) != rawn[i] || fflush(f) || fsync(fileno(f))) fprintf(stderr, "pure db: cannot write %s: a restart loads the old files\n", q); if (f) fclose(f); if (rename(q, ld_paths[i])) unlink(q); }
+    fprintf(stderr, "pure db: deployed %.12s: %llu forms parsed, %d definitions changed, %d removed, %d inlining callers rebuilt, in %.1f ms\n", hex, (unsigned long long)rl_parsed, nc, nr, nb, (now() - t0) * 1e3);
+    dn_answer(c, DN_OK, (u64)nc, 1, &dn_fp, 16);
+out: for (int i = 0; i < ld_n; i++) free(raw[i]); free(raw); free(rawn);
+}
 static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
     if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; }
     const u8 *q = p, *e = p + h->len; u64 snap = h->a; if (e - q < 8) { dn_err(c, "malformed commit"); return; }
@@ -403,7 +427,7 @@ static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
     /* serializable: no commit since the snapshot wrote what the handler read or wrote, so it would compute the same here */
     if (snap != cur.seq && (db_wlog_full || cur.seq - snap > DN_RING || dn_meets(snap, cur.seq))) {
         if ((h->b & 2) && dn_app && dn_rerun(c, rq, re, cur)) { dbs_unlock(); return; }
-        dbs_unlock(); dn_nconflict++; dn_answer(c, DN_CONFLICT, cur.seq, 0, 0, 0); return; }
+        dbs_unlock(); dn_nconflict++; dn_answer(c, DN_CONFLICT, cur.seq, 0, dn_app ? &dn_fp : 0, dn_app ? 16 : 0); return; } /* the fingerprint: a deploy since the worker's handshake shows here */
     if (snap != cur.seq) dbs->rebases++;
     static DbWs w; arena_reset(); i64 x = dn_apply_ops(cur.root, q, e, &w); u64 s = dbs_commit_ws(cur.root, x, &w); if (s) { dn_note(s); dn_ncommit++; }
     dbs_unlock(); arena_reset(); u64 at = s ? s : cur.seq; dn_answer(c, DN_DONE, at, 0, 0, 0); if (at > c->need) c->need = at;
@@ -436,6 +460,7 @@ static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
     case DN_COMMIT: dn_commit_srv(c, h, p); dn_release(c); return;
     case DN_LOCK: if (dn_rep) { dn_err(c, "this is a replica: send commits to the primary"); return; } c->hold = h->a ? (h->a > 3600000 ? 3600 : h->a / 1e3) : 0.1; /* a: how long the holder may stay quiet, in ms (pure migrate) */
         if (!dn_holder) dn_grant(c); else c->wlock = 1; return;
+    case DN_CODE: dn_deploy(c, p, h->len); return;
     case DN_UNLOCK: dn_release(c); dn_answer(c, DN_OK, 0, 0, 0, 0); return;
     case DN_SEQ: dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); return;
     case DN_SNAP: dn_snap(c); return;
@@ -487,8 +512,23 @@ static void *dn_sync_main(void *a) { (void)a;
 }
 static const char *dn_tcert, *dn_tkey;
 static void dn_tls_ca(const char *path) { const char *e = dbtls_client(path); if (e) die("db: TLS: %s: %s", path, e); }
-static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--tls-ca FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
+static void dn_usage(void) { die("usage: pure db serve --db DIR [--port P] [--bind ADDR] [--key FILE] [--tls-cert FILE --tls-key FILE] [--tls-ca FILE] [--app FILES... [--config FILE]... [--app-key NAME=FILE]...] | pure db deploy FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE] | pure db replica --db DIR --follow HOST:PORT [--port P] [--bind ADDR] [--key FILE]"); }
+/* pure db deploy FILES --primary HOST:PORT [--key FILE] [--tls-ca FILE] */
+static int dn_deploy_main(int argc, char **argv) {
+    Buf b = { 0 }; u64 n = 0; bput(&b, &n, 8);
+    for (int i = 3; i < argc; i++) { if (!strncmp(argv[i], "--", 2) && i + 1 < argc) { if (!strcmp(argv[i], "--primary")) dn_paddr = argv[i + 1]; else if (!strcmp(argv[i], "--key")) dn_load_key(argv[i + 1]); else if (!strcmp(argv[i], "--tls-ca")) dn_tls_ca(argv[i + 1]); else dn_usage(); i++; continue; }
+        size_t m; char *t = read_file(argv[i], &m); u64 l = m; bput(&b, &l, 8); bput(&b, t, m); dn_pad(&b); free(t); n++; }
+    if (!dn_paddr || !n) dn_usage(); *(u64 *)b.p = n; signal(SIGPIPE, SIG_IGN);
+    char err[600]; int fd = dn_dial(dn_paddr, err, sizeof err); if (fd < 0) die("deploy: %s", err); DnHdr h; Buf r = { 0 };
+    if (dn_send(fd, DN_CODE, 0, 0, b.p, (u32)b.n) || dn_recv(fd, &h, &r)) die("deploy: %s: connection lost (run it again: a deploy applies whole or not at all)", dn_paddr);
+    if (h.type == DN_ERR) die("deploy: %s: %.*s", dn_paddr, (int)strnlen(r.p, r.n), r.p);
+    char fx[33]; hex_h(*(H *)r.p, fx);
+    if (h.b) fprintf(stderr, "deploy: %s runs the new files: %llu definitions changed; fingerprint %.12s\n", dn_paddr, (unsigned long long)h.a, fx);
+    else fprintf(stderr, "deploy: %s already runs these files; fingerprint %.12s\n", dn_paddr, fx);
+    dn_close(fd); return 0;
+}
 static int dbnet_main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[2], "deploy")) return dn_deploy_main(argc, argv);
     if (argc < 3) dn_usage(); int rep = !strcmp(argv[2], "replica"); if (!rep && strcmp(argv[2], "serve")) dn_usage();
     const char *dir = 0, *bind_a = 0; int port = 5433; char *app[64]; int napp = 0;
     { int k = 3; for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--app")) { while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) && napp < 64) app[napp++] = argv[++i]; } else argv[k++] = argv[i]; } argc = k; }
