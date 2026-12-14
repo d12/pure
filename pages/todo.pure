@@ -115,10 +115,13 @@
 ; ---- the static page: the first step's view, so the page shows before the module runs
 (def td.page () bytes
   (html.bytes (ui.doc "Pure todos" (html.cat (ui.css "style.css") (html.void "meta" (html.attrs+ (html.attr "name" "description") (html.attr "content" "A todo list written in Pure and compiled to WebAssembly")))) "ui.js"
-      (html.cat (ui.mount "todo.wasm" "" 0 (view.html (td.tree (zero td.model))))
+      (html.cat3 (ui.mount "todo.wasm" "" 0 (view.html (td.tree (zero td.model))))
         (html.el "p" (html.attr "class" "about") (html.cat3 (html.text "Written in ")
           (html.el "a" (html.attr "href" "https://github.com/d12/pure") (html.text "Pure"))
-          (html.text ", compiled to WebAssembly, with no server: your list is kept in this browser.  Its update and view are ordinary Pure functions, checked by tests and proofs.")))))))
+          (html.text ", compiled to WebAssembly, with no server: your list is kept in this browser.  Its update and view are ordinary Pure functions, checked by tests and proofs.")))
+        (html.el "p" (html.attr "class" "about") (html.cat3 (html.text "Also here: ")
+          (html.el "a" (html.attr "href" "draw/") (html.text "Pure Draw"))
+          (html.text ", a hand-drawn whiteboard in Pure (a port of Excalidraw).")))))))
 
 ; ---- tests and claims
 (def td.run ((msgs (arr bytes))) td.model
