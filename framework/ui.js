@@ -37,7 +37,7 @@ export async function start(root, url, flags = "", now, hot = false) {
         if (hot) shout("The step trapped; the state is unchanged.", "message: " + m.split("\t").join(" | ") + "\n\n" + (e && e.stack || e)); continue; }
       if (hot && log.length <= LOG) log.push([m, t]); // a trapped message changed nothing, so it is not replayed
       const [view, fx] = split(out);
-      morph(root, view); dialogs();
+      morph(root, view); dialogs(); watch();
       for (const f of fx) effect(f);
     }
     busy = false;
@@ -54,7 +54,7 @@ export async function start(root, url, flags = "", now, hot = false) {
     try { for (const [m, t] of log) out = x.step(m, t); }
     catch (e) { console.error("pure: the new module trapped replaying this page's messages; keeping the old one", e);
       shout("The new module trapped replaying this page's messages; the old one keeps running.", String(e && e.stack || e)); busy = false; drain(); return; }
-    app = x; swaps++; shout(); if (out) { morph(root, split(out)[0]); dialogs(); } busy = false;
+    app = x; swaps++; shout(); if (out) { morph(root, split(out)[0]); dialogs(); watch(); } busy = false;
     drain();
   }
   // Development only (hot): problems shown over the page, in a box outside the app's root that the patcher never
@@ -124,6 +124,7 @@ export async function start(root, url, flags = "", now, hot = false) {
       case "abort": { const x = xhrs.get(f[1]); if (x) x.abort(); break; }
       case "socket": { const [, tag, url] = f, o = socks.get(tag); if (o && o.url === url) break; if (o) o.stop(); socks.set(tag, sock(tag, url)); break; }
       case "say": { const o = socks.get(f[1]); if (o && o.ws && o.ws.readyState === 1) o.ws.send(f[2]); break; }
+      case "scroll": { const el = root.querySelector(f[1]); if (el) el.scrollTop = +f[2]; break; }
       case "hangup": { const o = socks.get(f[1]); if (o) { o.stop(); socks.delete(f[1]); } break; }
     }
   }
@@ -147,6 +148,14 @@ export async function start(root, url, flags = "", now, hot = false) {
     for (let t = e.target; t && t.nodeType === 1; t = t === root ? null : t.parentNode)
       if (t.dataset.keydown && (t.dataset.keys || "").split(" ").includes(k)) { e.preventDefault(); send(t.dataset.keydown, t.dataset.arg || "", k); return; }
   });
+  // data-scroll=KIND: where the element is scrolled to and how tall it is, sent as KIND "top height" once per frame
+  // while it scrolls, and whenever its size changes (a ResizeObserver reports each new element once at the start, so
+  // the app learns its viewport without asking)
+  const frame = new Set(), seen = new WeakSet();
+  const where = t => { if (frame.has(t)) return; frame.add(t); requestAnimationFrame(() => { frame.delete(t); if (t.isConnected) send(t.dataset.scroll, t.dataset.arg || "", Math.round(t.scrollTop) + " " + t.clientHeight); }); };
+  const sizes = typeof ResizeObserver !== "undefined" ? new ResizeObserver(es => { for (const e of es) if (e.target.dataset.scroll) where(e.target); }) : null;
+  function watch() { if (sizes) for (const t of root.querySelectorAll("[data-scroll]")) if (!seen.has(t)) { seen.add(t); sizes.observe(t); } }
+  root.addEventListener("scroll", e => { const t = e.target; if (t.dataset && t.dataset.scroll && root.contains(t)) where(t); }, true);
   const target = e => { const t = e.target.closest && e.target.closest("[data-ev]"); return t && root.contains(t) ? t : null; };
   root.addEventListener("click", e => {
     const t = target(e); if (!t || t.tagName === "FORM" || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") return;
@@ -180,7 +189,7 @@ export async function start(root, url, flags = "", now, hot = false) {
   const typed = [...root.querySelectorAll("input,textarea,select")].filter(t => t.dataset.ev &&
     (t.type === "file" ? t.files && t.files.length > 0 : t.type === "checkbox" || t.type === "radio" ? t.checked !== t.defaultChecked : t.tagName === "SELECT" ? [...t.options].some(o => o.selected !== o.defaultSelected) : t.value !== t.defaultValue))
     .map(t => [t, t.type === "checkbox" || t.type === "radio" ? t.checked : t.type === "file" ? null : t.value]);
-  send("init", "", flags);
+  send("init", "", flags); watch();
   for (const [t, v] of typed) if (root.contains(t)) {
     if (typeof v === "boolean") t.checked = v; else if (v !== null) t.value = v; // a file input keeps its files
     field({ type: "change", target: t });
