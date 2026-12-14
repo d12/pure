@@ -155,6 +155,7 @@ static void usage(void); static int dbg_main(int argc, char **argv); static int 
 static int is_pure(const char *s);
 static void test_why(int sym);
 #include "lsp.c"
+#include "map.c"
 #include "drivers.c"
 #include "debug.c"
 #include "dap.c"
