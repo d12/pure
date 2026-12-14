@@ -100,6 +100,23 @@ Stage 5, Crux screens, has started with the gym's climbs list (`apps/crux/wasm/`
 
   So the todo page now downloads 10.3 KB gzipped: a 7.2 KB module plus a 3.1 KB shim. Preact's todo is 5.8 KB and React's 69.1 KB. The rest of the gap is code the app and framework write in Pure where a JS app uses the browser's own (JSON, number formatting, string building). A shim that offered those as effects would make the proofs depend on JavaScript, so it is not done.
 
+- **Smaller again (after rounds 5 to 7).** Those rounds added uploads, sockets, dialogs, keys, scroll watching, drag, motion and the service worker to the shim, so every page carried them: the todo page had grown to 13.9 KB gzipped (7,432-byte module, 6,087-byte shim, 393-byte host). Three changes, none touching what a step computes:
+  - **Variants never made are dropped.** `pure wasm` now walks the code reachable from the roots and records which variants of each sum are ever constructed (`w_reach`, a fixpoint: an arm reached only through an unmade variant does not count). A `case` arm testing for a variant that nothing builds compiles to nothing, and functions reached only from such arms are left out. The todo app never builds an `upload` or `socket` effect, so their encoders go. This is sound because the input of a step is bytes and the state starts as the zero value: a value of a variant can only exist if code in the module builds it.
+  - **Shared copy helpers.** A comprehension that copies a run of an array (`(arr (get s (+ i k) d) ...)` over a range) used to inline the in-range `memory.copy` and the element loop each time; when the default does not depend on the index it is now a call to one helper (`WH_RUNA`, `WH_RUNB` for bytes). The view's attribute setters do this on every node. A scroll step in `examples/biglist.pure` went from 1.45 to 1.18 ms, so speed did not pay for it.
+  - **A split shim.** `framework/ui.js` keeps events, the patcher, fetch, history, timers, focus, storage and hot reload. Everything else moved to `framework/ui-x.js`, which the core imports only when the page has a node that needs it (`data-drag`, `data-keydown`, `data-scroll`, `data-drop`, `data-enter`/`data-leave`, `<dialog>`, a file input), when a view about to be shown contains one (that view waits for the import), when an effect the core does not know arrives, or with `ui.offline`/hot reload. `tools/jsmin.py SRC SPEC=FILE` now folds an imported file in place of its import line (refusing a name clash), so `ui.min.js` holds `src/wasm-host.js` and the page makes one request for the shim.
+
+  | Module (gz) | Before | After |
+  |---|---|---|
+  | todo | 7,432 | 6,603 |
+  | sign-up | 10,609 | 9,795 |
+  | screens | 7,603 | 6,872 |
+  | keys | 6,202 | 5,380 |
+  | order | 5,953 | 5,177 |
+  | biglist | 6,559 | 5,618 |
+  | find | 9,039 | 8,305 |
+
+  Shim, gzipped: core with the host 3,508 bytes (was 6,087 + 393 in two files), `ui-x.js` 3,695 bytes when a page needs it. The todo page now downloads **10.1 KB gzipped** (6.6 KB module + 3.5 KB shim), against 13.9 KB before, Preact's 5.8 KB and React's 69.1 KB: about a seventh of React, 4.3 KB above Preact. wasm-check on `examples/ui.pure` is unchanged (128 agree, 0 differ, 11 traps, the server-only ones), and every browser test passes. What is left is the app's own code in Pure where a JS app borrows the browser's (JSON reading the flags and writing the POST body: about 3 KB raw; number and string building) and the shim's local names (renaming locals, as esbuild does, would save about 0.7 KB).
+
 The Crux port is paused. The next front-end work is the framework and proofs for UIs.
 
 ## The short answer

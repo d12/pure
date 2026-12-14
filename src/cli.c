@@ -16,8 +16,8 @@
  * test calls it on a literal record and every effect is a value a test can inspect.  Between steps the state is
  * copied out of the arena by its type (sharing kept) and the arena is reset, so memory is bounded by one step's
  * work plus the state. */
-typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids, listening, conns, tty, cols, rows, sigs, clock, pid; } CliIn;
-typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink, dial, span, sleep, partial, start, feed, kill, wait, listen, reply, raw; } CliOut;
+typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids, listening, conns, tty, cols, rows, sigs, clock, pid, locked; } CliIn;
+typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink, dial, span, sleep, partial, start, feed, kill, wait, listen, reply, raw, lock, unlock; } CliOut;
 static volatile int cli_sigs; /* signals received since the last step (cli_sig, below) */
 static int cli_ty_arr_bytes(int t) { return tkind[t] == 2 && telem[t] == T_BYTES; }
 static Def *cli_rec(int t) { return tkind[t] == 3 && defs[telem[t]] && !defs[telem[t]]->nv ? defs[telem[t]] : NULL; }
@@ -93,6 +93,13 @@ static int cli_cpath(i64 p, char *path) { i64 pn = *(i64 *)p; if (pn <= 0 || pn 
 static int cli_mkdir(const char *p) { /* mkdir -p */ char b[4096]; snprintf(b, sizeof b, "%s", p); for (char *q = b + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(b, 0755); *q = '/'; }
     struct stat st; return (!mkdir(b, 0755) || errno == EEXIST) && !stat(b, &st) && S_ISDIR(st.st_mode); }
 static int cli_remove(const char *p) { return !unlink(p) || !rmdir(p); } /* a file, or an empty directory */
+/* lock: an exclusive advisory lock (flock) on each path, created if missing, held until unlock or exit; 0 when another
+ * process holds it (never waits: a program retries with sleep); 1 when this program already holds it */
+static struct { char *path; int fd; } cli_lk[256]; static int cli_nlk;
+static int cli_lock(const char *p) { for (int i = 0; i < cli_nlk; i++) if (!strcmp(cli_lk[i].path, p)) return 1;
+    if (cli_nlk == 256) return 0; int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644); if (fd < 0) return 0;
+    if (flock(fd, LOCK_EX | LOCK_NB)) { close(fd); return 0; } cli_lk[cli_nlk].path = strdup(p); cli_lk[cli_nlk++].fd = fd; return 1; }
+static int cli_unlock(const char *p) { for (int i = 0; i < cli_nlk; i++) if (!strcmp(cli_lk[i].path, p)) { close(cli_lk[i].fd); free(cli_lk[i].path); cli_lk[i] = cli_lk[--cli_nlk]; return 1; } return 0; }
 static i64 cli_each(i64 o, int f, int (*fn)(const char *)) { /* one 1/0 result per path */
     if (f < 0) return 0; i64 a = FLD(o, f), n = *(i64 *)a, r = arena_block(n, 0); char path[4096];
     for (i64 i = 0; i < n; i++) ((i64 *)r)[1 + i] = cli_cpath(((i64 *)a)[1 + i], path) && fn(path); return r; }
@@ -284,7 +291,139 @@ static i64 cli_kid_report(Def *K, const int *kidx) {
 /* fetch: HTTP(S) requests a step asks for, all of a step's at once (a thread each, at most 64), through the runtime's
  * blocking client (src/client.c: TLS over AWS-LC against the system's CA store, IPv4, no redirects followed).  A program
  * is the user's own tool, like curl, so no address policy applies (pure serve's public endpoints have one). */
-typedef struct { char url[4096], method[16]; Buf hdrs, body; int tmo; Resp r; Buf raw; int tr; const char *why; } CliFx;
+typedef struct { char url[4096], method[16], save[4096]; Buf hdrs, body; int tmo, sfd; Resp r; Buf raw; int tr; i64 saved; const char *why; char werr[64]; } CliFx;
+/* the program's HTTP receive loop: like sync_call, but the body streams (to the save file, or into one buffer) as it
+ * arrives, so a response's size is bounded only by the disk or the arena, and chunked bodies decode in one pass (the
+ * serve client re-parses the buffer on every read and stops at 32 MB) */
+/* a TCP connection to host:port (IPv4 or IPv6, the resolver's order) by end, non-blocking; -1 with why set */
+static int cli_connect(const char *host, int port, double end, const char **why) {
+    struct addrinfo hi = { 0 }, *ai = NULL; char ps[16]; snprintf(ps, sizeof ps, "%d", port); hi.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, ps, &hi, &ai) || !ai) { *why = "resolve"; return -1; }
+    int fd = -1; for (struct addrinfo *a = ai; a && fd < 0; a = a->ai_next) { fd = socket(a->ai_family, SOCK_STREAM, 0); if (fd < 0) continue; fcntl(fd, F_SETFL, O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+        if (connect(fd, a->ai_addr, a->ai_addrlen) && errno != EINPROGRESS) { close(fd); fd = -1; continue; }
+        struct pollfd p = { fd, POLLOUT, 0 }; int ms = (int)((end - now()) * 1e3); int e = 0; socklen_t el = sizeof e;
+        if (ms <= 0 || poll(&p, 1, ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) { close(fd); fd = -1; if (ms <= 0 || now() >= end) break; } }
+    freeaddrinfo(ai); if (fd < 0) *why = now() >= end ? "timeout" : "connect"; return fd; }
+/* proxies as curl reads them: https_proxy (or HTTPS_PROXY) for https URLs, http_proxy for http ones (not HTTP_PROXY,
+ * which a CGI request can set), skipped for hosts in no_proxy/NO_PROXY ("*", names matching on a dot boundary, IPv4
+ * CIDR ranges).  An https URL goes through a CONNECT tunnel, so the proxy sees only the host; TLS and its checks are end
+ * to end as without one.  user:password@ in the proxy URL is sent as Basic auth. */
+static int cli_noproxy(const char *host) {
+    const char *l = getenv("no_proxy"); if (!l || !*l) l = getenv("NO_PROXY"); if (!l) return 0;
+    size_t hn = strlen(host); struct in_addr ha; int hip = inet_pton(AF_INET, host, &ha) == 1;
+    for (const char *p = l; *p;) { while (*p == ',' || *p == ' ') p++; const char *z = p; while (*z && *z != ',' && *z != ' ') z++; size_t n = z - p; const char *q = p; p = z; if (!n) continue;
+        if (n == 1 && *q == '*') return 1;
+        char ent[256]; if (n >= sizeof ent) continue; memcpy(ent, q, n); ent[n] = 0; char *sl = strchr(ent, '/');
+        if (sl) { *sl = 0; struct in_addr na; int b = atoi(sl + 1); if (hip && b >= 0 && b <= 32 && inet_pton(AF_INET, ent, &na) == 1) { u32 m = b ? ~0u << (32 - b) : 0; if ((ntohl(ha.s_addr) & m) == (ntohl(na.s_addr) & m)) return 1; } continue; }
+        const char *e = ent; if (e[0] == '*' && e[1] == '.') e++; if (e[0] == '.') e++; size_t en = strlen(e); if (!en || en > hn) continue;
+        if (!strcasecmp(host + hn - en, e) && (en == hn || host[hn - en - 1] == '.')) return 1; }
+    return 0; }
+typedef struct { char host[256], auth[400]; int port; } CliPx;
+static int cli_proxy(Endp *e, CliPx *x) { /* 1 use x, 0 direct, -1 a proxy setting it cannot use */
+    const char *u = e->tls ? getenv("https_proxy") : getenv("http_proxy"); if (e->tls && (!u || !*u)) u = getenv("HTTPS_PROXY");
+    if (!u || !*u || cli_noproxy(e->host)) return 0;
+    if (!strncmp(u, "http://", 7)) u += 7; else if (strstr(u, "://")) return -1;
+    size_t hl = strcspn(u, "/"); const char *at = 0; for (size_t i = 0; i < hl; i++) if (u[i] == '@') at = u + i; x->auth[0] = 0;
+    if (at) { char up[256]; size_t un = 0; for (const char *c = u; c < at && un < sizeof up - 1; c++) { if (*c == '%' && c + 2 < at && isxdigit((u8)c[1]) && isxdigit((u8)c[2])) { char h[3] = { c[1], c[2], 0 }; up[un++] = (char)strtol(h, 0, 16); c += 2; } else up[un++] = *c; }
+        static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; int o = snprintf(x->auth, sizeof x->auth, "proxy-authorization: Basic ");
+        for (size_t i = 0; i < un && o + 5 < (int)sizeof x->auth; i += 3) { u32 v = (u8)up[i] << 16 | (i + 1 < un ? (u8)up[i + 1] << 8 : 0) | (i + 2 < un ? (u8)up[i + 2] : 0);
+            x->auth[o++] = A[v >> 18]; x->auth[o++] = A[v >> 12 & 63]; x->auth[o++] = i + 1 < un ? A[v >> 6 & 63] : '='; x->auth[o++] = i + 2 < un ? A[v & 63] : '='; }
+        snprintf(x->auth + o, sizeof x->auth - o, "\r\n"); hl -= at + 1 - u; u = at + 1; }
+    const char *co = memchr(u, ':', hl); size_t nl = co ? (size_t)(co - u) : hl; if (!nl || nl >= sizeof x->host) return -1;
+    memcpy(x->host, u, nl); x->host[nl] = 0; x->port = co ? atoi(co + 1) : 1080; return x->port > 0 && x->port < 65536 ? 1 : -1; }
+typedef struct { int st, dig; u64 sz, rem; size_t ll, left; } CliCh;
+static int cli_sink(CliFx *f, const u8 *p, size_t n) { if (!n) return 0; f->saved += n;
+    if (f->sfd < 0) { bput(&f->r.body, p, n); return 0; }
+    for (size_t o = 0; o < n;) { ssize_t w = write(f->sfd, p + o, n - o); if (w < 0 && errno == EINTR) continue; if (w <= 0) return -1; o += w; } return 0; }
+static int cli_chunks(CliFx *f, CliCh *c, const u8 *p, size_t n) { /* -1 bad, -2 sink, 1 done, 0 more */
+    for (size_t i = 0; i < n;) { u8 x = p[i];
+        if (c->st == 1) { size_t k = n - i < c->rem ? n - i : (size_t)c->rem; if (cli_sink(f, p + i, k)) return -2; i += k; if (!(c->rem -= k)) c->st = 2; continue; }
+        i++;
+        if (c->st == 0) { int h = isdigit(x) ? x - '0' : (x | 32) >= 'a' && (x | 32) <= 'f' ? (x | 32) - 'a' + 10 : -1;
+            if (x == '\n') { if (!c->dig) return -1; if (c->sz) { c->st = 1; c->rem = c->sz; } else { c->st = 3; c->ll = 0; } c->sz = 0; c->dig = 0; }
+            else if (c->dig >= 0 && h >= 0) { if (c->sz >> 56) return -1; c->sz = c->sz * 16 + h; c->dig++; }
+            else if (!c->dig) return -1; else c->dig = c->dig > 0 ? -c->dig : c->dig; } /* past the digits: extensions, CR */
+        else if (c->st == 2) { if (x == '\n') c->st = 0; else if (x != '\r') return -1; }
+        else { if (x == '\n') { if (!c->ll) { c->left = n - i; return 1; } c->ll = 0; } else if (x != '\r') c->ll++; } }
+    return 0; }
+/* connections kept between requests and steps: a response that was HTTP/1.1, not "connection: close" and read exactly
+ * to its end leaves its socket (and TLS session) here, keyed by scheme, host, port and proxy, for the next request to
+ * the same place; one that the server closed meanwhile is noticed before use (readable while idle) or, if it dies before
+ * any byte of the answer, the request is sent again on a new connection, as curl does */
+typedef struct { char key[600]; int fd; Tls *t; double at; } CliKeep;
+static CliKeep cli_pool[32]; static int cli_npool; static pthread_mutex_t cli_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static int cli_pool_take(const char *key, Tls **t) { int fd = -1; pthread_mutex_lock(&cli_pool_mu);
+    for (int i = cli_npool - 1; i >= 0 && fd < 0; i--) { CliKeep *c = &cli_pool[i]; if (strcmp(c->key, key)) continue;
+        int dead = now() - c->at > 55; u8 b[4096]; /* readable while idle: closed, or TLS records that came after the answer (session tickets) */
+        for (ssize_t n; !dead && (n = recv(c->fd, b, sizeof b, MSG_DONTWAIT)) != 0;) { if (n < 0) { dead = errno != EAGAIN && errno != EWOULDBLOCK; break; }
+            if (!c->t || tls_feed(c->t, b, n) || c->t->app.n || c->t->st != 3 || c->t->out.n) dead = 1; }
+        if (dead) { tls_free(c->t); close(c->fd); } else { fd = c->fd; *t = c->t; }
+        cli_pool[i] = cli_pool[--cli_npool]; }
+    pthread_mutex_unlock(&cli_pool_mu); return fd; }
+static void cli_pool_put(const char *key, int fd, Tls *t) { pthread_mutex_lock(&cli_pool_mu);
+    if (cli_npool == 32) { tls_free(cli_pool[0].t); close(cli_pool[0].fd); cli_pool[0] = cli_pool[--cli_npool]; }
+    CliKeep *c = &cli_pool[cli_npool++]; snprintf(c->key, sizeof c->key, "%s", key); c->fd = fd; c->t = t; c->at = now(); pthread_mutex_unlock(&cli_pool_mu); }
+static int cli_http1(CliFx *f, Endp *e, Buf *req, CliPx *px, int up, const char *key, int reuse) { /* 0 response, 1 connect/resolve, 2 timeout, 3 protocol, 4 save failed, -9 send again */
+    Tls *t = 0; int fd = reuse ? cli_pool_take(key, &t) : -1, pooled = fd >= 0;
+    if (!pooled) { fd = cli_connect(up ? px->host : e->host, up ? px->port : e->port, now() + f->tmo / 1e3, &f->why); if (fd < 0) return 1;
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }
+    struct timeval tv = { f->tmo / 1000, (f->tmo % 1000) * 1000 }; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (!pooled && up && e->tls) { /* the tunnel: CONNECT, then everything below runs inside it */
+        char c[1024]; int cn = snprintf(c, sizeof c, "CONNECT %s:%d HTTP/1.1\r\nhost: %s:%d\r\n%s\r\n", e->host, e->port, e->host, e->port, px->auth);
+        if (send(fd, c, cn, MSG_NOSIGNAL) != cn) { close(fd); f->why = "proxy"; return 1; }
+        size_t got = 0; for (;;) { ssize_t g = got < sizeof c - 1 ? recv(fd, c + got, 1, 0) : -1; if (g <= 0) { close(fd); f->why = g < 0 && errno == EAGAIN ? "timeout" : "proxy"; return 1; } got++; c[got] = 0; if (got >= 4 && !memcmp(c + got - 4, "\r\n\r\n", 4)) break; }
+        if (got < 12 || memcmp(c, "HTTP/1.", 7) || c[9] != '2') { int st = got >= 12 ? atoi(c + 9) : 0; snprintf(f->werr, sizeof f->werr, "proxy %d", st); f->why = f->werr; close(fd); return 1; } }
+    if (!pooled && e->tls) t = tls_new(e->host);
+    int sent = 0, tr = 0, head = !strcmp(f->method, "HEAD"), mode = -1, keep = 0, extra = 0; /* mode: 0 none, 1 length, 2 chunked, 3 to EOF */
+    u64 want = 0; CliCh ch = { 0 }; Buf *raw = &f->raw; raw->n = 0; static __thread u8 b[65536];
+    if (!t) { for (size_t o = 0; o < req->n;) { ssize_t w = send(fd, req->p + o, req->n - o, MSG_NOSIGNAL); if (w <= 0) { tr = o ? 3 : 1; break; } o += w; sent = 1; } }
+    for (int queued = 0; !tr;) {
+        if (t) { if (t->st == 3 && !queued) { tls_send(t, req->p, req->n); queued = 1; }
+            for (size_t o = 0; o < t->out.n;) { ssize_t w = send(fd, t->out.p + o, t->out.n - o, MSG_NOSIGNAL); if (w <= 0) { tr = queued ? 3 : 1; break; } o += w; if (queued) sent = 1; }
+            t->out.n = 0; if (tr) break; }
+#ifdef TCP_QUICKACK
+        { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof one); } /* a server writing head and body apart (Nagle) would wait out our delayed ACK, 40 ms a request on a kept connection */
+#endif
+        ssize_t n = recv(fd, b, sizeof b, 0);
+        if (n < 0) { int ag = errno == EAGAIN || errno == EWOULDBLOCK; tr = ag ? (sent ? 2 : 1) : (sent ? 3 : 1); if (t && t->st != 3 && !sent) f->why = ag ? "timeout" : "tls: reset during the handshake"; break; }
+        const u8 *p = b; size_t pn = n; int eof = n == 0;
+        if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; snprintf(f->werr, sizeof f->werr, "tls: %s", t->err ? t->err : "failed"); f->why = f->werr; break; } eof |= t->st == 4; p = (const u8 *)t->app.p; pn = t->app.n; }
+        if (!sent && eof) { tr = 1; if (t) f->why = "tls: closed during the handshake"; break; }
+        if (mode < 0) { if (eof && pooled && !raw->n && !pn) { tr = 3; break; } bput(raw, p, pn); if (t) t->app.n = 0; p = 0; pn = 0;
+            for (;;) { char *end = raw->n >= 4 ? memmem(raw->p, raw->n, "\r\n\r\n", 4) : 0; if (!end) { if (eof || raw->n > 65536) tr = 3; break; }
+                const char *s = raw->p; if (raw->n < 12 || memcmp(s, "HTTP/1.", 7) || s[8] != ' ' || !isdigit((u8)s[9]) || !isdigit((u8)s[10]) || !isdigit((u8)s[11])) { tr = 3; break; }
+                int st = (s[9] - '0') * 100 + (s[10] - '0') * 10 + s[11] - '0'; size_t hn = end + 4 - s;
+                if (st < 200 && st != 101) { memmove(raw->p, raw->p + hn, raw->n - hn); raw->n -= hn; continue; }
+                f->r.status = st; const char *l1 = memchr(s, '\n', end - s + 2); f->r.hdr = l1 + 1; f->r.hl = end + 2 > f->r.hdr ? (size_t)(end + 2 - f->r.hdr) : 0;
+                const char *v; size_t vn; p = (const u8 *)end + 4; pn = raw->n - hn; /* the body's first bytes stay in raw, after the head */
+                keep = s[7] == '1' && st != 101 && !(hdr_get(f->r.hdr, f->r.hl, "connection", &v, &vn) && vn >= 5 && !strncasecmp(v, "close", 5));
+                if (head || st == 204 || st == 304) { mode = 0; extra = pn != 0; }
+                else if (hdr_get(f->r.hdr, f->r.hl, "transfer-encoding", &v, &vn) && vn >= 7 && !strncasecmp(v + vn - 7, "chunked", 7)) mode = 2;
+                else if (hdr_get(f->r.hdr, f->r.hl, "content-length", &v, &vn)) { mode = 1; for (size_t i = 0; i < vn; i++) { if (!isdigit((u8)v[i]) || want >> 58) { tr = 3; break; } want = want * 10 + v[i] - '0'; } }
+                else mode = 3;
+                break; }
+            if (tr || mode < 0) continue; if (!mode) break; }
+        int k = 0;
+        if (mode == 2) { k = cli_chunks(f, &ch, p, pn); if (!k && eof) k = -1; if (k == 1) extra = ch.left != 0; }
+        else if (mode == 1) { size_t m = pn < want ? pn : (size_t)want; if (cli_sink(f, p, m)) k = -2; else if (!(want -= m)) { k = 1; extra = pn != m; } else if (eof) k = -1; }
+        else { if (cli_sink(f, p, pn)) k = -2; else if (eof) k = 1; }
+        if (t) t->app.n = 0;
+        if (k == -1) tr = 3; else if (k == -2) tr = 4; else if (k) { if (eof) keep = 0; break; } }
+    if (!tr && keep && mode >= 0 && mode < 3 && !extra && !(t && t->st != 3)) cli_pool_put(key, fd, t); else { tls_free(t); close(fd); }
+    return tr && pooled && mode < 0 && !raw->n && tr != 2 ? -9 : tr;
+}
+static int cli_http(CliFx *f, Endp *e, Buf *req) {
+    CliPx px; int up = cli_proxy(e, &px); if (up < 0) { f->why = "proxy"; return 1; }
+    if (up && !e->tls) { /* plain http through the proxy: the request line names the whole URL */
+        char pre[300]; int pn = snprintf(pre, sizeof pre, e->port == 80 ? "http://%s" : "http://%s:%d", e->host, e->port); char *sp = memchr(req->p, ' ', req->n);
+        if (sp) { size_t at = sp + 1 - req->p; Buf r2 = { 0 }; bput(&r2, req->p, at); bput(&r2, pre, pn); bput(&r2, req->p + at, req->n - at); if (px.auth[0]) { char *eol = memmem(r2.p, r2.n, "\r\n", 2); size_t k = eol + 2 - r2.p; Buf r3 = { 0 }; bput(&r3, r2.p, k); bput(&r3, px.auth, strlen(px.auth)); bput(&r3, r2.p + k, r2.n - k); free(r2.p); r2 = r3; } free(req->p); *req = r2; } }
+    char key[600]; snprintf(key, sizeof key, "%d %s %d %s %d", e->tls, e->host, e->port, up ? px.host : "", up ? px.port : 0);
+    int tr = cli_http1(f, e, req, &px, up, key, !getenv("PURE_FETCH_FRESH"));
+    if (tr == -9) { f->why = 0; f->r.status = 0; tr = cli_http1(f, e, req, &px, up, key, 0); }
+    return tr; }
 static void *cli_fetch1(void *u) { CliFx *f = u; Endp e = { 0 }; const char *s = f->url, *h;
     if (!strncmp(s, "https://", 8)) { e.tls = 1; e.port = 443; h = s + 8; } else if (!strncmp(s, "http://", 7)) { e.port = 80; h = s + 7; } else { f->why = "bad url"; return 0; }
     size_t hl = strcspn(h, "/?#"); const char *co = memchr(h, ':', hl); size_t nl = co ? (size_t)(co - h) : hl;
@@ -295,8 +434,10 @@ static void *cli_fetch1(void *u) { CliFx *f = u; Endp e = { 0 }; const char *s =
         size_t vn = ln - (c - l) - 1; const char *v = c + 1; while (vn && *v == ' ') v++, vn--;
         if ((c - l == 4 && !strncasecmp(l, "host", 4)) || (c - l == 14 && !strncasecmp(l, "content-length", 14))) continue; hs[nh++] = (Hdr){ l, (size_t)(c - l), (const u8 *)v, vn }; }
     Buf rq = { 0 }; build_req(&e, f->method, (const u8 *)(pn ? path : "/"), pn ? pn : 1, (const u8 *)(q ? q + 1 : ""), qn, hs, nh, (const u8 *)f->body.p, f->body.n, &rq);
-    f->tr = sync_call(&e, f->method, &rq, f->tmo, &f->r, &f->raw); free(rq.p);
-    if (f->tr) f->why = f->tr == 1 ? (e.resolved ? "connect" : "resolve") : f->tr == 2 ? "timeout" : "protocol";
+    char tmp[4200]; f->sfd = -1; if (f->save[0]) { snprintf(tmp, sizeof tmp, "%s.part", f->save); f->sfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f->sfd < 0) { free(rq.p); f->why = "save"; return 0; } }
+    f->tr = cli_http(f, &e, &rq); free(rq.p);
+    if (f->sfd >= 0) { if (close(f->sfd) && !f->tr) f->tr = 4; if (f->tr || rename(tmp, f->save)) { unlink(tmp); if (!f->tr) f->tr = 4; } }
+    if (f->tr && !f->why) f->why = f->tr == 1 ? "connect" : f->tr == 2 ? "timeout" : f->tr == 4 ? "save" : "protocol";
     return 0; }
 static int cli_hok(i64 b) { i64 n = *(i64 *)b; const char *p = (const char *)b + 8; for (i64 i = 0; i < n; i++) if (p[i] == '\r' || p[i] == '\n' || !p[i]) return 0; return 1; }
 static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
@@ -306,6 +447,7 @@ static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
         snprintf(f->method, sizeof f->method, "GET"); if (hidx[1] >= 0) { i64 m = FLD(e, hidx[1]), mn = *(i64 *)m; if (mn > 0) { if (mn > 15 || !cli_hok(m)) f->why = "bad method"; else { memcpy(f->method, (char *)m + 8, mn); f->method[mn] = 0; } } }
         if (hidx[2] >= 0) { i64 h = FLD(e, hidx[2]), hn = *(i64 *)h; for (i64 k = 0; k < hn; k++) { i64 l = ((i64 *)h)[1 + k]; if (!cli_hok(l)) { f->why = "bad header"; continue; } bput(&f->hdrs, (char *)l + 8, *(i64 *)l); bput(&f->hdrs, "", 1); } }
         if (hidx[3] >= 0) { i64 b = FLD(e, hidx[3]); bput(&f->body, (char *)b + 8, *(i64 *)b); }
+        if (hidx[5] >= 0 && *(i64 *)FLD(e, hidx[5]) && !cli_cpath(FLD(e, hidx[5]), f->save)) f->why = "save";
         if (hidx[4] >= 0 && FLD(e, hidx[4]) > 0) f->tmo = FLD(e, hidx[4]) > 600000 ? 600000 : (int)FLD(e, hidx[4]); }
     int tls = 0; for (i64 i = 0; i < n; i++) tls |= !fx[i].why && !strncmp(fx[i].url, "https://", 8); if (tls) cl_ca_load();
     for (i64 i0 = 0; i0 < n; i0 += 64) { pthread_t th[64]; int on[64] = { 0 };
@@ -319,6 +461,7 @@ static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
                 if (ln) { i64 b = cli_bytes(q, ln, 0); char *c = (char *)b + 8; for (size_t j = 0; j < ln && c[j] != ':'; j++) c[j] = tolower((u8)c[j]); ((i64 *)h)[1 + k++] = b; } q = eol + 1; }
             *(i64 *)h = k; FLD(e, ridx[2]) = h; }
         if (ridx[3] >= 0) FLD(e, ridx[3]) = cli_bytes(ok && f->r.body.p ? f->r.body.p : "", ok ? f->r.body.n : 0, 0);
+        if (ridx[5] >= 0) FLD(e, ridx[5]) = ok ? f->saved : 0;
         if (ridx[4] >= 0) FLD(e, ridx[4]) = cli_bytes(f->why ? f->why : "", f->why ? strlen(f->why) : 0, 0);
         ((i64 *)res)[1 + i] = e; free(f->hdrs.p); free(f->body.p); free(f->r.body.p); free(f->raw.p); }
     free(fx); return res;
@@ -332,7 +475,24 @@ static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
 #else
 #define CLI_NOSIG 0 /* macOS: SO_NOSIGPIPE below */
 #endif
-typedef struct { char host[256]; int port, tmo, shut; size_t max; Buf send, got; const char *why; } CliDial;
+typedef struct { char host[256]; int port, tmo, shut, tls; size_t max; Buf send, got; const char *why; char werr[160]; } CliDial;
+/* tls: the exchange inside TLS (AWS-LC, or the in-tree client in lite builds) to host, its chain checked against the
+ * trust store ($SSL_CERT_FILE or the system's) and its name; shut sends close_notify after the bytes; a handshake or record
+ * failure is the error, as fetch reports it */
+static void cli_dial_tls(CliDial *d, int fd, double end) {
+    Tls *t = tls_new(d->host); size_t wo = 0; int queued = 0; char buf[65536];
+    for (;;) {
+        if (t->st < 0) { snprintf(d->werr, sizeof d->werr, "tls: %s", t->err ? t->err : "failed"); d->why = d->werr; break; }
+        if (t->st == 3 && !queued) { if (d->send.n) tls_send(t, d->send.p, d->send.n); queued = 1; if (d->shut) tls_close(t); }
+        if (t->app.n) { size_t take = d->got.n + t->app.n > d->max ? d->max - d->got.n : t->app.n; bput(&d->got, t->app.p, take); t->app.n = 0; if (d->got.n >= d->max) { d->why = "max"; break; } }
+        if (t->st == 4) break;
+        int ms = (int)((end - now()) * 1e3); if (ms <= 0) { d->why = "timeout"; break; }
+        struct pollfd p = { fd, (short)(POLLIN | (wo < t->out.n ? POLLOUT : 0)), 0 }; int k = poll(&p, 1, ms); if (k < 0 && errno == EINTR) continue; if (k <= 0) { d->why = "timeout"; break; }
+        if ((p.revents & POLLOUT) && wo < t->out.n) { ssize_t w = send(fd, t->out.p + wo, t->out.n - wo, CLI_NOSIG); if (w < 0 && errno != EAGAIN && errno != EINTR) { d->why = "send"; break; }
+            if (w > 0) wo += w; if (wo == t->out.n) wo = t->out.n = 0; }
+        if (p.revents & (POLLIN | POLLHUP | POLLERR)) { ssize_t g = recv(fd, buf, sizeof buf, 0); if (g < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (g < 0) { d->why = "reset"; break; } if (g == 0) break; tls_feed(t, (const u8 *)buf, g); } }
+    tls_free(t); }
 static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *ai = NULL; char ps[16]; snprintf(ps, sizeof ps, "%d", d->port); hi.ai_socktype = SOCK_STREAM;
     double end = now() + d->tmo / 1e3; struct sockaddr_un su = { 0 }; struct addrinfo ua = { 0 }; int ux = d->host[0] == '/'; /* a path: a Unix socket */
     if (ux) { su.sun_family = AF_UNIX; strcpy(su.sun_path, d->host); ua.ai_family = AF_UNIX; ua.ai_addr = (struct sockaddr *)&su; ua.ai_addrlen = sizeof su; ai = &ua; }
@@ -346,6 +506,7 @@ static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *a
         struct pollfd p = { fd, POLLOUT, 0 }; int ms = (int)((end - now()) * 1e3); int e = 0; socklen_t el = sizeof e;
         if (ms <= 0 || poll(&p, 1, ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) { close(fd); fd = -1; if (ms <= 0 || now() >= end) break; } }
     if (!ux) freeaddrinfo(ai); if (fd < 0) { d->why = now() >= end ? "timeout" : "connect"; return 0; }
+    if (d->tls) { cli_dial_tls(d, fd, end); close(fd); return 0; }
     size_t off = 0; char buf[65536]; int wdone = !d->send.n;
     if (wdone && d->shut) shutdown(fd, SHUT_WR);
     for (;;) { int ms = (int)((end - now()) * 1e3); if (ms <= 0) { d->why = "timeout"; break; }
@@ -364,7 +525,9 @@ static i64 cli_dial(i64 a, const int *tidx, Def *X, const int *xidx) {
         if (d->host[0] == '/' && strlen(d->host) >= sizeof ((struct sockaddr_un *)0)->sun_path) d->why = "bad host";
         if (tidx[2] >= 0) { i64 b = FLD(e, tidx[2]); bput(&d->send, (char *)b + 8, *(i64 *)b); }
         if (tidx[3] >= 0 && FLD(e, tidx[3]) > 0) d->tmo = FLD(e, tidx[3]) > 600000 ? 600000 : (int)FLD(e, tidx[3]);
-        if (tidx[4] >= 0 && FLD(e, tidx[4]) > 0 && FLD(e, tidx[4]) < (i64)d->max) d->max = FLD(e, tidx[4]); d->shut = tidx[5] >= 0 && FLD(e, tidx[5]); }
+        if (tidx[4] >= 0 && FLD(e, tidx[4]) > 0 && FLD(e, tidx[4]) < (i64)d->max) d->max = FLD(e, tidx[4]); d->shut = tidx[5] >= 0 && FLD(e, tidx[5]);
+        d->tls = tidx[6] >= 0 && FLD(e, tidx[6]); if (d->tls && d->host[0] == '/') d->why = "bad host"; }
+    for (i64 i = 0; i < n; i++) if (dx[i].tls && !dx[i].why) { cl_ca_load(); break; } /* once, before the threads share the trust store */
     for (i64 i0 = 0; i0 < n; i0 += 64) { pthread_t th[64]; int on[64] = { 0 };
         for (i64 i = i0; i < n && i < i0 + 64; i++) if (!dx[i].why) on[i - i0] = !pthread_create(&th[i - i0], NULL, cli_dial1, &dx[i]) || (cli_dial1(&dx[i]), 0);
         for (i64 i = i0; i < n && i < i0 + 64; i++) if (on[i - i0]) pthread_join(th[i - i0], NULL); }
@@ -458,20 +621,21 @@ static int cli_main(Def *d, int argc, char **argv) {
     arena_cap();
     CliIn I = { 0 }; CliOut O = { 0 }; I.r = cli_rec(d->pty[0]); O.r = cli_rec(d->rty);
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
-    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.tty = I.cols = I.rows = I.sigs = I.clock = I.pid = I.listening = I.conns = -1;
-    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = O.listen = O.reply = O.raw = -1;
-    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[6], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
-    static const char *hn5[] = { "url", "method", "headers", "body", "timeout" }, *rn5[] = { "ok", "status", "headers", "body", "error" };
+    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.tty = I.cols = I.rows = I.sigs = I.clock = I.pid = I.locked = I.listening = I.conns = -1;
+    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = O.listen = O.reply = O.raw = O.lock = O.unlock = -1;
+    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[7], xidx[3], sidx[7], pidx[5], qidx[4], hidx[6], ridx[6];
+    static const char *hn5[] = { "url", "method", "headers", "body", "timeout", "save" }, *rn5[] = { "ok", "status", "headers", "body", "error", "size" };
     static const char *fn[] = { "path", "ok", "data" }, *wn[] = { "path", "data", "append" }, *dn[] = { "path", "ok", "names", "kinds" };
     static const int ft[] = { T_BYTES, T_INT, T_BYTES }, wt[] = { T_BYTES, T_BYTES, T_INT };
-    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime", "mode", "target" }, *cn[] = { "path", "mode" }, *tn6[] = { "host", "port", "send", "timeout", "max", "shut" }, *xn[] = { "ok", "data", "error" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
-    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT, T_INT, T_BYTES }, ct[] = { T_BYTES, T_INT }, tt6[] = { T_BYTES, T_INT, T_BYTES, T_INT, T_INT, T_INT }, xt[] = { T_INT, T_BYTES, T_BYTES }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
+    static const char *mn[] = { "from", "to" }, *sn[] = { "path", "ok", "kind", "size", "mtime", "mode", "target" }, *cn[] = { "path", "mode" }, *tn6[] = { "host", "port", "send", "timeout", "max", "shut", "tls" }, *xn[] = { "ok", "data", "error" }, *pn[] = { "argv", "stdin", "env", "dir", "timeout" }, *qn[] = { "code", "out", "err", "timedout" };
+    static const int mt[] = { T_BYTES, T_BYTES }, st5[] = { T_BYTES, T_INT, T_INT, T_INT, T_INT, T_INT, T_BYTES }, ct[] = { T_BYTES, T_INT }, tt6[] = { T_BYTES, T_INT, T_BYTES, T_INT, T_INT, T_INT, T_INT }, xt[] = { T_INT, T_BYTES, T_BYTES }, qt[] = { T_INT, T_BYTES, T_BYTES, T_INT };
     for (int i = 0; i < I.r->nf; i++) { const char *n = sym_name[I.r->fname[i]]; int t = I.r->fty[i];
         if (!strcmp(n, "args") && cli_ty_arr_bytes(t)) I.args = i; else if (!strcmp(n, "env") && cli_ty_arr_bytes(t)) I.env = i;
         else if (!strcmp(n, "stdin") && t == T_BYTES) I.in = i; else if (!strcmp(n, "now") && t == T_INT) I.now = i;
         else if (!strcmp(n, "entropy") && t == T_BYTES) I.entropy = i;
         else if (!strcmp(n, "tty") && t == T_INT) I.tty = i; else if (!strcmp(n, "cols") && t == T_INT) I.cols = i; else if (!strcmp(n, "rows") && t == T_INT) I.rows = i; else if (!strcmp(n, "step") && t == T_INT) I.step = i;
         else if (!strcmp(n, "signals") && t == T_INT) I.sigs = i;
+        else if (!strcmp(n, "locked") && tkind[t] == 2 && telem[t] == T_INT) I.locked = i;
         else if (!strcmp(n, "clock") && t == T_INT) I.clock = i; else if (!strcmp(n, "pid") && t == T_INT) I.pid = i;
         else if (!strcmp(n, "state")) I.state = i; else if (!strcmp(n, "files")) { I.files = i; cli_elem(t, n, fn, ft, 3, fidx); }
         else if (!strcmp(n, "wrote") && tkind[t] == 2 && telem[t] == T_INT) I.wrote = i;
@@ -480,7 +644,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "stats")) { I.stats = i; cli_elem(t, n, sn, st5, 7, sidx); }
         else if (!strcmp(n, "ran")) { I.ran = i; cli_elem(t, n, qn, qt, 4, qidx); }
         else if (!strcmp(n, "chunk") && t == T_BYTES) I.chunk = i; else if (!strcmp(n, "eof") && t == T_INT) I.eof = i;
-        else if (!strcmp(n, "fetched")) { int rt[] = { T_INT, T_INT, arr_of(T_BYTES), T_BYTES, T_BYTES }; I.fetched = i; cli_elem(t, n, rn5, rt, 5, ridx); }
+        else if (!strcmp(n, "fetched")) { int rt[] = { T_INT, T_INT, arr_of(T_BYTES), T_BYTES, T_BYTES, T_INT }; I.fetched = i; cli_elem(t, n, rn5, rt, 6, ridx); }
         else if (!strcmp(n, "done") && tkind[t] == 2) I.done = i;
         else if (!strcmp(n, "dialed")) { I.dialed = i; cli_elem(t, n, xn, xt, 3, xidx); }
         else if (!strcmp(n, "kids")) { static const char *kn[] = { "id", "out", "err", "done", "code", "timedout" }; static const int kt[] = { T_INT, T_BYTES, T_BYTES, T_INT, T_INT, T_INT }; I.kids = i; cli_elem(t, n, kn, kt, 6, kidx); }
@@ -488,27 +652,28 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "conns")) { static const char *cn2[] = { "id", "port", "peer", "data", "closed" }; static const int ct2[] = { T_INT, T_INT, T_BYTES, T_BYTES, T_INT }; I.conns = i; cli_elem(t, n, cn2, ct2, 5, cidx2); }
         else if (!strcmp(n, "spans")) { static const char *gn[] = { "path", "ok", "at", "data", "size" }; static const int gt[] = { T_BYTES, T_INT, T_INT, T_BYTES, T_INT }; I.spans = i; cli_elem(t, n, gn, gt, 5, gidx); }
         else if ((!strcmp(n, "chmodded") || !strcmp(n, "linked")) && tkind[t] == 2 && telem[t] == T_INT) *(n[0] == 'c' ? &I.chmodded : &I.linked) = i;
-        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K)) (listening (arr int)) (conns (arr C)) (tty cols rows signals clock pid int)", sym_name[I.r->sym], n); }
+        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K)) (listening (arr int)) (conns (arr C)) (tty cols rows signals clock pid int) (locked (arr int))", sym_name[I.r->sym], n); }
     for (int i = 0; i < O.r->nf; i++) { const char *n = sym_name[O.r->fname[i]]; int t = O.r->fty[i];
         if (!strcmp(n, "out") && t == T_BYTES) O.out = i; else if (!strcmp(n, "err") && t == T_BYTES) O.err = i;
         else if (!strcmp(n, "code") && t == T_INT) O.code = i; else if (!strcmp(n, "again") && t == T_INT) O.again = i;
         else if (!strcmp(n, "state")) O.state = i; else if (!strcmp(n, "read") && cli_ty_arr_bytes(t)) O.read = i;
         else if (!strcmp(n, "list") && cli_ty_arr_bytes(t)) O.list = i; else if (!strcmp(n, "write")) { O.write = i; cli_elem(t, n, wn, wt, 3, widx); }
         else if (!strcmp(n, "remove") && cli_ty_arr_bytes(t)) O.remove = i; else if (!strcmp(n, "mkdir") && cli_ty_arr_bytes(t)) O.mkdir = i;
+        else if (!strcmp(n, "lock") && cli_ty_arr_bytes(t)) O.lock = i; else if (!strcmp(n, "unlock") && cli_ty_arr_bytes(t)) O.unlock = i;
         else if (!strcmp(n, "stat") && cli_ty_arr_bytes(t)) O.stat = i; else if (!strcmp(n, "rename")) { O.rename = i; cli_elem(t, n, mn, mt, 2, midx); }
         else if (!strcmp(n, "exec")) { int ptys[] = { arr_of(T_BYTES), T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.exec = i; cli_elem(t, n, pn, ptys, 5, pidx); }
         else if (!strcmp(n, "pull") && t == T_INT) O.pull = i; else if (!strcmp(n, "sleep") && t == T_INT) O.sleep = i; else if (!strcmp(n, "partial") && t == T_INT) O.partial = i; else if (!strcmp(n, "raw") && t == T_INT) O.raw = i; else if (!strcmp(n, "jobs") && t == T_INT) O.jobs = i;
-        else if (!strcmp(n, "fetch")) { int ht[] = { T_BYTES, T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.fetch = i; cli_elem(t, n, hn5, ht, 5, hidx); }
+        else if (!strcmp(n, "fetch")) { int ht[] = { T_BYTES, T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT, T_BYTES }; O.fetch = i; cli_elem(t, n, hn5, ht, 6, hidx); }
         else if (!strcmp(n, "work") && tkind[t] == 2) O.work = i;
         else if (!strcmp(n, "chmod")) { O.chmod = i; cli_elem(t, n, cn, ct, 2, cidx); } else if (!strcmp(n, "symlink")) { O.symlink = i; cli_elem(t, n, mn, mt, 2, lidx); }
-        else if (!strcmp(n, "dial")) { O.dial = i; cli_elem(t, n, tn6, tt6, 6, tidx); }
+        else if (!strcmp(n, "dial")) { O.dial = i; cli_elem(t, n, tn6, tt6, 7, tidx); }
         else if (!strcmp(n, "start")) { int ptys[] = { arr_of(T_BYTES), T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.start = i; cli_elem(t, n, pn, ptys, 5, sidx2); }
         else if (!strcmp(n, "feed")) { static const char *en[] = { "id", "data", "close" }; static const int et[] = { T_INT, T_BYTES, T_INT }; O.feed = i; cli_elem(t, n, en, et, 3, eidx); }
         else if (!strcmp(n, "kill") && tkind[t] == 2 && telem[t] == T_INT) O.kill = i; else if (!strcmp(n, "wait") && t == T_INT) O.wait = i;
         else if (!strcmp(n, "listen")) { static const char *ln2[] = { "host", "port" }; static const int lt2[] = { T_BYTES, T_INT }; O.listen = i; cli_elem(t, n, ln2, lt2, 2, lidx2); }
         else if (!strcmp(n, "reply")) { static const char *rn2[] = { "id", "data", "close" }; static const int rt2[] = { T_INT, T_BYTES, T_INT }; O.reply = i; cli_elem(t, n, rn2, rt2, 3, ridx2); }
         else if (!strcmp(n, "span")) { static const char *an[] = { "path", "at", "len" }; static const int at[] = { T_BYTES, T_INT, T_INT }; O.span = i; cli_elem(t, n, an, at, 3, aidx); }
-        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M)) (dial (arr T)) (span (arr S)) (sleep int) (partial int) (start (arr P)) (feed (arr F)) (kill (arr int)) (wait int) (listen (arr L)) (reply (arr R))", sym_name[O.r->sym], n); }
+        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M)) (dial (arr T)) (span (arr S)) (sleep int) (partial int) (start (arr P)) (feed (arr F)) (kill (arr int)) (wait int) (listen (arr L)) (reply (arr R)) (raw int) (lock unlock (arr bytes))", sym_name[O.r->sym], n); }
     int sty = -1;
     if (I.state >= 0 || O.state >= 0) { if (I.state < 0 || O.state < 0 || I.r->fty[I.state] != O.r->fty[O.state]) die("run: state must be a field of both records, of the same type");
         sty = I.r->fty[I.state]; } /* a db in the state is kept out of the arena like a commit (db_keep), and released with its generation */
@@ -532,7 +697,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         qsort(e, n, sizeof(char *), cli_namecmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
     if (I.in >= 0) { size_t n = 0; char *s = cli_slurp(0, NULL, &n); in = cli_bytes(s ? s : "", s ? n : 0, 1); free(s); }
     cli_ng[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
-    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, dialed = 0, spans = 0, kids = 0, lsn = 0, conns = 0; int eof = 0;
+    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, locked = 0, dialed = 0, spans = 0, kids = 0, lsn = 0, conns = 0; int eof = 0;
     const char *ms = getenv("PURE_MAX_STEPS"); i64 max = ms ? atoll(ms) : 100000000; int Fty = I.files >= 0 ? telem[I.r->fty[I.files]] : 0, Dty = I.dirs >= 0 ? telem[I.r->fty[I.dirs]] : 0;
     for (i64 step = 0;; step++) {
         if (step >= max) { fprintf(stderr, "pure: program ran %lld steps (PURE_MAX_STEPS)\n", (long long)max); return 4; }
@@ -551,6 +716,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (I.files >= 0) FLD(x, I.files) = files ? files : arena_block(0, 0);
         if (I.wrote >= 0) FLD(x, I.wrote) = wrote ? wrote : arena_block(0, 0);
         if (I.dirs >= 0) FLD(x, I.dirs) = dirs ? dirs : arena_block(0, 0);
+        if (I.locked >= 0) FLD(x, I.locked) = locked ? locked : arena_block(0, 0);
         if (I.removed >= 0) FLD(x, I.removed) = removed ? removed : arena_block(0, 0); if (I.made >= 0) FLD(x, I.made) = made ? made : arena_block(0, 0);
         if (I.renamed >= 0) FLD(x, I.renamed) = renamed ? renamed : arena_block(0, 0); if (I.stats >= 0) FLD(x, I.stats) = stats ? stats : arena_block(0, 0);
         if (I.ran >= 0) FLD(x, I.ran) = ran ? ran : arena_block(0, 0); if (I.chunk >= 0) FLD(x, I.chunk) = chunk ? chunk : arena_block(0, 1); if (I.eof >= 0) FLD(x, I.eof) = eof;
@@ -564,6 +730,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         int again = O.again >= 0 && FLD(o, O.again);
         if (!again) { cli_cooked(); cli_kid_end(); if (O.reply >= 0) { cli_reply(FLD(o, O.reply), ridx2); cli_net_end(); } return O.code >= 0 ? (int)(FLD(o, O.code) & 255) : 0; }
         /* effects: writes in order, then reads and listings; their results go to the next step (in the arena, copied with the state) */
+        cli_each(o, O.unlock, cli_unlock); i64 lkd = cli_each(o, O.lock, cli_lock);
         i64 mk = cli_each(o, O.mkdir, cli_mkdir), rmv = 0, rnm = 0;
         i64 w = O.write >= 0 ? FLD(o, O.write) : 0, nw = w ? *(i64 *)w : 0; i64 wr = arena_block(nw, 0);
         for (i64 i = 0; i < nw; i++) { i64 e = ((i64 *)w)[1 + i], p = FLD(e, widx[0]), b = widx[1] >= 0 ? FLD(e, widx[1]) : 0; int app = widx[2] >= 0 && FLD(e, widx[2]);
@@ -637,6 +804,7 @@ static int cli_main(Def *d, int argc, char **argv) {
             removed = I.removed >= 0 ? cli_copy(rmv, I.r->fty[I.removed]) : 0; made = I.made >= 0 ? cli_copy(mk, I.r->fty[I.made]) : 0;
             renamed = I.renamed >= 0 ? cli_copy(rnm, I.r->fty[I.renamed]) : 0; stats = I.stats >= 0 ? cli_copy(sts, I.r->fty[I.stats]) : 0;
             ran = I.ran >= 0 ? cli_copy(rn, I.r->fty[I.ran]) : 0; chunk = I.chunk >= 0 ? cli_copy(ck, T_BYTES) : 0; fetched = I.fetched >= 0 ? cli_copy(fe, I.r->fty[I.fetched]) : 0; done = I.done >= 0 ? cli_copy(wd, I.r->fty[I.done]) : 0;
+            locked = I.locked >= 0 ? cli_copy(lkd ? lkd : arena_block(0, 0), I.r->fty[I.locked]) : 0;
             chmodded = I.chmodded >= 0 ? cli_copy(chm, I.r->fty[I.chmodded]) : 0; linked = I.linked >= 0 ? cli_copy(lnk, I.r->fty[I.linked]) : 0;
             dialed = I.dialed >= 0 ? cli_copy(dl, I.r->fty[I.dialed]) : 0; spans = I.spans >= 0 ? cli_copy(sps, I.r->fty[I.spans]) : 0; kids = I.kids >= 0 ? cli_copy(kd, I.r->fty[I.kids]) : 0;
             lsn = I.listening >= 0 ? cli_copy(ln ? ln : arena_block(0, 0), I.r->fty[I.listening]) : 0; conns = I.conns >= 0 ? cli_copy(cs, I.r->fty[I.conns]) : 0;

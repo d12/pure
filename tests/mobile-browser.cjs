@@ -15,7 +15,7 @@ const apps = [
   ["signup", "su", "signup", async p => { await p.tap("#su-submit"); await sleep(50); return (await p.locator(".error").count()) > 0; }],
   ["screens", "sc", "screens", async p => { await p.tap("nav a[href='/about']"); await sleep(50); return new URL(p.url()).pathname === "/about"; }],
   ["keys", "kb", "keys", async p => { await p.tap("#kb-i2"); return await p.getAttribute("#kb-i2", "aria-selected") === "true"; }],
-  ["toasts", "tn", "toasts", async p => { await p.tap("#tn-saved"); return (await p.locator("#tn-list li").count()) === 1; }],
+  ["toasts", "tn", "toasts", async p => { await p.tap("#tn-saved"); await sleep(150); return (await p.locator("#tn-list li").count()) === 1; }],
   ["biglist", "bl", "biglist", async p => { // a finger's swipe up the list: the rows in the DOM follow
     const b = await p.locator("#bl-list").boundingBox(), cdp = await p.context().newCDPSession(p);
     await cdp.send("Input.synthesizeScrollGesture", { x: b.x + b.width / 2, y: b.y + b.height - 20, yDistance: -2000, gestureSourceType: "touch", speed: 4000 });
@@ -35,7 +35,7 @@ const apps = [
       const L = (first.startsWith("; load: ") ? first.replace("; load: ", "").split(" ") : BASE).concat([file]);
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pure-mobile-")); dirs.push(dir);
       execFileSync("build/pure", ["wasm", ...L, "-o", path.join(dir, mod + ".wasm"), "--step", p + ".main"], { stdio: "ignore" });
-      fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js"));
+      fs.copyFileSync("framework/ui.min.js", path.join(dir, "ui.js")); fs.copyFileSync("framework/ui-x.min.js", path.join(dir, "ui-x.js")); fs.copyFileSync("framework/wasm-host.min.js", path.join(dir, "wasm-host.js"));
       const port = 20000 + Math.floor(Math.random() * 20000), url = `http://127.0.0.1:${port}/`;
       const srv = spawn("build/pure", ["serve", ...L, p + ".serve", ...(name === "jot" ? ["--db", path.join(dir, "db")] : []), "--frame", "http.framer", "--trap", "http.trap", "--port", String(port), "--files", "ui=" + dir], { stdio: ["ignore", "ignore", "inherit"] });
       srvs.push(srv);
