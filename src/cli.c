@@ -291,10 +291,49 @@ static i64 cli_kid_report(Def *K, const int *kidx) {
 /* fetch: HTTP(S) requests a step asks for, all of a step's at once (a thread each, at most 64), through the runtime's
  * blocking client (src/client.c: TLS over AWS-LC against the system's CA store, IPv4, no redirects followed).  A program
  * is the user's own tool, like curl, so no address policy applies (pure serve's public endpoints have one). */
-typedef struct { char url[4096], method[16], save[4096]; Buf hdrs, body; int tmo, sfd; Resp r; Buf raw; int tr; i64 saved; const char *why; } CliFx;
+typedef struct { char url[4096], method[16], save[4096]; Buf hdrs, body; int tmo, sfd; Resp r; Buf raw; int tr; i64 saved; const char *why; char werr[64]; } CliFx;
 /* the program's HTTP receive loop: like sync_call, but the body streams (to the save file, or into one buffer) as it
  * arrives, so a response's size is bounded only by the disk or the arena, and chunked bodies decode in one pass (the
  * serve client re-parses the buffer on every read and stops at 32 MB) */
+/* a TCP connection to host:port (IPv4 or IPv6, the resolver's order) by end, non-blocking; -1 with why set */
+static int cli_connect(const char *host, int port, double end, const char **why) {
+    struct addrinfo hi = { 0 }, *ai = NULL; char ps[16]; snprintf(ps, sizeof ps, "%d", port); hi.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, ps, &hi, &ai) || !ai) { *why = "resolve"; return -1; }
+    int fd = -1; for (struct addrinfo *a = ai; a && fd < 0; a = a->ai_next) { fd = socket(a->ai_family, SOCK_STREAM, 0); if (fd < 0) continue; fcntl(fd, F_SETFL, O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+        if (connect(fd, a->ai_addr, a->ai_addrlen) && errno != EINPROGRESS) { close(fd); fd = -1; continue; }
+        struct pollfd p = { fd, POLLOUT, 0 }; int ms = (int)((end - now()) * 1e3); int e = 0; socklen_t el = sizeof e;
+        if (ms <= 0 || poll(&p, 1, ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) { close(fd); fd = -1; if (ms <= 0 || now() >= end) break; } }
+    freeaddrinfo(ai); if (fd < 0) *why = now() >= end ? "timeout" : "connect"; return fd; }
+/* proxies as curl reads them: https_proxy (or HTTPS_PROXY) for https URLs, http_proxy for http ones (not HTTP_PROXY,
+ * which a CGI request can set), skipped for hosts in no_proxy/NO_PROXY ("*", names matching on a dot boundary, IPv4
+ * CIDR ranges).  An https URL goes through a CONNECT tunnel, so the proxy sees only the host; TLS and its checks are end
+ * to end as without one.  user:password@ in the proxy URL is sent as Basic auth. */
+static int cli_noproxy(const char *host) {
+    const char *l = getenv("no_proxy"); if (!l || !*l) l = getenv("NO_PROXY"); if (!l) return 0;
+    size_t hn = strlen(host); struct in_addr ha; int hip = inet_pton(AF_INET, host, &ha) == 1;
+    for (const char *p = l; *p;) { while (*p == ',' || *p == ' ') p++; const char *z = p; while (*z && *z != ',' && *z != ' ') z++; size_t n = z - p; const char *q = p; p = z; if (!n) continue;
+        if (n == 1 && *q == '*') return 1;
+        char ent[256]; if (n >= sizeof ent) continue; memcpy(ent, q, n); ent[n] = 0; char *sl = strchr(ent, '/');
+        if (sl) { *sl = 0; struct in_addr na; int b = atoi(sl + 1); if (hip && b >= 0 && b <= 32 && inet_pton(AF_INET, ent, &na) == 1) { u32 m = b ? ~0u << (32 - b) : 0; if ((ntohl(ha.s_addr) & m) == (ntohl(na.s_addr) & m)) return 1; } continue; }
+        const char *e = ent; if (e[0] == '*' && e[1] == '.') e++; if (e[0] == '.') e++; size_t en = strlen(e); if (!en || en > hn) continue;
+        if (!strcasecmp(host + hn - en, e) && (en == hn || host[hn - en - 1] == '.')) return 1; }
+    return 0; }
+typedef struct { char host[256], auth[400]; int port; } CliPx;
+static int cli_proxy(Endp *e, CliPx *x) { /* 1 use x, 0 direct, -1 a proxy setting it cannot use */
+    const char *u = e->tls ? getenv("https_proxy") : getenv("http_proxy"); if (e->tls && (!u || !*u)) u = getenv("HTTPS_PROXY");
+    if (!u || !*u || cli_noproxy(e->host)) return 0;
+    if (!strncmp(u, "http://", 7)) u += 7; else if (strstr(u, "://")) return -1;
+    size_t hl = strcspn(u, "/"); const char *at = 0; for (size_t i = 0; i < hl; i++) if (u[i] == '@') at = u + i; x->auth[0] = 0;
+    if (at) { char up[256]; size_t un = 0; for (const char *c = u; c < at && un < sizeof up - 1; c++) { if (*c == '%' && c + 2 < at && isxdigit((u8)c[1]) && isxdigit((u8)c[2])) { char h[3] = { c[1], c[2], 0 }; up[un++] = (char)strtol(h, 0, 16); c += 2; } else up[un++] = *c; }
+        static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; int o = snprintf(x->auth, sizeof x->auth, "proxy-authorization: Basic ");
+        for (size_t i = 0; i < un && o + 5 < (int)sizeof x->auth; i += 3) { u32 v = (u8)up[i] << 16 | (i + 1 < un ? (u8)up[i + 1] << 8 : 0) | (i + 2 < un ? (u8)up[i + 2] : 0);
+            x->auth[o++] = A[v >> 18]; x->auth[o++] = A[v >> 12 & 63]; x->auth[o++] = i + 1 < un ? A[v >> 6 & 63] : '='; x->auth[o++] = i + 2 < un ? A[v & 63] : '='; }
+        snprintf(x->auth + o, sizeof x->auth - o, "\r\n"); hl -= at + 1 - u; u = at + 1; }
+    const char *co = memchr(u, ':', hl); size_t nl = co ? (size_t)(co - u) : hl; if (!nl || nl >= sizeof x->host) return -1;
+    memcpy(x->host, u, nl); x->host[nl] = 0; x->port = co ? atoi(co + 1) : 1080; return x->port > 0 && x->port < 65536 ? 1 : -1; }
 typedef struct { int st, dig; u64 sz, rem; size_t ll; } CliCh;
 static int cli_sink(CliFx *f, const u8 *p, size_t n) { if (!n) return 0; f->saved += n;
     if (f->sfd < 0) { bput(&f->r.body, p, n); return 0; }
@@ -311,10 +350,18 @@ static int cli_chunks(CliFx *f, CliCh *c, const u8 *p, size_t n) { /* -1 bad, -2
         else { if (x == '\n') { if (!c->ll) return 1; c->ll = 0; } else if (x != '\r') c->ll++; } }
     return 0; }
 static int cli_http(CliFx *f, Endp *e, Buf *req) { /* 0 response, 1 connect/resolve, 2 timeout, 3 protocol, 4 save failed */
-    if (!e->resolved && !ep_resolve(e)) return 1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0); os_nosigpipe(fd); struct timeval tv = { f->tmo / 1000, (f->tmo % 1000) * 1000 };
+    CliPx px; int up = cli_proxy(e, &px); if (up < 0) { f->why = "proxy"; return 1; }
+    int fd = cli_connect(up ? px.host : e->host, up ? px.port : e->port, now() + f->tmo / 1e3, &f->why); if (fd < 0) return 1;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); struct timeval tv = { f->tmo / 1000, (f->tmo % 1000) * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if (connect(fd, (struct sockaddr *)&e->addr, sizeof e->addr)) { close(fd); return 1; }
+    if (up && e->tls) { /* the tunnel: CONNECT, then everything below runs inside it */
+        char c[1024]; int cn = snprintf(c, sizeof c, "CONNECT %s:%d HTTP/1.1\r\nhost: %s:%d\r\n%s\r\n", e->host, e->port, e->host, e->port, px.auth);
+        if (send(fd, c, cn, MSG_NOSIGNAL) != cn) { close(fd); f->why = "proxy"; return 1; }
+        size_t got = 0; for (;;) { ssize_t g = got < sizeof c - 1 ? recv(fd, c + got, 1, 0) : -1; if (g <= 0) { close(fd); f->why = g < 0 && errno == EAGAIN ? "timeout" : "proxy"; return 1; } got++; c[got] = 0; if (got >= 4 && !memcmp(c + got - 4, "\r\n\r\n", 4)) break; }
+        if (got < 12 || memcmp(c, "HTTP/1.", 7) || c[9] != '2') { int st = got >= 12 ? atoi(c + 9) : 0; snprintf(f->werr, sizeof f->werr, "proxy %d", st); f->why = f->werr; close(fd); return 1; } }
+    else if (up) { /* plain http through the proxy: the request line names the whole URL */
+        char pre[300]; int pn = snprintf(pre, sizeof pre, e->port == 80 ? "http://%s" : "http://%s:%d", e->host, e->port); char *sp = memchr(req->p, ' ', req->n);
+        if (sp) { size_t at = sp + 1 - req->p; Buf r2 = { 0 }; bput(&r2, req->p, at); bput(&r2, pre, pn); bput(&r2, req->p + at, req->n - at); if (px.auth[0]) { char *eol = memmem(r2.p, r2.n, "\r\n", 2); size_t k = eol + 2 - r2.p; Buf r3 = { 0 }; bput(&r3, r2.p, k); bput(&r3, px.auth, strlen(px.auth)); bput(&r3, r2.p + k, r2.n - k); free(r2.p); r2 = r3; } free(req->p); *req = r2; } }
     Tls *t = e->tls ? tls_new(e->host) : 0; int sent = 0, tr = 0, head = !strcmp(f->method, "HEAD"), mode = -1; /* mode: 0 none, 1 length, 2 chunked, 3 to EOF */
     u64 want = 0; CliCh ch = { 0 }; Buf *raw = &f->raw; raw->n = 0; static __thread u8 b[65536];
     if (!t) { for (size_t o = 0; o < req->n;) { ssize_t w = send(fd, req->p + o, req->n - o, MSG_NOSIGNAL); if (w <= 0) { tr = o ? 3 : 1; break; } o += w; sent = 1; } }
@@ -323,10 +370,10 @@ static int cli_http(CliFx *f, Endp *e, Buf *req) { /* 0 response, 1 connect/reso
             for (size_t o = 0; o < t->out.n;) { ssize_t w = send(fd, t->out.p + o, t->out.n - o, MSG_NOSIGNAL); if (w <= 0) { tr = queued ? 3 : 1; break; } o += w; if (queued) sent = 1; }
             t->out.n = 0; if (tr) break; }
         ssize_t n = recv(fd, b, sizeof b, 0);
-        if (n < 0) { tr = errno == EAGAIN || errno == EWOULDBLOCK ? (sent ? 2 : 1) : (sent ? 3 : 1); break; }
+        if (n < 0) { int ag = errno == EAGAIN || errno == EWOULDBLOCK; tr = ag ? (sent ? 2 : 1) : (sent ? 3 : 1); if (t && t->st != 3 && !sent) f->why = ag ? "timeout" : "tls: reset during the handshake"; break; }
         const u8 *p = b; size_t pn = n; int eof = n == 0;
-        if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; break; } eof |= t->st == 4; p = (const u8 *)t->app.p; pn = t->app.n; }
-        if (!sent && eof) { tr = 1; break; }
+        if (t) { if (n && tls_feed(t, b, n)) { tr = sent ? 3 : 1; snprintf(f->werr, sizeof f->werr, "tls: %s", t->err ? t->err : "failed"); f->why = f->werr; break; } eof |= t->st == 4; p = (const u8 *)t->app.p; pn = t->app.n; }
+        if (!sent && eof) { tr = 1; if (t) f->why = "tls: closed during the handshake"; break; }
         if (mode < 0) { bput(raw, p, pn); if (t) t->app.n = 0; p = 0; pn = 0;
             for (;;) { char *end = raw->n >= 4 ? memmem(raw->p, raw->n, "\r\n\r\n", 4) : 0; if (!end) { if (eof || raw->n > 65536) tr = 3; break; }
                 const char *s = raw->p; if (raw->n < 12 || memcmp(s, "HTTP/1.", 7) || s[8] != ' ' || !isdigit((u8)s[9]) || !isdigit((u8)s[10]) || !isdigit((u8)s[11])) { tr = 3; break; }
@@ -362,7 +409,7 @@ static void *cli_fetch1(void *u) { CliFx *f = u; Endp e = { 0 }; const char *s =
     char tmp[4200]; f->sfd = -1; if (f->save[0]) { snprintf(tmp, sizeof tmp, "%s.part", f->save); f->sfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f->sfd < 0) { free(rq.p); f->why = "save"; return 0; } }
     f->tr = cli_http(f, &e, &rq); free(rq.p);
     if (f->sfd >= 0) { if (close(f->sfd) && !f->tr) f->tr = 4; if (f->tr || rename(tmp, f->save)) { unlink(tmp); if (!f->tr) f->tr = 4; } }
-    if (f->tr) f->why = f->tr == 1 ? (e.resolved ? "connect" : "resolve") : f->tr == 2 ? "timeout" : f->tr == 4 ? "save" : "protocol";
+    if (f->tr && !f->why) f->why = f->tr == 1 ? "connect" : f->tr == 2 ? "timeout" : f->tr == 4 ? "save" : "protocol";
     return 0; }
 static int cli_hok(i64 b) { i64 n = *(i64 *)b; const char *p = (const char *)b + 8; for (i64 i = 0; i < n; i++) if (p[i] == '\r' || p[i] == '\n' || !p[i]) return 0; return 1; }
 static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
