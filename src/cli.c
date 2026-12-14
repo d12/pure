@@ -16,8 +16,8 @@
  * test calls it on a literal record and every effect is a value a test can inspect.  Between steps the state is
  * copied out of the arena by its type (sharing kept) and the arena is reset, so memory is bounded by one step's
  * work plus the state. */
-typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids; } CliIn;
-typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink, dial, span, sleep, partial, start, feed, kill, wait; } CliOut;
+typedef struct { Def *r; int args, env, in, now, entropy, step, state, files, wrote, dirs, removed, made, renamed, stats, ran, chunk, eof, fetched, done, chmodded, linked, dialed, spans, kids, listening, conns; } CliIn;
+typedef struct { Def *r; int out, err, code, again, state, read, write, list, remove, mkdir, rename, stat, exec, pull, fetch, jobs, work, chmod, symlink, dial, span, sleep, partial, start, feed, kill, wait, listen, reply; } CliOut;
 static int cli_ty_arr_bytes(int t) { return tkind[t] == 2 && telem[t] == T_BYTES; }
 static Def *cli_rec(int t) { return tkind[t] == 3 && defs[telem[t]] && !defs[telem[t]]->nv ? defs[telem[t]] : NULL; }
 /* the element record of an (arr R) field: each field must be one of names[] with types tys[]; idx[k] = its position */
@@ -180,20 +180,81 @@ static void cli_kid_feed(i64 a, const int *fidx) {
         i64 d = fidx[1] >= 0 ? FLD(e, fidx[1]) : 0; if (d && *(i64 *)d && K->p.fi >= 0) bput(&K->in, (char *)d + 8, *(i64 *)d); if (fidx[2] >= 0 && FLD(e, fidx[2])) K->close = 1; } }
 static void cli_kid_kill(i64 a) { for (i64 i = 0, n = *(i64 *)a; i < n; i++) { CliKid *K = cli_kid_of(((i64 *)a)[1 + i]); if (K && K->p.st == 1 && K->p.pid > 0) { kill(-K->p.pid, SIGKILL); kill(K->p.pid, SIGKILL); } } }
 static void cli_kid_end(void) { for (int i = 0; i < cli_nkid; i++) if (cli_kid[i].p.st == 1 && cli_kid[i].p.pid > 0) { kill(-cli_kid[i].p.pid, SIGKILL); kill(cli_kid[i].p.pid, SIGKILL); } }
+/* ---- listening sockets: listen (host port) opens a TCP listener that lasts the whole run (listening reports each
+ * one's bound port, 0 if it failed: port 0 asks for any free one); connections are accepted as they come and every
+ * step's conns input holds each connection that is new, sent bytes or closed since the step before (id port peer data
+ * closed); reply (id data close) writes back, without blocking, closing after the bytes if asked.  wait covers them. */
+typedef struct { int fd, port; i64 id; Buf in, out; size_t at; int close, shut, fresh, gone; char peer[64]; } CliConn;
+static int cli_lfd[16], cli_lport[16], cli_nl; static CliConn *cli_conn; static int cli_nconn, cli_cconn; static i64 cli_connn;
+static int cli_listen1(const char *host, int port) {
+    if (cli_nl == 16) return 0; struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    if (!*host) host = "127.0.0.1"; if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return 0; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    socklen_t al = sizeof a; if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 128) || getsockname(fd, (struct sockaddr *)&a, &al)) { close(fd); return 0; }
+    os_nonblock(fd); cli_lfd[cli_nl] = fd; cli_lport[cli_nl++] = ntohs(a.sin_port); return ntohs(a.sin_port); }
+static i64 cli_listen(i64 a, const int *lidx2) {
+    i64 n = *(i64 *)a, r = arena_block(n, 0);
+    for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; char *h = lidx2[0] >= 0 ? cli_cstr(FLD(e, lidx2[0])) : strdup(""); i64 pt = lidx2[1] >= 0 ? FLD(e, lidx2[1]) : 0;
+        ((i64 *)r)[1 + i] = h && pt >= 0 && pt < 65536 ? cli_listen1(h, (int)pt) : 0; free(h); }
+    return r; }
+static CliConn *cli_conn_of(i64 id) { for (int i = 0; i < cli_nconn; i++) if (cli_conn[i].id == id) return &cli_conn[i]; return NULL; }
+static void cli_reply(i64 a, const int *ridx2) {
+    for (i64 i = 0, n = *(i64 *)a; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; CliConn *C = cli_conn_of(ridx2[0] >= 0 ? FLD(e, ridx2[0]) : 0); if (!C || C->fd < 0) continue;
+        i64 d = ridx2[1] >= 0 ? FLD(e, ridx2[1]) : 0; if (d && *(i64 *)d) bput(&C->out, (char *)d + 8, *(i64 *)d); if (ridx2[2] >= 0 && FLD(e, ridx2[2])) C->close = 1; } }
+static void cli_conn_drop(CliConn *C) { if (C->fd >= 0) close(C->fd); C->fd = -1; C->gone = 1; }
+/* one pass over the sockets: accepts, reads, writes; returns whether anything a program sees happened */
+static int cli_net_io(struct pollfd *pf, int np0, int np) {
+    int act = 0; char buf[65536];
+    for (int k = np0; k < np; k++) { if (!pf[k].revents) continue; int fd = pf[k].fd, li = -1; for (int j = 0; j < cli_nl; j++) if (cli_lfd[j] == fd) li = j;
+        if (li >= 0) { for (;;) { struct sockaddr_in pa; socklen_t pl = sizeof pa; int c = accept(fd, (struct sockaddr *)&pa, &pl); if (c < 0) break;
+                if (cli_nconn >= 1024) { close(c); continue; } os_nonblock(c); os_nosigpipe(c);
+                if (cli_nconn == cli_cconn) { cli_cconn = cli_cconn ? 2 * cli_cconn : 16; cli_conn = realloc(cli_conn, cli_cconn * sizeof *cli_conn); }
+                CliConn *C = &cli_conn[cli_nconn++]; memset(C, 0, sizeof *C); C->fd = c; C->port = cli_lport[li]; C->id = ++cli_connn; C->fresh = 1; act = 1;
+                char ip[32] = "?"; inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); snprintf(C->peer, sizeof C->peer, "%s:%d", ip, ntohs(pa.sin_port)); }
+            continue; }
+        CliConn *C = NULL; for (int j = 0; j < cli_nconn; j++) if (cli_conn[j].fd == fd) C = &cli_conn[j]; if (!C) continue;
+        if (pf[k].revents & (POLLIN | POLLHUP | POLLERR)) { ssize_t r = read(fd, buf, sizeof buf); if (r > 0) { bput(&C->in, buf, r); act = 1; } else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { cli_conn_drop(C); act = 1; continue; } }
+        if ((pf[k].revents & POLLOUT) && C->at < C->out.n) { ssize_t r = write(fd, C->out.p + C->at, C->out.n - C->at); if (r > 0) C->at += r; else if (r < 0 && errno != EAGAIN && errno != EINTR) { cli_conn_drop(C); act = 1; continue; }
+            if (C->at == C->out.n) { C->out.n = C->at = 0; } }
+        if (C->close && C->at == C->out.n) { cli_conn_drop(C); act = 1; } }
+    return act; }
+static int cli_net_fds(struct pollfd *pf, int np, int max) {
+    for (int j = 0; j < cli_nl && np < max; j++) pf[np++] = (struct pollfd){ cli_lfd[j], POLLIN, 0 };
+    for (int j = 0; j < cli_nconn && np < max; j++) { CliConn *C = &cli_conn[j]; if (C->fd < 0) continue;
+        if (C->close && C->at == C->out.n) { cli_conn_drop(C); continue; }
+        pf[np++] = (struct pollfd){ C->fd, (short)(POLLIN | (C->at < C->out.n ? POLLOUT : 0)), 0 }; }
+    return np; }
+/* the program stops: like out, the last step's replies are still sent (for at most 2 s), then every socket closes */
+static void cli_net_end(void) {
+    double end = now() + 2; for (int i = 0; i < cli_nconn; i++) { CliConn *C = &cli_conn[i]; if (C->fd < 0) continue;
+        while (C->at < C->out.n && now() < end) { struct pollfd p = { C->fd, POLLOUT, 0 }; if (poll(&p, 1, 100) <= 0) continue;
+            ssize_t r = write(C->fd, C->out.p + C->at, C->out.n - C->at); if (r > 0) C->at += r; else if (r < 0 && errno != EAGAIN && errno != EINTR) break; }
+        close(C->fd); C->fd = -1; }
+    for (int j = 0; j < cli_nl; j++) close(cli_lfd[j]); cli_nl = 0; }
+/* the conns input: each connection new, with bytes, or closed since the last report; closed ones are then dropped */
+static i64 cli_conn_report(Def *K, const int *cidx2) {
+    int n = 0; for (int i = 0; i < cli_nconn; i++) { CliConn *C = &cli_conn[i]; if (C->fresh || C->in.n || C->gone) n++; } i64 r = arena_block(n, 0); int j = 0;
+    for (int i = 0; i < cli_nconn; i++) { CliConn *C = &cli_conn[i]; if (!(C->fresh || C->in.n || C->gone)) continue; i64 e = arena_block(K->nf, 0);
+        i64 v[5] = { C->id, C->port, cli_bytes(C->peer, strlen(C->peer), 0), cli_bytes(C->in.p ? C->in.p : "", C->in.n, 0), C->gone };
+        for (int k = 0; k < 5; k++) if (cidx2[k] >= 0) FLD(e, cidx2[k]) = v[k]; C->in.n = 0; C->fresh = 0; if (C->gone) C->shut = 1; ((i64 *)r)[1 + j++] = e; }
+    int w = 0; for (int i = 0; i < cli_nconn; i++) { if (cli_conn[i].shut) { free(cli_conn[i].in.p); free(cli_conn[i].out.p); continue; } cli_conn[w++] = cli_conn[i]; } cli_nconn = w;
+    return r; }
 /* writes what is pending, reads what is there, reaps; waits up to ms (-1: no limit) until a child wrote or ended */
 static void cli_kid_poll(i64 ms) {
     double end = ms < 0 ? 0 : now() + ms / 1e3; int act = 0, last = 0; char buf[65536];
-    for (;;) { struct pollfd pf[3 * 64]; int who[3 * 64], np = 0, reap = 0, live = 0; double t = now();
+    for (;;) { struct pollfd pf[3 * 64 + 1100]; int who[3 * 64], np = 0, reap = 0, live = cli_nl > 0; double t = now();
         for (int i = 0; i < cli_nkid; i++) { CliKid *K = &cli_kid[i]; CliProc *P = &K->p; if (P->st != 1) continue; live = 1;
             if (P->dl && t >= P->dl && !P->tmo) { kill(-P->pid, SIGKILL); kill(P->pid, SIGKILL); P->tmo = 1; }
             if (P->fi >= 0 && K->at == K->in.n && K->close) { close(P->fi); P->fi = -1; }
             if (P->fo >= 0) { who[np] = i; pf[np++] = (struct pollfd){ P->fo, POLLIN, 0 }; } if (P->fe >= 0) { who[np] = i; pf[np++] = (struct pollfd){ P->fe, POLLIN, 0 }; }
             if (P->fi >= 0 && K->at < K->in.n) { who[np] = i; pf[np++] = (struct pollfd){ P->fi, POLLOUT, 0 }; }
             if (P->fo < 0 && P->fe < 0) reap = 1; }
+        int np0 = np; np = cli_net_fds(pf, np, 3 * 64 + 1100);
         if (!live) return;
         int to = last || act ? 0 : ms < 0 ? -1 : (int)((end - t) * 1e3 + 0.999); if (to < 0 && ms >= 0) to = 0; if (reap && (to < 0 || to > 5)) to = 5;
         if (np) { if (poll(pf, np, to) < 0 && errno != EINTR) return; } else if (to > 0) usleep(to * 1000);
-        for (int k = 0; k < np; k++) { if (!pf[k].revents) continue; CliKid *K = &cli_kid[who[k]]; CliProc *P = &K->p;
+        if (cli_net_io(pf, np0, np)) act = 1;
+        for (int k = 0; k < np0; k++) { if (!pf[k].revents) continue; CliKid *K = &cli_kid[who[k]]; CliProc *P = &K->p;
             if (pf[k].fd == P->fo || pf[k].fd == P->fe) { int *fd = pf[k].fd == P->fo ? &P->fo : &P->fe; ssize_t r = read(*fd, buf, sizeof buf);
                 if (r > 0) { bput(fd == &P->fo ? &P->ob : &P->eb, buf, r); act = 1; } else if (r == 0 || errno != EINTR) { close(*fd); *fd = -1; } }
             else if (pf[k].fd == P->fi) { ssize_t r = write(P->fi, K->in.p + K->at, K->in.n - K->at); if (r > 0) K->at += r;
@@ -364,9 +425,9 @@ static int cli_main(Def *d, int argc, char **argv) {
     arena_cap();
     CliIn I = { 0 }; CliOut O = { 0 }; I.r = cli_rec(d->pty[0]); O.r = cli_rec(d->rty);
     if (!I.r || !O.r) die("run: a program entry is (def %s ((x I)) O ...) over two records", sym_name[d->sym]);
-    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = -1;
-    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = -1;
-    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[6], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
+    I.args = I.env = I.in = I.now = I.entropy = I.step = I.state = I.files = I.wrote = I.dirs = I.removed = I.made = I.renamed = I.stats = I.ran = I.chunk = I.eof = I.fetched = I.done = I.chmodded = I.linked = I.dialed = I.spans = I.kids = I.listening = I.conns = -1;
+    O.out = O.err = O.code = O.again = O.state = O.read = O.write = O.list = O.remove = O.mkdir = O.rename = O.stat = O.exec = O.pull = O.fetch = O.jobs = O.work = O.chmod = O.symlink = O.dial = O.span = O.sleep = O.partial = O.start = O.feed = O.kill = O.wait = O.listen = O.reply = -1;
+    int fidx[3], gidx[5], aidx[3], sidx2[5], eidx[3], kidx[6], lidx2[2], ridx2[3], cidx2[5], widx[3], didx[4], midx[2], lidx[2], cidx[2], tidx[6], xidx[3], sidx[7], pidx[5], qidx[4], hidx[5], ridx[5];
     static const char *hn5[] = { "url", "method", "headers", "body", "timeout" }, *rn5[] = { "ok", "status", "headers", "body", "error" };
     static const char *fn[] = { "path", "ok", "data" }, *wn[] = { "path", "data", "append" }, *dn[] = { "path", "ok", "names", "kinds" };
     static const int ft[] = { T_BYTES, T_INT, T_BYTES }, wt[] = { T_BYTES, T_BYTES, T_INT };
@@ -387,9 +448,11 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "done") && tkind[t] == 2) I.done = i;
         else if (!strcmp(n, "dialed")) { I.dialed = i; cli_elem(t, n, xn, xt, 3, xidx); }
         else if (!strcmp(n, "kids")) { static const char *kn[] = { "id", "out", "err", "done", "code", "timedout" }; static const int kt[] = { T_INT, T_BYTES, T_BYTES, T_INT, T_INT, T_INT }; I.kids = i; cli_elem(t, n, kn, kt, 6, kidx); }
+        else if (!strcmp(n, "listening") && tkind[t] == 2 && telem[t] == T_INT) I.listening = i;
+        else if (!strcmp(n, "conns")) { static const char *cn2[] = { "id", "port", "peer", "data", "closed" }; static const int ct2[] = { T_INT, T_INT, T_BYTES, T_BYTES, T_INT }; I.conns = i; cli_elem(t, n, cn2, ct2, 5, cidx2); }
         else if (!strcmp(n, "spans")) { static const char *gn[] = { "path", "ok", "at", "data", "size" }; static const int gt[] = { T_BYTES, T_INT, T_INT, T_BYTES, T_INT }; I.spans = i; cli_elem(t, n, gn, gt, 5, gidx); }
         else if ((!strcmp(n, "chmodded") || !strcmp(n, "linked")) && tkind[t] == 2 && telem[t] == T_INT) *(n[0] == 'c' ? &I.chmodded : &I.linked) = i;
-        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K))", sym_name[I.r->sym], n); }
+        else die("run: input record %s has field %s; a program gets only (args (arr bytes)) (env (arr bytes)) (stdin bytes) (now int) (entropy bytes) (step int) (state T) (files (arr F)) (wrote (arr int)) (dirs (arr D)) (removed made renamed (arr int)) (stats (arr S)) (ran (arr Q)) (chunk bytes) (eof int) (fetched (arr R)) (done (arr R)) (chmodded linked (arr int)) (dialed (arr X)) (spans (arr G)) (kids (arr K)) (listening (arr int)) (conns (arr C))", sym_name[I.r->sym], n); }
     for (int i = 0; i < O.r->nf; i++) { const char *n = sym_name[O.r->fname[i]]; int t = O.r->fty[i];
         if (!strcmp(n, "out") && t == T_BYTES) O.out = i; else if (!strcmp(n, "err") && t == T_BYTES) O.err = i;
         else if (!strcmp(n, "code") && t == T_INT) O.code = i; else if (!strcmp(n, "again") && t == T_INT) O.again = i;
@@ -406,8 +469,10 @@ static int cli_main(Def *d, int argc, char **argv) {
         else if (!strcmp(n, "start")) { int ptys[] = { arr_of(T_BYTES), T_BYTES, arr_of(T_BYTES), T_BYTES, T_INT }; O.start = i; cli_elem(t, n, pn, ptys, 5, sidx2); }
         else if (!strcmp(n, "feed")) { static const char *en[] = { "id", "data", "close" }; static const int et[] = { T_INT, T_BYTES, T_INT }; O.feed = i; cli_elem(t, n, en, et, 3, eidx); }
         else if (!strcmp(n, "kill") && tkind[t] == 2 && telem[t] == T_INT) O.kill = i; else if (!strcmp(n, "wait") && t == T_INT) O.wait = i;
+        else if (!strcmp(n, "listen")) { static const char *ln2[] = { "host", "port" }; static const int lt2[] = { T_BYTES, T_INT }; O.listen = i; cli_elem(t, n, ln2, lt2, 2, lidx2); }
+        else if (!strcmp(n, "reply")) { static const char *rn2[] = { "id", "data", "close" }; static const int rt2[] = { T_INT, T_BYTES, T_INT }; O.reply = i; cli_elem(t, n, rn2, rt2, 3, ridx2); }
         else if (!strcmp(n, "span")) { static const char *an[] = { "path", "at", "len" }; static const int at[] = { T_BYTES, T_INT, T_INT }; O.span = i; cli_elem(t, n, an, at, 3, aidx); }
-        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M)) (dial (arr T)) (span (arr S)) (sleep int) (partial int) (start (arr P)) (feed (arr F)) (kill (arr int)) (wait int)", sym_name[O.r->sym], n); }
+        else die("run: output record %s has field %s; the runtime reads only (out bytes) (err bytes) (code int) (again int) (state T) (read (arr bytes)) (write (arr W)) (list (arr bytes)) (remove mkdir stat (arr bytes)) (rename (arr M)) (exec (arr P)) (jobs int) (pull int) (fetch (arr H)) (work (arr W)) (chmod (arr C)) (symlink (arr M)) (dial (arr T)) (span (arr S)) (sleep int) (partial int) (start (arr P)) (feed (arr F)) (kill (arr int)) (wait int) (listen (arr L)) (reply (arr R))", sym_name[O.r->sym], n); }
     int sty = -1;
     if (I.state >= 0 || O.state >= 0) { if (I.state < 0 || O.state < 0 || I.r->fty[I.state] != O.r->fty[O.state]) die("run: state must be a field of both records, of the same type");
         sty = I.r->fty[I.state]; } /* a db in the state is kept out of the arena like a commit (db_keep), and released with its generation */
@@ -416,7 +481,9 @@ static int cli_main(Def *d, int argc, char **argv) {
     if ((I.removed >= 0) != (O.remove >= 0) || (I.made >= 0) != (O.mkdir >= 0) || (I.renamed >= 0) != (O.rename >= 0) || (I.stats >= 0) != (O.stat >= 0) || (I.ran >= 0) != (O.exec >= 0) || (I.chunk >= 0) != (O.pull >= 0) || (I.fetched >= 0) != (O.fetch >= 0))
         die("run: removed goes with remove, made with mkdir, renamed with rename, stats with stat, ran with exec, chunk with pull and fetched with fetch: name both or neither");
     if ((I.done >= 0) != (O.work >= 0) || (I.chmodded >= 0) != (O.chmod >= 0) || (I.linked >= 0) != (O.symlink >= 0) || (I.dialed >= 0) != (O.dial >= 0) || (I.spans >= 0) != (O.span >= 0) || (I.kids >= 0) != (O.start >= 0)) die("run: done goes with work, chmodded with chmod, linked with symlink, dialed with dial, spans with span and kids with start: name both or neither");
-    if ((O.feed >= 0 || O.kill >= 0 || O.wait >= 0) && O.start < 0) die("run: feed, kill and wait need start (and kids)");
+    if ((O.feed >= 0 || O.kill >= 0) && O.start < 0) die("run: feed and kill need start (and kids)");
+    if (O.wait >= 0 && O.start < 0 && O.listen < 0) die("run: wait needs start (and kids) or listen (and conns)");
+    if ((I.listening >= 0) != (O.listen >= 0) || (I.conns >= 0) != (O.listen >= 0) || (O.reply >= 0 && O.listen < 0)) die("run: listen goes with listening and conns (and reply)");
     Def *wk = NULL; if (O.work >= 0) { char wn[512]; snprintf(wn, sizeof wn, "%s.work", sym_name[d->sym]); int ws = intern(wn, strlen(wn)); wk = ws >= 0 ? defs[ws] : NULL;
         int Wt = telem[O.r->fty[O.work]], Rt = telem[I.r->fty[I.done]];
         if (!wk || wk->kind != D_FN || wk->np != 1 || wk->pty[0] != Wt || wk->rty != Rt) die("run: work needs a worker (def %s ((w W)) R ...), W the element of work and R of done", wn);
@@ -428,7 +495,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         qsort(e, n, sizeof(char *), cli_namecmp); env = cli_block(n, 0); for (int i = 0; i < n; i++) ((i64 *)env)[1 + i] = cli_bytes(e[i], strlen(e[i]), 1); free(e); }
     if (I.in >= 0) { size_t n = 0; char *s = cli_slurp(0, NULL, &n); in = cli_bytes(s ? s : "", s ? n : 0, 1); free(s); }
     cli_ng[0] = 0; cli_cur = 1; /* generation 0 above is permanent: forget its blocks so no keep frees them */
-    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, dialed = 0, spans = 0, kids = 0; int eof = 0;
+    i64 state = sty >= 0 ? cli_zero(sty, 0) : 0, files = 0, wrote = 0, dirs = 0, removed = 0, made = 0, renamed = 0, stats = 0, ran = 0, chunk = 0, fetched = 0, done = 0, chmodded = 0, linked = 0, dialed = 0, spans = 0, kids = 0, lsn = 0, conns = 0; int eof = 0;
     const char *ms = getenv("PURE_MAX_STEPS"); i64 max = ms ? atoll(ms) : 100000000; int Fty = I.files >= 0 ? telem[I.r->fty[I.files]] : 0, Dty = I.dirs >= 0 ? telem[I.r->fty[I.dirs]] : 0;
     for (i64 step = 0;; step++) {
         if (step >= max) { fprintf(stderr, "pure: program ran %lld steps (PURE_MAX_STEPS)\n", (long long)max); return 4; }
@@ -446,11 +513,12 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (I.fetched >= 0) FLD(x, I.fetched) = fetched ? fetched : arena_block(0, 0); if (I.done >= 0) FLD(x, I.done) = done ? done : arena_block(0, 0);
         if (I.chmodded >= 0) FLD(x, I.chmodded) = chmodded ? chmodded : arena_block(0, 0); if (I.linked >= 0) FLD(x, I.linked) = linked ? linked : arena_block(0, 0);
         if (I.dialed >= 0) FLD(x, I.dialed) = dialed ? dialed : arena_block(0, 0); if (I.spans >= 0) FLD(x, I.spans) = spans ? spans : arena_block(0, 0); if (I.kids >= 0) FLD(x, I.kids) = kids ? kids : arena_block(0, 0);
+        if (I.listening >= 0) FLD(x, I.listening) = lsn ? lsn : arena_block(0, 0); if (I.conns >= 0) FLD(x, I.conns) = conns ? conns : arena_block(0, 0);
         if (dbg_rec) dbg_record(d, 0, x, 0); /* PURE_RECORD: each step's input, for pure debug --replay */
         i64 o = call_fn(d, &x, 0);
         if (O.out >= 0) cli_put(1, FLD(o, O.out)); if (O.err >= 0) cli_put(2, FLD(o, O.err));
         int again = O.again >= 0 && FLD(o, O.again);
-        if (!again) { cli_kid_end(); return O.code >= 0 ? (int)(FLD(o, O.code) & 255) : 0; }
+        if (!again) { cli_kid_end(); if (O.reply >= 0) { cli_reply(FLD(o, O.reply), ridx2); cli_net_end(); } return O.code >= 0 ? (int)(FLD(o, O.code) & 255) : 0; }
         /* effects: writes in order, then reads and listings; their results go to the next step (in the arena, copied with the state) */
         i64 mk = cli_each(o, O.mkdir, cli_mkdir), rmv = 0, rnm = 0;
         i64 w = O.write >= 0 ? FLD(o, O.write) : 0, nw = w ? *(i64 *)w : 0; i64 wr = arena_block(nw, 0);
@@ -474,6 +542,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         i64 fe = O.fetch >= 0 ? cli_fetch(FLD(o, O.fetch), hidx, defs[telem[telem[I.r->fty[I.fetched]]]], ridx) : 0;
         i64 dl = O.dial >= 0 ? cli_dial(FLD(o, O.dial), tidx, defs[telem[telem[I.r->fty[I.dialed]]]], xidx) : 0;
         i64 wd = wk ? cli_work(FLD(o, O.work), wk, telem[I.r->fty[I.done]], O.jobs >= 0 ? (int)FLD(o, O.jobs) : 0) : 0;
+        i64 ln = O.listen >= 0 ? cli_listen(FLD(o, O.listen), lidx2) : 0; if (O.reply >= 0) cli_reply(FLD(o, O.reply), ridx2);
         if (O.start >= 0) cli_kid_start(FLD(o, O.start), sidx2); if (O.feed >= 0) cli_kid_feed(FLD(o, O.feed), eidx); if (O.kill >= 0) cli_kid_kill(FLD(o, O.kill));
         if (O.sleep >= 0) { i64 ms = FLD(o, O.sleep); if (ms > 86400000) ms = 86400000; /* a pause after the actions, before what the next step observes (reads, listings, stats, stdin): polling, retries with backoff */
             if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000 }; while (nanosleep(&ts, &ts) && errno == EINTR) {} } }
@@ -508,7 +577,8 @@ static int cli_main(Def *d, int argc, char **argv) {
             for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i], g = arena_block(G->nf, 0), p = aidx[0] >= 0 ? FLD(e, aidx[0]) : arena_block(0, 1);
                 i64 v[5] = { p, 0, 0, 0, 0 }; cli_span(p, aidx[1] >= 0 ? FLD(e, aidx[1]) : 0, aidx[2] >= 0 ? FLD(e, aidx[2]) : 0, v);
                 for (int k = 0; k < 5; k++) if (gidx[k] >= 0) FLD(g, gidx[k]) = v[k]; ((i64 *)sps)[1 + i] = g; } }
-        i64 kd = 0; if (I.kids >= 0) { cli_kid_poll(O.wait >= 0 ? FLD(o, O.wait) : 0); kd = cli_kid_report(defs[telem[telem[I.r->fty[I.kids]]]], kidx); }
+        i64 kd = 0, cs = 0; if (I.kids >= 0 || I.conns >= 0) { cli_kid_poll(O.wait >= 0 ? FLD(o, O.wait) : 0);
+            if (I.kids >= 0) kd = cli_kid_report(defs[telem[telem[I.r->fty[I.kids]]]], kidx); if (I.conns >= 0) cs = cli_conn_report(defs[telem[telem[I.r->fty[I.conns]]]], cidx2); }
         i64 ck = 0; if (O.pull >= 0) { i64 want = FLD(o, O.pull); if (want < 0) want = 0; if (want > (1 << 30)) want = 1 << 30; ck = arena_block(want, 1); i64 got = 0;
             int some = O.partial >= 0 && FLD(o, O.partial); /* partial: whatever the first read brings (a line typed at a terminal), not the full count */
             while (got < want && !eof) { ssize_t r = read(0, (char *)ck + 8 + got, want - got); if (r < 0 && errno == EINTR) continue; if (r <= 0) { eof = 1; break; } got += r; if (some) break; }
@@ -524,6 +594,7 @@ static int cli_main(Def *d, int argc, char **argv) {
             ran = I.ran >= 0 ? cli_copy(rn, I.r->fty[I.ran]) : 0; chunk = I.chunk >= 0 ? cli_copy(ck, T_BYTES) : 0; fetched = I.fetched >= 0 ? cli_copy(fe, I.r->fty[I.fetched]) : 0; done = I.done >= 0 ? cli_copy(wd, I.r->fty[I.done]) : 0;
             chmodded = I.chmodded >= 0 ? cli_copy(chm, I.r->fty[I.chmodded]) : 0; linked = I.linked >= 0 ? cli_copy(lnk, I.r->fty[I.linked]) : 0;
             dialed = I.dialed >= 0 ? cli_copy(dl, I.r->fty[I.dialed]) : 0; spans = I.spans >= 0 ? cli_copy(sps, I.r->fty[I.spans]) : 0; kids = I.kids >= 0 ? cli_copy(kd, I.r->fty[I.kids]) : 0;
+            lsn = I.listening >= 0 ? cli_copy(ln ? ln : arena_block(0, 0), I.r->fty[I.listening]) : 0; conns = I.conns >= 0 ? cli_copy(cs, I.r->fty[I.conns]) : 0;
             free(cli_memo); for (size_t i = 0; i < cli_ng[old]; i++) free(cli_gen[old][i]); cli_ng[old] = 0;
             for (size_t i = 0; i < cli_nd[old]; i++) db_release(cli_dbs[old][i]); cli_nd[old] = 0; }
     }
