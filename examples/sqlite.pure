@@ -2,8 +2,9 @@
 ; sqlite: what is in an SQLite database file, without SQLite: the tables, or one table's rows as tab-separated lines
 ; (a header of column names first; NULL as \N, blobs as x'hex', tabs, newlines and backslashes in text escaped).
 ;   pure run lib/bytes.pure lib/binary.pure lib/sys.pure lib/sqlite.pure examples/sqlite.pure sq.main FILE [TABLE]
-(rec sq.in (args (arr bytes)) (step int) (files (arr sys.file)))
-(rec sq.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)))
+(rec sq.st (s bytes) (lv (arr int)) (at int) (key int)) ; the file, the table's leaf pages, the next one, its INTEGER PRIMARY KEY column
+(rec sq.in (args (arr bytes)) (step int) (files (arr sys.file)) (state sq.st))
+(rec sq.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)) (state sq.st))
 (def sq.esc ((s bytes)) bytes
   (if (== 0 (for i 0 (len s) c 0 (let b (bget s i 0) (bor c (bor (== b 9) (bor (== b 10) (== b 92))))))) s
   (flat (len s) i (let b (bget s i 0) (if (== b 9) "\\t" (if (== b 10) "\\n" (if (== b 92) "\\\\" (bytes.slice s i (+ i 1)))))))))
@@ -11,23 +12,29 @@
   (case sqlite.v v (null () "\\N") (int (i) (bytes.format-int i)) (real (f) (f->bytes f)) (text (s) (sq.esc s)) (blob (b) (bytes.cat3 "x'" (bytes.hex b) "'"))))
 (def sq.line ((v (arr sqlite.v))) bytes ; a row's cells joined by tabs, then a newline
   (flat (len v) k (bytes.concat (sq.cell (get v k (make sqlite.v null))) (if (== k (- (len v) 1)) "\n" "\t"))))
-(def sq.dump ((t sqlite.data)) bytes
-  (let rs (. sqlite.data rows t)
-    (flat (+ (len rs) 1) i (if (== i 0) (sq.line (arr (len (. sqlite.data cols t)) k (make sqlite.v text (get (. sqlite.data cols t) k ""))))
-      (sq.line (. sqlite.row vals (get rs (- i 1) (new sqlite.row 0 (arr 0 k (make sqlite.v null))))))))))
-(def sq.show ((s bytes) (table bytes)) sq.out ; the answer for a file's bytes
+(def sq.none () sq.st (new sq.st "" (arr 0 i 0) 0 -1))
+(def sq.stop ((out bytes) (err bytes) code) sq.out (new sq.out out err code 0 (arr 0 i "") (sq.none)))
+(def sq.chunk ((st sq.st) (head bytes)) sq.out ; head, then the rows of about 4 MB of leaf pages; again while leaves remain
+  (let d (sqlite.open (. sq.st s st)) (let lv (. sq.st lv st) (let at (. sq.st at st) (let hi (+ at (max 1 (/ 4194304 (. sqlite.db psize d))))
+    (let rs (sqlite.fill (. sq.st key st) (sqlite.rows-of d lv at hi))
+      (new sq.out (bytes.concat head (flat (len rs) i (sq.line (. sqlite.row vals (get rs i (new sqlite.row 0 (arr 0 k (make sqlite.v null)))))))) "" 0
+        (< hi (len lv)) (arr 0 i "") (new sq.st (. sq.st s st) lv hi (. sq.st key st)))))))))
+(def sq.show ((s bytes) (table bytes)) sq.out ; the first answer for a file's bytes
   (let d (sqlite.open s)
-    (if (not (. sqlite.db ok d)) (new sq.out "" "sqlite: not an SQLite 3 database (or UTF-16)\n" 1 0 (arr 0 i ""))
-    (if (== (len table) 0) (let ts (sqlite.tables d) (new sq.out (bytes.join (arr (len ts) i (bytes.concat (get ts i "") "\n"))) "" 0 0 (arr 0 i "")))
-      (if (== (. sqlite.table root (sqlite.find d table)) 0) (new sq.out "" (bytes.cat3 "sqlite: no table " table "\n") 1 0 (arr 0 i ""))
-        (new sq.out (sq.dump (sqlite.read d table)) "" 0 0 (arr 0 i "")))))))
+    (if (not (. sqlite.db ok d)) (sq.stop "" "sqlite: not an SQLite 3 database (or UTF-16)\n" 1)
+    (if (== (len table) 0) (let ts (sqlite.tables d) (sq.stop (bytes.join (arr (len ts) i (bytes.concat (get ts i "") "\n"))) "" 0))
+      (let t (sqlite.find d table)
+        (if (== (. sqlite.table root t) 0) (sq.stop "" (bytes.cat3 "sqlite: no table " table "\n") 1)
+          (let cs (sqlite.cols (. sqlite.table sql t))
+            (sq.chunk (new sq.st s (sqlite.leaves d (. sqlite.table root t)) 0 (sqlite.key t)) (sq.line (arr (len cs) k (make sqlite.v text (get cs k ""))))))))))))
 (def sq.main ((x sq.in)) sq.out
   (let a (. sq.in args x)
-    (if (or (< (len a) 1) (> (len a) 2)) (new sq.out "" "usage: sqlite FILE [TABLE]\n" 2 0 (arr 0 i ""))
-    (if (== (. sq.in step x) 0) (new sq.out "" "" 0 1 (arr 1 i (get a 0 "")))
+    (if (or (< (len a) 1) (> (len a) 2)) (sq.stop "" "usage: sqlite FILE [TABLE]\n" 2)
+    (if (== (. sq.in step x) 0) (new sq.out "" "" 0 1 (arr 1 i (get a 0 "")) (sq.none))
+    (if (> (. sq.in step x) 1) (sq.chunk (. sq.in state x) "")
       (let f (get (. sq.in files x) 0 (new sys.file "" 0 ""))
-        (if (not (. sys.file ok f)) (new sq.out "" (bytes.cat3 "sqlite: cannot read " (. sys.file path f) "\n") 1 0 (arr 0 i ""))
-          (sq.show (. sys.file data f) (get a 1 ""))))))))
+        (if (not (. sys.file ok f)) (sq.stop "" (bytes.cat3 "sqlite: cannot read " (. sys.file path f) "\n") 1)
+          (sq.show (. sys.file data f) (get a 1 "")))))))))
 (test sq-lists-and-dumps (let s (bytes.slice (inflate (bytes.unhex (sq.t-hex)) 0 4096) 9 4105) (and (bytes.eq (. sq.out out (sq.show s "")) "pets\ne\n")
   (let o (. sq.out out (sq.show s "pets")) (and (bytes.eq (bytes.slice o 0 66) "id\tname\tage\tw\tpic\n1\tRex\t3\t12.5\tx'00ff'\n2\tTab\\tby\t\\N\t-0.25\t\\N\n5\tLLL") (== (len o) 784))))))
 (test sq-refuses (and (== (. sq.out code (sq.show "hello" "")) 1) (== (. sq.out code (sq.show (bytes.slice (inflate (bytes.unhex (sq.t-hex)) 0 4096) 9 4105) "nope")) 1)))
