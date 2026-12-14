@@ -24,7 +24,7 @@
 (rec live.out (db db) (out bytes) (close int) (state bytes) (topics bytes) (notify bytes))
 (rec live.reply (out bytes) (close int)) ; --trap's answer
 (def live.input ((b bytes) (st bytes) now) live.in (new live.in b now "" "" st "" "" "" "")) ; for tests
-(def live.http ((x live.in)) http.in (new http.in (. live.in in x) (. live.in now x) (. live.in entropy x) (. live.in blob x) (. live.in version x) (. live.in stale x) (. live.in peer x) (. live.in error x)))
+(def live.http ((x live.in)) http.in (new http.in (. live.in in x) (. live.in now x) (. live.in entropy x) (. live.in blob x) (. live.in version x) (. live.in stale x) (. live.in peer x) (. live.in error x) ""))
 (def live.ws ((x live.in)) (== (bget (. live.in state x) 0 0) 87)) ; "W": the connection upgraded
 
 ; ---- the host hooks
