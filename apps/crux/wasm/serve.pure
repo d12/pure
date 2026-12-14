@@ -1,14 +1,15 @@
-; load: lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure
+; load: lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure
 ; Serves the Pure screens of Crux beside the React app (apps/crux/wasm/README.md).  An entry around apps/crux's own
 ; `handle`: the Pure pages and their files, else everything as before.  Load it after the app's files:
 ;   pure serve $L lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure cw.main ... --files w=DIR
-; where DIR/w/ holds climbs.wasm (pure wasm ... --step cl.main), ui.js, wasm-host.js and crux.css.
+; where DIR/w/ holds climbs.wasm (--step cl.main), climb.wasm (--step cp.main), ui.js, wasm-host.js and crux.css.
 ;
 ; A page is rendered on the server by the screen's own first step (framework/ui.pure, server rendering).  Its flags
 ; come from the JSON Crux's API answers for the same viewer, got by calling the app's `api` in-process, so the screen
 ; reads what the React app would fetch; the server keeps only the fields the screen reads (cl.lean, in the same shape).
-(def cw.api ((d db) (q http.request) (c config) (path bytes) (query bytes)) bytes ; the body of GET path?query, as this viewer
-  (. http.response body (. http.tx res (api (new cx d (with http.request q (method "GET") (path path) (query query)) (viewer q) c)))))
+(def cw.get ((d db) (q http.request) (c config) (path bytes) (query bytes)) http.response ; GET path?query, as this viewer
+  (. http.tx res (api (new cx d (with http.request q (method "GET") (path path) (query query)) (viewer q) c))))
+(def cw.api ((d db) (q http.request) (c config) (path bytes) (query bytes)) bytes (. http.response body (cw.get d q c path query)))
 (def cw.filters ((q http.request)) bytes
   (json.bytes (json.obj (json.f+ (json.f+ (json.f "sent" (json.str (http.query q "sent"))) (json.f "wall" (json.str (http.query q "wall"))))
     (json.f+ (json.f "sort" (json.str (http.query q "sort"))) (json.f "q" (json.str (http.query q "q"))))))))
@@ -24,9 +25,22 @@
     (if (== (find-gym d slug) 0) (fail d 404 "Couldn't find that gym")
       (let f (cl.lean (cl.boot (cw.climbs-flags d q c slug))) (let m (. cl.step model (cl.go (zero cl.model) (ui.init f)))
         (tx d (cw.page (bytes.concat (. cl.model gym m) " · Climbs") "/w/climbs.wasm" f (. http.request now q) (cl.view m))))))))
+(def cw.me ((q http.request)) (let v (viewer q) (if (== v (guest-id)) 0 v)))
+(def cw.climb-flags ((d db) (q http.request) (c config) (slug bytes) (id bytes)) bytes
+  (let s (http.pct-encode slug) (let at (bytes.concat "/api/climbs/" id)
+    (bytes.join (arr 11 i (if (== i 0) "{\"gym\":" (if (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
+      (if (== i 2) ",\"climb\":" (if (== i 3) (cw.api d q c at "") (if (== i 4) ",\"sends\":" (if (== i 5) (cw.api d q c (bytes.concat at "/sends") "")
+        (if (== i 6) ",\"comments\":" (if (== i 7) (cw.api d q c (bytes.concat "/api/climb_comments/" id) "")
+          (if (== i 8) ",\"me\":" (if (== i 9) (bytes.format-int (cw.me q)) "}")))))))))))))))
+(def cw.climb ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms/:gym/climbs/:id
+  (let slug (route.seg q 3) (let id (bytes.format-int (route.id q 5)) (let now (. http.request now q)
+    (if (or (== (find-gym d slug) 0) (!= (http.status (cw.get d q c (bytes.concat "/api/climbs/" id) "")) 200)) (fail d 404 "Could not find that climb")
+      (let f (cp.lean (cp.boot (cw.climb-flags d q c slug id) now)) (let m (. cp.step model (cp.go (zero cp.model) (ui.init f) now))
+        (tx d (cw.page (bytes.cat3 (. cp.climb name (. cp.model c m)) " · " (. cp.model gym m)) "/w/climb.wasm" f now (cp.view m))))))))))
 (def cw.handle ((d db) (q http.request) (c config)) http.tx
   (if (route.get q "/w/gyms/:gym/climbs") (cw.climbs d q c)
+  (if (route.get q "/w/gyms/:gym/climbs/:id") (cw.climb d q c)
     (if (bytes.starts-with (. http.request path q) "/w/")
       (case assets.hit (assets.try q "w") (hit (r) (tx d r)) (miss () (fail d 404 "Not found")))
-      (handle d q c))))
+      (handle d q c)))))
 (def cw.main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (cw.handle d (http.parse x) c)))

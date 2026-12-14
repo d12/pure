@@ -5,7 +5,8 @@ Stage 5 of the Pure front end (`docs/frontend-wasm.md`): Crux's screens rewritte
 | File | What |
 |---|---|
 | `climbs.pure` | The gym's climbs list (`cl.*`): photo tiles as in `components/ClimbGallery/ClimbGalleryTile.tsx` (grade in the gym's colours, sent tick, name, setter or wall, sends, rating), the sent/not-sent switch, wall and sort pickers, search by name or setter, the filters kept in the address. It reads Crux's own API JSON. Browser entry: `cl.main`. |
-| `serve.pure` | `cw.main`: apps/crux's `handle`, plus `GET /w/gyms/:gym/climbs` rendered on the server by the screen's first step (flags from Crux's API, called in-process for the same viewer, kept to the fields the screen reads by `cl.lean`) and the screens' files under `/w/`. |
+| `climb.pure` | The climb page (`cp.*`): photo, grade, wall, setter, set date, description, sends and rating; your sends with Mark as sent (Crux's dialog: when, how many attempts; checked by the app, with Crux's messages), Log repeat and Undo last send; everyone's sends; the comments. Reads `/api/climbs/:id`, `/sends`, `/api/climb_comments/:id`; writes `POST /api/send_climb/:id`, `/api/destroy_send/:id`. Browser entry: `cp.main`. |
+| `serve.pure` | `cw.main`: apps/crux's `handle`, plus `GET /w/gyms/:gym/climbs` and `/w/gyms/:gym/climbs/:id` rendered on the server by the screen's first step (flags from Crux's API, called in-process for the same viewer, kept to the fields the screen reads by `cl.lean`) and the screens' files under `/w/`. |
 | `crux.css` | Crux's light theme and gallery tiles, as plain CSS. |
 | `test.pure` | The page on the demo world: rendered list, drafts, 404, the server's markup equal to the module's first view. |
 
@@ -13,9 +14,10 @@ Stage 5 of the Pure front end (`docs/frontend-wasm.md`): Crux's screens rewritte
 
 ```
 L="... apps/crux's files, as apps/crux/README.md ..."
-W="lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure"
+W="lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure"
 C="lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure"
 mkdir -p files/w && build/pure wasm $C -o files/w/climbs.wasm --step cl.main
+build/pure wasm lib/time.pure $C apps/crux/wasm/climb.pure -o files/w/climb.wasm --step cp.main
 cp framework/ui.js src/wasm-host.js apps/crux/wasm/crux.css files/w/
 build/pure test $L $W apps/crux/wasm/test.pure
 build/pure serve $L $W cw.main --frame http.framer --trap http.trap --db DIR --config apps/crux/crux.conf --config apps/crux/dev.conf \
@@ -26,4 +28,8 @@ Then sign in at `/dev/sign_in/7` and open `/w/gyms/granite-hall/climbs`. `node t
 
 ## Where it stands
 
-Not yet, against the React list: the official/custom switch (this screen lists custom climbs, the demo's kind), angles, tags, circuits, beta-video and date filters, multi-select and staff tools, the fast-find drawer, translations (English only; `framework/i18n.pure` is the way), offline mode, long-press, infinite paging past 500. Tiles open the React climb page.
+Not yet, against the React list: the official/custom switch (this screen lists custom climbs, the demo's kind), angles, tags, circuits, beta-video and date filters, multi-select and staff tools, the fast-find drawer, translations (English only; `framework/i18n.pure` is the way), offline mode, long-press, infinite paging past 500. On the climb page: angles, ratings and suggested grades in the dialog, beta videos, posting comments, replies and fist bumps, lists, the climb's history, staff tools.
+
+## Writing a screen
+
+`decode` parses (the form, the API's JSON) and `update` decides on parsed values. Claims over every event then need no parser: with the JSON read inside `update`, the climb page's two claims came back `unknown` (spurious counterexamples through the parsers' summaries), and with it in `decode` they are proved in milliseconds. A reply that only replaces data (the reloaded sends) can skip `update` altogether.

@@ -1,5 +1,5 @@
 ; Tests of the Pure screens served beside Crux (apps/crux/wasm/serve.pure) on the fictional demo world (apps/crux/demo.pure).
-; Load after apps/crux's files, lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/serve.pure.
+; Load after apps/crux's files, lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure.
 (def cwt.cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "/dev/images/"))
 (def cwt.get ((d db) (path bytes) (query bytes) uid) http.response
   (. http.tx res (cw.handle d (new http.request "GET" path query
@@ -16,3 +16,8 @@
   (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 8) "aria-label=\"Secret\"")))
 (test cw-climbs-page-404 (== (http.status (cwt.get (world) "/w/gyms/nope/climbs" "" 0)) 404))
 (test cw-other-paths-are-crux (cwt.has (cwt.get (world) "/up" "" 0) "OK"))
+(test cw-climb-page (let r (cwt.get (world) "/w/gyms/granite-hall/climbs/3" "" 7)
+  (and (== (http.status r) 200) (and (cwt.has r "<h1>Roof</h1>") (and (cwt.has r "Mark as sent") (cwt.has r "data-wasm=\"/w/climb.wasm\""))))))
+(test cw-climb-page-guest (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs/3" "" 0) "Sign in to log your sends"))
+(test cw-climb-page-hides-drafts (and (== (http.status (cwt.get (world) "/w/gyms/granite-hall/climbs/4" "" 7)) 404) (== (http.status (cwt.get (world) "/w/gyms/granite-hall/climbs/4" "" 8)) 200)))
+(test cw-list-links-to-the-climb-page (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 7) "href=\"/w/gyms/granite-hall/climbs/3\""))
