@@ -755,6 +755,13 @@ static int prove_cached(Def *p) {
     for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) return (signed char)(pv[i].r & 0xff);
     return -9;
 }
+/* records verdict r for p's closure as it is now (pure watch: a claim whose changed callees were all proved equal to
+ * their previous versions keeps the verdict it had, under its new key) */
+static void prove_cache_put(Def *p, int r) {
+    if (pcx_on < 0) pcx_load(); int ss = p->sum_state; if (p->sumof) p->sum_state = 1;
+    H full, k = pcx_key(prove_deps(p, &full)); p->sum_state = ss;
+    if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup("") }; pcx_put(k, r, "");
+}
 static int has_blocks(Def *p) { for (int i = 0; i < p->np; i++) if (tkind[p->pty[i]] != 0) return 1; return 0; }
 /* 1 proved for every input, 2 proved for every input whose blocks are at most smt_unroll_sym long
  * (no loop over a length is abstracted there, so short counterexamples are exact), 0 refuted (and
