@@ -8,7 +8,7 @@
 (rec sys.file (path bytes) (ok int) (data bytes))           ; one read: ok = 0 if it could not be read
 (rec sys.kid (id int) (out bytes) (err bytes) (done int) (code int) (timedout int)) ; a long-lived child (start -> kids): what it wrote since the last step; done once it ended
 (rec sys.feed (id int) (data bytes) (close int))            ; bytes for child id's stdin (feed); close: then end its stdin
-(rec sys.listen (host bytes) (port int))                     ; a TCP listener for the whole run (listen -> listening: the bound port, 0 if it failed); host "" = 127.0.0.1, port 0 = any free one
+(rec sys.listen (host bytes) (port int))                     ; a TCP listener for the whole run (listen -> listening: the bound port, 0 if it failed); host "" = 127.0.0.1, port 0 = any free one; host "/path": a Unix socket (reported as 1)
 (rec sys.conn (id int) (port int) (peer bytes) (data bytes) (closed int)) ; a connection new, with bytes, or closed since the last step (conns)
 (rec sys.reply (id int) (data bytes) (close int))           ; bytes back on connection id (reply); close: then close it
 (rec sys.span (path bytes) (at int) (len int))               ; one ranged read (span -> spans): len bytes from byte at; at < 0 counts from the end
@@ -25,7 +25,7 @@
 (rec sys.done (code int) (out bytes) (err bytes) (timedout int)) ; as sys.ran, and 1 if the timeout killed it (code 137)
 (rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s)
 (rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)) ; ok = 0: no response (error says why); header names lower-cased
-(rec sys.dial (host bytes) (port int) (send bytes) (timeout int) (max int) (shut int)) ; one TCP exchange: connect, send, (shut: close the sending half), read until close, max bytes (0 = 32 MB) or timeout ms (0 = 10 s)
+(rec sys.dial (host bytes) (port int) (send bytes) (timeout int) (max int) (shut int)) ; one TCP exchange (host "/path": a Unix socket): connect, send, (shut: close the sending half), read until close, max bytes (0 = 32 MB) or timeout ms (0 = 10 s)
 (rec sys.dialed (ok int) (data bytes) (error bytes)) ; what arrived; error "" (peer closed), timeout, max, reset, send, connect, resolve, bad host, bad port; ok = 0: no answer
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
 (rec sys.out (out bytes) (err bytes) (code int))

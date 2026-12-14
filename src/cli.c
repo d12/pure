@@ -188,7 +188,14 @@ static void cli_kid_end(void) { for (int i = 0; i < cli_nkid; i++) if (cli_kid[i
 typedef struct { int fd, port; i64 id; Buf in, out; size_t at; int close, shut, fresh, gone; char peer[64]; } CliConn;
 static int cli_lfd[16], cli_lport[16], cli_nl; static CliConn *cli_conn; static int cli_nconn, cli_cconn; static i64 cli_connn;
 static int cli_listen1(const char *host, int port) {
-    if (cli_nl == 16) return 0; struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    if (cli_nl == 16) return 0;
+    if (host[0] == '/') { /* a Unix socket at that path (a stale socket file is replaced, any other file refused); reported as 1 */
+        struct sockaddr_un u = { 0 }; struct stat st; if (strlen(host) >= sizeof u.sun_path) return 0; u.sun_family = AF_UNIX; strcpy(u.sun_path, host);
+        if (!lstat(host, &st)) { if (!S_ISSOCK(st.st_mode)) return 0; unlink(host); }
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0); if (fd < 0) return 0;
+        if (bind(fd, (struct sockaddr *)&u, sizeof u) || listen(fd, 128)) { close(fd); return 0; }
+        os_nonblock(fd); cli_lfd[cli_nl] = fd; cli_lport[cli_nl++] = 0; return 1; }
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
     if (!*host) host = "127.0.0.1"; if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return 0; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     socklen_t al = sizeof a; if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 128) || getsockname(fd, (struct sockaddr *)&a, &al)) { close(fd); return 0; }
@@ -207,11 +214,11 @@ static void cli_conn_drop(CliConn *C) { if (C->fd >= 0) close(C->fd); C->fd = -1
 static int cli_net_io(struct pollfd *pf, int np0, int np) {
     int act = 0; char buf[65536];
     for (int k = np0; k < np; k++) { if (!pf[k].revents) continue; int fd = pf[k].fd, li = -1; for (int j = 0; j < cli_nl; j++) if (cli_lfd[j] == fd) li = j;
-        if (li >= 0) { for (;;) { struct sockaddr_in pa; socklen_t pl = sizeof pa; int c = accept(fd, (struct sockaddr *)&pa, &pl); if (c < 0) break;
+        if (li >= 0) { for (;;) { struct sockaddr_storage ps; struct sockaddr_in pa; socklen_t pl = sizeof ps; int c = accept(fd, (struct sockaddr *)&ps, &pl); if (c < 0) break; memcpy(&pa, &ps, sizeof pa);
                 if (cli_nconn >= 1024) { close(c); continue; } os_nonblock(c); os_nosigpipe(c);
                 if (cli_nconn == cli_cconn) { cli_cconn = cli_cconn ? 2 * cli_cconn : 16; cli_conn = realloc(cli_conn, cli_cconn * sizeof *cli_conn); }
                 CliConn *C = &cli_conn[cli_nconn++]; memset(C, 0, sizeof *C); C->fd = c; C->port = cli_lport[li]; C->id = ++cli_connn; C->fresh = 1; act = 1;
-                char ip[32] = "?"; inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); snprintf(C->peer, sizeof C->peer, "%s:%d", ip, ntohs(pa.sin_port)); }
+                if (ps.ss_family == AF_UNIX) strcpy(C->peer, "unix"); else { char ip[32] = "?"; inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); snprintf(C->peer, sizeof C->peer, "%s:%d", ip, ntohs(pa.sin_port)); } }
             continue; }
         CliConn *C = NULL; for (int j = 0; j < cli_nconn; j++) if (cli_conn[j].fd == fd) C = &cli_conn[j]; if (!C) continue;
         if (pf[k].revents & (POLLIN | POLLHUP | POLLERR)) { ssize_t r = read(fd, buf, sizeof buf); if (r > 0) { bput(&C->in, buf, r); act = 1; } else if (r == 0 || (errno != EAGAIN && errno != EINTR)) { cli_conn_drop(C); act = 1; continue; } }
@@ -327,7 +334,9 @@ static i64 cli_fetch(i64 a, const int *hidx, Def *R, const int *ridx) {
 #endif
 typedef struct { char host[256]; int port, tmo, shut; size_t max; Buf send, got; const char *why; } CliDial;
 static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *ai = NULL; char ps[16]; snprintf(ps, sizeof ps, "%d", d->port); hi.ai_socktype = SOCK_STREAM;
-    double end = now() + d->tmo / 1e3; if (getaddrinfo(d->host, ps, &hi, &ai) || !ai) { d->why = "resolve"; return 0; }
+    double end = now() + d->tmo / 1e3; struct sockaddr_un su = { 0 }; struct addrinfo ua = { 0 }; int ux = d->host[0] == '/'; /* a path: a Unix socket */
+    if (ux) { su.sun_family = AF_UNIX; strcpy(su.sun_path, d->host); ua.ai_family = AF_UNIX; ua.ai_addr = (struct sockaddr *)&su; ua.ai_addrlen = sizeof su; ai = &ua; }
+    else if (getaddrinfo(d->host, ps, &hi, &ai) || !ai) { d->why = "resolve"; return 0; }
     int fd = -1; for (struct addrinfo *a = ai; a && fd < 0; a = a->ai_next) { fd = socket(a->ai_family, SOCK_STREAM, 0); if (fd < 0) continue; fcntl(fd, F_SETFL, O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
         { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
@@ -336,7 +345,7 @@ static void *cli_dial1(void *u) { CliDial *d = u; struct addrinfo hi = { 0 }, *a
         if (connect(fd, a->ai_addr, a->ai_addrlen) && errno != EINPROGRESS) { close(fd); fd = -1; continue; }
         struct pollfd p = { fd, POLLOUT, 0 }; int ms = (int)((end - now()) * 1e3); int e = 0; socklen_t el = sizeof e;
         if (ms <= 0 || poll(&p, 1, ms) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) || e) { close(fd); fd = -1; if (ms <= 0 || now() >= end) break; } }
-    freeaddrinfo(ai); if (fd < 0) { d->why = now() >= end ? "timeout" : "connect"; return 0; }
+    if (!ux) freeaddrinfo(ai); if (fd < 0) { d->why = now() >= end ? "timeout" : "connect"; return 0; }
     size_t off = 0; char buf[65536]; int wdone = !d->send.n;
     if (wdone && d->shut) shutdown(fd, SHUT_WR);
     for (;;) { int ms = (int)((end - now()) * 1e3); if (ms <= 0) { d->why = "timeout"; break; }
@@ -351,7 +360,8 @@ static i64 cli_dial(i64 a, const int *tidx, Def *X, const int *xidx) {
     i64 n = *(i64 *)a, res = arena_block(n, 0); CliDial *dx = xcalloc(n + 1, sizeof *dx);
     for (i64 i = 0; i < n; i++) { i64 e = ((i64 *)a)[1 + i]; CliDial *d = &dx[i]; d->tmo = 10000; d->max = 32 << 20;
         if (tidx[0] < 0 || !cli_cpath(FLD(e, tidx[0]), d->host) || strlen(d->host) > 253) d->why = "bad host";
-        d->port = tidx[1] >= 0 ? (int)FLD(e, tidx[1]) : 0; if (d->port <= 0 || d->port > 65535) d->why = "bad port";
+        d->port = tidx[1] >= 0 ? (int)FLD(e, tidx[1]) : 0; if ((d->port <= 0 || d->port > 65535) && d->host[0] != '/') d->why = "bad port";
+        if (d->host[0] == '/' && strlen(d->host) >= sizeof ((struct sockaddr_un *)0)->sun_path) d->why = "bad host";
         if (tidx[2] >= 0) { i64 b = FLD(e, tidx[2]); bput(&d->send, (char *)b + 8, *(i64 *)b); }
         if (tidx[3] >= 0 && FLD(e, tidx[3]) > 0) d->tmo = FLD(e, tidx[3]) > 600000 ? 600000 : (int)FLD(e, tidx[3]);
         if (tidx[4] >= 0 && FLD(e, tidx[4]) > 0 && FLD(e, tidx[4]) < (i64)d->max) d->max = FLD(e, tidx[4]); d->shut = tidx[5] >= 0 && FLD(e, tidx[5]); }
