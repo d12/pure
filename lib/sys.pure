@@ -12,6 +12,8 @@
 (rec sys.move (from bytes) (to bytes))                       ; one rename
 (rec sys.cmd (argv (arr bytes)) (stdin bytes))               ; one process to run (argv[0] searched in PATH)
 (rec sys.ran (code int) (out bytes) (err bytes))             ; its exit status (128 + signal; -1 if it did not start), stdout, stderr
+(rec sys.job (argv (arr bytes)) (stdin bytes) (env (arr bytes)) (dir bytes) (timeout int)) ; a process with env changes ("N=V" sets, "N" unsets), working dir ("" = here), timeout ms (0 = none)
+(rec sys.done (code int) (out bytes) (err bytes) (timedout int)) ; as sys.ran, and 1 if the timeout killed it (code 137)
 (rec sys.req (url bytes) (method bytes) (headers (arr bytes)) (body bytes) (timeout int)) ; one HTTP(S) request: method "" = GET, headers "name: value", timeout ms (0 = 30 s)
 (rec sys.resp (ok int) (status int) (headers (arr bytes)) (body bytes) (error bytes)) ; ok = 0: no response (error says why); header names lower-cased
 (rec sys.in (args (arr bytes)) (env (arr bytes)) (stdin bytes))
