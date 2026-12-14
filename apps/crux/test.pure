@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -135,3 +135,19 @@
   (has (get-as d "/api/gyms/granite-hall/activity_feed" "" 0) "\"activity_feed_item_type\":\"climb_sent\"")))
 (test crux-unsend-feed (let d (. http.tx db (post-as (world) "/api/send_climb/1" "{\"send_date\":\"2025-12-06\"}" 8))
   (let s (. http.tx db (post-as d "/api/destroy_send/1" "" 8)) (has (get-as s "/api/gyms/granite-hall/activity_feed" "" 0) "{\"items\":[],\"has_more\":false}"))))
+; ---- notifications
+(test crux-notice-bump (let d (. http.tx db (post-as (t-commented) "/api/fistbump/PublicClimbComment/1" "" 7))
+  (and (has (get-as d "/api/notifications" "" 8) "\"description\":\"Ada fistbumped your post.\"")
+    (has (get-as d "/api/notifications" "" 8) "\"stackFrame\":{\"type\":\"climb_comment\",\"climbId\":1,\"commentId\":1,\"gymSlug\":\"granite-hall\"},\"type\":\"FistBump\",\"userId\":8}"))))
+(test crux-notice-own-bump-silent (let d (. http.tx db (post-as (t-commented) "/api/fistbump/PublicClimbComment/1" "" 8))
+  (has (get-as d "/api/notifications" "" 8) "{\"notifications\":[],\"hasMore\":false}")))
+(test crux-notice-custom-climb (has (get-as (t-commented) "/api/notifications" "" 7) "\"description\":\"Bo posted a comment on your custom climb.\""))
+(test crux-notice-mention (let d (. http.tx db (post-as (world) "/api/climbs/2/comments" "{\"body\":\"@[Ada:7] try this\"}" 8))
+  (has (get-as d "/api/notifications" "" 7) "\"description\":\"Bo mentioned you in a comment.\"")))
+(test crux-notice-read (let d (. http.tx db (post-as (t-commented) "/api/notifications/mark_as_read/1" "" 7))
+  (and (has (get-as d "/api/notifications" "" 7) "\"read\":true") (and (any-unread (t-commented) 7) (not (any-unread d 7))))))
+(test crux-notice-not-yours (== (http.status (. http.tx res (post-as (t-commented) "/api/notifications/mark_as_read/1" "" 8))) 404))
+(test crux-notice-dismiss-all (let d (. http.tx db (post-as (t-commented) "/api/notifications/mark_all_as_dismissed" "" 7))
+  (has (get-as d "/api/notifications" "" 7) "{\"notifications\":[],\"hasMore\":false}")))
+(test crux-notice-gone-with-comment (let d (. http.tx db (post-as (t-commented) "/api/delete_comment/1" "" 8))
+  (has (get-as d "/api/notifications" "" 7) "{\"notifications\":[],\"hasMore\":false}")))

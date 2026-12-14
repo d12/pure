@@ -572,8 +572,6 @@
     (if (route.get q "/api/my_teams") (ok-json d (json.obj (json.f+ (json.f+ (json.f "teams" (json.empty-arr)) (json.f "waiting_teams" (json.empty-arr)))
         (json.f+ (json.f "former_teams" (json.empty-arr)) (json.f "child_profiles" (json.empty-arr))))))
       (fail d 404 "Not found"))))))))))))
-(def api-notifications ((x cx)) http.tx ; GET /api/notifications: not ported yet, an empty list
-  (ok-json (. cx db x) (json.obj (json.f+ (json.f "notifications" (json.empty-arr)) (json.f "hasMore" (json.bool 0))))))
 
 ; ---- pages: the React app's HTML shell, with the boot props app#show gives it (ApplicationRootWrapper)
 (def manifest () bytes "packs/manifest.json")
@@ -592,7 +590,7 @@
   (let d (. cx db x) (let uid (. cx uid x) (let gid (page-gym x)
     (json.bytes (json.obj (json.f+ (json.f+ (json.f+ (json.f "authedUser" (S.SerializedCurrentUser.json (current-user d (user-row d uid) (imgs x))))
           (json.f "gym" (if (> gid 0) (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) uid)) (json.null))))
-        (json.f+ (json.f "unreadNotifications" (json.bool 0)) (json.f "navigationState" (json.null))))
+        (json.f+ (json.f "unreadNotifications" (json.bool (any-unread d uid))) (json.f "navigationState" (json.null))))
       (json.f+ (json.f+ (json.f "climbTags" (gym-tags d gid)) (json.f "configurations" (configurations d)))
         (json.f+ (json.f+ (json.f "offlineMode" (json.str "off")) (json.f "sessionUserId" (json.int uid)))
           (json.f "webPushVapidPublicKey" (json.nstr (. config vapid-public-key (. cx c x)))))))))))))
@@ -651,14 +649,13 @@
     (if (route.get q "/api/gyms/:gym_slug/gym_walls") (api-walls x)
     (if (route.get q "/api/gyms/:gym_slug/latest_custom_climb") (api-latest-climb x)
     (if (route.get q "/api/climbs/:id") (api-climb x)
-    (if (route.get q "/api/notifications") (api-notifications x)
     (if (route.post q "/api/select_gym") (api-select-gym x) ; guests may pick a gym too
     (if (and (unsafe q) (== (. cx uid x) (guest-id))) (tx d (http.json 401 "{}")) ; ensure_user_is_authenticated: writes need an account
     (if (route.post q "/api/gyms/:gym_slug/follow") (api-follow x 1)
     (if (route.post q "/api/gyms/:gym_slug/unfollow") (api-follow x 0)
     (if (route.post q "/api/send_climb/:id") (api-send x)
     (if (route.post q "/api/destroy_send/:id") (api-unsend x)
-      (climb-extras x))))))))))))))))))
+      (climb-extras x)))))))))))))))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
     (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms/")))))))
