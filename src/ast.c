@@ -70,7 +70,7 @@ static int *rdeps[MAXSYM]; static int nrdeps[MAXSYM], caprdeps[MAXSYM]; /* stati
 
 static int env_sym[4096], env_idx[4096], env_n, cur_nloc;
 static int *cl_buf; static int cl_n, cl_cap;
-static Node *conv(SX *x);
+static Node *conv(SX *x); static Node *zero_node(int t, int depth);
 static Node *conv_bind(SX *name, SX *rest, int *idx) {
     if (name->k != 1) die("binder must be a name");
     *idx = cur_nloc++; env_sym[env_n] = name->sym; env_idx[env_n] = *idx; env_n++; (void)rest; return NULL;
@@ -94,6 +94,7 @@ static Node *conv(SX *x) {
         int save = env_n; conv_bind(x->kid[1], 0, &e->a); e->kid[1] = conv(x->kid[3]); env_n = save; return e;
     }
     if (h == S_len) { if (x->n != 2) die("(len a)"); Node *e = mk(K_LEN, 1); e->kid[0] = conv(x->kid[1]); return e; }
+    if (!strcmp(sym_name[h], "zero")) { if (x->n != 2) die("(zero T): the zero value of type T"); return zero_node(parse_type(x->kid[1]), 0); }
     if (h == S_get || h == S_bget) { if (x->n != 4) die("(get a i default)"); Node *e = mk(h == S_get ? K_GET : K_BGET, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
     if (h == S_arr || h == S_bytes) { /* (arr n i body): element i is body, for i in [0, max(n,0)) */
         if (x->n != 4) die("(arr n i body)"); Node *e = mk(h == S_arr ? K_ARR : K_BYTES, 2); e->kid[0] = conv(x->kid[1]);

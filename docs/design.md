@@ -112,6 +112,7 @@ The surface syntax is an interchange format for agents. The canonical program is
                             a field named _x is sealed: only definitions named M.* (M = R up to its first ".")
                             may build R with new or read _x, so a module controls every value of its type
 (sum S (variant (field T) ...) ...)  sum type: a tagged block; variants may have no fields
+(generic (T ...) FORM)      a def, rec or sum template; NAME<A,...> names an instance anywhere a name goes (docs/generics.md)
 (test name expr)            closed int expression; passes iff it evaluates to nonzero
 (prove name (x (y T)) expr) claim: expr != 0 for ALL values of the parameters
 (summary name f (x (y T)) r post)  claim about one call: (let r (f x y) post) != 0 for all x, y; once proved,
@@ -134,6 +135,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b) | (or a b)
       (new R v...)      build a record
       (. R field e)     read a field (R is named so the offset depends on this body and R only)
       (make S variant v...)                 build a variant
+      (zero T)          the zero value of T: 0, "", [], a record of zeros, a sum's first variant
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
@@ -211,6 +213,7 @@ Written in Pure, each file standalone, every function total (indices clamp, miss
 | `lib/hash.pure` | `fnv1a ushr mix bytes bucket` | proved: bucket is in `[0, n)`, one-byte inputs never collide, logical shift via mask; FNV-1a and the finaliser match reference values. |
 | `lib/sys.pure` | command-line programs (`docs/programs.md`): records `file write dir in out`, `ok fail`, `flag option option-int positional env-get`, `split lines words unlines where pick flatten path` | tests only. |
 | `lib/sort.pure` | sorting any array by key without generics or closures: `order-ints order-ints-desc order-bytes` (the stable permutation, merge sort through the keys), `permute-ints permute-bytes ints bytes`, `lower-int lower-bytes has-bytes` (binary search), `runs-ints runs-bytes unique-ints unique-bytes` | proved: `lower-int` is in `[0, len a]`. Tests: stability, extremes, 20k elements. 1M ints in 1.23 s, 100k decimal strings in 0.23 s, 1M in 3.8 s (`pure run`, sandbox Xeon; Python's `sorted` takes 0.18 s and 0.27 s for 1M): O(n log² n) without in-place update. |
+| `lib/list.pure` | generic arrays (`docs/generics.md`): `reverse slice take drop concat push set insert remove repeat first last pick where flatten chunks at`, `option<T>`, `result<T,E>` | proved (on the `int` instances): reverse twice, concat length, insert puts x at i, remove's length. |
 | `lib/codec.pure` | `pct-encode b64url json-str json-count json-has xml-text` | proved: base64url length for every input. |
 | `lib/table.pure` | `cat slice be64 at64 key-int at-key-int key-bytes field ones span`: the order-preserving key encodings and row codec behind `(table ...)` (`docs/tables.md`) | proved: key-int and be64 invert, cat then slice gives each side back. |
 | `lib/json.pure` | writing: sealed `json` values (`str int bool null obj f f+ arr e e+ list`), well-formed by construction; reading: `valid` (strict RFC 8259, one pass over an int state, depth 40), `field at length kind str-at int-at bool-at get-str get-int unescape`, by index into the document | proved: every byte's escape is valid inside a JSON string and has no raw `< > &` or control byte, quotes only escaped, closing a level pops it. Tests: every ASCII byte and 16k three-byte strings round-trip quote, validate, read. |
