@@ -234,10 +234,13 @@
 (def regex.count ((re regex.re) (s bytes)) ; resume position and count packed in one int: a scalar loop reclaims its garbage
   (let n (len s) (band 4294967295 (while k 0 (+ n 2) st 0 (<= (shr st 32) n)
     (let x (regex.next re s (shr st 32)) (+ (shl (regex.resume x n) 32) (+ (band st 4294967295) (>= (. regex.m a x) 0))))))))
+(def regex.span-at ((re regex.re) (s bytes) at) ; the next match from at as (a + 1) << 32 | (e + 1), 0 if none: made inside a one-step
+  (for k 0 1 v 0 (let x (regex.next re s at) (bor (shl (+ (. regex.m a x) 1) 32) (+ (. regex.m e x) 1))))) ; scalar loop, so its garbage is reclaimed
 (def regex.spans ((re regex.re) (s bytes)) (arr int)
   (let n (len s) (let c (regex.count re s)
     (let a (for k 0 c a (arr (+ (* 2 c) 1) j 0)
-             (let x (regex.next re s (get a (* 2 c) 0)) (set (set (set a (* 2 k) (. regex.m a x)) (+ (* 2 k) 1) (. regex.m e x)) (* 2 c) (regex.resume x n))))
+             (let p (regex.span-at re s (get a (* 2 c) 0)) (let x (- (shr p 32) 1) (let e (- (band p 4294967295) 1)
+               (set (set (set a (* 2 k) x) (+ (* 2 k) 1) e) (* 2 c) (if (< x 0) (+ n 1) (if (== e x) (+ e 1) e)))))))
       (arr (* 2 c) j (get a j 0))))))
 ; The specification spans was first written as: starts[e] = 1 if a match starts at e, by the reversed automaton run from
 ; the end (O(len s) memory), then the longest match forward from each next start.  Tests compare the two.
