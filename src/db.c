@@ -443,7 +443,7 @@ static void flt_fmt(i64 v, char *o) {
 }
 static i64 ftos_prim(i64 a) { char t[40]; flt_fmt(a, t); return bytes_new((u8 *)t, strlen(t)); }
 static i64 stof_prim(i64 s, i64 d) { /* the decimal number in s (float_lit's grammar, or an integer), else d */
-    i64 n = *(i64 *)s; if (n < 1 || n > 400) return d; char t[401]; memcpy(t, (u8 *)s + 8, n); t[n] = 0; double x;
+    i64 n = *(i64 *)s; if (n < 1 || n > 400 || memchr((u8 *)s + 8, 0, n)) return d; char t[401]; memcpy(t, (u8 *)s + 8, n); t[n] = 0; double x; /* a NUL is not the end of the text: the whole of s must be the number */
     if (float_lit(t, &x)) return df(x); const char *p = t + (t[0] == '-'); if (!*p) return d; for (; *p; p++) if (*p < '0' || *p > '9') return d; return df(strtod(t, 0));
 }
 static i64 fnan_prim(i64 a) { double x = fd(a); return x != x; }

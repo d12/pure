@@ -93,7 +93,7 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 | `docs/generics.md` | Generics: templates, instance names, `(zero T)`, how instances stay ordinary definitions, `lib/list.pure`, limits. |
 | `docs/programs.md` | Command-line programs: the step entry, effects as values (files, writes, listings), state between steps, `lib/sys.pure`, `examples/wc.pure` and `tree.pure`. |
 | `docs/time.md`, `docs/i18n.md` | Time (instants, calendar, strftime, ISO 8601, zones over the pinned tz database) and internationalisation (catalogs as sums of keys, templates through `html`, plural rules, locale negotiation, localized dates and numbers). |
-| `tools/` | `tzgen.py`: regenerates `lib/tzdata.pure` from compiled zoneinfo and checks it against Python's zoneinfo. `foldgen.py`: regenerates `lib/folddata.pure` (search's fold) from `unaccent.rules` (Postgres) and Python's Unicode data. `railsschema.py`: typed tables, row functions and an export/load script from a Rails `db/schema.rb` (`docs/import.md`). `tsshapes.py`: JSON shapes (record, default, encoder) from TypeScript interfaces (`apps/crux/README.md`). `erb2pure.py`: ports Rails mail templates and their YAML translations to Pure over `framework/email.pure` (`docs/mail.md`). |
+| `tools/` | `tzgen.py`: regenerates `lib/tzdata.pure` from compiled zoneinfo and checks it against Python's zoneinfo. `foldgen.py`: regenerates `lib/folddata.pure` (search's fold) from `unaccent.rules` (Postgres) and Python's Unicode data. `railsschema.py`: typed tables, row functions and an export/load script from a Rails `db/schema.rb` (`docs/import.md`). `tsshapes.py`: JSON shapes (record, default, encoder) from TypeScript interfaces (`apps/crux/README.md`). `wasmfuzz.py`: random well-typed programs run natively and in Wasm, results compared (`make wasm-fuzz`). `erb2pure.py`: ports Rails mail templates and their YAML translations to Pure over `framework/email.pure` (`docs/mail.md`). |
 | `docs/payments.md`, `docs/mail.md` | Stripe (`lib/stripe.pure`, `examples/billing.pure`) and mail (`lib/postmark.pure`, `framework/email.pure`, porting templates). |
 | `docs/assets.md`, `docs/signin.md` | Serving a built front end (`--files`, `file-ref`, `out-blob`, `framework/assets.pure`) and Google/Apple sign-in (`sig-verify`, `lib/jwt.pure`, `framework/oidc.pure`, `examples/signin.pure`). |
 | `docs/storage.md` | File uploads and storage: blobs and spooled request bodies in the host, multipart, `framework/storage.pure`, presigned URLs, proofs, limits. |
@@ -133,6 +133,7 @@ make prove      # run proofs; own solver, z3 on PATH only as a fallback for unkn
 make check      # test + prove over every example (not during rapid development)
 make arm64      # static ARM64 build at build/pure-a64 (needs gcc-aarch64-linux-gnu)
 make wasm-check # every example's tests natively and as WebAssembly under node, results compared (needs node)
+make wasm-fuzz  # random programs natively and as WebAssembly, results compared (tools/wasmfuzz.py; SEED=N)
 make macos      # cross-compile and link for Apple silicon at build/pure-macos (needs zig; cannot run here)
 make blake3-check  # BLAKE3 against the official test vectors
 make tls-check     # crypto/TLS/SigV4 vectors on AWS-LC, in-tree and check modes, then TLS interop against OpenSSL (tests/tls-interop.sh)
