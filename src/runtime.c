@@ -51,16 +51,30 @@ static void *install(const u8 *code, int len) {
  * needed.  Exhaustion is a resource trap, like a stack overflow: it is not a
  * value, and proofs are about executions that do not trap. */
 static u64 *arena_ctl; static u8 *arena_base; static size_t arena_size = 1UL << 34;
-static void on_trap(int sig) { (void)sig; static const char m[] = "pure: arena exhausted or array longer than 2^32 (resource trap)\n"; if (write(2, m, sizeof m - 1)) {} _exit(3); }
+static int trap_where(u64 pc, char *b, int n); /* store.c: the definition whose code holds pc, as " in NAME (FILE:LINE)" */
+static size_t arena_limit; /* pure run and programs: the arena stops at this many bytes (arena_cap), so running out is this trap, not the OOM killer */
+static void trap_msg(u64 pc) {
+    char b[1024]; int n = snprintf(b, sizeof b, "pure: out of memory (the arena's %zu MB) or an array longer than 2^32 (resource trap)", (arena_limit ? arena_limit : arena_size) >> 20);
+    n += pc ? trap_where(pc, b + n, (int)sizeof b - n - 2) : 0; b[n++] = '\n'; if (write(2, b, n)) {} _exit(3);
+}
+static void on_trap(int sig) { (void)sig; trap_msg(0); }
+static void on_trap_at(int sig, siginfo_t *si, void *uc) { (void)sig; (void)si; trap_msg(os_trap_pc(uc)); }
 static void arena_init(void) {
     arena_ctl = (u64 *)ARENA; /* mapped with the tables (runtime_init) */
     for (; arena_size >= 1UL << 24; arena_size >>= 1) { arena_base = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (arena_base != MAP_FAILED) break; }
     if (arena_base == MAP_FAILED) die("mmap arena");
-    arena_ctl[1] = (u64)arena_base + arena_size; signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);
+    arena_ctl[1] = (u64)arena_base + arena_size;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_trap_at; sa.sa_flags = SA_SIGINFO; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
 }
 static void arena_reset(void) { arena_ctl[0] = (u64)arena_base; }
 /* ARENA[2]: loops whose steps leave nothing behind return the arena to where it was each step (codegen.c rc_scalar).
  * Off unless a driver turns it on: pure serve keeps pointers into the arena in its read and write logs. */
+/* one run's arena limit: PURE_ARENA_MB, or three quarters of the memory the process may use (os_memory: a cgroup's
+ * limit counts), so a program that runs out stops with the trap's message instead of being killed by the kernel */
+static void arena_cap(void) {
+    const char *v = getenv("PURE_ARENA_MB"); u64 c = v ? strtoull(v, 0, 10) << 20 : os_memory() / 4 * 3;
+    if (c >= 1 << 24 && c < arena_size) { arena_limit = c; arena_ctl[1] = (u64)arena_base + c; }
+}
 static int rc_allowed(void) { const char *v = getenv("PURE_RECLAIM"); return !(v && *v == '0'); }
 static u64 *slots[2];
 static void pack_put(H k, const u8 *code, int len);

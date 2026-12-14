@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
         if (d->np == 1 && cli_rec(d->pty[0]) && tkind[d->rty] == 3) { fflush(stdout); return cli_main(d, argc - 4, argv + 4); } /* a program (src/cli.c) */
         /* PURE_RUN_REPEAT=R: R calls, each from an empty arena as a served request gets (warm pages); run is their total */
         const char *rp = getenv("PURE_RUN_REPEAT"); int rep = rp ? atoi(rp) : 1; if (rep < 1) rep = 1;
-        arena_ctl[2] = !rp && rc_allowed(); /* loops reclaim their garbage (codegen.c rc_scalar); a repeated run stands for served requests, which do not */
+        arena_cap(); arena_ctl[2] = !rp && rc_allowed(); /* loops reclaim their garbage (codegen.c rc_scalar); a repeated run stands for served requests, which do not */
         double t1 = now(); i64 r = 0;
         for (int k = 0; k < rep; k++) { arena_reset(); i64 a[6] = { 0 }; for (int i = 0; i < d->np; i++) a[i] = parse_arg(4 + i < argc ? argv[4 + i] : "", d->pty[i]); r = call_fn(d, a, 0); }
         double tr = now() - t1;
