@@ -145,10 +145,19 @@ rather than repeating its callers' text, and the arena is not reset during a ses
 
 **Record and replay.** With `PURE_RECORD=DIR`, `pure serve` writes the input record of every call of the entry,
 and `pure run` the input of every step of a program, one file each (`DIR/PID-N.in`: the entry, the argument's
-position and type, then the value). `pure debug FILES --replay DIR/PID-N.in` applies the entry to it again and
-walks it: a production request or a CLI step, reproduced exactly and inspected after the fact. A replay refuses a
-recording whose input type no longer matches the program. The database is not recorded: an entry that takes one
-is replayed with an empty database (use a fixture to reproduce state).
+position and type, the database version the handler read, then the value). `pure debug FILES --replay
+DIR/PID-N.in [--db DIR]` applies the entry to it again and walks it: a production request or a CLI step,
+reproduced exactly and inspected after the fact. A replay refuses a recording whose input type no longer matches
+the program.
+
+The database is a persistent value, so a version number names the whole state a request saw. The host notes the
+version each handler run read (`hst_ran_seq` in `src/host.c`: the snapshot it was pinned to, or the current
+version when a conflicting write made it run again serially, the run whose answer was sent) and the recording
+keeps it; `--replay FILE --db DIR` opens the store read-only at that version (as `pure query --at` does) and
+passes it as the entry's database. The replay is then exact: same input, same database, same code, same answer,
+even after later writes changed the data. Without `--db` the entry gets an empty database. A version that
+compaction has since dropped is refused with its number (restore a backup to a scratch directory to replay
+it).
 
 ```
 $ PURE_RECORD=/tmp/rec pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer ...

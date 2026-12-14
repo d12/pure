@@ -316,7 +316,7 @@ static int cli_main(Def *d, int argc, char **argv) {
         if (I.renamed >= 0) FLD(x, I.renamed) = renamed ? renamed : arena_block(0, 0); if (I.stats >= 0) FLD(x, I.stats) = stats ? stats : arena_block(0, 0);
         if (I.ran >= 0) FLD(x, I.ran) = ran ? ran : arena_block(0, 0); if (I.chunk >= 0) FLD(x, I.chunk) = chunk ? chunk : arena_block(0, 1); if (I.eof >= 0) FLD(x, I.eof) = eof;
         if (I.fetched >= 0) FLD(x, I.fetched) = fetched ? fetched : arena_block(0, 0); if (I.done >= 0) FLD(x, I.done) = done ? done : arena_block(0, 0);
-        if (dbg_rec) dbg_record(d, 0, x); /* PURE_RECORD: each step's input, for pure debug --replay */
+        if (dbg_rec) dbg_record(d, 0, x, 0); /* PURE_RECORD: each step's input, for pure debug --replay */
         i64 o = call_fn(d, &x, 0);
         if (O.out >= 0) cli_put(1, FLD(o, O.out)); if (O.err >= 0) cli_put(2, FLD(o, O.err));
         int again = O.again >= 0 && FLD(o, O.again);
