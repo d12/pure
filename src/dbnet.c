@@ -334,14 +334,17 @@ static int dn_send_commit(u64 snap, Def *ent, i64 x, i64 a, i64 b) {
     if (dn_send(dn_fd, DN_COMMIT, snap, db_wlog_full | rr, dn_cb.p, (u32)dn_cb.n)) { dn_close(dn_fd); dn_fd = -1; return 0; } /* nothing was sent whole: the blocking path dials again */
     return 1;
 }
-/* once per loop turn: every commit acknowledged before the turn's requests arrived.  With linearizable reads a worker
- * answers a commit before its copy holds it (the next turn's read version covers it for every later request, here or
- * on another server); dn_floor makes a later transaction of the same turn wait for it instead */
-static u64 dn_floor;
-static int dn_read_version(void) {
-    if (!dn_linear) return 0;
-    if (dn_rv_round == hst_round) return dn_floor ? dn_wait(dn_floor) : 0; DnHdr h; if (dn_rpc(DN_SEQ, 0, 0, 0, 0, &h) || h.type != DN_SEQ || dn_wait(h.a)) return -1;
-    dn_rv_round = hst_round; return 0;
+/* once per loop turn, and only for a transaction that turns out to read only: every commit acknowledged before the
+ * turn's requests arrived.  A transaction that writes needs none: its commit is validated on the primary against
+ * every commit since its snapshot, so it is as if it ran at its commit, which comes after it arrived.  With
+ * linearizable reads a worker answers a commit before its copy holds it; dn_floor makes a later read of the same
+ * turn wait for it */
+static u64 dn_floor, dn_rv_val;
+static int dn_read_seq(u64 *rv) {
+    if (dn_rv_round != hst_round) { /* on a connection of its own: pipelined commits of this turn may be waiting for answers on dn_fd */
+        static int qfd = -1; int cfd = dn_fd; dn_fd = qfd; DnHdr h; int r = dn_rpc(DN_SEQ, 0, 0, 0, 0, &h); qfd = dn_fd; dn_fd = cfd;
+        if (r || h.type != DN_SEQ) return -1; dn_rv_val = h.a; dn_rv_round = hst_round; }
+    *rv = dn_rv_val > dn_floor ? dn_rv_val : dn_floor; return 0;
 }
 /* pure serve --primary: copy or open the local database, catch it up, start the follower; before the workers fork */
 static int dn_sfd = -1;
@@ -583,7 +586,7 @@ static void dn_frame(DnC *c, DnHdr *h, const u8 *p) {
     case DN_CODE: dn_deploy(c, p, h->len); return;
     case DN_UNLOCK: dn_release(c); dn_answer(c, DN_OK, 0, 0, 0, 0); return;
     case DN_SEQ: if (dn_ncl && (dn_rep || (dn_syncn && now() >= dn_lease))) { if (dn_rep) { dn_err(c, "this is a replica: ask the primary"); return; } c->leasew = 1; c->lw_at = now(); return; } /* answered once enough members confirm this is still the primary */
-        dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); return;
+        dn_answer(c, DN_SEQ, dn_top(), 0, 0, 0); if (!c->need && dn_flush(c) < 0) c->dead = 1; return; /* at once: a read version waits for nothing else in the turn */
     case DN_ACK: if (c->member) { if (h->a > c->acked) c->acked = h->a; c->hbk = h->b; } return;
     case DN_VOTE: dn_vote_srv(c, h, p); return;
     case DN_SNAP: dn_snap(c); return;

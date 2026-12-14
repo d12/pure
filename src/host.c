@@ -320,9 +320,11 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
     i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     if (dn_paddr) { /* --primary: run on the local copy; a write commits on the primary or reruns on a newer copy (src/dbnet.c) */
-        typedef i64 (*hfn)(i64, i64, i64); if (dn_read_version()) HST_DBFAIL();
-        DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
-        hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
+        typedef i64 (*hfn)(i64, i64, i64); int fresh = !dn_linear; DbSnap v; i64 nd;
+    dn_run: v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+        hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
+        if (nd == v.root && !fresh) { u64 rv; if (dn_read_seq(&rv)) HST_DBFAIL(); fresh = 1; /* read only: the copy must hold the read version (src/dbnet.c) */
+            if (rv > v.seq) { dbs_unpin(); if (dn_wait(rv)) HST_DBFAIL(); goto dn_run; } }
         Def *ent = dn_entry(code);
         if (nd != v.root && dn_pipe && ent && dn_send_commit(v.seq, ent, x, v.root, nd)) { dbs_unpin(); dn_pend_new = 1; return rs; } /* answered later in the turn (dn_collect) */
         for (int t = 0; nd != v.root; t++) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); u64 s; int c = dn_commit(v.seq, &ws, &s, ent, x);
