@@ -5,7 +5,7 @@
 ; grade in the gym's grade colour, the sent tick, name, wall or setter, sends and rating.  Filters (sent, wall, a
 ; search by name or setter) and sorts run in the browser, as the React list does over its 500 climbs, and every
 ; change goes into the address (history.replaceState), so a reload or a shared link renders the same list on the
-; server (apps/crux/wasm/serve.pure).  A tile opens the climb page (climb.pure); the back arrow goes to the React gym page.
+; server (apps/crux/wasm/serve.pure).  A tile opens the climb page (climb.pure); the back arrow goes to the gym page (gym.pure).
 ;   pure wasm FILES apps/crux/wasm/climbs.pure -o climbs.wasm --step cl.main
 (rec cl.climb (id int) (name bytes) (grade bytes) (img bytes) (wall bytes) (sends int) (mine int) (setter bytes) (rating bytes) (kind bytes))
 (rec cl.grade (name bytes) (color bytes))
@@ -149,7 +149,7 @@
   (let ix (cl.shown m)
     (html.el "div" (html.attr "class" "cw-app") (html.cat4
       (html.el "header" (html.attr "class" "cw-bar") (html.cat
-        (html.el "a" (html.attrs3 (html.attr "class" "cw-back") (html.attr "href" (bytes.concat "/app/gyms/" (http.pct-encode (. cl.model slug m)))) (html.attr "aria-label" "Back")) (html.text "‹"))
+        (html.el "a" (html.attrs3 (html.attr "class" "cw-back") (html.attr "href" (bytes.concat "/w/gyms/" (http.pct-encode (. cl.model slug m)))) (html.attr "aria-label" "Back")) (html.text "‹"))
         (html.el "div" (html.no-attrs) (html.cat (html.el "h1" (html.no-attrs) (html.text "Climbs")) (html.el "p" (html.no-attrs) (html.text (. cl.model gym m)))))))
       (cl.filters m)
       (html.el "p" (html.attrs+ (html.attr "class" "cw-count") (html.attr "role" "status")) (html.text (cl.count m (len ix))))

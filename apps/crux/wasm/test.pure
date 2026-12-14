@@ -24,3 +24,6 @@
 (test cw-gym-search-page (let r (cwt.get (world) "/w/gyms" "query=elan" 0)
   (and (cwt.has r "<h1>Find your gym</h1>") (and (cwt.has r "href=\"/w/gyms/elan-boulders/climbs\"") (not (cwt.has r "granite-hall/climbs\""))))))
 (test cw-gym-search-empty (let r (cwt.get (world) "/w/gyms" "" 0) (and (== (http.status r) 200) (not (cwt.has r "class=\"cw-gym\"")))))
+(test cw-gym-page (let r (cwt.get (world) "/w/gyms/granite-hall" "" 7)
+  (and (== (http.status r) 200) (and (cwt.has r "<h1>Granite Hall</h1>") (and (cwt.has r ">Follow</button>") (cwt.has r "href=\"/w/gyms/granite-hall/climbs\""))))))
+(test cw-gym-page-404 (== (http.status (cwt.get (world) "/w/gyms/nope" "" 7)) 404))
