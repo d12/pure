@@ -49,7 +49,8 @@
 ; gives pg_trgm's set: each word w padded as "  w " ("  f", " fo", "foo", "oo ").  A trigram is an int, b0 b1 b2.
 (def search.spread ((t bytes)) bytes (flat (len t) i (let c (bget t i 0) (if (or (== c 32) (== c 10)) "   " (bytes 1 k c)))))
 (def search.compact ((a (arr int)) (keep (arr int))) (arr int) ; the elements whose keep is 1, in order
-  (let n (len a) (let pre (bytes.scan-sum keep) (let st (bytes.lg (+ n 1)) (arr (get pre (- n 1) 0) k (get a (bytes.locate pre st k) 0))))))
+  (let n (len a) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get keep i 0) 0)))) ; running counts, then each kept element written once: O(n)
+    (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (get a i 0)) o)))))
 (def search.distinct ((a (arr int))) (arr int) ; sorted, without repeats
   (let s (ints.merge-sort a) (search.compact s (arr (len s) i (or (== i 0) (!= (get s i 0) (get s (- i 1) 0)))))))
 (def search.trigrams ((u bytes)) (arr int) ; of spread text: sorted, distinct, none ending in two spaces
