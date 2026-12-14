@@ -12,3 +12,7 @@ Format on save is on by default for `.pure` files.
 Other editors: run `pure lsp` as the language server for `*.pure` (stdio). Neovim:
 
     vim.lsp.start({ name = 'pure', cmd = { 'pure', 'lsp' }, root_dir = vim.fs.root(0, '.git') })
+
+Debugging: F5 in a `.pure` file replays the test under the cursor through `pure dap` (or asks for an expression
+to replay), with step over/in/out, step back, reverse continue, breakpoints, bindings and evaluate. For a
+recorded request, use a launch configuration with `"replay": "REC.in"` and `"db": "DATA_DIR"`.

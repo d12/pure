@@ -567,7 +567,7 @@ The 1-worker rows are from December 2026, after the host stopped making three sy
 `pure fmt` (canonical layout, the misplaced-paren hint after load errors), `pure lsp` (language server: diagnostics,
 tests and claims on save, definition, hover with types, completion, exact references, module-aware rename;
 `editors/vscode/`) and `pure debug` (replay of an expression, a test or a recorded input with every call, binding,
-branch and loop iteration shown; `PURE_RECORD=DIR`). Details and measurements in `docs/tooling.md`.
+branch and loop iteration shown; `PURE_RECORD=DIR`, the db version a request read), and `pure dap` (that replay as a Debug Adapter Protocol server: step both ways, breakpoints, bindings, evaluate). Details and measurements in `docs/tooling.md`.
 
 ## Next steps (the plan when this was handed off)
 

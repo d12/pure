@@ -163,7 +163,7 @@ it).
 $ PURE_RECORD=/tmp/rec pure serve lib/bytes.pure framework/http.pure framework/examples/web.pure main --frame http.framer ...
 $ curl localhost:8080/hello/nat
 $ pure debug lib/bytes.pure framework/http.pure framework/examples/web.pure --replay /tmp/rec/5447-000000.in --depth 1
-(main (%dbgc0)) => (http.out out="HTTP/1.1 200 OK\x0d\x0a...Hello, nat!\x0a" close=0 out-blob="")
+(main <recorded>) => (http.out out="HTTP/1.1 200 OK\x0d\x0a...Hello, nat!\x0a" close=0 out-blob="")
   main x=(http.in in="GET /hello/nat HTTP/1.1\x0d\x0aHost: ..." now=1797232841813 entropy="..." ...)
   (http.parse x) => (http.request method="GET" path="/hello/nat" ...)
   (handle (http.parse x)) => (http.response status=200 headers="content-type: text/plain\x0d\x0a" body="Hello, nat!\x0a" blob="")
@@ -175,3 +175,29 @@ failing test and its operands' values; `pure debug FILES --test NAME` adds the w
 
 Limits: an `arr`/`bytes`/`flat` element body is not stepped into (it needs its index); definitions made by
 expanding forms and ones with more than six parameters show their value, not their steps.
+
+## `pure dap`: the stepping view in an editor
+
+`pure dap` speaks the Debug Adapter Protocol on stdin/stdout, so VS Code (and any DAP client: nvim-dap, Emacs
+dap-mode, Zed) can step through the same replay. A launch names the program file and one of `expr`, `test` or
+`replay` (with `db` for a recorded handler's database), plus `depth` (6), `loops` (5) and `maxSteps` (20000).
+
+The adapter runs the whole replay at launch, exactly as `pure debug` does, and keeps every line as a step with
+the call stack then live and each frame's bindings. Stepping is moving through that list, so it goes both ways:
+
+| Request | What it does |
+|---|---|
+| `next` / `stepIn` / `stepOut` | The next step at the same call depth / the next step / the first step after the call returns. On the entry line (the result of the whole expression), `next` steps in. |
+| `stepBack`, `reverseContinue` | The same, backwards: every value is already known, nothing is re-run. |
+| breakpoints, `continue` | Stop on the next step whose innermost frame is on a breakpoint's file and line. A line no step reaches is reported unverified. |
+| `stackTrace` | The calls live at the step (definition, file, line of the subexpression), innermost first. |
+| `variables` | The frame's `let` bindings, parameters, loop variables and case binders, and `(step)`: the step's text. |
+| `evaluate` | Any expression in the frame (watch, hover, debug console), compiled with the frame's bindings bound to their values; `.x` means `P.x` in a module's file. |
+
+Each step is also sent as an `output` event (`[i/n] text`), so the debug console reads as the `pure debug` trace.
+Loops step into every iteration shown, with the loop variable and the accumulator as it entered bound.
+
+`editors/vscode` registers the `pure` debug type: F5 in a `.pure` file replays the test under the cursor (or
+asks for an expression), "Pure: Replay Test Under Cursor" does the same from the palette, and `launch.json`
+snippets cover expressions, tests and recorded inputs. Not yet run inside VS Code itself: checked with a
+scripted DAP client (initialize, launch, breakpoints, all step requests both ways, stack, variables, evaluate).

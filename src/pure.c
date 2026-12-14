@@ -140,7 +140,7 @@ static const char *dbg_rec; static void dbg_record(Def *e, int ix, i64 v, u64 se
 #include "watch.c"
 #include "blob.c"
 #include "cli.c"
-static void usage(void); static int dbg_main(int argc, char **argv);
+static void usage(void); static int dbg_main(int argc, char **argv); static int dap_main(void);
 #include "query.c"
 #include "wasm.c"
 #include "fmt.c"
@@ -149,3 +149,4 @@ static void test_why(int sym);
 #include "lsp.c"
 #include "drivers.c"
 #include "debug.c"
+#include "dap.c"

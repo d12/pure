@@ -64,28 +64,45 @@ static int dbg_const(i64 v, int ty) { /* a definition whose code returns v: how 
     d->body = mk(K_INT, 0); d->body->v = v; d->lty = xcalloc(1, sizeof(int)); d->callees = xmalloc(sizeof(int)); d->sh = def_hash(d, 0);
     d->src = strdup(nm); if (!put_def(d, 0)) die("debug: %s", err); compile_def(d, 1); return d->sym;
 }
-typedef struct { Buf pre; int closes; } Frame;
+typedef struct { Buf pre; int closes; const char *src, *path, *name; int line0, cap; WN *at; char **vn, **vv, **vc; } Frame; /* vn/vv[i]: what the i-th close binds */
+/* pure dap (src/dap.c) keeps every line of the walk as a step, with the frames then live and their bindings */
+typedef struct { char *name, *path; int line, nv; char **vn, **vv, **vc; } DStepFr; /* vc: the definition holding the value, for evaluate */ typedef struct { char *text; int nfr; DStepFr *fr; } DStep;
+static int dbg_dap; static DStep *dsteps; static int ndsteps; static Frame *dbg_stk[256]; static int dbg_nstk;
+static int dbg_fline(Frame *f) { if (!f->src || !f->at || !f->at->o) return f->line0; const char *s = f->src; size_t n = strlen(s); if (f->at->o < s || f->at->o > s + n) return f->line0;
+    int l = f->line0; for (const char *c = s; c < f->at->o; c++) l += *c == '\n'; return l; }
 static int dbg_eval_in(Frame *f, WN *e, i64 *v, int *ty) { Buf b = { 0 }; bput(&b, f->pre.p, f->pre.n); bput(&b, e->t, e->n); for (int i = 0; i < f->closes; i++) bput(&b, ")", 1); int ok = dbg_eval(b.p, b.n, v, ty); free(b.p); return ok; }
 static void dbg_out(int ind, const char *fmt, ...) {
-    if (dbg_lines++ >= dbg_max) { if (dbg_lines == dbg_max + 1) printf("... (more than %d lines: --max N shows more, --depth N fewer calls deep)\n", dbg_max); return; }
-    for (int i = 0; i < ind; i++) fputs("  ", stdout); va_list a; va_start(a, fmt); vprintf(fmt, a); va_end(a); fputc('\n', stdout); }
+    va_list a; va_start(a, fmt); char *t = 0; if (vasprintf(&t, fmt, a) < 0) t = strdup(""); va_end(a);
+    for (char *q; (q = strstr(t, "(%dbgc")) && strchr(q, ')'); ) { char *r = strchr(q, ')') + 1; static const char rep[] = "<recorded>"; /* a replayed value's holder reads as what it is */
+        size_t tail = strlen(r) + 1; if ((size_t)(r - q) >= sizeof rep - 1) { memcpy(q, rep, sizeof rep - 1); memmove(q + sizeof rep - 1, r, tail); } else { size_t o = q - t; t = realloc(t, strlen(t) + sizeof rep); q = t + o; r = q + (strchr(q, ')') + 1 - q); memmove(q + sizeof rep - 1, r, tail); memcpy(q, rep, sizeof rep - 1); } }
+    if (dbg_dap) { if (ndsteps >= dbg_max) { free(t); return; }
+        dsteps = realloc(dsteps, (ndsteps + 1) * sizeof *dsteps); DStep *st = &dsteps[ndsteps++]; st->text = t; st->nfr = dbg_nstk; st->fr = xcalloc(dbg_nstk + 1, sizeof(DStepFr));
+        for (int i = 0; i < dbg_nstk; i++) { Frame *f = dbg_stk[dbg_nstk - 1 - i]; DStepFr *d = &st->fr[i]; d->name = strdup(f->name ? f->name : "?"); d->path = f->path ? strdup(f->path) : 0; d->line = dbg_fline(f);
+            d->nv = f->closes; d->vn = xcalloc(f->closes + 1, sizeof(char *)); d->vv = xcalloc(f->closes + 1, sizeof(char *)); d->vc = xcalloc(f->closes + 1, sizeof(char *)); for (int k = 0; k < f->closes; k++) { d->vn[k] = f->vn[k]; d->vv[k] = f->vv[k]; d->vc[k] = f->vc[k]; } }
+        (void)ind; return; }
+    if (dbg_lines++ >= dbg_max) { if (dbg_lines == dbg_max + 1) printf("... (more than %d lines: --max N shows more, --depth N fewer calls deep)\n", dbg_max); free(t); return; }
+    for (int i = 0; i < ind; i++) fputs("  ", stdout); fputs(t, stdout); fputc('\n', stdout); free(t); }
 static char *dbg_val(i64 v, int ty) { char *m = 0; size_t mn = 0; FILE *f = open_memstream(&m, &mn); print_val(f, v, ty); fclose(f); if (mn > 240) strcpy(m + 237, "..."); return m; }
 static char *dbg_src(WN *e) { int n = e->n > 100 ? 97 : e->n; char *s = xmalloc(n + 4); memcpy(s, e->t, n); s[n] = 0; for (char *c = s; *c; c++) if (*c == '\n' || *c == '\t') *c = ' '; if (e->n > 100) strcat(s, "..."); return s; }
-static void dbg_bind(Frame *f, WN *name, i64 v, int ty) { int c = dbg_const(v, ty); bprintf(&f->pre, "(let %.*s (%s) ", name->n, name->t, sym_name[c]); f->closes++; }
+static void dbg_bind(Frame *f, WN *name, i64 v, int ty) { int c = dbg_const(v, ty); bprintf(&f->pre, "(let %.*s (%s) ", name->n, name->t, sym_name[c]);
+    if (f->closes >= f->cap) { f->cap = f->cap ? 2 * f->cap : 16; f->vn = realloc(f->vn, f->cap * sizeof(char *)); f->vv = realloc(f->vv, f->cap * sizeof(char *)); f->vc = realloc(f->vc, f->cap * sizeof(char *)); }
+    f->vn[f->closes] = strndup(name->t, name->n); f->vv[f->closes] = dbg_dap ? dbg_val(v, ty) : 0; f->vc[f->closes] = sym_name[c]; f->closes++; }
 static void dbg_walk(WN *e, Frame *f, int ind, int depth);
 static void dbg_kids(WN *e, Frame *f, int ind, int depth, int from) { for (int i = from; i < e->nk; i++) dbg_walk(e->k[i], f, ind, depth); }
 static int dbg_is(WN *e, const char *s) { return e->head >= 0 && !strcmp(sym_name[e->head], s); }
 static void dbg_call(WN *e, Frame *f, int ind, int depth, Def *d) {
     i64 av[6]; int at[6], ok = 1; for (int i = 1; i < e->nk; i++) { dbg_walk(e->k[i], f, ind, depth); ok &= dbg_eval_in(f, e->k[i], &av[i - 1], &at[i - 1]); }
-    i64 v; int ty; char *s = dbg_src(e); if (!ok || !dbg_eval_in(f, e, &v, &ty)) { dbg_out(ind, "%s => (cannot be evaluated here)", s); free(s); return; }
+    i64 v; int ty; char *s = dbg_src(e); f->at = e; if (!ok || !dbg_eval_in(f, e, &v, &ty)) { dbg_out(ind, "%s => (cannot be evaluated here)", s); free(s); return; }
     char *vs = dbg_val(v, ty); dbg_out(ind, "%s => %s", s, vs); free(s); free(vs);
     if (depth >= dbg_depth) return;
     const char *src = d->src; WN *def; { const char *srp = rp, *srend = rend; rp = src; rend = src + strlen(src); def = why_tree(readx()); rp = srp; rend = srend; }
     if (def->nk < 4 || def->k[2]->nk != d->np) return; /* a generated or wide definition: its value is shown, not its steps */
     Frame g = { { 0 }, 0 }; bput(&g.pre, "", 0); Buf hdr = { 0 }; bprintf(&hdr, "%s", sym_name[d->sym]);
+    g.src = src; g.name = sym_name[d->sym]; g.line0 = d->line; g.path = def_file && def_file[d->sym] && ld_paths ? ld_paths[def_file[d->sym] - 1] : 0; g.at = def->k[def->nk - 1];
+    if (dbg_nstk < 256) dbg_stk[dbg_nstk++] = &g;
     for (int i = 0; i < d->np; i++) { WN *p = def->k[2]->k[i]; WN *nm = p->nk == 2 ? p->k[0] : p; dbg_bind(&g, nm, av[i], at[i]); char *vs2 = dbg_val(av[i], at[i]); bprintf(&hdr, " %.*s=%s", nm->n, nm->t, vs2); free(vs2); }
     dbg_out(ind + 1, "%s", hdr.p); free(hdr.p);
-    dbg_walk(def->k[def->nk - 1], &g, ind + 1, depth + 1); free(g.pre.p);
+    dbg_walk(def->k[def->nk - 1], &g, ind + 1, depth + 1); free(g.pre.p); if (dbg_nstk && dbg_stk[dbg_nstk - 1] == &g) dbg_nstk--;
 }
 static void dbg_loop(WN *e, Frame *f, int ind, int depth) { /* (for i lo hi acc init body) / (while i lo hi acc init cond body) */
     int w = dbg_is(e, "while"); if (e->nk != 7 + w) { dbg_kids(e, f, ind, depth, 1); return; }
@@ -102,8 +119,10 @@ static void dbg_loop(WN *e, Frame *f, int ind, int depth) { /* (for i lo hi acc 
 
         Buf t = { 0 }; bprintf(&t, "(%s %.*s %.*s (min %.*s (+ %.*s %lld))", w ? "while" : "for", e->k[1]->n, e->k[1]->t, e->k[2]->n, e->k[2]->t, e->k[3]->n, e->k[3]->t, e->k[2]->n, e->k[2]->t, (long long)(k + 1));
         for (int i = 4; i < e->nk; i++) bprintf(&t, " %.*s", e->k[i]->n, e->k[i]->t); bput(&t, ")", 1);
-        WN tmp = { t.p, (int)t.n, 0, -1, 0 }; i64 a; int at; if (dbg_eval_in(f, &tmp, &a, &at)) { char *as = dbg_val(a, at); dbg_out(ind + 1, "%.*s=%lld: %.*s = %s", e->k[1]->n, e->k[1]->t, (long long)(lo + k), e->k[4]->n, e->k[4]->t, as); free(as); }
-        if (k == dbg_iter && dbg_eval_in(f, &tmp, &a, &at)) { /* --iter K: step into that iteration, its variable and accumulator bound */
+        WN tmp = { t.p, (int)t.n, 0, -1, 0 }; i64 a; int at; size_t p1 = f->pre.n; int c1 = f->closes;
+        if (dbg_eval_in(f, &tmp, &a, &at)) { if (dbg_dap) dbg_bind(f, e->k[1], lo + k, T_INT); /* the stepping view shows the iteration's variable */
+            char *as = dbg_val(a, at); dbg_out(ind + 1, "%.*s=%lld: %.*s = %s", e->k[1]->n, e->k[1]->t, (long long)(lo + k), e->k[4]->n, e->k[4]->t, as); free(as); f->pre.n = p1; f->closes = c1; }
+        if ((k == dbg_iter || (dbg_dap && dbg_iter < 0)) && dbg_eval_in(f, &tmp, &a, &at)) { /* pure dap steps into every iteration it shows */ /* --iter K: step into that iteration, its variable and accumulator bound */
             i64 pa = 0; int pt = at; Buf q = { 0 }; bprintf(&q, "(%s %.*s %.*s (min %.*s (+ %.*s %lld))", w ? "while" : "for", e->k[1]->n, e->k[1]->t, e->k[2]->n, e->k[2]->t, e->k[3]->n, e->k[3]->t, e->k[2]->n, e->k[2]->t, (long long)k);
             for (int i = 4; i < e->nk; i++) bprintf(&q, " %.*s", e->k[i]->n, e->k[i]->t); bput(&q, ")", 1); WN qw = { q.p, (int)q.n, 0, -1, 0 };
             if (dbg_eval_in(f, &qw, &pa, &pt)) { size_t p0 = f->pre.n; int c0 = f->closes; dbg_bind(f, e->k[1], lo + k, T_INT); dbg_bind(f, e->k[4], pa, pt);
@@ -124,7 +143,7 @@ static void dbg_case(WN *e, Frame *f, int ind, int depth) { /* (case S e (V (xs)
     dbg_walk(arm->k[2], f, ind + 1, depth); f->pre.n = p0; f->closes = c0;
 }
 static void dbg_walk(WN *e, Frame *f, int ind, int depth) {
-    if (!e->nk || dbg_lines > dbg_max) return; i64 v; int ty;
+    if (!e->nk || dbg_lines > dbg_max) return; i64 v; int ty; f->at = e;
     if (e->head < 0) { dbg_kids(e, f, ind, depth, 0); return; }
     const char *h = sym_name[e->head];
     if ((!strcmp(h, "let") && e->nk == 4) || (!strcmp(h, "lets") && e->nk >= 4 && e->nk % 2 == 0) || (!strcmp(h, "chain") && e->nk >= 4)) {
@@ -147,24 +166,20 @@ static void dbg_walk(WN *e, Frame *f, int ind, int depth) {
     Def *d = defs[e->head]; if (d && d->kind == D_FN && !d->native && d->src && d->np == e->nk - 1 && e->nk <= 7) { dbg_call(e, f, ind, depth, d); return; }
     dbg_kids(e, f, ind, depth, 1);
 }
-static void dbg_run(const char *text) {
-    WN *w; { const char *srp = rp, *srend = rend; rp = text; rend = text + strlen(text); w = why_tree(readx()); rp = srp; rend = srend; }
-    Frame f = { { 0 }, 0 }; bput(&f.pre, "", 0); i64 v; int ty; char *s = dbg_src(w);
+static void dbg_run_at(const char *text, size_t tn, const char *path, int line0, const char *name) {
+    WN *w; { const char *srp = rp, *srend = rend; rp = text; rend = text + tn; w = why_tree(readx()); rp = srp; rend = srend; }
+    Frame f = { { 0 }, 0 }; bput(&f.pre, "", 0); i64 v; int ty; char *s = dbg_src(w); f.src = text; f.path = path; f.line0 = line0; f.name = name; f.at = w; dbg_nstk = 0; dbg_stk[dbg_nstk++] = &f;
     if (!dbg_eval_in(&f, w, &v, &ty)) die("debug: %s does not compile: %s", s, die_msg);
     Def *d = w->head >= 0 ? defs[w->head] : 0; if (d && d->kind == D_FN && !d->native && d->src) { free(s); dbg_walk(w, &f, 0, 0); return; } /* a call prints its own line */
-    char *vs = dbg_val(v, ty); printf("%s => %s\n", s, vs); free(s); free(vs); dbg_walk(w, &f, 1, 0);
+    char *vs = dbg_val(v, ty); if (dbg_dap) dbg_out(0, "%s => %s", s, vs); else printf("%s => %s\n", s, vs); free(s); free(vs); dbg_walk(w, &f, 1, 0);
 }
-/* pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--max N] */
-static int dbg_main(int argc, char **argv) {
-    const char *expr = 0, *test = 0, *replay = 0, *dbdir = 0;
-    for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--depth") && i + 1 < argc) dbg_depth = atoi(argv[++i]); else if (!strcmp(argv[i], "--loops") && i + 1 < argc) dbg_loops = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--iter") && i + 1 < argc) dbg_iter = atoi(argv[++i]); else if (!strcmp(argv[i], "--max") && i + 1 < argc) dbg_max = atoi(argv[++i]); else if (!strcmp(argv[i], "--test") && i + 1 < argc) test = argv[++i]; else if (!strcmp(argv[i], "--replay") && i + 1 < argc) replay = argv[++i]; else if (!strcmp(argv[i], "--db") && i + 1 < argc) dbdir = argv[++i]; else expr = argv[i]; }
-    if (!!expr + !!test + !!replay != 1) die("usage: pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--iter K] [--max N]");
-    double tc; compile_all(1, &tc); arena_reset(); /* never reset again: values computed earlier stay valid */
-    if (test) { int s = intern(test, strlen(test)); if (!defs[s] || defs[s]->kind != D_TEST || !test_src || !test_src[s]) die("debug: no test %s", test);
-        dbg_run(test_src[s]); i64 v; int ty; Frame f = { { 0 }, 0 }; bput(&f.pre, "", 0); WN w = { test_src[s], (int)strlen(test_src[s]), 0, -1, 0 };
-        if (dbg_eval_in(&f, &w, &v, &ty) && !v) { printf("test %s FAILS. Why:\n", test); why_ind = ""; test_why(s); } else printf("test %s passes\n", test); return 0; }
-    if (replay) { size_t n; char *s = read_file(replay, &n); char ent[256], ty[256]; int ix, k = 0;
+static void dbg_run(const char *text) { dbg_run_at(text, strlen(text), 0, 1, "expression"); }
+static void dbg_run_test(int s) { /* a test's body, read where it sits in its definition so steps have lines */
+    Def *d = defs[s]; const char *b = d->src ? strstr(d->src, test_src[s]) : 0; if (!b) { dbg_run(test_src[s]); return; }
+    int l = d->line; for (const char *c = d->src; c < b; c++) l += *c == '\n';
+    dbg_run_at(b, strlen(test_src[s]), def_file && def_file[s] && ld_paths ? ld_paths[def_file[s] - 1] : 0, l, sym_name[s]); }
+static char *dbg_replay_expr(const char *replay, const char *dbdir) { /* the entry applied to a recorded input, as text */
+    size_t n; char *s = read_file(replay, &n); char ent[256], ty[256]; int ix, k = 0;
         int ver = n > 13 && !memcmp(s, "pure-record 2", 13) ? 2 : 1; unsigned long long seq = 0;
         { int nl = 0; for (size_t q = 0; q < n && nl < 3 + ver; q++) if (s[q] == '\n') { nl++; k = q + 1; } if (nl < 3 + ver) k = 0; } /* not sscanf: a "\n" there would also eat value bytes that look like spaces */
         char sq[32] = "none"; int got = sscanf(s + 14, "%255[^\n]\n%d\n%255[^\n]\n%31[^\n]", ent, &ix, ty, sq); int hasdb = ver == 2 && strcmp(sq, "none"); seq = strtoull(sq, 0, 10);
@@ -178,6 +193,17 @@ static int dbg_main(int argc, char **argv) {
             if (i == ix) bprintf(&b, " (%s)", sym_name[c]); else if (e->pty[i] == T_DB && dbc >= 0) bprintf(&b, " (%s)", sym_name[dbc]); else if (e->pty[i] == T_DB) bprintf(&b, " (db-empty)"); else bprintf(&b, " (zero %s)", t); } bput(&b, ")", 1);
         if (dbc >= 0) printf("(replaying %s on %s at version %llu, the version it read)\n", ent, dbdir, seq);
         else if (e->np > 1) printf("(replaying %s: %s)\n", ent, hasdb ? "give --db DIR to replay on the database version it read; the database is empty here" : "the other arguments are empty");
-        dbg_run(b.p); return 0; }
+        return b.p; }
+/* pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--max N] */
+static int dbg_main(int argc, char **argv) {
+    const char *expr = 0, *test = 0, *replay = 0, *dbdir = 0;
+    for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--depth") && i + 1 < argc) dbg_depth = atoi(argv[++i]); else if (!strcmp(argv[i], "--loops") && i + 1 < argc) dbg_loops = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--iter") && i + 1 < argc) dbg_iter = atoi(argv[++i]); else if (!strcmp(argv[i], "--max") && i + 1 < argc) dbg_max = atoi(argv[++i]); else if (!strcmp(argv[i], "--test") && i + 1 < argc) test = argv[++i]; else if (!strcmp(argv[i], "--replay") && i + 1 < argc) replay = argv[++i]; else if (!strcmp(argv[i], "--db") && i + 1 < argc) dbdir = argv[++i]; else expr = argv[i]; }
+    if (!!expr + !!test + !!replay != 1) die("usage: pure debug FILES (EXPR | --test NAME | --replay FILE) [--depth N] [--loops N] [--iter K] [--max N]");
+    double tc; compile_all(1, &tc); arena_reset(); /* never reset again: values computed earlier stay valid */
+    if (test) { int s = intern(test, strlen(test)); if (!defs[s] || defs[s]->kind != D_TEST || !test_src || !test_src[s]) die("debug: no test %s", test);
+        dbg_run_test(s); i64 v; int ty; Frame f = { { 0 }, 0 }; bput(&f.pre, "", 0); WN w = { test_src[s], (int)strlen(test_src[s]), 0, -1, 0 };
+        if (dbg_eval_in(&f, &w, &v, &ty) && !v) { printf("test %s FAILS. Why:\n", test); why_ind = ""; test_why(s); } else printf("test %s passes\n", test); return 0; }
+    if (replay) { dbg_run(dbg_replay_expr(replay, dbdir)); return 0; }
     dbg_run(expr); return 0;
 }
