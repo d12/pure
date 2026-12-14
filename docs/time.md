@@ -39,6 +39,18 @@ Why a literal in the repository and not the machine's zoneinfo: a conversion is 
 - `tz.at z y mo d h mi`, `tz.format fmt z t names`, `tz.iso z t`, `tz.parse z s` (Rails' `Time.zone.parse`: a text without offset is on the zone's clock).
 - Calendar arithmetic on the wall clock: `tz.add-days` (one day later is the same wall time, 23 or 25 hours away across DST, as Rails' `1.day`), `tz.add-months`, `tz.start-of-day`, `tz.start-of-week`, `tz.start-of-month`, `tz.days-apart`.
 
+## One zone as a value: `lib/zone.pure`
+
+A program that needs one zone, such as a front end compiled to WebAssembly, carries that zone's record and not the
+whole database. The whole database is 212 KB of data, 63 KB gzipped, in a module. `zone.of NAME` cuts the zone's
+record out of `lib/tzdata.pure`. It is 17 bytes for UTC, under 200 for Asia/Kolkata, and about 2 KB for Europe/Paris
+with its history since 1900. `zone.hex-of NAME` is the same as text, for a response body. `zone.read HEX` takes it
+back and falls back to UTC when the lengths don't agree. `zone.offset`, `zone.local`, `zone.period-at`, `zone.format`
+and `zone.iso` are `lib/tz.pure`'s rules over the record, including the POSIX rule for later years. Only `zone.of` and
+`zone.hex-of` read the database, so a module that never calls them leaves it out (`examples/when.pure`: 15 KB gzipped
+with i18n). The tests compare 400 instants from 1900 to 2100 against `lib/tz.pure` for New York, Paris, London, Sydney,
+Kolkata, Lord Howe (30-minute DST) and Chatham (+12:45). A garbled record reads zeros and never traps.
+
 ## Proofs and tests
 
 | Claim | Result |
