@@ -943,6 +943,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: K(0); return 1;
     case DB_FBITS: case DB_BITSF: K(0); return 1;
     default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */
+        return 0; /* blob-of, blob-read, blob-find, presign: outside the fragment (never the set encoding below) */
     case DB_SET: case DB_BSET: case DB_SETI: case DB_BSETI: { int T = e->kid[0]->ty, by = p == DB_BSET || p == DB_BSETI;
         bprintf(b, "(let ((sa%d ", t); K(0); bprintf(b, ") (si%d ", t); K(1); bprintf(b, ") (sv%d ", t); K(2);
         bprintf(b, ")) (ite (bvult si%d (lenT%d sa%d)) (mkT%d (lenT%d sa%d) (store (datT%d sa%d) si%d %ssv%d%s)) sa%d))",
