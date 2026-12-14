@@ -64,3 +64,11 @@ button:disabled { opacity: .5; cursor: default; }
 .cw-dialog label { display: flex; flex-direction: column; gap: 6px; font-size: .9375rem; }
 .cw-dialog input { height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; font: inherit; }
 .cw-note { margin: 0; min-height: 1.2em; color: #c62828; font-size: .875rem; }
+/* gym search (components/GymSearch): a list of gyms with their icons */
+.cw-app > input[type=search] { width: 100%; height: 48px; margin: 4px 0 8px; padding: 0 16px; border: 1px solid var(--line); border-radius: 24px; background: var(--surface); font: inherit; }
+.cw-gyms { list-style: none; margin: 0; padding: 0; border-radius: 14px; overflow: hidden; background: var(--surface); }
+.cw-gym { display: grid; grid-template-columns: 44px 1fr; grid-template-rows: auto auto; column-gap: 12px; align-items: center; padding: 10px 14px; color: inherit; text-decoration: none; border-top: 1px solid var(--line); }
+.cw-gyms li:first-child .cw-gym { border-top: 0; }
+.cw-gym:hover { background: rgba(0,0,0,.03); }
+.cw-gym img { grid-row: 1 / 3; width: 44px; height: 44px; border-radius: 50%; object-fit: cover; background: var(--bg); }
+.cw-gym span { font-size: .875rem; }

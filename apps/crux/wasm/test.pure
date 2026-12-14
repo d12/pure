@@ -21,3 +21,6 @@
 (test cw-climb-page-guest (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs/3" "" 0) "Sign in to log your sends"))
 (test cw-climb-page-hides-drafts (and (== (http.status (cwt.get (world) "/w/gyms/granite-hall/climbs/4" "" 7)) 404) (== (http.status (cwt.get (world) "/w/gyms/granite-hall/climbs/4" "" 8)) 200)))
 (test cw-list-links-to-the-climb-page (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs" "" 7) "href=\"/w/gyms/granite-hall/climbs/3\""))
+(test cw-gym-search-page (let r (cwt.get (world) "/w/gyms" "query=elan" 0)
+  (and (cwt.has r "<h1>Find your gym</h1>") (and (cwt.has r "href=\"/w/gyms/elan-boulders/climbs\"") (not (cwt.has r "granite-hall/climbs\""))))))
+(test cw-gym-search-empty (let r (cwt.get (world) "/w/gyms" "" 0) (and (== (http.status r) 200) (not (cwt.has r "class=\"cw-gym\"")))))

@@ -6,7 +6,8 @@ Stage 5 of the Pure front end (`docs/frontend-wasm.md`): Crux's screens rewritte
 |---|---|
 | `climbs.pure` | The gym's climbs list (`cl.*`): photo tiles as in `components/ClimbGallery/ClimbGalleryTile.tsx` (grade in the gym's colours, sent tick, name, setter or wall, sends, rating), the sent/not-sent switch, wall and sort pickers, search by name or setter, the filters kept in the address. It reads Crux's own API JSON. Browser entry: `cl.main`. |
 | `climb.pure` | The climb page (`cp.*`): photo, grade, wall, setter, set date, description, sends and rating; your sends with Mark as sent (Crux's dialog: when, how many attempts; checked by the app, with Crux's messages), Log repeat and Undo last send; everyone's sends; the comments. Reads `/api/climbs/:id`, `/sends`, `/api/climb_comments/:id`; writes `POST /api/send_climb/:id`, `/api/destroy_send/:id`. Browser entry: `cp.main`. |
-| `serve.pure` | `cw.main`: apps/crux's `handle`, plus `GET /w/gyms/:gym/climbs` and `/w/gyms/:gym/climbs/:id` rendered on the server by the screen's first step (flags from Crux's API, called in-process for the same viewer, kept to the fields the screen reads by `cl.lean`) and the screens' files under `/w/`. |
+| `gyms.pure` | Gym search (`gs.*`): type a name, wait for a 250 ms pause, ask `GET /api/search_gym_by_name`, and show a reply only if no later request is out (a slow early reply never overwrites a later one); each gym opens its climbs. The reply's JSON is kept raw and read by the view, so `update` has no parser. The query is kept in the address. Browser entry: `gs.main`. |
+| `serve.pure` | `cw.main`: apps/crux's `handle`, plus `GET /w/gyms`, `/w/gyms/:gym/climbs` and `/w/gyms/:gym/climbs/:id` rendered on the server by the screen's first step (flags from Crux's API, called in-process for the same viewer, kept to the fields the screen reads by `cl.lean`) and the screens' files under `/w/`. |
 | `crux.css` | Crux's light theme and gallery tiles, as plain CSS. |
 | `test.pure` | The page on the demo world: rendered list, drafts, 404, the server's markup equal to the module's first view. |
 
@@ -14,17 +15,18 @@ Stage 5 of the Pure front end (`docs/frontend-wasm.md`): Crux's screens rewritte
 
 ```
 L="... apps/crux's files, as apps/crux/README.md ..."
-W="lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure"
+W="lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/gyms.pure apps/crux/wasm/serve.pure"
 C="lib/bytes.pure lib/json.pure lib/sort.pure lib/list.pure framework/http.pure framework/html.pure framework/ui.pure apps/crux/wasm/climbs.pure"
 mkdir -p files/w && build/pure wasm $C -o files/w/climbs.wasm --step cl.main
 build/pure wasm lib/time.pure $C apps/crux/wasm/climb.pure -o files/w/climb.wasm --step cp.main
+build/pure wasm $C apps/crux/wasm/gyms.pure -o files/w/gyms.wasm --step gs.main
 cp framework/ui.js src/wasm-host.js apps/crux/wasm/crux.css files/w/
 build/pure test $L $W apps/crux/wasm/test.pure
 build/pure serve $L $W cw.main --frame http.framer --trap http.trap --db DIR --config apps/crux/crux.conf --config apps/crux/dev.conf \
   --key session=KEYFILE --key fields=FKEY --files public=../crux-app/public --files w=files
 ```
 
-Then sign in at `/dev/sign_in/7` and open `/w/gyms/granite-hall/climbs`. `node tests/crux-wasm.cjs` does all of this on the demo database and checks the screen in Chromium.
+Then sign in at `/dev/sign_in/7` and open `/w/gyms`. `node tests/crux-wasm.cjs` does all of this on the demo database and checks the screen in Chromium.
 
 ## Where it stands
 
