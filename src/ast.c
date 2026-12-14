@@ -99,8 +99,24 @@ static int own_dbread(Node *e) {
         for (int i = 0; i < 8; i++) q[i] = intern(n[i], strlen(n[i])); }
     if (e->k != K_CALL || e->n < 1) return 0; for (int i = 0; i < 8; i++) if (e->a == q[i]) return 1; return 0;
 }
-static const char *own_copy[3] = { "copy arr", "copy bytes", "copy db" }, *own_inpl[3] = { "set in place", "bset in place", "db-put in place" };
-static int own_copyk(Node *c) { if (c->k != K_CALL || c->n != 1) return -1; for (int i = 0; i < 3; i++) if (c->a == intern(own_copy[i], strlen(own_copy[i]))) return i; return -1; }
+static const char *own_copy[4] = { "copy arr", "copy bytes", "copy db", "copy bytes room" }, *own_inpl[3] = { "set in place", "bset in place", "db-put in place" };
+static int own_post, own_app; /* own_post: production code after inlining (codegen.c inl_expand); own_app: the bytes are appended to */
+static int own_copyk(Node *c) { if (c->k != K_CALL || c->n != 1) return -1; for (int i = 0; i < 4; i++) if (c->a == intern(own_copy[i], strlen(own_copy[i]))) { if (i == 3) own_app = 1; return i == 3 ? 1 : i; } return -1; }
+static int own_lenof(Node *e, Node *x) { return e->k == K_LEN && e->kid[0]->k == K_LOC && e->kid[0]->a == x->a; }
+static int own_zero(Node *e) { return e->k == K_INT && !e->op && !e->v; }
+/* (bytes (+ (len A) (len B)) i (if (< i (len A)) (bget A i 0) (bget B (- i (len A)) 0))) with locals A and B: their
+ * concatenation (bytes.concat's body as the inliner leaves it, its arguments locals or let-bound) */
+static int own_concat(Node *e, Node **A, Node **B) {
+    if (e->k != K_BYTES) return 0; Node *n = e->kid[0], *b = e->kid[1]; int I = e->a;
+    if (n->k != K_PRIM || n->op != P_ADD || n->n != 2 || n->kid[0]->k != K_LEN || n->kid[1]->k != K_LEN) return 0;
+    Node *a = n->kid[0]->kid[0], *c = n->kid[1]->kid[0]; if (a->k != K_LOC || c->k != K_LOC || b->k != K_IF) return 0;
+    Node *t = b->kid[0], *x = b->kid[1], *y = b->kid[2], *j;
+    if (t->k != K_PRIM || t->op != P_LT || t->n != 2 || t->kid[0]->k != K_LOC || t->kid[0]->a != I || !own_lenof(t->kid[1], a)) return 0;
+    if (x->k != K_BGET || x->kid[0]->k != K_LOC || x->kid[0]->a != a->a || x->kid[1]->k != K_LOC || x->kid[1]->a != I || !own_zero(x->kid[2])) return 0;
+    if (y->k != K_BGET || y->kid[0]->k != K_LOC || y->kid[0]->a != c->a || !own_zero(y->kid[2])) return 0;
+    j = y->kid[1]; if (j->k != K_PRIM || j->op != P_SUB || j->n != 2 || j->kid[0]->k != K_LOC || j->kid[0]->a != I || !own_lenof(j->kid[1], a)) return 0;
+    *A = a; *B = c; return 1;
+}
 static int own_reads(Node *e) {
     if (!e || own_other(e)) return 1; if (own_isacc(e) || own_base(e)) return 0;
     int from = (e->k == K_LEN || e->k == K_GET || e->k == K_BGET || own_dbread(e)) && own_base(e->kid[0]);
@@ -113,11 +129,15 @@ static int own_spine(Node *e, int fix) { /* the owned block's spine; fix: rewrit
     case K_LET: return (fix || own_reads(e->kid[0])) && own_spine(e->kid[1], fix);
     case K_CALL: { int kind = e->n == 3 && e->a == S_set ? 0 : e->n == 3 && e->a == S_bset ? 1 : (e->n == 3 && e->a == S_dput) || (e->n == 2 && e->a == S_ddel) ? 2 : -1;
         if (kind < 0) return 0;
-        if (fix) { const char *nm = e->a == S_ddel ? "db-del in place" : own_inpl[kind]; e->a = intern(nm, strlen(nm)); add_dep(e->a); return own_spine(e->kid[0], 1); }
+        if (fix) { const char *nm = e->a == S_ddel ? "db-del in place" : own_inpl[kind]; e->a = intern(nm, strlen(nm)); if (!own_post) add_dep(e->a); return own_spine(e->kid[0], 1); }
         if (own_byte >= 0 && own_byte != kind) return 0; own_byte = kind; own_sets++;
         Node *x = e->kid[0]; int bare = own_base(x); /* evaluated after an inner write: may not read it */
         for (int i = 1; i < e->n; i++) if (!(bare ? own_reads(e->kid[i]) : own_free(e->kid[i]))) return 0;
         return bare || own_spine(x, 0); }
+    case K_BYTES: { Node *A, *B; /* an append, in production code: the concatenation of the accumulator and a local */
+        if (!own_post || own_R || !own_concat(e, &A, &B) || !own_base(A)) return 0;
+        if (fix) { e->k = K_CALL; e->op = 0; e->v = 0; e->a = intern("append in place", 15); e->kid[0] = A; e->kid[1] = B; return 1; }
+        if (own_byte >= 0 && own_byte != 1) return 0; own_byte = 1; own_sets++; own_app = 1; return own_reads(B); }
     case K_FOR: { /* an inner loop that owns its accumulator, started from this one: hand the block over, no copy */
         Node *c = e->kid[2]; int kind = own_copyk(c);
         if (kind < 0) return 0;
@@ -151,14 +171,19 @@ static int own_find(Node *e) { /* in a record spine, a set or an owning inner lo
         if (x->k == K_FIELD && !x->op && own_isacc(x->kid[0])) { own_R = x->a; own_f = (int)x->v; return 1; } }
     for (int i = 0; i < e->n; i++) if (own_find(e->kid[i])) return 1; return 0;
 }
+static Node *(*own_mkfn)(int k, int n); /* in production code, nodes come from the inliner's allocator */
+static Node *own_mk(int k, int n) { return own_mkfn(k, n); }
+static void own_loop(Node *f);
+static void own_walk(Node *e) { for (int i = 0; i < e->n; i++) if (e->kid[i]) own_walk(e->kid[i]); if (e->k == K_FOR) own_loop(e); }
 static void own_loop(Node *f) {
     if (!S_set) { S_set = intern("set", 3); S_bset = intern("bset", 4); S_dput = intern("db-put", 6); S_ddel = intern("db-del", 6); }
-    own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0;
+    own_acc = (int)f->v; own_byte = -1; own_sets = 0; own_R = 0; own_app = 0;
     if (!own_free(f->kid[0]) || !own_free(f->kid[1]) || !own_free(f->kid[2])) return;
     if (own_reads(f->kid[3]) && own_spine(f->kid[4], 0) && own_sets) {
         own_spine(f->kid[4], 1);
-        if (own_byte < 2 && f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return; /* a db always gets "copy db": it starts the epoch */
-        Node *c = mk(K_CALL, 1); c->a = intern(own_copy[own_byte], strlen(own_copy[own_byte])); add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c; return; }
+        if (own_byte < 2 && !own_app && f->kid[2]->k == (own_byte ? K_BYTES : K_ARR)) return; /* a db always gets "copy db": it starts the epoch; appends need the room */
+        const char *cn = own_copy[own_app ? 3 : own_byte]; Node *c = own_post ? own_mk(K_CALL, 1) : mk(K_CALL, 1); c->a = intern(cn, strlen(cn)); if (!own_post) add_dep(c->a); c->kid[0] = f->kid[2]; f->kid[2] = c; return; }
+    if (own_post) return;
     /* a record accumulator: R must be known here (its field order), its start value a (new R ...) with a fresh block in the owned field */
     own_byte = -1; own_sets = 0; if (!own_find(f->kid[4])) { own_R = 0; return; }
     Def *r = own_R < MAXSYM ? defs[own_R] : NULL; Node *in = f->kid[2]; own_pos = -1;
