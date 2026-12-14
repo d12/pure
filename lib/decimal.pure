@@ -30,7 +30,9 @@
 (def dec.ustep ((qr dec.qr) bit d) dec.qr
   (let r (. dec.qr r qr) (let carry (dec.ushr r 63) (let r2 (bor (shl r 1) bit)
     (if (or carry (not (dec.ult r2 d))) (new dec.qr (bor (shl (. dec.qr q qr) 1) 1) (- r2 d)) (new dec.qr (shl (. dec.qr q qr) 1) r2))))))
-(def dec.udiv ((n dec.u128) d) dec.qr
+(def dec.udiv ((n dec.u128) d) dec.qr ; a quotient and divisor that fit in 63 bits (most amounts) take one hardware divide
+  (let lo (. dec.u128 lo n) (if (and (== (. dec.u128 hi n) 0) (and (>= lo 0) (> d 0))) (new dec.qr (/ lo d) (% lo d)) (dec.udiv-ref n d))))
+(def dec.udiv-ref ((n dec.u128) d) dec.qr
   (let hi (for i 0 64 qr (new dec.qr 0 0) (dec.ustep qr (band (dec.ushr (. dec.u128 hi n) (- 63 i)) 1) d))
     (for i 0 64 qr (new dec.qr 0 (. dec.qr r hi)) (dec.ustep qr (band (dec.ushr (. dec.u128 lo n) (- 63 i)) 1) d))))
 ; round(a * b / c) for signed a, b and c, in rounding mode m; 0 when c = 0.
@@ -144,3 +146,7 @@
 (test dec-muldiv-random (== 0 (for i 0 40000 bad 0 (bor bad (let a (dec.lcg i 1) (let b (dec.lcg i 7) (let c (+ 1 (dec.abs (% (dec.lcg i 13) 100000)))
   (let q (/ (* a b) c) (let r (% (* a b) c)
     (or (!= (dec.muldiv a b c 2) q) (!= (dec.muldiv a b c 3) (if (and (!= r 0) (< (* a b) 0)) (- q 1) q))))))))))))
+(def dec.t-mix (i) (let z (* (+ i 1) -7046029254386353131) (bxor z (shr z 29))))
+(test dec-udiv-fast-is-ref (== 0 (for i 0 20000 bad 0 (let n (new dec.u128 (if (< (% i 4) 2) 0 (shr (dec.t-mix (+ i 7)) (% i 64))) (shr (dec.t-mix i) (% i 3)))
+  (let d (if (== (% i 5) 0) (- 0 (band (dec.t-mix (+ i 3)) 255)) (shr (dec.t-mix (+ i 9)) (% (* i 7) 64))) (let a (dec.udiv n d) (let b (dec.udiv-ref n d)
+    (+ bad (bor (!= (. dec.qr q a) (. dec.qr q b)) (!= (. dec.qr r a) (. dec.qr r b)))))))))))
