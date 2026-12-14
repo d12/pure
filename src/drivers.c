@@ -89,6 +89,10 @@ static int sample_claim(Def *p, int n, char *cex, int cexcap, int *ran) {
     free(b.p); return r;
 }
 int main(int argc, char **argv) {
+#ifdef PURE_RT
+    { int r = image_main(argc, argv); if (r >= 0) return r; fprintf(stderr, "pure-rt: the runtime for programs built by pure build; it holds no program\n"); return 2; }
+#endif
+    { int r = image_main(argc, argv); if (r >= 0) return r; }
     { int r = bundle_main(argc, argv); if (r >= 0) return r; } /* a program built by pure build (src/cli.c) */
     if (argc >= 2 && !strcmp(argv[1], "fmt")) return fmt_main(argc, argv); /* src/fmt.c: no program is loaded */
     if (argc >= 2 && !strcmp(argv[1], "lsp")) return lsp_main();
@@ -195,8 +199,13 @@ int main(int argc, char **argv) {
 #else
             if (target != T_LINUX) die("build: a program bundles this pure binary, so it targets this machine only");
 #endif
-            double t1 = now(); int size = bundle_write(files, nf, argv[3], argv[5]);
-            fprintf(stderr, "%s: program bundle (this pure binary + %d source files), %d bytes, built in %.3f ms\n", argv[5], nf, size, (now() - t1) * 1e3); return 0; }
+            int src = 0; for (int i = 6; i < argc; i++) src |= !strcmp(argv[i], "--source");
+            char rt[4200]; const char *re = getenv("PURE_RT"); if (re) snprintf(rt, sizeof rt, "%s", re); else { char self[4096]; if (os_self_exe(self, sizeof self)) die("build: cannot find the pure executable"); snprintf(rt, sizeof rt, "%s-rt", self); }
+            double t1 = now();
+            if (!src && !access(rt, R_OK)) { int size = image_write(argv[3], argv[5], rt);
+                fprintf(stderr, "%s: compiled program (runtime %s + machine code, no compiler), %d bytes, built in %.3f ms\n", argv[5], image_rt_used, size, (now() - t1) * 1e3); return 0; }
+            int size = bundle_write(files, nf, argv[3], argv[5]);
+            fprintf(stderr, "%s: program bundle (this pure binary + %d source files), %d bytes, built in %.3f ms%s\n", argv[5], nf, size, (now() - t1) * 1e3, src ? "" : " (no runtime beside pure: make builds it)"); return 0; }
         int nfn, code; double t1 = now(); int size = build_elf(d, argv[5], &nfn, &code, target);
         fprintf(stderr, "%s: %s, %d bytes (%d of code in %d functions), built in %.3f ms\n", argv[5], target == T_MACOS ? "ARM64 macOS Mach-O (ad-hoc signed)" : "static ARM64 Linux ELF", size, code, nfn, (now() - t1) * 1e3);
     } else usage();
