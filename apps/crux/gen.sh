@@ -6,7 +6,7 @@ set -e
 CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
-  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications \
+  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments \
   ${CRUX_DROP:-} \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
@@ -15,6 +15,8 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climbs=(rollup sends-at (by gym_id) (sum sends_count))' \
   --clause 'sends=(index by-user-climb user_id climb_id)' \
   --clause 'climb_sessions=(index by-user user_id)' \
-  --clause 'climbs=(index by-poster poster_id climb_type)'
-python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure \
-  SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry
+  --clause 'climbs=(index by-poster poster_id climb_type)' \
+  --clause 'private_comments=(index by-subject-user subject_type subject_id user_id)' \
+  --clause 'private_comments=(index by-user-attachment user_id cloudflare_attachment_type)'
+python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure --num SerializedClimb.rating --num SerializedClimb.image_focus_point_x --num SerializedClimb.image_focus_point_y \
+  SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry SerializedPrivateComment
