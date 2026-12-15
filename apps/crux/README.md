@@ -9,6 +9,7 @@ It is an app on the two layers below it, like `examples/app/feed.pure`: the lang
 | File | What | Made by |
 |---|---|---|
 | `schema.pure`, `schema.sh` | Crux's tables (from `db/schema.rb`), with the indexes, search index and rollup the port's queries need; row loaders and the export script for `pure load` (`docs/import.md`) | `gen.sh` (`tools/railsschema.py --clause`) |
+| `apierrors.pure` | The API's error messages in Crux's 10 languages (`api_errors/*.yml`): `api-error` and `not-found` in `crux.pure` answer in the user's language (cookie `preferred_app_language`, then the user's locale) | `apierrors.py` |
 | `shapes.pure` | The JSON the React app expects: one record, default and encoder per serializer type (`app/javascript/types/serializers.generated.ts`) | `gen.sh` (`tools/tsshapes.py`) |
 | `crux.pure` | The app: routing, the SPA shell and its boot props, sign-in, the API handlers | by hand |
 | `test.pure` | A small gym, two climbers and requests through `handle` as the React app makes them | by hand |
@@ -21,7 +22,7 @@ Regenerate the generated files after Crux's schema or serializers change: `sh ap
 ## Running it
 
 ```
-L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure framework/multipart.pure framework/params.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure apps/crux/demo.pure"
+L="lib/bytes.pure lib/ints.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure framework/multipart.pure framework/params.pure lib/text.pure apps/crux/apierrors.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure apps/crux/demo.pure"
 build/pure test $L apps/crux/test.pure
 build/pure serve $L main --frame http.framer --trap http.trap --db DIR --tick work --config apps/crux/crux.conf \
   --files public=../crux-app/public --key session=KEYFILE \

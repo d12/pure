@@ -38,9 +38,11 @@
   (let n (climb_tags_climbs.climb_id.count d cid) (let old (arr n i (. climb_tags_climbs climb_tag_id (climb_tags_climbs.climb_id.nth d cid i)))
     (let d1 (for i 0 n e d (climb_tags_climbs.del e cid (get old i 0)))
       (for i 0 (len tags) e d1 (if (climb_tags.has e (get tags i 0)) (case climb_tags_climbs.saved (climb_tags_climbs.save e (new climb_tags_climbs cid (get tags i 0))) (ok (z) z) (taken (k) e)) e))))))
-(def published ((d db) (before climbs) (c climbs) now) db ; run_publication_side_effects: a new public custom climb gets a feed item
-  (if (or (. climbs draft c) (or (and (> (. climbs id before) 0) (not (. climbs draft before))) (not (bytes.eq (. climbs climb_type c) "custom")))) d
-    (items-ok (activity_feed_items.save d (new-item d (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d)))
+(def published ((d db) (before climbs) (c climbs) now) db ; run_publication_side_effects: the poster's points, and a custom climb's feed item
+  (if (or (. climbs draft c) (or (and (> (. climbs id before) 0) (not (. climbs draft before))) (or (bytes.eq (. climbs climb_type c) "competition") (> (. climbs team_id c) 0)))) d
+    (let d1 (add-points d (. climbs poster_id c) (. climbs gym_id c) "post_climb" now)
+      (if (not (bytes.eq (. climbs climb_type c) "custom")) d1
+        (items-ok (activity_feed_items.save d1 (new-item d1 (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d1)))))
 (def save-climb ((d db) (before climbs) (c climbs) (tags (arr int)) settags uid now (im bytes)) http.tx
   (let errs (climb-errors d c)
     (if (> (len errs) 0) (climb-invalid d errs)
@@ -53,10 +55,10 @@
     (and (> uid 0) (is-admin d uid (. gyms id g))))))
 (def api-post-climb ((x cx)) http.tx ; POST /api/post_climb
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let gid (body-num q "gym_id" 0) (let g (gyms.get d gid) (let custom (cast-bool q "custom") (let now (. http.request now q)
-    (if (not (gyms.has d gid)) (fail d 404 (bytes.concat "Could not find gym " (bytes.format-int gid)))
-    (if (and (not custom) (not (is-admin d uid gid))) (fail d 403 "Only gym staff can post official climbs")
-    (if (not (can-post d g uid)) (fail d 403 "Only admins can post climbs here")
-    (if (and (body-has q "wallId") (and (not (body-null q "wallId")) (not (gym_walls.has d (body-num q "wallId" 0))))) (fail d 422 "That wall was removed. Pick another wall.")
+    (if (not (gyms.has d gid)) (fail d 404 (not-found x "gym" (body-str q "gym_id")))
+    (if (and (not custom) (not (is-admin d uid gid))) (fail d 403 (api-error x "climbs.staff_official_climbs"))
+    (if (not (can-post d g uid)) (fail d 403 (api-error x "climbs.admins_post_here"))
+    (if (and (body-has q "wallId") (and (not (body-null q "wallId")) (not (gym_walls.has d (body-num q "wallId" 0))))) (fail d 422 (api-error x "climbs.wall_removed"))
       (let id (climbs.next-id d) (let ang (body-num q "angle" (pg.none))
         (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id uid) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
                  (angle (if (== ang (pg.none)) ang (max ang (- 0 ang)))) (grade (body-str q "grade")) (climb_type (if custom "custom" "official"))
@@ -73,7 +75,7 @@
 (def api-edit-climb ((x cx)) http.tx ; POST /api/climbs/:id/edit
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
-    (if (not (manages d c uid)) (fail d 400 "You don't have permission to edit this climb")
+    (if (not (manages d c uid)) (fail d 400 (api-error x "climbs.edit_permission"))
       (let custom (bytes.eq (. climbs climb_type c) "custom") (let ang (body-num q "angle" (pg.none))
         (let c1 (with climbs c (grade (if (and custom (body-has q "grade")) (. climbs grade c) (body-str q "grade")))
                   (author_proposed_grade (if (and custom (body-has q "grade")) (body-str q "grade") (. climbs author_proposed_grade c)))
@@ -94,7 +96,7 @@
 (def api-climb-state ((x cx) (field bytes) on (msg bytes)) http.tx ; unset / mark_active (active), publish / save_as_draft (draft)
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
-    (if (not (manages d c uid)) (fail d 400 msg)
+    (if (not (manages d c uid)) (fail d 400 (api-error x msg))
       (let c1 (if (bytes.eq field "active") (with climbs c (active on) (unset_at (if on (. climbs unset_at c) now))) (with climbs c (draft on)))
         (let d1 (climbs-ok (climbs.save d (with climbs c1 (updated_at now))) d)
           (let d2 (if (and (bytes.eq field "active") (and (not on) (. climbs active c))) (drop-climb-items d1 (. climbs id c)) (published d1 c c1 now))
@@ -105,10 +107,12 @@
 (def api-destroy-climb ((x cx)) http.tx ; POST /api/climbs/:id/destroy: its sends, attempts, entries, ratings, proposals, comments and feed items go with it
   (let d (. cx db x) (let uid (. cx uid x) (let c (seen-climb x) (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
-    (if (not (manages d c uid)) (fail d 403 "You don't have permission to delete this climb")
+    (if (not (manages d c uid)) (fail d 403 (api-error x "climbs.delete_permission"))
+    (if (or (> (climb_comments.by-climb_id.count d cid) 2) (> (sends.by-climb_id.count d cid) 5))
+      (tx d (http.json 400 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i (api-error x "climbs.too_much_activity_to_delete")))) (json.f "code" (json.str "too_much_activity")))))))
       (let d1 (drop-climb-items (set-tags d cid (arr 0 i 0)) cid)
         (let d2 (drop-rows-sends (drop-rows-attempts (drop-rows-entries (drop-rows-ratings (drop-rows-proposals (drop-rows-comments d1 cid) cid) cid) cid) cid) cid)
-          (ok-json (climbs.del d2 cid) (json.obj (json.f "message" (json.str "OK")))))))))))))
+          (ok-json (climbs.del d2 cid) (json.empty-obj))))))))))))
 (def drop-rows-sends ((d db) cid) db (let n (sends.by-climb_id.count d cid) (let ids (arr n i (. sends id (sends.by-climb_id.nth d cid i)))
   (for i 0 n e d (drop-send-items (sends.del e (get ids i 0)) (get ids i 0) cid)))))
 (def drop-rows-attempts ((d db) cid) db (let n (climb_attempts.by-climb.count d cid) (let ids (arr n i (. climb_attempts id (climb_attempts.by-climb.nth d cid i)))
@@ -143,10 +147,10 @@
   (let q (. cx q x)
     (if (route.post q "/api/post_climb") (api-post-climb x)
     (if (route.post q "/api/climbs/:id/edit") (api-edit-climb x)
-    (if (route.post q "/api/mark_climb_unset/:id") (api-climb-state x "active" 0 "Only admins can unset climbs")
-    (if (route.post q "/api/mark_climb_active/:id") (api-climb-state x "active" 1 "Only admins can mark climbs as active")
-    (if (route.post q "/api/climbs/:id/publish") (api-climb-state x "draft" 0 "Only the setter can publish this climb")
-    (if (route.post q "/api/climbs/:id/save_as_draft") (api-climb-state x "draft" 1 "Only the setter can save this climb as a draft")
+    (if (route.post q "/api/mark_climb_unset/:id") (api-climb-state x "active" 0 "climbs.admins_unset")
+    (if (route.post q "/api/mark_climb_active/:id") (api-climb-state x "active" 1 "climbs.admins_mark_active")
+    (if (route.post q "/api/climbs/:id/publish") (api-climb-state x "draft" 0 "climbs.setter_publish")
+    (if (route.post q "/api/climbs/:id/save_as_draft") (api-climb-state x "draft" 1 "climbs.setter_save_draft")
     (if (route.post q "/api/climbs/:id/destroy") (api-destroy-climb x)
     (if (route.post q "/api/generate_image_upload_url") (api-upload-url x)
       (wall-calls x)))))))))))
