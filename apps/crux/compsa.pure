@@ -123,10 +123,8 @@
       (let t (test-of d c) (let d1 (if (> (. competitions id t) 0) (drop-comp d t) d)
         (ok-json (drop-comp d1 c) (json.empty-obj)))))))
 ;; ---- routes
-(def ca-manage ((x cx) (k bytes)) (route.post (. cx q x) (bytes.concat "/api/gyms/:gym/competitions/:competition/manage/" k)))
 (def compsa-calls ((x cx)) http.tx
-  (if (or (ca-manage x "status") (ca-manage x "finish") (ca-manage x "destroy"))
-    (let c (ca-comp x)
-      (if (<= (. competitions id c) 0) (ca-refuse x c)
-        (ca-manage x "status") (ca-status x c) (ca-manage x "finish") (ca-finish x c) (ca-destroy x c)))
-    (profile-calls x)))
+  (let q (. cx q x) (let st (route.post q "/api/gyms/:gym/competitions/:competition/manage/status") (let fin (route.post q "/api/gyms/:gym/competitions/:competition/manage/finish")
+    (if (or st fin (route.post q "/api/gyms/:gym/competitions/:competition/manage/destroy"))
+      (let c (ca-comp x) (if (<= (. competitions id c) 0) (ca-refuse x c) st (ca-status x c) fin (ca-finish x c) (ca-destroy x c)))
+      (compsu-calls x))))))
