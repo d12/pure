@@ -160,7 +160,7 @@
       (ok-json (lists-ok (climb_lists.save d (with climb_lists l (pinned_at (if on (. http.request now (. cx q x)) (pg.none))) (updated_at (. http.request now (. cx q x))))) d) (json.empty-obj)))))))))
 (def api-list-climb ((x cx) add) http.tx ; POST /api/climb_lists/:list_id/add_climb|remove_climb/:climb_id
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (climbs.get d (route.id q 5)) (let l (find-list x)
-    (if (or (not (climbs.has d (. climbs id c))) (and add (not (visible c uid)))) (fail d 404 (not-found x "climb" (route.seg q 5)))
+    (if (or (not (climbs.has d (. climbs id c))) (and add (not (visible x c uid)))) (fail d 404 (not-found x "climb" (route.seg q 5)))
     (if (== (. climb_lists id l) 0) (list-404 x)
     (if (not (or (== (. climb_lists user_id l) uid) (is-admin d uid (. climb_lists gym_id l))))
       (fail d 403 (api-error x (if add "lists.add_permission" "lists.remove_permission")))
@@ -171,7 +171,7 @@
       (let d1 (add-climb d l (. climbs id c) (. http.request now q)) (ok-json d1 (list-json d1 l))))))))))))))))
 (def api-like ((x cx)) http.tx ; POST /api/like_climb/:id {liked}
   (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x) (let on (body-bool q "liked")
-    (if (not (and (climbs.has d (. climbs id c)) (visible c uid))) (no-climb x)
+    (if (not (and (climbs.has d (. climbs id c)) (visible x c uid))) (no-climb x)
       (if (and on (bytes.eq (. climbs climb_type c) "competition")) (fail d 400 (api-error x "climbs.competition_like"))
         (let l0 (users-list d uid (likes-name)) (let d0 (if (== (. climb_lists id l0) 0) (default-lists d uid (. http.request now q)) d) (let l (users-list d0 uid (likes-name))
           (let d1 (if on (add-climb d0 l (. climbs id c) (. http.request now q)) (remove-climb d0 l (. climbs id c)))
