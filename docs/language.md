@@ -174,7 +174,23 @@ The library functions a text-processing program needs (`build/pure map lib/text.
 
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix (`hint: add 2 ) at the end of the line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
-## 8. Commands (from the repository root; `make` builds `build/pure`)
+## 8. A JSON server with storage
+
+Copy `framework/examples/api.pure` (a notes API: tables, routing on method and path segments, JSON in and out, ETag/If-Match, JSON error bodies, an admin token, tests on literal requests). Its header has the run line:
+
+```
+pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --port PORT
+```
+
+- **Entry.** `(def main ((d db) (x http.in) (c cfg)) http.dbout ...)`: `http.parse x` gives `http.request` (method, path, query, headers, body); `(http.header r "if-match")` reads a header (case-insensitive, trimmed); `http.render` writes the response.
+- **One request is one transaction.** The host commits and fsyncs before the reply, so a 2xx survives SIGKILL. Requests run one at a time per worker (`--workers 1`, the default), so concurrent requests already behave as if serial. Tables: section 5.
+- **Settings from the environment.** A last parameter `(c cfg)` is a record of `bytes`/`int` fields; `--config-env` fills each field from the environment variable of its name upper-cased with `-` as `_` (`admin-token` from `ADMIN_TOKEN`, exact bytes), and `--config FILE` from `name = value` lines (`docs/jobs.md`).
+- **Framer errors.** `http.framer` answers a malformed request or an oversized head itself, as text; wrap it as `frame` does to answer in JSON.
+- **Clock.** `(. http.request now r)` is wall-clock ms. There is no `env` per request; a header the spec defines (a test clock) is read with `http.header`.
+- **Files.** The database lives in `--db DIR`; compiled code is cached in `.pure-cache` in the working directory (`PURE_CACHE=DIR` moves it). The server listens on every interface at `--port`.
+- **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
+
+## 9. Commands (from the repository root; `make` builds `build/pure`)
 
 ```
 build/pure map FILE [NAME...]                              # plan (section 1)
@@ -195,7 +211,7 @@ make app-feed | make app-draw                              # an app's whole suit
   - A CLI program is `(def P.main ((x P.in)) P.out)` (`docs/programs.md`).
   - A browser front end is a step function compiled by `pure wasm --step` (`docs/frontend-wasm.md`).
 
-## 9. Where to read more
+## 10. Where to read more
 
 | Subject | File |
 |---|---|
