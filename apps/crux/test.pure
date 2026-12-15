@@ -217,8 +217,8 @@
 ; ---- staff and gym details
 (test crux-staff-list (has (get-as (t-staff) "/api/gyms/granite-hall/admins" "" 8) "[{\"id\":8,\"canManageGym\":true,\"createdAt\":1700000000,\"name\":\"Bo\""))
 (test crux-staff-list-refused (== (http.status (get-as (t-staff) "/api/gyms/granite-hall/admins" "" 7)) 403))
-(test crux-staff-add (let d (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7,\"role\":\"setter\"}" 8))
-  (has (get-as d "/api/gyms/granite-hall/admins" "" 8) "\"name\":\"Ada\",\"profile_image_url\":null,\"role\":\"setter\"")))
+(test crux-staff-add (let d (. http.tx db (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7,\"role\":\"staff\"}" 8))
+  (has (get-as d "/api/gyms/granite-hall/admins" "" 8) "\"name\":\"Ada\",\"profile_image_url\":null,\"role\":\"staff\"")))
 (test crux-staff-bad-role (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/add_admin" "{\"user_id\":7,\"role\":\"boss\"}" 8))) 422))
 (test crux-staff-first-stays (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/remove_admin" "{\"user_id\":8}" 8))) 403))
 (test crux-staff-no-self-demote (== (http.status (. http.tx res (post-as (t-staff) "/api/gyms/granite-hall/update_admin_role" "{\"user_id\":8,\"role\":\"staff\"}" 8))) 403))

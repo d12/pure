@@ -169,11 +169,11 @@
               (ok-json (count-comments d2 (. climb_comments climb_id c)) (json.obj (json.f "message" (json.str "OK")))))))))))))))
 (def api-pin-comment ((x cx)) http.tx ; POST /api/climb_comments/:id/pin {pinned}: the climb's setter or the gym's admins
   (let d (. cx db x) (let q (. cx q x) (let id (route.id q 3) (let uid (. cx uid x)
-    (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
+    (if (post-gone d "ClimbComment" id uid (now-of x)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
       (let c (climb_comments.get d id) (let cl (climbs.get d (. climb_comments climb_id c))
-        (if (not (or (== (. climbs poster_id cl) uid) (is-admin d uid (. climbs gym_id cl)))) (fail d 403 (api-error x "permission_denied"))
-          (let on (not (bytes.eq (body-str q "pinned") "false")) (let now (. http.request now q)
-            (let row (with climb_comments c (processed (processed-on-save (. climb_comments cloudflare_attachment_type c) (. climb_comments processed c))) (pinned_at (if on (if (== (. climb_comments pinned_at c) (pg.none)) now (. climb_comments pinned_at c)) (pg.none))))
+        (if (or (<= uid 0) (== uid (guest-id)) (not (manages d cl uid))) (fail d 403 (api-error x "permission_denied")) ; pinnable_by?
+          (let on (if (body-has q "pinned") (cast-bool q "pinned") 1) (let now (. http.request now q)
+            (let row (with climb_comments c (updated_at (if (== on (!= (. climb_comments pinned_at c) (pg.none))) (. climb_comments updated_at c) now)) (processed (processed-on-save (. climb_comments cloudflare_attachment_type c) (. climb_comments processed c))) (pinned_at (if on (if (== (. climb_comments pinned_at c) (pg.none)) now (. climb_comments pinned_at c)) (pg.none))))
               (ok-json (comments-ok (climb_comments.save d row) d)
                 (json.obj (json.f+ (json.f "id" (json.int id)) (json.f "pinned_at" (if on (json.str (iso (. climb_comments pinned_at row))) (json.null))))))))))))))))))
 
