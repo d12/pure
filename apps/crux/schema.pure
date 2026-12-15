@@ -296,7 +296,8 @@
 (table gym_wall_changes "gym_wall_changes" (id int) (gym_id int) (gym_wall_id int) (user_id int) (action bytes) (details bytes) (undone_at int) (created_at int)
   (key id)
   (index by-gym_id-created_at gym_id created_at)
-  (index by-gym_wall_id gym_wall_id))
+  (index by-gym_wall_id gym_wall_id)
+  (index by-gym gym_id))
 (def gym_wall_changes.blank () gym_wall_changes (new gym_wall_changes 0 0 0 0 "" "" (pg.none) 0))
 (def load.gym_wall_changes ((d db) (l bytes)) pg.row
   (case gym_wall_changes.saved (gym_wall_changes.save d (new gym_wall_changes (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.id l 3) (pg.text l 4) (pg.text l 5) (pg.time l 6) (pg.time l 7))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "gym_wall_changes: a unique index is taken"))))
