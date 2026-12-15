@@ -103,7 +103,7 @@ static i64 mk_input(const char *b, size_t n) { return mk_input_k(&hst_in, b, n);
  * so the entry stays a pure function and a test passes a literal record.  Startup refuses a field no file
  * sets and a setting no field names (a typo is an error, not a silent default).  Settings are values that can
  * reach a response or the database, so secrets stay out of them: keys are --key (mac) and --sign. */
-static const char *cf_files[16]; static int cf_n; static i64 hst_cfg; static Def *hst_cfr;
+static const char *cf_files[16]; static int cf_n, cf_env; static i64 hst_cfg; static Def *hst_cfr;
 typedef struct { char *k, *v, *file; int used; } CfKV; static CfKV cf_kv[512]; static int cf_nkv;
 static char *cf_trim(char *s) { while (*s == ' ' || *s == '\t') s++; char *e = s + strlen(s); while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0; return s; }
 static void cf_load(void) {
@@ -114,15 +114,18 @@ static void cf_load(void) {
             cf_kv[j].v = strdup(v); cf_kv[j].file = (char *)cf_files[f]; }
         fclose(fp); }
 }
-static int is_cfg(int ty) { return tkind[ty] == 3 && defs[telem[ty]] && !defs[telem[ty]]->nv && cf_n; } /* a record parameter after the input, with --config */
+static int is_cfg(int ty) { return tkind[ty] == 3 && defs[telem[ty]] && !defs[telem[ty]]->nv && (cf_n || cf_env); } /* a record parameter after the input, with --config or --config-env */
 static void cf_bind(int ty, const char *who) {
     Def *r = defs[telem[ty]];
     if (hst_cfr) { if (hst_cfr != r) die("serve: %s takes config %s, but another entry takes %s: use one config record", who, sym_name[r->sym], sym_name[hst_cfr->sym]); return; }
     hst_cfr = r; cf_load(); i64 *b = xcalloc(1 + r->nf, 8); b[0] = r->nf;
     for (int i = 0; i < r->nf; i++) { const char *n = sym_name[r->fname[i]]; int j = 0; while (j < cf_nkv && strcmp(cf_kv[j].k, n)) j++;
-        if (j == cf_nkv) die("config: no file sets %s, a field of %s", n, sym_name[r->sym]); cf_kv[j].used = 1; const char *v = cf_kv[j].v;
+        const char *v; char en[256]; /* --config-env: a field no file sets comes from the environment, admin-token from ADMIN_TOKEN (exact bytes, not trimmed) */
+        if (j == cf_nkv) { size_t k = 0; for (; n[k] && k < sizeof en - 1; k++) en[k] = n[k] == '-' || n[k] == '.' ? '_' : toupper((u8)n[k]); en[k] = 0;
+            if (!cf_env || !(v = getenv(en))) die("config: no file sets %s, a field of %s%s%s", n, sym_name[r->sym], cf_env ? ", and the environment has no " : "", cf_env ? en : ""); }
+        else { cf_kv[j].used = 1; v = cf_kv[j].v; }
         if (r->fty[i] == T_BYTES) { size_t m = strlen(v); i64 *p = xcalloc(1, 16 + m); p[0] = m; memcpy(p + 1, v, m); b[1 + i] = (i64)p; }
-        else if (r->fty[i] == T_INT) { char *e; errno = 0; long long x = strtoll(v, &e, 10); if (!*v || *e || errno) die("config: %s = %s (%s): %s is an int field of %s", n, v, cf_kv[j].file, n, sym_name[r->sym]); b[1 + i] = x; }
+        else if (r->fty[i] == T_INT) { char *e; errno = 0; long long x = strtoll(v, &e, 10); if (!*v || *e || errno) die("config: %s = %s (%s): %s is an int field of %s", n, v, j < cf_nkv ? cf_kv[j].file : "environment", n, sym_name[r->sym]); b[1 + i] = x; }
         else die("config: field %s of %s must be bytes or int", n, sym_name[r->sym]); }
     for (int j = 0; j < cf_nkv; j++) if (!cf_kv[j].used) die("config: %s sets %s, but %s has no such field", cf_kv[j].file, cf_kv[j].k, sym_name[r->sym]);
     hst_cfg = (i64)b;
@@ -685,7 +688,7 @@ static const char *hst_push_name; /* --push FN */
 static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname); lv_setup(hst_push_name, workers); lg_setup(); lm_setup();
     if (tick) { if (!dbdir) die("serve: --tick needs --db DIR: its work is kept in the database"); tk_setup(tick); }
-    if (cf_n && !hst_cfr) die("serve: --config given, but no entry takes a config record");
+    if ((cf_n || cf_env) && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if ((hst_dbon || tick) && workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
     if (dbdir && !hst_pidfile) { snprintf(hst_pidbuf, sizeof hst_pidbuf, "%s/serve.pid", dbdir); hst_pidfile = hst_pidbuf; }
     if (hst_takeover) { if (!hst_pidfile) die("serve: --takeover needs --db DIR or --pid-file FILE to find the running server"); hst_takeover_fork(); }
