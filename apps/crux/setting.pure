@@ -38,7 +38,9 @@
     (let d1 (for i 0 n e d (climb_tags_climbs.del e cid (get old i 0)))
       (for i 0 (len tags) e d1 (if (climb_tags.has e (get tags i 0)) (case climb_tags_climbs.saved (climb_tags_climbs.save e (new climb_tags_climbs cid (get tags i 0))) (ok (z) z) (taken (k) e)) e))))))
 (def published ((d db) (before climbs) (c climbs) now) db ; run_publication_side_effects: the poster's points, and a custom climb's feed item
-  (if (or (. climbs draft c) (or (and (> (. climbs id before) 0) (not (. climbs draft before))) (or (bytes.eq (. climbs climb_type c) "competition") (> (. climbs team_id c) 0)))) d
+  (if (or (. climbs draft c) (and (> (. climbs id before) 0) (not (. climbs draft before))) (bytes.eq (. climbs climb_type c) "competition")) d
+    (> (. climbs team_id c) 0) (notifs-ok (notifications.save d (with notifications (notifications.blank) (id (notifications.next-id d)) (type "Notification::TeamClimbPosted") (user_id (. climbs poster_id c))
+      (post_type "Climb") (post_id (. climbs id c)) (read_at now) (dismissed_at now) (created_at now) (updated_at now))) d) ; Teams::Climbs.notify_later's marker (the job that announces it is not sent)
     (let d1 (add-points d (. climbs poster_id c) (. climbs gym_id c) "post_climb" now)
       (if (not (bytes.eq (. climbs climb_type c) "custom")) d1
         (items-ok (activity_feed_items.save d1 (new-item d1 (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d1)))))
@@ -153,12 +155,14 @@
     (and custom (and (== tid 0) (and (spray-only d g uid) (not (spray-wall d gid (body-num q "wallId" 0)))))) (fail d 403 (api-error x "climbs.spray_walls_only"))
     (let wid (body-num q "wallId" 0) (let w (gym_walls.get d wid) (let ang0 (body-num q "angle" (pg.none)) (let ang (if (== ang0 (pg.none)) ang0 (max ang0 (- 0 ang0)))
       (let was (if (and (gym_walls.has d wid) (pg.yes (. gym_walls angle_adjustable w))) (pg-ints (. gym_walls angles w)) (arr 0 i 0))
-    (if (and (> (len (body-str q "wallId")) 0) (not (and (gym_walls.has d wid) (== (. gym_walls gym_id w) gid)))) (fail d 422 (api-error x "climbs.wall_removed"))
+    (let aid (pa-allowance d uid gid now)
+    (if (and (> (len (body-str q "wallId")) 0) (not (and (gym_walls.has d wid) (and (== (. gym_walls gym_id w) gid) (== (. gym_walls deleted_at w) (pg.none)))))) (fail d 422 (api-error x "climbs.wall_removed"))
+    (== aid 0) (fail d 400 (api-error x "climbs.free_tier_allowance"))
     (and (== ang (pg.none)) (and (> (len was) 0) (not (post-import d uid g q)))) (fail d 422 (api-error x "climbs.adjustable_wall_needs_angle"))
     (and (!= ang (pg.none)) (and (> (len was) 0) (and (not (in-ints was ang)) (not (post-import d uid g q)))))
       (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let id (climbs.next-id d)
-        (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id uid) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
+        (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id (post-setter d uid q)) (import_id (body-str q "import_id")) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
                  (angle ang) (team_id tid) (grade (body-str q "grade")) (climb_type (if custom "custom" "official"))
                  (cloudflare_image_id (if (body-null q "image_id") (make option<bytes> none) (make option<bytes> some (body-str q "image_id")))) (original_image_cloudflare_id (body-str q "unedited_image_id")) (number 0)
                  (name (body-str q "name")) (description (make option<bytes> some (body-str q "description"))) (foot_rules (body-str q "foot_rules"))
@@ -167,9 +171,23 @@
                  (original_image_width (body-num q "original_image_width" (pg.none))) (original_image_height (body-num q "original_image_height" (pg.none)))
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
-                 (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
+                 (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at (post-created d uid q now)))
           (let ag (angle-grades-param x c (pg.none)) (if (> (len (. agp err ag)) 0) (agp-422 d ag)
-          (save-climb d (zero climbs) (drawn-img c now) (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json") ag 0)))))))))))))))))))))))
+          (post-climb-go x (drawn-img c now) ag (if (and (!= ang (pg.none)) (and (> (len was) 0) (not (in-ints was ang)))) ang (pg.none)) aid))))))))))))))))))))))))
+(def post-setter ((d db) uid (q http.request)) ; an admin's import may name its setter
+  (let s (body-num q "setter_id" 0) (if (and (body-has q "import_id") (and (site-admin d uid) (and (> s 0) (users.has d s)))) s uid)))
+(def post-created ((d db) uid (q http.request) now) ; created_at from the params: a site admin's, or an import's that is not in the future
+  (let t (time.parse-utc (body-str q "created_at") (pg.none))
+    (if (and (!= t (pg.none)) (or (site-admin d uid) (and (> (len (body-str q "import_id")) 0) (<= t now)))) t now)))
+(def wall-add-angle ((d db) wid ang now) db ; an import's angle joins the wall's angles: wall.angles | [angle], normalized
+  (let w (gym_walls.get d wid)
+    (walls-ok (gym_walls.save d (with gym_walls (settle-angles d (with gym_walls w (angles (pg-array (sort.unique-ints (list.concat<int> (pg-ints (. gym_walls angles w)) (arr 1 i ang)))))) "" 1) (updated_at now))) d)))
+(def post-climb-go ((x cx) (c climbs) (ag agp) addang aid) http.tx ; save the new climb, then the import's wall angle and the free tier allowance, in one transaction
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let now (. http.request now q) (let errs (climb-errors d c)
+    (if (> (len errs) 0) (climb-invalid d errs)
+      (let d1 (save-climb-db d (zero climbs) c (body-ints q "tags") 1 now (body-str q "predicted_holds_json") ag 0)
+        (let d2 (if (== addang (pg.none)) d1 (wall-add-angle d1 (. climbs gym_wall_id c) addang now))
+          (let d3 (pa-spend d2 aid uid (. climbs gym_id c) now) (ok-json d3 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x)))))))))))))
 (def drawn-img ((c climbs) now) climbs ; Climb#use_drawing_when_no_image_uploaded: no image id but drawable -> ""
   (if (and (not (option.is-some<bytes> (. climbs cloudflare_image_id c))) (> (len (render-spec c now)) 0)) (with climbs c (cloudflare_image_id (make option<bytes> some ""))) c))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
