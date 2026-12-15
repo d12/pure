@@ -91,6 +91,83 @@
     (supporters_page_eligible (and (. users patreon u) (> (. users patreon_tier u) 0))) (supporters_page_name (. users supporters_page_name u))
     (theme theme))))
 
+; ---- render specs (ClimbRenderSpec, stored as jsonb prints it) and the gym's look on top (Climb#drawn_render_spec)
+(def rs-num ((t bytes)) bytes (if (is-int-text t) (bytes.format-int (bytes.parse-int t)) (f->bytes (bytes->f t 0.0)))) ; a JSON number as Ruby parses and prints it
+(def is-int-text ((t bytes)) (not (or (bytes.contains t ".") (bytes.contains t "e") (bytes.contains t "E"))))
+(def rs-points ((s bytes) at) bytes ; flatten_points as jsonb prints it, or "!" when unrenderable
+  (if (!= (json.kind s at) 5) "!" (let ps (json.elements s at)
+    (if (for i 0 (len ps) bad 0 (or bad (let p (get ps i 0) (not (and (== (json.kind s p) 5) (== (json.length s p) 2) (== (json.kind s (json.at s p 0)) 3) (== (json.kind s (json.at s p 1)) 3)))))) "!"
+      (bytes.cat3 "[" (bytes.join (arr (* 2 (len ps)) k (let p (get ps (/ k 2) 0) (bytes.concat (if (> k 0) ", " "") (rs-num (json.num-at s (json.at s p (% k 2)))))))) "]")))))
+(def hex-color ((t bytes)) (and (>= (len t) 4) (<= (len t) 9) (== (bget t 0 0) 35) (for i 1 (len t) ok 1 (and ok (rx.hex (bget t i 0))))))
+(def rs-mark ((s bytes) e) bytes ; one modification as jsonb prints it, "!" when unrenderable; H or D first tells holds from draws
+  (if (!= (json.kind s e) 6) "!" (let ty (json.str-at s (json.field s e "type"))
+    (if (bytes.eq ty "holds_highlight")
+      (let ht (json.str-at s (json.field s e "holdType")) (let m (rs-points s (json.field s e "mask")) (let mk (json.field s e "circuitMarkers")
+        (let ms (if (and (>= mk 0) (== (json.kind s mk) 5)) (json.elements s mk) (arr 0 i 0))
+        (if (or (== (len ht) 0) (not (in-csv "hand,hand_l,hand_r,foot,foot_l,foot_r,start,finish,zone" ht))) "!"
+          (bytes.eq m "!") "!"
+          (for i 0 (len ms) bad 0 (or bad (not (and (== (json.kind s (get ms i 0)) 3) (is-int-text (json.num-at s (get ms i 0))))))) "!"
+            (bytes.cat4 "H{" (if (> (len ms) 0) (bytes.cat3 "\"c\": [" (bytes.join (arr (len ms) i (bytes.concat (if (> i 0) ", " "") (rs-num (json.num-at s (get ms i 0)))))) "], ") "")
+              (bytes.cat3 "\"m\": " m ", \"t\": ") (bytes.concat (json.quote ht) "}")))))))
+    (bytes.eq ty "draw")
+      (let col (json.field s e "color") (let pts (rs-points s (json.field s e "points"))
+        (if (or (< col 0) (!= (json.kind s col) 4) (not (hex-color (json.str-at s col))) (bytes.eq pts "!")) "!"
+          (bytes.cat4 "D{\"p\": " pts ", \"color\": " (bytes.concat (json.quote (json.str-at s col)) "}")))))
+      "!"))))
+(def rs-frame ((c climbs) w h) bytes ; crop, "!" when unrenderable
+  (let x1 (. climbs original_image_crop_x1 c) (let y1 (. climbs original_image_crop_y1 c) (let x2 (. climbs original_image_crop_x2 c) (let y2 (. climbs original_image_crop_y2 c)
+    (if (or (== x1 (pg.none)) (== y1 (pg.none)) (== x2 (pg.none)) (== y2 (pg.none))) (bytes.cat4 "[0, 0, " (bytes.format-int w) ", " (bytes.concat (bytes.format-int h) "]"))
+      (not (and (> x2 x1) (> y2 y1))) "!"
+      (bytes.join (arr 9 i (if (== i 0) "[" (== i 8) "]" (== (% i 2) 0) ", " (bytes.format-int (if (== i 1) x1 (== i 3) y1 (== i 5) x2 y2)))))))))))
+(def render-spec ((c climbs) now) bytes ; ClimbRenderSpec.build, "" for nil
+  (let orig (. climbs original_image_cloudflare_id c) (let w (. climbs original_image_width c) (let h (. climbs original_image_height c) (let mods (. climbs modifications_json c)
+    (if (or (== (len orig) 0) (bytes.contains (. climbs cloudflare_image_id c) "imagedelivery") (bytes.contains orig "imagedelivery") (not (and (> w 0) (> h 0)))) ""
+      (let at (json.skip-ws mods 0)
+      (if (and (> (len (bytes.trim mods)) 0) (or (not (json.valid mods)) (!= (json.kind mods at) 5))) ""
+        (let ms (if (== (len (bytes.trim mods)) 0) (arr 0 i "") (let es (json.elements mods at) (arr (len es) i (rs-mark mods (get es i 0)))))
+        (if (for i 0 (len ms) bad 0 (or bad (bytes.eq (get ms i "") "!"))) ""
+          (let fr (if (== (len ms) 0) (photo-frame c w h now) (rs-frame c w h))
+            (if (or (bytes.eq fr "!") (> (len (rs-join ms 72)) 60000)) ""
+              (bytes.join (arr 12 i (if (== i 0) "{\"v\": 1, \"crop\": " (== i 1) fr (== i 2) ", \"draws\": [" (== i 3) (rs-join ms 68) (== i 4) "], \"holds\": [" (== i 5) (rs-join ms 72)
+                (== i 6) "], \"style\": {\"draw_labels\": true, \"labels_mode\": 0, \"line_thickness\": 1.0, \"background_darkness\": 0.2, \"gap_between_outline_and_hold\": 1.0}, \"width\": "
+                (== i 7) (bytes.format-int w) (== i 8) ", \"height\": " (== i 9) (bytes.format-int h) (== i 10) "}" "")))))))))))))))
+(def rs-join ((ms (arr bytes)) tag) bytes ; the holds (H) or draws (D), in order
+  (let k (search.compact (arr (len ms) i i) (arr (len ms) i (== (bget (get ms i "") 0 0) tag)))
+    (bytes.join (arr (len k) i (let m (get ms (get k i 0) "") (bytes.concat (if (> i 0) ", " "") (bytes.slice m 1 (len m))))))))
+(def photo-frame ((c climbs) w h now) bytes ; what a climb with nothing drawn shows (MARKUP_RACE_FIXED_AT is 2026-11-09)
+  (let st (. climbs cloudflare_image_id c)
+    (if (== (len st) 0) (rs-frame c w h)
+      (bytes.eq st (. climbs original_image_cloudflare_id c)) (bytes.cat4 "[0, 0, " (bytes.format-int w) ", " (bytes.concat (bytes.format-int h) "]"))
+      (>= (if (or (== (. climbs created_at c) 0) (== (. climbs created_at c) (pg.none))) now (. climbs created_at c)) (time.parse-utc "2026-11-09T00:00:00Z" 0)) (rs-frame c w h)
+      "!")))
+(def drawn-spec ((d db) (c climbs)) json ; Climb#drawn_render_spec: the stored spec with the gym's style and look (GymClimbAppearance)
+  (let rs (. climbs render_spec c) (if (or (== (len rs) 0) (not (json.valid rs))) (json.null)
+    (let ap (. gyms climb_appearance (gyms.get d (. climbs gym_id c))) (let ok (and (json.valid ap) (== (json.kind ap (json.skip-ws ap 0)) 6))
+    (let st (if ok (json.field ap (json.skip-ws ap 0) "style") -1) (let hs (if ok (json.field ap (json.skip-ws ap 0) "holds") -1)
+    (let sv (fn-free-style ap st)
+      (json.obj (json.f+ (json.f+ (json.f+ (json.f "v" (json.raw-ok (rs-field rs "v"))) (json.f "width" (json.raw-ok (rs-field rs "width"))))
+          (json.f+ (json.f "height" (json.raw-ok (rs-field rs "height"))) (json.f "crop" (json.raw-ok (rs-field rs "crop")))))
+        (json.f+ (json.f+ (json.f "style" (json.raw-ok sv)) (json.f "holds" (json.raw-ok (rs-field rs "holds"))))
+          (json.f+ (json.f "draws" (json.raw-ok (rs-field rs "draws"))) (json.f "look" (json.raw-ok (bytes.cat3 "{\"holds\":" (look-holds ap hs) "}")))))))))))))))
+(def rs-field ((s bytes) (k bytes)) bytes (let at (json.field s (json.skip-ws s 0) k) (if (< at 0) "null" (bytes.slice s (json.skip-ws s at) (json.end s at)))))
+(def fn-free-style ((ap bytes) st) bytes ; DEFAULT_STYLE with the gym's own values for its keys, then labels_mode 0 and draw_labels true
+  (let ks (arr 5 i (if (== i 0) "line_thickness" (== i 1) "background_darkness" (== i 2) "gap_between_outline_and_hold" (== i 3) "outline_style" "label_style"))
+    (let dv (arr 5 i (if (== i 0) "1.0" (== i 1) "0.2" (== i 2) "1.0" "\"default\""))
+      (bytes.cat3 "{" (bytes.join (arr 5 i (let k (get ks i "") (let at (if (and (>= st 0) (== (json.kind ap st) 6)) (json.field ap st k) -1)
+          (bytes.cat4 (json.quote k) ":" (if (< at 0) (get dv i "") (bytes.slice ap (json.skip-ws ap at) (json.end ap at))) ",")))))
+        "\"labels_mode\":0,\"draw_labels\":true}"))))
+(def hold-look ((ap bytes) h) bytes ; a hold type's color, double_line and label members, "" when it has none
+  (if (!= (json.kind ap h) 6) ""
+    (let fs (arr 3 j (let n (if (== j 0) "color" (== j 1) "double_line" "label") (let at (json.field ap h n)
+                (if (< at 0) "" (bytes.cat3 (json.quote n) ":" (bytes.slice ap (json.skip-ws ap at) (json.end ap at)))))))
+      (let z (search.compact (arr 3 j j) (arr 3 j (> (len (get fs j "")) 0)))
+        (bytes.join (arr (len z) j (bytes.concat (if (> j 0) "," "") (get fs (get z j 0) ""))))))))
+(def look-holds ((ap bytes) hs) bytes ; each hold type's look; types with none left out
+  (if (or (< hs 0) (!= (json.kind ap hs) 6)) "{}"
+    (let es (json.entries ap hs) (let n (/ (len es) 2)
+      (let parts (arr n i (let f (hold-look ap (get es (+ (* 2 i) 1) 0)) (if (== (len f) 0) "" (bytes.cat4 (json.quote (json.str-at ap (get es (* 2 i) 0))) ":{" f "}"))))
+        (let z (search.compact (arr n i i) (arr n i (> (len (get parts i "")) 0)))
+          (bytes.cat3 "{" (bytes.join (arr (len z) i (bytes.concat (if (> i 0) "," "") (get parts (get z i 0) "")))) "}")))))))
 (def official-gym ((d db) gid) (and (gyms.has d gid) (let g (gyms.get d gid) (and (bytes.eq (. gyms gym_type g) "partnered") (. gyms official_climbs_enabled g)))))
 (def climbs-official ((d db) uid now) ; User#climbs_at_official_climbs_gym?: follows, administers or climbed in the last 90 days at a partnered gym with official climbs
   (and (> uid 0) (!= uid (guest-id))
@@ -433,7 +510,7 @@
     (name (. climbs name c)) (newer_wall_photo 0) (no_matching (. climbs no_matching c)) (number (. climbs number c))
     (number_of_comments (nz (. climbs climb_comments_count c))) (number_of_likes (nz (. climbs likes_count c))) (number_of_sends (nz (. climbs sends_count c)))
     (original_image_cloudflare_id photo) (preview_image_url (if (== (len img) 0) "" (bytes.cat3 im img "/gallerytile")))
-    (private_comments_count (nz (. climbs private_comments_count c))) (render_spec (json.raw-ok (or-default (. climbs render_spec c) "null")))
+    (private_comments_count (nz (. climbs private_comments_count c))) (render_spec (drawn-spec d c))
     (set_angle (if (angled-c d c) (. climbs angle c) (json.none))) (team (if (> (. climbs team_id c) 0) (team-json d (. climbs team_id c) uid 0) (json.null)))
     (grades_by_angle (if (angled-c d c) (let as (climb-angles d c) (json.list (arr (len as) i (angle-grade-json d c (get as i 0))))) (json.null)))
     (user_stats_by_angle (if (angled-c d c) (let as (climb-angles d c) (json.list (arr (len as) i (angle-stats-json d c uid (get as i 0))))) (json.null)))
