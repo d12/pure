@@ -257,7 +257,8 @@ def run(trace, a, cols, files, keys, worker=None):
     if rloc and ploc != rloc and not (ploc and rloc.endswith(ploc)):
         diffs.append(f"location: Rails {rloc}, Pure {ploc}")
     try:
-        jdiff(json.loads(rs["body"]), json.loads(body), "$", set(a.ignore_json), diffs)
+        ign = {j.split("@", 1)[1] if "@$" in j else j for j in a.ignore_json if "@$" not in j or re.search(j.split("@", 1)[0], res["route"])}
+        jdiff(json.loads(rs["body"]), json.loads(body), "$", ign, diffs)
     except ValueError:
         if rs["body"].strip() != body.strip():
             diffs.append(f"body: Rails {rs['body'][:80]!r}, Pure {body[:80]!r}")
@@ -277,7 +278,7 @@ def main():
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--sql", required=True, help="the export tools/railsschema.py wrote (OUT.sh): table columns")
     ap.add_argument("--app", required=True, help="the port's adapter defining replay.run, with a ; load: line")
-    ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at")
+    ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at; ROUTE_REGEX@PATH only on matching routes")
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
