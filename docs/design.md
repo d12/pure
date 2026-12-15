@@ -455,6 +455,8 @@ From the Python prototype (`research/python-prototype/`, report 2):
 
 ## Benchmarks (`bench/`)
 
+Regressions are guarded in CI by `tools/perf.py` (`docs/perf.md`): instructions retired under valgrind for these kernels, the byte workloads, whole feed-app requests, compile, the edit loop and two proofs, against `bench/perf-baseline.json` within 3%. Counts do not vary with machine load, so the check needs no repeats and does not flake.
+
 Headline numbers against Ruby and Rails 8 (boot, kernels, req/s and p99, memory, the dev loop), all on one machine: `docs/vs-ruby.md`.
 
 Measured 2026-12-13 on the sandbox Xeon (Intel Xeon @ 2.30 GHz, 4 vCPUs, KVM, x86-64 Linux), gcc 13.3, Ruby 3.3.6 built from source with `--enable-yjit`, Python 3.13.18, Node 22.23. ARM64 has not been timed: qemu numbers would mean nothing, and no Graviton or M2 was available.

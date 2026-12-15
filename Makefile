@@ -30,7 +30,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all build-id warm draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all build-id warm perf draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE) build/pure-rt build/pure-rt-lite $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
 # the id tools/warm.py matches a CI build by (docs/ci-cache.md)
@@ -40,6 +40,10 @@ build-id:
 warm:
 	python3 tools/warm.py restore
 	$(MAKE) all
+
+# Performance regression guard: instruction counts against bench/perf-baseline.json (tools/perf.py, docs/perf.md; valgrind)
+perf: all
+	python3 tools/perf.py
 
 # What browser checks read, for tools/verify.py's selection (LD_PRELOAD, Linux only; docs/agent-loop.md)
 build/deptrace.so: tools/deptrace.c
