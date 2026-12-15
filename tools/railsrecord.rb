@@ -1,6 +1,7 @@
 # Records a Rails app's request specs as traces for tools/replay.py (docs/porting-equivalence.md).
 #
 #   RECORD_DIR=traces RECORD_SQL=path/to/schema.sh bundle exec rspec -r /path/to/pure/tools/railsrecord.rb spec/requests/...
+#   RECORD_DIR=traces RECORD_SQL=... bundle exec parallel_rspec -n 4 -o '-r /path/to/pure/tools/railsrecord.rb' spec/requests  (traces/p1, p2, ...)
 #
 # Every request a spec makes through ActionDispatch::Integration (get/post/... in request specs) becomes one JSON file:
 # the rows of the tables RECORD_SQL exports (the \copy lines tools/railsschema.py writes, so the columns are in the
@@ -14,7 +15,8 @@ require "fileutils"
 require "active_support/testing/time_helpers"
 
 module PureRecord
-  DIR = ENV.fetch("RECORD_DIR", "traces")
+  # under parallel_tests each process writes its own subdirectory (TEST_ENV_NUMBER is "" for the first, then 2, 3, ...)
+  DIR = ENV.key?("TEST_ENV_NUMBER") ? File.join(ENV.fetch("RECORD_DIR", "traces"), "p#{ENV["TEST_ENV_NUMBER"].then { |n| n.empty? ? "1" : n }}") : ENV.fetch("RECORD_DIR", "traces")
   COPIES = File.read(ENV.fetch("RECORD_SQL")).scan(/^\\copy \((SELECT .*? FROM "([^"]+)" ORDER BY [^)]*)\) TO/).map { |sql, t| [t, sql] }
   HEADERS = %w[CONTENT_TYPE HTTP_ORIGIN HTTP_SEC_FETCH_SITE HTTP_ACCEPT HTTP_ACCEPT_LANGUAGE HTTP_X_CRUX_CLIENT HTTP_IDEMPOTENCY_KEY HTTP_COOKIE]
   KEEP = %w[content-type location cache-control set-cookie]
@@ -41,7 +43,7 @@ module PureRecord
         seq = conn.select_value("SELECT pg_get_serial_sequence(#{conn.quote(t)}, 'id')")
         next unless seq
         max = conn.select_value("SELECT max(id) FROM #{conn.quote_table_name(t)}").to_i
-        conn.execute(max.zero? ? "SELECT setval(#{conn.quote(seq)}, 1, false)" : "SELECT setval(#{conn.quote(seq)}, #{max})")
+        conn.execute(max < 1 ? "SELECT setval(#{conn.quote(seq)}, 1, false)" : "SELECT setval(#{conn.quote(seq)}, #{max})")
       end
     end
 
@@ -67,6 +69,8 @@ module PureRecord
       self.n += 1
       File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate(
         spec: spec, now_ms: now_ms, viewer: viewer,
+        route: "#{req.request_method} #{(req.route_uri_pattern rescue nil).to_s.sub("(.:format)", "")}",
+        action: req.path_parameters.values_at(:controller, :action).compact.join("#"),
         request: { method: req.request_method, path: req.path, query: req.query_string,
                    headers: HEADERS.filter_map { |h| v = req.env[h]; [h.sub(/^HTTP_/, "").downcase.tr("_", "-"), v] if v }.to_h,
                    body: body.to_s.dup.force_encoding("UTF-8") },
