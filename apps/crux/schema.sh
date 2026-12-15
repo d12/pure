@@ -50,6 +50,8 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "blocker_id", "blocked_id", "created_at", "updated_at" FROM "user_blocks" ORDER BY "id") TO 'user_blocks.copy'
 \copy (SELECT "id", "email", "name", "created_at", "updated_at", "provider", "uid", "expires_at", "expires", "token_ciphertext", "refresh_token_ciphertext", "admin", "google_profile_image_url", "have_declined_onboarding", "mentionable", "profile_hidden", "posts_hidden_from_social_feed", "custom_profile_picture_cloudflare_id", "remember_created_at", "remember_token", "unsubscribed_from_email", "hidden_from_community_leaderboards", "notification_settings_new_sets", "notification_settings_climb_comment_mentions", "notification_settings_new_beta_on_followed_climb", "followed_their_first_gym", "private_gym_allowlist", "cm_climbed", "patreon", "notification_settings_new_replies_on_comments", "notification_settings_comments_on_custom_climbs", "notification_settings_sends_on_custom_climbs", "notification_settings_gym_announcements", "dark_mode", "patreon_tier", "display_patreon_badge", "free_tier_gym_1_week_trial_start_date", "denied_notifications_permissions_popup", "last_pestered_about_patreon_at", "swipe_animations_enabled", "send_animations_enabled", "notified_about_sticker_giveaway_at", "import_id", "compact_mode", "notification_settings_fistbumps_on_sends", "notification_settings_new_replies_on_sends", "excluded_from_api_rate_limit", "official_climbs_layout", "custom_climbs_layout", "patreon_user_id", "patreon_grace_ends_at", "supporters_page_name", "theme", "supporters_page_announced_at", "locale", "climb_appearance", "notification_settings_competitions", "notification_settings_teams", "instagram_share_prompt_opted_out_at", "instagram_handle", "instagram_share_always_allowed_at" FROM "users" ORDER BY "id") TO 'users.copy'
 \copy (SELECT "id", "gym_id", "gym_wall_id", "cloudflare_image_id", "width", "height", "created_at", "updated_at", "predicted_holds_json", "predicted_holds_width", "predicted_holds_height", "pinned", "removed_from_recent", "hold_id_scheme", "hd_cloudflare_image_id", "hd_width", "hd_height" FROM "wall_photos" ORDER BY "id") TO 'wall_photos.copy'
+\copy (SELECT "id", "webhook_registration_id", "payload", "status", "error", "retry_at", "retry_count", "delivered_at", "created_at", "updated_at", "is_test" FROM "webhook_deliveries" ORDER BY "id") TO 'webhook_deliveries.copy'
+\copy (SELECT "id", "owner_type", "owner_id", "url", "event_type", "created_at", "updated_at", "signing_secret", "gym_id" FROM "webhook_registrations" ORDER BY "id") TO 'webhook_registrations.copy'
 SQL
 pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/lib/time.pure "$PURE_HOME"/lib/table.pure "$PURE_HOME"/lib/pgcopy.pure "$PURE_HOME"/lib/lockbox.pure schema.pure \
   --db "$PURE_DB" --key lockbox="$LOCKBOX_KEY_FILE" --key fields="$FIELDS_KEY_FILE" \
@@ -97,4 +99,6 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.teams=teams.copy \
   --rows load.user_blocks=user_blocks.copy \
   --rows load.users=users.copy \
-  --rows load.wall_photos=wall_photos.copy
+  --rows load.wall_photos=wall_photos.copy \
+  --rows load.webhook_deliveries=webhook_deliveries.copy \
+  --rows load.webhook_registrations=webhook_registrations.copy
