@@ -40,7 +40,7 @@ The index lists only the files you name (not what their `; load:` lines pull in)
 - **Layout.**
   - The language: the compiler/runtime in C (`src/`) and the standard library (`lib/`).
   - The web framework is a separate layer, written in Pure (`framework/`). Never put HTTP in `src/` (`docs/architecture.md`).
-  - Apps: `examples/app/feed.pure` (a JSON+HTML social feed), `apps/excalidraw/` (Pure Draw: a Wasm front end plus a server) and `apps/crux/`.
+  - Apps: `examples/app/feed.pure` (a JSON+HTML social feed), `apps/excalidraw/` (Pure Draw: a Wasm front end plus a server); the Crux port lives in `d12/crux-app-pure`, with Pure as a submodule.
 
 ## 3. Syntax
 

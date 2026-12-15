@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replays traces recorded from a Rails app (tools/railsrecord.rb) through a Pure port and says where they differ.
 
-  python3 tools/replay.py --sql apps/crux/schema.sh --app apps/crux/replay.pure TRACE.json|DIR... [--json] [--keep DIR]
+  python3 tools/replay.py --sql crux-app-pure/schema.sh --app crux-app-pure/replay.pure TRACE.json|DIR... [--json] [--keep DIR]
       [--ignore-json PATH]... [--ignore-col TABLE.COLUMN]...
 
 For each trace:
@@ -44,7 +44,19 @@ def project(text, have, want):
 def files_of(app):
     first = open(app).readline()
     libs = first[len("; load:"):].split() if first.startswith("; load:") else []
-    return [os.path.join(ROOT, f) for f in libs] + [app]
+    # as the compiler finds them: the working directory, the app's directory and its parents, then Pure's root (lib/,
+    # framework/), so an app in another repository (Pure as its submodule) names its own files and Pure's alike
+    def find(f):
+        if os.path.exists(f):
+            return os.path.abspath(f)
+        d = os.path.dirname(os.path.abspath(app))
+        while True:
+            if os.path.exists(os.path.join(d, f)):
+                return os.path.join(d, f)
+            if os.path.dirname(d) == d:
+                return os.path.join(ROOT, f)
+            d = os.path.dirname(d)
+    return [find(f) for f in libs] + [app]
 
 
 def h(b):

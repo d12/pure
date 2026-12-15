@@ -71,7 +71,7 @@ def loads(f):
 def targets():
     pats = ["lib/*.pure", "framework/*.pure", "examples/*.pure", "examples/app/*.pure", "framework/examples/*.pure"]
     out = [f for p in pats for f in sorted(glob.glob(p, root_dir=ROOT))]
-    return out + ["apps/crux/test.pure", "apps/excalidraw/test.pure"]
+    return out + ["apps/excalidraw/test.pure"]
 
 
 def where(s):

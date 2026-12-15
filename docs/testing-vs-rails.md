@@ -1,6 +1,6 @@
 # Testing in Pure against Rails
 
-Status: an evaluation (December 2026) of whether Pure can check an application as thoroughly as a Rails app is checked today, using Crux (`d12/crux-app`, read-only) as the Rails reference and its port (`apps/crux`) and the feed app (`examples/app/feed.pure`) as the Pure side. Measurements are on the sandbox Xeon (4 cores, x86-64), commit ce8990e.
+Status: an evaluation (December 2026) of whether Pure can check an application as thoroughly as a Rails app is checked today, using Crux (`d12/crux-app`, read-only) as the Rails reference and its port (`crux-app-pure`) and the feed app (`examples/app/feed.pure`) as the Pure side. Measurements are on the sandbox Xeon (4 cores, x86-64), commit ce8990e.
 
 ## Short answers
 
@@ -13,7 +13,7 @@ Status: an evaluation (December 2026) of whether Pure can check an application a
 
 | | Rails (Crux) | Pure |
 |---|---|---|
-| Start state | factories in `spec/support/model_factories.rb`, `before_all` data, a transaction per example rolled back after | a function returning a `db`: `(world)` in `apps/crux/demo.pure` builds three gyms, two climbers, grades, a wall and four climbs; every test calls it |
+| Start state | factories in `spec/support/model_factories.rb`, `before_all` data, a transaction per example rolled back after | a function returning a `db`: `(world)` in `crux-app-pure/demo.pure` builds three gyms, two climbers, grades, a wall and four climbs; every test calls it |
 | Isolation | transactional fixtures; parallel_tests gives each process its own database | nothing to isolate: each test gets its own value, nothing is shared or rolled back |
 | Checking writes | `expect { ... }.to change { Send.count }.by(1)` (308 uses) | read the result `db`: `(climbs.sends-at.get d 1)` in `crux-send` |
 | Selection | none by data; `spec/critical_specs.txt` plus specs related to changed files | a test's trace includes `world` and every table function it ran; editing `world` reruns exactly the tests that called it; read sets narrow fixture changes to the tests that read a changed key (`docs/db.md`, "Read sets join traces") |
@@ -27,7 +27,7 @@ Counts are from Crux's `spec/` (906 spec files, 8,176 examples; requests 3,445, 
 
 | Rails technique | uses in Crux | Pure |
 |---|---:|---|
-| Request specs, `have_http_status` | 2,946 | `(handle d (new http.request ...) cfg)` and assert on status and body; `apps/crux/test.pure` does exactly this |
+| Request specs, `have_http_status` | 2,946 | `(handle d (new http.request ...) cfg)` and assert on status and body; `crux-app-pure/test.pure` does exactly this |
 | `freeze_time`, `travel_to`, `travel` | 431 | the clock is an input (`http.request now`, the tick's `now`); a test passes any instant. Nothing to freeze or restore |
 | Stubbing outside services (`Stripe::Subscription.retrieve`, `Net::HTTP.start`, `StoreApi::Http.get`) | about 200 | contracts (`docs/effects.md`): a flow test feeds the outcome as a value (`(make store.put-out throttled)`), a mold test feeds the raw response. Claims quantify over every outcome, `nonconforming` included |
 | Stubbing side effects inside the app (`WebhookEvent::...event_occured!` 270, `Sentry.capture_exception` 82) | about 350 | side effects are values the handler returns (rows in the db outbox, jobs, log fields), so the test reads them instead of intercepting a call |
@@ -36,7 +36,7 @@ Counts are from Crux's `spec/` (906 spec files, 8,176 examples; requests 3,445, 
 | Mailers (`ActionMailer::Base.deliveries`, `have_enqueued_mail`) | 326 | mail is a job carrying a contract call (`framework/mailer.pure`, `framework/email.pure`); a test reads the queued job and renders the template as a value |
 | `raise_error` | 857 | business errors are sums or statuses and are asserted as values. A trap (arena overflow, explicit trap) cannot be asserted by a test (gap 4) |
 | Recorded responses (`spec/fixtures/files/<imported app>/*.json`) | | mold tests on raw values; a nonconforming reply in production is logged as Pure source ready to paste into a mold test |
-| System and browser tests (Playwright, 444) | 444 | front ends in Pure (Wasm) keep their logic in `update`, tested and proved like server code (`framework/form.pure`: never sends an invalid form, proved); the DOM is exercised by `tests/*-browser.cjs` in Chromium (16 scripts, `tests/crux-wasm.cjs` for the Crux screens). These are outside selection (gap 3) |
+| System and browser tests (Playwright, 444) | 444 | front ends in Pure (Wasm) keep their logic in `update`, tested and proved like server code (`framework/form.pure`: never sends an invalid form, proved); the DOM is exercised by `tests/*-browser.cjs` in Chromium (16 scripts, `crux-app-pure/tests/crux-wasm.cjs` for the Crux screens). These are outside selection (gap 3) |
 | Migration specs | 2 | `pure migrate --check`; tables generate claims for every layout (`T.codec-*`, `save-stays-inside`, ...) |
 | Concurrency and races | 0 | not needed for handlers: writes serialize by rerunning a pure function on the newer value |
 
@@ -47,8 +47,8 @@ What proofs add that Crux's specs cannot say: `app-no-5xx` (no request, whatever
 Commands, from the repository root, `L` the load line of the file (`head -1 FILE`):
 
 ```
-PURE_CACHE=/tmp/pc build/pure test $L apps/crux/test.pure           # tests
-PURE_CACHE=/tmp/pc build/pure session $L apps/crux/test.pure EDITS --no-prove   # edit loop
+PURE_CACHE=/tmp/pc build/pure test $L crux-app-pure/test.pure           # tests
+PURE_CACHE=/tmp/pc build/pure session $L crux-app-pure/test.pure EDITS --no-prove   # edit loop
 PURE_CACHE=/tmp/pc build/pure prove $L FILE                          # claims
 ```
 

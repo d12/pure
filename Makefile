@@ -27,7 +27,7 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 	tools/aws-lc.sh $* build/aws-lc/$*
 # lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
 # "; load: FILES" is loaded together with those files (one store, names global).
-EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure) apps/crux/test.pure
+EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
 .PHONY: all build-id warm perf draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean

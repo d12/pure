@@ -14,7 +14,7 @@ restore takes the newest such artifact of main:
     valid for every definition whose Merkle hash and compiler are unchanged.
 The result logs are content-addressed and append-only, so they are appended to any already here (a union).  Without
 gh, network or an artifact it does nothing.  Cold, a fresh container spends ~50 s on make and ~5 min proving
-apps/crux alone; warm, restore takes a few seconds (docs/ci-cache.md).
+crux-app-pure alone; warm, restore takes a few seconds (docs/ci-cache.md).
 """
 import json, os, shutil, subprocess, sys, tempfile, time, zipfile
 

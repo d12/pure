@@ -99,7 +99,7 @@ restored in 0.4-2 s and the results entry saved in about 0.5 s; the compiler and
 ## Agent containers start warm
 
 Every agent thread starts in a fresh container: without help it spends about 50 s on `make` (AWS-LC fetched and
-built) and re-proves whatever it verifies (apps/crux's 745 claims: 4 min 53 s on the sandbox Xeon). CI's `warm` job
+built) and re-proves whatever it verifies (crux-app-pure's 745 claims: 4 min 53 s on the sandbox Xeon). CI's `warm` job
 runs on each push to main (one at a time, off every pull request's path): `tools/verify.py --no-browser` over every
 example, then `tools/warm.py pack` uploads the compiler, its runtimes, AWS-LC, the three result logs and verify's
 record as the artifact `pure-warm-BUILD_ID` (`make build-id`, the checksum the compiler embeds; kept 7 days).
