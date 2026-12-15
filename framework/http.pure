@@ -268,6 +268,10 @@
 (def http.qjoin ((ps (arr bytes))) bytes ; "?a=1&b=2" from the parameters that are not "", "" if none is
   (for i 0 (len ps) q "" (let p (get ps i "") (if (== (len p) 0) q (bytes.cat3 q (if (== (len q) 0) "?" "&") p)))))
 (def http.query ((r http.request) (name bytes)) bytes (http.form (. http.request query r) name))
+(def http.form-has ((q bytes) (name bytes)) ; a name=value pair (or a bare name) is present, even with an empty value
+  (while i 0 (len q) r 0 (== r 0) (and (or (== i 0) (== (bget q (- i 1) 0) 38)) (and (bytes.match-at q name i) (let c (bget q (+ i (len name)) 38) (or (== c 61) (== c 38)))))))
+(def http.query-has ((r http.request) (name bytes)) (http.form-has (. http.request query r) name))
+(test http-query-has (and (and (http.form-has "a=1&limit=" "limit") (http.form-has "x&b" "b")) (and (not (http.form-has "ab=1" "b")) (not (http.form-has "" "b")))))
 (def http.is-form ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/x-www-form-urlencoded"))
 (def http.is-json ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/json"))
 (def http.redirect ((location bytes)) http.response (http.with-header (http.respond 303 "") "location" location)) ; 303 See Other: after a POST
