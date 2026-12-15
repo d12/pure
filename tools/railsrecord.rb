@@ -34,7 +34,7 @@ module PureRecord
     def who(obj) = obj.is_a?(Module) ? obj.name.to_s : double?(obj) ? "double:#{obj.object_id}" : "#<#{obj.class.name}>"
     def skip?(obj) = obj.equal?(ENV) || obj.equal?(Time) || (obj.is_a?(Module) && obj.name.to_s.start_with?("Rails", "RSpec"))
 
-    # a JSON-able value: Stripe objects as their hashes, doubles by name, anything else by its class and inspect
+    # a JSON-able value: Stripe objects as their hashes, doubles by name, HTTP responses as status and body, anything else by its class and inspect
     def val(v, depth = 0)
       return "..." if depth > 12
       case v
@@ -48,6 +48,7 @@ module PureRecord
         if defined?(Stripe::StripeObject) && v.is_a?(Stripe::StripeObject) then val(v.to_hash, depth + 1)
         elsif double?(v) then { "double" => v.instance_variable_get(:@name).to_s, "ref" => v.object_id }
         elsif defined?(ActiveRecord::Base) && v.is_a?(ActiveRecord::Base) then { "record" => v.class.name, "id" => v.id }
+        elsif defined?(Net::HTTPResponse) && v.is_a?(Net::HTTPResponse) then { "http_status" => v.code.to_i, "body" => val(v.body.to_s, depth + 1) } # an HTTP-level stub (e.g. Stripe::ConnectionManager#execute_request)
         else { "object" => v.class.name, "inspect" => v.inspect.to_s[0, 200] }
         end
       end
