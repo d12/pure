@@ -182,4 +182,4 @@
     (if (route.post q "/api/gyms/:gym/teams/:team/update") (ts-update x)
       (route.post q "/api/gyms/:gym/teams/:team/athletes/:membership_id/climbs/:climb_id/record") (cc-route x 0)
       (route.post q "/api/gyms/:gym/teams/:team/athletes/:membership_id/climbs/:climb_id/undo") (cc-route x 1)
-      (profile-calls x))))
+      (duesk-calls x))))
