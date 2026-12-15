@@ -25,4 +25,5 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climb_comments=(index by-user-attachment user_in_attachment_id cloudflare_attachment_type)' \
   --clause 'user_blocks=(index by-blocker blocker_id)'
 python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure --num SerializedClimb.rating --num SerializedClimb.image_focus_point_x --num SerializedClimb.image_focus_point_y \
+  --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
   SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry SerializedPrivateComment SerializedClimbComment SerializedCommentReply SerializedActivityFeedItem SerializedClimbList SerializedBadgedClimb
