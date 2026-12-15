@@ -95,4 +95,4 @@
       (route.get q "/api/gyms/:gym/teams/:team/assignments/export_link") (xl-train-link x)
       (route.get q "/api/gyms/:gym/teams/:team/roster/export") (ro-api x 0)
       (route.get q "/api/gyms/:gym/teams/:team/roster/export_link") (ro-api x 1)
-      (profile-calls x))))
+      (mcomp-calls x))))
