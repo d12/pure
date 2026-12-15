@@ -1,0 +1,268 @@
+[
+ {
+  "run": "wbase-1",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 12,
+  "failed_calls": 2,
+  "paren_errors": 1,
+  "fix_parens_calls": 1,
+  "paren_heads": [
+   "kit.pure:108: unexpected ) (one too many closes the form above it)"
+  ]
+ },
+ {
+  "run": "wbase-2",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 9,
+  "failed_calls": 1,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ },
+ {
+  "run": "wbase-3",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 9,
+  "failed_calls": 1,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ },
+ {
+  "run": "wbase-4",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 8,
+  "failed_calls": 0,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ }
+]
