@@ -543,10 +543,17 @@
                     (let r2 (if has-g (with webhook_registrations r1 (gym_id sg)) r1)
                       (let ch (or (not (bytes.eq (. webhook_registrations url r2) (. webhook_registrations url r))) (not (bytes.eq (. webhook_registrations event_type r2) (. webhook_registrations event_type r))) (!= (. webhook_registrations gym_id r2) (. webhook_registrations gym_id r)))
                         (wa-save x (if ch (with webhook_registrations r2 (updated_at now)) r2) (or (== sg 0) (gyms.has d sg))))))))))))))))))))))
+(def api-supporters ((x cx)) http.tx ; GET /api/supporters: SupportersPage.entries (Patreon tier 1+ who chose a name), tier desc, then lower(name), id
+  (lets d (. cx db x) n (min (users.count d) 1000000)
+    k (search.compact (arr n i i) (arr n i (let u (users.nth d i) (and (pg.yes (. users patreon u)) (!= (. users patreon_tier u) (pg.none)) (>= (. users patreon_tier u) 1) (> (len (. users supporters_page_name u)) 0)))))
+    o (sort.order-bytes (arr (len k) i (let u (users.nth d (get k i 0)) (bytes.cat3 (pad12 (- 999999 (. users patreon_tier u))) (lower-ascii (. users supporters_page_name u)) (bytes.concat "\x00" (pad12 (. users id u)))))))
+    (ok-json d (json.list (arr (len o) i (let u (users.nth d (get k (get o i 0) 0))
+      (json.obj (json.f+ (json.f "name" (json.str (. users supporters_page_name u))) (json.f "tier" (json.int (. users patreon_tier u)))))))))))
 (def account-calls ((x cx)) http.tx
   (let q (. cx q x) (let u (me x) (let now (. http.request now q)
     (if (route.get q "/api/user_blocks") (api-blocks x)
     (route.post q "/api/view_as") (api-view-as x)
+    (route.get q "/api/supporters") (api-supporters x)
     (route.post q "/api/gym_requests") (api-gym-request x)
     (or (route.get q "/api/user_webhook_registrations") (route.get q "/api/webhook_registration_gyms") (route.get q "/api/gym_webhook_registrations/:gym_slug")
         (route.post q "/api/create_webhook_registration") (route.post q "/api/update_webhook_registration/:id") (route.post q "/api/delete_webhook_registration/:id")) (api-webhooks x)
