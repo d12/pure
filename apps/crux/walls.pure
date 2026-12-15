@@ -1,7 +1,7 @@
 ; Crux on Pure: managing a gym's walls (GymWallsController#create, #update, #destroy, #retired_walls_for_gym).  Gym
 ; managers (and site admins) manage walls; at a free gym (partnered_free) any signed-in climber may, up to 2 walls
-; (CommunityWalls).  Not ported: wall change history (so no retire/restore or undo: a removed wall is gone), hold
-; scans, HD photos, wall photos and webhooks.
+; (CommunityWalls).  Wall photos and changes are recorded; not ported: retire/restore and undo, hold scan edits, HD
+; photos and webhooks.
 
 (def walls-ok ((s gym_walls.saved) (d db)) db (case gym_walls.saved s (ok (d2) d2) (taken (i) d)))
 (def free-gym ((g gyms)) (bytes.eq (. gyms gym_type g) "partnered_free"))
@@ -28,10 +28,55 @@
 (def iabs (n) (if (< n 0) (- 0 n) n))
 (def wall-name-taken ((d db) (w gym_walls)) (let ws (live-walls d (. gym_walls gym_id w))
   (for i 0 (len ws) f 0 (or f (let o (get ws i (zero gym_walls)) (and (!= (. gym_walls id o) (. gym_walls id w)) (bytes.eq (. gym_walls name o) (. gym_walls name w))))))))
-(def save-wall ((d db) (w gym_walls) (g gyms) (im bytes) now) http.tx
+(def save-wall ((d db) (w gym_walls) (g gyms) (im bytes) now uid) http.tx ; then the wall's photo, and a "created" or "updated" change
   (if (wall-name-taken d w) (tx d (http.json 422 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i "Name must be unique"))) (json.f "code" (json.str "name.must_be_unique")))))))
+    (let id (. gym_walls id w) (let isnew (not (gym_walls.has d id)) (let o (if isnew (gym_walls.blank) (gym_walls.get d id))
     (let d1 (walls-ok (gym_walls.save d (with gym_walls w (updated_at now))) d)
-      (ok-json d1 (S.SerializedGymWall.json (wall-shape d1 (gym_walls.get d1 (. gym_walls id w)) g 1 im))))))
+    (let d2 (wall-photo d1 (gym_walls.get d1 id) o now) (let w2 (gym_walls.get d2 id)
+    (let d3 (if isnew (wall-change d2 w2 "created" "{}" uid now)
+              (if (== (len (undo-obj w2 o)) 2) d2 (wall-change d2 w2 "updated" (bytes.cat4 "{\"after\": " (undo-obj w2 o) ", \"before\": " (bytes.concat (undo-obj o w2) "}")) uid now)))
+      (ok-json d3 (S.SerializedGymWall.json (wall-shape d3 w2 g 1 im))))))))))))
+; ---- wall photos (WallPhoto: one row per gym and image, the wall's current_photo) and changes (GymWallChange); hold
+; scan edits, HD copies and hold mappings are not ported
+(def photos-ok ((s wall_photos.saved) (d db)) db (case wall_photos.saved s (ok (d2) d2) (taken (i) d)))
+(def usable-image ((s bytes)) (and (> (len s) 0) (not (bytes.contains s "/")))) ; WallPhoto.usable_image_id?
+(def usable-scan ((s bytes)) (let t (bytes.trim s) (and (> (len t) 0) (not (bytes.eq t "[]")) (not (bytes.eq t "null")))))
+(def photo-upsert ((d db) gid (img bytes) w h wid now) db ; WallPhoto.for_upload
+  (if (or (<= gid 0) (not (usable-image img))) d
+    (not (wall_photos.has-by-gym_id-cloudflare_image_id d gid img))
+      (if (not (and (> w 0) (> h 0))) d
+        (photos-ok (wall_photos.save d (with wall_photos (wall_photos.blank) (id (wall_photos.next-id d)) (gym_id gid) (cloudflare_image_id img) (width w) (height h)
+          (gym_wall_id wid) (created_at now) (updated_at now))) d))
+    (let p (wall_photos.by-gym_id-cloudflare_image_id d gid img) (let grow (and (> w 0) (> h 0) (> w (. wall_photos width p))) (let own (and (<= (. wall_photos gym_wall_id p) 0) (> wid 0))
+      (if (not (or grow own)) d
+        (photos-ok (wall_photos.save d (with wall_photos p (gym_wall_id (if own wid (. wall_photos gym_wall_id p))) (width (if grow w (. wall_photos width p)))
+          (height (if grow h (. wall_photos height p))) (updated_at now))) d)))))))
+(def wall-photo ((d db) (w gym_walls) (o gym_walls) now) db ; GymWall#record_current_photo, after a save that changed the photo, its size or its holds
+  (let img (. gym_walls cloudflare_image_id w) (let iw (. gym_walls image_width w) (let ih (. gym_walls image_height w) (let gid (. gym_walls gym_id w) (let wid (. gym_walls id w)
+    (if (and (bytes.eq img (. gym_walls cloudflare_image_id o)) (== iw (. gym_walls image_width o)) (== ih (. gym_walls image_height o))
+             (bytes.eq (. gym_walls predicted_holds_json w) (. gym_walls predicted_holds_json o))) d
+      (let d1 (photo-upsert d gid img iw ih wid now)
+      (let has (and (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d1 gid img))
+      (let p (if has (wall_photos.by-gym_id-cloudflare_image_id d1 gid img) (wall_photos.blank))
+      (let d2 (if (and has (!= (. wall_photos gym_wall_id p) wid)) (photos-ok (wall_photos.save d1 (with wall_photos p (gym_wall_id wid) (updated_at now))) d1) d1)
+      (let pid (if has (. wall_photos id p) 0)
+      (let d3 (if (!= (. gym_walls current_photo_id w) pid) (walls-ok (gym_walls.save d2 (with gym_walls w (current_photo_id pid))) d2) d2)
+        (if (and has (usable-scan (. gym_walls predicted_holds_json w)) (> iw 0) (> ih 0)) ; record_hold_scan!: the wall's scan is the photo's
+          (photos-ok (wall_photos.save d3 (with wall_photos (wall_photos.get d3 pid) (predicted_holds_json (. gym_walls predicted_holds_json w))
+            (predicted_holds_width iw) (predicted_holds_height ih) (updated_at now))) d3)
+          d3))))))))))))))
+(def wall-change ((d db) (w gym_walls) (action bytes) (details bytes) uid now) db ; GymWallChange.record!
+  (case gym_wall_changes.saved (gym_wall_changes.save d (with gym_wall_changes (gym_wall_changes.blank) (id (gym_wall_changes.next-id d)) (gym_id (. gym_walls gym_id w))
+      (gym_wall_id (. gym_walls id w)) (user_id (max uid 0)) (action action) (details details) (created_at now)))
+    (ok (d2) d2) (taken (i) d)))
+(def jv-text ((s bytes)) bytes (if (== (len s) 0) "null" (json.bytes (json.str s))))
+(def jv-id (id) bytes (if (> id 0) (bytes.format-int id) "null"))
+(def join-ne ((a bytes) (b bytes)) bytes (if (== (len a) 0) b (== (len b) 0) a (bytes.cat3 a ", " b)))
+(def undo-obj ((w gym_walls) (o gym_walls)) bytes ; GymWallChange.undo_fields of w that differ from o, as jsonb prints them (keys by length, then bytes)
+  (let a (if (bytes.eq (. gym_walls name w) (. gym_walls name o)) "" (bytes.concat "\"name\": " (jv-text (. gym_walls name w))))
+  (let b (if (== (. gym_walls current_photo_id w) (. gym_walls current_photo_id o)) "" (bytes.concat "\"current_photo_id\": " (jv-id (. gym_walls current_photo_id w))))
+  (let c (if (bytes.eq (. gym_walls cloudflare_image_id w) (. gym_walls cloudflare_image_id o)) "" (bytes.concat "\"cloudflare_image_id\": " (jv-text (. gym_walls cloudflare_image_id w))))
+    (bytes.cat3 "{" (join-ne (join-ne a b) c) "}")))))
 (def adjustable-ok ((d db) (g gyms) (q http.request) uid) ; adjustable walls: partnered gyms or Patreon supporters
   (or (not (body-bool q "adjustable_wall")) (or (bytes.eq (. gyms gym_type g) "partnered") (perks (user-row d uid)))))
 (def adj-param ((q http.request)) (if (or (not (body-has q "adjustable_wall")) (body-null q "adjustable_wall")) (pg.none) (body-bool q "adjustable_wall"))) ; params[:adjustable_wall]: nil when absent
@@ -46,7 +91,7 @@
             (name (body-str q "name")) (cloudflare_image_id (body-str q "cloudflare_image_id")) (predicted_holds_json (body-str q "predicted_holds_json"))
             (image_width (body-num q "image_width" (pg.none))) (image_height (body-num q "image_height" (pg.none))) (angle_adjustable adj)
             (minimum_angle (if (== lo (pg.none)) lo (iabs lo))) (maximum_angle (if (== hi (pg.none)) hi (iabs hi)))
-            (angles (wall-angles q adj lo hi "" 1)) (created_at now)) g (imgs x) now))))))))))))
+            (angles (wall-angles q adj lo hi "" 1)) (created_at now)) g (imgs x) now uid))))))))))))
 (def find-wall ((x cx)) gym_walls (let w (gym_walls.get (. cx db x) (route.id (. cx q x) 3)) (if (and (gym_walls.has (. cx db x) (. gym_walls id w)) (live-wall w)) w (zero gym_walls))))
 (def api-edit-wall ((x cx)) http.tx ; POST /api/gym_walls/:wall_id/edit_gym_wall
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let w (find-wall x) (let g (gyms.get d (. gym_walls gym_id w)) (let now (. http.request now q)
@@ -61,13 +106,13 @@
               (image_width (body-num q "image_width" (. gym_walls image_width w))) (image_height (body-num q "image_height" (. gym_walls image_height w)))
               (angle_adjustable adj) (minimum_angle (if (== lo (pg.none)) lo (iabs lo))) (maximum_angle (if (== hi (pg.none)) hi (iabs hi)))
               (angles (if manager (wall-angles q adj lo hi (. gym_walls angles w) (or (!= lo (. gym_walls minimum_angle w)) (!= hi (. gym_walls maximum_angle w)))) (. gym_walls angles w))))
-            g (imgs x) now)))))))))))))
+            g (imgs x) now uid)))))))))))))
 (def api-remove-wall ((x cx)) http.tx ; POST /api/gym_walls/:wall_id/destroy_gym_wall: soft delete (deleted_at)
   (let d (. cx db x) (let uid (. cx uid x) (let w (find-wall x) (let g (gyms.get d (. gym_walls gym_id w))
     (if (== (. gym_walls id w) 0) (fail d 404 (bytes.concat "Could not find gym wall " (route.seg (. cx q x) 3)))
     (not (if (free-gym g) (> uid 0) (is-admin d uid (. gyms id g)))) (fail d 403 "You do not have permission to delete this wall")
       (let now (. http.request now (. cx q x))
-        (ok-json (walls-ok (gym_walls.save d (with gym_walls w (deleted_at now) (updated_at now))) d) (json.empty-obj)))))))))
+        (ok-json (wall-change (walls-ok (gym_walls.save d (with gym_walls w (deleted_at now) (updated_at now))) d) w (if (free-gym g) "retired" "deleted") "{}" uid now) (json.empty-obj)))))))))
 (def api-retired-walls ((x cx)) http.tx ; GET /api/gyms/:gym_slug/retired_gym_walls: wall history is not ported, so none
   (let d (. cx db x) (if (== (on-gym x) 0) (fail d 404 (bytes.concat "Could not find gym " (route.seg (. cx q x) 3))) (ok-json d (json.empty-arr)))))
 
