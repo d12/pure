@@ -1,0 +1,399 @@
+; Crux on Pure: athletes' medical and emergency info (Api::Teams::MedicalController, Teams::Medical and
+; Teams::MedicalNotifications in Crux).  One encrypted JSON payload per athlete membership (team_medical_infos.payload,
+; read here as plaintext); who reads and writes it is mperms; every write, confirmation, view and sheet is logged in
+; team_medical_events (never the content).  Ported: show, save (with its 409 for a stale form), confirm, remove, mine,
+; the emergency sheet and its print log, reminders.  Not ported: the sheet for one event (its audience and RSVPs), push
+; for reminders, the purge job and the adult handover.
+
+(def tmed-err ((x cx) (key bytes)) bytes (team-error x (bytes.concat "medical." key)))
+(rec mperm (view int) (edit int) (confirm int) (role bytes)) ; Teams::Medical::Permissions (role "" for none)
+(rec minfo (cs (arr bytes)) (allergies bytes) (epi int) (conditions bytes) (medications bytes) (notes bytes)) ; the payload; cs is name, relationship, phone per contact; "" is nil
+(def ckey (k) bytes (if (== k 0) "name" (== k 1) "relationship" "phone"))
+(def scalar-text ((b bytes) at) bytes ; a permitted scalar's to_s: arrays, objects and null as nil ("")
+  (if (< at 0) "" (let k (json.kind b at)
+    (if (== k 4) (json.str-at b at) (== k 3) (json.num-at b at) (== k 2) (if (== (json.bool-at b at 0) 1) "true" "false") ""))))
+(def mi-text ((b bytes) at (key bytes)) bytes (if (< at 0) "" (bytes.trim (scalar-text b (json.field b at key))))) ; to_s.strip.presence
+(def unpad ((p bytes)) bytes ; Lockbox padding: 0x80, then zeros
+  (let e (while i 0 (len p) e (len p) (and (> e 0) (== (bget p (- e 1) 0) 0)) (- e 1))
+    (if (and (> e 0) (== (bget p (- e 1) 0) 128)) (bytes.slice p 0 (- e 1)) p)))
+(def mi-of ((p0 bytes)) minfo ; the stored payload
+  (let p (unpad p0) (let at (json.skip-ws p 0) (let ok (and (> (len p) 0) (json.valid p) (== (json.kind p at) 6)) (let o (if ok at -1)
+    (let ec (if ok (json.field p at "emergency_contacts") -1) (let es (if (and (>= ec 0) (== (json.kind p ec) 5)) (json.elements p ec) (arr 0 i 0))
+      (new minfo (arr (* 3 (len es)) k (let e (get es (/ k 3) 0) (if (== (json.kind p e) 6) (scalar-text p (json.field p e (ckey (% k 3)))) "")))
+        (mi-text p o "allergies") (and ok (let v (json.field p at "carries_epinephrine") (and (>= v 0) (== (json.bool-at p v 0) 1))))
+        (mi-text p o "conditions") (mi-text p o "medications") (mi-text p o "notes")))))))))
+(def mi-params ((q http.request)) minfo ; medical_params, then TeamMedicalInfo#normalize
+  (let b (. http.request body q) (let r (json.skip-ws b 0) (let md (if (and (params.json-body q) (== (json.kind b r) 6)) (json.field b r "medical") -1)
+    (let ec (if (and (>= md 0) (== (json.kind b md) 6)) (json.field b md "emergency_contacts") -1) (let ek (if (< ec 0) 1 (json.kind b ec))
+      (let es0 (if (== ek 5) (json.elements b ec) (== ek 1) (arr 0 i 0) (arr 1 i ec)) (let es (arr (min (len es0) 4) i (get es0 i 0))
+        (let raw (arr (* 3 (len es)) k (let e (get es (/ k 3) 0) (if (== (json.kind b e) 6) (bytes.trim (scalar-text b (json.field b e (ckey (% k 3))))) "")))
+          (let keep (search.compact (arr (len es) i i) (arr (len es) i (> (+ (len (get raw (* 3 i) "")) (+ (len (get raw (+ (* 3 i) 1) "")) (len (get raw (+ (* 3 i) 2) "")))) 0)))
+            (let o (if (and (>= md 0) (== (json.kind b md) 6)) md -1)
+              (new minfo (arr (* 3 (len keep)) k (get raw (+ (* 3 (get keep (/ k 3) 0)) (% k 3)) ""))
+                (mi-text b o "allergies") (and (>= o 0) (ar-bool (scalar-text b (json.field b o "carries_epinephrine"))))
+                (mi-text b o "conditions") (mi-text b o "medications") (mi-text b o "notes")))))))))))))
+(def ntext ((s bytes)) bytes (if (== (len s) 0) "null" (json.quote s)))
+(def contacts-text ((cs (arr bytes))) bytes ; the contacts as the payload holds them
+  (bytes.cat3 "[" (bytes.join (arr (/ (len cs) 3) i (bytes.concat (if (> i 0) "," "")
+    (bytes.cat4 "{\"name\":" (json.quote (get cs (* 3 i) "")) ",\"relationship\":" (bytes.cat4 (json.quote (get cs (+ (* 3 i) 1) "")) ",\"phone\":" (json.quote (get cs (+ (* 3 i) 2) "")) "}"))))) "]"))
+(def mi-json ((m minfo)) bytes ; the payload, every key in one order
+  (bytes.join (arr 13 i (if (== i 0) "{\"emergency_contacts\":" (== i 1) (contacts-text (. minfo cs m)) (== i 2) ",\"allergies\":" (== i 3) (ntext (. minfo allergies m))
+    (== i 4) ",\"carries_epinephrine\":" (== i 5) (if (. minfo epi m) "true" "false") (== i 6) ",\"conditions\":" (== i 7) (ntext (. minfo conditions m))
+    (== i 8) ",\"medications\":" (== i 9) (ntext (. minfo medications m)) (== i 10) ",\"notes\":" (== i 11) (ntext (. minfo notes m)) "}"))))
+(def mi-field ((m minfo) i) bytes (if (== i 0) (contacts-text (. minfo cs m)) (== i 1) (. minfo allergies m) (== i 2) (if (. minfo epi m) "t" "f")
+  (== i 3) (. minfo conditions m) (== i 4) (. minfo medications m) (. minfo notes m)))
+(def mi-name (i) bytes (if (== i 0) "emergency_contacts" (== i 1) "allergies" (== i 2) "carries_epinephrine" (== i 3) "conditions" (== i 4) "medications" "notes"))
+
+;; ---- validation (TeamMedicalInfo#contacts_valid, #texts_short)
+(def ascii-digits ((s bytes)) (for i 0 (len s) n 0 (let ch (bget s i 0) (+ n (and (>= ch 48) (<= ch 57))))))
+(def phone-chars ((s bytes)) ; /\A[\d\s()+\-.x#ext]+\z/i
+  (and (> (len s) 0) (for i 0 (len s) ok 1 (and ok (let ch (bget s i 0) (or (and (>= ch 48) (<= ch 57)) (== ch 32) (and (>= ch 9) (<= ch 13)) (bytes.contains "()+-.xX#eEtT" (bytes.slice s i (+ i 1)))))))))
+(def contact-errs ((x cx) (cs (arr bytes)) i) (arr bytes) ; one contact's errors, in order ("" for none)
+  (let nm (get cs (* 3 i) "") (let rl (get cs (+ (* 3 i) 1) "") (let ph (get cs (+ (* 3 i) 2) "") (let dg (ascii-digits ph) (let pl (utf8.count ph)
+    (arr 3 k (if (== k 0) (if (or (== (len nm) 0) (> (utf8.count nm) 80)) (tmed-err x "contact_name_required") "")
+      (== k 1) (if (and (>= dg 1) (<= dg 6) (<= pl 30) (phone-chars ph)) (tmed-err x "contact_phone_short")
+                 (or (> pl 30) (< dg 7) (not (phone-chars ph))) (tmed-err x "contact_phone_invalid") "")
+      (if (> (utf8.count rl) 40) (tmed-err x "contact_relationship_too_long") "")))))))))
+(def mi-errors ((x cx) (m minfo) check) (arr bytes) ; errors.full_messages
+  (let cs (. minfo cs m) (let n (/ (len cs) 3)
+    (let ce (if (not check) (arr 3 i "")
+              (== n 0) (arr 3 i (if (== i 0) (tmed-err x "contact_required") ""))
+              (> n 3) (arr 3 i (if (== i 0) (ae.fill (tmed-err x "too_many_contacts") "max" "3") ""))
+              (let bad (while i 0 n f -1 (< f 0) (let e (contact-errs x cs i) (if (> (+ (len (get e 0 "")) (+ (len (get e 1 "")) (len (get e 2 "")))) 0) i -1)))
+                (if (< bad 0) (arr 3 i "") (contact-errs x cs bad))))
+      (let all (arr 7 i (if (< i 3) (get ce i "") (if (> (utf8.count (mi-field m (if (== i 3) 1 (- i 1)))) 500) (ae.fill (tmed-err x "text_too_long") "max" "500") "")))
+        (let k (search.compact (arr 7 i i) (arr 7 i (> (len (get all i "")) 0))) (arr (len k) i (get all (get k i 0) ""))))))))
+
+;; ---- who may do what (Teams::Medical)
+(def adult-ath ((c mq) (a team_memberships)) ; adult_athlete?
+  (or (. teams adult (. mq t c)) (and (!= (. team_memberships birth_year a) (pg.none)) (<= (. team_memberships birth_year a) (cutoff-of c)))))
+(def own-adult ((c mq) (a team_memberships)) ; own_adult?: certainly an adult, with their own account
+  (and (or (. teams adult (. mq t c)) (and (!= (. team_memberships birth_year a) (pg.none)) (< (. team_memberships birth_year a) (cutoff-of c))))
+    (> (. team_memberships user_id a) 0) (not (gone-user c (. team_memberships user_id a)))))
+(def family-role ((r bytes)) (in-csv "guardian,athlete" r))
+(def staff-editor ((r bytes)) (in-csv "head_coach,gym_manager" r))
+(def med-athlete ((c mq) id) team_memberships ; team.memberships.active.athletes.find: id 0 for none
+  (let a (mem c id) (if (and (== (. team_memberships team_id a) (. teams id (. mq t c))) (mrole a "athlete") (bytes.eq (. team_memberships status a) "active")) a (zero team_memberships))))
+(def mperms ((c mq) (a team_memberships) (m team_memberships) (sr bytes)) mperm
+  (let arch (archived c) (let none (new mperm 0 0 0 "")
+    (if (and (mrole m "guardian") (linked c (. team_memberships id m) (. team_memberships id a)))
+        (if (or (own-adult c a) (role-conflict c m)) none (new mperm 1 (not arch) (not arch) "guardian"))
+      (and (> (. team_memberships id m) 0) (== (. team_memberships id m) (. team_memberships id a)))
+        (let ad (and (adult-ath c a) (not arch)) (new mperm 1 ad ad "athlete"))
+      (staff-editor sr) (new mperm 1 (not arch) 0 sr)
+      (bytes.eq sr "coach") (new mperm 1 0 0 "coach") none))))
+(def info-of ((c mq) aid) team_medical_infos ; info_for: the kept row, id 0 for none
+  (let d (. mq d c) (if (team_medical_infos.has-by-athlete_membership_id d aid)
+    (let r (team_medical_infos.by-athlete_membership_id d aid) (if (== (. team_medical_infos purge_after r) (pg.none)) r (zero team_medical_infos))) (zero team_medical_infos))))
+(def needs-conf ((c mq) (r team_medical_infos)) (let at (. team_medical_infos confirmed_at r)
+  (or (> (len (. team_medical_infos review_reason r)) 0) (== at (pg.none)) (< at (time.add-years (. mq now c) -1)))))
+(def ath-events ((c mq) aid) (arr team_medical_events) (let d (. mq d c)
+  (arr (min (team_medical_events.by-athlete.count d aid) 20000) i (team_medical_events.by-athlete.nth d aid i))))
+(def ev-later ((e team_medical_events) (f team_medical_events)) ; e is after f by (created_at, id)
+  (or (> (. team_medical_events created_at e) (. team_medical_events created_at f))
+    (and (== (. team_medical_events created_at e) (. team_medical_events created_at f)) (> (. team_medical_events id e) (. team_medical_events id f)))))
+(def last-event ((c mq) aid (action bytes)) team_medical_events ; the athlete's latest event with this action, id 0 for none
+  (let es (ath-events c aid) (for i 0 (len es) f (zero team_medical_events) (let e (get es i (zero team_medical_events))
+    (if (and (bytes.eq (. team_medical_events action e) action) (or (== (. team_medical_events id f) 0) (ev-later e f))) e f)))))
+(def family-touched ((c mq) (r team_medical_infos)) ; a family created, updated or confirmed it since it was made
+  (let es (ath-events c (. team_medical_infos athlete_membership_id r)) (for i 0 (len es) f 0 (or f (let e (get es i (zero team_medical_events))
+    (and (in-csv "created,updated,confirmed" (. team_medical_events action e)) (family-role (. team_medical_events actor_role e))
+      (>= (. team_medical_events created_at e) (. team_medical_infos created_at r))))))))
+(def can-remove ((c mq) (r team_medical_infos) (p mperm))
+  (and (> (. team_medical_infos id r) 0) (. mperm edit p)
+    (if (family-role (. mperm role p)) (. mperm confirm p) (staff-editor (. mperm role p)) (not (family-touched c r)) 0)))
+
+;; ---- reminders and who hears (reminder_recipients, MedicalNotifications)
+(def link-rows ((c mq) aid) (arr team_guardianships) ; the athlete's links, by id
+  (let d (. mq d c) (let n (min (team_guardianships.by-athlete_membership_id.count d aid) 200)
+    (let ls (arr n i (team_guardianships.by-athlete_membership_id.nth d aid i)) (let o (sort.order-ints (arr n i (. team_guardianships id (get ls i (zero team_guardianships)))))
+      (arr n i (get ls (get o i 0) (zero team_guardianships))))))))
+(def recips-of ((c mq) (a team_memberships)) (arr int) ; reminder_recipients: user ids, behind the gate
+  (let ls (link-rows c (. team_memberships id a))
+    (let k (search.compact (arr (len ls) i i) (arr (len ls) i (let g (mem c (. team_guardianships guardian_membership_id (get ls i (zero team_guardianships))))
+              (and (bytes.eq (. team_memberships status g) "active") (mrole g "guardian")))))
+      (let us (if (or (own-adult c a) (and (== (len k) 0) (adult-ath c a))) (arr 1 i (. team_memberships user_id a))
+                (arr (len k) i (. team_memberships user_id (mem c (. team_guardianships guardian_membership_id (get ls (get k i 0) (zero team_guardianships)))))))
+        (let h (search.compact (arr (len us) i i) (arr (len us) i (hears-any c (get us i 0)))) (arr (len h) i (get us (get h i 0) 0)))))))
+(def parent-uids ((c mq) (a team_memberships)) (arr int) ; guardians_with_access(athlete).pluck(:user_id), by membership id
+  (if (own-adult c a) (arr 0 i 0)
+    (let ls (link-rows c (. team_memberships id a)) (let gs (ints-sorted (arr (len ls) i (. team_guardianships guardian_membership_id (get ls i (zero team_guardianships)))))
+      (let k (search.compact (arr (len gs) i i) (arr (len gs) i (let g (mem c (get gs i 0)) (and (mrole g "guardian") (tm-ok (. mq d c) g)))))
+        (arr (len k) i (. team_memberships user_id (mem c (get gs (get k i 0) 0)))))))))
+(def coach-uids ((c mq)) (arr int) ; coach_user_ids: the team's active coaches who may read it
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let n (min (team_memberships.by-team.count d tid) 5000)
+    (let ms (arr n i (team_memberships.by-team.nth d tid i))
+      (let k (search.compact (arr n i i) (arr n i (let m (get ms i (zero team_memberships))
+                (and (mrole m "head_coach,coach") (bytes.eq (. team_memberships status m) "active") (users.has d (. team_memberships user_id m))
+                  (> (len (records-role d (. team_memberships user_id m) (. mq t c) m (. mq now c))) 0)))))
+        (ints-sorted (arr (len k) i (. team_memberships user_id (get ms (get k i 0) (zero team_memberships)))))))))))
+(def ints-minus ((a (arr int)) (b (arr int))) (arr int) (let k (search.compact (arr (len a) i i) (arr (len a) i (not (in-ints b (get a i 0))))) (arr (len k) i (get a (get k i 0) 0))))
+(def ints-plus ((a (arr int)) (b (arr int))) (arr int) (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i 0) (get b (- i (len a)) 0))))
+(def ints-uniq ((a (arr int))) (arr int) (let s (ints-sorted a) (let k (search.compact (arr (len s) i i) (arr (len s) i (or (== i 0) (!= (get s i 0) (get s (- i 1) 0)))))
+  (arr (len k) i (get s (get k i 0) 0)))))
+(def trunc255 ((s bytes)) bytes (let cps (utf8.decode s) (if (<= (len cps) 255) s (bytes.concat (utf8.encode (arr 252 i (get cps i 0))) "...")))) ; String#truncate(255)
+(def med-notify ((c mq) (a team_memberships) uid (kind bytes) by (d db)) db ; Notification::TeamMedicalUpdate in the user's language
+  (if (not (users.has d uid)) d
+    (let u (users.get d uid) (let lg (if (has-lang (. users locale u)) (. users locale u) "en")
+      (let k2 (if (and (in-csv "coach_entered,coach_removed,remind_confirm,remind_missing" kind) (== uid (. team_memberships user_id a))) (bytes.concat kind "_own") kind)
+        (let f (mem-first c a) (let an (if (> (len f) 0) f (if (users.has d (. team_memberships user_id a)) (. users name (users.get d (. team_memberships user_id a))) ""))
+          (let bn (if (and (> by 0) (users.has d by)) (. users name (users.get d by)) "")
+            (notifs-ok (notifications.save d (with notifications (notifications.blank) (id (notifications.next-id d)) (type "Notification::TeamMedicalUpdate") (user_id uid)
+              (post_type "TeamMembership") (post_id (. team_memberships id a)) (created_at (. mq now c)) (updated_at (. mq now c))
+              (generic_description (trunc255 (ae.fill (ae.fill (ae.fill (ae.text lg (bytes.concat "tmed." k2)) "athlete" an) "team" (. teams name (. mq t c))) "name" bn))))) d)))))))))
+(def notify-all ((c mq) (a team_memberships) (us (arr int)) (kind bytes) by (d db)) db
+  (for i 0 (len us) dd d (med-notify c a (get us i 0) kind by dd)))
+(def hearing ((c mq) (us (arr int))) (arr int) (let k (search.compact (arr (len us) i i) (arr (len us) i (hears-any c (get us i 0)))) (arr (len k) i (get us (get k i 0) 0))))
+(def told-today ((c mq) aid) (arr int) ; users told about this athlete in the last day
+  (let d (. mq d c) (let n (min (notifications.by-post.count d "TeamMembership" aid) 5000)
+    (let k (search.compact (arr n i i) (arr n i (let r (notifications.by-post.nth d "TeamMembership" aid i)
+              (and (bytes.eq (. notifications type r) "Notification::TeamMedicalUpdate") (> (. notifications created_at r) (time.add-days (. mq now c) -1))))))
+      (arr (len k) i (. notifications user_id (notifications.by-post.nth d "TeamMembership" aid (get k i 0))))))))
+(def family-changed ((c mq) (a team_memberships) coaches (d db)) db
+  (let ps (parent-uids c a) (let st (if coaches (ints-minus (ints-minus (coach-uids c) ps) (told-today c (. team_memberships id a))) (arr 0 i 0))
+    (notify-all c a (hearing c (ints-minus (ints-uniq (ints-plus ps st)) (arr 1 i (. mq uid c)))) "family_changed" (. mq uid c) d))))
+(def family-removed ((c mq) (a team_memberships) (d db)) db
+  (let me (arr 1 i (. mq uid c)) (let ps (ints-minus (parent-uids c a) me) (let st (ints-minus (ints-minus (coach-uids c) ps) me)
+    (notify-all c a (hearing c (ints-uniq ps)) "family_removed_parent" (. mq uid c) (notify-all c a (hearing c (ints-uniq st)) "family_removed" (. mq uid c) d))))))
+(def coach-told ((c mq) (a team_memberships) (kind bytes) (d db)) db ; coach_entered / coach_removed: whoever looks after it, but the coach
+  (notify-all c a (ints-minus (recips-of c a) (arr 1 i (. mq uid c))) kind (. mq uid c) d))
+
+;; ---- the log (TeamMedicalEvent)
+(def med-log ((c mq) (action bytes) (role bytes) aid (data bytes) (d db)) db
+  (let un (if (users.has d (. mq uid c)) (. users name (users.get d (. mq uid c))) "")
+    (case team_medical_events.saved (team_medical_events.save d (with team_medical_events (team_medical_events.blank) (id (team_medical_events.next-id d)) (team_id (. teams id (. mq t c)))
+        (athlete_membership_id aid) (actor_id (max 0 (. mq uid c))) (actor_name (bytes.trim un)) (actor_role role) (action action) (data data) (created_at (. mq now c))))
+      (ok (d2) d2) (taken (i) d))))
+(def log-view ((c mq) aid (role bytes) (d db)) db ; once an hour per person and athlete
+  (let es (ath-events c aid) (let hr (- (. mq now c) 3600000)
+    (if (for i 0 (len es) f 0 (or f (let e (get es i (zero team_medical_events))
+          (and (bytes.eq (. team_medical_events action e) "viewed") (== (. team_medical_events actor_id e) (. mq uid c)) (> (. team_medical_events created_at e) hr))))) d
+      (med-log c "viewed" role aid "{}" d)))))
+
+;; ---- JSON
+(def info-json ((c mq) (r team_medical_infos)) json ; TeamMedicalInfoBlueprint internal
+  (let d (. mq d c) (let m (mi-of (. team_medical_infos payload r)) (let en (last-event c (. team_medical_infos athlete_membership_id r) "created")
+    (let up (. team_medical_infos updated_by_id r) (let cs (. minfo cs m)
+      (S.SerializedTeamMedicalInfo.json (with S.SerializedTeamMedicalInfo (S.SerializedTeamMedicalInfo.default) (id (. team_medical_infos id r))
+        (athlete_membership_id (. team_medical_infos athlete_membership_id r))
+        (emergency_contacts (json.list (arr (/ (len cs) 3) i (S.SerializedTeamMedicalContact.json (with S.SerializedTeamMedicalContact (S.SerializedTeamMedicalContact.default)
+          (name (get cs (* 3 i) "")) (relationship (get cs (+ (* 3 i) 1) "")) (phone (get cs (+ (* 3 i) 2) "")))))))
+        (allergies (. minfo allergies m)) (carries_epinephrine (. minfo epi m)) (conditions (. minfo conditions m)) (medications (. minfo medications m)) (notes (. minfo notes m))
+        (confirmed_at (iso (. team_medical_infos confirmed_at r))) (needs_confirmation (needs-conf c r)) (review_reason (. team_medical_infos review_reason r))
+        (updated_at (iso (. team_medical_infos updated_at r))) (updated_by_name (if (and (> up 0) (users.has d up)) (. users name (users.get d up)) ""))
+        (updated_by_role (. team_medical_infos updated_by_role r))
+        (entered_by_name (if (> (. team_medical_events id en) 0) (. team_medical_events actor_name en) ""))
+        (entered_by_role (if (> (. team_medical_events id en) 0) (. team_medical_events actor_role en) ""))
+        (changed_since_entered (and (> (. team_medical_events id en) 0) (> up 0) (!= (. team_medical_events actor_id en) up)))))))))))
+(def suggested ((c mq) (a team_memberships)) json ; suggested_contacts: the athlete's active linked parents (first 3 links), by link id
+  (let d (. mq d c) (let ls0 (link-rows c (. team_memberships id a))
+    (let k0 (search.compact (arr (len ls0) i i) (arr (len ls0) i (bytes.eq (. team_memberships status (mem c (. team_guardianships guardian_membership_id (get ls0 i (zero team_guardianships))))) "active")))
+      (let ls (arr (min (len k0) 3) i (get ls0 (get k0 i 0) (zero team_guardianships)))
+        (let nm (arr (len ls) i (let u (. team_memberships user_id (mem c (. team_guardianships guardian_membership_id (get ls i (zero team_guardianships))))) (if (users.has d u) (. users name (users.get d u)) "")))
+          (let k (search.compact (arr (len ls) i i) (arr (len ls) i (> (len (bytes.trim (get nm i ""))) 0)))
+            (json.list (arr (len k) i (S.SerializedTeamMedicalContact.json (with S.SerializedTeamMedicalContact (S.SerializedTeamMedicalContact.default)
+              (name (get nm (get k i 0) "")) (relationship (. team_guardianships relationship (get ls (get k i 0) (zero team_guardianships)))) (phone ""))))))))))))
+(def sheet-has ((e team_medical_events) aid) ; data -> 'athlete_ids' @> [aid]
+  (let s (. team_medical_events data e) (let r (json.skip-ws s 0) (and (> (len s) 0) (json.valid s) (== (json.kind s r) 6)
+    (let at (json.field s r "athlete_ids") (and (>= at 0) (== (json.kind s at) 5)
+      (let es (json.elements s at) (for i 0 (len es) f 0 (or f (== (json.int-at s (get es i 0) -1) aid))))))))))
+(def who-key ((e team_medical_events)) bytes
+  (bytes.cat4 (if (> (. team_medical_events actor_id e) 0) (bytes.format-int (. team_medical_events actor_id e)) (. team_medical_events actor_name e))
+    "|" (. team_medical_events action e) (bytes.concat "|" (bytes.format-int (/ (. team_medical_events created_at e) 3600000)))))
+(def access-list ((c mq) (a team_memberships) (r team_medical_infos)) json ; access_list: staff who looked, one per person, action and hour, newest first
+  (let d (. mq d c) (let aid (. team_memberships id a) (let tid (. teams id (. mq t c)) (let es (ath-events c aid)
+    (let del (for i 0 (len es) f (pg.none) (let e (get es i (zero team_medical_events))
+               (if (and (bytes.eq (. team_medical_events action e) "deleted") (family-role (. team_medical_events actor_role e)) (or (== f (pg.none)) (> (. team_medical_events created_at e) f))) (. team_medical_events created_at e) f)))
+      (let cr (for i 0 (len es) f (pg.none) (let e (get es i (zero team_medical_events))
+                (if (and (bytes.eq (. team_medical_events action e) "created") (or (== f (pg.none)) (< (. team_medical_events created_at e) f))) (. team_medical_events created_at e) f)))
+        (let floor (if (!= del (pg.none)) del (!= cr (pg.none)) cr (. team_medical_infos created_at r))
+          (let n (min (team_medical_events.by-team.count d tid) 20000) (let ts (arr n i (team_medical_events.by-team.nth d tid i))
+            (let ko (search.compact (arr (len es) i i) (arr (len es) i (let e (get es i (zero team_medical_events)) (and (bytes.eq (. team_medical_events action e) "viewed")
+                      (in-csv "coach,head_coach,gym_manager" (. team_medical_events actor_role e)) (>= (. team_medical_events created_at e) floor)))))
+              (let ks (search.compact (arr n i i) (arr n i (let e (get ts i (zero team_medical_events)) (and (in-csv "viewed_sheet,printed_sheet" (. team_medical_events action e))
+                        (>= (. team_medical_events created_at e) floor) (sheet-has e aid)))))
+                (let cand (arr (+ (len ko) (len ks)) i (if (< i (len ko)) (get es (get ko i 0) (zero team_medical_events)) (get ts (get ks (- i (len ko)) 0) (zero team_medical_events))))
+                  (let wk (arr (len cand) i (who-key (get cand i (zero team_medical_events))))
+                    (let top (search.compact (arr (len cand) i i) (arr (len cand) i (let e (get cand i (zero team_medical_events))
+                               (not (for j 0 (len cand) f 0 (or f (and (!= i j) (bytes.eq (get wk i "") (get wk j "")) (ev-later (get cand j (zero team_medical_events)) e))))))))
+                      (let o (sort.order-ints-desc (arr (len top) i (let e (get cand (get top i 0) (zero team_medical_events)) (+ (* (. team_medical_events created_at e) 1024) (band (. team_medical_events id e) 1023)))))
+                        (json.list (arr (min (len o) 30) i (let e (get cand (get top (get o i 0) 0) (zero team_medical_events))
+                          (S.SerializedTeamMedicalAccess.json (with S.SerializedTeamMedicalAccess (S.SerializedTeamMedicalAccess.default) (at (iso (. team_medical_events created_at e)))
+                            (name (. team_medical_events actor_name e)) (role (. team_medical_events actor_role e)) (action (. team_medical_events action e)))))))))))))))))))))))
+(def med-payload ((c mq) (a team_memberships) (r team_medical_infos) (p mperm)) json
+  (let has (> (. team_medical_infos id r) 0) (let coach (in-csv "coach,head_coach,gym_manager" (. mperm role p)) (let rem (last-event c (. team_memberships id a) "reminded")
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "info" (if has (info-json c r) (json.null))) (json.f "status" (json.str (if has (medical-status (. mq d c) (. team_memberships id a) (. mq now c)) "missing"))))
+        (json.f+ (json.f "can_edit" (json.bool (. mperm edit p))) (json.f "can_confirm" (json.bool (. mperm confirm p)))))
+      (json.f+ (json.f+ (json.f+ (json.f "can_remove" (json.bool (can-remove c r p))) (json.f "athlete_adult" (json.bool (own-adult c a))))
+          (json.f+ (json.f "viewer_role" (json.nstr (. mperm role p))) (json.f "suggested_contacts" (if (and (. mperm edit p) (not has)) (suggested c a) (json.empty-arr)))))
+        (json.f+ (json.f+ (json.f "can_remind" (json.bool (and coach (not (archived c)) (> (len (recips-of c a)) 0))))
+            (json.f "reminded_at" (if (and coach (> (. team_medical_events id rem) 0)) (json.str (iso (. team_medical_events created_at rem))) (json.null))))
+          (json.f "access" (if (and (. mperm confirm p) has) (access-list c a r) (json.null)))))))))))
+(def med-ok ((c mq) (a team_memberships) (p mperm) (d db)) http.tx (let c1 (with mq c (d d)) (ok-json d (med-payload c1 a (info-of c1 (. team_memberships id a)) p))))
+
+;; ---- the athlete's info: show, save, confirm, remove
+(def med-confirm-row ((c mq) (r team_medical_infos) (role bytes) (d db)) db ; confirm!
+  (let d1 (case team_medical_infos.saved (team_medical_infos.save d (with team_medical_infos r (confirmed_at (. mq now c)) (confirmed_by_id (. mq uid c)) (review_reason "") (updated_at (. mq now c))))
+            (ok (d2) d2) (taken (i) d))
+    (med-log c "confirmed" role (. team_medical_infos athlete_membership_id r) "{}" d1)))
+(def stale-form ((x cx) (cur int)) ; StaleWrite: the form's updated_at is not the row's
+  (let b (. http.request body (. cx q x)) (let r (json.skip-ws b 0) (let md (if (== (json.kind b r) 6) (json.field b r "medical") -1)
+    (let s (bytes.trim (if (and (>= md 0) (== (json.kind b md) 6)) (scalar-text b (json.field b md "updated_at")) ""))
+      (let g (if (== (len s) 0) (pg.none) (time.parse-utc s (pg.none)))
+        (or (!= (== cur (pg.none)) (== g (pg.none))) (and (!= cur (pg.none)) (> (max (- cur g) (- g cur)) 1)))))))))
+(def med-save ((x cx) (c mq) (a team_memberships) (p mperm)) http.tx ; Teams::Medical.save!
+  (let d (. mq d c) (let aid (. team_memberships id a) (let now (. mq now c) (let role (. mperm role p)
+    (let er (if (team_medical_infos.has-by-athlete_membership_id d aid) (team_medical_infos.by-athlete_membership_id d aid) (zero team_medical_infos))
+      (let past (and (> (. team_medical_infos id er) 0) (!= (. team_medical_infos purge_after er) (pg.none)) (< (. team_medical_infos purge_after er) now))
+        (let r0 (if past (zero team_medical_infos) er) (let d0 (if past (team_medical_infos.del d (. team_medical_infos id er)) d)
+          (let created (or (== (. team_medical_infos id r0) 0) (!= (. team_medical_infos purge_after r0) (pg.none)))
+            (let bf (mi-of (. team_medical_infos payload r0)) (let nw (mi-params (. cx q x))
+              (let errs (mi-errors x nw (or (== (. team_medical_infos id r0) 0) (not (bytes.eq (contacts-text (. minfo cs bf)) (contacts-text (. minfo cs nw))))))
+                (let ch (search.compact (arr 6 i i) (arr 6 i (not (bytes.eq (mi-field bf i) (mi-field nw i)))))
+                  (if (stale-form x (if created (pg.none) (. team_medical_infos updated_at r0))) (fail d 409 (tmed-err x "changed_elsewhere"))
+                    (> (len errs) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs errs))))))
+                    (and (not created) (== (len ch) 0))
+                      (med-ok c a p (if (and (family-role role) (needs-conf c r0)) (med-confirm-row c r0 role d0) d0))
+                    (let fam (or (family-role role) created)
+                      (let row (with team_medical_infos (if (> (. team_medical_infos id r0) 0) r0 (with team_medical_infos (team_medical_infos.blank) (id (team_medical_infos.next-id d0)) (created_at now)))
+                                 (team_id (. teams id (. mq t c))) (athlete_membership_id aid) (payload (mi-json nw)) (updated_by_id (. mq uid c)) (updated_by_role role)
+                                 (purge_after (. team_medical_infos purge_after (team_medical_infos.blank))) (updated_at now)
+                                 (confirmed_at (if fam now (. team_medical_infos confirmed_at r0))) (confirmed_by_id (if fam (. mq uid c) (. team_medical_infos confirmed_by_id r0)))
+                                 (review_reason (if fam "" (. team_medical_infos review_reason r0))))
+                        (let d1 (case team_medical_infos.saved (team_medical_infos.save d0 row) (ok (d2) d2) (taken (i) d0))
+                          (let d2 (med-log c (if created "created" "updated") role aid
+                                    (bytes.cat3 "{\"fields\": [" (bytes.join (arr (len ch) i (bytes.concat (if (> i 0) ", " "") (json.quote (mi-name (get ch i 0)))))) "]}") d1)
+                            (let c2 (with mq c (d d2))
+                              (med-ok c a p (if (staff-editor role) (coach-told c2 a "coach_entered" d2) (family-changed c2 a (not created) d2)))))))))))))))))))))))
+(def med-remove ((x cx) (c mq) (a team_memberships) (p mperm)) http.tx
+  (let d (. mq d c) (let r (info-of c (. team_memberships id a))
+    (if (== (. team_medical_infos id r) 0) (if (. mperm confirm p) (med-ok c a p d) (fail d 404 (team-error x "common.not_found")))
+      (not (can-remove c r p)) (fail d 403 (tmed-err x "cannot_remove"))
+      (let d1 (med-log c "deleted" (. mperm role p) (. team_memberships id a) "{}" (team_medical_infos.del d (. team_medical_infos id r)))
+        (let c1 (with mq c (d d1)) (med-ok c a p (if (family-role (. mperm role p)) (family-removed c1 a d1) (coach-told c1 a "coach_removed" d1)))))))))
+
+;; ---- reminders (remind!)
+(def remind-due ((c mq) (a team_memberships)) ; missing or stale, not reminded in the last day, someone to ask
+  (let aid (. team_memberships id a) (let rem (last-event c aid "reminded")
+    (and (not (bytes.eq (medical-status (. mq d c) aid (. mq now c)) "complete"))
+      (or (== (. team_medical_events id rem) 0) (< (. team_medical_events created_at rem) (time.add-days (. mq now c) -1)))
+      (> (len (recips-of c a)) 0)))))
+(def remind-one ((c mq) (a team_memberships) (role bytes) (d db)) db
+  (let c1 (with mq c (d d)) (let us (recips-of c1 a) (let st (medical-status d (. team_memberships id a) (. mq now c))
+    (notify-all c1 a us (if (bytes.eq st "stale") "remind_confirm" "remind_missing") 0
+      (med-log c1 "reminded" role (. team_memberships id a) (bytes.cat3 "{\"recipients\": " (bytes.format-int (len us)) "}") d))))))
+(def med-remind ((x cx) (c mq) (as (arr team_memberships)) (role bytes) one) http.tx
+  (let due (search.compact (arr (len as) i i) (arr (len as) i (remind-due c (get as i (zero team_memberships)))))
+    (let d (for i 0 (len due) dd (. mq d c) (remind-one c (get as (get due i 0) (zero team_memberships)) role dd))
+      (if (and one (== (len due) 0))
+          (let adult-only (and (. teams adult (. mq t c)) (not (for i 0 (min (team_memberships.by-team.count d (. teams id (. mq t c))) 5000) f 0
+                             (or f (let m (team_memberships.by-team.nth d (. teams id (. mq t c)) i) (and (mrole m "guardian") (tm-ok d m)))))))
+            (fail d 422 (tmed-err x (if adult-only "nobody_to_remind_adult" "nobody_to_remind"))))
+        (ok-json d (json.obj (json.f "reminded_count" (json.int (len due)))))))))
+(def active-athletes ((c mq)) (arr team_memberships) ; team.memberships.active.athletes, by id
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let n (min (team_memberships.by-team.count d tid) 5000)
+    (let ms (arr n i (team_memberships.by-team.nth d tid i)) (let ids (ints-sorted (arr n i (let m (get ms i (zero team_memberships))
+              (if (and (mrole m "athlete") (bytes.eq (. team_memberships status m) "active")) (. team_memberships id m) 0))))
+      (let k (search.compact (arr (len ids) i i) (arr (len ids) i (> (get ids i 0) 0))) (arr (len k) i (mem c (get ids (get k i 0) 0))))))))))
+
+;; ---- mine and the emergency sheet
+(def mine-json ((c mq) (m team_memberships)) json ; Teams::Medical.mine as TeamMedicalMineBlueprint rows
+  (let d (. mq d c)
+    (let as (if (or (== (. team_memberships id m) 0) (archived c)) (arr 0 i (zero team_memberships))
+              (mrole m "guardian")
+                (if (role-conflict c m) (arr 0 i (zero team_memberships))
+                  (let n (min (team_guardianships.by-guardian.count d (. team_memberships id m)) 200)
+                    (let ids (ints-sorted (arr n i (let a (mem c (. team_guardianships athlete_membership_id (team_guardianships.by-guardian.nth d (. team_memberships id m) i)))
+                               (if (and (mrole a "athlete") (bytes.eq (. team_memberships status a) "active") (not (own-adult c a))) (. team_memberships id a) 0))))
+                      (let k (search.compact (arr n i i) (arr n i (> (get ids i 0) 0))) (arr (len k) i (mem c (get ids (get k i 0) 0)))))))
+              (and (mrole m "athlete") (adult-ath c m)) (arr 1 i m) (arr 0 i (zero team_memberships)))
+      (json.list (arr (len as) i (let a (get as i (zero team_memberships)) (let uid (. team_memberships user_id a) (let has (users.has d uid) (let r (info-of c (. team_memberships id a))
+        (S.SerializedTeamMedicalMine.json (with S.SerializedTeamMedicalMine (S.SerializedTeamMedicalMine.default) (membership_id (. team_memberships id a))
+          (name (if has (. users name (users.get d uid)) "")) (first_name (mem-first c a)) (own (== uid (. mq uid c)))
+          (child_profile (kid-user c uid)) (status (medical-status d (. team_memberships id a) (. mq now c))) (review_reason (. team_medical_infos review_reason r)))))))))))))
+(def sheet-athletes ((c mq)) (arr team_memberships) ; every active athlete, by lowercased name, then id
+  (let d (. mq d c) (let as (active-athletes c)
+    (let o (sort.order-bytes (arr (len as) i (let a (get as i (zero team_memberships)) (let u (. team_memberships user_id a)
+              (bytes.cat3 (case.lower (if (users.has d u) (. users name (users.get d u)) "")) "\t" (bytes.slice (bytes.format-int (+ 1000000000000 (. team_memberships id a))) 1 13))))))
+      (arr (len as) i (get as (get o i 0) (zero team_memberships)))))))
+(def sheet-row ((c mq) (a team_memberships)) json ; TeamMedicalSheetRowBlueprint
+  (let d (. mq d c) (let aid (. team_memberships id a) (let uid (. team_memberships user_id a) (let r (info-of c aid) (let rem (last-event c aid "reminded")
+    (let n (min (team_group_memberships.by-team_membership_id.count d aid) 500)
+      (S.SerializedTeamMedicalSheetRow.json (with S.SerializedTeamMedicalSheetRow (S.SerializedTeamMedicalSheetRow.default) (membership_id aid)
+        (name (if (users.has d uid) (. users name (users.get d uid)) "")) (profile_image_url (if (users.has d uid) (profile-image (users.get d uid) (. mq im c)) ""))
+        (birth_year (if (== (. team_memberships birth_year a) (pg.none)) (json.none) (. team_memberships birth_year a)))
+        (group_ids (ints-sorted (arr n i (. team_group_memberships team_group_id (team_group_memberships.by-team_membership_id.nth d aid i)))))
+        (status (medical-status d aid (. mq now c))) (rsvp_status "") (can_remind (> (len (recips-of c a)) 0))
+        (reminded_at (if (> (. team_medical_events id rem) 0) (iso (. team_medical_events created_at rem)) ""))
+        (info (if (> (. team_medical_infos id r) 0) (info-json c r) (json.null))))))))))))
+(def emergency-number ((g gyms)) bytes ; "" for none
+  (let cc (case.upper (. gyms country_code g))
+    (if (in-csv "CA,US,MX" cc) "911" (bytes.eq cc "GB") "999" (bytes.eq cc "IE") "112 / 999" (bytes.eq cc "AU") "000" (bytes.eq cc "NZ") "111"
+      (bytes.eq cc "JP") "119" (bytes.eq cc "CH") "144"
+      (in-csv "AT,BE,BG,HR,CY,CZ,DK,EE,FI,FR,DE,GR,HU,IS,IT,LV,LI,LT,LU,MT,NL,NO,PL,PT,RO,SK,SI,ES,SE" cc) "112" "")))
+(def sheet-log ((c mq) (action bytes) (role bytes) (as (arr team_memberships)) (shared bytes) (d db)) db ; log_sheet!
+  (med-log c action role 0
+    (jb (arr 4 i (if (== i 0) "athletes" (== i 1) "athlete_ids" (== i 2) "event_id" "shared"))
+        (arr 4 i (if (== i 0) (bytes.format-int (len as)) (== i 1) (bytes.cat3 "[" (bytes.join (arr (len as) k (bytes.concat (if (> k 0) ", " "") (bytes.format-int (. team_memberships id (get as k (zero team_memberships))))))) "]")
+                   (== i 2) "null" shared))) d))
+(def event-of ((c mq) id) (let d (. mq d c) (and (> id 0) (team_events.has d id) (let e (team_events.get d id) ; a team event not cancelled (the sheet for it is not ported)
+  (and (== (. team_events team_id e) (. teams id (. mq t c))) (== (. team_events cancelled_at e) (pg.none)))))))
+(def med-sheet ((x cx) (c mq) (sr bytes)) http.tx
+  (let as (sheet-athletes c) (let d (sheet-log c "viewed_sheet" sr as "" (. mq d c))
+    (ok-json d (json.obj (json.f+ (json.f+ (json.f "athletes" (json.list (arr (len as) i (sheet-row c (get as i (zero team_memberships)))))) (json.f "event" (json.null)))
+      (json.f+ (json.f+ (json.f "can_edit" (json.bool (and (staff-editor sr) (not (archived c))))) (json.f "gym_name" (json.str (. gyms name (. mq g c)))))
+        (json.f+ (json.f "emergency_number" (json.nstr (emergency-number (. mq g c)))) (json.f "generated_at" (json.str (iso (. mq now c))))))))))))
+(def med-printed ((x cx) (c mq) (sr bytes)) http.tx
+  (let q (. cx q x) (let s (bytes.trim (params.str q "shared")) (let as (sheet-athletes c)
+    (let d (sheet-log c "printed_sheet" sr as (if (or (== (len s) 0) (bytes.eq s "false")) "null" "true") (. mq d c))
+      (ok-json d (json.obj (json.f+ (json.f "ok" (json.bool 1)) (json.f "athletes" (json.int (len as)))))))))))
+
+;; ---- routes
+(def athlete-path ((q http.request) (tail bytes)) (route.match (bytes.concat "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical" tail) (. http.request path q)))
+(def med-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (or (route.is q "GET" "/api/gyms/:gym/teams/:team/medical/*") (route.is q "POST" "/api/gyms/:gym/teams/:team/medical/*")
+            (athlete-path q "") (athlete-path q "/*"))
+        (med-route x)
+      (profile-calls x))))
+(def med-route ((x cx)) http.tx
+  (let tid (team-at x) (let q (. cx q x)
+    (if (<= tid 0) (fail (. cx db x) 404 (team-error x "common.not_found"))
+      (let c0 (mq-of x tid) (let d0 (. mq d c0) (let m (tm-of d0 tid (. mq uid c0))
+        (let gl (and (mrole m "guardian") (or (route.get q "/api/gyms/:gym/teams/:team/medical/mine") (linked c0 (. team_memberships id m) (route.id q 7))))
+        (let d (if (and (or (mrole m "head_coach,coach") gl) (role-conflict c0 m)) (flag-conflict c0 m d0) d0) (let c (with mq c0 (d d))
+          (let sr (if (> (. mq uid c) 0) (records-role d (. mq uid c) (. mq t c) m (. mq now c)) "")
+            (let coach-only (or (route.get q "/api/gyms/:gym/teams/:team/medical/sheet") (route.post q "/api/gyms/:gym/teams/:team/medical/sheet/printed")
+                                (route.post q "/api/gyms/:gym/teams/:team/medical/remind_all") (athlete-path q "/remind"))
+              (let writes (and (or (route.is q "POST" "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical") (route.is q "DELETE" "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical")
+                                   (athlete-path q "/confirm") (athlete-path q "/destroy") (athlete-path q "/remind") (route.post q "/api/gyms/:gym/teams/:team/medical/remind_all"))
+                               (not (route.method-ok (. http.request method q) "GET")))
+                (if (and (== (. team_memberships id m) 0) (== (len sr) 0)) (fail d 404 (team-error x "common.not_found"))
+                  (and coach-only (== (len sr) 0))
+                    (if (and (tm-coach m) (role-conflict c m)) (fail d 403 (ae.fill (ae.fill (tmed-err x "paused_self") "team" (. teams name (. mq t c))) "gym" (. gyms name (. mq g c))))
+                      (fail d 403 (team-error x "common.coaches_only")))
+                  (and writes (archived c)) (fail d 422 (team-error x "common.team_archived"))
+                  (route.get q "/api/gyms/:gym/teams/:team/medical/mine") (ok-json d (json.obj (json.f "athletes" (mine-json c m))))
+                  (and coach-only (not (athlete-path q "/remind")) (params.has q "event_id") (> (len (bytes.trim (params.str q "event_id"))) 0) (not (event-of c (params.to-i (bytes.trim (params.str q "event_id"))))))
+                    (fail d 404 (team-error x "common.not_found"))
+                  (route.get q "/api/gyms/:gym/teams/:team/medical/sheet") (med-sheet x c sr)
+                  (route.post q "/api/gyms/:gym/teams/:team/medical/sheet/printed") (med-printed x c sr)
+                  (route.post q "/api/gyms/:gym/teams/:team/medical/remind_all") (med-remind x c (active-athletes c) sr 0)
+                  (let a (med-athlete c (route.id q 7))
+                    (if (== (. team_memberships id a) 0) (fail d 404 (team-error x "common.not_found"))
+                      (athlete-path q "/remind") (med-remind x c (arr 1 i a) sr 1)
+                      (let p (mperms c a m sr)
+                        (if (not (. mperm view p)) (fail d 404 (team-error x "common.not_found"))
+                          (route.get q "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical")
+                            (let r (info-of c (. team_memberships id a)) (med-ok c a p (if (> (. team_medical_infos id r) 0) (log-view c (. team_memberships id a) (. mperm role p) d) d)))
+                          (athlete-path q "/confirm")
+                            (if (not (. mperm confirm p)) (fail d 403 (tmed-err x "cannot_confirm"))
+                              (let r (info-of c (. team_memberships id a)) (if (== (. team_medical_infos id r) 0) (fail d 422 (tmed-err x "nothing_to_confirm"))
+                                (med-ok c a p (med-confirm-row c r (. mperm role p) d)))))
+                          (or (route.is q "DELETE" "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical") (athlete-path q "/destroy")) (med-remove x c a p)
+                          (route.post q "/api/gyms/:gym/teams/:team/athletes/:membership_id/medical")
+                            (if (not (. mperm edit p)) (fail d 403 (tmed-err x "cannot_edit"))
+                              (let b (. http.request body q) (let r0 (json.skip-ws b 0) (let md (if (and (params.json-body q) (== (json.kind b r0) 6)) (json.field b r0 "medical") -1)
+                                (if (not (and (>= md 0) (== (json.kind b md) 6))) (fail d 422 (tmed-err x "nothing_sent")) (med-save x c a p))))))
+                          (fail d 404 "Not found")))))))))))))))))))
+
