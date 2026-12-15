@@ -279,7 +279,10 @@ def run(trace, a, cols, files, keys, worker=None):
         jdiff(json.loads(rs["body"]), json.loads(body), "$", ign, diffs)
     except ValueError:
         if rs["body"].strip() != body.strip():
-            diffs.append(f"body: Rails {rs['body'][:80]!r}, Pure {body[:80]!r}")
+            rb, pb = rs["body"].strip(), body.strip()
+            at = next((i for i in range(min(len(rb), len(pb))) if rb[i] != pb[i]), min(len(rb), len(pb)))
+            at = max(0, at - 30)  # from just before the first difference
+            diffs.append(f"body at {at}: Rails {rb[at:at + 80]!r}, Pure {pb[at:at + 80]!r}")
     diffs += rowdiff(cols, rails_post, pure_post, set(a.ignore_col), ("Rails", "Pure"))
     diffs += [f"{t} (no table in the port): Rails writes it" for t in missing]
     raw = {t: [l for l in v.split("\n") if l] for t, v in tr["post"].items()}
