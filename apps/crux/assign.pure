@@ -458,7 +458,7 @@
 ;; ---- routes
 (def asg-calls ((x cx)) http.tx
   (let q (. cx q x)
-    (if (or (route.get q "/api/gyms/:gym/teams/:team/assignments") (route.get q "/api/gyms/:gym/teams/:team/assignments/:id")) (asg-route x)
+    (if (or (route.get q "/api/gyms/:gym/teams/:team/assignments") (and (route.get q "/api/gyms/:gym/teams/:team/assignments/:id") (not (bytes.eq (route.seg q 7) "copy_week_preview")))) (asg-route x)
       (asgw-calls x))))
 (def asg-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
