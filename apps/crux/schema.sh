@@ -57,6 +57,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_chat_message_id", "body", "edited_by_id", "created_at" FROM "team_chat_message_revisions" ORDER BY "id") TO 'team_chat_message_revisions.copy'
 \copy (SELECT "id", "team_id", "sender_id", "body", "edited_at", "deleted_at", "removed_at", "removed_by_id", "client_key", "created_at", "updated_at" FROM "team_chat_messages" ORDER BY "id") TO 'team_chat_messages.copy'
 \copy (SELECT "id", "team_id", "enabled_at", "enabled_by_id", "announcement_only", "created_at", "updated_at" FROM "team_chats" ORDER BY "id") TO 'team_chats.copy'
+\copy (SELECT "id", "team_id", "child_user_id", "parent_user_id", "source", "team_invitation_id", "team_registration_athlete_id", "child_name", "child_birth_year", "signer_name", "parent_account_name", "parent_email", "declaration", "declaration_version", "locale", "signed_at", "ip_address", "user_agent", "profile_deleted_at", "created_at", "updated_at" FROM "team_child_consents" ORDER BY "id") TO 'team_child_consents.copy'
 \copy (SELECT "id", "team_conversation_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "emailed_at", "left_at", "created_at", "updated_at", "left_reason" FROM "team_conversation_members" ORDER BY "id") TO 'team_conversation_members.copy'
 \copy (SELECT "id", "team_id", "coach_membership_id", "guardian_membership_id", "last_message_at", "coach_last_read_at", "guardian_last_read_at", "created_at", "updated_at", "kind", "athlete_membership_id" FROM "team_conversations" ORDER BY "id") TO 'team_conversations.copy'
 \copy (SELECT "id", "team_id", "kind", "title", "description", "location", "starts_at", "ends_at", "all_day", "series_id", "competition_id", "team_group_id", "rsvp_enabled", "cancelled_at", "created_by_id", "created_at", "updated_at", "former_group_name", "cancel_reason", "rsvp_from", "ask_everyone", "rescheduled_at" FROM "team_events" ORDER BY "id") TO 'team_events.copy'
@@ -141,6 +142,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_chat_message_revisions=team_chat_message_revisions.copy \
   --rows load.team_chat_messages=team_chat_messages.copy \
   --rows load.team_chats=team_chats.copy \
+  --rows load.team_child_consents=team_child_consents.copy \
   --rows load.team_conversation_members=team_conversation_members.copy \
   --rows load.team_conversations=team_conversations.copy \
   --rows load.team_events=team_events.copy \

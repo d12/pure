@@ -1,0 +1,315 @@
+; Team assignments: workout notes (Api::Teams::AssignmentNotesController, Teams::AssignmentNotes) and training entries
+; (Api::Teams::AssignmentLogsController, Teams::AssignmentTraining: logs and ratings). Loads after asgw.pure;
+; asgw-calls falls through to asgt-calls, then profile-calls.
+
+(def note-refusal ((code bytes) (msg bytes)) bytes ; Refused with a code: { errors, error_code }
+  (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i msg))) (json.f "error_code" (json.str code))))))
+(def tt ((w wc) (key bytes)) bytes (team-error (. wc x w) key)) ; ErrorCopy.t(key)
+(def w-uid ((w wc)) (. mq uid (w-c w)))
+(def w-today ((w wc)) (today (w-c w)))
+(def athlete-param ((w wc)) team_memberships ; athlete_param: the viewer when they're an athlete and name nobody, else the team's membership named (id 0: none)
+  (let c (w-c w) (let b (w-b w) (let m (. av m (. ac v (. wc y w))) (let s (jf b 0 "athlete_membership_id")
+    (if (and (not (pres s)) (mrole m "athlete") (bytes.eq (. team_memberships status m) "active")) m
+      (let mm (mem c (params.to-i s)) (if (and (pres s) (== (. team_memberships team_id mm) (. teams id (. mq t c)))) mm (zero team_memberships)))))))))
+(def readable ((w wc) (a team_memberships)) ; AssignmentTraining.visible_to?
+  (and (> (w-uid w) 0) (> (. team_memberships id a) 0) (or (staff-on (w-c w)) (in-ints (. av ids (. ac v (. wc y w))) (. team_memberships id a)))))
+(def author-role ((w wc) (a team_memberships)) bytes ; AssignmentNotes.author_role: coach, athlete, guardian or ""
+  (let c (w-c w) (let uid (w-uid w)
+    (if (<= uid 0) "" (staff-on c) "coach"
+      (and (== (. team_memberships user_id a) uid) (not (kid-user c uid))) "athlete"
+      (and (manages-kid (. wc y w) a) (> (. team_memberships id (. av m (. ac v (. wc y w)))) 0)) "guardian" ""))))
+(def in-aud ((w wc) (t team_assignments) (a team_memberships)) ; in_audience?
+  (and (bytes.eq (. team_memberships status a) "active") (mrole a "athlete")
+    (let au (asg-aud (. wc y w) t) (for i 0 (len au) f 0 (or f (== (. team_memberships id (get au i (zero team_memberships))) (. team_memberships id a)))))))
+(def write-refusal ((w wc) (t team_assignments) (a team_memberships) (role bytes)) bytes ; check_writable!: the refusal body, "" if writable
+  (let c (w-c w) (if (not (asg-writable c t)) (note-refusal "not_open" (tt w "training.not_open"))
+    (== (len role) 0) (note-refusal "no_role" (tt w "notes.cannot_write"))
+    (not (in-aud w t a)) (note-refusal "not_in_audience" (tt w "notes.not_in_audience"))
+    (not (or (plain-dm c (. team_memberships id a)) (> (len (parents-of c (. team_memberships id a))) 0))) (note-refusal "no_parent" (tt w "notes.no_parent")) "")))
+(def truncate ((s bytes) n) bytes (if (<= (utf8.count s) n) s (bytes.concat (utf8.slice s 0 (- n 3)) "..."))) ; String#truncate
+(def item-title ((c mq) (it team_assignment_items)) bytes ; AssignmentNotes.item_title
+  (let d (. mq d c) (let k (. team_assignment_items kind_ it)
+    (let t (if (bytes.eq k "climb") (let cid (. team_assignment_items climb_id it) (if (not (climbs.has d cid)) "" (pres (. climbs name (climbs.get d cid))) (. climbs name (climbs.get d cid)) (. climbs grade (climbs.get d cid))))
+             (bytes.eq k "exercise") (ex-name c it)
+             (bytes.eq k "volume") (let gn (grade-nm d (. team_assignment_items min_grade_id it)) (let mx (. team_assignment_items max_grade_id it)
+               (bytes.concat (bytes.cat3 (bytes.format-int (max 0 (. team_assignment_items target_count it))) " × " gn) (if (> mx 0) (bytes.concat "–" (grade-nm d mx)) "+"))))
+             (. team_assignment_items title it))
+      (truncate t 120)))))
+(def grade-nm ((d db) id) bytes (if (gym_grades.has d id) (. gym_grades name (gym_grades.get d id)) ""))
+(def body-errs ((b bytes) (key bytes)) bytes ; TeamAssignmentNote validations on body and client_key
+  (errs-of (arr 2 i (if (== i 0) (if (== (len b) 0) "Body can't be blank" (too-long b 1000 "Body")) (too-long key 64 "Client key")))))
+
+;; ---- notes
+(def note-of ((c mq) aid mid uid (key bytes)) team_assignment_notes ; by (athlete, author, client_key), id 0 for none
+  (let d (. mq d c) (let n (min (team_assignment_notes.by-athlete.count d mid) 20000)
+    (for i 0 n f (zero team_assignment_notes) (let r (team_assignment_notes.by-athlete.nth d mid i)
+      (if (and (== (. team_assignment_notes author_id r) uid) (bytes.eq (. team_assignment_notes client_key r) key)) r f))))))
+(def note-answer ((d db) status (r team_assignment_notes) (c mq)) http.tx
+  (tx d (http.json status (json.bytes (json.obj (json.f "note" (note-json (with mq c (d d)) r)))))))
+(def note-create ((w wc) (t team_assignments)) http.tx ; POST .../assignments/:id/notes
+  (let c (w-c w) (let d (w-d w) (let b (w-b w) (let x (. wc x w) (let a (athlete-param w) (let role (author-role w a)
+    (if (not (readable w a)) (fail d 404 (not-found x "record" ""))
+      (== (len role) 0) (fail d 404 (not-found x "record" ""))
+      (let iid (if (pres (jf b 0 "item_id")) (params.to-i (jf b 0 "item_id")) 0) (let it (item-by (all-items c (. team_assignments id t)) iid)
+        (if (and (pres (jf b 0 "item_id")) (== (. team_assignment_items id it) 0)) (fail d 404 (not-found x "record" ""))
+          (let rf (write-refusal w t a role) (let key (bytes.trim (jf b 0 "client_key")) (let ex (if (pres key) (note-of c (. team_assignments id t) (. team_memberships id a) (w-uid w) key) (zero team_assignment_notes))
+            (if (> (len rf) 0) (tx d (http.json 422 rf))
+              (> (. team_assignment_notes id ex) 0) (if (== (. team_assignment_notes team_assignment_id ex) (. team_assignments id t)) (note-answer d 201 ex c) (tx d (http.json 422 (note-refusal "key_reused" (tt w "training.key_reused")))))
+              (let body (bytes.trim (jf b 0 "body")) (let e (body-errs body key)
+                (if (> (len e) 0) (tx d (http.json 422 (note-refusal "invalid" e)))
+                  (let u (users.get d (w-uid w)) (let r (with team_assignment_notes (team_assignment_notes.blank) (id (team_assignment_notes.next-id d)) (team_assignment_id (. team_assignments id t))
+                      (athlete_membership_id (. team_memberships id a)) (team_assignment_item_id iid) (item_title (if (> iid 0) (item-title c it) "")) (author_id (w-uid w)) (author_name (. users name u))
+                      (author_role role) (body body) (client_key key) (consent_version (consent-version w a role)) (created_at (. mq now c)) (updated_at (. mq now c)))
+                    (note-answer (case team_assignment_notes.saved (team_assignment_notes.save d r) (ok (d2) d2) (taken (z) d)) 201 r c)))))))))))))))))))))
+(def note-find ((w wc) (t team_assignments) id) team_assignment_notes ; the assignment's note the viewer may read, id 0 for none
+  (let d (w-d w) (if (not (team_assignment_notes.has d id)) (zero team_assignment_notes)
+    (let r (team_assignment_notes.get d id)
+      (if (and (== (. team_assignment_notes team_assignment_id r) (. team_assignments id t)) (readable w (mem (w-c w) (. team_assignment_notes athlete_membership_id r)))) r (zero team_assignment_notes))))))
+(def note-save ((d db) (r team_assignment_notes)) db (case team_assignment_notes.saved (team_assignment_notes.save d r) (ok (d2) d2) (taken (z) d)))
+(def note-update ((w wc) (r team_assignment_notes)) http.tx ; .../notes/:note_id/update { body }
+  (let c (w-c w) (let d (w-d w) (let t (team_assignments.get d (. team_assignment_notes team_assignment_id r)) (let a (mem c (. team_assignment_notes athlete_membership_id r))
+    (if (!= (. team_assignment_notes author_id r) (w-uid w)) (tx d (http.json 422 (note-refusal "not_author" (tt w "notes.author_only"))))
+      (or (!= (. team_assignment_notes deleted_at r) (pg.none)) (!= (. team_assignment_notes hidden_at r) (pg.none))) (tx d (http.json 422 (note-refusal "gone" (tt w "notes.gone"))))
+      (let rf (write-refusal w t a (author-role w a)) (let body (bytes.trim (jf (w-b w) 0 "body")) (let e (body-errs body (. team_assignment_notes client_key r))
+        (if (> (len rf) 0) (tx d (http.json 422 rf))
+          (bytes.eq body (. team_assignment_notes body r)) (note-answer d 200 r c)
+          (> (len e) 0) (tx d (http.json 422 (note-refusal "invalid" e)))
+          (let d1 (case team_assignment_note_revisions.saved (team_assignment_note_revisions.save d (with team_assignment_note_revisions (team_assignment_note_revisions.blank)
+                      (id (team_assignment_note_revisions.next-id d)) (team_assignment_note_id (. team_assignment_notes id r)) (body (. team_assignment_notes body r)) (created_at (. mq now c))))
+                    (ok (d2) d2) (taken (z) d))
+            (let r2 (with team_assignment_notes r (body body) (edited_at (. mq now c)) (updated_at (. mq now c))) (note-answer (note-save d1 r2) 200 r2 c)))))))))))))
+(def note-destroy ((w wc) (r team_assignment_notes)) http.tx ; .../notes/:note_id/destroy: the author's, soft
+  (let c (w-c w) (let d (w-d w)
+    (if (!= (. team_assignment_notes author_id r) (w-uid w)) (tx d (http.json 422 (note-refusal "not_author" (tt w "notes.author_only"))))
+      (!= (. team_assignment_notes deleted_at r) (pg.none)) (note-answer d 200 r c)
+      (let r2 (with team_assignment_notes r (deleted_at (. mq now c)) (deleted_by_id (w-uid w)) (updated_at (. mq now c))) (note-answer (note-save d r2) 200 r2 c))))))
+(def note-hide ((w wc) (r team_assignment_notes)) http.tx ; .../notes/:note_id/hide: head coaches and gym managers, not their own
+  (let c (w-c w) (let d (w-d w) (let role (records-role d (w-uid w) (. mq t c) (. av m (. ac v (. wc y w))) (. mq now c))
+    (if (not (or (bytes.eq role "head_coach") (bytes.eq role "gym_manager"))) (tx d (http.json 422 (note-refusal "not_head_coach" (tt w "notes.head_coaches_hide"))))
+      (== (. team_assignment_notes author_id r) (w-uid w)) (tx d (http.json 422 (note-refusal "own_note" (tt w "notes.own_hide"))))
+      (!= (. team_assignment_notes hidden_at r) (pg.none)) (note-answer d 200 r c)
+      (let r2 (with team_assignment_notes r (hidden_at (. mq now c)) (hidden_by_id (w-uid w)) (updated_at (. mq now c)))
+        (let d1 (chat-event-on c "note_hidden" (mem c (. team_assignment_notes athlete_membership_id r)) (arr 1 i "note_id") (arr 1 i (bytes.format-int (. team_assignment_notes id r))) (note-save d r2))
+          (note-answer d1 200 r2 c))))))))
+(def note-read ((w wc) (t team_assignments)) http.tx ; .../notes/read { athlete_membership_id }: read up to now
+  (let c (w-c w) (let d (w-d w) (let a (athlete-param w) (let uid (w-uid w) (let aid (. team_assignments id t) (let mid (. team_memberships id a)
+    (if (not (readable w a)) (fail d 404 (not-found (. wc x w) "record" ""))
+      (let n (min (team_assignment_note_reads.by-user.count d uid) 20000)
+        (let old (for i 0 n f (zero team_assignment_note_reads) (let r (team_assignment_note_reads.by-user.nth d uid i)
+                   (if (and (== (. team_assignment_note_reads team_assignment_id r) aid) (== (. team_assignment_note_reads athlete_membership_id r) mid)) r f)))
+          (let r (if (> (. team_assignment_note_reads id old) 0) (with team_assignment_note_reads old (read_at (. mq now c)))
+                   (with team_assignment_note_reads (team_assignment_note_reads.blank) (id (team_assignment_note_reads.next-id d)) (user_id uid) (team_assignment_id aid) (athlete_membership_id mid) (read_at (. mq now c))))
+            (tx (case team_assignment_note_reads.saved (team_assignment_note_reads.save d r) (ok (d2) d2) (taken (z) d)) (http.json 200 "{\"ok\":true}")))))))))))))
+
+;; ---- training entries (logs) and ratings (feels)
+(def may-log ((w wc) (t team_assignments) (a team_memberships)) ; AssignmentTraining.can_log?
+  (let c (w-c w) (let uid (w-uid w)
+    (and (> uid 0) (> (. team_memberships id a) 0) (== (. team_memberships team_id a) (. teams id (. mq t c))) (in-aud w t a)
+      (or (staff-on c) (== (. team_memberships user_id a) uid)
+        (and (kid-user c (. team_memberships user_id a)) (manages-kid (. wc y w) a) (> (. team_memberships id (. av m (. ac v (. wc y w)))) 0)))))))
+(def open-error ((w wc) (t team_assignments)) bytes ; check_open!: the error text, "" if open
+  (if (archived (w-c w)) (tt w "common.team_archived") (or (not (asg-pub t)) (asg-archived t)) (tt w "training.not_open") ""))
+(def date-text ((w wc) day) bytes ; Assignments.date_text in the request's language
+  (let lg (lang-of (. wc x w)) (let cv (time.civil day)
+    (ae.fill (ae.fill (ae.fill (ae.text lg "tan.date") "weekday" (ae.text lg (bytes.concat "tan.weekday_" (bytes.format-int (wday day)))))
+      "month" (ae.text lg (bytes.concat "tan.month_" (bytes.format-int (. time.date m cv))))) "day" (bytes.format-int (. time.date d cv))))))
+(def log-date ((w wc) (t team_assignments)) int ; assign!'s date: the day, or -1 - (index of the error: 0 bad_date, 1 before_published, 2 after_window)
+  (let b (w-b w) (let c (w-c w) (let td (w-today w) (let s (jf b 0 "date") (let day (if (pres s) (iso-day s) td) (let pd (pub-day c t) (let last (counts-until c t)
+    (if (or (== day (pg.none)) (> day td) (< day (- td 60))) -1 (and (>= pd 0) (< day pd)) -2 (and (>= last 0) (> day last)) -3 day)))))))))
+(def date-error ((w wc) (t team_assignments) code) bytes
+  (let c (w-c w) (if (== code -1) (tt w "training.bad_date") (== code -2) (tt w "training.before_published")
+    (let pd (pub-day c t) (let st (. team_assignments starts_on t) (let first (if (== st (pg.none)) pd (max pd st)) (let last (counts-until c t)
+      (ae.fill (ae.fill (ae.fill (tt w "training.after_window") "first" (date-text w first)) "last" (date-text w last)) "date" (date-text w last)))))))))
+(def float-ok ((s bytes)) ; Float(s) accepts it: [+-]digits[.digits][e[+-]digits]
+  (let t (bytes.trim s) (let n (len t) (let i0 (or (== (bget t 0 0) 45) (== (bget t 0 0) 43))
+    (let i1 (while i i0 n j i0 (and (< j n) (params.digit (bget t j 0))) (+ j 1))
+      (and (> i1 i0) (let i2 (if (and (== (bget t i1 0) 46) (params.digit (bget t (+ i1 1) 0))) (while i (+ i1 1) n j (+ i1 1) (and (< j n) (params.digit (bget t j 0))) (+ j 1)) i1)
+        (let i3 (if (and (or (== (bget t i2 0) 101) (== (bget t i2 0) 69)) (< (+ i2 1) n))
+                  (let k (+ (+ i2 1) (or (== (bget t (+ i2 1) 0) 45) (== (bget t (+ i2 1) 0) 43)))
+                    (let e (while i k n j k (and (< j n) (params.digit (bget t j 0))) (+ j 1)) (if (> e k) e i2))) i2)
+          (== i3 n)))))))))
+(def set-json ((b bytes) at) bytes ; one set as jsonb prints it ("!" when it isn't numbers)
+  (let r (jf b at "reps") (let s (jf b at "seconds") (let l (jf b at "load")
+    (let ri (if (pres r) (strict-int r) 0) (let si (if (pres s) (strict-int s) 0)
+      (if (or (== ri (pg.none)) (== si (pg.none)) (and (pres l) (not (float-ok l)))) "!"
+        (jb (arr 3 i (if (== i 0) "reps" (== i 1) "seconds" "load"))
+          (arr 3 i (if (== i 0) (if (pres r) (bytes.format-int ri) "") (== i 1) (if (pres s) (bytes.format-int si) "") (if (pres l) (f->bytes (bytes->f (bytes.trim l) 0.0)) "")))))))))))
+(def sets-param ((w wc)) bytes ; normalize_sets: jsonb text, "" for none (as prescribed), "!" bad_sets, "?" invalid shape
+  (let b (w-b w) (let sa (json.field b 0 "sets")
+    (if (or (< sa 0) (== (json.kind b sa) 1)) "" (!= (json.kind b sa) 5) "!"
+      (let es (json.elements b sa) (if (== (len es) 0) ""
+        (let js (arr (len es) i (set-json b (get es i 0)))
+          (if (for i 0 (len js) f 0 (or f (bytes.eq (get js i "") "!"))) "!"
+            (or (> (len es) 20) (not (for i 0 (len es) f 1 (and f (let e (get es i 0) (and (== (json.kind b e) 6)
+                  (let ri (strict-int (jf b e "reps")) (let si (strict-int (jf b e "seconds")) (and (<= (max 0 ri) 3600) (<= (max 0 si) 3600) (>= (if (== ri (pg.none)) 0 ri) 0) (>= (if (== si (pg.none)) 0 si) 0)
+                    (let l (jf b e "load") (or (not (pres l)) (f< (fabs (bytes->f (bytes.trim l) 0.0)) 1000.0)))))))))))) "?"
+            (bytes.cat3 "[" (bytes.join (arr (len js) i (bytes.concat (if (> i 0) ", " "") (get js i "")))) "]")))))))))
+(def band-ids ((c mq) (it team_assignment_items)) (arr int) ; the gym grades in a volume item's band
+  (let d (. mq d c) (let g (. gyms id (. mq g c)) (let mn (. team_assignment_items min_grade_id it) (let mx (. team_assignment_items max_grade_id it)
+    (if (not (and (gym_grades.has d mn) (== (. gym_grades gym_id (gym_grades.get d mn)) g))) (arr 0 i 0)
+      (let lo (. gym_grades position (gym_grades.get d mn)) (let hi (if (and (> mx 0) (gym_grades.has d mx) (== (. gym_grades gym_id (gym_grades.get d mx)) g)) (. gym_grades position (gym_grades.get d mx)) -1)
+        (let n (min (gym_grades.by-gym_id.count d g) 500) (let gs (arr n i (gym_grades.by-gym_id.nth d g i))
+          (let k (search.compact (arr n i i) (arr n i (let p (. gym_grades position (get gs i (zero gym_grades))) (and (>= p lo) (or (< hi 0) (<= p hi))))))
+            (arr (len k) i (. gym_grades id (get gs (get k i 0) (zero gym_grades)))))))))))))))
+(def log-errs ((l team_assignment_logs) vol) bytes ; TeamAssignmentLog validations
+  (errs-of (arr 3 i (if (== i 0) (num-in (. team_assignment_logs rpe l) 1 10 "Rpe" 1) (== i 1) (too-long (. team_assignment_logs client_key l) 64 "Client key")
+    (if vol (num-in (. team_assignment_logs count l) 1 50 "Count" 0) "")))))
+(def log-fill ((w wc) (it team_assignment_items) (l team_assignment_logs) (t team_assignments) partial) sr ; assign! then the validations: sr.body = error text (422), sr.id unused
+  (let c (w-c w) (let d (w-d w) (let b (w-b w) (let k (. team_assignment_items kind_ it)
+    (let dc (if (or (not partial) (jhas b 0 "date")) (log-date w t) (. team_assignment_logs date l))
+      (if (< dc 0) (new sr d 422 (date-error w t dc) 0)
+        (let sp (if (and (bytes.eq k "exercise") (or (not partial) (jhas b 0 "sets"))) (sets-param w) (. team_assignment_logs sets l))
+          (if (bytes.eq sp "!") (new sr d 422 (tt w "training.bad_sets") 0)
+            (let gid (params.to-i (jf b 0 "grade_id"))
+              (if (and (bytes.eq k "volume") (or (not partial) (jhas b 0 "grade_id")) (not (in-ints (band-ids c it) gid))) (new sr d 422 (tt w "training.grade_not_in_band") 0)
+                (let rp (jf b 0 "rpe") (let ct (jf b 0 "count")
+                  (let l2 (with team_assignment_logs l (date dc) (sets (if (bytes.eq sp "?") "" sp))
+                            (rpe (if (and (bytes.eq k "exercise") (or (not partial) (jhas b 0 "rpe"))) (if (pres rp) (params.to-i rp) (pg.none)) (. team_assignment_logs rpe l)))
+                            (grade_id (if (and (bytes.eq k "volume") (or (not partial) (jhas b 0 "grade_id"))) gid (. team_assignment_logs grade_id l)))
+                            (count (if (and (bytes.eq k "volume") (or (not partial) (jhas b 0 "count"))) (if (pres ct) (params.to-i ct) 1) (. team_assignment_logs count l)))
+                            (flash (if (and (bytes.eq k "volume") (or (not partial) (jhas b 0 "flash"))) (params.bool-of (jf b 0 "flash") 0) (. team_assignment_logs flash l))))
+                    (let e (if (bytes.eq sp "?") "Sets is invalid" (log-errs l2 (bytes.eq k "volume")))
+                      (if (> (len e) 0) (new sr d 422 e 0)
+                        (sr-ok (case team_assignment_logs.saved (team_assignment_logs.save d l2) (ok (d2) d2) (taken (z) d)) (. team_assignment_logs id l2))))))))))))))))))
+(def log-answer ((d db) status (c mq) id) http.tx
+  (tx d (http.json status (json.bytes (json.obj (json.f "log" (log-json (with mq c (d d)) (team_assignment_logs.get d id))))))))
+(def log-by-key ((d db) mid (key bytes)) team_assignment_logs
+  (let n (min (team_assignment_logs.by-athlete_membership_id.count d mid) 20000)
+    (for i 0 n f (zero team_assignment_logs) (let r (team_assignment_logs.by-athlete_membership_id.nth d mid i) (if (bytes.eq (. team_assignment_logs client_key r) key) r f)))))
+(def log-of-item ((d db) iid mid) team_assignment_logs
+  (let n (min (team_assignment_logs.by-item.count d iid) 20000)
+    (for i 0 n f (zero team_assignment_logs) (let r (team_assignment_logs.by-item.nth d iid i) (if (and (== (. team_assignment_logs id f) 0) (== (. team_assignment_logs athlete_membership_id r) mid)) r f)))))
+(def log-new ((w wc) (it team_assignment_items) (a team_memberships) (t team_assignments)) sr ; AssignmentTraining.log!: sr.id the entry (new or the one a key or a tick already made); sr.st 422 with sr.body the error
+  (let c (w-c w) (let d (w-d w) (let key (bytes.trim (jf (w-b w) 0 "client_key")) (let oe (open-error w t)
+    (let ex (if (pres key) (log-by-key d (. team_memberships id a) key) (zero team_assignment_logs))
+      (if (> (len oe) 0) (new sr d 422 oe 0)
+        (bytes.eq (. team_assignment_items kind_ it) "climb") (new sr d 422 (tt w "training.climb_items") 0)
+        (> (. team_assignment_logs id ex) 0) (if (== (. team_assignment_logs team_assignment_item_id ex) (. team_assignment_items id it)) (sr-ok d (. team_assignment_logs id ex)) (new sr d 422 (tt w "training.key_reused") 0))
+        (and (bytes.eq (. team_assignment_items kind_ it) "task") (> (. team_assignment_logs id (log-of-item d (. team_assignment_items id it) (. team_memberships id a))) 0))
+          (sr-ok d (. team_assignment_logs id (log-of-item d (. team_assignment_items id it) (. team_memberships id a))))
+        (log-fill w it (with team_assignment_logs (team_assignment_logs.blank) (id (team_assignment_logs.next-id d)) (team_assignment_item_id (. team_assignment_items id it))
+            (athlete_membership_id (. team_memberships id a)) (logged_by_id (w-uid w)) (updated_by_id (w-uid w)) (client_key key) (created_at (. mq now c)) (updated_at (. mq now c))) t 0))))))))
+(def sr-json ((r sr)) http.tx (tx (. sr d r) (http.json (. sr st r) (errors (. sr body r)))))
+(def other-user ((w wc)) (let s (jf (w-b w) 0 "expected_user_id") (and (pres s) (!= (params.to-i s) (w-uid w)))))
+(def log-create ((w wc) (t team_assignments)) http.tx ; POST .../items/:item_id/logs
+  (let c (w-c w) (let d (w-d w) (let x (. wc x w) (let it (item-by (all-items c (. team_assignments id t)) (route.id (. cx q x) 9)) (let a (athlete-param w)
+    (if (== (. team_assignment_items id it) 0) (fail d 404 (not-found x "record" ""))
+      (not (may-log w t a)) (fail d 404 (not-found x "record" ""))
+      (let r (log-new w it a t) (if (> (. sr st r) 0) (sr-json r) (log-answer (. sr d r) 201 c (. sr id r)))))))))))
+(def log-everyone ((w wc) (t team_assignments)) http.tx ; POST .../items/:item_id/logs/everyone { athlete_membership_ids, date }
+  (let c (w-c w) (let d (w-d w) (let x (. wc x w) (let b (w-b w) (let it (item-by (all-items c (. team_assignments id t)) (route.id (. cx q x) 9))
+    (if (== (. team_assignment_items id it) 0) (fail d 404 (not-found x "record" ""))
+      (not (or (bytes.eq (. team_assignment_items kind_ it) "exercise") (bytes.eq (. team_assignment_items kind_ it) "task"))) (fail d 422 (tt w "training.everyone_kinds"))
+      (let ids0 (uniq-ints (jints b (json.field b 0 "athlete_membership_ids"))) (let ids (arr (min 200 (len ids0)) i (get ids0 i 0))
+        (let ms (ints-sorted (arr (len ids) i (let m (mem c (get ids i 0)) (if (== (. team_memberships team_id m) (. teams id (. mq t c))) (. team_memberships id m) 0))))
+          (let r (for i 0 (len ms) acc (new sr d 0 "" 0) (let mid (get ms i 0) (let m (mem (with mq c (d (. sr d acc))) mid)
+                   (if (or (> (. sr st acc) 0) (== mid 0) (> (. team_assignment_logs id (log-of-item d (. team_assignment_items id it) mid)) 0) (not (may-log w t m))) acc
+                     (let r1 (log-new (w-with w (. sr d acc)) it m t) (if (> (. sr st r1) 0) r1 (new sr (. sr d r1) 0 (bytes.concat (. sr body acc) (bytes.cat3 "," (bytes.format-int (. sr id r1)) "")) 0)))))))
+            (if (> (. sr st r) 0) (sr-json r)
+              (let lids (jints (bytes.cat3 "[" (bytes.slice (. sr body r) 1 (len (. sr body r))) "]") 0) (let dd (. sr d r)
+                (let made (arr (len lids) i (. team_assignment_logs athlete_membership_id (team_assignment_logs.get dd (get lids i 0))))
+                  (tx dd (http.json 201 (json.bytes (json.obj (json.f+ (json.f "logs" (json.list (arr (len lids) i (log-json (with mq c (d dd)) (team_assignment_logs.get dd (get lids i 0))))))
+                    (json.f "skipped_ids" (ids-json (let k (search.compact (arr (len ids) i i) (arr (len ids) i (not (in-ints made (get ids i 0))))) (arr (len k) i (get ids (get k i 0) 0)))))))))))))))))))))))))
+(def log-find ((w wc) (t team_assignments) id) team_assignment_logs ; a log on one of the assignment's items the viewer may change, id 0 for none
+  (let c (w-c w) (let d (w-d w)
+    (if (not (team_assignment_logs.has d id)) (zero team_assignment_logs)
+      (let l (team_assignment_logs.get d id) (let iid (. team_assignment_logs team_assignment_item_id l)
+        (if (and (team_assignment_items.has d iid) (== (. team_assignment_items team_assignment_id (team_assignment_items.get d iid)) (. team_assignments id t))
+                 (may-log w t (mem c (. team_assignment_logs athlete_membership_id l)))) l (zero team_assignment_logs))))))))
+(def log-drop ((w wc) (t team_assignments) (l team_assignment_logs) (d db)) sr ; destroy!
+  (let oe (open-error w t) (if (> (len oe) 0) (new sr d 422 oe 0) (sr-ok (team_assignment_logs.del d (. team_assignment_logs id l)) 0))))
+(def log-update ((w wc) (t team_assignments) (l team_assignment_logs)) http.tx ; .../logs/:log_id/update
+  (let c (w-c w) (let d (w-d w) (let oe (open-error w t)
+    (if (> (len oe) 0) (fail d 422 oe)
+      (let it (team_assignment_items.get d (. team_assignment_logs team_assignment_item_id l))
+        (let r (log-fill w it (with team_assignment_logs l (updated_by_id (w-uid w))) t 1)
+          (if (> (. sr st r) 0) (sr-json r)
+            (let l2 (team_assignment_logs.get (. sr d r) (. team_assignment_logs id l))
+              (let dd (if (bytes.eq (dump.team_assignment_logs l2) (dump.team_assignment_logs l)) (. sr d r)
+                        (case team_assignment_logs.saved (team_assignment_logs.save (. sr d r) (with team_assignment_logs l2 (updated_at (. mq now c)))) (ok (d2) d2) (taken (z) (. sr d r))))
+                (log-answer dd 200 c (. team_assignment_logs id l))))))))))))
+(def tags-text ((b bytes) at) bytes ; Array(tags).map(&:to_s).uniq & TAGS, as a text[]
+  (let ts (if (< at 0) (arr 0 i "") (== (json.kind b at) 5) (let es (json.elements b at) (arr (len es) i (params.json-text b (get es i 0)))) (== (json.kind b at) 1) (arr 0 i "") (arr 1 i (params.json-text b at)))
+    (let ok (search.compact (arr (len ts) i i) (arr (len ts) i (let s (get ts i "") (and (in-csv "felt_strong,felt_tired,too_easy,too_hard,ran_out_of_time,missing_equipment,didnt_finish" s)
+              (not (for j 0 i f 0 (or f (bytes.eq (get ts j "") s))))))))
+      (bytes.cat3 "{" (bytes.join (arr (len ok) i (bytes.concat (if (> i 0) "," "") (get ts (get ok i 0) "")))) "}"))))
+(def feel-save ((w wc) (t team_assignments) (a team_memberships)) http.tx ; POST .../feel { rpe, minutes, tags }
+  (let c (w-c w) (let d (w-d w) (let b (w-b w) (let oe (open-error w t) (let td (w-today w) (let due (. team_assignments due_on t)
+    (if (> (len oe) 0) (fail d 422 oe)
+      (and (!= due (pg.none)) (> td (+ due 7))) (fail d 422 (tt w "training.feel_closed"))
+      (or (!= (. team_assignments skipped_at t) (pg.none)) (not (open-on t td))) (fail d 422 (tt w "training.not_open"))
+      (let f0 (feel-of c (. team_assignments id t) (. team_memberships id a)) (let mt (jf b 0 "minutes")
+        (let f1 (with team_assignment_feels (if (> (. team_assignment_feels id f0) 0) f0 (with team_assignment_feels (team_assignment_feels.blank) (id (team_assignment_feels.next-id d))
+                      (team_assignment_id (. team_assignments id t)) (athlete_membership_id (. team_memberships id a)) (created_at (. mq now c)) (updated_at (. mq now c))))
+                    (rpe (params.to-i (jf b 0 "rpe"))) (minutes (if (pres mt) (params.to-i mt) (pg.none))) (tags (tags-text b (json.field b 0 "tags"))) (logged_by_id (w-uid w)) (consent_version (consent-version w a (author-role w a))))
+          (let e (errs-of (arr 2 i (if (== i 0) (num-in (. team_assignment_feels rpe f1) 1 10 "Rpe" 0) (num-in (. team_assignment_feels minutes f1) 1 600 "Minutes" 1))))
+            (if (> (len e) 0) (fail d 422 e)
+              (let f2 (if (or (== (. team_assignment_feels id f0) 0) (bytes.eq (dump.team_assignment_feels f0) (dump.team_assignment_feels f1))) f1 (with team_assignment_feels f1 (updated_at (. mq now c))))
+                (let dd (case team_assignment_feels.saved (team_assignment_feels.save d f2) (ok (d2) d2) (taken (z) d))
+                  (tx dd (http.json 200 (json.bytes (json.obj (json.f "feel" (feel-json (with mq c (d dd)) f2 a)))))))))))))))))))))
+
+;; ---- routes
+(def asgt-calls ((x cx)) http.tx
+  (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/hide")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs/everyone") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/destroy_many")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/by_key/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/update") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/destroy")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel/destroy"))
+      (asgt-route x)
+      (profile-calls x)))))
+(def asgt-route ((x cx)) http.tx
+  (let tid (team-at x) (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
+    (if (<= tid 0) (team-gate x tid)
+      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c))) (let id (route.id q 7)
+        (let co (. av coach (. ac v (. wc y w)))
+            (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (bytes.contains (. http.request path q) "/notes/"))
+              (if (not (and (> id 0) (team_assignments.has d id) (asg-visible (. wc y w) (team_assignments.get d id) 1))) (fail d 404 (not-found x "record" ""))
+                (let t (team_assignments.get d id)
+                  (if (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (note-create w t)
+                    (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (note-read w t)
+                    (let r (note-find w t (route.id q 9))
+                      (if (== (. team_assignment_notes id r) 0) (fail d 404 (not-found x "record" ""))
+                        (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update") (note-update w r)
+                        (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (note-destroy w r)
+                        (note-hide w r))))))
+              (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (other-user w)) (fail d 409 (tt w "training.other_user"))
+              (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (other-user w)) (fail d 409 (tt w "training.other_user"))
+              (not (and (> id 0) (team_assignments.has d id) (asg-visible (. wc y w) (team_assignments.get d id) 0))) (fail d 404 (not-found x "record" ""))
+              (let t (team_assignments.get d id)
+                (if (and (not co) (or (!= (. team_assignments skipped_at t) (pg.none)) (not (open-on t (today c))))) (fail d 422 (tt w "training.not_open"))
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (log-create w t)
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs/everyone") (log-everyone w t)
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (let a (athlete-param w) (if (not (may-log w t a)) (fail d 404 (not-found x "record" "")) (feel-save w t a)))
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel/destroy") (let a (athlete-param w) (if (not (may-log w t a)) (fail d 404 (not-found x "record" ""))
+                    (let oe (open-error w t) (if (> (len oe) 0) (fail d 422 oe) (let f (feel-of c id (. team_memberships id a))
+                      (tx (if (> (. team_assignment_feels id f) 0) (team_assignment_feels.del d (. team_assignment_feels id f)) d) (http.json 200 "{\"ok\":true}")))))))
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/destroy_many") (log-many w t)
+                  (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/by_key/destroy") (log-key-drop w t)
+                  (let l (log-find w t (route.id q 9))
+                    (if (== (. team_assignment_logs id l) 0) (fail d 404 (not-found x "record" ""))
+                      (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/update") (log-update w t l)
+                      (let r (log-drop w t l d) (if (> (. sr st r) 0) (sr-json r) (tx (. sr d r) (http.json 200 "{\"ok\":true}"))))))))))))))))))))
+(def log-many ((w wc) (t team_assignments)) http.tx ; logs/destroy_many { log_ids }: the ones the viewer may change
+  (let b (w-b w) (let d (w-d w) (let ids0 (jints b (json.field b 0 "log_ids")) (let ids (arr (min 200 (len ids0)) i (get ids0 i 0))
+    (let r (for i 0 (len ids) acc (new sr d 0 "" 0) (if (> (. sr st acc) 0) acc
+             (let l (log-find (w-with w (. sr d acc)) t (get ids i 0)) (if (== (. team_assignment_logs id l) 0) acc
+               (let r1 (log-drop w t l (. sr d acc)) (if (> (. sr st r1) 0) r1 (new sr (. sr d r1) 0 "" (+ (. sr id acc) 1))))))))
+      (if (> (. sr st r) 0) (sr-json r) (tx (. sr d r) (http.json 200 (bytes.cat3 "{\"deleted\":" (bytes.format-int (. sr id r)) "}"))))))))))
+(def log-key-drop ((w wc) (t team_assignments)) http.tx ; logs/by_key/destroy { client_key, athlete_membership_id }
+  (let c (w-c w) (let d (w-d w) (let a (athlete-param w) (let key (bytes.trim (jf (w-b w) 0 "client_key"))
+    (if (not (may-log w t a)) (fail d 404 (not-found (. wc x w) "record" ""))
+      (let l (if (pres key) (log-by-key d (. team_memberships id a) key) (zero team_assignment_logs))
+        (let ok (and (> (. team_assignment_logs id l) 0) (team_assignment_items.has d (. team_assignment_logs team_assignment_item_id l))
+                  (== (. team_assignment_items team_assignment_id (team_assignment_items.get d (. team_assignment_logs team_assignment_item_id l))) (. team_assignments id t)))
+          (if (not ok) (tx d (http.json 200 "{\"deleted\":false}"))
+            (let r (log-drop w t l d) (if (> (. sr st r) 0) (sr-json r) (tx (. sr d r) (http.json 200 "{\"deleted\":true}")))))))))))))
+(def consent-version ((w wc) (a team_memberships) (role bytes)) bytes ; AssignmentNotes.consent_version: a child profile's latest consent declaration, when its parent writes
+  (let c (w-c w) (let d (w-d w) (let uid (. team_memberships user_id a)
+    (if (not (and (bytes.eq role "guardian") (kid-user c uid))) ""
+      (let n (min (team_child_consents.by-child_user_id.count d uid) 1000)
+        (let best (for i 0 n f (zero team_child_consents) (let r (team_child_consents.by-child_user_id.nth d uid i)
+                    (if (and (== (. team_child_consents team_id r) (. team_memberships team_id a))
+                             (or (== (. team_child_consents id f) 0) (> (. team_child_consents created_at r) (. team_child_consents created_at f))
+                                 (and (== (. team_child_consents created_at r) (. team_child_consents created_at f)) (> (. team_child_consents id r) (. team_child_consents id f))))) r f)))
+          (. team_child_consents declaration_version best))))))))
