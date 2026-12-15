@@ -10,6 +10,7 @@ English, as I18n's fallback does.  Interpolations stay as Rails writes them (%{i
 import json, os, subprocess, sys
 
 LANGS = ["en", "fr", "nl", "es", "pt", "it", "fi", "cs", "vi", "de"]  # LOCALE_NAME_MAP, English the default
+CATALOGS = [("frontend/splash/api_errors_gym", "frontend.splash.api_errors_gym.", "gym.")]  # GymApiErrors#gym_error
 EXTRA = [("frontend/app/competitions", "frontend.app.competitions.leaderboard.hidden_climber")]  # Teams::MinorPrivacy's "@Hidden climber"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -40,6 +41,14 @@ def main():
     for lang in LANGS:
         rows = load(os.path.join(base, f"{lang}.yml"))
         cats[lang] = {k[len(lang) + 1 + len(pre):]: v for k, v in rows.items() if k.startswith(lang + "." + pre)}
+    for sub, scope, short in CATALOGS:  # other catalogs of whole scopes, stored as SHORT + key
+        for lang in LANGS:
+            f = os.path.join(crux, "config", "locales", sub, f"{lang}.yml")
+            rows = load(f) if os.path.exists(f) else {}
+            pre2 = lang + "." + scope
+            for k, v in rows.items():
+                if k.startswith(pre2) and isinstance(v, str):
+                    cats[lang][short + k[len(pre2):]] = v
     for sub, key in EXTRA:  # other I18n keys the API writes, stored under their full name
         for lang in LANGS:
             f = os.path.join(crux, "config", "locales", sub, f"{lang}.yml")

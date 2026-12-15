@@ -35,6 +35,7 @@
   (let c (cookie.in (http.header (. cx q x) "cookie") "preferred_app_language")
     (if (has-lang c) c (let l (. users locale (user-row (. cx db x) (. cx uid x))) (if (has-lang l) l "en")))))
 (def api-error ((x cx) (key bytes)) bytes (ae.text (lang-of x) key)) ; api_error(key)
+(def gym-error ((x cx) (key bytes)) bytes (api-error x (bytes.concat "gym." key))) ; GymApiErrors#gym_error
 (def not-found ((x cx) (thing bytes) (id bytes)) bytes (ae.squish (ae.fill (api-error x (bytes.concat "not_found." thing)) "id" id))) ; not_found_error
 (def fail-key ((x cx) status (key bytes)) http.tx (fail (. cx db x) status (api-error x key)))
 
@@ -264,7 +265,8 @@
     (image_height (. gym_walls image_height w)) (image_url (image-url g (. gym_walls cloudflare_image_id w) im)) (image_width (. gym_walls image_width w))
     (max_angle (if (> (len angles) 0) (get angles (- (len angles) 1) 0) (. gym_walls maximum_angle w)))
     (min_angle (if (> (len angles) 0) (get angles 0 0) (. gym_walls minimum_angle w))) (name (. gym_walls name w))
-    (number_of_climbs (if full (climbs.by-wall-active.count d (. gym_walls id w) 1) (json.none))) (scanned_photo_wall (pg.yes (. gym_walls scanned_photo_wall w))))))
+    (number_of_climbs (if full (let wid (. gym_walls id w) (for i 0 (climbs.by-wall-active.count d wid 1) k 0 (if (> (. climbs team_id (climbs.by-wall-active.nth d wid 1 i)) 0) k (+ k 1)))) (json.none))) ; gym_public: not a team's
+    (hd_image_url (let p (. gym_walls current_photo_id w) (let hd (if (wall_photos.has d p) (. wall_photos hd_cloudflare_image_id (wall_photos.get d p)) "") (if (== (len hd) 0) "" (bytes.cat3 im hd "/wallhd"))))) (scanned_photo_wall (> (len (. gym_walls cloudflare_image_id w)) 0)))))
 (def live-wall ((w gym_walls)) (== (. gym_walls deleted_at w) (pg.none)))
 (def walls-json ((d db) (g gyms) photo-only (im bytes)) json
   (let gid (. gyms id g) (let n (gym_walls.by-gym_id.count d gid)
