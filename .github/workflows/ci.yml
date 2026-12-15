@@ -7,8 +7,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+# a pull request's newer push cancels its older run; every push to main runs (the warm job queues on its own group)
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   core:
@@ -51,3 +52,28 @@ jobs:
       - if: steps.plan.outputs.browser == 'true' && steps.chromium.outputs.cache-hit != 'true'
         run: npx -y playwright@1.63.0 install --with-deps chromium
       - run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw
+  # Main only: every example's tests and claims, then the compiler, AWS-LC and those results as the artifact a new agent
+  # container restores (`make warm`, tools/warm.py), so it neither builds AWS-LC nor re-proves what main proved.
+  # Off every pull request's path: one run at a time, the newest push waiting, while the other jobs go on.
+  warm:
+    name: Warm start for agent sessions
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: warm-main
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - uses: ./ci/github
+      # failures show in the log; the results that passed are still worth shipping
+      - run: python3 tools/verify.py --no-browser > "$RUNNER_TEMP/verify.json" || python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d["failures"][:20], indent=1))' "$RUNNER_TEMP/verify.json"
+      - id: pack
+        run: echo "id=$(python3 tools/warm.py pack "$RUNNER_TEMP/warm")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pure-warm-${{ steps.pack.outputs.id }}
+          path: ${{ runner.temp }}/warm
+          retention-days: 7
+          compression-level: 1
