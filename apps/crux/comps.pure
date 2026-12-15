@@ -283,4 +283,4 @@
     (if (route.get q "/api/gyms/:gym/competitions") (comp-index x)
       (or (route.get q "/api/gyms/:gym/competitions/:competition") (route.get q "/api/gyms/:gym/competitions/:competition/leaderboard"))
         (let c (comp-gate x) (if (<= (. competitions id c) 0) (comp-404 x c) (bytes.eq (route.seg q 6) "leaderboard") (comp-board x c) (comp-show x c)))
-      (profile-calls x))))
+      (compsc-calls x))))

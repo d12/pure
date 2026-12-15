@@ -14,6 +14,7 @@ CATALOGS = [("frontend/splash/api_errors_gym", "frontend.splash.api_errors_gym."
             ("frontend/app/notifications", "frontend.app.notifications.", "notif."),  # notification descriptions
             ("frontend/splash/api_errors_teams", "frontend.splash.api_errors_teams.", "teams."),  # Teams::ErrorCopy.t
             ("frontend/splash/api_errors_competitions", "frontend.splash.api_errors_competitions.", "comp."),  # Competitions::ErrorCopy.t
+            ("frontend/splash/validation_errors", "frontend.splash.validation_errors.", "ve."),  # ActiveModel full_messages: ve.format, ve.models.MODEL.attributes.ATTR, ve.models.MODEL.messages.KEY
             ("frontend/app/teams", "frontend.app.teams.messages.server.", "tmsg."),
             ("frontend/app/teams", "frontend.app.teams.chat.errors.", "tchat.err."), ("frontend/app/teams", "frontend.app.teams.chat.server.", "tchat."),
             ("frontend/app/teams", "frontend.app.teams.medical.notifications.", "tmed."),
