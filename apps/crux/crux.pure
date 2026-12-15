@@ -1275,6 +1275,25 @@
     (if (> (len (profile-refusal x id)) 0) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))
       (let gid (find-gym d (route.seg (. cx q x) 5))
         (if (== gid 0) (fail d 404 (not-found x "gym" "")) (ok-json d (st-report d id gid (. cx uid x) (now-of x)))))))))
+(def ss-hardest ((d db) sid (names (arr bytes))) json ; ClimbSessionSummaryBlueprint hardestGrade: the first send's grade with the highest place in ["Ungraded"] + grades by id
+  (let n (min (sends.by-climb_session_id.count d sid) 5000)
+    (let gs (arr n i (let s (sends.by-climb_session_id.nth d sid i) (up-grade d s (climbs.get d (. sends climb_id s)))))
+      (let pl (arr n i (let g (get gs i "") (for j 0 (len names) k 0 (if (and (== k 0) (bytes.eq (get names j "") g)) j k))))
+        (if (== n 0) (json.null) (json.str (get gs (for i 0 n b 0 (if (> (get pl i 0) (get pl b 0)) i b)) "")))))))
+(def api-session-summaries ((x cx)) http.tx ; GET /api/gyms/:gym_slug/session_summaries[?before=YYYY-MM-DD]: the viewer's sessions there, newest first, 10 a page
+  (lets d (. cx db x) q (. cx q x) uid (. cx uid x) gid (find-gym d (route.seg q 3))
+    (if (== gid 0) (fail d 404 (not-found x "gym" ""))
+      (lets bf (params.str q "before") cut (if (and (== (len bf) 10) (!= (iso-day bf) (pg.none))) (iso-day bf) (pg.none))
+        gg (let n (gym_grades.by-gym_id.count d gid) (let o (sort.order-ints (arr n i (. gym_grades id (gym_grades.by-gym_id.nth d gid i)))) (arr n i (. gym_grades name (gym_grades.by-gym_id.nth d gid (get o i 0))))))
+        names (arr (+ (len gg) 1) i (if (== i 0) "Ungraded" (get gg (- i 1) "")))
+        n (if (<= uid 0) 0 (min (climb_sessions.by-user.count d uid) 20000)) ss (arr n i (climb_sessions.by-user.nth d uid i))
+        k (search.compact (arr n i i) (arr n i (let s (get ss i (zero climb_sessions)) (and (== (. climb_sessions gym_id s) gid) (or (== cut (pg.none)) (and (!= (. climb_sessions date s) (pg.none)) (< (. climb_sessions date s) cut)))))))
+        o (sort.order-ints (arr (len k) i (let s (get ss (get k i 0) (zero climb_sessions)) (- (* (if (== (. climb_sessions date s) (pg.none)) -1 (. climb_sessions date s)) 1048576) (band (- 1048575 (. climb_sessions id s)) 1048575)))))
+        m (min (len o) 10)
+        (ok-json d (json.obj (json.f+ (json.f "summaries" (json.list (arr m i (let s (get ss (get k (get o (- (- (len o) 1) i) 0) 0) (zero climb_sessions))
+            (json.obj (json.f+ (json.f+ (json.f "id" (json.int (. climb_sessions id s))) (json.f "date" (if (== (. climb_sessions date s) (pg.none)) (json.null) (json.str (time.iso-date (. climb_sessions date s))))))
+              (json.f+ (json.f "hardestGrade" (ss-hardest d (. climb_sessions id s) names)) (json.f "numberOfSends" (json.int (sends.by-climb_session_id.count d (. climb_sessions id s)))))))))))
+          (json.f "hasMore" (json.bool (> (len o) 10))))))))))
 ; ---- a climber's sessions (ClimbSessionBlueprint internal): each with its gym and the sends the viewer may see, each with its climb
 (def session-send-ok ((d db) (s sends) uid now) ; a team climb's sends show to the climber themself and to those who see the team
   (or (not (climbs.has d (. sends climb_id s))) (<= (nz (. climbs team_id (climbs.get d (. sends climb_id s)))) 0) (== (. sends user_id s) uid)
@@ -1403,6 +1422,7 @@
     (route.get q "/api/users/:id/climb_sessions") (api-user-sessions x)
     (route.get q "/api/sessions/:gym/:date") (api-session-show x)
     (route.get q "/api/session_history") (api-session-history x)
+    (route.get q "/api/gyms/:gym_slug/session_summaries") (api-session-summaries x)
     (route.get q "/api/users/:id/set_climbs") (api-set-climbs x)
     (route.get q "/api/users/:id/comments_with_attachment") (let why (profile-refusal x (route.id q 3)) (if (> (len why) 0) (refuse-profile x why) (ok-json d (json.empty-arr)))) ; comments not ported
     (route.get q "/api/users/private_comments_with_attachment") (if (== (. cx uid x) (guest-id)) (fail d 403 "Sign in to see your gallery") (ok-json d (json.empty-arr)))
