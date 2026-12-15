@@ -1760,13 +1760,15 @@
                  (let p (get acc n -1) (if (or (< p 0) (!= (bget s p 0) 105)) (set acc n -1)
                    (let m (rm.unmint s (+ p 1)) (set (set acc i (get m 0 0)) n (get m 1 -1))))))
           (if (!= (get r n -1) (len s)) (arr 0 i 0) (arr n i (get r i 0))))))))
-(def rm.sign ((key bytes) (msg bytes) (purpose bytes)) bytes ; MessageVerifier#generate(msg, purpose:), no expiry
-  (let data (codec.b64url-np (bytes.cat3 "{\"_rails\":{\"message\":\"" (codec.b64 msg) (bytes.cat3 "\",\"exp\":null,\"pur\":\"" purpose "\"}}")))
+(def rm.sign ((key bytes) (msg bytes) (purpose bytes)) bytes (rm.sign-until key msg purpose (pg.none))) ; MessageVerifier#generate(msg, purpose:), no expiry
+(def rm.sign-until ((key bytes) (msg bytes) (purpose bytes) exp) bytes ; generate(msg, purpose:, expires_at: exp), exp pg.none for none; msg already serialized
+  (let data (codec.b64url-np (bytes.cat3 "{\"_rails\":{\"message\":\"" (codec.b64 msg) (bytes.cat3 "\",\"exp\":" (if (== exp (pg.none)) "null" (bytes.cat3 "\"" (time.iso exp) "\"")) (bytes.cat3 ",\"pur\":\"" purpose "\"}}"))))
     (bytes.cat3 data "--" (bytes.hex (mac key data)))))
-(def rm.verified ((key bytes) (tok bytes) (purpose bytes)) bytes ; MessageVerifier#verified: the payload, "" when the digest, envelope, purpose or expiry fails
+(def rm.verified ((key bytes) (tok bytes) (purpose bytes)) bytes (rm.verified-at key tok purpose (pg.none))) ; verified for links that never expire: any expiry is refused
+(def rm.verified-at ((key bytes) (tok bytes) (purpose bytes) now) bytes ; MessageVerifier#verified at instant now: the payload, "" when the digest, envelope, purpose or expiry fails
   (let i (- (len tok) 66) (if (or (< i 1) (not (bytes.eq (bytes.slice tok i (+ i 2)) "--"))) ""
     (lets data (bytes.slice tok 0 i) dg (bytes.slice tok (+ i 2) (len tok))
       (if (not (bytes.ct-eq dg (bytes.hex (mac key data)))) ""
         (lets s (codec.unb64url-raw data) r (json.field s 0 "_rails") pu (json.field s r "pur") ex (json.field s r "exp") m (json.field s r "message")
-          (if (or (< r 0) (< pu 0) (< m 0) (not (bytes.eq (json.str-at s pu) purpose)) (and (>= ex 0) (!= (json.kind s ex) 1))) ""
+          (if (or (< r 0) (< pu 0) (< m 0) (not (bytes.eq (json.str-at s pu) purpose)) (and (>= ex 0) (!= (json.kind s ex) 1) (or (== now (pg.none)) (<= (time.parse-utc (json.str-at s ex) (pg.none)) now)))) ""
             (codec.unb64 (json.str-at s m)))))))))
