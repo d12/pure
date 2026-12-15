@@ -24,7 +24,7 @@ A table generates its record `T` and these functions:
 | `T.valid` | the table's invariant over the whole database |
 | claims `T.save-has`, `T.save-checks`, `T.del-removes`, ... | proved automatically |
 
-Changing a table's fields, key or indexes changes its stored layout and needs a `(migration ...)`. Adding a check does not.
+Fields are `int`, `bytes`, `option<int>` or `option<bytes>`; arrays and records are not stored, so a list (tags) is one `bytes` field you encode (joined with a byte that cannot occur) or another table. Changing a table's fields, key or indexes changes its stored layout and needs a `(migration ...)`. Adding a check does not.
 
 ## 2. The server
 

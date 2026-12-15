@@ -146,7 +146,8 @@ bytes.eq (a b) -> int                     ; never == on bytes; bytes.compare (a 
 bytes.slice (s from to) -> bytes          ; [from, to), clamped; (bget s i d) is byte i or d
 text.replace (s old new) bytes.to-lower (s) bytes.to-upper (s) -> bytes
 ; numbers and layout
-bytes.is-int (s) -> int                   ; [+-]?[0-9]+; bytes.parse-int (s): its value, 0 if not is-int
+bytes.is-int (s) -> int                   ; [+-]?[0-9]+ (a sign allowed); text.all-digits (s): [0-9]+ only, for ids and limits
+; bytes.parse-int (s): its value, 0 if not is-int
 bytes.format-int (n) -> bytes             ; text.group-digits (n ",") -> "-1,234,567"
 text.pad-left (s w c) text.pad-right (s w c) -> bytes   ; to w BYTES with byte c (32 = space); never truncates
 text.repeat (s n) -> bytes

@@ -26,7 +26,7 @@
 (def note-res ((d db) st (n note) (loc int)) res
   (new res d st (bytes.cat4 "etag: \"" (bytes.format-int (. note version n)) "\"\r\n" (if loc (bytes.cat3 "location: /notes/" (bytes.format-int (. note id n)) "\r\n") "")) (note-json n)))
 (def seg ((p bytes) k) bytes (bytes.split-nth p 47 k))  ; "/notes/7": seg 1 is "notes", seg 2 is "7"
-(def pos-id ((s bytes)) (if (and (and (bytes.is-int s) (> (len s) 0)) (and (!= (bget s 0 0) 48) (<= (len s) 18))) (bytes.parse-int s) -1)) ; "7" -> 7; "07", "-1", "x" -> -1
+(def pos-id ((s bytes)) (if (and (text.all-digits s) (and (!= (bget s 0 0) 48) (<= (len s) 18))) (bytes.parse-int s) -1)) ; "7" -> 7; "07", "-1", "+1", "x" -> -1
 (def is-obj ((s bytes)) (and (json.valid s) (== (json.kind s 0) 6)))
 (def admin ((r http.request) (c cfg)) ; constant-time compare; an empty ADMIN_TOKEN admits nobody
   (and (> (len (. cfg admin-token c)) 0) (bytes.ct-eq (http.header r "authorization") (bytes.concat "Bearer " (. cfg admin-token c)))))
