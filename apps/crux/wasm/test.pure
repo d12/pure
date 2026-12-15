@@ -1,6 +1,6 @@
 ; Tests of the Pure screens served beside Crux (apps/crux/wasm/serve.pure) on the fictional demo world (apps/crux/demo.pure).
 ; Load after apps/crux's files, lib/list.pure framework/ui.pure apps/crux/wasm/climbs.pure apps/crux/wasm/climb.pure apps/crux/wasm/serve.pure.
-(def cwt.cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "/dev/images/"))
+(def cwt.cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "/dev/images/" 0))
 (def cwt.get ((d db) (path bytes) (query bytes) uid) http.response
   (. http.tx res (cw.handle d (new http.request "GET" path query
     (if (> uid 0) (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n")) "")

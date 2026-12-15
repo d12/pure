@@ -6,6 +6,7 @@ set -e
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_float_digits TO 1;
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "status", "scheduled_for", "cancelled_at", "completed_at", "held_reason" FROM "account_deletion_requests" ORDER BY "id") TO 'account_deletion_requests.copy'
+\copy (SELECT "id", "gym_id", "gym_wall_id", "climb_id", "angle", "activated_at", "created_at", "updated_at" FROM "active_climb_activations" ORDER BY "id") TO 'active_climb_activations.copy'
 \copy (SELECT "id", "user_id", "date", "gym_id" FROM "active_users" ORDER BY "id") TO 'active_users.copy'
 \copy (SELECT "id", "user_id", "gym_id", "climb_id", "climb_comment_id", "activity_type", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "body", "old_grade", "new_grade", "milestone_count", "cta_url", "cta_text", "created_at", "updated_at", "comment_replies_count", "comments_enabled", "visible_to_all_home_walls", "visible_to_all_partnered_gyms", "pinned_at", "visible_to_all_partnered_free_gyms", "a_send_id", "sponsor_name", "sponsor_icon_url", "angle" FROM "activity_feed_items" ORDER BY "id") TO 'activity_feed_items.copy'
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "key_digest", "key_hint" FROM "api_keys" ORDER BY "id") TO 'api_keys.copy'
@@ -15,6 +16,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "grade", "climb_id", "user_id", "created_at", "updated_at", "angle" FROM "climb_grade_proposals" ORDER BY "id") TO 'climb_grade_proposals.copy'
 \copy (SELECT "id", "climb_list_id", "climb_id", "created_at", "updated_at" FROM "climb_list_climbs" ORDER BY "id") TO 'climb_list_climbs.copy'
 \copy (SELECT "id", "user_id", "icon", "name", "created_at", "updated_at", "gym_id", "is_public", "pinned_at", "owned_by_gym", "gives_climbs_badges" FROM "climb_lists" ORDER BY "id") TO 'climb_lists.copy'
+\copy (SELECT "id", "merged_climb_id", "kept_climb_id", "angle", "details", "created_at", "updated_at" FROM "climb_merges" ORDER BY "id") TO 'climb_merges.copy'
 \copy (SELECT "id", "rating", "climb_id", "user_id", "created_at", "updated_at" FROM "climb_ratings" ORDER BY "id") TO 'climb_ratings.copy'
 \copy (SELECT "id", "user_id", "gym_id", "local_date", "created_at", "updated_at", "private_comments_count", "date" FROM "climb_sessions" ORDER BY "id") TO 'climb_sessions.copy'
 \copy (SELECT "id", "name", "created_at", "updated_at", "color", "gym_id" FROM "climb_tags" ORDER BY "id") TO 'climb_tags.copy'
@@ -34,6 +36,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "gym_id", "gym_wall_id", "user_id", "action", "details", "undone_at", "created_at" FROM "gym_wall_changes" ORDER BY "id") TO 'gym_wall_changes.copy'
 \copy (SELECT "id", "name", "scanned_photo_wall", "cloudflare_image_id", "predicted_holds_json", "image_height", "image_width", "angle_adjustable", "minimum_angle", "maximum_angle", "deleted_at", "gym_id", "created_at", "updated_at", "default_wall", "active_climb_id", "current_photo_id", "active_climb_activated_at", "angles", "active_climb_angle" FROM "gym_walls" ORDER BY "id") TO 'gym_walls.copy'
 \copy (SELECT "id", "name", "areas", "created_at", "updated_at", "url_slug", "icon_url", "banner_url", "description", "short_name", "location", "public", "enable_unset_banners", "climb_report_email", "private_contact_email", "hold_colors", "gym_type", "public_contact_email", "official_climbs_enabled", "users_who_viewed_not_supported_page", "auto_adjust_grades", "homewall_approved", "free_tier_contacted_at", "internal_notes", "maximum_scanned_walls", "disabled_setting_on_photos", "public_homewall_sets_enabled", "large_walls", "opted_in_activity_feed_items", "led_features_enabled", "pending_payment_session_id", "pending_payment_plan", "pending_payment_spray_wall_count", "free_tier_canned_email_sent_at", "pending_admin_claim_code", "disabled_foot_rules", "demo_state", "merged_into_gym_id", "country_code", "country_source", "region_code", "climb_appearance", "no_matching_by_default", "stokt_trial_offered_at", "stokt_trial_offered_by_id", "teams_preview", "time_zone", "disabled_climb_tag_ids", "stokt_claim_code", "stokt_claim_code_at", "kind", "status", "lat", "lng", "address_line1", "address_line2", "city", "postal_code", "website", "phone", "chain_id", "grade_scale_confirmed" FROM "gyms" ORDER BY "id") TO 'gyms.copy'
+\copy (SELECT "id", "from_photo_id", "to_photo_id", "pairs", "from_hold_ids", "to_hold_ids", "match_rate", "unmatched_from", "unmatched_to", "carry_forward", "scan_digest_from", "scan_digest_to", "computed_at", "created_at", "updated_at", "colour_swaps", "pair_colour_match", "unmatched_from_presence" FROM "hold_mappings" ORDER BY "id") TO 'hold_mappings.copy'
 \copy (SELECT "id", "user_id", "key", "request_method", "request_path", "response_status", "response_body", "body_omitted", "locked_at", "created_at", "updated_at" FROM "idempotency_keys" ORDER BY "id") TO 'idempotency_keys.copy'
 \copy (SELECT "id", "user_id", "team_membership_id", "already_hidden", "created_at" FROM "minor_profile_defaults" ORDER BY "id") TO 'minor_profile_defaults.copy'
 \copy (SELECT "id", "type", "user_id", "read_at", "climb_comment_id", "fist_bumper_id", "created_at", "updated_at", "dismissed_at", "generic_description", "generic_notification_url", "post_id", "post_type" FROM "notifications" ORDER BY "id") TO 'notifications.copy'
@@ -47,10 +50,13 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "blocker_id", "blocked_id", "created_at", "updated_at" FROM "user_blocks" ORDER BY "id") TO 'user_blocks.copy'
 \copy (SELECT "id", "email", "name", "created_at", "updated_at", "provider", "uid", "expires_at", "expires", "token_ciphertext", "refresh_token_ciphertext", "admin", "google_profile_image_url", "have_declined_onboarding", "mentionable", "profile_hidden", "posts_hidden_from_social_feed", "custom_profile_picture_cloudflare_id", "remember_created_at", "remember_token", "unsubscribed_from_email", "hidden_from_community_leaderboards", "notification_settings_new_sets", "notification_settings_climb_comment_mentions", "notification_settings_new_beta_on_followed_climb", "followed_their_first_gym", "private_gym_allowlist", "cm_climbed", "patreon", "notification_settings_new_replies_on_comments", "notification_settings_comments_on_custom_climbs", "notification_settings_sends_on_custom_climbs", "notification_settings_gym_announcements", "dark_mode", "patreon_tier", "display_patreon_badge", "free_tier_gym_1_week_trial_start_date", "denied_notifications_permissions_popup", "last_pestered_about_patreon_at", "swipe_animations_enabled", "send_animations_enabled", "notified_about_sticker_giveaway_at", "import_id", "compact_mode", "notification_settings_fistbumps_on_sends", "notification_settings_new_replies_on_sends", "excluded_from_api_rate_limit", "official_climbs_layout", "custom_climbs_layout", "patreon_user_id", "patreon_grace_ends_at", "supporters_page_name", "theme", "supporters_page_announced_at", "locale", "climb_appearance", "notification_settings_competitions", "notification_settings_teams", "instagram_share_prompt_opted_out_at", "instagram_handle", "instagram_share_always_allowed_at" FROM "users" ORDER BY "id") TO 'users.copy'
 \copy (SELECT "id", "gym_id", "gym_wall_id", "cloudflare_image_id", "width", "height", "created_at", "updated_at", "predicted_holds_json", "predicted_holds_width", "predicted_holds_height", "pinned", "removed_from_recent", "hold_id_scheme", "hd_cloudflare_image_id", "hd_width", "hd_height" FROM "wall_photos" ORDER BY "id") TO 'wall_photos.copy'
+\copy (SELECT "id", "webhook_registration_id", "payload", "status", "error", "retry_at", "retry_count", "delivered_at", "created_at", "updated_at", "is_test" FROM "webhook_deliveries" ORDER BY "id") TO 'webhook_deliveries.copy'
+\copy (SELECT "id", "owner_type", "owner_id", "url", "event_type", "created_at", "updated_at", "signing_secret", "gym_id" FROM "webhook_registrations" ORDER BY "id") TO 'webhook_registrations.copy'
 SQL
 pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/lib/time.pure "$PURE_HOME"/lib/table.pure "$PURE_HOME"/lib/pgcopy.pure "$PURE_HOME"/lib/lockbox.pure schema.pure \
   --db "$PURE_DB" --key lockbox="$LOCKBOX_KEY_FILE" --key fields="$FIELDS_KEY_FILE" \
   --rows load.account_deletion_requests=account_deletion_requests.copy \
+  --rows load.active_climb_activations=active_climb_activations.copy \
   --rows load.active_users=active_users.copy \
   --rows load.activity_feed_items=activity_feed_items.copy \
   --rows load.api_keys=api_keys.copy \
@@ -60,6 +66,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.climb_grade_proposals=climb_grade_proposals.copy \
   --rows load.climb_list_climbs=climb_list_climbs.copy \
   --rows load.climb_lists=climb_lists.copy \
+  --rows load.climb_merges=climb_merges.copy \
   --rows load.climb_ratings=climb_ratings.copy \
   --rows load.climb_sessions=climb_sessions.copy \
   --rows load.climb_tags=climb_tags.copy \
@@ -79,6 +86,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.gym_wall_changes=gym_wall_changes.copy \
   --rows load.gym_walls=gym_walls.copy \
   --rows load.gyms=gyms.copy \
+  --rows load.hold_mappings=hold_mappings.copy \
   --rows load.idempotency_keys=idempotency_keys.copy \
   --rows load.minor_profile_defaults=minor_profile_defaults.copy \
   --rows load.notifications=notifications.copy \
@@ -91,4 +99,6 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.teams=teams.copy \
   --rows load.user_blocks=user_blocks.copy \
   --rows load.users=users.copy \
-  --rows load.wall_photos=wall_photos.copy
+  --rows load.wall_photos=wall_photos.copy \
+  --rows load.webhook_deliveries=webhook_deliveries.copy \
+  --rows load.webhook_registrations=webhook_registrations.copy

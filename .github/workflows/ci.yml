@@ -23,6 +23,9 @@ jobs:
       - run: python3 tools/verify.py --no-prove --no-browser
       # docs/lib-index.md lists every lib/ and framework/ module (grep it by concept)
       - run: python3 tools/libindex.py --check
+      # every front end's gzipped bytes, exactly, against bench/bundle-baseline.json: any growth fails until the PR
+      # updates the baseline and says why (tools/bundle.py, 0.4 s)
+      - run: python3 tools/bundle.py
   feed:
     name: Feed app (examples/app)
     runs-on: ubuntu-latest
