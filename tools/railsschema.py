@@ -116,6 +116,8 @@ def gen(tables, a):
         if only and T not in only:
             continue
         gone = {d.split(".", 1)[1] for d in a.drop if d.split(".", 1)[0] == T}
+        if a.drop_match:
+            gone |= {c["name"] for c in t["cols"] if re.search(a.drop_match, c["name"], re.I)}
         if gone:
             t = dict(t, cols=[c for c in t["cols"] if c["name"] not in gone], idx=[ix for ix in t["idx"] if not gone & set(ix["cols"])])
         cols = t["cols"]
@@ -256,6 +258,7 @@ def main():
     ap.add_argument("--only", help="comma-separated tables")
     ap.add_argument("--options", action="store_true", help="nullable columns as option<int>/option<bytes> fields (load lib/list.pure)")
     ap.add_argument("--opt", action="append", default=[], help="TABLE.COLUMN: this nullable column only, as with --options")
+    ap.add_argument("--drop-match", help="REGEX: leave out every column whose name matches (case ignored), with the indexes over it")
     ap.add_argument("--drop", action="append", default=[], help="TABLE.COLUMN to leave out, with the indexes over it")
     ap.add_argument("--clause", action="append", default=[], help="TABLE=(CLAUSE): add an app's clause to a table, e.g. 'gyms=(search by-name name location)'")
     a = ap.parse_args()
