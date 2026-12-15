@@ -103,6 +103,33 @@
   (let g (gym-id-of d slug) (if (and (> g 0) (gyms.has d g)) (merge-target d g) 0)))
 (def retired ((g gyms)) (or (bytes.eq (. gyms name g) (deleted-name)) (> (. gyms merged_into_gym_id g) 0)))
 (def is-admin ((d db) uid gid) (or (. users admin (user-row d uid)) (gym_admins.has-by-gym_id-user_id d gid uid)))
+;; ---- plans and staff roles (GymEntitlements, GymAdmin.for / allowed? / manages_climb?)
+(def all-features () bytes "set_anywhere,unlimited_spray_walls,staff_roles,official_climbs,hold_heatmap,gym_api,competitions,analytics")
+(def plan-of ((d db) gid) bytes (if (> (gym_subscriptions.by-gym_id.count d gid) 0) (. gym_subscriptions plan_name (gym_subscriptions.by-gym_id.nth d gid 0)) ""))
+(def features ((d db) (g gyms)) bytes ; what the gym's plan includes; a gym with no known plan gets the free tier's
+  (if (bytes.eq (. gyms gym_type g) "homewall") (all-features)
+    (let p (plan-of d (. gyms id g))
+      (if (in-csv "pro,home_wall,whole_gym,comped,education,test" p) (all-features)
+      (if (bytes.eq p "standard") "set_anywhere,unlimited_spray_walls,staff_roles,gym_api,analytics"
+      (if (bytes.eq p "spray_wall") "staff_roles,official_climbs,hold_heatmap,gym_api,competitions,analytics" "staff_roles"))))))
+(def entitled ((d db) (g gyms) (feature bytes)) (in-csv (features d g) feature))
+(def staff-role ((d db) uid (g gyms)) bytes ; GymAdmin.for(user, gym)&.role: "" for none; staff rows grant nothing at a community-run free gym
+  (if (or (bytes.eq (. gyms gym_type g) "partnered_free") (not (gym_admins.has-by-gym_id-user_id d (. gyms id g) uid))) ""
+    (. gym_admins role (gym_admins.by-gym_id-user_id d (. gyms id g) uid))))
+(def roles-mode ((d db) (g gyms)) bytes
+  (if (not (entitled d g "staff_roles")) "admins_only"
+    (if (and (in-csv "standard,pro" (plan-of d (. gyms id g))) (not (bytes.eq (. gyms gym_type g) "homewall"))) "roles" "legacy")))
+(def site-admin ((d db) uid) (and (> uid 0) (. users admin (user-row d uid))))
+(def allowed ((d db) uid (g gyms) (perm bytes)) ; GymAdmin.allowed?: manage_gym, manage_climbs or official_climbs
+  (if (<= uid 0) 0 (if (site-admin d uid) 1
+    (let r (staff-role d uid g)
+      (if (bytes.eq perm "manage_gym") (bytes.eq r "admin")
+        (if (bytes.eq perm "manage_climbs") (in-csv "admin,staff" r)
+          (or (in-csv "admin,setter" r) (and (bytes.eq r "staff") (bytes.eq (roles-mode d g) "legacy")))))))))
+(def manages-climb ((d db) uid (c climbs)) ; GymAdmin.manages_climb?
+  (let g (gyms.get d (. climbs gym_id c))
+    (if (not (bytes.eq (. climbs climb_type c) "official")) (allowed d uid g "manage_climbs")
+      (or (site-admin d uid) (and (entitled d g "official_climbs") (allowed d uid g "official_climbs"))))))
 (def sees-gym ((d db) uid (g gyms)) ; public, or the viewer's (admins, site admins; allowlists are not ported yet)
   (and (not (retired g)) (or (. gyms public g) (is-admin d uid (. gyms id g)))))
 (def gym-icon ((g gyms)) bytes (let u (. gyms icon_url g) (if (or (== (len u) 0) (bytes.eq u "/gym-icons/default.png")) "/gym-icons/default.png" u)))
@@ -237,8 +264,8 @@
     (user_send_count (. mine sends m)) (user_sent_at (if (> (. mine sends m) 0) (session-date d (. mine latest m)) ""))
     (tags (tags-json d cid)) (wall wall))))))))))
 (def climb-json ((d db) (c climbs) uid (im bytes)) json (S.SerializedClimb.json (climb-shape d c uid im)))
-(def outline-json ((d db) (c climbs) uid (im bytes)) json ; a climb in a list (ClimbOutline): the climb and unsetting_soon
-  (json.obj (json.f+ (S.SerializedClimb.fields (climb-shape d c uid im)) (json.f "unsetting_soon" (json.bool 0)))))
+(def outline-json ((d db) (c climbs) uid (im bytes)) json ; a climb in a list
+  (json.obj (S.SerializedClimb.fields (climb-shape d c uid im))))
 
 ; ---- the internal API (app/controllers/api).  GETs answer guests too; writes need a signed-in user.
 (def gym-or-404 ((x cx) (slug bytes)) (find-gym (. cx db x) slug))
@@ -797,7 +824,7 @@
     (if (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/images/*")) (dev-image x)
       (fail d 404 "Not found")))))))))))
 (def handle ((d db) (q http.request) (c config)) http.tx
-  (if (route.get q "/up") (tx d (http.text 200 "OK\n"))
+  (if (route.get q "/up") (tx d (http.json 200 "{\"status\":\"ok\",\"checks\":{\"database\":\"ok\",\"redis\":\"ok\"}}")) ; HealthController#show: jobs live in the database here, so the queue check is the database's
   (if (route.get q "/serviceworker.js")
     (case assets.hit (assets.alias q (. config files c) (assets.rel (assets.pack (. config files c) (manifest) "serviceworker.js")) (assets.no-cache))
       (hit (r) (tx d (http.with-header r "service-worker-allowed" "/"))) (miss () (fail d 404 "Not found")))

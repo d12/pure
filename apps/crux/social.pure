@@ -17,9 +17,12 @@
       (comment_replies_count (. climb_comments comment_replies_count c))
       (gym_slug (. gyms url_slug (gyms.get d (. climbs gym_id (climbs.get d (. climb_comments climb_id c))))))
       (number_of_fistbumps (bumps d "ClimbComment" id)) (pinned_at (iso (. climb_comments pinned_at c))) (type "PublicClimbComment")
-      (user_has_fistbumped (bumped d "ClimbComment" id uid)) (user_in_attachment (. climb_comments user_in_attachment_id c)))))))
+      (user_has_fistbumped (bumped d "ClimbComment" id uid)) (user_in_attachment (nid (. climb_comments user_in_attachment_id c))))))))
+(def nid (id) (if (> id 0) id (json.none))) ; a nullable id: 0 is NULL
 (def comment-json ((d db) (c climb_comments) uid (im bytes)) json ; with the writer, as the controllers add it
   (json.obj (json.f+ (S.SerializedClimbComment.fields (comment-shape d c uid im)) (json.f "user" (user-json d (. climb_comments user_id c) im uid)))))
+(def comment-json-listed ((d db) (c climb_comments) uid (im bytes)) json ; as the comments list has it: the writer, without user_id
+  (json.obj (json.f+ (S.SerializedClimbComment.fields (with S.SerializedClimbComment (comment-shape d c uid im) (user_id (json.none)))) (json.f "user" (user-json d (. climb_comments user_id c) im uid)))))
 (def reply-shape ((d db) (r comment_replies) uid (im bytes)) S.SerializedCommentReply
   (let att (. comment_replies cloudflare_attachment_id r) (let ty (. comment_replies cloudflare_attachment_type r) (let id (. comment_replies id r)
     (with S.SerializedCommentReply (S.SerializedCommentReply.default) (id id) (body (. comment_replies body r)) (cloudflare_attachment_id att)
@@ -27,9 +30,11 @@
       (processed (. comment_replies processed r)) (user_id (. comment_replies user_id r))
       (gym_slug (if (gyms.has d (. comment_replies gym_id r)) (. gyms url_slug (gyms.get d (. comment_replies gym_id r))) ""))
       (number_of_fistbumps (bumps d "CommentReply" id)) (type "CommentReply") (user_has_fistbumped (bumped d "CommentReply" id uid))
-      (user_in_attachment (. comment_replies user_in_attachment_id r)))))))
+      (user_in_attachment (nid (. comment_replies user_in_attachment_id r))))))))
 (def reply-json ((d db) (r comment_replies) uid (im bytes)) json
   (json.obj (json.f+ (S.SerializedCommentReply.fields (reply-shape d r uid im)) (json.f "user" (user-json d (. comment_replies user_id r) im uid)))))
+(def reply-json-listed ((d db) (r comment_replies) uid (im bytes)) json
+  (json.obj (json.f+ (S.SerializedCommentReply.fields (with S.SerializedCommentReply (reply-shape d r uid im) (user_id (json.none)))) (json.f "user" (user-json d (. comment_replies user_id r) im uid)))))
 (def bump-target ((d db) (a activity_feed_items)) bytes ; whose fist bumps an item shows: its comment's, its send's, or its own
   (if (climb_comments.has d (. activity_feed_items climb_comment_id a)) "ClimbComment" (if (sends.has d (. activity_feed_items a_send_id a)) "Send" "ActivityFeedItem")))
 (def bump-id ((d db) (a activity_feed_items))
@@ -83,7 +88,7 @@
     (let m (min (climb_comments.by-climb_id.count d cid) 5000) (let all (arr m i (climb_comments.by-climb_id.nth d cid i))
       (let cs (let k (search.compact (arr m i i) (arr m i (not (blocks d (. cx uid x) (. climb_comments user_id (get all i (zero climb_comments))))))) (arr (len k) i (get all (get k i 0) (zero climb_comments))))
       (let n (len cs) (let o (sort.order-ints (arr n i (. climb_comments created_at (get cs i (zero climb_comments)))))
-        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x)))))))))))))))))
+        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json-listed d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x)))))))))))))))))
 (def api-comment ((x cx)) http.tx ; GET /api/climb_comments/:id/show
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
     (if (climb_comments.has d id) (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x))) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))))))
@@ -106,7 +111,7 @@
       (if (and (== (len b) 0) (== (len att) 0)) (fail d 422 (api-error x "body_or_attachment"))
         (let now (. http.request now q) (let id (climb_comments.next-id d) (let at (body-int q "user_in_attachment_id")
           (let row (with climb_comments (climb_comments.blank) (id id) (climb_id cid) (user_id uid) (body b) (created_at now) (updated_at now)
-                      (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (user_in_attachment_id (if (> (len ty) 0) (if (> at 0) at uid) (pg.none))) (processed (processed-on-save ty (pg.none))))
+                      (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (user_in_attachment_id (if (> (len ty) 0) (if (> at 0) at uid) 0)) (processed (processed-on-save ty (pg.none))))
             (let d1 (comment-points (count-comments (comments-ok (climb_comments.save d row) d) cid) row c now)
               (let d2 (if (gym-climb c) (items-ok (activity_feed_items.save d1 (with activity_feed_items (new-item d1 uid (. climbs gym_id c) cid "climb_comment" now) (climb_comment_id id))) d1) d1)
                 (ok-json (comment-notices d2 row c now) (comment-json d2 row uid (imgs x))))))))))))))))))))
@@ -177,14 +182,14 @@
       (let all (arr n i (comment_replies.by-parent_type-parent_id.nth d "ClimbComment" id i))
       (let rs (let k (search.compact (arr n i i) (arr n i (not (blocks d (. cx uid x) (. comment_replies user_id (get all i (zero comment_replies))))))) (arr (len k) i (get all (get k i 0) (zero comment_replies))))
       (let o (sort.order-ints (arr (len rs) i (. comment_replies created_at (get rs i (zero comment_replies)))))
-        (ok-json d (json.list (arr (len rs) i (reply-json d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x)))))))))))))
+        (ok-json d (json.list (arr (len rs) i (reply-json-listed d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x)))))))))))))
 (def api-add-reply ((x cx)) http.tx ; POST /api/comment_replies {parent_type, parent_id, body, cloudflare_attachment_*, user_in_attachment_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let ty (body-str q "parent_type") (let pid (body-int q "parent_id") (let gid (parent-gym d ty pid)
     (if (== gid 0) (fail d 404 (not-found x "reply_parent" ""))
       (let now (. http.request now q) (let id (comment_replies.next-id d) (let at (body-int q "user_in_attachment_id")
         (let row (with comment_replies (comment_replies.blank) (id id) (gym_id gid) (user_id uid) (parent_type ty) (parent_id pid) (body (body-str q "body"))
                     (cloudflare_attachment_id (body-str q "cloudflare_attachment_id")) (cloudflare_attachment_type (body-str q "cloudflare_attachment_type"))
-                    (user_in_attachment_id (if (> at 0) at (pg.none))) (created_at now) (updated_at now)
+                    (user_in_attachment_id (if (> at 0) at 0)) (created_at now) (updated_at now)
                     (processed (processed-on-save (body-str q "cloudflare_attachment_type") (pg.none))))
           (let d1 (reply-notices (reply-count (replies-ok (comment_replies.save d row) d) ty pid) row now)
             (ok-json d1 (reply-json d1 row uid (imgs x))))))))))))))))

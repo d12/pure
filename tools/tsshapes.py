@@ -85,6 +85,7 @@ def main():
     ap.add_argument('--dec', action='append', default=[], help='IFACE.FIELD: a number with a fraction as an exact decimal (lib/decimal.pure dec; nullable: option<dec>)')
     ap.add_argument('--options', action='store_true', help='nullable/optional scalars as option<int>/option<bytes> (load lib/list.pure)')
     ap.add_argument('--present', action='append', default=[], help='IFACE.FIELD: an optional field this interface always has (null when empty), e.g. one a parent marks optional')
+    ap.add_argument('--optional', action='append', default=[], help='IFACE.FIELD: a field the type declares as always sent that some endpoints leave out (left out when null)')
     a = ap.parse_args()
     nums, decs = set(a.num), set(a.dec)
     def kind(n, f, t):
@@ -100,7 +101,7 @@ def main():
         for p in parents:
             if p in ifs and p not in seen: out += flat(p, seen + (n,))
         names = {f[0] for f in fs}
-        return [(f, False if f'{n}.{f}' in a.present else o, t) for f, o, t in [f for f in out if f[0] not in names] + fs]
+        return [(f, False if f'{n}.{f}' in a.present else (True if f'{n}.{f}' in a.optional else o), t) for f, o, t in [f for f in out if f[0] not in names] + fs]
 
     order, state = [], {}
     def visit(n):  # dependencies first; a cycle is broken by defaulting that field to null
