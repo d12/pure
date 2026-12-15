@@ -623,7 +623,7 @@
   (let n (len cs) (let iddesc (or (bytes.eq sort "grade") (not rev)) (let primary-asc (if (or (bytes.eq sort "wall") (or (bytes.eq sort "alphabetical") (bytes.eq sort "grade"))) (not rev) rev)
     (let ids (arr n i (. climbs id (get cs i (zero climbs)))) (let o1 (if iddesc (sort.order-ints-desc ids) (sort.order-ints ids))
       (let keys (if (bytes.eq sort "wall") (rank-bytes (arr n i (wall-name d (get cs (get o1 i 0) (zero climbs)))))
-                  (bytes.eq sort "alphabetical") (rank-bytes (arr n i (search.fold (. climbs name (get cs (get o1 i 0) (zero climbs))))))
+                  (bytes.eq sort "alphabetical") (rank-bytes (arr n i (bytes.to-lower (. climbs name (get cs (get o1 i 0) (zero climbs)))))) ; LOWER(name) in the C collation: ASCII-only lowering, byte order
                     (arr n i (sort-key d (get cs (get o1 i 0) (zero climbs)) sort names rev f)))
         (let o2 (if primary-asc (sort.order-ints keys) (sort.order-ints-desc keys)) (arr n i (get o1 (get o2 i 0) 0))))))))))
 (def sort-name ((s bytes)) bytes (let l (search.fold s) (if (or (== (len l) 0) (bytes.eq l "set date")) "set_date" l)))
@@ -1096,14 +1096,139 @@
   (let a (active_users.by-gym_id.count d gid) (let nc (climbs.by-gym.count d gid)
     (let sends-of (list.flatten<int> (arr nc i (let cid (. climbs id (climbs.by-gym.nth d gid i)) (arr (sends.by-climb_id.count d cid) k (. sends user_id (sends.by-climb_id.nth d cid k))))))
       (len (sort.unique-ints (list.concat<int> sends-of (arr a i (. active_users user_id (active_users.by-gym_id.nth d gid i))))))))))
+; ---- the gym sync's state (ClimbSyncState: GET /api/gyms/:gym_slug/climb_sync_state). Signatures are the first 10 hex digits of
+; sha1 of Ruby's to_json of the same values, so a device sees the same tokens as from Rails.
+(def rj-int (n) bytes (if (== n (pg.none)) "null" (bytes.format-int n)))
+(def rj-id (n) bytes (if (<= n 0) "null" (bytes.format-int n)))
+(def rj-time (t) bytes (if (== t (pg.none)) "null" (json.quote (time.iso t))))
+(def rj-nstr ((s bytes)) bytes (if (== (len s) 0) "null" (json.quote s))) ; a nullable string ("" is read as NULL)
+(def rj-bool (b) bytes (if b "true" "false"))
+(def rj-float ((s bytes)) bytes (if (== (len s) 0) "null" (f->bytes (bytes->f s 0.0))))
+(def comma-join ((xs (arr bytes))) bytes (bytes.join (arr (len xs) i (if (== i 0) (get xs i "") (bytes.concat "," (get xs i "")))))) ; xs with commas between
+(def rj ((xs (arr bytes))) bytes (bytes.cat3 "[" (comma-join xs) "]"))
+(def sync-digest ((s bytes)) bytes (bytes.slice (bytes.hex (sha1 s)) 0 10))
+(def nsum ((a (arr int))) (for i 0 (len a) s (pg.none) (let v (get a i 0) (if (== v (pg.none)) s (== s (pg.none)) v (+ s v))))) ; SQL sum: NULLs skipped, NULL when none
+(def nmax ((a (arr int))) (for i 0 (len a) m (pg.none) (max m (get a i 0)))) ; SQL max (pg.none is the smallest int)
+(def idmax ((a (arr int))) (for i 0 (len a) m 0 (max m (get a i 0)))) ; max of a nullable id (0 is NULL)
+(def sync-sends ((d db) cid uid own) bytes ; Send grouped by climb: all [count, max updated_at, max id, sum fist bumps, sum replies]; own [count, max updated_at, max angle]
+  (let n (min (sends.by-climb_id.count d cid) 100000) (let all (arr n i (sends.by-climb_id.nth d cid i))
+    (let k (search.compact (arr n i i) (arr n i (or (not own) (== (. sends user_id (get all i (zero sends))) uid))))
+      (let ss (arr (len k) i (get all (get k i 0) (zero sends))) (let m (len ss)
+        (if (== m 0) "null"
+          own (rj (arr 3 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-time (nmax (arr m j (. sends updated_at (get ss j (zero sends)))))) (rj-int (nmax (arr m j (. sends angle (get ss j (zero sends)))))))))
+          (rj (arr 5 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-time (nmax (arr m j (. sends updated_at (get ss j (zero sends))))))
+                         (== i 2) (rj-id (idmax (arr m j (. sends id (get ss j (zero sends)))))) (== i 3) (rj-int (nsum (arr m j (. sends fist_bumps_count (get ss j (zero sends))))))
+                         (rj-int (nsum (arr m j (. sends comment_replies_count (get ss j (zero sends))))))))))))))))
+(def sync-attempts ((d db) cid uid) bytes ; the viewer's ClimbAttempts: [count, sum attempt_count, max updated_at, max send_id]
+  (let m (min (climb_attempts.by-climb_id-user_id.count d cid uid) 100000) (let ts (arr m i (climb_attempts.by-climb_id-user_id.nth d cid uid i))
+    (if (== m 0) "null" (rj (arr 4 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-int (nsum (arr m j (. climb_attempts attempt_count (get ts j (zero climb_attempts))))))
+      (== i 2) (rj-time (nmax (arr m j (. climb_attempts updated_at (get ts j (zero climb_attempts)))))) (rj-id (idmax (arr m j (. climb_attempts send_id (get ts j (zero climb_attempts)))))))))))))
+(def sync-comments ((d db) cid) bytes
+  (let m (min (climb_comments.by-climb_id.count d cid) 100000) (let cs (arr m i (climb_comments.by-climb_id.nth d cid i))
+    (if (== m 0) "null" (rj (arr 3 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-time (nmax (arr m j (. climb_comments updated_at (get cs j (zero climb_comments))))))
+      (rj-id (idmax (arr m j (. climb_comments id (get cs j (zero climb_comments)))))))))))))
+(def sync-proposals ((d db) cid) bytes
+  (let m (min (climb_grade_proposals.by-climb_id.count d cid) 100000) (let ps (arr m i (climb_grade_proposals.by-climb_id.nth d cid i))
+    (if (== m 0) "null" (rj (arr 3 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-time (nmax (arr m j (. climb_grade_proposals updated_at (get ps j (zero climb_grade_proposals))))))
+      (rj-id (idmax (arr m j (. climb_grade_proposals id (get ps j (zero climb_grade_proposals)))))))))))))
+(def sync-rating ((d db) cid uid) bytes
+  (if (climb_ratings.has-by-climb_id-user_id d cid uid) (rj (arr 1 i (rj-time (. climb_ratings updated_at (climb_ratings.by-climb_id-user_id d cid uid))))) "null"))
+(def sync-lists ((d db) cid) bytes ; ClimbListClimb: [count, max id, max climb_list_id]
+  (let m (min (climb_list_climbs.by-climb_id.count d cid) 100000) (let ls (arr m i (climb_list_climbs.by-climb_id.nth d cid i))
+    (if (== m 0) "null" (rj (arr 3 i (if (== i 0) (bytes.format-int m) (== i 1) (rj-id (idmax (arr m j (. climb_list_climbs id (get ls j (zero climb_list_climbs))))))
+      (rj-id (idmax (arr m j (. climb_list_climbs climb_list_id (get ls j (zero climb_list_climbs)))))))))))))
+(def sync-angles ((d db) cid) bytes ; ClimbAngleGrade: [count, max updated_at]
+  (let m (min (climb_angle_grades.by-climb.count d cid) 1000) (let gs (arr m i (climb_angle_grades.by-climb.nth d cid i))
+    (if (== m 0) "null" (rj (arr 2 i (if (== i 0) (bytes.format-int m) (rj-time (nmax (arr m j (. climb_angle_grades updated_at (get gs j (zero climb_angle_grades)))))))))))))
+(def sync-tags ((d db) cid) bytes ; string_agg of the tag ids, ascending
+  (let m (min (climb_tags_climbs.climb_id.count d cid) 1000)
+    (if (== m 0) "null" (let ids (sort.ints (arr m i (. climb_tags_climbs climb_tag_id (climb_tags_climbs.climb_id.nth d cid i))))
+      (rj (arr 1 i (json.quote (comma-join (arr m j (bytes.format-int (get ids j 0)))))))))))
+(def sync-row ((c climbs)) (arr bytes) ; the pluck after id and climb_type
+  (arr 15 i (if (== i 0) (rj-time (. climbs updated_at c)) (== i 1) (rj-int (. climbs sends_count c)) (== i 2) (rj-int (. climbs climb_comments_count c))
+    (== i 3) (rj-int (. climbs likes_count c)) (== i 4) (rj-float (. climbs aggregate_rating c)) (== i 5) (rj-int (. climbs climb_grade_proposals_count c))
+    (== i 6) (rj-int (. climbs climb_beta_subscriptions_count c)) (== i 7) (rj-int (. climbs private_comments_count c)) (== i 8) (rj-id (. climbs gym_wall_id c))
+    (== i 9) (rj-id (. climbs poster_id c)) (== i 10) (rj-nstr (. climbs grade c)) (== i 11) (rj-int (. climbs angle c)) (== i 12) (rj-nstr (. climbs name c))
+    (== i 13) (rj-bool (. climbs draft c)) (rj-id (. climbs wall_photo_id c)))))
+(def sync-relation ((d db) gid uid) (arr climbs) ; Climb.gym_public active climbs of the gym the viewer may see (visible_to_user), custom and official
+  (let all (gym-list d gid "custom,official" "true")
+    (let k (search.compact (arr (len all) i i) (arr (len all) i (let c (get all i (zero climbs)) (and (<= (. climbs team_id c) 0) (or (not (. climbs draft c)) (== (. climbs poster_id c) uid))))))
+      (arr (len k) i (get all (get k i 0) (zero climbs))))))
+(def hidden-ids ((d db) uid now) bytes ; to_json of Teams::MinorPrivacy.hidden_user_ids, distinct and ascending
+  (let n (min (team_memberships.count d) 100000) (let us (sort.unique-ints (arr n i (. team_memberships user_id (team_memberships.nth d i))))
+    (let k (search.compact (arr (len us) i i) (arr (len us) i (hidden-from d (get us i 0) uid now)))
+      (rj (arr (len k) i (bytes.format-int (get us (get k i 0) 0))))))))
+(def count-max ((n int) (t int)) bytes (rj (arr 1 i (rj (arr 2 j (if (== j 0) (bytes.format-int n) (rj-time t))))))) ; [[count, max(updated_at)]]
+(def sync-blocks ((d db) uid) bytes ; [[count, max(id), max(updated_at)]] of the viewer's blocks
+  (let n (min (user_blocks.by-blocker.count d uid) 100000) (let bs (arr n i (user_blocks.by-blocker.nth d uid i))
+    (let row (arr 3 j (if (== j 0) (bytes.format-int n) (== j 1) (rj-id (idmax (arr n k (. user_blocks id (get bs k (zero user_blocks))))))
+                        (rj-time (nmax (arr n k (. user_blocks updated_at (get bs k (zero user_blocks))))))))
+      (rj (arr 1 r (rj row)))))))
+(def sync-bumps ((d db) uid) bytes ; [[count, max(id)]] of the viewer's fist bumps
+  (let n (min (fist_bumps.by-user_id.count d uid) 100000) (let fs (arr n i (fist_bumps.by-user_id.nth d uid i))
+    (let row (arr 2 j (if (== j 0) (bytes.format-int n) (rj-id (idmax (arr n k (. fist_bumps id (get fs k (zero fist_bumps))))))))
+      (rj (arr 1 r (rj row)))))))
+(def sync-list-rows ((d db) gid uid) (arr climb_lists) ; ClimbList.where(user_id).or(where(gym_id))
+  (let mine (arr (min (climb_lists.by-user_id.count d uid) 100000) i (climb_lists.by-user_id.nth d uid i))
+    (let g (arr (min (climb_lists.by-gym_id.count d gid) 100000) i (climb_lists.by-gym_id.nth d gid i))
+      (let k (search.compact (arr (len g) i i) (arr (len g) i (!= (. climb_lists user_id (get g i (zero climb_lists))) uid)))
+        (list.concat<climb_lists> mine (arr (len k) i (get g (get k i 0) (zero climb_lists))))))))
+(def sync-global ((d db) gid uid now) (arr bytes) ; details_global_parts as JSON
+  (let ls (sync-list-rows d gid uid)
+    (arr 4 i (if (== i 0) (sync-blocks d uid) (== i 1) (sync-bumps d uid)
+               (== i 2) (count-max (len ls) (nmax (arr (len ls) k (. climb_lists updated_at (get ls k (zero climb_lists))))))
+               (json.quote (sync-digest (hidden-ids d uid now)))))))
+(def sync-gym ((d db) (g gyms) (rel (arr climbs)) (last bytes)) bytes ; gym_parts as JSON (last: the hidden ids digest, quoted)
+  (let gid (. gyms id g) (let gr (grades d gid)
+  (let ws (arr (min (gym_walls.by-gym_id.count d gid) 100000) i (gym_walls.by-gym_id.nth d gid i))
+  (let ps (arr (min (wall_photos.by-gym.count d gid) 100000) i (wall_photos.by-gym.nth d gid i))
+  (let ts (arr (min (climb_tags.by-gym_id.count d gid) 100000) i (climb_tags.by-gym_id.nth d gid i))
+  (let us (sort.unique-ints (arr (len rel) i (. climbs poster_id (get rel i (zero climbs))))) (let us2 (search.compact (arr (len us) i i) (arr (len us) i (users.has d (get us i 0))))
+    (rj (arr 7 i (if (== i 0) (rj-time (. gyms updated_at g))
+      (== i 1) (rj (arr (len gr) j (let r (get gr j (zero gym_grades)) (rj (arr 3 k (if (== k 0) (json.quote (. gym_grades name r)) (== k 1) (rj-nstr (. gym_grades color r)) (rj-int (. gym_grades position r))))))))
+      (== i 2) (count-max (len ws) (nmax (arr (len ws) k (. gym_walls updated_at (get ws k (zero gym_walls))))))
+      (== i 3) (count-max (len ps) (nmax (arr (len ps) k (. wall_photos updated_at (get ps k (zero wall_photos))))))
+      (== i 4) (count-max (len ts) (nmax (arr (len ts) k (. climb_tags updated_at (get ts k (zero climb_tags))))))
+      (== i 5) (count-max (len us2) (nmax (arr (len us2) k (. users updated_at (users.get d (get us (get us2 k 0) 0))))))
+      last)))))))))))
+(def api-sync-state ((x cx)) http.tx ; ClimbSyncStatesController#show: 304 when If-None-Match has the token
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let now (now-of x) (let gid (find-gym d (route.seg q 3))
+    (if (== uid (guest-id)) (tx d (http.with-header (http.json 401 (errors (api-error x "must_be_logged_in"))) "cache-control" "no-store"))
+      (not (and (> gid 0) (sees-gym d uid (gyms.get d gid)))) (tx d (http.with-header (http.json 404 (errors (not-found x "gym" (route.seg q 3)))) "cache-control" "no-store"))
+      (let off (bytes.eq (http.query q "official") "true") (let rel (sync-relation d gid uid)
+      (let k (search.compact (arr (len rel) i i) (arr (len rel) i (or off (bytes.eq (. climbs climb_type (get rel i (zero climbs))) "custom"))))
+      (let cs0 (arr (len k) i (get rel (get k i 0) (zero climbs))) (let f (filters-of q) (let names (arr 0 i "")
+      (let o (sorted d cs0 "set_date" names 0 f) (let cs (arr (len o) i (get cs0 (get o i 0) (zero climbs)))
+      (let glob (sync-global d gid uid now) (let dg (sync-digest (rj glob))
+      (let rows (arr (len cs) i (let c (get cs i (zero climbs)) (let cid (. climbs id c) (let row (sync-row c) (let lists (sync-lists d cid) (let own (sync-sends d cid uid 1)
+                  (rj (arr 4 j (if (== j 0) (bytes.format-int cid) (== j 1) (json.quote (if (bytes.eq (. climbs climb_type c) "official") "o" "c"))
+                    (== j 2) (json.quote (sync-digest (rj (arr 6 m (if (== m 0) (rj row) (== m 1) own (== m 2) (sync-attempts d cid uid) (== m 3) (sync-tags d cid) (== m 4) (sync-angles d cid) lists)))))
+                    (json.quote (sync-digest (rj (arr 8 m (if (== m 0) (json.quote dg) (== m 1) (rj (arr 6 r (get row r ""))) (== m 2) (sync-sends d cid uid 0) (== m 3) own
+                      (== m 4) (sync-comments d cid) (== m 5) (sync-proposals d cid) (== m 6) (sync-rating d cid uid) lists))))))))))))))
+      (let gym (sync-digest (sync-gym d (gyms.get d gid) rel (get glob 3 "")))
+      (let token (sync-digest (rj (arr 5 i (if (== i 0) "1" (== i 1) (bytes.format-int uid) (== i 2) (rj-bool off) (== i 3) (json.quote gym) (rj rows)))))
+      (let cust (search.compact (arr (len rel) i i) (arr (len rel) i (bytes.eq (. climbs climb_type (get rel i (zero climbs))) "custom")))
+      (let cc (arr (len cust) i (get rel (get cust i 0) (zero climbs))) (let no (sorted d cc "alphabetical" names 0 f)
+      (let gr (grades d gid) (let ws (arr (min (gym_walls.by-gym_id.count d gid) 100000) i (gym_walls.by-gym_id.nth d gid i))
+      (let rk (rank-bytes (arr (len ws) i (. gym_walls name (get ws i (zero gym_walls)))))
+      (let etag (bytes.cat3 "\"" token "\"")
+      (let body (bytes.join (arr 13 i (if (== i 0) "{\"token\":" (== i 1) (json.quote token) (== i 2) ",\"gym\":" (== i 3) (json.quote gym) (== i 4) ",\"climbs\":" (== i 5) (rj rows)
+                  (== i 6) ",\"grades\":" (== i 7) (rj (arr (len gr) j (json.quote (. gym_grades name (get gr j (zero gym_grades))))))
+                  (== i 8) ",\"name_order\":" (== i 9) (rj (arr (len no) j (bytes.format-int (. climbs id (get cc (get no j 0) (zero climbs))))))
+                  (== i 10) ",\"wall_order\":{" (== i 11) (comma-join (arr (len ws) j (bytes.concat (json.quote (bytes.format-int (. gym_walls id (get ws j (zero gym_walls))))) (bytes.concat ":" (bytes.format-int (+ 1 (get rk j 0))))))) "}}")))
+        (tx d (http.with-header (http.with-header (if (etag-match (http.header q "if-none-match") etag) (http.respond 304 "") (http.json 200 body)) "etag" etag) "cache-control" "no-store"))))))))))))))))))))))))))))))
+(def etag-match ((h bytes) (etag bytes)) (for i 0 (bytes.split-count h 44) m 0 (or m (bytes.eq (bytes.trim (bytes.split-nth h 44 i)) etag))))
+
 (def api ((x cx)) http.tx
   (let q (. cx q x) (let d (. cx db x)
     (if (route.get q "/api/search_gym_by_name") (api-search-gyms x)
+    (route.get q "/api/deployed_version") (tx d (http.with-header (http.json 200 "{\"commit\":null,\"release\":null,\"released_at\":null}") "cache-control" "no-store")) ; DeployedVersionController: the port has no release env (a running version shows as pure-version)
     (route.get q "/api/gyms/:id") (api-gym x)
     (route.get q "/api/gym_by_slug/:gym_slug") (api-gym-by-slug x)
     (route.get q "/api/gyms/:gym_slug/custom_climbs_paginated") (api-climbs-page x)
     (route.get q "/api/gyms/:gym_slug/gym_walls") (api-walls x)
     (route.get q "/api/gyms/:gym_slug/latest_custom_climb") (api-latest-climb x)
+    (route.get q "/api/gyms/:gym_slug/climb_sync_state") (api-sync-state x)
     (route.get q "/api/climbs/:id") (api-climb x)
     (route.post q "/api/select_gym") (api-select-gym x) ; guests may pick a gym too
     (and (unsafe q) (== (. cx uid x) (guest-id))) (tx d (http.json 401 "{}")) ; ensure_user_is_authenticated: writes need an account
