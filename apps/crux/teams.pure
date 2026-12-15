@@ -123,7 +123,7 @@
     (if (route.get q "/api/gyms/:gym/teams/:team")
         (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (ok-json d (team-shape d (teams.get d tid) (. cx uid x) (imgs x) (now-of x)))))
       (route.get q "/api/gyms/:gym/teams/:team/roster") (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (roster x tid)))
-      (profile-calls x)))))
+      (msg-calls x)))))
 ; ---- roster (Api::Teams::RosterController#show)
 (def ints-sorted ((a (arr int))) (arr int) (let o (sort.order-ints a) (arr (len a) i (get a (get o i 0) 0))))
 (def records-role ((d db) uid (t teams) (m team_memberships) now) bytes ; Teams::Medical.staff_role: head_coach, gym_manager, coach or ""
