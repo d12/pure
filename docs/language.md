@@ -197,7 +197,7 @@ sys.flatten (arr of arrays) -> (arr bytes); bytes.scan-sum (a) s[i] = a[0]+..+a[
 | recursion with memo (DP) | an array filled in index order: `(for i 0 n t (arr n j 0) (set t i (f (get t (- i 1) 0) ...)))` |
 | a tree of `a:b:c` names | sorted keys with `:` as `\x00` (the tree-totals idiom above) |
 
-`ta.groups` in `examples/tally.pure` is the worked example: lines `H name` start a group, indented lines add to it, and an indented line before any header is an error at its line, in one loop whose state record holds the current group, the first error, each line's owner and each group's sum. Write each step as `(new R ...)`, not `(with R s ...)` (which copies the arrays every step).
+`ta.groups` in `examples/tally.pure` is the worked example: lines `H name` start a group, indented lines add to it, and an indented line before any header is an error at its line, in one loop whose state record holds the current group, the first error, each line's owner and each group's sum. Write each step as `(new R ...)` with each array field written as `(set (. R f s) i v)` or passed on as `(. R f s)`, not `(with R s ...)` (which copies the arrays every step).
 
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix, naming the line inside the form where the run is short or long (`hint: add 1 ) at the end of this line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
