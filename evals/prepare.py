@@ -25,7 +25,7 @@ def toolchain(dst):
 def lang_notes(lang, tc):
     if lang == "pure":
         return (f"Write it in **Pure**. The Pure toolchain is at `{tc}` (read-only for you: do not edit it; copy what you need). "
-                f"The compiler is `{tc}/build/pure`. Start with `{tc}/AGENTS.md` and `{tc}/docs/language.md`; the standard library is in `lib/`, "
+                f"The compiler is `{tc}/build/pure`. Start with `{tc}/docs/language.md`; the standard library is in `lib/`, "
                 f"the web framework in `framework/`, sample programs in `examples/` and `apps/`, and every subsystem has a page in `docs/`. "
                 f"Your `run` (and `build`, if any) must call the toolchain by its absolute path. The toolchain's AGENTS.md is written for "
                 f"people developing Pure itself: its rules about pull requests, CI and the test suite do not apply to you.")

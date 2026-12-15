@@ -18,6 +18,7 @@ static void fmt_push(FN *l, FN *c) { if (!(l->nk & (l->nk - 1)) || !l->kid) l->k
 /* blank: a blank line before the next item; trail: the comment follows a token on its own line */
 static int fmt_ws(int *blank) { int nl = 0; while (fmt_p < fmt_e && (*fmt_p == ' ' || *fmt_p == '\t' || *fmt_p == '\r' || *fmt_p == '\n')) { if (*fmt_p == '\n') { nl++; fmt_line++; } fmt_p++; } if (blank) *blank = nl >= 2; return nl; }
 static FN *fmt_item(int depth); static FN *fmt_parse(const char *s, size_t n);
+static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, const char *verb);
 static void fmt_seq(FN *l, int depth) { /* items up to ) or the end; depth 0: the top level */
     int first = 1;
     for (;;) { int blank, nl = fmt_ws(&blank); if (fmt_p >= fmt_e) { if (depth) { fmt_eline = l->line; snprintf(fmt_err, sizeof fmt_err, "unclosed ( (this one has no matching ))"); } return; }
@@ -106,8 +107,35 @@ static int fmt_paren_hint(const char *s, size_t n, int *in_line, char *head, siz
 }
 static void fmt_die_hint(const char *path) { /* added to any load error: the error may surface far from the slip */
     FILE *f = fopen(path, "rb"); if (!f) return; Buf b = { 0 }; char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, f)) > 0) bput(&b, t, k); fclose(f); if (!b.p) return;
+    if (fmt_fix_parens(b.p, b.n, path, 0, "")) { fmt_fix_parens(b.p, b.n, path, stderr, "hint: add"); free(fo.p);
+        fprintf(stderr, "%s: hint: `pure fmt --fix-parens %s` makes exactly these edits\n", path, path); free(b.p); return; }
+    free(fo.p);
     char head[48]; int in, l = fmt_paren_hint(b.p, b.n, &in, head, sizeof head);
     if (l) fprintf(stderr, "%s:%d: hint: this line is indented as if it were outside the (%s form opened at line %d, but the parens put it inside: is a paren misplaced? (pure fmt shows the nesting)\n", path, l, head, in);
+}
+/* Close-paren counts repaired from the column-0 rule: a ( in column 0 starts a top-level form, so every form still open
+ * there closes at the end of the last code line before it (where an agent miscounts a run of ))))), and a ) with
+ * nothing open is one too many and goes.  Strings and comments are skipped.  The result goes in fo; each edit is
+ * reported (to stderr with prefix, or nowhere if rep is 0).  Returns the number of edits.  Only counts are repaired:
+ * a paren misplaced inside a form is left to the indentation check (fmt_suspect), which runs on the result. */
+static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, const char *verb) {
+    fo = (Buf){ 0 }; bput(&fo, "", 0); int depth = 0, line = 1, edits = 0, cl = 0, top = 0; size_t code = 0; /* code: fo offset after the last code byte; cl: its line */
+    const char *tops = 0; int topn = 0;
+    for (size_t i = 0; i < n; i++) { char c = s[i];
+        if (c == '\n') { line++; bput(&fo, &c, 1); continue; }
+        if (c == ';') { while (i < n && s[i] != '\n') bput(&fo, &s[i++], 1); i--; continue; }
+        if (c == '"') { bput(&fo, &c, 1); for (i++; i < n && s[i] != '"'; i++) { if (s[i] == '\n') line++; if (s[i] == '\\' && i + 1 < n) bput(&fo, &s[i++], 1); bput(&fo, &s[i], 1); }
+            if (i < n) bput(&fo, "\"", 1); code = fo.n; cl = line; continue; }
+        if (c == '(' && (i == 0 || s[i - 1] == '\n') && depth) {
+            if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of the line: the (%.*s form opened at line %d is not closed before the form at line %d\n", path, cl, verb, depth, topn, tops, top, line);
+            Buf t = { 0 }; bput(&t, fo.p + code, fo.n - code); fo.n = code; for (int k = 0; k < depth; k++) bput(&fo, ")", 1); bput(&fo, t.p, t.n); free(t.p); edits++; depth = 0; }
+        if (c == ')' && !depth) { if (rep) fprintf(rep, "%s:%d: %s one ) here: nothing is open (the form above is already closed)\n", path, line, strcmp(verb, "added") ? "hint: remove" : "removed"); edits++; continue; }
+        if (c == '(') { if (!depth) { top = line; tops = s + i; topn = 0; int sp = 0; while (i + topn < n && topn < 40 && tops[topn] != '\n' && !(tops[topn] == ' ' && ++sp == 2)) topn++; tops++; if (topn) topn--; } depth++; }
+        else if (c == ')') depth--;
+        bput(&fo, &c, 1); if (c != ' ' && c != '\t' && c != '\r') { code = fo.n; cl = line; } }
+    if (depth) { if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of the line: the (%.*s form opened at line %d is not closed at the end of the file\n", path, cl, verb, depth, topn, tops, top);
+        Buf t = { 0 }; bput(&t, fo.p + code, fo.n - code); fo.n = code; for (int k = 0; k < depth; k++) bput(&fo, ")", 1); bput(&fo, t.p, t.n); free(t.p); edits++; }
+    return edits;
 }
 /* the tokens that matter (parens, atoms, strings, comments' text), for the check that formatting changed nothing else */
 static void fmt_toks(FN *n, Buf *b) { if (n->k == 1) { bput(b, "(", 1); for (int i = 0; i < n->nk; i++) { fmt_toks(n->kid[i], b); bput(b, "\x01", 1); } bput(b, ")", 1); } else bput(b, n->t, n->n); }
@@ -133,10 +161,16 @@ static int fmt_main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--check")) { check = 1; continue; }
         if (!strcmp(argv[i], "--parens")) { parens = 1; continue; }
+        if (!strcmp(argv[i], "--fix-parens")) { parens = 2; continue; }
         if (!strcmp(argv[i], "--width") && i + 1 < argc) { fmt_width = atoi(argv[++i]); if (fmt_width < 20) fmt_width = 20; continue; }
         nfiles++; const char *path = argv[i]; size_t n; char *s;
         if (!strcmp(path, "-")) { Buf b = { 0 }; char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, stdin)) > 0) bput(&b, t, k); s = b.p ? b.p : strdup(""); n = b.n; path = "<stdin>"; }
         else s = read_file(path, &n);
+        if (parens == 2) { int e = fmt_fix_parens(s, n, path, strcmp(path, "<stdin>") ? stdout : stderr, "added");
+            if (e && strcmp(path, "<stdin>")) { char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.fmt%d", path, (int)getpid()); FILE *f = fopen(tmp, "wb");
+                if (!f || fwrite(fo.p, 1, fo.n, f) != fo.n || fclose(f)) die("cannot write %s", tmp); struct stat st; if (!stat(path, &st)) chmod(tmp, st.st_mode & 07777); if (rename(tmp, path)) die("cannot replace %s", path); }
+            else if (!strcmp(path, "<stdin>")) fwrite(fo.p, 1, fo.n, stdout);
+            free(s); s = fo.p; n = fo.n; } /* then the indentation check on the result */
         if (parens) { FN *top = fmt_parse(s, n); if (*fmt_err) { fprintf(stderr, "%s:%d: %s\n", path, fmt_eline, fmt_err); bad = 1; }
             (void)top; for (int j = 0; j < top->nk; j++) { fmt_sus_at = 0; fmt_suspect(top->kid[j]); if (fmt_sus_at) { bad = 1; FN *h = fmt_sus_in->nk ? fmt_sus_in->kid[0] : 0;
                 printf("%s:%d: this line is indented as if it were outside the (%.*s form opened at line %d, but the parens put it inside: a paren is likely misplaced\n", path, fmt_sus_at->line, h && h->k == 0 ? h->n : 0, h ? h->t : "", fmt_sus_in->line); } }
