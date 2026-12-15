@@ -199,7 +199,7 @@
     (has_custom_icon (custom-icon g)) (default_banner_url (art-path g "banner")) (hold_colors (json.strs (pg.array (. gyms hold_colors g))))
     (homewall_gym (bytes.eq (. gyms gym_type g) "homewall")) (icon_url (gym-icon g)) (large_walls (. gyms large_walls g))
     (led_features_enabled (. gyms led_features_enabled g)) (location (. gyms location g)) (maximum_scanned_walls (. gyms maximum_scanned_walls g))
-    (name (. gyms name g)) (no_matching_by_default (. gyms no_matching_by_default g)) (numberOfClimbers 0)
+    (name (. gyms name g)) (no_matching_by_default (. gyms no_matching_by_default g)) (numberOfClimbers (climbers d (. gyms id g)))
     (numberOfSends (public-sends d (. gyms id g)))
     (official_climbs_enabled (. gyms official_climbs_enabled g)) (partnered_free_gym (bytes.eq (. gyms gym_type g) "partnered_free"))
     (partnered_gym (bytes.eq (. gyms gym_type g) "partnered")) (pending_admin_claim (> (len (. gyms pending_admin_claim_code g)) 0))
@@ -593,6 +593,8 @@
 (def angled ((d db) (c climbs)) (and (gym_walls.has d (. climbs gym_wall_id c)) (pg.yes (. gym_walls angle_adjustable (gym_walls.get d (. climbs gym_wall_id c))))))
 (def angle-param ((d db) (c climbs) (raw bytes)) ; angle_param: nil off adjustable walls, the set angle when none is given
   (if (not (angled d c)) (pg.none) (== (len raw) 0) (. climbs angle c) (let v (bytes.parse-int raw) (if (< v 0) (- 0 v) v))))
+(def bad-angle ((d db) (c climbs) (raw bytes)) ; angle_param raises InvalidAngle: given, on an adjustable wall, and not one of the climb's angles
+  (and (angled d c) (and (> (len raw) 0) (or (not (bytes.is-int (if (== (bget raw 0 0) 45) (bytes.slice raw 1 (len raw)) raw))) (not (supported-angle d c (angle-param d c raw)))))))
 (def at-angle ((d db) (c climbs) a b) (or (not (angled d c)) (== a b)))
 (def sends-at ((d db) (c climbs) uid a) ; the user's sends of the climb at that angle
   (for i 0 (sends.by-user-climb.count d uid (. climbs id c)) k 0 (if (at-angle d c (. sends angle (sends.by-user-climb.nth d uid (. climbs id c) i)) a) (+ k 1) k)))
@@ -628,6 +630,8 @@
 (def api-send ((x cx)) http.tx ; POST /api/send_climb/:id {send_date, send_attempts_count, attempts_count, angle}
   (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x)
     (if (not (and (climbs.has d (. climbs id c)) (visible x c uid))) (fail d 404 (not-found x "climb" (route.seg q 3)))
+      (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
+      (bad-angle d c (body-str q "angle")) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let day (day-of (body-str q "send_date")) (let a (angle-param d c (body-str q "angle"))
         (if (== day (pg.none)) (fail d 400 "send_date must be valid date")
           (> day (+ (time.days (. http.request now q)) 1)) (fail d 400 "send_date cannot be in the future")
@@ -689,6 +693,7 @@
 (def api-rate ((x cx)) http.tx ; POST /api/climbs/:climb_id/rate {rating}: 0 removes the viewer's rating
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let v (body-int (. cx q x) "rating") (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
+    (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
     (or (< v 0) (> v 5)) (fail d 422 "Rating is not included in the list")
       (let had (climb_ratings.has-by-climb_id-user_id d cid uid) (let old (if had (climb_ratings.by-climb_id-user_id d cid uid) (zero climb_ratings))
         (let now (. http.request now (. cx q x))
@@ -714,6 +719,8 @@
 (def api-propose-grade ((x cx)) http.tx ; POST /api/climbs/:climb_id/propose_grade {grade}: a grade of the gym, or none to withdraw
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let cid (. climbs id c) (let gname (body-str (. cx q x) "grade")
     (if (== cid 0) (no-climb x)
+      (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
+      (bad-angle d c (body-str (. cx q x) "angle")) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let ok (and (> (len gname) 0) (and (not (bytes.eq gname "Ungraded")) (>= (grade-at (grades d (. climbs gym_id c)) gname) 0)))
       (let mine (proposals-of d cid uid) (let now (. http.request now (. cx q x))
       (let d1 (if ok (proposals-ok (climb_grade_proposals.save d (if (> (len mine) 0) (with climb_grade_proposals (get mine 0 (zero climb_grade_proposals)) (grade gname) (updated_at now))
@@ -925,6 +932,29 @@
 (def cross-site ((q http.request) (c config)) ; Api::ApiController#cross_site_request?
   (let o (http.header q "origin") (if (> (len o) 0) (not (bytes.eq o (. config base-url c))) (bytes.eq (http.header q "sec-fetch-site") "cross-site"))))
 (def unsafe ((q http.request)) (not (csrf.safe-method (. http.request method q))))
+; ApiController#set_user_active!: a signed-in request from a gym's page (its Referer's path has /gyms/SLUG) records
+; that the user was active at the gym today (Eastern Time's date, as Crux does), once per user, gym and day
+(def nth-sunday (y m k) (let f (time.days-from-civil y m 1) (+ f (+ (time.fmod (- 7 (time.weekday f)) 7) (* 7 (- k 1)))))) ; day number
+(def eastern-day (now) ; the date in America/New_York at instant now (DST: second Sunday of March 2:00 to first Sunday of November 2:00)
+  (let y (year-of now) (let on (+ (* (nth-sunday y 3 2) 86400000) 25200000) (let off (+ (* (nth-sunday y 11 1) 86400000) 21600000)
+    (time.days (- now (if (and (>= now on) (< now off)) 14400000 18000000)))))))
+(def slug-char (c) (or (text.is-alnum c) (or (== c 45) (== c 95))))
+(def referer-slug ((r bytes)) bytes ; the first /gyms/SLUG in the Referer's path, or ""
+  (let s (bytes.find r "://") (let p0 (if (< s 0) r (let h (bytes.index-of-byte (bytes.slice r (+ s 3) (len r)) 47) (if (< h 0) "" (bytes.slice r (+ (+ s 3) h) (len r)))))
+    (let q (bytes.index-of-byte p0 63) (let p1 (if (< q 0) p0 (bytes.slice p0 0 q)) (let hs (bytes.index-of-byte p1 35) (let p (if (< hs 0) p1 (bytes.slice p1 0 hs))
+      (let at (bytes.find p "/gyms/") (if (< at 0) ""
+        (let b (+ at 6) (let e (while j b (len p) e -1 (< e 0) (if (slug-char (bget p j 0)) -1 j))
+          (bytes.slice p b (if (< e 0) (len p) e)))))))))))))
+(def visit ((x cx)) cx
+  (let d (. cx db x) (let uid (. cx uid x) (let slug (referer-slug (http.header (. cx q x) "referer"))
+    (if (or (<= uid 0) (or (== (len slug) 0) (not (gyms.has-by-url_slug d slug)))) x
+      (let gid (. gyms id (gyms.by-url_slug d slug)) (let day (eastern-day (now-of x))
+        (if (> (active_users.by-gym_id-date-user_id.count d gid day uid) 0) x
+          (with cx x (db (case active_users.saved (active_users.save d (new active_users (active_users.next-id d) uid day gid)) (ok (d2) d2) (taken (k) d))))))))))))
+(def climbers ((d db) gid) ; GymBlueprint.stats_for's climbers: who sent one of the gym's climbs or was active there
+  (let a (active_users.by-gym_id.count d gid) (let nc (climbs.by-gym.count d gid)
+    (let sends-of (list.flatten<int> (arr nc i (let cid (. climbs id (climbs.by-gym.nth d gid i)) (arr (sends.by-climb_id.count d cid) k (. sends user_id (sends.by-climb_id.nth d cid k))))))
+      (len (sort.unique-ints (list.concat<int> sends-of (arr a i (. active_users user_id (active_users.by-gym_id.nth d gid i))))))))))
 (def api ((x cx)) http.tx
   (let q (. cx q x) (let d (. cx db x)
     (if (route.get q "/api/search_gym_by_name") (api-search-gyms x)
@@ -1043,7 +1073,7 @@
       (route.post q "/users/auth/apple/callback") (callback d q (apple c))
         (let x (new cx d q (viewer q) c)
           (if (and (unsafe q) (cross-site q c)) (fail d 403 "Cross-site request refused")
-            (route.get q "/api/*") (api x) (route.is q "POST" "/api/*") (api x) (pages x))))))))
+            (route.get q "/api/*") (api (visit x)) (route.is q "POST" "/api/*") (api (visit x)) (pages x))))))))
 (def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
 
 ; ---- background work: keep Google's and Apple's signing keys fresh

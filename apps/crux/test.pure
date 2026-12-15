@@ -253,3 +253,5 @@
       (and (has (get-as (. http.tx db t) "/api/users/7/api_key" "" 7) "\"has_key\":true") (== (http.status (get-as (world) "/api/users/8/api_key" "" 7)) 404)))))))))
 (test crux-supporters-name (and (== (len (name-error "Ada Lovelace")) 0) (and (> (len (name-error "see ada.com")) 0) (and (> (len (name-error "x")) 0) (== (len (name-error "J.R. Smith")) 0)))))
 (test crux-gym-initials (and (and (bytes.eq (initials "Granite Hall") "GH") (bytes.eq (initials "The Climbing Gym") "TC")) (and (bytes.eq (initials "Lezecké centrum SmíchOFF") "LC") (and (bytes.eq (initials "東京ボルダリング") "東") (bytes.eq (initials "  ") "?")))))
+(test crux-referer-slug (and (bytes.eq (referer-slug "https://crux.example/app/gyms/granite-hall/climbs?x=1") "granite-hall") (and (bytes.eq (referer-slug "https://crux.example/app") "") (bytes.eq (referer-slug "/gyms/a_b-1#top") "a_b-1"))))
+(test crux-eastern-day (and (== (eastern-day (time.date-at (new time.date 2026 7 1))) (- (time.days-from-civil 2026 7 1) 1)) (== (eastern-day (+ (time.date-at (new time.date 2026 1 1)) 18000000)) (time.days-from-civil 2026 1 1))))
