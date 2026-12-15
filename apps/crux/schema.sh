@@ -55,6 +55,8 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "body", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "subject_type", "subject_id", "created_at", "updated_at" FROM "private_comments" ORDER BY "id") TO 'private_comments.copy'
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
+\copy (SELECT "id", "team_announcement_id", "user_id", "read_at", "created_at", "updated_at", "acknowledged_at" FROM "team_announcement_reads" ORDER BY "id") TO 'team_announcement_reads.copy'
+\copy (SELECT "id", "team_id", "author_id", "title", "body", "audience", "team_group_id", "pinned_at", "published_at", "edited_at", "created_at", "updated_at", "requires_acknowledgement", "removed_group_name" FROM "team_announcements" ORDER BY "id") TO 'team_announcements.copy'
 \copy (SELECT "id", "team_assignment_id", "athlete_membership_id", "rpe", "minutes", "tags", "logged_by_id", "created_at", "updated_at", "consent_version" FROM "team_assignment_feels" ORDER BY "id") TO 'team_assignment_feels.copy'
 \copy (SELECT "id", "team_assignment_id", "climb_id", "position", "goal", "note", "created_at", "updated_at", "kind", "target_count", "min_grade_id", "max_grade_id", "gym_wall_id", "team_exercise_id", "sets", "reps", "seconds", "rest_seconds", "load", "load_unit", "edge_mm", "per_side", "title", "series_key", "replaced_series_key" FROM "team_assignment_items" ORDER BY "id") TO 'team_assignment_items.copy'
 \copy (SELECT "id", "team_assignment_item_id", "athlete_membership_id", "logged_by_id", "updated_by_id", "date", "sets", "rpe", "grade_id", "count", "flash", "client_key", "created_at", "updated_at" FROM "team_assignment_logs" ORDER BY "id") TO 'team_assignment_logs.copy'
@@ -164,6 +166,8 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.private_comments=private_comments.copy \
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
+  --rows load.team_announcement_reads=team_announcement_reads.copy \
+  --rows load.team_announcements=team_announcements.copy \
   --rows load.team_assignment_feels=team_assignment_feels.copy \
   --rows load.team_assignment_items=team_assignment_items.copy \
   --rows load.team_assignment_logs=team_assignment_logs.copy \
