@@ -22,7 +22,7 @@
 ; Insertion sort: O(n^2), stable.  insert-sorted puts x after the elements <= x of a sorted array.
 (def ints.insert-sorted ((a (arr int)) x) (arr int)
   (let p (for j 0 (len a) c 0 (+ c (<= (get a j 0) x)))
-    (arr (+ (len a) 1) j (if (< j p) (get a j 0) (if (== j p) x (get a (- j 1) 0))))))
+    (arr (+ (len a) 1) j (if (< j p) (get a j 0) (== j p) x (get a (- j 1) 0)))))
 (def ints.insertion-sort ((a (arr int))) (arr int) (for i 0 (len a) s (arr 0 j 0) (ints.insert-sorted s (get a i 0))))
 
 ; Merge sort: bottom-up, stable, O(n log^2 n) with no mutable state.  Pass p merges each pair of
@@ -48,18 +48,18 @@
                        (and (== (len (ints.slice (ints.range 5) -3 2)) 2) (== (len (ints.slice (ints.range 5) 4 1)) 0))))
 (test ints-concat (and (== (len (ints.concat (ints.range 3) (ints.range 4))) 7) (== (get (ints.concat (ints.range 3) (ints.range 4)) 5 -1) 2)))
 (test ints-reverse (and (ints.eq (ints.reverse (ints.range 4)) (arr 4 i (- 3 i))) (== (len (ints.reverse (ints.range 0))) 0)))
-(test ints-search (and (and (== (ints.index-of (ints.range 10) 7) 7) (== (ints.index-of (ints.range 10) 10) -1))
+(test ints-search (and (== (ints.index-of (ints.range 10) 7) 7) (== (ints.index-of (ints.range 10) 10) -1)
                   (and (ints.contains (ints.sample) -6) (not (ints.contains (ints.sample) 7)))))
 (test ints-count (and (== (ints.count (arr 6 i (% i 3)) 2) 2) (== (ints.count (ints.range 0) 0) 0)))
-(test ints-sum-min-max (and (and (== (ints.sum (ints.range 101)) 5050) (== (ints.sum (ints.range 0)) 0))
-                       (and (and (== (ints.min (ints.sample) 99) -6) (== (ints.max (ints.sample) 99) 6))
+(test ints-sum-min-max (and (== (ints.sum (ints.range 101)) 5050) (== (ints.sum (ints.range 0)) 0)
+                       (and (== (ints.min (ints.sample) 99) -6) (== (ints.max (ints.sample) 99) 6)
                             (and (== (ints.min (ints.range 0) 99) 99) (== (ints.max (ints.range 0) -99) -99)))))
-(test ints-is-sorted (and (and (ints.is-sorted (ints.range 5)) (ints.is-sorted (ints.range 0)))
+(test ints-is-sorted (and (ints.is-sorted (ints.range 5)) (ints.is-sorted (ints.range 0))
                      (and (not (ints.is-sorted (ints.reverse (ints.range 3)))) (ints.is-sorted (arr 4 i 1)))))
 (test ints-insertion-sort (and (ints.is-sorted (ints.insertion-sort (ints.sample)))
                           (and (ints.eq (ints.insertion-sort (ints.reverse (ints.range 6))) (ints.range 6))
                                (== (ints.count (ints.insertion-sort (ints.lcg 50 3)) (get (ints.lcg 50 3) 7 0)) (ints.count (ints.lcg 50 3) (get (ints.lcg 50 3) 7 0))))))
-(test ints-merge-sort (and (and (ints.is-sorted (ints.merge-sort (ints.sample))) (ints.eq (ints.merge-sort (ints.reverse (ints.range 6))) (ints.range 6)))
+(test ints-merge-sort (and (ints.is-sorted (ints.merge-sort (ints.sample))) (ints.eq (ints.merge-sort (ints.reverse (ints.range 6))) (ints.range 6))
                       (and (ints.eq (ints.merge-sort (ints.range 0)) (ints.range 0)) (ints.eq (ints.merge-sort (arr 1 i 5)) (arr 1 i 5)))))
 (test ints-sorts-agree (== 0 (for n 0 70 bad 0 (bor bad (not (ints.eq (ints.merge-sort (ints.lcg n n)) (ints.insertion-sort (ints.lcg n n))))))))
 (test ints-merge-sort-big (let a (ints.merge-sort (ints.lcg 20000 1)) (and (ints.is-sorted a) (and (== (len a) 20000) (== (ints.sum a) (ints.sum (ints.lcg 20000 1)))))))
@@ -75,14 +75,14 @@
 ; min/max: the own solver proves these for arrays up to 8 long in ~30 ms (element values are only
 ; compared, so it shrinks them to a few bits); Z3 gives up on the 8-long version.  Sum over a concat
 ; times out even at 3 + 3, so ints-sum-min-max and the sort tests cover those by execution.
-(prove ints-min-le-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (<= (ints.min a 0) (get a i 0)))))
-(prove ints-max-ge-small ((a (arr int)) i) (or (> (len a) 4) (or (or (< i 0) (>= i (len a))) (>= (ints.max a 0) (get a i 0)))))
-(prove ints-min-le-8 ((a (arr int)) i) (or (> (len a) 8) (or (or (< i 0) (>= i (len a))) (<= (ints.min a 0) (get a i 0)))))
-(prove ints-max-ge-8 ((a (arr int)) i) (or (> (len a) 8) (or (or (< i 0) (>= i (len a))) (>= (ints.max a 0) (get a i 0)))))
+(prove ints-min-le-small ((a (arr int)) i) (or (> (len a) 4) (or (< i 0) (>= i (len a)) (<= (ints.min a 0) (get a i 0)))))
+(prove ints-max-ge-small ((a (arr int)) i) (or (> (len a) 4) (or (< i 0) (>= i (len a)) (>= (ints.max a 0) (get a i 0)))))
+(prove ints-min-le-8 ((a (arr int)) i) (or (> (len a) 8) (or (< i 0) (>= i (len a)) (<= (ints.min a 0) (get a i 0)))))
+(prove ints-max-ge-8 ((a (arr int)) i) (or (> (len a) 8) (or (< i 0) (>= i (len a)) (>= (ints.max a 0) (get a i 0)))))
 ; Insertion sort is a fold of insert-sorted from the empty (sorted) array, so these two inductive steps
 ; give "sorted" and "permutation" (count of every value preserved) for every length by induction on
 ; the fold (a is at most 7 long, 5 for count, so the result stays inside the unrolled 8 and Z3 is quick).
-(prove ints-insert-keeps-sorted ((a (arr int)) x) (or (or (> (len a) 7) (not (ints.is-sorted a))) (ints.is-sorted (ints.insert-sorted a x))))
+(prove ints-insert-keeps-sorted ((a (arr int)) x) (or (> (len a) 7) (not (ints.is-sorted a)) (ints.is-sorted (ints.insert-sorted a x))))
 (prove ints-insert-count ((a (arr int)) x y) (or (> (len a) 5) (== (ints.count (ints.insert-sorted a x) y) (+ (ints.count a y) (== x y)))))
 (prove ints-insert-len ((a (arr int)) x) (== (len (ints.insert-sorted a x)) (+ (len a) 1)))
 (prove wrong-ints-is-sorted ((a (arr int))) (ints.is-sorted a))

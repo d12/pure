@@ -14,7 +14,7 @@
 (def total ((o order)) money
   (let s (subtotal o) (new money (- s (discount s (. order coupon o))) (>= s 0))))
 (def cart () order
-  (new order 7 (arr 3 i (new item (if (== i 0) "tea" (if (== i 1) "mug" "cake")) (+ 250 (* i 100)) (+ i 1))) 10))
+  (new order 7 (arr 3 i (new item (if (== i 0) "tea" (== i 1) "mug" "cake") (+ 250 (* i 100)) (+ i 1))) 10))
 (def with-coupon ((o order) (c int)) order (new order (. order id o) (. order items o) c))
 (def sku-of ((o order) (k int)) bytes (. item sku (get (. order items o) k (new item "?" 0 0))))
 

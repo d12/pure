@@ -3,8 +3,8 @@
 ; (lib/case.pure: full mappings such as "ß" -> "SS", final sigma, title case).
 ;   pure run lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure lib/sys.pure examples/caseconv.pure cc.main lower|upper|title|fold < FILE
 (def cc.convert ((how bytes) (s bytes)) bytes
-  (if (bytes.eq how "lower") (case.lower s) (if (bytes.eq how "upper") (case.upper s) (if (bytes.eq how "title") (case.title s) (case.fold s)))))
-(def cc.ok ((how bytes)) (or (or (bytes.eq how "lower") (bytes.eq how "upper")) (or (bytes.eq how "title") (bytes.eq how "fold"))))
+  (if (bytes.eq how "lower") (case.lower s) (bytes.eq how "upper") (case.upper s) (bytes.eq how "title") (case.title s) (case.fold s)))
+(def cc.ok ((how bytes)) (or (bytes.eq how "lower") (bytes.eq how "upper") (or (bytes.eq how "title") (bytes.eq how "fold"))))
 (def cc.main ((x sys.in)) sys.out
   (let how (get (. sys.in args x) 0 "")
     (if (cc.ok how) (sys.ok (cc.convert how (. sys.in stdin x))) (new sys.out "" "usage: cc.main lower|upper|title|fold < FILE\n" 2))))

@@ -15,8 +15,8 @@
 ; ---- routes: the path parsed once, in decode; update and view see only the sum
 (def sc.parse ((path bytes)) sc.route
   (if (nav.match "/" path) (make sc.route home)
-    (if (nav.match "/about" path) (make sc.route about)
-      (if (and (nav.match "/notes/:id" path) (>= (nav.id path 2) 0)) (make sc.route note (nav.id path 2)) (make sc.route missing)))))
+    (nav.match "/about" path) (make sc.route about)
+    (and (nav.match "/notes/:id" path) (>= (nav.id path 2) 0)) (make sc.route note (nav.id path 2)) (make sc.route missing)))
 (def sc.href ((r sc.route)) bytes
   (case sc.route r (home () "/") (about () "/about") (note (i) (bytes.concat "/notes/" (bytes.format-int i))) (missing () "/404")))
 (def sc.title ((m sc.model)) bytes
@@ -84,7 +84,7 @@
 (test sc-unknown-paths (and (bytes.contains (sc.page (sc.at "/nope")) "Not found") (and (bytes.contains (sc.page (sc.at "/notes/9")) "Not found") (bytes.contains (sc.page (sc.at "/notes/-1")) "Not found"))))
 (test sc-every-link-parses-back (== 0 (for i 0 2000 bad 0 (+ bad (let r (make sc.route note i)
   (case sc.route (sc.parse (sc.href r)) (note (j) (!= i j)) (home () 1) (about () 1) (missing () 1)))))))
-(test sc-screens-accessible (for i 0 5 ok 1 (and ok (bytes.eq (view.a11y (sc.tree (sc.at (get (arr 5 k (if (== k 0) "/" (if (== k 1) "/about" (if (== k 2) "/notes/0" (if (== k 3) "/x" "/notes/7"))))) i "")))) ""))))
+(test sc-screens-accessible (for i 0 5 ok 1 (and ok (bytes.eq (view.a11y (sc.tree (sc.at (get (arr 5 k (if (== k 0) "/" (== k 1) "/about" (== k 2) "/notes/0" (== k 3) "/x" "/notes/7")) i "")))) ""))))
 
 ; moving between screens never loses what was typed in the filter, and a click itself changes nothing but the address
 (prove sc-moves-keep-the-filter ((m sc.model) (e sc.event))

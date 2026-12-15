@@ -12,10 +12,10 @@
 (def cors.listed ((list bytes) (o bytes)) ; o is one of the space-separated entries (exactly)
   (let n (bytes.split-count list 32) (for i 0 n hit 0 (or hit (let e (bytes.split-nth list 32 i) (and (> (len e) 0) (bytes.eq e o)))))))
 (def cors.mode ((star int) (listed int) (credentials int) (has-origin int)) ; 0: no CORS headers; 1: "*"; 2: echo the origin
-  (if (not has-origin) 0 (if (and star (not credentials)) 1 (if listed 2 0))))
+  (if (not has-origin) 0 (and star (not credentials)) 1 listed 2 0))
 (def cors.mode-of ((p cors.policy) (o bytes))
   (cors.mode (bytes.eq (. cors.policy origins p) "*") (cors.listed (. cors.policy origins p) o) (. cors.policy credentials p) (> (len o) 0)))
-(def cors.origin-value ((p cors.policy) (o bytes)) bytes (let m (cors.mode-of p o) (if (== m 1) "*" (if (== m 2) o ""))))
+(def cors.origin-value ((p cors.policy) (o bytes)) bytes (let m (cors.mode-of p o) (if (== m 1) "*" (== m 2) o "")))
 (def cors.preflight ((r http.request)) ; OPTIONS with Origin and Access-Control-Request-Method
   (and (bytes.eq (. http.request method r) "OPTIONS") (and (> (len (http.header r "origin")) 0) (> (len (http.header r "access-control-request-method")) 0))))
 (def cors.with-origin ((p cors.policy) (r http.request) (res http.response)) http.response

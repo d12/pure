@@ -8,27 +8,27 @@
 
 (def geoip.show ((d mmdb.db) h) bytes ; any value as one line of text
   (let t (mmdb.kind d h)
-    (if (< h 0) "-" (if (or (== t 2) (== t 4)) (mmdb.str d h) (if (or (== t 3) (== t 15)) (f->bytes (mmdb.float d h))
-      (if (== t 14) (if (mmdb.int d h) "true" "false") (if (== t 7) (bytes.cat3 "{" (bytes.format-int (mmdb.len d h)) "}")
-        (if (== t 11) (bytes.cat3 "[" (bytes.format-int (mmdb.len d h)) "]") (bytes.format-int (mmdb.int d h))))))))))
+    (if (< h 0) "-" (or (== t 2) (== t 4)) (mmdb.str d h) (or (== t 3) (== t 15)) (f->bytes (mmdb.float d h))
+      (== t 14) (if (mmdb.int d h) "true" "false") (== t 7) (bytes.cat3 "{" (bytes.format-int (mmdb.len d h)) "}")
+      (== t 11) (bytes.cat3 "[" (bytes.format-int (mmdb.len d h)) "]") (bytes.format-int (mmdb.int d h)))))
 (def geoip.value ((d mmdb.db) (a bytes) (ks (arr bytes))) bytes
   (if (== (len ks) 0) (let c (mmdb.country d a) (if (== (len c) 0) "-" c)) (geoip.show d (mmdb.path d (mmdb.lookup d a) ks))))
 (def geoip.main ((x geoip.in)) geoip.out
   (let args (. geoip.in args x) (let pos (sys.positional args (sys.split "--path,--meta" 44))
     (let path (sys.option args "--path" "") (let meta (sys.option args "--meta" "")
       (if (< (len pos) 1) (new geoip.out "" "usage: geoip DB [--path k/k] [--meta KEY] IP...\n" 2 0 (arr 0 i ""))
-      (if (== (. geoip.in step x) 0) (new geoip.out "" "" 0 1 (arr 1 i (get pos 0 "")))
+      (== (. geoip.in step x) 0) (new geoip.out "" "" 0 1 (arr 1 i (get pos 0 "")))
       (let f (get (. geoip.in files x) 0 (new sys.file "" 0 "")) (let d (mmdb.open (. sys.file data f))
         (if (== (. mmdb.db ok d) 0) (new geoip.out "" (bytes.cat3 "geoip: " (get pos 0 "") ": not a MaxMind DB file\n") 1 0 (arr 0 i ""))
-        (if (> (len meta) 0)
+        (> (len meta) 0)
           (new geoip.out (bytes.concat (let m (mmdb.meta-db d) (geoip.show m (mmdb.get m (. mmdb.db meta d) meta))) "\n") "" 0 0 (arr 0 i ""))
         (let ks (if (== (len path) 0) (arr 0 i "") (sys.split path 47))
           (new geoip.out
             (bytes.join (arr (- (len pos) 1) i (let ip (get pos (+ i 1) "")
               (let a (ip.parse ip) (let f2 (mmdb.find d a)
-                (bytes.join (arr 6 j (if (== j 0) ip (if (== j 1) "\t" (if (== j 2) (if (== (len a) 0) "bad address" (geoip.value d a ks))
-                  (if (== j 3) "\t/" (if (== j 4) (if (< (. mmdb.hit at f2) 0) "-" (bytes.format-int (. mmdb.hit prefix f2))) "\n"))))))))))))
-            "" 0 0 (arr 0 i ""))))))))))))))
+                (bytes.join (arr 6 j (if (== j 0) ip (== j 1) "\t" (== j 2) (if (== (len a) 0) "bad address" (geoip.value d a ks))
+                  (== j 3) "\t/" (== j 4) (if (< (. mmdb.hit at f2) 0) "-" (bytes.format-int (. mmdb.hit prefix f2))) "\n"))))))))
+            "" 0 0 (arr 0 i ""))))))))))))
 
 ; A tiny database (written by Python's mmdb-writer, 28-bit records, IPv4 inside an IPv6 tree): 81.2.69.0/24 is GB with
 ; names and a mixed array, 2001:db8::/32 only has a registered country.
@@ -39,10 +39,10 @@
   (and (. geoip.out again o) (bytes.eq (get (. geoip.out read o) 0 "") "t.mmdb"))))
 (test geoip-country (bytes.eq (. geoip.out out (geoip.run "t.mmdb 81.2.69.160 2001:db8::1 8.8.8.8 ::ffff:81.2.69.1 nope" (geoip.tiny)))
   "81.2.69.160\tGB\t/24\n2001:db8::1\tFR\t/32\n8.8.8.8\t-\t/-\n::ffff:81.2.69.1\tGB\t/24\nnope\tbad address\t/-\n"))
-(test geoip-paths (and (and (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/1 81.2.69.1" (geoip.tiny))) "81.2.69.1\t-7\t/24\n")
-                            (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/2 81.2.69.1" (geoip.tiny))) "81.2.69.1\ttrue\t/24\n"))
-  (and (and (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/3 81.2.69.1" (geoip.tiny))) "81.2.69.1\t1.5\t/24\n")
-            (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop 81.2.69.1" (geoip.tiny))) "81.2.69.1\t[4]\t/24\n"))
+(test geoip-paths (and (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/1 81.2.69.1" (geoip.tiny))) "81.2.69.1\t-7\t/24\n")
+                            (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/2 81.2.69.1" (geoip.tiny))) "81.2.69.1\ttrue\t/24\n")
+  (and (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop/3 81.2.69.1" (geoip.tiny))) "81.2.69.1\t1.5\t/24\n")
+            (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path pop 81.2.69.1" (geoip.tiny))) "81.2.69.1\t[4]\t/24\n")
        (bytes.eq (. geoip.out out (geoip.run "t.mmdb --path country/names/en 81.2.69.1 2001:db8::" (geoip.tiny))) "81.2.69.1\tUnited Kingdom\t/24\n2001:db8::\t-\t/32\n"))))
 (test geoip-meta (and (bytes.eq (. geoip.out out (geoip.run "t.mmdb --meta database_type" (geoip.tiny))) "Tiny\n")
   (bytes.eq (. geoip.out out (geoip.run "t.mmdb --meta record_size" (geoip.tiny))) "28\n")))

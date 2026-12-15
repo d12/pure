@@ -15,7 +15,7 @@
 (def xt.two () xa.model (xt.run (bytes.cat3 (xt.rect 100 100 200 150) "\n" (xt.rect 400 300 500 380))))
 
 (test xt-draw-rect (let m (xt.run (xt.rect 100 100 200 150)) (let e (xt.e m 0)
-  (and (and (== (xt.n m) 1) (== (. xs.el kind e) 0)) (and (and (== (. xs.el x e) 100) (== (. xs.el y e) 100)) (and (and (== (. xs.el w e) 100) (== (. xs.el h e) 50))
+  (and (== (xt.n m) 1) (== (. xs.el kind e) 0) (and (== (. xs.el x e) 100) (== (. xs.el y e) 100) (and (== (. xs.el w e) 100) (== (. xs.el h e) 50)
     (and (xa.is-sel m (. xs.el id e)) (== (. xa.model tool m) 0))))))))
 (test xt-draw-each-shape (let m (xt.run (bytes.cat3 (bytes.concat "xd.k\t\td\n" (xt.drag 0 0 60 40)) (bytes.concat "\nxd.k\t\to\n" (xt.drag 100 0 160 40)) (bytes.concat "\nxd.k\t\tl\n" (xt.drag 200 0 260 40))))
   (and (== (xt.n m) 3) (and (== (. xs.el kind (xt.e m 0)) 1) (and (== (. xs.el kind (xt.e m 1)) 2) (== (. xs.el kind (xa.get m (get (. xa.model sel m) 0 ""))) 4))))))
@@ -62,7 +62,7 @@
 (test xt-copy-paste-style (let m (xt.from (xt.two) (bytes.cat3 "xd.set\tbg:#ffc9c9\nxd.k\t\tctrl+alt+c\nxd.k\t\tEscape\n" (xt.drag 100 125 100 125) "\nxd.k\t\tctrl+alt+v"))
   (and (bytes.eq (. xs.el bg (xt.e m 0)) "#ffc9c9") (bytes.eq (. xs.el bg (xt.e m 1)) "#ffc9c9"))))
 (test xt-text (let m (xt.run (bytes.concat (bytes.concat "xd.k\t\tt\n" (xt.drag 300 300 300 300)) "\nxd.typed\t\thello\nxd.typed-end")) (let e (xt.e m 0)
-  (and (and (== (xt.n m) 1) (== (. xs.el kind e) 6)) (and (bytes.eq (. xs.el text e) "hello") (> (. xs.el w e) 0))))))
+  (and (== (xt.n m) 1) (== (. xs.el kind e) 6) (and (bytes.eq (. xs.el text e) "hello") (> (. xs.el w e) 0))))))
 (test xt-empty-text-dropped (== (xt.n (xt.run (bytes.concat (bytes.concat "xd.k\t\tt\n" (xt.drag 300 300 300 300)) "\nxd.typed\t\t  \nxd.typed-end"))) 0))
 (test xt-text-in-shape (let m (xt.from (xt.run (xt.rect 100 100 300 200)) "xd.k\t\tEnter\nxd.typed\t\tinside\nxd.typed-end") (let r (xt.e m 0) (let t (xt.e m 1)
   (and (bytes.eq (. xs.el text t) "inside") (and (bytes.eq (. xs.el cont t) (. xs.el id r)) (< (math.abs (- (+ (. xs.el x t) (/ (. xs.el w t) 2)) 200)) 2)))))))

@@ -25,6 +25,11 @@
   (flat (len a) i
     (if (== i 0) (bytes.format-int (get a i 0)) (bytes.concat "," (bytes.format-int (get a i 0))))))
 (def lang.poly (x) (lets a (* x x) b (* 2 x) (+ a (+ b 1))))
+(def lang.size (n) bytes ; a multi-arm if: adding an arm adds a line, never a close paren
+  (if (< n 10) "small"
+    (< n 100) "medium"
+    (and (>= n 100) (< n 1000) (!= n 500)) "large"
+    "huge"))
 (def lang.steps (x) (chain v x (+ v 1) (* v 10) (- v 3)))
 
 ; ---- generics (lib/list.pure)
@@ -57,9 +62,11 @@
   (and (== (lang.sum (lang.squares 4)) 14) (== (lang.first-neg (lang.squares 3)) -1)))
 (test lang-bytes
   (and (bytes.eq (lang.upper "aZ!") "AZ!") (bytes.eq (lang.csv (lang.squares 3)) "0,1,4")))
+(test lang-if-arms (and (bytes.eq (lang.size 5) "small") (bytes.eq (lang.size 50) "medium") (bytes.eq (lang.size 200) "large") (bytes.eq (lang.size 500) "huge")))
+(prove lang-if-arms-total (n) (> (len (lang.size n)) 0))
 (test lang-lets-chain (and (== (lang.poly 3) 16) (== (lang.steps 1) 17)))
 (test lang-total
-  (and (and (== (/ 7 0) 0) (== (% 7 0) 7))
+  (and (== (/ 7 0) 0) (== (% 7 0) 7)
     (and (== (get (lang.squares 2) 9 -1) -1) (== (bget "a" 5 0) 0))))
 (test lang-wraps (== (+ 9223372036854775807 1) -9223372036854775808))
 (test lang-generic (bytes.eq (get (lang.pair<bytes> "x" "y") 1 "") "y"))
@@ -75,5 +82,5 @@
 (summary lang-area-nonneg-rect lang.area ((s lang.shape)) r
   (case lang.shape s
     (circle (x) 1)
-    (rect (w h) (or (or (or (< w 0) (< h 0)) (or (> w 1000000) (> h 1000000))) (>= r 0)))
+    (rect (w h) (or (< w 0) (< h 0) (or (> w 1000000) (> h 1000000)) (>= r 0)))
     (dot () (== r 0))))

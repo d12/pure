@@ -25,7 +25,7 @@
 (def upd.grid (n) db ; the inner loop takes the outer one's db over
   (for i 0 n m (db-empty) (for j 0 n t m (db-put t (bytes.concat (bytes.format-int (+ 1000 i)) (bytes.format-int (+ 1000 j))) "x"))))
 (def upd.key (i) bytes ; keys of mixed lengths and prefixes, so leaves grow at both ends and change their shared prefix
-  (let r (% (* i 2654435761) 1000003) (if (== (% r 3) 0) (bytes.format-int r) (if (== (% r 3) 1) (bytes.concat "k/" (bytes.format-int (% r 5000))) (bytes.concat "k/long/key/" (bytes.format-int r))))))
+  (let r (% (* i 2654435761) 1000003) (if (== (% r 3) 0) (bytes.format-int r) (== (% r 3) 1) (bytes.concat "k/" (bytes.format-int (% r 5000))) (bytes.concat "k/long/key/" (bytes.format-int r)))))
 (def upd.put ((m db) (k bytes) (v bytes)) db (db-put m k v)) ; a call: the loop below does not own its db
 (def upd.mix-owned (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (db-put m k (bytes.format-int i))))))
 (def upd.mix-copied (n) db (for i 0 n m (db-empty) (let k (upd.key i) (if (== (% i 7) 3) (db-del m (upd.key (- i 3))) (upd.put m k (bytes.format-int i))))))
@@ -41,7 +41,7 @@
 (def upd.stale (n) bytes ; reads the accumulator after an append to it: copies (one "a" a step), never in place (two)
   (for i 0 n o "" (let t (bytes.concat o "ab") (bytes.concat o (bytes.slice t (len o) (+ (len o) 1))))))
 (def upd.collect (n) (arr int) ; the multiples of 3 below n: list.push and list.concat in an owning loop push in place too
-  (for i 0 n a (arr 0 j 0) (if (== (% i 3) 0) (list.push<int> a i) (if (== i 1) (list.concat<int> a (arr 0 j 0)) a))))
+  (for i 0 n a (arr 0 j 0) (if (== (% i 3) 0) (list.push<int> a i) (== i 1) (list.concat<int> a (arr 0 j 0)) a)))
 (def upd.collect-200k () int (len (upd.collect 600000)))
 (rec upd.esc (out bytes) (n int))
 (def upd.escape-lt ((s bytes)) bytes ; "<" as "&lt;": the output is a field of a record accumulator beside a count, appended in place
@@ -81,7 +81,7 @@
 (test upd-db-grid (let g (upd.grid 60) (and (== (db-count g) 3600) (bytes-same (db-nth g 61 "") "10011001"))))
 (rec upd.dn (d db) (n int)) ; a db beside a count: in production code the db field is updated in place too
 (def upd.rec-owned (n) db (. upd.dn d (for i 0 n st (new upd.dn (db-empty) 0) (let k (upd.key i) (let c (db-count (. upd.dn d st))
-  (new upd.dn (if (== (% i 7) 3) (db-del (. upd.dn d st) (upd.key (- i 3))) (if (< c 0) (. upd.dn d st) (db-put (. upd.dn d st) k (bytes.format-int i)))) (+ (. upd.dn n st) 1)))))))
+  (new upd.dn (if (== (% i 7) 3) (db-del (. upd.dn d st) (upd.key (- i 3))) (< c 0) (. upd.dn d st) (db-put (. upd.dn d st) k (bytes.format-int i))) (+ (. upd.dn n st) 1)))))))
 (test upd-db-field-matches-copies (upd.same (upd.rec-owned 20000) (upd.mix-copied 20000)))
 (test upd-db-mixed-matches-copies (upd.same (upd.mix-owned 20000) (upd.mix-copied 20000)))
 (test upd-db-mixed-twice (let a (upd.mix-owned 3000) (let b (for i 0 3000 m a (db-put m (upd.key (+ i 5000)) "x")) (and (upd.same a (upd.mix-copied 3000)) (> (db-count b) (db-count a))))))

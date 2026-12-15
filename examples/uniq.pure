@@ -15,7 +15,7 @@
     (let l (get ls i "") (if (db-has (. uniq.acc seen a) l) a
       (new uniq.acc (db-put (. uniq.acc seen a) l "") (bytes.concat (bytes.concat (. uniq.acc out a) l) "\n"))))))
 (def uniq.report ((st uniq.st)) bytes
-  (bytes.join (arr 5 i (if (== i 0) (bytes.format-int (. uniq.st lines st)) (if (== i 1) " lines, " (if (== i 2) (bytes.format-int (db-count (. uniq.st seen st))) (if (== i 3) " distinct" "\n")))))))
+  (bytes.join (arr 5 i (if (== i 0) (bytes.format-int (. uniq.st lines st)) (== i 1) " lines, " (== i 2) (bytes.format-int (db-count (. uniq.st seen st))) (== i 3) " distinct" "\n"))))
 (def uniq.main ((x uniq.in)) uniq.out
   (let st (. uniq.in state x)
     (if (== (. uniq.in step x) 0) (new uniq.out "" "" 1 st 65536)

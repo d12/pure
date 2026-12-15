@@ -40,9 +40,9 @@
   (if (== c 0) 0
     (let negr (bxor (bxor (< a 0) (< b 0)) (< c 0)) (let d (dec.abs c)
       (let qr (dec.udiv (dec.umul (dec.abs a) (dec.abs b)) d) (let q (. dec.qr q qr) (let r (. dec.qr r qr)
-        (let half (if (dec.ult r (- d r)) -1 (if (== r (- d r)) 0 1)) ; r compared with d/2, without overflow
-          (let up (if (== r 0) 0 (if (== m 0) (or (> half 0) (and (== half 0) (band q 1)))
-                                (if (== m 1) (>= half 0) (if (== m 2) 0 (if (== m 3) negr (not negr))))))
+        (let half (if (dec.ult r (- d r)) -1 (== r (- d r)) 0 1) ; r compared with d/2, without overflow
+          (let up (if (== r 0) 0 (== m 0) (or (> half 0) (and (== half 0) (band q 1)))
+                                (== m 1) (>= half 0) (== m 2) 0 (== m 3) negr (not negr))
             (let mag (+ q up) (if negr (neg mag) mag)))))))))))
 
 (def dec.clamp-scale (s) (max 0 (min 18 s)))
@@ -65,13 +65,13 @@
     (let sa (if (< (. dec u a) 0) -1 (> (. dec u a) 0)) (let sb (if (< (. dec u b) 0) -1 (> (. dec u b) 0))
       (if (!= sa sb) (if (< sa sb) -1 1)
         (let mc (if (!= (. dec.u128 hi x) (. dec.u128 hi y)) (if (dec.ult (. dec.u128 hi x) (. dec.u128 hi y)) -1 1)
-                  (if (== (. dec.u128 lo x) (. dec.u128 lo y)) 0 (if (dec.ult (. dec.u128 lo x) (. dec.u128 lo y)) -1 1)))
+                  (== (. dec.u128 lo x) (. dec.u128 lo y)) 0 (dec.ult (. dec.u128 lo x) (. dec.u128 lo y)) -1 1)
           (* mc sa))))))))
 (def dec.eq ((a dec) (b dec)) (== (dec.cmp a b) 0))
 (def dec.sign ((a dec)) (if (< (. dec u a) 0) -1 (> (. dec u a) 0)))
 (def dec.fits-add ((a dec) (b dec)) ; would dec.add's result fit (no wrap in aligning or adding)?
   (let s (max (. dec s a) (. dec s b)) (let x (dec.rescale a s 0) (let y (dec.rescale b s 0)
-    (and (and (== (dec.cmp x a) 0) (== (dec.cmp y b) 0))
+    (and (== (dec.cmp x a) 0) (== (dec.cmp y b) 0)
       (let z (+ (. dec u x) (. dec u y)) (not (and (== (< (. dec u x) 0) (< (. dec u y) 0)) (!= (< z 0) (< (. dec u x) 0))))))))))
 (def dec.fits-mul ((a dec) (b dec)) ; does |a.u * b.u| fit in 63 bits (so any rounding of the product is exact before scaling)?
   (let p (dec.umul (dec.abs (. dec u a)) (dec.abs (. dec u b))) (and (== (. dec.u128 hi p) 0) (>= (. dec.u128 lo p) 0))))
@@ -82,7 +82,7 @@
   (let st (bytes.sign-len t) (let dot (bytes.index-of-byte t 46)
     (let ok (== 0 (for i st (len t) bad 0 (bor bad (not (or (dec.digit (bget t i 0)) (== i dot))))))
       (let nd (- (- (len t) st) (>= dot 0))
-        (and ok (and (and (>= nd 1) (<= nd 18)) (or (< dot 0) (and (> dot st) (< dot (- (len t) 1)))))))))))
+        (and ok (and (>= nd 1) (<= nd 18) (or (< dot 0) (and (> dot st) (< dot (- (len t) 1)))))))))))
 (def dec.parse ((t bytes)) dec ; (dec 0 0) unless dec.valid
   (if (not (dec.valid t)) (dec.zero)
     (let dot (bytes.index-of-byte t 46)
@@ -103,15 +103,15 @@
     (if (or (not (dec.valid m)) (or (not (bytes.is-int es)) (> (- (len es) (bytes.sign-len es)) 4))) (new dec.numr 0 (dec.zero))
       (let d (dec.parse m) (let s (- (. dec s d) (bytes.parse-int es)) (let u (. dec u d)
         (if (> s 18) (new dec.numr 0 (dec.zero))
-          (if (>= s 0) (new dec.numr 1 (new dec u s))
+          (>= s 0) (new dec.numr 1 (new dec u s))
             (let k (neg s) (let lim (/ 999999999999999999 (dec.pow10 (min k 18)))
-              (if (or (> k 18) (> (dec.abs u) lim)) (new dec.numr 0 (dec.zero)) (new dec.numr 1 (new dec (* u (dec.pow10 k)) 0)))))))))))))))
+              (if (or (> k 18) (> (dec.abs u) lim)) (new dec.numr 0 (dec.zero)) (new dec.numr 1 (new dec (* u (dec.pow10 k)) 0))))))))))))))
 (def dec.num-ok ((t bytes)) (. dec.numr ok (dec.num t)))
 (def dec.parse-num ((t bytes)) dec (. dec.numr v (dec.num t)))
-(test dec-num-forms (and (and (bytes-same (dec.format (dec.parse-num "1.5e3")) "1500") (bytes-same (dec.format (dec.parse-num "2.50E-2")) "0.025"))
-  (and (and (bytes-same (dec.format (dec.parse-num "-0.30000000000000004")) "-0.30000000000000004") (bytes-same (dec.format (dec.parse-num "4.2500")) "4.25"))
+(test dec-num-forms (and (bytes-same (dec.format (dec.parse-num "1.5e3")) "1500") (bytes-same (dec.format (dec.parse-num "2.50E-2")) "0.025")
+  (and (bytes-same (dec.format (dec.parse-num "-0.30000000000000004")) "-0.30000000000000004") (bytes-same (dec.format (dec.parse-num "4.2500")) "4.25")
     (and (bytes-same (dec.format (dec.parse-num "7")) "7") (bytes-same (dec.format (dec.parse-num "1E+2")) "100")))))
-(test dec-num-refused (and (and (not (dec.num-ok "1e18")) (not (dec.num-ok "1e-19"))) (and (and (not (dec.num-ok "abc")) (not (dec.num-ok "1e"))) (and (dec.num-ok "1e17") (dec.num-ok "123456789012345678e-18")))))
+(test dec-num-refused (and (not (dec.num-ok "1e18")) (not (dec.num-ok "1e-19")) (and (not (dec.num-ok "abc")) (not (dec.num-ok "1e")) (and (dec.num-ok "1e17") (dec.num-ok "123456789012345678e-18")))))
 (def dec.format ((x dec)) bytes
   (let s (. dec s x) (let u (. dec u x) (let mag (bytes.format-int u) ; "-123" for negatives
     (let neg (< u 0) (let ds (if neg (bytes.slice mag 1 (len mag)) mag)

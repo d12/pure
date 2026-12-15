@@ -29,10 +29,10 @@
   (let m (min n (pq.size q)) (arr m i (pq.at64 (db-get (. pq d q) (db-nth (. pq d q) i "") "") 0))))
 
 (def pq.sample () pq (for i 0 10 q (pq.empty) (pq.push-int q (% (* i 7) 5) i))) ; priorities 0 2 4 1 3 0 2 4 1 3
-(test pq-order (let q (pq.sample) (and (and (== (pq.size q) 10) (== (pq.min-prio q 99) 0))
-  (and (and (== (pq.peek-int q -1) 0) (== (pq.peek-int (pq.pop q) -1) 5)) (and (== (pq.max-prio q 99) 4) (== (pq.peek-max-int q -1) 7))))))
+(test pq-order (let q (pq.sample) (and (== (pq.size q) 10) (== (pq.min-prio q 99) 0)
+  (and (== (pq.peek-int q -1) 0) (== (pq.peek-int (pq.pop q) -1) 5) (and (== (pq.max-prio q 99) 4) (== (pq.peek-max-int q -1) 7))))))
 (test pq-drain (let a (pq.drain-ints (pq.sample) 20) (and (== (len a) 10) (== (for i 0 10 v 0 (+ (* v 10) (get a i 0))) 538164927)))) ; 0 5 3 8 1 6 4 9 2 7
-(test pq-pop-all (let q (for i 0 10 q (pq.sample) (pq.pop q)) (and (and (pq.is-empty q) (== (pq.min-prio q 99) 99)) (and (bytes-same (pq.peek q) "") (pq.is-empty (pq.pop q))))))
+(test pq-pop-all (let q (for i 0 10 q (pq.sample) (pq.pop q)) (and (pq.is-empty q) (== (pq.min-prio q 99) 99) (and (bytes-same (pq.peek q) "") (pq.is-empty (pq.pop q))))))
 (test pq-persistent (let q (pq.sample) (let r (pq.pop (pq.pop q)) (and (== (pq.size q) 10) (== (pq.size r) 8)))))
 (test pq-negative (let q (pq.push (pq.push (pq.push (pq.empty) 5 "five") -9223372036854775808 "min") -1 "neg") (and (bytes-same (pq.peek q) "min") (and (bytes-same (pq.peek (pq.pop q)) "neg") (bytes-same (pq.peek-max q) "five")))))
 (test pq-count-below (== (pq.count-below (pq.sample) 2) 4))

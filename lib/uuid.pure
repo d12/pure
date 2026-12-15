@@ -8,43 +8,43 @@
 (def uuid.nil () bytes (bytes 16 i 0))
 (def uuid.max () bytes (bytes 16 i 255))
 (def uuid.v4 ((e bytes)) bytes ; from 16 bytes of entropy (missing bytes count as 0): 122 random bits
-  (bytes 16 i (let b (bget e i 0) (if (== i 6) (bor 64 (band b 15)) (if (== i 8) (bor 128 (band b 63)) b)))))
+  (bytes 16 i (let b (bget e i 0) (if (== i 6) (bor 64 (band b 15)) (== i 8) (bor 128 (band b 63)) b))))
 (def uuid.v7 (ms (e bytes)) bytes ; 48 bits of ms since the epoch, then 74 bits of entropy (e[0..9])
   (bytes 16 i (if (< i 6) (shr ms (* 8 (- 5 i)))
-    (let b (bget e (- i 6) 0) (if (== i 6) (bor 112 (band b 15)) (if (== i 8) (bor 128 (band b 63)) b))))))
+    (let b (bget e (- i 6) 0) (if (== i 6) (bor 112 (band b 15)) (== i 8) (bor 128 (band b 63)) b)))))
 (def uuid.version ((u bytes)) (shr (bget u 6 0) 4))
 (def uuid.variant-ok ((u bytes)) (== (shr (bget u 8 0) 6) 2)) ; the RFC 9562 variant (10xx)
 (def uuid.time ((u bytes)) (for i 0 6 t 0 (bor (shl t 8) (bget u i 0)))) ; a v7's timestamp in ms
 
 ; Text: 8-4-4-4-12 lower-case hex digits.  Character i is hex digit h = i - (dashes before i) of byte h / 2.
-(def uuid.dash (i) (or (or (== i 8) (== i 13)) (or (== i 18) (== i 23))))
+(def uuid.dash (i) (or (== i 8) (== i 13) (or (== i 18) (== i 23))))
 (def uuid.hex-index (i) (- i (+ (+ (> i 8) (> i 13)) (+ (> i 18) (> i 23)))))
 (def uuid.format ((u bytes)) bytes
   (bytes 36 i (if (uuid.dash i) 45 (let h (uuid.hex-index i) (bytes.hex-digit (band (shr (bget u (shr h 1) 0) (* 4 (- 1 (band h 1)))) 15))))))
 ; Parsing accepts the 36-character form in either case, and the 32 hex digits without dashes; anything else gives "".
 (def uuid.parse ((s bytes)) bytes
   (if (== (len s) 32) (bytes.unhex s)
-    (if (and (== (len s) 36) (== 0 (for i 0 36 bad 0 (bor bad (let c (bget s i 0) (if (uuid.dash i) (!= c 45) (< (bytes.hex-val c) 0)))))))
+    (and (== (len s) 36) (== 0 (for i 0 36 bad 0 (bor bad (let c (bget s i 0) (if (uuid.dash i) (!= c 45) (< (bytes.hex-val c) 0)))))))
       (bytes 16 k (bor (shl (bytes.hex-val (bget s (uuid.text-at (* 2 k)) 0)) 4) (bytes.hex-val (bget s (uuid.text-at (+ (* 2 k) 1)) 0))))
-      "")))
+      ""))
 (def uuid.text-at (h) (+ h (+ (+ (>= h 8) (>= h 12)) (+ (>= h 16) (>= h 20))))) ; where hex digit h sits in the text
 (def uuid.valid ((s bytes)) (== (len (uuid.parse s)) 16))
 
 (test uuid-format (and (bytes.eq (uuid.format (uuid.nil)) "00000000-0000-0000-0000-000000000000")
   (bytes.eq (uuid.format (bytes.unhex "f81d4fae7dec11d0a76500a0c91e6bf6")) "f81d4fae-7dec-11d0-a765-00a0c91e6bf6")))
-(test uuid-parse (and (and (bytes.eq (uuid.parse "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6") (bytes.unhex "f81d4fae7dec11d0a76500a0c91e6bf6"))
-    (bytes.eq (uuid.parse "f81d4fae7dec11d0a76500a0c91e6bf6") (bytes.unhex "f81d4fae7dec11d0a76500a0c91e6bf6")))
-  (and (and (not (uuid.valid "f81d4fae-7dec-11d0-a765-00a0c91e6bf")) (not (uuid.valid "f81d4fae+7dec-11d0-a765-00a0c91e6bf6")))
+(test uuid-parse (and (bytes.eq (uuid.parse "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6") (bytes.unhex "f81d4fae7dec11d0a76500a0c91e6bf6"))
+    (bytes.eq (uuid.parse "f81d4fae7dec11d0a76500a0c91e6bf6") (bytes.unhex "f81d4fae7dec11d0a76500a0c91e6bf6"))
+  (and (not (uuid.valid "f81d4fae-7dec-11d0-a765-00a0c91e6bf")) (not (uuid.valid "f81d4fae+7dec-11d0-a765-00a0c91e6bf6"))
     (and (not (uuid.valid "g81d4fae-7dec-11d0-a765-00a0c91e6bf6")) (uuid.valid (uuid.format (uuid.max)))))))
-(test uuid-v4 (let u (uuid.v4 (bytes 16 i 255)) (and (and (== (uuid.version u) 4) (uuid.variant-ok u)) (bytes.eq (uuid.format u) "ffffffff-ffff-4fff-bfff-ffffffffffff"))))
+(test uuid-v4 (let u (uuid.v4 (bytes 16 i 255)) (and (== (uuid.version u) 4) (uuid.variant-ok u) (bytes.eq (uuid.format u) "ffffffff-ffff-4fff-bfff-ffffffffffff"))))
 ; RFC 9562 appendix A.6: unix_ts_ms 0x017F22E279B0 and the example's random bits give 017f22e2-79b0-7cc3-98c4-dc0c0c07398f
 (test uuid-v7 (let u (uuid.v7 1645557742000 (bytes.unhex "0cc318c4dc0c0c07398f"))
-  (and (and (bytes.eq (uuid.format u) "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") (== (uuid.time u) 1645557742000)) (and (== (uuid.version u) 7) (uuid.variant-ok u)))))
+  (and (bytes.eq (uuid.format u) "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") (== (uuid.time u) 1645557742000) (and (== (uuid.version u) 7) (uuid.variant-ok u)))))
 (test uuid-v7-sorts (and (== (bytes.compare (uuid.v7 1000 (uuid.max)) (uuid.v7 1001 (uuid.nil))) -1) (== (bytes.compare (uuid.format (uuid.v7 255 "")) (uuid.format (uuid.v7 256 ""))) -1)))
 
 (prove uuid-format-len ((u bytes)) (== (len (uuid.format u)) 36))
 (prove uuid-v4-version ((e bytes)) (and (== (uuid.version (uuid.v4 e)) 4) (uuid.variant-ok (uuid.v4 e))))
-(prove uuid-v7-time (ms (e bytes)) (or (or (< ms 0) (>= ms 281474976710656)) (== (uuid.time (uuid.v7 ms e)) ms)))
-(prove uuid-text-at-inverse (h) (or (or (< h 0) (>= h 32)) (== (uuid.hex-index (uuid.text-at h)) h)))
+(prove uuid-v7-time (ms (e bytes)) (or (< ms 0) (>= ms 281474976710656) (== (uuid.time (uuid.v7 ms e)) ms)))
+(prove uuid-text-at-inverse (h) (or (< h 0) (>= h 32) (== (uuid.hex-index (uuid.text-at h)) h)))
 (prove uuid-roundtrip ((u bytes) k) (or (!= (len u) 16) (== (bget (uuid.parse (uuid.format u)) k 0) (bget u k 0))))
 (prove wrong-uuid-v7-time (ms (e bytes)) (== (uuid.time (uuid.v7 ms e)) ms))

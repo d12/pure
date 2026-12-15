@@ -7,8 +7,8 @@
 ; tests/form-browser.cjs runs it in Chromium.
 (def su.fields () (arr form.spec)
   (arr 4 i (if (== i 0) (form.length (form.required (form.text "name" "Name")) 2 40)
-    (if (== i 1) (form.hint (form.required (form.email "email" "Email")) "We only use it to sign you in.")
-      (if (== i 2) (form.int "age" "Age (optional)" 13 120) (form.required (form.box "terms" "I accept the terms")))))))
+    (== i 1) (form.hint (form.required (form.email "email" "Email")) "We only use it to sign you in.")
+      (== i 2) (form.int "age" "Age (optional)" 13 120) (form.required (form.box "terms" "I accept the terms")))))
 (rec su.model (form form.state) (done int))
 (sum su.fx (none) (post) (focus (sel bytes)))
 (rec su.step (model su.model) (fx su.fx))
@@ -16,10 +16,10 @@
 (def su.update ((m su.model) (e form.event)) su.step
   (let r (form.update "su" (su.fields) (. su.model form m) e) (let st (. form.step state r)
     (let m2 (new su.model st (or (. su.model done m) (and (== (. form.state note st) 1) (not (. form.state sending st)))))
-      (new su.step m2 (if (. form.step send r) (make su.fx post) (if (> (len (. form.step focus r)) 0) (make su.fx focus (. form.step focus r)) (make su.fx none))))))))
+      (new su.step m2 (if (. form.step send r) (make su.fx post) (> (len (. form.step focus r)) 0) (make su.fx focus (. form.step focus r)) (make su.fx none)))))))
 
 (def su.msgs () (arr bytes) ; the app's own words for code 4, and its own code 8 (the server's)
-  (let en (form.en) (arr 9 i (if (== i 4) "That doesn't look like an email address." (if (== i 8) "That email already has an account." (get en i ""))))))
+  (let en (form.en) (arr 9 i (if (== i 4) "That doesn't look like an email address." (== i 8) "That email already has an account." (get en i "")))))
 (def su.tree ((m su.model)) (arr view.node)
   (let st (. su.model form m)
     (if (. su.model done m) (view.leaf (view.text (view.attr (view.n "p") "role" "status") "Thanks! Check your email."))
@@ -40,7 +40,7 @@
 
 (def su.run ((msgs (arr bytes))) su.model (for i 0 (len msgs) m (su.init) (. su.step model (su.go m (get msgs i "")))))
 (def su.page ((m su.model)) bytes (html.bytes (view.html (su.tree m))))
-(def su.filled () (arr bytes) (arr 4 i (ui.msg "su.input" (bytes.format-int i) (if (== i 0) "Ann" (if (== i 1) "ann@example.com" (if (== i 2) "" "1"))))))
+(def su.filled () (arr bytes) (arr 4 i (ui.msg "su.input" (bytes.format-int i) (if (== i 0) "Ann" (== i 1) "ann@example.com" (== i 2) "" "1"))))
 (test su-submit-empty-shows-errors (let s (su.go (su.init) (ui.msg "su.submit" "" ""))
   (and (case su.fx (. su.step fx s) (focus (x) (bytes.eq x "#su-name")) (none () 0) (post () 0))
     (let p (su.page (. su.step model s)) (and (bytes.contains p "<p id=\"su-name-err\" class=\"error\">Required.</p>") (bytes.contains p "<p id=\"su-terms-err\" class=\"error\">Required.</p>"))))))
@@ -60,7 +60,7 @@
 ; while the form is sending, every node on the page with the button's id is disabled
 (prove su-page-sending-disables-submit ((m su.model) (e form.event) k)
   (let m2 (. su.step model (su.update m e)) (let n (view.nth (su.tree m2) k)
-    (or (or (== (. form.state sending (. su.model form m2)) 0) (not (view.is n "su-submit"))) (. view.node disabled n)))))
+    (or (== (. form.state sending (. su.model form m2)) 0) (not (view.is n "su-submit")) (. view.node disabled n)))))
 
 ; ---- the server: the page rendered by the first step, the module and shim as files, and a stand-in for the API
 (def su.handle ((q http.request)) http.response
@@ -69,9 +69,9 @@
     (miss ()
       (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
         (html.page 200 (ui.doc "Sign up" (html.empty) "/ui.js" (ui.mount "/signup.wasm" "" (. http.request now q) (view.html (su.tree (su.init))))))
-        (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/signup"))
+        (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/signup"))
           (let vs (form.read (su.fields) (. http.request body q)) (let c (form.codes (su.fields) vs) ; the page's checks again, then what only the server knows
             (let c (if (and (form.ok c) (bytes.eq (get vs 1 "") "taken@example.com")) (set c 1 8) c)
               (if (form.ok c) (http.json 201 "{}") (form.refuse c)))))
-          (http.respond 404 "not found\n"))))))
+          (http.respond 404 "not found\n")))))
 (def su.serve ((x http.in)) http.out (http.send (su.handle (http.parse x))))

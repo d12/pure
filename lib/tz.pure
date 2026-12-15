@@ -22,7 +22,7 @@
 ; ---- names: binary search over the sorted index (u32 name offset, u8 length, u32 zone offset)
 (def tz.cmp ((s bytes) o n) ; s against the n blob bytes at o: -1, 0 or 1
   (let r (while i 0 (min (len s) n) d 0 (== d 0) (- (bget s i 0) (tz.b (+ o i))))
-    (if (!= r 0) (if (< r 0) -1 1) (if (< (len s) n) -1 (if (> (len s) n) 1 0)))))
+    (if (!= r 0) (if (< r 0) -1 1) (< (len s) n) -1 (> (len s) n) 1 0)))
 (def tz.entry (k) (+ (tz.u32 8) (* 9 k)))
 (def tz.entry-cmp ((s bytes) k) (let e (tz.entry k) (tz.cmp s (tz.u32 e) (tz.b (+ e 4)))))
 (def tz.find ((name bytes)) ; the zone named name (IANA names and their links: "America/New_York", "UTC"), or -1
@@ -47,7 +47,7 @@
 (def tz.type (z s) ; the local time type in force at unix second s
   (let n (tz.u16 (+ z 1)) (let tr (+ z (tz.u16 (+ z 4)))
     (let k (for t 0 17 p 0 (let b (shl 1 (- 16 t)) (if (and (<= (+ p b) n) (<= (tz.i64 (+ tr (* 8 (- (+ p b) 1)))) s)) (+ p b) p)))
-      (if (== k 0) 0 (if (and (== k n) (== (tz.b (+ z 3)) 1)) (tz.rule-type z s) (tz.b (+ (+ tr (* 8 n)) (- k 1)))))))))
+      (if (== k 0) 0 (and (== k n) (== (tz.b (+ z 3)) 1)) (tz.rule-type z s) (tz.b (+ (+ tr (* 8 n)) (- k 1))))))))
 ; ---- instants
 (def tz.period-at (z t) tz.period ; the zone's offset, DST flag and abbreviation at instant t (ms)
   (if (< z 0) (new tz.period 0 0 "UTC")
@@ -60,7 +60,7 @@
   (let oa (* 1000 (tz.offset z (- w 86400000))) (let ob (* 1000 (tz.offset z (+ w 86400000)))
     (let ta (- w oa) (let tb (- w ob)
       (let va (== (* 1000 (tz.offset z ta)) oa) (let vb (== (* 1000 (tz.offset z tb)) ob)
-        (if (and va vb) (min ta tb) (if vb tb ta)))))))))
+        (if (and va vb) (min ta tb) vb tb ta))))))))
 (def tz.at (z y mo d h mi) (tz.utc z (time.at y mo d h mi 0))) ; the instant of a local date and time
 (def tz.format ((f bytes) z t (nm time.names)) bytes ; strftime (time.format) on the zone's wall clock
   (let p (tz.period-at z t) (time.format f (+ t (* 1000 (. tz.period off p))) (. tz.period off p) (. tz.period abbr p) nm)))
@@ -81,27 +81,27 @@
   (let z (tz.find (bytes.split-nth l 32 0)) (let p (tz.period-at z (bytes.parse-int (bytes.split-nth l 32 1)))
     (and (>= z 0) (and (== (. tz.period off p) (bytes.parse-int (bytes.split-nth l 32 2))) (bytes.eq (. tz.period abbr p) (bytes.split-nth l 32 3)))))))
 (test tz-matches-zoneinfo (let v (tz.vectors) (== 0 (for i 0 (bytes.split-count v 10) bad 0 (bor bad (not (tz.vector-ok (bytes.split-nth v 10 i))))))))
-(test tz-names (and (and (and (>= (tz.find "America/New_York") 0) (< (tz.find "America/New_Yor") 0)) (and (< (tz.find "") 0) (< (tz.find "Mars/Olympus") 0)))
-  (and (and (== (tz.zone "nope") (tz.find "UTC")) (bytes.eq (tz.name-at 0) "Africa/Abidjan")) (bytes.eq (tzdata.version) "2026e"))))
+(test tz-names (and (>= (tz.find "America/New_York") 0) (< (tz.find "America/New_Yor") 0) (and (< (tz.find "") 0) (< (tz.find "Mars/Olympus") 0))
+  (and (== (tz.zone "nope") (tz.find "UTC")) (bytes.eq (tz.name-at 0) "Africa/Abidjan") (bytes.eq (tzdata.version) "2026e"))))
 (test tz-every-name-found (== 0 (for k 0 (tz.count) bad 0 (bor bad (< (tz.find (tz.name-at k)) 0)))))
-(test tz-new-york (let z (tz.find "America/New_York") (and (and
-  (bytes.eq (tz.iso z (time.at 2026 12 13 21 27 26)) "2026-12-13T16:27:26.000-05:00") (bytes.eq (tz.iso z (time.at 2026 7 4 16 0 0)) "2026-07-04T12:00:00.000-04:00"))
+(test tz-new-york (let z (tz.find "America/New_York") (and 
+  (bytes.eq (tz.iso z (time.at 2026 12 13 21 27 26)) "2026-12-13T16:27:26.000-05:00") (bytes.eq (tz.iso z (time.at 2026 7 4 16 0 0)) "2026-07-04T12:00:00.000-04:00")
   (and (bytes.eq (tz.format "%a %b %-d %Y %-I:%M %p %Z" z (time.at 2026 7 4 16 0 0) (time.en)) "Sat Jul 4 2026 12:00 PM EDT")
        (bytes.eq (tz.abbr z (time.at 2300 1 1 0 0 0)) "EST")))))
-(test tz-gap-and-overlap (let z (tz.find "America/New_York") (and (and
+(test tz-gap-and-overlap (let z (tz.find "America/New_York") (and 
   (== (tz.at z 2026 3 8 2 30) (time.at 2026 3 8 7 30 0))   ; 02:30 does not exist: read as EST, which is 03:30 EDT
-  (== (tz.at z 2026 11 1 1 30) (time.at 2026 11 1 5 30 0))) ; 01:30 happens twice: the first (EDT)
+  (== (tz.at z 2026 11 1 1 30) (time.at 2026 11 1 5 30 0)) ; 01:30 happens twice: the first (EDT)
   (and (== (tz.at z 2026 11 1 0 30) (time.at 2026 11 1 4 30 0)) (== (tz.at z 2026 11 1 2 30) (time.at 2026 11 1 7 30 0))))))
-(test tz-southern (let z (tz.find "Australia/Sydney") (and (and (== (tz.offset z (time.at 2026 1 15 0 0 0)) 39600) (== (tz.offset z (time.at 2026 7 15 0 0 0)) 36000))
+(test tz-southern (let z (tz.find "Australia/Sydney") (and (== (tz.offset z (time.at 2026 1 15 0 0 0)) 39600) (== (tz.offset z (time.at 2026 7 15 0 0 0)) 36000)
   (and (== (tz.offset (tz.find "Asia/Kolkata") 0) 19800) (bytes.eq (tz.abbr (tz.find "Europe/London") (time.at 2026 6 1 0 0 0)) "BST")))))
 (test tz-wall-roundtrip ; local -> utc -> local gives the wall clock back, every 3 hours over 3 years in 6 zones
   (== 0 (for k 0 52596 bad 0 (bor bad (let z (tz.find (bytes.split-nth "America/New_York Europe/Berlin Australia/Lord_Howe Asia/Kathmandu America/Santiago Pacific/Chatham" 32 (% k 6)))
     (let t (+ (time.at 2020 1 1 0 0 0) (* (/ k 6) 10800017)) (!= (tz.local z (tz.utc z (tz.local z t))) (tz.local z t))))))))
 (test tz-calendar (let z (tz.find "Europe/Berlin") (let t (tz.at z 2026 3 28 12 0)
-  (and (and (== (- (tz.add-days z t 1) t) (* 23 3600000)) (== (tz.local z (tz.add-days z t 1)) (time.at 2026 3 29 12 0 0)))
-       (and (and (== (tz.start-of-day z t) (time.at 2026 3 27 23 0 0)) (== (tz.days-apart z (time.at 2026 3 28 22 59 0) (time.at 2026 3 28 23 0 0)) 1))
+  (and (== (- (tz.add-days z t 1) t) (* 23 3600000)) (== (tz.local z (tz.add-days z t 1)) (time.at 2026 3 29 12 0 0))
+       (and (== (tz.start-of-day z t) (time.at 2026 3 27 23 0 0)) (== (tz.days-apart z (time.at 2026 3 28 22 59 0) (time.at 2026 3 28 23 0 0)) 1)
             (and (== (tz.add-months z t 1) (tz.at z 2026 4 28 12 0)) (time.at-is (tz.parse z "2026-03-28T12:00") t)))))))
-(test tz-utc-zone (let z (tz.find "UTC") (and (and (== (tz.offset z 123) 0) (bytes.eq (tz.abbr z 0) "UTC")) (== (tz.offset -1 5) 0))))
+(test tz-utc-zone (let z (tz.find "UTC") (and (== (tz.offset z 123) 0) (bytes.eq (tz.abbr z 0) "UTC") (== (tz.offset -1 5) 0))))
 
 ; No proofs here: any claim that reaches a zone's record encodes the whole 200 KB literal (even a summary whose
 ; post is 1 takes 220 s to prove), so zone code is checked by the tests above, and tools/tzgen.py checks every zone

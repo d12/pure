@@ -44,7 +44,7 @@ The index lists only the files you name (not what their `; load:` lines pull in)
 
 ## 3. Syntax
 
-One spelling per construct. There is no sugar: no `cond`, no variadic `+`, no string interpolation.
+One spelling per construct. There is no sugar: no `cond`, no variadic `+`, no string interpolation. A chain of conditions is one `if` with several arms, never an `if` nested in an `else`; a run of conditions is one `and` (or `or`) with several parts.
 
 ```
 (def lang.add (a b) (+ a b))                ; bare params are int; result type defaults to int
@@ -62,7 +62,8 @@ Types: `int` (64-bit), `float`, `bytes` (byte string), `db` (persistent ordered 
 
 | Expression | Meaning |
 |---|---|
-| `(if c t e)` `(and a b)` `(or a b)` `(not a)` | `c` is true iff it is nonzero; and/or take exactly 2 arguments |
+| `(if c t e)`, `(if c1 e1 c2 e2 ... else)` | the first arm whose condition is nonzero (true iff nonzero), else the last part; adding an arm adds a line and no `)` |
+| `(and a b ...)` `(or a b ...)` `(not a)` | and/or take 2 or more parts, evaluated left to right, stopping early |
 | `(let x v body)`, `(lets a e1 b e2 body)` | binding; `lets` is flat nested lets |
 | `(chain v x (+ v 1) (* v 10))` | each step sees the previous value as `v` |
 | `(for i lo hi acc init body)` | fold `acc` over `i` in `[lo, hi)` |
@@ -88,7 +89,7 @@ Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >=
 - **No recursion,** direct or mutual, so every program terminates. Use `for`/`while` with explicit bounds.
 - **Everything is immutable.** The way to "update" is `with` or `set`.
 - **Records are positional in `new`.** Adding a field to a record means every `(new R ...)` must grow; `pure map FILE R` lists them. Prefer `(with R (zero R) ...)`, or a constructor def, when building far from the declaration.
-- **Strict operators.** `and`, `or`, `+` and `==` take exactly 2 arguments. Nest them: `(and (and a b) c)`.
+- **Strict operators.** `+`, `*` and `==` take exactly 2 arguments. Nest them: `(+ (+ a b) c)`. `and`/`or` take 2 or more: `(and a b c)`.
 - **`==` is for ints only.** Compare bytes with `bytes.eq`.
 - **Parameters default to int.** A parameter without a type is an int. Give `bytes`, records and arrays an explicit type: `((s bytes) (p lang.pt))`.
 - **Primitives win over definitions.** A definition named after a primitive (`get`, `len`, `set`, `max`, ...) loads, but every call still goes to the primitive. Do not reuse those names.

@@ -18,9 +18,9 @@
 (def handle ((d db) (r http.request)) http.tx
   (let p (. http.request path r) (let s1 (bytes.split-nth p 47 1) (let id (bytes.parse-int (bytes.split-nth p 47 2))
     (if (bytes.eq p "/") (new http.tx d (http.respond 200 "Hello, world!"))
-    (if (bytes.eq s1 "users") (show d id)
-    (if (bytes.eq s1 "seed") (new http.tx (seed d id) (http.respond 200 "ok\n"))
-      (new http.tx d (http.respond 404 "")))))))))
+    (bytes.eq s1 "users") (show d id)
+    (bytes.eq s1 "seed") (new http.tx (seed d id) (http.respond 200 "ok\n"))
+      (new http.tx d (http.respond 404 "")))))))
 (def main ((d db) (x http.in)) http.dbout (http.send-tx (handle d (http.parse x))))
 
 (def world () db (seed (db-empty) 3))

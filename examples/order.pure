@@ -13,7 +13,7 @@
 (sum od.event (none) (drop (id int) (to int)) (key (id int) (k bytes)))
 (def od.decode ((e ui.ev)) od.event
   (if (ui.is e "od.drag") (make od.event drop (ui.arg e) (bytes.parse-int (. ui.ev value e)))
-    (if (ui.is e "od.key") (make od.event key (ui.arg e) (. ui.ev value e)) (make od.event none))))
+    (ui.is e "od.key") (make od.event key (ui.arg e) (. ui.ev value e)) (make od.event none)))
 (def od.at ((xs (arr od.item)) id) (while k 0 (len xs) r -1 (< r 0) (if (== (. od.item id (get xs k (zero od.item))) id) k -1))) ; -1 if none
 ; the search is a loop over the rows: claims take its answer as given (any index), so they hold for lists of any length
 (summary od-at-opaque od.at ((xs (arr od.item)) id) r 1)
@@ -29,8 +29,8 @@
     (drop (id to) (od.move m id to))
     (key (id k) (let at (od.at (. od.model items m) id)
       (if (< at 0) (new od.step m 0)
-        (if (and (bytes.eq k "ArrowUp") (> at 0)) (od.move m id (- at 1))
-          (if (and (bytes.eq k "ArrowDown") (< at (- (len (. od.model items m)) 1))) (od.move m id (+ at 1)) (new od.step m 0))))))))
+        (and (bytes.eq k "ArrowUp") (> at 0)) (od.move m id (- at 1))
+        (and (bytes.eq k "ArrowDown") (< at (- (len (. od.model items m)) 1))) (od.move m id (+ at 1)) (new od.step m 0))))))
 
 (def od.handle-id (id) bytes (bytes.concat "od-h" (bytes.format-int id)))
 (def od.tree ((m od.model)) (arr view.node)
@@ -67,7 +67,7 @@
 ; a key press moves a row by at most one place: the row at the moved row's old place came from next to it
 (prove od-key-moves-one ((m od.model) id (k bytes) j)
   (let xs (. od.model items m) (let ys (. od.model items (. od.step model (od.update m (make od.event key id k))))
-    (or (or (< j 0) (>= j (len xs))) (or (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs j (zero od.item))))
+    (or (< j 0) (>= j (len xs)) (or (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs j (zero od.item))))
       (or (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs (- j 1) (zero od.item)))) (== (. od.item id (get ys j (zero od.item))) (. od.item id (get xs (+ j 1) (zero od.item))))))))))
 (prove wrong-od-drop-keeps-order ((m od.model) id to) (== (. od.item id (get (. od.model items (. od.step model (od.update m (make od.event drop id to)))) 0 (zero od.item))) (. od.item id (get (. od.model items m) 0 (zero od.item)))))
 

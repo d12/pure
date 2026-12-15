@@ -33,8 +33,8 @@
 ; a claimed job's message: sent unless a run before this one may already have sent it, or it has no recipient
 (def mailer.send ((d db) (j jobs.job) (m mail)) mailer.go
   (if (. jobs.job interrupted j) (make mailer.go skip (jobs.fail d j))
-    (if (== (len (. mail to m)) 0) (make mailer.go skip (jobs.done d j))
-      (make mailer.go send (gmail.send-req (. mail to m) (. mail subject m) (. mail text m)) d))))
+    (== (len (. mail to m)) 0) (make mailer.go skip (jobs.done d j))
+      (make mailer.go send (gmail.send-req (. mail to m) (. mail subject m) (. mail text m)) d)))
 (def mailer.start ((d db) (j jobs.job)) mailer.go ; a job that is not a mailer.job (or does not decode) goes to the dead set
   (case mailer.job.decoded (mailer.decoded j) (unknown () (make mailer.go skip (jobs.fail d j)))
     (ok (v) (case mailer.job v (deliver (to s t) (mailer.send d j (new mail to s t)))))))
@@ -80,7 +80,7 @@
   (or (not (mailer.may-have-sent o)) (not (jobs.owned (mailer.after d j o now) j))))
 ; and no queue key (~q/...) that was absent appears, so the message is not queued again under another key
 (prove mailer-may-have-sent-no-requeue ((d db) (j jobs.job) (o gmail.send-out) now (k bytes))
-  (or (or (not (mailer.may-have-sent o)) (not (and (== (bget k 0 0) 126) (and (== (bget k 1 0) 113) (== (bget k 2 0) 47)))))
+  (or (not (mailer.may-have-sent o)) (not (and (== (bget k 0 0) 126) (and (== (bget k 1 0) 113) (== (bget k 2 0) 47))))
     (or (db-has d k) (not (db-has (mailer.after d j o now) k)))))
 ; a run that follows an interrupted one never sends
 (prove mailer-interrupted-never-sends ((d db) (j jobs.job) (m mail))

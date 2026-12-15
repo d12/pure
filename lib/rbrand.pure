@@ -85,7 +85,7 @@
 
 (test rbrand-ruby-42 (let d1 (rbrand.float (rbrand.new 42)) (let d2 (rbrand.int (. rbrand.draw g d1) 10) (let d3 (rbrand.range (. rbrand.draw g d2) 5 9)
   (let d4 (rbrand.frange (. rbrand.draw g d3) 0.0 1.0)
-    (and (and (f== (. rbrand.draw f d1) 0.3745401188473625) (== (. rbrand.draw v d2) 7)) (and (== (. rbrand.draw v d3) 9) (f== (. rbrand.draw f d4) 0.5968501614769964))))))))
+    (and (f== (. rbrand.draw f d1) 0.3745401188473625) (== (. rbrand.draw v d2) 7) (and (== (. rbrand.draw v d3) 9) (f== (. rbrand.draw f d4) 0.5968501614769964))))))))
 (test rbrand-big-seeds (and (f== (. rbrand.draw f (rbrand.float (rbrand.new 20015998341291))) 0.9499690417741931)
   (and (f== (. rbrand.draw f (rbrand.float (rbrand.new-u64 -5))) 0.02309888160478102) (f== (. rbrand.draw f (rbrand.float (rbrand.new -7))) 0.07630828937395717))))
 (test rbrand-shuffle (let p (. rbrand.perm p (rbrand.shuffle (rbrand.new 9) 10)) (bytes.eq (bytes 10 i (+ 48 (get p i 0))) "8472193065")))

@@ -13,11 +13,11 @@
 (def wf.main ((x wf.in)) wf.out
   (let st (. wf.in state x) (let a (. wf.in args x)
     (if (== (len (wf.path x)) 0) (wf.stop "" "usage: waitfor PATH [--timeout MS] [--every MS]\n" 2)
-    (if (== (. wf.in step x) 0) (wf.check x (new wf.st (. wf.in now x) (max 1 (sys.option-int a "--every" 50))) 0)
-      (if (. sys.stat ok (get (. wf.in stats x) 0 (new sys.stat "" 0 0 0 0))) (wf.stop (bytes.concat (wf.path x) "\n") "" 0)
+    (== (. wf.in step x) 0) (wf.check x (new wf.st (. wf.in now x) (max 1 (sys.option-int a "--every" 50))) 0)
+      (. sys.stat ok (get (. wf.in stats x) 0 (new sys.stat "" 0 0 0 0))) (wf.stop (bytes.concat (wf.path x) "\n") "" 0)
         (let left (- (+ (. wf.st t0 st) (sys.option-int a "--timeout" 10000)) (. wf.in now x))
           (if (<= left 0) (wf.stop "" (bytes.cat3 "waitfor: " (wf.path x) " did not appear\n") 1)
-            (wf.check x (new wf.st (. wf.st t0 st) (min 1000 (* 2 (. wf.st wait st)))) (min left (. wf.st wait st)))))))))))
+            (wf.check x (new wf.st (. wf.st t0 st) (min 1000 (* 2 (. wf.st wait st)))) (min left (. wf.st wait st)))))))))
 
 (def wf.step ((args bytes) step now (st wf.st) ok) wf.out
   (wf.main (new wf.in (sys.split args 32) now step st (arr 1 i (new sys.stat "f" ok 0 0 0)))))

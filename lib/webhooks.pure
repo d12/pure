@@ -23,9 +23,9 @@
 (sum webhooks.out (delivered (status int)) (failed (status int)) (refused) (unreachable (transport int)) (nonconforming (status int) (body bytes)))
 (def webhooks.mold ((r webhooks.raw)) webhooks.out
   (let t (. webhooks.raw transport r) (let s (. webhooks.raw status r)
-    (if (== t 4) (make webhooks.out refused) (if (!= t 0) (make webhooks.out unreachable t)
-      (if (or (< s 100) (> s 599)) (make webhooks.out nonconforming s "")
-        (if (and (>= s 200) (<= s 299)) (make webhooks.out delivered s) (make webhooks.out failed s))))))))
+    (if (== t 4) (make webhooks.out refused) (!= t 0) (make webhooks.out unreachable t)
+      (or (< s 100) (> s 599)) (make webhooks.out nonconforming s "")
+      (and (>= s 200) (<= s 299)) (make webhooks.out delivered s) (make webhooks.out failed s)))))
 (contract webhooks.post webhooks.req webhooks.out webhooks.mold)
 
 (def webhooks.signature ((secret bytes) now-ms (body bytes)) bytes
@@ -58,9 +58,9 @@
   (bytes.eq (webhooks.signature "whsec_test" 1700000000123 "{}") "t=1700000000,v1=35495024f4ef3f94e5a93e22221544c4b75e9a42300cd965ab81cb85cd994e91"))
 (test webhooks-hmac-rfc4231-2 (bytes.eq (bytes.hex (hmac-sha256 "Jefe" "what do ya want for nothing?")) "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
 (test webhooks-secret (let s (webhooks.new-secret (bytes 32 i i)) (and (== (len s) 70) (bytes.starts-with s "whsec_"))))
-(test webhooks-url-ok (and (and (webhooks.url-ok "https://example.com/hook") (webhooks.url-ok "http://a.b")) (and (not (webhooks.url-ok "ftp://x/y")) (not (webhooks.url-ok "https://")))))
+(test webhooks-url-ok (and (webhooks.url-ok "https://example.com/hook") (webhooks.url-ok "http://a.b") (and (not (webhooks.url-ok "ftp://x/y")) (not (webhooks.url-ok "https://")))))
 (test webhooks-req (let q (webhooks.req-of "https://h.example:8443/in/x?a=1" "s" "42" "{}" 5000)
-  (and (and (bytes.eq (. webhooks.req origin q) "https://h.example:8443") (bytes.eq (. webhooks.req path q) "/in/x?a=1")) (bytes.starts-with (. webhooks.req webhook-signature q) "t=5,v1="))))
+  (and (bytes.eq (. webhooks.req origin q) "https://h.example:8443") (bytes.eq (. webhooks.req path q) "/in/x?a=1") (bytes.starts-with (. webhooks.req webhook-signature q) "t=5,v1="))))
 (def webhooks.one () jobs.picked (jobs.pick (jobs.enqueue (db-empty) 0 1 "x") 10 60000))
 (test webhooks-delivered-done (== (jobs.queued (webhooks.after (jobs.after (webhooks.one)) (jobs.ran (webhooks.one)) (make webhooks.out delivered 204) 20)) 0))
 (test webhooks-refused-dead (== (jobs.dead (webhooks.after (jobs.after (webhooks.one)) (jobs.ran (webhooks.one)) (make webhooks.out refused) 20)) 1))
@@ -69,7 +69,7 @@
 (test webhooks-status (and (bytes.eq (webhooks.status (make webhooks.out failed 503)) "HTTP 503") (bytes.eq (webhooks.status (make webhooks.out unreachable 2)) "Timed out")))
 
 ; ---- proofs, for every raw response and every outcome
-(prove webhooks-2xx-delivered (s) (or (or (< s 200) (> s 299))
+(prove webhooks-2xx-delivered (s) (or (< s 200) (> s 299)
   (case webhooks.out (webhooks.mold (new webhooks.raw 0 s)) (delivered (x) (== x s)) (failed (x) 0) (refused () 0) (unreachable (t) 0) (nonconforming (x b) 0))))
 (prove webhooks-refused-only-policy (t s) (or (== t 4)
   (case webhooks.out (webhooks.mold (new webhooks.raw t s)) (refused () 0) (delivered (x) 1) (failed (x) 1) (unreachable (u) 1) (nonconforming (x b) 1))))
@@ -78,7 +78,7 @@
   (let d2 (webhooks.after d j (make webhooks.out refused) now) (and (db-has d2 (jobs.dead-key (. jobs.job id j))) (not (jobs.owned d2 j))))))
 ; a delivered job leaves the queue
 (prove webhooks-delivered-final ((d db) (j jobs.job) now s) (not (jobs.owned (webhooks.after d j (make webhooks.out delivered s) now) j)))
-(prove wrong-webhooks-3xx-delivered (s) (or (or (< s 300) (> s 399))
+(prove wrong-webhooks-3xx-delivered (s) (or (< s 300) (> s 399)
   (case webhooks.out (webhooks.mold (new webhooks.raw 0 s)) (delivered (x) 1) (failed (x) 0) (refused () 0) (unreachable (t) 0) (nonconforming (x b) 0))))
 
 ; Receiving webhooks signed with HMAC-MD5 or HMAC-SHA1 (older schemes services still use).  Patreon: the header
@@ -86,12 +86,12 @@
 (def webhooks.hex-ok ((tag bytes) (sig bytes)) (bytes.ct-eq (bytes.hex tag) (bytes.to-lower sig)))
 (def webhooks.patreon-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-md5 secret body) sig))
 (def webhooks.sha1-ok ((secret bytes) (body bytes) (sig bytes)) (webhooks.hex-ok (hmac-sha1 secret body) sig))
-(test webhooks-legacy-rfc1321-2202 (and (and (bytes.eq (bytes.hex (md5 "abc")) "900150983cd24fb0d6963f7d28e17f72")
-    (bytes.eq (bytes.hex (sha1 "abc")) "a9993e364706816aba3e25717850c26c9cd0d89d"))
+(test webhooks-legacy-rfc1321-2202 (and (bytes.eq (bytes.hex (md5 "abc")) "900150983cd24fb0d6963f7d28e17f72")
+    (bytes.eq (bytes.hex (sha1 "abc")) "a9993e364706816aba3e25717850c26c9cd0d89d")
   (and (bytes.eq (bytes.hex (hmac-md5 "Jefe" "what do ya want for nothing?")) "750c783e6ab0b503eaa86e310a5db738")
        (bytes.eq (bytes.hex (hmac-sha1 "Jefe" "what do ya want for nothing?")) "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"))))
 (test webhooks-patreon (let body "{\"data\":{\"id\":\"1\"}}" (let sig (bytes.hex (hmac-md5 "s3cret" body))
-  (and (and (webhooks.patreon-ok "s3cret" body sig) (webhooks.patreon-ok "s3cret" body (bytes.to-upper sig)))
+  (and (webhooks.patreon-ok "s3cret" body sig) (webhooks.patreon-ok "s3cret" body (bytes.to-upper sig))
        (and (not (webhooks.patreon-ok "other" body sig)) (not (webhooks.patreon-ok "s3cret" (bytes.concat body " ") sig)))))))
-(prove webhooks-legacy-lengths ((k bytes) (m bytes)) (and (and (== (len (md5 m)) 16) (== (len (hmac-md5 k m)) 16)) (and (== (len (sha1 m)) 20) (== (len (hmac-sha1 k m)) 20))))
+(prove webhooks-legacy-lengths ((k bytes) (m bytes)) (and (== (len (md5 m)) 16) (== (len (hmac-md5 k m)) 16) (and (== (len (sha1 m)) 20) (== (len (hmac-sha1 k m)) 20))))
 (prove wrong-webhooks-md5-zero ((k bytes) (m bytes)) (bytes.eq (hmac-md5 k m) "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))

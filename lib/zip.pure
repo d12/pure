@@ -20,7 +20,7 @@
 (def zip.inflate-at ((s bytes) off max) zip.got ; the stream starting at off; end: where it ended in s
   (let r (inflate s off max) (let st (bget r 0 0)
     (if (== st 0) (make zip.got ok (bytes.slice r 9 (len r)) (bin.le r 1 8))
-    (if (== st 2) (make zip.got too-big) (if (== st 3) (make zip.got truncated) (make zip.got corrupt)))))))
+    (== st 2) (make zip.got too-big) (== st 3) (make zip.got truncated) (make zip.got corrupt)))))
 (def zip.inflate ((s bytes) max) zip.got (zip.inflate-at s 0 max))
 (def zip.checked ((g zip.got) want at) zip.got ; ok when the CRC-32 of the data is want, with end moved to at
   (case zip.got g (ok (d e) (if (== (zip.crc32 d) want) (make zip.got ok d at) (make zip.got bad-check))) (corrupt () g) (too-big () g) (truncated () g) (bad-check () g)))
@@ -32,30 +32,30 @@
   (+ 1 (while i at (len s) z (len s) (== z (len s)) (if (== (bget s i 1) 0) i (len s)))))
 (def zip.gz-body ((s bytes)) ; where the deflate stream starts, past the optional fields; -1 if not a gzip header
   (let f (bget s 3 0)
-    (if (or (or (!= (bget s 0 0) 31) (!= (bget s 1 0) 139)) (or (!= (bget s 2 0) 8) (>= f 32))) -1
+    (if (or (!= (bget s 0 0) 31) (!= (bget s 1 0) 139) (or (!= (bget s 2 0) 8) (>= f 32))) -1
       (let p1 (if (!= (band f 4) 0) (+ 12 (bin.le s 10 2)) 10)
         (let p2 (if (!= (band f 8) 0) (zip.zero-after s p1) p1)
           (let p3 (if (!= (band f 16) 0) (zip.zero-after s p2) p2)
             (if (!= (band f 2) 0) (+ p3 2) p3)))))))
 (def zip.gunzip ((s bytes) max) zip.got ; checks CRC-32 and length; end: after the member's trailer
   (let p (zip.gz-body s)
-    (if (< p 0) (make zip.got corrupt) (if (> p (len s)) (make zip.got truncated)
+    (if (< p 0) (make zip.got corrupt) (> p (len s)) (make zip.got truncated)
       (let g (zip.inflate-at s p max) (let e (zip.end g)
-        (if (< e 0) g (if (> (+ e 8) (len s)) (make zip.got truncated)
-          (if (!= (bin.le s (+ e 4) 4) (band (len (zip.data g)) 4294967295)) (make zip.got bad-check)
-            (zip.checked g (bin.le s e 4) (+ e 8)))))))))))
+        (if (< e 0) g (> (+ e 8) (len s)) (make zip.got truncated)
+          (!= (bin.le s (+ e 4) 4) (band (len (zip.data g)) 4294967295)) (make zip.got bad-check)
+            (zip.checked g (bin.le s e 4) (+ e 8))))))))
 
 ; ---- zlib (RFC 1950): what PNG, PDF and HTTP "deflate" carry
 (def zip.zlib ((s bytes) level) bytes
-  (let fl (if (<= level 1) 1 (if (<= level 5) 94 (if (== level 6) 156 218))) ; 78 01 / 78 5e / 78 9c / 78 da
-    (bytes.cat3 (bytes 2 i (if (== i 0) 120 (if (and (< level 0) (== i 1)) 156 fl))) (deflate s level) (bin.put-be (zip.adler32 s) 4))))
+  (let fl (if (<= level 1) 1 (<= level 5) 94 (== level 6) 156 218) ; 78 01 / 78 5e / 78 9c / 78 da
+    (bytes.cat3 (bytes 2 i (if (== i 0) 120 (and (< level 0) (== i 1)) 156 fl)) (deflate s level) (bin.put-be (zip.adler32 s) 4))))
 (def zip.unzlib ((s bytes) max) zip.got
   (let c (bget s 0 0) (let f (bget s 1 0)
     (if (< (len s) 2) (make zip.got truncated)
-    (if (or (or (!= (band c 15) 8) (> (shr c 4) 7)) (or (!= (% (+ (* c 256) f) 31) 0) (!= (band f 32) 0))) (make zip.got corrupt)
+    (or (!= (band c 15) 8) (> (shr c 4) 7) (or (!= (% (+ (* c 256) f) 31) 0) (!= (band f 32) 0))) (make zip.got corrupt)
       (let g (zip.inflate-at s 2 max) (let e (zip.end g)
-        (if (< e 0) g (if (> (+ e 4) (len s)) (make zip.got truncated)
-          (if (!= (bin.be s e 4) (zip.adler32 (zip.data g))) (make zip.got bad-check) (make zip.got ok (zip.data g) (+ e 4))))))))))))
+        (if (< e 0) g (> (+ e 4) (len s)) (make zip.got truncated)
+          (!= (bin.be s e 4) (zip.adler32 (zip.data g))) (make zip.got bad-check) (make zip.got ok (zip.data g) (+ e 4)))))))))
 
 ; ---- ZIP archives: stored and deflate, ZIP64 where a size, offset or count needs it (no encryption, one disk)
 (rec zip.entry (name bytes) (method int) (crc int) (csize int) (size int) (at int)) ; at: its local header
@@ -78,7 +78,7 @@
 (def zip.dir ((s bytes) e) (arr int) ; [count, start of the central directory]: from the ZIP64 records when the EOCD says so
   (let n (bin.le s (+ e 10) 2) (let d (bin.le s (+ e 16) 4) (let l (- e 20)
     (if (and (or (== n (zip.max16)) (== d (zip.max32))) (and (>= l 0) (== (bin.le s l 4) 117853008)))
-      (let z (bin.le s (+ l 8) 8) (if (or (or (< z 0) (> (+ z 56) l)) (!= (bin.le s z 4) 101075792)) (arr 2 i (if (== i 0) n d))
+      (let z (bin.le s (+ l 8) 8) (if (or (< z 0) (> (+ z 56) l) (!= (bin.le s z 4) 101075792)) (arr 2 i (if (== i 0) n d))
         (arr 2 i (bin.le s (+ z (if (== i 0) 32 48)) 8))))
       (arr 2 i (if (== i 0) n d)))))))
 (def zip.entries ((s bytes)) (arr zip.entry) ; in directory order; empty if s is not a ZIP archive (or a damaged one)
@@ -86,7 +86,7 @@
     (if (< e 0) (arr 0 k (zip.cd-entry s 0))
       (let nd (zip.dir s e) (let n (min (max 0 (get nd 0 0)) (/ (len s) 46)) (let d (get nd 1 0)
         (let offs (for k 0 n a (arr (+ n 1) j (if (== j 0) d 0)) (set a (+ k 1) (+ (get a k 0) (zip.cd-len s (get a k 0)))))
-          (if (or (or (< d 0) (> (get offs n 0) e)) (!= (bin.le s d 4) (if (== n 0) (if (== (bin.le s d 4) 101075792) 101075792 101010256) 33639248))) (arr 0 k (zip.cd-entry s 0))
+          (if (or (< d 0) (> (get offs n 0) e) (!= (bin.le s d 4) (if (== n 0) (if (== (bin.le s d 4) 101075792) 101075792 101010256) 33639248))) (arr 0 k (zip.cd-entry s 0))
             (arr n k (zip.cd-entry s (get offs k 0)))))))))))
 (def zip.find ((es (arr zip.entry)) (name bytes)) ; the index of the entry named name, or -1
   (while k 0 (len es) r -1 (< r 0) (if (bytes.eq (. zip.entry name (get es k (zip.cd-entry "" 0))) name) k -1)))
@@ -95,20 +95,20 @@
     (if (or (< p 0) (!= (bin.le s p 4) 67324752)) (make zip.got corrupt)
       (let b (+ (+ p 30) (+ (bin.le s (+ p 26) 2) (bin.le s (+ p 28) 2)))
         (if (or (< c 0) (> (+ b c) (len s))) (make zip.got truncated)
-        (if (== m 0) (if (> c max) (make zip.got too-big) (zip.checked (make zip.got ok (bytes.slice s b (+ b c)) 0) (. zip.entry crc e) (+ b c)))
-        (if (== m 8) (let g (zip.inflate-at (bytes.slice s b (+ b c)) 0 max) (zip.checked g (. zip.entry crc e) (+ b c)))
-          (make zip.got corrupt))))))))))
+        (== m 0) (if (> c max) (make zip.got too-big) (zip.checked (make zip.got ok (bytes.slice s b (+ b c)) 0) (. zip.entry crc e) (+ b c)))
+        (== m 8) (let g (zip.inflate-at (bytes.slice s b (+ b c)) 0 max) (zip.checked g (. zip.entry crc e) (+ b c)))
+          (make zip.got corrupt))))))))
 (rec zip.packed (method int) (crc int) (data bytes))
 (def zip.pack ((s bytes) level) zip.packed ; deflate when it saves space, else store
   (let d (if (> level 0) (deflate s level) s)
     (if (and (> level 0) (< (len d) (len s))) (new zip.packed 8 (zip.crc32 s) d) (new zip.packed 0 (zip.crc32 s) s))))
 (def zip.big ((e zip.entry)) (or (>= (. zip.entry size e) (zip.max32)) (>= (. zip.entry csize e) (zip.max32))))
 (def zip.head ((sig int) (e zip.entry) x64) bytes ; the fields local and central headers share, from version needed; x64: ZIP64 sizes
-  (bytes.join (arr 11 i (if (== i 0) (bin.put-le sig 4) (if (== i 1) (bin.put-le (if x64 45 20) 2) (if (== i 2) (bin.put-le 2048 2) ; flags: UTF-8 names
-    (if (== i 3) (bin.put-le (. zip.entry method e) 2) (if (== i 4) (bin.put-le 0 2) (if (== i 5) (bin.put-le 33 2) ; 1980-01-01 00:00: no clock, same bytes every time
-    (if (== i 6) (bin.put-le (. zip.entry crc e) 4) (if (== i 7) (bin.put-le (if (zip.big e) (zip.max32) (. zip.entry csize e)) 4)
-    (if (== i 8) (bin.put-le (if (zip.big e) (zip.max32) (. zip.entry size e)) 4)
-    (if (== i 9) (bin.put-le (len (. zip.entry name e)) 2) (bin.put-le 0 2))))))))))))))
+  (bytes.join (arr 11 i (if (== i 0) (bin.put-le sig 4) (== i 1) (bin.put-le (if x64 45 20) 2) (== i 2) (bin.put-le 2048 2) ; flags: UTF-8 names
+    (== i 3) (bin.put-le (. zip.entry method e) 2) (== i 4) (bin.put-le 0 2) (== i 5) (bin.put-le 33 2) ; 1980-01-01 00:00: no clock, same bytes every time
+    (== i 6) (bin.put-le (. zip.entry crc e) 4) (== i 7) (bin.put-le (if (zip.big e) (zip.max32) (. zip.entry csize e)) 4)
+    (== i 8) (bin.put-le (if (zip.big e) (zip.max32) (. zip.entry size e)) 4)
+    (== i 9) (bin.put-le (len (. zip.entry name e)) 2) (bin.put-le 0 2)))))
 (def zip.x64 ((vals (arr int))) bytes (if (== (len vals) 0) "" ; a ZIP64 extra field holding vals
   (bytes.cat3 (bin.put-le 1 2) (bin.put-le (* 8 (len vals)) 2) (bytes.join (arr (len vals) i (bin.put-le (get vals i 0) 8))))))
 (def zip.local ((e zip.entry)) bytes ; the local header (with name and, for sizes past 4 GiB, a ZIP64 extra)
@@ -121,19 +121,19 @@
 (def zip.next-at ((p zip.piece)) (+ (. zip.entry at (. zip.piece entry p)) (len (. zip.piece out p)))) ; where the next piece goes
 (def zip.central-entry ((e zip.entry)) bytes
   (let big (zip.big e) (let far (>= (. zip.entry at e) (zip.max32))
-    (let x (zip.x64 (zip.present (arr 3 i (if (== i 0) (if big (. zip.entry size e) -1) (if (== i 1) (if big (. zip.entry csize e) -1) (if far (. zip.entry at e) -1))))))
+    (let x (zip.x64 (zip.present (arr 3 i (if (== i 0) (if big (. zip.entry size e) -1) (== i 1) (if big (. zip.entry csize e) -1) far (. zip.entry at e) -1))))
       (bytes.cat4 (bin.put-le 33639248 4) (bin.put-le (if (or big far) 45 20) 2)
         (bytes.concat (bytes.slice (zip.head 33639248 e (or big far)) 4 28) (bin.put-le (len x) 2))
         (bytes.cat4 (bytes 10 i 0) (bin.put-le (if far (zip.max32) (. zip.entry at e)) 4) (. zip.entry name e) x))))))
 (def zip.central ((es (arr zip.entry)) start) bytes ; the central directory and end records, for entries written before start
   (let cd (bytes.join (arr (len es) k (zip.central-entry (get es k (zip.cd-entry "" 0))))) (let n (len es)
-    (let z64 (or (or (>= n (zip.max16)) (>= start (zip.max32))) (>= (len cd) (zip.max32))) (let z (+ start (len cd))
+    (let z64 (or (>= n (zip.max16)) (>= start (zip.max32)) (>= (len cd) (zip.max32))) (let z (+ start (len cd))
       (bytes.cat3 cd
-        (if z64 (bytes.concat (bytes.join (arr 10 j (if (== j 0) (bin.put-le 101075792 4) (if (== j 1) (bin.put-le 44 8) (if (or (== j 2) (== j 3)) (bin.put-le 45 2)
-                   (if (or (== j 4) (== j 5)) (bin.put-le 0 4) (if (or (== j 6) (== j 7)) (bin.put-le n 8) (if (== j 8) (bin.put-le (len cd) 8) (bin.put-le start 8)))))))))
+        (if z64 (bytes.concat (bytes.join (arr 10 j (if (== j 0) (bin.put-le 101075792 4) (== j 1) (bin.put-le 44 8) (or (== j 2) (== j 3)) (bin.put-le 45 2)
+                   (or (== j 4) (== j 5)) (bin.put-le 0 4) (or (== j 6) (== j 7)) (bin.put-le n 8) (== j 8) (bin.put-le (len cd) 8) (bin.put-le start 8))))
                  (bytes.cat4 (bin.put-le 117853008 4) (bin.put-le 0 4) (bin.put-le z 8) (bin.put-le 1 4))) "")
-        (bytes.join (arr 7 j (if (== j 0) (bin.put-le 101010256 4) (if (== j 1) (bin.put-le 0 4) (if (or (== j 2) (== j 3)) (bin.put-le (min n (zip.max16)) 2)
-          (if (== j 4) (bin.put-le (min (len cd) (zip.max32)) 4) (if (== j 5) (bin.put-le (min start (zip.max32)) 4) (bin.put-le 0 2))))))))))))))
+        (bytes.join (arr 7 j (if (== j 0) (bin.put-le 101010256 4) (== j 1) (bin.put-le 0 4) (or (== j 2) (== j 3)) (bin.put-le (min n (zip.max16)) 2)
+          (== j 4) (bin.put-le (min (len cd) (zip.max32)) 4) (== j 5) (bin.put-le (min start (zip.max32)) 4) (bin.put-le 0 2))))))))))
 (def zip.archive ((names (arr bytes)) (files (arr bytes)) level) bytes ; file k is named names[k]; the same input, the same archive
   (let n (len names)
     (let ps (for k 0 n a (arr n j (zip.add "" "" 0 0)) (set a k (zip.add (get names k "") (get files k "") level (if (== k 0) 0 (zip.next-at (get a (- k 1) (zip.add "" "" 0 0)))))))
@@ -149,7 +149,7 @@
 (test zip-crc32-matches-hash (== (zip.crc32 "The quick brown fox jumps over the lazy dog") 1095738169))
 (test zip-adler32 (and (== (zip.adler32 "Wikipedia") 300286872) (== (zip.adler32 "") 1)))
 (def zip.text () bytes (bytes.join (arr 200 i (bytes.concat "line " (bytes.format-int (% i 17))))))
-(test zip-round-trip (let s (zip.text) (and (and (bytes.eq (zip.data (zip.inflate (zip.deflate s 6) 100000)) s) (bytes.eq (zip.data (zip.inflate (zip.deflate s 0) 100000)) s))
+(test zip-round-trip (let s (zip.text) (and (bytes.eq (zip.data (zip.inflate (zip.deflate s 6) 100000)) s) (bytes.eq (zip.data (zip.inflate (zip.deflate s 0) 100000)) s)
   (and (bytes.eq (zip.data (zip.inflate (zip.deflate s 9) 100000)) s) (< (len (zip.deflate s 6)) (/ (len s) 5))))))
 (test zip-empty (and (bytes.eq (zip.deflate "" 6) "\x03\x00") (== (zip.is-ok (zip.inflate "\x03\x00" 0)) 1)))
 (test zip-python-stream ; zlib.compressobj(6, 8, -15) of "hello hello hello"
@@ -164,10 +164,10 @@
 (test zip-gzip-bad-crc (case zip.got (zip.gunzip "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xcb\xc8\xe4\x02\x00\x7a\x7a\x6f\xee\x03\x00\x00\x00" 100) (bad-check () 1) (ok (d e) 0) (corrupt () 0) (truncated () 0) (too-big () 0)))
 (test zip-zlib (let s (zip.text) (and (bytes.eq (zip.data (zip.unzlib (zip.zlib s 6) 100000)) s) (bytes.eq (bytes.slice (zip.zlib s 6) 0 2) "\x78\x9c"))))
 (test zip-zlib-python (bytes.eq (zip.data (zip.unzlib "x\x9c\xcbH\xcd\xc9\xc9\x07\x00\x06,\x02\x15" 100)) "hello")) ; zlib.compress(b"hello")
-(def zip.demo () bytes (zip.archive (arr 3 i (if (== i 0) "a.txt" (if (== i 1) "dir/b.bin" "empty"))) (arr 3 i (if (== i 0) (zip.text) (if (== i 1) "\x00\x01\x02" ""))) 6))
+(def zip.demo () bytes (zip.archive (arr 3 i (if (== i 0) "a.txt" (== i 1) "dir/b.bin" "empty")) (arr 3 i (if (== i 0) (zip.text) (== i 1) "\x00\x01\x02" "")) 6))
 (test zip-archive-round-trip
   (let z (zip.demo) (let es (zip.entries z)
-    (and (and (== (len es) 3) (== (zip.find es "dir/b.bin") 1))
+    (and (== (len es) 3) (== (zip.find es "dir/b.bin") 1)
       (and (bytes.eq (zip.data (zip.read z (get es 0 (zip.cd-entry "" 0)) 100000)) (zip.text))
         (and (bytes.eq (zip.data (zip.read z (get es 1 (zip.cd-entry "" 0)) 100)) "\x00\x01\x02")
           (and (== (. zip.entry method (get es 0 (zip.cd-entry "" 0))) 8) (== (. zip.entry method (get es 1 (zip.cd-entry "" 0))) 0))))))))
@@ -180,7 +180,7 @@
     (and (== (len es) 1) (bytes.eq (zip.data (zip.read z (get es 0 (zip.cd-entry "" 0)) 100)) "hi")))))
 (test zip-zip64-count ; 65,536 entries do not fit the 16-bit count: the ZIP64 end records carry it
   (let z (zip.archive (arr 65536 i (bytes.format-int i)) (arr 65536 i "") 0) (let es (zip.entries z)
-    (and (and (== (len es) 65536) (bytes.eq (. zip.entry name (get es 65535 (zip.cd-entry "" 0))) "65535"))
+    (and (== (len es) 65536) (bytes.eq (. zip.entry name (get es 65535 (zip.cd-entry "" 0))) "65535")
       (== (bin.le z (- (len z) 42) 4) 117853008)))))
 (test zip-not-an-archive (and (== (len (zip.entries "hello")) 0) (== (len (zip.entries "")) 0)))
 (prove zip-checked-keeps-failures ((g zip.got) w at) (or (== (zip.is-ok g) 1) (== (zip.is-ok (zip.checked g w at)) 0)))

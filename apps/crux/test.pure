@@ -39,7 +39,7 @@
       (and (has r "\"user_sent_at\":\"2025-12-06\"") (and (has r "\"created_send_id\":1") (== (. climbs.sends-at sends_count (climbs.sends-at.get d 1)) 1)))))))))))
 (test crux-send-repeat (let d (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7))
   (let d2 (. http.tx db (post-as d "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7))
-    (and (and (== (sends.count d2) 2) (pg.yes (. sends repeat (sends.get d2 2)))) (and (not (pg.yes (. sends repeat (sends.get d2 1)))) (== (climb_sessions.count d2) 1))))))
+    (and (== (sends.count d2) 2) (pg.yes (. sends repeat (sends.get d2 2))) (and (not (pg.yes (. sends repeat (sends.get d2 1)))) (== (climb_sessions.count d2) 1))))))
 (test crux-send-needs-account (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 0))) 401))
 (test crux-send-bad-date (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"tomorrow\"}" 7))) 400))
 (test crux-send-future (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2030-01-01\"}" 7))) 400))
@@ -73,8 +73,8 @@
 (def t-state ((r http.response)) session (case session.found (session.decode (oidc.cookie) (bytes.slice (t-cookie r (oidc.cookie)) 11 4096) 1765000000000) (live (s) s) (none () (session.new "" "" 0))))
 (def t-token ((s session) (sub bytes) (email bytes)) bytes
   (jwt.es256 "google-test" "g1" (bytes.join (arr 5 i (if (== i 0) "{\"iss\":\"https://accounts.google.com\",\"aud\":\"g-client\",\"sub\":"
-    (if (== i 1) (json.quote sub) (if (== i 2) ",\"email\":\"a@b.c\",\"name\":\"Cleo\",\"email_verified\":true,\"iat\":1000,\"exp\":4000000000,\"nonce\":"
-    (if (== i 3) (json.quote (oidc.nonce s)) "}"))))))))
+    (== i 1) (json.quote sub) (== i 2) ",\"email\":\"a@b.c\",\"name\":\"Cleo\",\"email_verified\":true,\"iat\":1000,\"exp\":4000000000,\"nonce\":"
+    (== i 3) (json.quote (oidc.nonce s)) "}")))))
 (def t-signin ((sub bytes)) http.tx
   (let st (. http.tx res (call (t-keyed) "GET" "/login/google" "return_to=%2Fapp%2Fgyms%2Fgranite-hall" "" ""))
     (call (t-keyed) "POST" "/users/auth/google_oauth2/callback" "" (bytes.cat3 "content-type: application/x-www-form-urlencoded\r\ncookie: " (t-cookie st (oidc.cookie)) "\r\n")
@@ -86,7 +86,7 @@
 (test crux-signin-existing (let t (t-signin "g-7") (and (== (users.count (. http.tx db t)) 2)
   (has (get-as (. http.tx db t) "/app/gyms/granite-hall" "" 7) "&quot;name&quot;:&quot;Ada&quot;"))))
 (test crux-tables-valid (let d (. http.tx db (post-as (. http.tx db (post-as (world) "/api/send_climb/2" "{\"send_date\":\"2025-12-06\"}" 7)) "/api/gyms/granite-hall/follow" "" 7))
-  (and (and (climbs.valid d) (sends.valid d)) (and (gym_follows.valid d) (and (climb_sessions.valid d) (climb_attempts.valid d))))))
+  (and (climbs.valid d) (sends.valid d) (and (gym_follows.valid d) (and (climb_sessions.valid d) (climb_attempts.valid d))))))
 
 (test crux-dev-sign-in-off (== (http.status (get-as (world) "/dev/sign_in/7" "" 0)) 404))
 (test crux-send-date-string (== (http.status (. http.tx res (post-as (world) "/api/send_climb/2" "{\"send_date\":\"Sat Dec 06 2025\"}" 7))) 200))
@@ -245,10 +245,10 @@
   (and (has (get-as d "/app" "" 7) "") (and (> (len (deletion-at d 7)) 0)
     (== (len (deletion-at (. http.tx db (post-as d "/api/account/cancel_deletion" "{}" 7)) 7)) 0)))))
 (test crux-blocks (let d (. http.tx db (post-as (world) "/api/user_blocks" "{\"blocked_id\":8}" 7))
-  (and (and (blocks d 7 8) (not (blocks d 8 7))) (and (has (get-as d "/api/user_blocks" "" 7) "\"name\":\"Bo\"")
+  (and (blocks d 7 8) (not (blocks d 8 7)) (and (has (get-as d "/api/user_blocks" "" 7) "\"name\":\"Bo\"")
     (not (blocks (. http.tx db (post-as d "/api/user_blocks/8/destroy" "{}" 7)) 7 8))))))
 (test crux-api-key (let t (post-as (world) "/api/users/7/regenerate_api_key" "{}" 7) (let b (body-of (. http.tx res t))
   (let key (json.get-str b "key") (let k (key-of (. http.tx db t) 7)
-    (and (and (bytes.starts-with key "crux_v1_") (== (len key) 72)) (and (bytes.eq (. api_keys key_digest k) (bytes.hex (sha256 key)))
+    (and (bytes.starts-with key "crux_v1_") (== (len key) 72) (and (bytes.eq (. api_keys key_digest k) (bytes.hex (sha256 key)))
       (and (has (get-as (. http.tx db t) "/api/users/7/api_key" "" 7) "\"has_key\":true") (== (http.status (get-as (world) "/api/users/8/api_key" "" 7)) 404)))))))))
 (test crux-supporters-name (and (== (len (name-error "Ada Lovelace")) 0) (and (> (len (name-error "see ada.com")) 0) (and (> (len (name-error "x")) 0) (== (len (name-error "J.R. Smith")) 0)))))

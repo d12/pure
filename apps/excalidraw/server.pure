@@ -46,13 +46,13 @@
 (def xv.command ((d db) (st bytes) (m bytes)) live.out
   (let c (live.command m) (let room (json.get-str m "room")
     (if (not (and (json.valid m) (and (bytes.eq (live.channel-name m) "room") (xv.room-ok room)))) (live.ws-out d (live.reject (live.channel-name m)) st)
-      (if (bytes.eq c "subscribe")
+      (bytes.eq c "subscribe")
         (let s (live.subscribe (live.open 0 room) 1 (band (xv.topic room) 72057594037927935) (max 0 (json.get-int m "after" 0)))
           (xv.deliver d s (live.confirm "room")))
-        (if (and (bytes.eq c "put") (bytes.eq room (live.cred st)))
-          (let t (xv.put d room (json.get-str m "els"))
-            (if (== (. xv.tx n t) 0) (live.ws-out d "" st) (live.with-notify (live.ws-out (. xv.tx d t) "" st) (live.be64 (xv.topic room)))))
-          (live.ws-out d (live.reject "room") st)))))))
+      (and (bytes.eq c "put") (bytes.eq room (live.cred st)))
+        (let t (xv.put d room (json.get-str m "els"))
+          (if (== (. xv.tx n t) 0) (live.ws-out d "" st) (live.with-notify (live.ws-out (. xv.tx d t) "" st) (live.be64 (xv.topic room)))))
+        (live.ws-out d (live.reject "room") st)))))
 
 ; ---- HTTP: the page (server-rendered by the app's own first step) and its files
 (def xv.origin ((q http.request)) bytes
@@ -69,7 +69,7 @@
 (def xv.room-of ((q http.request)) bytes ; the room a GET asks for: "" the home page, "/" none (not a page)
   (let p (. http.request path q)
     (if (not (bytes.eq (. http.request method q) "GET")) "/"
-      (if (bytes.eq p "/") "" (if (and (bytes.starts-with p "/r/") (xv.room-ok (bytes.slice p 3 (len p)))) (bytes.slice p 3 (len p)) "/")))))
+      (bytes.eq p "/") "" (and (bytes.starts-with p "/r/") (xv.room-ok (bytes.slice p 3 (len p)))) (bytes.slice p 3 (len p)) "/")))
 (def xv.file ((q http.request)) http.response ; a file of the build; anything framework/assets.pure could answer with 5xx is a 404 here
   (case assets.hit (assets.try q "ui") (hit (r) (if (< (http.status-code (. http.response status r)) 500) r (http.text 404 "not found\n"))) (miss () (http.text 404 "not found\n"))))
 (def xv.handle ((q http.request)) http.response
@@ -105,7 +105,7 @@
 (test xv-put-then-resume (let a (xv.t-sub (db-empty) "room1" 0)
   (let b (xv.t-put a "room1" (arr 2 i (with xs.el (xs.t-el) (id (if (== i 0) "a" "b")))))
     (let c (xv.t-sub (. live.out db b) "room1" 0) (let c2 (xv.t-sub (. live.out db b) "room1" 1)
-      (and (and (bytes.eq (. live.out notify b) (live.be64 (xv.topic "room1"))) (bytes.contains (. live.out out c) "\"upto\":2"))
+      (and (bytes.eq (. live.out notify b) (live.be64 (xv.topic "room1"))) (bytes.contains (. live.out out c) "\"upto\":2")
         (and (bytes.contains (. live.out out c2) "\"upto\":2") (not (bytes.contains (. live.out out c2) "a\\t0")))))))))
 (test xv-older-version-ignored (let a (xv.t-sub (db-empty) "r" 0)
   (let b (xv.t-put a "r" (arr 1 i (with xs.el (xs.t-el) (ver 5))))
