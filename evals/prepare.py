@@ -74,7 +74,7 @@ def main():
                 for f in ("run", "build"):   # the base's scripts name its toolchain as @TOOLCHAIN@
                     p = os.path.join(w, f)
                     if os.path.exists(p):
-                        open(p, "w").write(open(p).read().replace("@TOOLCHAIN@", tc)); os.chmod(p, 0o755)
+                        t = open(p).read().replace("@TOOLCHAIN@", tc); open(p, "w").write(t); os.chmod(p, 0o755)
                 shutil.copy(os.path.join(HERE, "apps", base, "spec.md"), os.path.join(w, "SPEC.md"))
                 shutil.copy(os.path.join(d, "changes.md"), os.path.join(w, "CHANGES.md"))
                 text = cbrief.replace("{APP}", base).replace("{WORK}", w).replace("{LANG_NAME}", NAMES[lang]).replace("{LANG_NOTES}", change_notes(lang, tc))
