@@ -1,5 +1,43 @@
 {
-  "x86_64 glibc 2.39": {
+  "x86_64 glibc 2.39 gcc 13.3.0": {
+    "bytes.cat3": 819875,
+    "bytes.eq": 6960683,
+    "bytes.find": 2292132,
+    "bytes.fmt": 2626312,
+    "bytes.html-esc": 8305783,
+    "bytes.join20": 245086,
+    "bytes.parse": 3334726,
+    "bytes.quote-esc": 15017781,
+    "bytes.quote-plain": 9906589,
+    "bytes.render": 4026734,
+    "bytes.slice": 762414,
+    "code.bytes": 248491,
+    "code.kernels": 1753,
+    "code.perf": 1416353,
+    "edit.each": 1954889,
+    "edit.load": 828005864,
+    "edit.reran": 426,
+    "load.bytes": 98350813,
+    "load.kernels": 2187784,
+    "load.perf": 474691500,
+    "prove.app-home-status": 5331298283,
+    "prove.app-session-roundtrip": 766255450,
+    "req.feed": 2685771,
+    "req.json": 2412391,
+    "req.page": 3317044,
+    "req.post": 1383406,
+    "run.chain": 7001102,
+    "run.collatz": 49201273,
+    "run.nested": 7011889,
+    "run.primes": 62154408,
+    "run.strings": 33000820,
+    "size.pure-rt": 3419864,
+    "size.pure-rt-lite": 318568,
+    "warm.reuse": 383,
+    "warm.test": 183592266,
+    "warm.verify": 0
+  },
+  "x86_64 glibc 2.39 gcc 15.2.0": {
     "bytes.cat3": 819996,
     "bytes.eq": 6960810,
     "bytes.find": 2292052,
@@ -33,11 +71,11 @@
     "run.strings": 33000901,
     "size.pure-rt": 3686096,
     "size.pure-rt-lite": 326752,
-    "warm.reuse": 382,
+    "warm.reuse": 383,
     "warm.test": 178738864,
     "warm.verify": 0
   },
-  "x86_64 glibc 2.43": {
+  "x86_64 glibc 2.43 gcc 15.2.0": {
     "bytes.cat3": 820012,
     "bytes.eq": 6960744,
     "bytes.find": 2291995,
@@ -71,7 +109,7 @@
     "run.strings": 33001065,
     "size.pure-rt": 3686096,
     "size.pure-rt-lite": 326752,
-    "warm.reuse": 382,
+    "warm.reuse": 383,
     "warm.test": 177717045,
     "warm.verify": 0
   }

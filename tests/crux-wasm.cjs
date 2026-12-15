@@ -19,7 +19,7 @@ fs.writeFileSync(path.join(dir, "test.conf"), `base-url = ${base}\n`);
 const q = { stdio: ["ignore", "ignore", "inherit"] };
 execFileSync("build/pure", ["load", ...L, "--db", path.join(dir, "db"), "--rows", "demo.load=" + path.join(dir, "one.txt"), "--key", "fields=" + path.join(dir, "fkey")], q);
 for (const lg of "en fr pt it nl es fi cs vi de".split(" ")) { // one module per screen and language (apps/crux/wasm/strings.LANG.pure)
-  const c = C.map(f => f === "apps/crux/wasm/strings.pure" ? `apps/crux/wasm/strings.${lg}.pure` : f), o = { stdio: lg === "en" ? "inherit" : "ignore" };
+  const c = C.map(f => f === "apps/crux/wasm/strings.pure" ? `apps/crux/wasm/strings.${lg}.pure` : f), o = { stdio: lg === "en" ? "inherit" : "ignore", env: { ...process.env, PURE_LOAD_LINES: "0" } }; // the files are listed: climbs.pure's own ; load: line would add strings.pure beside strings.LANG.pure
   execFileSync("build/pure", ["wasm", ...c, "-o", path.join(w, `climbs.${lg}.wasm`), "--step", "cl.main"], o);
   for (const [f, e] of [["climb", "cp"], ["gyms", "gs"], ["gym", "gp"]])
     execFileSync("build/pure", ["wasm", ...c, `apps/crux/wasm/${f}.pure`, "-o", path.join(w, `${f}.${lg}.wasm`), "--step", `${e}.main`], o);
