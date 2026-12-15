@@ -5,9 +5,15 @@
 
 (def notifs-ok ((s notifications.saved) (d db)) db (case notifications.saved s (ok (d2) d2) (taken (i) d)))
 (def notify ((d db) uid (kind bytes) (pt bytes) pid actor cc now) db ; Notification::KIND.create(user:, post:, ...); guests get none
-  (if (or (not (users.has d uid)) (blocks d uid (causer d pt pid actor cc))) d ; nobody hears from someone they blocked
+  (if (or (not (users.has d uid)) (blocks d uid (causer d pt pid actor cc)) (about-hidden d uid kind pt pid cc now)) d ; nobody hears from someone they blocked
     (notifs-ok (notifications.save d (with notifications (notifications.blank) (id (notifications.next-id d)) (type (bytes.concat "Notification::" kind))
       (user_id uid) (post_type pt) (post_id pid) (fist_bumper_id actor) (climb_comment_id cc) (created_at now) (updated_at now))) d)))
+(def about-hidden ((d db) uid (kind bytes) (pt bytes) pid cc now) ; skip_if_about_hidden_minor: content_user_ids (authors_of the post) has a team minor hidden from uid
+  (if (bytes.eq kind "AttachmentTag") (and (> cc 0) (hidden-from d (post-author d "ClimbComment" cc) uid now))
+    (not (in-csv "CommentOnCustomClimb,ClimbCommentMention,FistBump,ActivityFeedItemReply" kind)) 0
+    (let a (post-author d pt pid) (or (and (> a 0) (hidden-from d a uid now))
+      (and (bytes.eq pt "CommentReply") (comment_replies.has d pid)
+        (let r (comment_replies.get d pid) (let b (post-author d (. comment_replies parent_type r) (. comment_replies parent_id r)) (and (> b 0) (hidden-from d b uid now)))))))))
 (def causer ((d db) (pt bytes) pid actor cc) ; who caused a notice: the fist bumper, else the comment's or the post's writer
   (if (> actor 0) actor (> cc 0) (if (climb_comments.has d cc) (. climb_comments user_id (climb_comments.get d cc)) 0) (post-author d pt pid)))
 (def drop-notices ((d db) (pt bytes) pid) db ; has_many :notifications, as: :post, dependent: :destroy
