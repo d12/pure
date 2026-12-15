@@ -710,9 +710,12 @@ static H prove_deps(Def *p, H *full) {
 typedef struct { H k; int r; char *cex; } PV; static PV *pv; static int npv, cappv;
 /* Verdicts persist across runs in $PURE_CACHE/proofs under the proof key and the compiler (PURE_BUILD_ID, which covers
  * the encoder and the solver).  The key names the claim's whole closure and every summary it may assume, so a recorded
- * verdict is a fact about exactly this code: proved, bounded and refuted are kept, unknown is tried again.
+ * verdict is a fact about exactly this code: proved, bounded and refuted are kept.  Unknown and outside the fragment are
+ * kept too: each is a failure wherever it is read, so a recorded one can never let a claim pass, and asking the solvers
+ * again with the same closure spends their whole budget (20 s per claim on apps/crux's codec claims) to answer the same.
+ * PURE_PROOF_RETRY=1 asks them again (after a solver change that keeps PURE_BUILD_ID, or on a faster machine).
  * record: key 16, verdict 4, model length 4, model.  PURE_PROOF_CACHE=off (any value) proves everything again. */
-static int pcx_on = -1; static u64 pcx_hits;
+static int pcx_on = -1; static u64 pcx_hits, pcx_open; /* pcx_open: unknown or outside-fragment verdicts reused */
 static H pcx_key(H k) { u8 b[25]; memcpy(b, &k, 16); u64 bid = PURE_BUILD_ID; memcpy(b + 16, &bid, 8); b[24] = 'P'; return hbytes(b, 25); }
 static void pcx_put(H k, int r, const char *cex);
 static void pcx_load(void) {
@@ -726,7 +729,7 @@ static void pcx_load(void) {
     free(buf);
 }
 static void pcx_put(H k, int r, const char *cex) {
-    if (!pcx_on || (r != 1 && r != 2 && r != 0)) return; char p[1100]; pack_path(p, "proofs");
+    if (!pcx_on || (r != 1 && r != 2 && r != 0 && r != -1 && r != -2)) return; char p[1100]; pack_path(p, "proofs");
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) return; u32 cl = strlen(cex); if (cl > 4095) cl = 4095;
     Buf b = { 0 }; bput(&b, &k, 16); bput(&b, &r, 4); bput(&b, &cl, 4); bput(&b, cex, cl);
     flock(fd, LOCK_EX); struct stat st; if (!fstat(fd, &st) && st.st_size > (64L << 20)) { if (ftruncate(fd, 0)) {} }
@@ -740,9 +743,10 @@ static int prove(Def *p, char *cex, int cexcap) {
     if (p->sumof) p->sum_state = 1; /* a summary does not assume itself */
     if (pcx_on < 0) pcx_load();
     H full, k = pcx_key(prove_deps(p, &full)), kf = pcx_key(full); int r = -2, hit = 0;
-    for (int i = npv - 1; i >= 0; i--) if (heq(pv[i].k, k) || heq(pv[i].k, kf)) { r = (signed char)(pv[i].r & 0xff); if (pv[i].r & 0x100) pcx_hits++; pack_mark('P', &pv[i].k); if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
+    int retry = getenv("PURE_PROOF_RETRY") != 0;
+    for (int i = npv - 1; i >= 0; i--) if ((heq(pv[i].k, k) || heq(pv[i].k, kf)) && !(retry && (signed char)(pv[i].r & 0xff) < 0)) { r = (signed char)(pv[i].r & 0xff); if (r < 0) pcx_open++; if (pv[i].r & 0x100) pcx_hits++; pack_mark('P', &pv[i].k); if (cex) snprintf(cex, cexcap, "%s", pv[i].cex); hit = 1; break; }
     if (!hit) { char c0[4096] = ""; r = prove_go(p, c0, sizeof c0); if (cex) snprintf(cex, cexcap, "%s", c0); if (r == 0) k = kf; /* a refutation ran the hidden bodies */
-        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); if (r == 1 || r == 2 || r == 0) pack_mark('P', &k); }
+        if (npv == cappv) { cappv = 2 * cappv + 64; pv = realloc(pv, cappv * sizeof(PV)); } pv[npv++] = (PV){ k, r & 0xff, strdup(c0) }; pcx_put(k, r, c0); if (r == 1 || r == 2 || r == 0 || r == -1 || r == -2) pack_mark('P', &k); }
     if (p->sumof) { p->sum_state = r == 1 ? 2 : 3; if (r == 1) smt_axiom(p); }
     return r;
 }
