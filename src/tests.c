@@ -29,7 +29,7 @@ static int prod_tests; /* PURE_TEST_PROD=1: tests run production code (inlined, 
 static i64 exec_traced(Test *t, int *nhit) {
     volatile u8 *tr = (u8 *)TRACE; int n = closure(t->sym);
     for (int i = 0; i < n; i++) tr[tc_out[i]] = 0;
-    arena_reset(); db_rlog_reset(); blob_reset(); i64 r = ((fn0)defs[t->sym]->code[prod_tests ? 0 : 1])();
+    arena_reset(); db_rlog_reset(); dbw_reset(); blob_reset(); i64 r = ((fn0)defs[t->sym]->code[prod_tests ? 0 : 1])();
     int h = 0; for (int i = 0; i < n; i++) if (tr[tc_out[i]]) tc_hit[h++] = tc_out[i];
     trace_bytes_scanned += n; qsort(tc_hit, h, sizeof(int), icmp); *nhit = h; return r;
 }
