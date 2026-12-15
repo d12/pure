@@ -40,7 +40,21 @@ PIN = {"OPENSSL_ia32cap": "0:0", "GLIBC_TUNABLES": "glibc.cpu.hwcaps=" + ",".joi
 TOL = 0.03
 # the counts in load, compile and prove go through glibc (malloc, qsort, ld.so), so each glibc keeps its own baseline:
 # the sandbox's Ubuntu 24.04 and CI's runner differ by up to 6% there (generated code agrees to 0.1%)
-HOST = f"{platform.machine()} {' '.join(os.confstr('CS_GNU_LIBC_VERSION').split()) if hasattr(os, 'confstr') else platform.system()}"  # Ir and sizes; exact counts use 0
+GLIBC = f"{platform.machine()} {' '.join(os.confstr('CS_GNU_LIBC_VERSION').split()) if hasattr(os, 'confstr') else platform.system()}"
+
+
+def compiler():
+    """the compiler that built the binaries being measured: its code moves load, compile and prove counts by up to 8%
+    (gcc 13 vs 15 on the same commit), so it is part of the section's name"""
+    try:
+        with open(os.path.join(ROOT, "build/pure-rt-lite"), "rb") as f:
+            m = re.search(rb"GCC: \([^)]*\) ([\d.]+)|clang version ([\d.]+)", f.read())
+    except OSError:
+        return "unbuilt"
+    return ("gcc " + m[1].decode()) if m and m[1] else ("clang " + m[2].decode()) if m else "cc ?"
+
+
+HOST = None  # GLIBC + compiler, set in main() once the binaries exist; Ir and sizes; exact counts use 0
 VG = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--smc-check=all-non-file", "--trace-children=yes",
       "--cachegrind-out-file=/dev/null"]
 
@@ -206,6 +220,8 @@ def main():
     if not shutil.which("valgrind"):
         sys.exit("perf.py needs valgrind (apt-get install valgrind)")
     got = measure(a.only, a.jobs)
+    global HOST
+    HOST = f"{GLIBC} {compiler()}"
     if a.out:
         with open(a.out, "w") as f:
             json.dump({"host": HOST, "metrics": got}, f, indent=1)
@@ -217,7 +233,7 @@ def main():
     bh = HOST if HOST in allb else next(iter(sorted(allb)), HOST)
     base = allb.get(bh, {})
     if bh != HOST:
-        print(f"no baseline for {HOST}: comparing with {bh}'s (load, compile and prove counts differ by a few % between glibcs)")
+        print(f"no baseline for {HOST}: comparing with {bh}'s (load, compile and prove counts differ by a few % between glibcs and compilers)")
     bad = []
     print(f"{'metric':24} {'baseline':>15} {'now':>15} {'change':>8}")
     for k in sorted(got):

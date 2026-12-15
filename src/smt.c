@@ -480,10 +480,11 @@ static int smt_define(Def *d) {
     Buf b = { 0 }; bput(&b, "(define-fun ", 12); fname(&b, d); bput(&b, " (", 2);
     for (int i = 0; i < d->np; i++) { bprintf(&b, "(l%d ", i); smt_sort(&b, d->pty[i]); bput(&b, ")", 1); }
     bput(&b, ") ", 2); smt_sort(&b, d->rty); bprintf(&b, " %.*s)\n", (int)body.n, body.p); free(body.p);
-    int t0 = sv_ntm; fputs(b.p, z3in); fflush(z3in); free(b.p);
     /* the own solver expands callees as it reads the definition: what it built is the true size (the byte count above
      * only bounds what is sent); a definition past the limit stays in the solver but callers see an uninterpreted function */
     static int tmax = -1; if (tmax < 0) { const char *v = getenv("PURE_SMT_MAX_TERMS"); tmax = v ? atoi(v) : 1000000; }
+    sv_deflim = d->kind == D_PROVE ? 0 : tmax + 1; /* the own solver stops building there (the definition is then unusable, and never used) */
+    int t0 = sv_ntm; fputs(b.p, z3in); fflush(z3in); free(b.p); sv_deflim = 0;
     if (getenv("PURE_SMT_DEBUG") && sv_ntm - t0 > 10000) fprintf(stderr, "%s: definition built %d terms%s\n", sym_name[d->sym], sv_ntm - t0, sv_ntm - t0 > tmax ? ", left uninterpreted" : "");
     if (sv_ntm - t0 > tmax && d->kind != D_PROVE) { smt_known(big); return d->smt_state = -1; }
     return d->smt_state = 1;
