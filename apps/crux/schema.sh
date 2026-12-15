@@ -64,6 +64,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_assignment_id", "team_resource_id", "created_at", "updated_at" FROM "team_assignment_resources" ORDER BY "id") TO 'team_assignment_resources.copy'
 \copy (SELECT "id", "team_assignment_id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_assignment_targets" ORDER BY "id") TO 'team_assignment_targets.copy'
 \copy (SELECT "id", "team_id", "title", "description", "due_on", "published_at", "archived_at", "created_by_id", "created_at", "updated_at", "archived_reason", "reminded_at", "series_id", "starts_on", "skipped_at", "series_schedule" FROM "team_assignments" ORDER BY "id") TO 'team_assignments.copy'
+\copy (SELECT "id", "team_id", "athlete_membership_id", "author_id", "body", "created_at", "updated_at" FROM "team_athlete_notes" ORDER BY "id") TO 'team_athlete_notes.copy'
 \copy (SELECT "id", "user_id", "token_version", "last_fetched_at", "created_at", "updated_at" FROM "team_calendar_feeds" ORDER BY "id") TO 'team_calendar_feeds.copy'
 \copy (SELECT "id", "team_id", "team_charge_id", "reference", "amount_cents", "currency", "payment_method", "paid_at", "recorded_by_id", "note", "receipt_sent_at", "created_at", "updated_at", "charge_amount_cents", "owed_after_cents", "receipt_sent_to" FROM "team_charge_payments" ORDER BY "id") TO 'team_charge_payments.copy'
 \copy (SELECT "id", "team_id", "team_fee_id", "athlete_membership_id", "description", "amount_cents", "currency", "due_on", "status", "paid_at", "payment_method", "recorded_by_id", "note", "gateway_reference", "created_at", "updated_at", "base_amount_cents", "adjustment_kind", "adjustment_note", "installment_number", "not_needed", "discount_cents", "price_change_id", "discount_percent", "receipt_sent_at", "paid_cents", "receipt_sent_to" FROM "team_charges" ORDER BY "id") TO 'team_charges.copy'
@@ -172,6 +173,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_assignment_resources=team_assignment_resources.copy \
   --rows load.team_assignment_targets=team_assignment_targets.copy \
   --rows load.team_assignments=team_assignments.copy \
+  --rows load.team_athlete_notes=team_athlete_notes.copy \
   --rows load.team_calendar_feeds=team_calendar_feeds.copy \
   --rows load.team_charge_payments=team_charge_payments.copy \
   --rows load.team_charges=team_charges.copy \
