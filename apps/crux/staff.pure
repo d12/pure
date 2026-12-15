@@ -168,9 +168,18 @@
           (lets p2 (with gym_info_pages p (id (if isnew (gym_info_pages.next-id d) (. gym_info_pages id p))) (content c) (enabled e) (updated_at now)
                      (created_at (if isnew now (. gym_info_pages created_at p))) (content_updated_at (if (or isnew cc) now (. gym_info_pages content_updated_at p))))
             (ok-json (case gym_info_pages.saved (gym_info_pages.save d p2) (ok (z) z) (taken (j) d)) (ip-json p2))))))))
+(def api-official-climbs ((x cx)) http.tx ; POST /api/gyms/:gym_slug/update_official_climbs {enabled}: a Pro gym's managers switch official climbs on or off
+  (lets d (. cx db x) q (. cx q x) uid (. cx uid x) gid (find-gym d (route.seg q 3)) g (gyms.get d gid)
+    (if (== gid 0) (fail d 404 (ae.fill (gym-error x "common.gym_not_found") "gym" (route.seg q 3)))
+      (not (gym-manager d gid uid)) (fail d 403 (ae.fill (gym-error x "common.no_permission_update") "gym" (. gyms name g)))
+      (not (and (bytes.eq (plan-of d gid) "pro") (not (bytes.eq (. gyms gym_type g) "homewall")) (entitled d g "official_climbs"))) (fail d 403 (gym-error x "gyms.official_climbs_set_by_crux"))
+      (lets on (params.bool q "enabled" 0) d2 (if (== (if on 1 0) (if (. gyms official_climbs_enabled g) 1 0)) d
+                                               (case gyms.saved (gyms.save d (with gyms g (official_climbs_enabled on) (updated_at (now-of x)))) (ok (z) z) (taken (j) d)))
+        (ok-json d2 (json.obj (json.f "official_climbs_enabled" (json.bool on))))))))
 (def staff-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym_slug/admins") (api-staff x)
+    (route.post q "/api/gyms/:gym_slug/update_official_climbs") (api-official-climbs x)
     (or (route.get q "/api/gyms/:gym_slug/climb_tags") (route.post q "/api/gyms/:gym_slug/climb_tags") (route.post q "/api/gyms/:gym_slug/climb_tags/:id/update")
         (route.post q "/api/gyms/:gym_slug/climb_tags/:id/destroy") (route.post q "/api/gyms/:gym_slug/climb_tags/:id/enabled")) (ctg-route x)
     (or (route.get q "/api/gyms/:gym_slug/info_page") (route.post q "/api/gyms/:gym_slug/info_page") (route.post q "/api/gyms/:gym_slug/info_page/viewed")) (ip-route x)
