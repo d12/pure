@@ -237,6 +237,37 @@
   (bytes.concat (bytes.cat3 "/gym-art/topo/" (bytes.format-int (. gyms id g)) "/2-")
     (bytes.cat3 (bytes.slice (bytes.hex (sha256 (bytes.concat "2|topo|" (initials (. gyms name g))))) 0 10) "/" (bytes.concat kind ".svg"))))
 (def gym-icon ((g gyms)) bytes (if (custom-icon g) (. gyms icon_url g) (art-path g "avatar"))) ; GymDefaultArt.icon_url_for
+;; GymArtController#show: GET /gym-art/:style/:gym_id/:version/:kind.svg.  Unknown style ("classic" too), kind or gym
+;; -> 404; the URL's version matching version_for(gym, style) -> cached for good, else for an hour.  The drawing is a
+;; placeholder (the style's background and the initials in its accent colour): Crux's contours and holds use Ruby's
+;; MT19937 Random and its own glyph assets, not ported (docs/porting-equivalence.md).
+(def art-version ((g gyms) (style bytes)) bytes ; GymDefaultArt.version_for: "crux" is the same image for every gym
+  (bytes.concat "2-" (bytes.slice (bytes.hex (sha256 (bytes.cat3 "2|" style (bytes.concat "|" (if (bytes.eq style "crux") "" (initials (. gyms name g))))))) 0 10)))
+(def art-pick (gid (salt bytes) n) ; Drawing#pick: sha256("gym-art|ID|SALT")[0,8] as a number, mod n
+  (let h (sha256 (bytes.cat3 "gym-art|" (bytes.format-int gid) (bytes.concat "|" salt)))
+    (% (bor (shl (bget h 0 0) 24) (bor (shl (bget h 1 0) 16) (bor (shl (bget h 2 0) 8) (bget h 3 0)))) n)))
+(def art-svg ((g gyms) (style bytes) (kind bytes)) bytes
+  (let av (bytes.eq kind "avatar") (let w (if av 256 1200) (let h (if av 256 400)
+    (let bg (if (bytes.eq style "holds") (bytes.split-nth "#BCC398,#BAC5F7,#DC8644,#D8AE52" 44 (art-pick (. gyms id g) "colour" 4)) "#143D63")
+      (let ink (if (bytes.eq style "holds") "#141518" (bytes.split-nth "#BAC5F7,#DC8644,#BCC398" 44 (art-pick (. gyms id g) "accent" 3)))
+        (let ws (bytes.format-int w) (let hs (bytes.format-int h)
+          (flat 9 i (if (== i 0) (bytes.cat3 "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " ws (bytes.cat3 " " hs (bytes.cat3 "\" width=\"" ws (bytes.cat3 "\" height=\"" hs "\""))))
+            (== i 1) (bytes.cat3 " preserveAspectRatio=\"xMidYMid slice\" role=\"img\" aria-label=\"" (html.esc (. gyms name g)) "\">")
+            (== i 2) (bytes.cat3 "<rect width=\"" ws (bytes.cat3 "\" height=\"" hs (bytes.cat3 "\" fill=\"" bg "\"/>")))
+            (== i 3) (bytes.cat3 "<text x=\"" (bytes.format-int (/ w 2)) (bytes.cat3 "\" y=\"" (bytes.format-int (/ h 2)) "\" dy=\"0.35em\" text-anchor=\"middle\""))
+            (== i 4) " font-family=\"system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans CJK JP', sans-serif\" font-weight=\"800\""
+            (== i 5) (bytes.cat3 " font-size=\"" (bytes.format-int (/ (* h 2) 5)) (bytes.cat3 "\" fill=\"" ink "\">"))
+            (== i 6) (html.esc (if (bytes.eq style "crux") "Crux" (initials (. gyms name g))))
+            (== i 7) "</text>" "</svg>"))))))))))
+(def gym-art ((d db) (q http.request)) http.tx
+  (let style (route.seg q 2) (let file (route.seg q 5) (let gid (route.id q 3)
+    (let kind (if (bytes.ends-with file ".svg") (bytes.slice file 0 (- (len file) 4)) "")
+      (if (not (and (in-csv "topo,holds,wall,minimal,crux" style) (in-csv "avatar,banner" kind) (gyms.has d gid)))
+        (tx d (http.with-header (http.with-header (http.respond 404 "") "content-type" "image/svg+xml") "cache-control" "no-cache"))
+        (let g (gyms.get d gid)
+          (tx d (http.with-header (http.with-header (http.with-header (http.respond 200 (art-svg g style kind)) "content-type" "image/svg+xml")
+            "cache-control" (if (bytes.eq (route.seg q 4) (art-version g style)) "public, max-age=31536000, immutable" "public, max-age=3600"))
+            "content-security-policy" "default-src 'none'; style-src 'unsafe-inline'")))))))))
 (def ungraded () S.SerializedGymGrade (with S.SerializedGymGrade (S.SerializedGymGrade.default) (color "#828282") (min_v_grade -1) (max_v_grade -1) (name "Ungraded") (position -1)))
 (def grade-order ((d db) gid) (arr int) ; positions of the gym's grades in (position, id) order
   (let n (gym_grades.by-gym_id.count d gid)
@@ -1671,6 +1702,7 @@
   (route.get q "/serviceworker.js")
     (case assets.hit (assets.alias q (. config files c) (assets.rel (assets.pack (. config files c) (manifest) "serviceworker.js")) (assets.no-cache))
       (hit (r) (tx d (http.with-header r "service-worker-allowed" "/"))) (miss () (fail d 404 "Not found")))
+  (route.get q "/gym-art/:style/:gym/:version/:kind") (gym-art d q)
   (route.get q "/manifest.json") (tx d (http.with-header (http.respond 301 "") "location" "/site.webmanifest"))
   (case assets.hit (assets.try q (. config files c))
     (hit (r) (tx d r))
