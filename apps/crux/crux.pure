@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/list.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure framework/multipart.pure framework/params.pure lib/text.pure apps/crux/apierrors.pure apps/crux/schema.pure apps/crux/shapes.pure
+; load: lib/bytes.pure lib/ints.pure lib/list.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure framework/multipart.pure framework/params.pure lib/text.pure lib/utf8.pure lib/normdata.pure lib/norm.pure lib/casedata.pure lib/case.pure lib/ucatdata.pure lib/rx.pure apps/crux/apierrors.pure apps/crux/schema.pure apps/crux/shapes.pure
 ; Crux (d12/crux-app) on Pure: the server the React app talks to, over Crux's own tables (apps/crux/README.md).
 ; The front end is Crux's build, served as files; this file answers the pages and the JSON it asks for, in the
 ; shapes its TypeScript types name (apps/crux/shapes.pure).  apps/crux/ROUTES.md lists every Crux route and which
@@ -129,7 +129,27 @@
       (or (site-admin d uid) (and (entitled d g "official_climbs") (allowed d uid g "official_climbs"))))))
 (def sees-gym ((d db) uid (g gyms)) ; public, or the viewer's (admins, site admins; allowlists are not ported yet)
   (and (not (retired g)) (or (. gyms public g) (is-admin d uid (. gyms id g)))))
-(def gym-icon ((g gyms)) bytes (let u (. gyms icon_url g) (if (or (== (len u) 0) (bytes.eq u "/gym-icons/default.png")) "/gym-icons/default.png" u)))
+; GymDefaultArt ("topo", VERSION 2): a gym without its own avatar shows /gym-art/topo/ID/VERSION/avatar.svg, VERSION
+; "2-" and the first 10 hex digits of sha256("2|topo|INITIALS").  The drawing itself is not ported.
+(def custom-icon ((g gyms)) (let u (. gyms icon_url g) (and (> (len u) 0) (not (bytes.eq u "/gym-icons/default.png")))))
+(def generic-word ((w bytes)) (in-csv "the,climbing,climb,gym,bouldering,boulder,bloc,block,escalade,escalada,arrampicata,klettern,kletterhalle,boulderhalle,center,centre,club,wall,walls,of,de,du,la,le,les,des,and,&,et" (case.lower w)))
+(def word-cp (cp) (or (rx.prop 40 cp) (or (rx.prop 42 cp) (== cp 38)))) ; [\p{L}\p{N}&]
+(def name-words ((name bytes)) (arr bytes) ; the runs of letters, numbers and & in the name
+  (let cps (utf8.decode (norm.nfc name)) (let n (len cps)
+    (let starts (search.compact (arr n i i) (arr n i (and (word-cp (get cps i 0)) (or (== i 0) (not (word-cp (get cps (- i 1) 0)))))))
+      (arr (len starts) k (let s (get starts k 0) (let e0 (while j s n e -1 (< e 0) (if (word-cp (get cps j 0)) -1 j)) (let e (if (< e0 0) n e0)
+        (utf8.encode (arr (- e s) i (get cps (+ s i) 0)))))))))))
+(def initials ((name bytes)) bytes ; GymDefaultArt.initials: the first letters of the first two distinctive words
+  (let ws (name-words name) (if (== (len ws) 0) "?"
+    (let keep (arr (len ws) i (not (generic-word (get ws i "")))) (let ds (search.compact (arr (len ws) i i) keep)
+      (let words (if (> (len ds) 0) (arr (len ds) i (get ws (get ds i 0) "")) ws)
+        (let f (utf8.at (get words 0 "") 0)
+          (if (not (or (or (rx.prop 11 f) (rx.prop 12 f)) (rx.prop 42 f))) (utf8.char f) ; [\p{Lu}\p{Ll}\p{N}]
+            (flat (min 2 (len words)) i (case.upper (utf8.char (utf8.at (get words i "") 0))))))))))))
+(def art-path ((g gyms) (kind bytes)) bytes
+  (bytes.concat (bytes.cat3 "/gym-art/topo/" (bytes.format-int (. gyms id g)) "/2-")
+    (bytes.cat3 (bytes.slice (bytes.hex (sha256 (bytes.concat "2|topo|" (initials (. gyms name g))))) 0 10) "/" (bytes.concat kind ".svg"))))
+(def gym-icon ((g gyms)) bytes (if (custom-icon g) (. gyms icon_url g) (art-path g "avatar"))) ; GymDefaultArt.icon_url_for
 (def ungraded () S.SerializedGymGrade (with S.SerializedGymGrade (S.SerializedGymGrade.default) (color "#828282") (min_v_grade -1) (max_v_grade -1) (name "Ungraded") (position -1)))
 (def grade-order ((d db) gid) (arr int) ; positions of the gym's grades in (position, id) order
   (let n (gym_grades.by-gym_id.count d gid)
@@ -176,7 +196,7 @@
     (can_scan_photos (if (has-plan d (. gyms id g)) (entitled d g "set_anywhere") (json.none))) (climb_appearance (gym-look g)) (description (. gyms description g))
     (disabled_setting_on_photos (. gyms disabled_setting_on_photos g)) (enable_unset_banners (. gyms enable_unset_banners g))
     (followed (gym_follows.has-by-user_id-gym_id d uid (. gyms id g))) (grade_scale_confirmed (. gyms grade_scale_confirmed g))
-    (has_custom_icon (not (bytes.eq (gym-icon g) "/gym-icons/default.png"))) (hold_colors (json.strs (pg.array (. gyms hold_colors g))))
+    (has_custom_icon (custom-icon g)) (default_banner_url (art-path g "banner")) (hold_colors (json.strs (pg.array (. gyms hold_colors g))))
     (homewall_gym (bytes.eq (. gyms gym_type g) "homewall")) (icon_url (gym-icon g)) (large_walls (. gyms large_walls g))
     (led_features_enabled (. gyms led_features_enabled g)) (location (. gyms location g)) (maximum_scanned_walls (. gyms maximum_scanned_walls g))
     (name (. gyms name g)) (no_matching_by_default (. gyms no_matching_by_default g)) (numberOfClimbers 0)
@@ -199,7 +219,7 @@
 (def current-gym ((d db) (g gyms) uid now) S.SerializedCurrentGym ; the gym a page is about (CurrentGymBlueprint)
   (let b (gym-shape d g uid) (let gid (. gyms id g) (let official (and (. gyms official_climbs_enabled g) (> (active-count d gid "official") 0))
   (with S.SerializedCurrentGym (S.SerializedCurrentGym.default)
-    (id gid) (auto_adjust_grades (. S.SerializedGym auto_adjust_grades b)) (banner_url (. S.SerializedGym banner_url b))
+    (id gid) (auto_adjust_grades (. S.SerializedGym auto_adjust_grades b)) (banner_url (. S.SerializedGym banner_url b)) (default_banner_url (. S.SerializedGym default_banner_url b))
     (can_scan_photos (. S.SerializedGym can_scan_photos b)) (climb_appearance (. S.SerializedGym climb_appearance b))
     (description (. S.SerializedGym description b)) (disabled_setting_on_photos (. S.SerializedGym disabled_setting_on_photos b))
     (enable_unset_banners (. S.SerializedGym enable_unset_banners b)) (followed (. S.SerializedGym followed b))
