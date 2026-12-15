@@ -27,3 +27,18 @@
 (test ta-counts (bytes.eq (. ta.out out (ta.run (arr 3 i (if (== i 0) "f" (if (== i 1) "--min" "2"))) 1 (arr 1 i (new sys.file "f" 1 "b\na\nb\n"))))
   "     2  b\n"))
 (test ta-unreadable (== (. ta.out code (ta.run (arr 1 i "f") 1 (arr 1 i (new sys.file "f" 0 "")))) 1))
+
+; Collections without recursion (docs/language.md, section 7): the idioms the table there names, checked here.
+(def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (if (== i 1) "ann" (if (== i 2) "bo" (if (== i 3) "ann" "cy"))))))
+(def ta.vals () (arr int) (arr 5 i (* 10 (+ i 1))))
+(def ta.sum-by ((keys (arr bytes)) (vals (arr int))) (arr int) ; per distinct key, in order of first appearance
+  (lets g (sort.group-bytes keys) (for i 0 (len keys) s (arr (sort.groups g) j 0) (let d (get g i 0) (set s d (+ (get s d 0) (get vals i 0)))))))
+(test ta-sum-by (let s (ta.sum-by (ta.names) (ta.vals)) (and (== (len s) 3) (and (== (get s 0 0) 60) (and (== (get s 1 0) 60) (== (get s 2 0) 30))))))
+(test ta-distinct (bytes.eq (text.join (sort.permute-bytes (ta.names) (sort.firsts (sort.group-bytes (ta.names)))) ",") "cy,ann,bo"))
+(test ta-filter (bytes.eq (text.join (sys.pick (ta.names) (sys.where (arr 5 i (> (get (ta.vals) i 0) 25)))) ",") "bo,ann,cy"))
+(test ta-two-keys (bytes.eq (text.join (sort.permute-bytes (ta.names) (sort.then-bytes (sort.order-ints-desc (ta.vals)) (ta.names))) ",") "ann,ann,bo,cy,cy"))
+(test ta-two-keys-order (== (get (sort.then-bytes (sort.order-ints-desc (ta.vals)) (ta.names)) 0 -1) 3))
+(test ta-search (let s (sort.bytes (ta.names)) (and (== (sort.lower-bytes s "bo") 2) (== (sort.lower-bytes s "zz") 5))))
+(test ta-prefix (== (get (bytes.scan-sum (ta.vals)) 4 0) 150))
+(test ta-append (let parts (for i 0 3 acc (arr 0 j "") (arr (+ (len acc) 1) j (if (< j (len acc)) (get acc j "") (bytes.format-int i))))
+  (bytes.eq (text.join parts "-") "0-1-2")))

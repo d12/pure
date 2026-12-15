@@ -27,8 +27,8 @@ class Ctx:
         except subprocess.TimeoutExpired:
             raise AssertionError(f"timed out after {timeout} s: {argv[1:]}")
         return Result(p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"))
-    def server(s, data_dir=None):
-        srv = Server(s.run, data_dir or s.tmpdir(), s.scratch); s.servers.append(srv); srv.start(); return srv
+    def server(s, data_dir=None, env=None):
+        srv = Server(s.run, data_dir or s.tmpdir(), s.scratch, env); s.servers.append(srv); srv.start(); return srv
     def cleanup(s):
         for srv in s.servers: srv.stop(signal.SIGKILL)
 
@@ -43,11 +43,11 @@ class Resp:
         except ValueError: s.json = "<not json>"
 
 class Server:
-    def __init__(s, run, data_dir, scratch):
-        s.runpath, s.data_dir, s.scratch, s.p = run, data_dir, scratch, None
+    def __init__(s, run, data_dir, scratch, env=None):
+        s.runpath, s.data_dir, s.scratch, s.p, s.env = run, data_dir, scratch, None, env or {}
     def start(s, wait=15):
         s.port = free_port()
-        env = dict(os.environ, PORT=str(s.port), DATA_DIR=s.data_dir)
+        env = dict(os.environ, PORT=str(s.port), DATA_DIR=s.data_dir, **s.env)
         s.log = open(os.path.join(s.scratch, f"server-{s.port}.log"), "wb")
         s.p = subprocess.Popen([s.runpath], cwd=s.scratch, env=env, stdout=s.log, stderr=subprocess.STDOUT, start_new_session=True)
         t0 = time.time()

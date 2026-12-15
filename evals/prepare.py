@@ -7,7 +7,7 @@
 import argparse, json, os, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(HERE)
-APPS = ["ledger", "tasks-api", "shopping-list"]; LANGS = ["pure", "rust", "python"]
+APPS = ["ledger", "tasks-api", "shopping-list", "bookings"]; LANGS = ["pure", "rust", "python"]
 HIDE = ["evals", ".claude/skills/pure-evals"]
 
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout.strip()
