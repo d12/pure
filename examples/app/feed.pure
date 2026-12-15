@@ -216,18 +216,30 @@
 (def act-of ((s bytes)) act (make act post (bytes.slice s 1 (len s)))) ; one kind so far: "p" and the body
 (def run-act ((d db) uid (c act) now) post.saved (case act c (post (b) (add-post d uid b now))))
 (def run-db ((d db) uid (c act) now) db (case post.saved (run-act d uid c now) (ok (d2) d2) (invalid (w) d) (taken (x) d)))
-; what the island reads, and only that: the viewer's 20 newest timeline rows, their posts, whether the viewer follows
-; each author, the authors' user rows without the password hash, and the post sequence (so a new post's id is the
-; one the server will most likely give).  Nothing else of the database leaves the server.
-(def slice-user ((d db) (s db) id) db (if (user.has d id) (db-put s (user.key id) (user.enc (with user (user.get d id) (pw "")))) s))
-(def slice-row ((d db) (s db) viewer (x inbox)) db
-  (let pid (. inbox post x) (let s1 (db-put s (inbox.key-of x) (inbox.enc x))
-    (if (not (post.has d pid)) s1
-      (let au (. post author (post.get d pid))
-        (slice-user d (sync.copy-key d (sync.copy-key d s1 (post.key pid)) (follows.key viewer au)) au))))))
-(def home-slice ((d db) viewer) db
-  (let a (inbox.user.before d viewer 9223372036854775807 20)
-    (for i 0 (len a) s (slice-user d (sync.copy-key d (db-empty) (post.seq-key)) viewer) (slice-row d s viewer (get a i (new inbox 0 0))))))
+;; the island's slice, computed rather than listed: the server runs what the island will run (its timeline, and a
+; post by the viewer on a copy that is never committed) on the real database under db-watch, and db-seen answers the
+; rows those reads observed (a get's key, the key a seek/next/nth answered).  A change to timeline or add-post changes
+; the slice with it.  The read rule then decides, here on the server, what of those rows the viewer's browser may hold.
+(def island-reads ((d db) uid) bytes
+  (let v (new view (i18n.en) (zone.utc))
+    (bytes.concat (html.bytes (timeline d uid v)) (html.bytes (timeline (run-db d uid (make act post "x") 0) uid v)))))
+; the read rule: users without the password hash (names are public), posts (public) and the post sequence (so a new
+; post's id is the one the server will most likely give), the viewer's own timeline rows and follow rows.  Every
+; other key stays on the server: sessions, emails, files, outbox keys, indexes, other people's timelines and follows.
+(def readable ((d db) viewer (k bytes)) int
+  (if (bytes.starts-with k (user.rows)) 1 (bytes.starts-with k (post.rows)) 1 (bytes.eq k (post.seq-key)) 1
+    (bytes.starts-with k (inbox.rows)) (== (. inbox user (inbox.at d k)) viewer)
+    (bytes.starts-with k (follows.rows)) (== (. follows from (follows.at d k)) viewer) 0))
+(def shown-value ((d db) (k bytes) (v bytes)) bytes (if (bytes.starts-with k (user.rows)) (user.enc (with user (user.at d k) (pw ""))) v))
+(def readable-slice ((d db) viewer (s db)) db
+  (for i 0 (min (db-count s) 4000) o (db-empty) (let k (db-nth s i "") (if (readable d viewer k) (db-put o k (shown-value d k (db-get s k ""))) o))))
+; agrees: the island's reads on the slice give what they gave on the database; else the page is served without the
+; island (the same view, rendered here), so a read the slice cannot answer (a count of rows it lacks) is never shown wrong
+(rec island (slice db) (agrees int))
+(def island-of ((d db) viewer) island
+  (let w (db-watch d) (let x (island-reads w viewer) (let s (readable-slice d viewer (db-seen w x))
+    (new island s (bytes.eq (island-reads s viewer) x))))))
+(def home-slice ((d db) viewer) db (. island slice (island-of d viewer)))
 (def sync-get ((d db) uid) res (new res d (http.text 200 (sync.pack (home-slice d uid)))))
 (def sync-post ((d db) uid (r req)) res ; a call from the island; a key seen before is answered as before, nothing run twice
   (let b (. req body r) (let key (sync.key b) (let seen (outbox.seen d key)

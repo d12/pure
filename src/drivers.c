@@ -15,7 +15,7 @@ static int why_eval(WN *e, i64 *out, int *ty) { /* 0 if it cannot be evaluated a
     const char *srp = rp, *srend = rend; rp = b.p; rend = b.p + b.n; SX *x = readx(); Def *d = parse_def(x); rp = srp; rend = srend;
     d->rty = T_INT; d->lty = xcalloc(d->nloc + 1, sizeof(int)); tc_lty = d->lty; tc_sym = d->sym; tc_line = 0; int t = tc(d->body);
     if (t < 0) return 0; d->rty = t; if (!put_def(d, 1)) return 0; compile_def(d, 1); /* traced: what pure test compiled for every callee */
-    arena_reset(); db_rlog_reset(); blob_reset(); *out = ((i64(*)(void))d->code[1])(); *ty = t; why_n++; return 1;
+    arena_reset(); db_rlog_reset(); dbw_reset(); blob_reset(); *out = ((i64(*)(void))d->code[1])(); *ty = t; why_n++; return 1;
 }
 static void why_show(const char *lead, WN *e, i64 v, int ty) {
     char *m = 0; size_t mn = 0; FILE *f = open_memstream(&m, &mn); print_val(f, v, ty); fclose(f);

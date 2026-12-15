@@ -2,7 +2,7 @@
 ; bundle: feed fc.main
 ; The feed's home page in the browser: a Wasm island (docs/frontend-wasm.md, "One codebase") over the post form and
 ; the timeline.  It is the same code as the server's: the island holds the viewer's slice of the database
-; (home-slice: a db, lib/wdb.pure in Wasm) and renders it with the server's own `timeline`, so the server renders
+; (home-slice: a db, lib/wdb.pure in Wasm, computed from what the server's own reads observe) and renders it with the server's own `timeline`, so the server renders
 ; the island's first view and the module resumes it without a change.  Posting runs the server's own write
 ; (run-act -> add-post: the post table's checks, the timeline rows) on the slice at once, so the post shows before
 ; the server answers and while offline; the call waits in the outbox (framework/sync.pure), and POST /sync runs the
@@ -14,8 +14,8 @@
 (def fc.boot ((flags bytes)) fc.model ; flags: {"me","loc","zone" (hex record),"slice" (sync.pack),"device","csrf"}
   (new fc.model (json.get-int flags "me" -1) (new view (json.get-int flags "loc" (i18n.en)) (zone.read (json.get-str flags "zone")))
     (sync.unpack (json.get-str flags "slice")) (outbox.new (json.get-str flags "device")) "" 0 0 (json.get-str flags "csrf")))
-(def fc.flags ((d db) uid (tok bytes) (v view) (device bytes)) bytes ; the server's side of fc.boot
-  (json.bytes (json.obj (jf+ (jf+ (jf+ (jf "me" (json.int uid)) (jf "loc" (json.int (. view loc v)))) (jf+ (jf "zone" (json.str (bytes.hex (. view zone v)))) (jf "slice" (json.str (sync.pack (home-slice d uid))))))
+(def fc.flags ((s db) uid (tok bytes) (v view) (device bytes)) bytes ; the server's side of fc.boot, over the viewer's slice
+  (json.bytes (json.obj (jf+ (jf+ (jf+ (jf "me" (json.int uid)) (jf "loc" (json.int (. view loc v)))) (jf+ (jf "zone" (json.str (bytes.hex (. view zone v)))) (jf "slice" (json.str (sync.pack s)))))
     (jf+ (jf "device" (json.str device)) (jf "csrf" (json.str tok)))))))
 ; what the page shows: the slice from the last answer with the calls still queued run over it, in order
 (def fc.shown ((m fc.model)) db
@@ -74,10 +74,12 @@
         (new fc.out n (ui.out (fc.view n) (list.concat<ui.fx> (outbox.fx "fc" (. fc.model box m) (. fc.step box s)) (. fc.step fx s))))))))))
 ; the server's side: the island inside the signed-in page, its first view rendered here (the module's first step)
 (def fc.island ((d db) uid (tok bytes) (v view) (device bytes)) html
-  (let flags (fc.flags d uid tok v device) (ui.mount "/feed.wasm" flags 0 (fc.view (fc.boot flags)))))
+  (let i (island-of d uid) (let flags (fc.flags (. island slice i) uid tok v device)
+    (if (. island agrees i) (ui.mount "/feed.wasm" flags 0 (fc.view (fc.boot flags)))
+      (fc.view (with fc.model (fc.boot flags) (base d)))))))
 
 ; ---- tests: the island driven by messages, against the feed's own fixtures (world: ada session 1, bob 2 follows ada)
-(def fc.t-boot (uid) fc.model (fc.boot (fc.flags (world) uid "tok" (new view (i18n.en) (zone.utc)) "dev")))
+(def fc.t-boot (uid) fc.model (fc.boot (fc.flags (home-slice (world) uid) uid "tok" (new view (i18n.en) (zone.utc)) "dev")))
 (def fc.t-step ((m fc.model) (msg bytes)) fc.model (. fc.out state (fc.main (new fc.in m msg 9000))))
 (def fc.t-page ((m fc.model)) bytes (html.bytes (fc.view m)))
 (def fc.t-post ((m fc.model) (t bytes)) fc.model (fc.t-step (fc.t-step m (ui.msg "fc.input" "" t)) (ui.msg "fc.add" "" "")))
@@ -87,6 +89,10 @@
     (bytes.eq (html.bytes (timeline (home-slice (world) 1) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))) (html.bytes (timeline (world) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))))))
 (test fc-slice-keeps-secrets (let s (home-slice (world) 2) ; no password hash, no session, no email, no one else's timeline
   (and (bytes.eq (. user pw (user.get s 1)) "") (and (== (token.count s) 0) (and (== (email.count s) 0) (== (inbox.user.count s 3) 0))))))
+(test fc-slice-is-what-was-read ; computed from the reads: they agree on it, and the rule drops what the post's fan-out read
+  (let d (world) (let w (db-watch d) (let raw (db-seen w (island-reads w 1)) (let s (home-slice d 1)
+    (and (and (. island agrees (island-of d 1)) (. island agrees (island-of d 2)))
+      (and (follows.has raw 2 1) (and (not (follows.has s 2 1)) (and (== (db-count s) 6) (post.has s 1))))))))))
 (test fc-post-shows-at-once (let m (fc.t-post (fc.t-boot 2) "fresh <b>news</b>")
   (and (bytes.contains (fc.t-page m) "bob</a>: fresh &lt;b&gt;news&lt;/b&gt;") (and (== (outbox.count (. fc.model box m)) 1) (bytes.contains (fc.t-page m) "3 posts")))))
 (test fc-server-answer-replaces-the-slice ; the answer is the server's slice after the same call: the timeline shown is unchanged
@@ -97,7 +103,7 @@
   (and (== (outbox.count (. fc.model box m)) 0) (and (== (. fc.model problem m) 2) (bytes.contains (fc.t-page m) "not only spaces")))))
 (test fc-offline-waits (let m (fc.t-post (fc.t-step (fc.t-boot 2) (ui.msg "net" "0" "")) "later")
   (and (bytes.contains (fc.t-page m) "Offline: waiting 1") (bytes.contains (fc.t-page m) "bob</a>: later"))))
-(test fc-server-view-is-the-first-step (let flags (fc.flags (world) 2 "tok" (new view (i18n.en) (zone.utc)) "dev")
+(test fc-server-view-is-the-first-step (let flags (fc.flags (home-slice (world) 2) 2 "tok" (new view (i18n.en) (zone.utc)) "dev")
   (bytes.eq (ui.view-of (. fc.out out (fc.main (new fc.in (fc.boot "") (ui.init flags) 0)))) (html.bytes (fc.view (fc.boot flags))))))
 ; the island sends only posts the post table accepts (the server runs the same table checks again on its own copy)
 (prove fc-queues-only-valid-posts ((m fc.model))

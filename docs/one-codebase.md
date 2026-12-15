@@ -47,15 +47,17 @@ None of the server-only code reaches the module: passwords (scrypt), sessions an
 
 **Reads: yes, but they need a rule for what may leave the server.** Nat's point is right: the page must never download everything it may read. Reads therefore have two parts:
 
-- **The read rule** (what a viewer may see). It is enforced on the server, row by row and column by column. In the prototype it is written into the slice function: other users' timelines are excluded, and password hashes are blanked.
+- **The read rule** (what a viewer may see). It is enforced on the server, row by row and column by column: the feed's `readable` and `shown-value` keep user rows without the password hash, posts, the post sequence, and the viewer's own timeline and follow rows. Every other key stays on the server, whatever the reads touched: sessions, emails, files, outbox keys, indexes, other people's timelines and follows.
 - **The slice** (what this view reads now). It is computed on the server per view and per page of results, and only that crosses. The prototype ships 20 timeline rows and their dependencies, not the feed.
 
-Today the slice function is written by hand (`home-slice`), and a test checks that it is enough: the view on the slice equals the view on the database. The next step makes it automatic and exact. The server already logs every key interval a handler reads, because that is how it detects write conflicts (`dbl_*`, `docs/db.md`). Run the island's read functions natively under that log, and ship exactly the rows they read, filtered by declared per-table read rules. Then:
+**The slice is computed, not written.** `island-of` runs what the island will run (its `timeline`, and `add-post` on a copy that is never committed, so a prediction has the rows it reads) on the real database under `(db-watch d)`, and `(db-seen d x)` answers the rows those reads observed (`docs/db.md`). The read rule filters them. Nothing lists rows by hand, so a change to `timeline` or `add-post` changes the slice with it. Point reads and scans (get, has, seek, next, prev) answer on any subset that holds the keys they observed, because no key of the database lies between a probe and its answer. Ranks and counts answer relative to the slice, which is right for a page of a range (the feed pages its timeline by rank) and wrong for a total ("1,204 posts"). So the server runs the island's reads once more on the filtered slice and compares the bytes with the first run (`agrees`). If they differ, the page is served without the island: the same view, rendered on the server, never a wrong number. This costs one more run of the island's reads per page view. Measured on the fixture world: ada's slice is 6 rows; the raw reads also touched bob's follow row and the `by-to` index entry through the post's fan-out, which the rule drops (`fc-slice-is-what-was-read`).
 
-- the hand-written slice disappears;
-- a slice is sufficient by construction, because the view reads only what it read before;
-- a page of results is the view's own range read;
-- when the island asks for more (scrolling, opening a post), it asks the server to run the same read for the new parameters.
+The OCC read log (`dbl_*`) was not reused: it logs intervals, and a rank logs everything below its key, which would ship whole tables. The slice notes answered keys instead.
+
+What remains:
+
+- when the island asks for more (scrolling, opening a post), it asks the server to run the same read for the new parameters;
+- a claim that every shipped row satisfies the rule (the loop over the slice stays `unknown` for now; a test checks it on the fixtures).
 
 At that point an app is tables plus pure functions, and the code never mentions a request or a response.
 
@@ -67,4 +69,4 @@ At that point an app is tables plus pure functions, and the code never mentions 
 - **Predictions can be wrong.** The rebase fixes them, but a UI that must never show a wrong id has to show the call as waiting instead.
 - **Live updates refetch the slice** instead of patching it. That is simple and exact, and it costs one small GET per event.
 
-**Verdict.** It is feasible, and it fits Pure better than most stacks. Functions are pure and total, the database is a value, and the same compiler targets both sides, so "call the db from the front end" becomes "run the same function on a slice, and let the server rerun it". I recommend building the automatic slices from the read log next, then per-table read rules with a claim that every shipped row satisfies them, and then moving Pure Draw's rooms and the other example pages onto calls.
+**Verdict.** It is feasible, and it fits Pure better than most stacks. Functions are pure and total, the database is a value, and the same compiler targets both sides, so "call the db from the front end" becomes "run the same function on a slice, and let the server rerun it". Automatic slices and the server-side read rule are built (above). Next: paging more rows on demand through the same reads, a claim that every shipped row satisfies the rule, and moving Pure Draw's rooms and the other example pages onto calls.

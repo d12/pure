@@ -364,7 +364,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_WATCH, DB_SEEN, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -386,6 +386,47 @@ static i64 dbt_next(i64 d, i64 k, i64 x) { DB_MARK(DB_NEXT); i64 r = db_next(d, 
 static i64 dbt_prev(i64 d, i64 k, i64 x) { DB_MARK(DB_PREV); i64 r = db_prev(d, k, 0); db_read(r, k); return r ? r : x; }
 static i64 dbt_rank(i64 d, i64 k) { DB_MARK(DB_RANK); db_read(0, k); return db_rank(d, k); }
 static i64 dbt_nth(i64 d, i64 i, i64 x) { DB_MARK(DB_NTH); i64 r = db_nth(d, i, 0); db_read(0, r); return r ? r : x; }
+
+/* ---- (db-watch d) and (db-seen d x): the rows a computation read, as a database a client can run the same read on
+ * (framework/sync.pure, docs/one-codebase.md).  db-watch is d itself; from it until the matching db-seen, the read
+ * primitives also note the keys they observed: a get or has its key, a seek, next, prev or nth the key it answered.
+ * db-seen takes x, the value computed meanwhile (so it runs after it), and answers d's rows at those keys.  Over any
+ * subset of d holding those keys, get, has, seek, next and prev answer as they did over d (no key of d lies between
+ * a probe and its answer, so none of the subset does); count, rank and nth answer relative to the subset, which a
+ * caller checks by running the read again on the slice (the feed's sync-agrees).  Watching swaps the read slots for
+ * wrappers and puts the previous ones back at the outermost db-seen, so code that never watches pays nothing.  The
+ * answer is a function of d and of the code run in between, which tests trace like any other code; for proofs it is
+ * an uninterpreted function of d and x. */
+#define DBW_DEPTH 16
+static i64 *dbw_k; static int dbw_n, dbw_cap, dbw_d, dbw_st[DBW_DEPTH]; static u64 dbw_prev[2][DB_NPRIM];
+static const int dbw_ps[] = { DB_GET, DB_HAS, DB_SEEK, DB_NEXT, DB_PREV, DB_NTH };
+static void dbw_add(i64 k) { if (!k) return; if (dbw_n == dbw_cap) { dbw_cap = dbw_cap ? 2 * dbw_cap : 256; dbw_k = realloc(dbw_k, dbw_cap * sizeof *dbw_k); } dbw_k[dbw_n++] = key_copy(k); }
+typedef i64 (*dbw3)(i64, i64, i64); typedef i64 (*dbw2)(i64, i64);
+#define DBW_SET(s) \
+    static i64 dbw##s##_get(i64 d, i64 k, i64 x) { dbw_add(k); return ((dbw3)dbw_prev[s][DB_GET])(d, k, x); } \
+    static i64 dbw##s##_has(i64 d, i64 k) { dbw_add(k); return ((dbw2)dbw_prev[s][DB_HAS])(d, k); } \
+    static i64 dbw##s##_seek(i64 d, i64 k, i64 x) { i64 r = ((dbw3)dbw_prev[s][DB_SEEK])(d, k, 0); dbw_add(r); return r ? r : x; } \
+    static i64 dbw##s##_next(i64 d, i64 k, i64 x) { i64 r = ((dbw3)dbw_prev[s][DB_NEXT])(d, k, 0); dbw_add(r); return r ? r : x; } \
+    static i64 dbw##s##_prev(i64 d, i64 k, i64 x) { i64 r = ((dbw3)dbw_prev[s][DB_PREV])(d, k, 0); dbw_add(r); return r ? r : x; } \
+    static i64 dbw##s##_nth(i64 d, i64 i, i64 x) { i64 r = ((dbw3)dbw_prev[s][DB_NTH])(d, i, 0); dbw_add(r); return r ? r : x; }
+DBW_SET(0) DBW_SET(1)
+static void dbw_swap(int on) {
+    static void *w[2][6] = { { dbw0_get, dbw0_has, dbw0_seek, dbw0_next, dbw0_prev, dbw0_nth }, { dbw1_get, dbw1_has, dbw1_seek, dbw1_next, dbw1_prev, dbw1_nth } };
+    for (int s = 0; s < 2; s++) for (int i = 0; i < 6; i++) { int p = dbw_ps[i];
+        if (on) { dbw_prev[s][p] = slots[s][db_sym[p]]; slots[s][db_sym[p]] = (u64)w[s][i]; } else slots[s][db_sym[p]] = dbw_prev[s][p]; }
+}
+static void dbw_reset(void) { for (int i = 0; i < dbw_n; i++) free((void *)dbw_k[i]); dbw_n = 0; if (dbw_d) { dbw_swap(0); dbw_d = 0; } }
+static i64 dbw_watch(i64 d) { if (dbw_d < DBW_DEPTH) { if (!dbw_d) dbw_swap(1); dbw_st[dbw_d++] = dbw_n; } return d; }
+static i64 dbw_seen_(i64 d, int traced) {
+    if (!dbw_d) return 0;
+    int a = dbw_st[--dbw_d]; i64 s = 0;
+    for (int i = a; i < dbw_n; i++) { i64 k = dbw_k[i]; if (traced) db_read(k, k); if (db_has(d, k)) s = db_put(s, k, db_get(d, k, 0)); }
+    if (!dbw_d) { dbw_swap(0); for (int i = 0; i < dbw_n; i++) free((void *)dbw_k[i]); dbw_n = 0; }
+    return s;
+}
+static i64 dbw_seen(i64 d, i64 x) { (void)x; return dbw_seen_(d, 0); }
+static i64 dbwt_watch(i64 d) { DB_MARK(DB_WATCH); return dbw_watch(d); }
+static i64 dbwt_seen(i64 d, i64 x) { (void)x; DB_MARK(DB_SEEN); return dbw_seen_(d, 1); }
 
 /* (blake3 s): the 32-byte BLAKE3 hash of s, for password hashes and keyed tokens.  A primitive in C because
  * a hash in Pure costs a loop per round; outside the SMT fragment (a proof that reaches it answers unknown). */
@@ -892,6 +933,8 @@ static void db_init(void) {
         [DB_DEFL] = { "deflate", deflate_prim, deflt_prim, 2, { T_BYTES, T_INT }, T_BYTES },
         [DB_CRC32] = { "crc32", crc32_prim, crc32t_prim, 2, { T_INT, T_BYTES }, T_INT },
         [DB_BROT] = { "brotli", brotli_prim, brott_prim, 2, { T_BYTES, T_INT }, T_BYTES },
+        [DB_WATCH] = { "db-watch", dbw_watch, dbwt_watch, 1, { T_DB }, T_DB },
+        [DB_SEEN] = { "db-seen", dbw_seen, dbwt_seen, 2, { T_DB, T_BYTES }, T_DB },
         [DB_SET] = { "set", set_prim, sett_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* (arr T) int T -> (arr T): types.c */
         [DB_BSET] = { "bset", bset_prim, bsett_prim, 3, { T_BYTES, T_INT, T_INT }, T_BYTES },
         [DB_SETI] = { "set in place", seti_prim, setit_prim, 3, { T_INT, T_INT, T_INT }, T_INT },
@@ -928,12 +971,12 @@ static i64 dbn_empty(void) { i64 *b = db_alloc(8); b[0] = 0; return (i64)b; }
 static i64 dbn_count_in(i64 d, i64 lo, i64 hi) { i64 r = (i64)((u64)db_rank(d, hi) - (u64)db_rank(d, lo)); if (kcmp(lo, hi) <= 0) db_wl(lo, hi); else db_wl(hi, lo); return r; }
 static i64 dbn_nth_from(i64 d, i64 p, i64 i) {
     i64 r = db_nth(d, (i64)((u64)db_rank(d, p) + (u64)i), 0);
-    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */
+    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */ if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static i64 dbn_nth_before(i64 d, i64 q, i64 i) {
     i64 r = db_nth(d, (i64)((u64)db_rank(d, q) - 1 - (u64)i), 0);
-    if (i >= 0) db_wl(r, q); else db_wl(q, r);
+    if (i >= 0) db_wl(r, q); else db_wl(q, r); if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static void *dbn_fn[3] = { dbn_count_in, dbn_nth_from, dbn_nth_before };
@@ -1070,7 +1113,8 @@ static int db_smt_call(Buf *b, Node *e) {
         if (opt) { bprintf(b, ")) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); }
         return 1; }
     case DB_ORDI: case DB_ORDB: case DB_GRPI: case DB_GRPB: case DB_INFL: case DB_DEFL: case DB_CRC32: case DB_BROT: return smt_ufcall(b, defs[e->a], e);
-    case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: K(0); return 1;
+    case DB_ACOPY: case DB_BCOPY: case DB_DCOPY: case DB_WATCH: K(0); return 1;
+    case DB_SEEN: return smt_ufcall(b, defs[e->a], e); /* the rows read: an uninterpreted function of d and the value */
     case DB_FBITS: case DB_BITSF: K(0); return 1;
     default: if (p >= DB_FADD && p <= DB_FPOW) return smt_ufcall(b, defs[e->a], e); /* deterministic functions of the bits */
         return 0; /* blob-of, blob-read, blob-find, presign: outside the fragment (never the set encoding below) */

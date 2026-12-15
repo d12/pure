@@ -108,3 +108,13 @@
 (test scenario-create-delete-list
   (let t (chain t (handle (seed) (new req 2 0 "cy")) (handle (after t) (new req 3 1 "")) (handle (after t) (new req 3 2 "")) (handle (after t) (new req 4 0 "")))
     (and (== (status t) 200) (== (unbe64 (body t)) 1))))
+; (db-watch d) is d, and the reads made through it until (db-seen d x) are noted: db-seen answers d's rows at the keys
+; they observed (a get's key, the key a seek/next/prev/nth answered), after x is computed.  A client handed that slice
+; runs the same read and gets the same answer (framework/sync.pure, docs/one-codebase.md).
+(def newest-two ((d db)) bytes (let a (db-prev d "user0" "") (cat a (db-prev d a ""))))
+(test seen-is-what-was-read (let w (db-watch (seed)) (let s (db-seen w (newest-two w))
+  (and (== (db-count s) 2) (and (eq (newest-two s) (newest-two (seed))) (not (db-has s "seq")))))))
+(test seen-nests (let w (db-watch (seed)) (let a (db-watch w) (let s1 (db-seen a (db-get a (user-key 1) ""))
+  (let s2 (db-seen w (cat (db-get w (user-key 2) "") (db-get s1 "" "")))
+    (and (== (db-count s1) 1) (== (db-count s2) 2)))))))
+(test seen-without-watch-is-empty (== (db-count (db-seen (seed) (db-get (seed) (user-key 1) ""))) 0))
