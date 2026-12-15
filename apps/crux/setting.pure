@@ -1,7 +1,7 @@
 ; Crux on Pure: setting climbs (ClimbsController#create, #edit, #unset, #mark_active, #publish, #save_as_draft,
-; #destroy) and image uploads in development.  Not ported: adjustable-wall angle grades, hold scans and hold ids,
-; render specs (the climb renderer: a drawn climb shows its photo), spray-wall limits, free-tier allowances, team and
-; imported climbs, webhooks and gym media.  In production image uploads go to Cloudflare Images, which is not
+; #destroy) and image uploads in development.  Not ported: the poster's grades at other angles, hold scans and
+; hold ids, wall photos, render specs (the climb renderer: a drawn climb shows its photo), free-tier allowances,
+; imports (setter, dates, new wall angles), webhooks and gym media.  In production image uploads go to Cloudflare Images, which is not
 ; wired yet (generate_image_upload_url answers 501); in development (dev-sign-in = 1) they are kept as blobs and
 ; served at /dev/images/ID/VARIANT.
 
@@ -56,15 +56,6 @@
   (and (not (bytes.eq (. gyms gym_type g) "homewall")) (and (. gyms disabled_setting_on_photos g) (and (entitled d g "set_anywhere")
     (not (or (site-admin d uid) (and (> uid 0) (> (len (staff-role d uid g)) 0))))))))
 (def spray-wall ((d db) gid wid) (and (gym_walls.has d wid) (let w (gym_walls.get d wid) (and (== (. gym_walls gym_id w) gid) (pg.yes (. gym_walls scanned_photo_wall w))))))
-(def team-of ((d db) gid (slug bytes)) (if (and (> (len slug) 0) (teams.has-by-gym_id-slug d gid slug)) (. teams id (teams.by-gym_id-slug d gid slug)) 0))
-(def team-coach ((d db) uid (t teams) now) ; Teams::Access.coach?: a coach membership with access, or a team manager at the gym
-  (let tid (. teams id t) (or (and (team_memberships.has-by-team_id-user_id d tid uid) (let m (team_memberships.by-team_id-user_id d tid uid) (and (tm-ok d m) (in-csv "head_coach,coach" (. team_memberships role m)))))
-    (manages-teams d uid (gyms.get d (. teams gym_id t)) now))))
-(def team-view ((d db) uid tid now) ; can_see_team_climbs?
-  (and (teams.has d tid) (let t (teams.get d tid) (and (teams-on d uid (gyms.get d (. teams gym_id t)))
-    (or (team-coach d uid t now) (and (== (. teams archived_at t) (pg.none)) (and (team_memberships.has-by-team_id-user_id d tid uid) (tm-ok d (team_memberships.by-team_id-user_id d tid uid)))))))))
-(def team-post ((d db) uid tid now) ; can_post_team_climbs?
-  (and (teams.has d tid) (let t (teams.get d tid) (and (== (. teams archived_at t) (pg.none)) (and (teams-on d uid (gyms.get d (. teams gym_id t))) (team-coach d uid t now))))))
 (def post-import ((d db) uid (g gyms) (q http.request)) ; an import: import_id, from a site admin or the gym's staff
   (and (> (len (body-str q "import_id")) 0) (or (site-admin d uid) (gym_admins.has-by-gym_id-user_id d (. gyms id g) uid))))
 (def api-post-climb ((x cx)) http.tx ; POST /api/post_climb
