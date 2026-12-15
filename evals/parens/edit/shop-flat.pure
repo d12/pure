@@ -1,0 +1,96 @@
+; load: lib/bytes.pure lib/text.pure lib/json.pure lib/sys.pure
+; shop: the order rules of a small web store (TASKS.md). Every function is pure; tests are at the bottom.
+; Money is in cents. Status: 0 cart, 1 paid, 2 shipped, 3 cancelled.
+
+(rec item (sku bytes) (qty int) (price int))
+(rec order (id int) (user int) (status int) (items (arr item)) (coupon bytes) (country bytes) (created int))
+
+; ---- status names
+(def st-name (s) bytes (if (== s 0) "cart" (== s 1) "paid" (== s 2) "shipped" (== s 3) "cancelled" "unknown"))
+(def st-of ((s bytes)) (if (bytes.eq s "cart") 0 (bytes.eq s "paid") 1 (bytes.eq s "shipped") 2 (bytes.eq s "cancelled") 3 -1))
+
+; ---- status changes: the new status, or -1 when the action is not allowed from status s
+(def transition (s (action bytes))
+  (if (bytes.eq action "pay") (if (== s 0) 1 -1)
+  (bytes.eq action "ship") (if (== s 1) 2 -1)
+  (bytes.eq action "cancel") (if (or (== s 0) (== s 1)) 3 -1)
+    -1))
+
+; ---- routing: 0 unknown, 1 /orders, 2 /orders/ID, 3 /orders/ID/pay, 4 /orders/ID/cancel, 5 /users/ID/orders
+(def seg ((p bytes) k) bytes (get (sys.split p 47) k ""))
+(def id-ok ((s bytes)) (and (> (len s) 0) (<= (len s) 18) (text.all-digits s) (!= (bget s 0 0) 48)))
+(def route-of ((p bytes))
+  (lets parts (sys.split p 47) n (len parts) s0 (seg p 0) s1 (seg p 1) s2 (seg p 2) s3 (seg p 3)
+    (if (> (len s0) 0) 0
+    (== n 2) (if (bytes.eq s1 "orders") 1 0)
+    (== n 3) (if (and (bytes.eq s1 "orders") (id-ok s2)) 2 0)
+    (== n 4) (if (and (bytes.eq s1 "orders") (id-ok s2)) (if (bytes.eq s3 "pay") 3 (bytes.eq s3 "cancel") 4 0)
+                   (and (bytes.eq s1 "users") (id-ok s2) (bytes.eq s3 "orders")) 5 0)
+      0)))
+(def method-ok (rt (m bytes))
+  (lets g (bytes.eq m "GET") po (bytes.eq m "POST") de (bytes.eq m "DELETE")
+    (if (== rt 1) (or g po) (== rt 2) (or g de) (== rt 3) po (== rt 4) po (== rt 5) g 0)))
+
+; ---- money
+(def subtotal ((o order))
+  (let its (. order items o) (for i 0 (len its) s 0 (let it (get its i (zero item)) (+ s (* (. item qty it) (. item price it)))))))
+(def units ((o order)) (let its (. order items o) (for i 0 (len its) s 0 (+ s (. item qty (get its i (zero item)))))))
+; the discount in cents: SAVE10 10%, SAVE20 20% on a subtotal of at least 50.00, HALF 50% on one unit only, else 0
+(def discount ((o order))
+  (lets c (. order coupon o) sub (subtotal o)
+    (if (bytes.eq c "SAVE10") (/ sub 10)
+    (and (bytes.eq c "SAVE20") (>= sub 5000)) (/ sub 5)
+    (and (bytes.eq c "HALF") (== (units o) 1)) (/ sub 2)
+      0)))
+; shipping in cents: CA 5.00, US 8.00, elsewhere 15.00; free from 100.00 after the discount, except elsewhere
+(def shipping ((o order))
+  (lets c (. order country o) net (- (subtotal o) (discount o)) home (or (bytes.eq c "CA") (bytes.eq c "US"))
+    (if (and home (>= net 10000)) 0
+    (bytes.eq c "CA") 500
+    (bytes.eq c "US") 800
+      1500)))
+; tax in cents on the net amount: CA 13%, US 0, elsewhere 0
+(def tax ((o order)) (if (bytes.eq (. order country o) "CA") (/ (* 13 (- (subtotal o) (discount o))) 100) 0))
+(def total ((o order)) (+ (+ (- (subtotal o) (discount o)) (shipping o)) (tax o)))
+
+; ---- validation: "" when valid, else the name of the first bad field
+(def sku-ok ((s bytes)) (and (>= (len s) 1) (<= (len s) 12) (== 0 (for i 0 (len s) b 0 (or b (let c (bget s i 0) (not (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57))))))))))
+(def check-item ((it item)) bytes
+  (if (not (sku-ok (. item sku it))) "sku"
+  (or (< (. item qty it) 1) (> (. item qty it) 99)) "qty"
+  (< (. item price it) 0) "price"
+    ""))
+(def check-order ((o order)) bytes
+  (let its (. order items o)
+    (if (== (len its) 0) "items"
+    (not (or (bytes.eq (. order country o) "CA") (bytes.eq (. order country o) "US") (== (len (. order country o)) 2))) "country"
+      (for i 0 (len its) e "" (if (> (len e) 0) e (check-item (get its i (zero item))))))))
+
+; ---- JSON
+(def money ((c int)) bytes (bytes.cat3 (bytes.format-int (/ c 100)) "." (text.pad-left (bytes.format-int (% c 100)) 2 48)))
+(def item-json ((it item)) bytes
+  (bytes.join (arr 7 i
+    (if (== i 0) "{\"sku\":" (== i 1) (json.quote (. item sku it)) (== i 2) ",\"qty\":" (== i 3) (bytes.format-int (. item qty it))
+    (== i 4) ",\"price\":" (== i 5) (json.quote (money (. item price it))) "}"))))
+(def order-json ((o order)) bytes
+  (let its (. order items o)
+    (bytes.join (arr 9 i
+      (if (== i 0) "{\"id\":" (== i 1) (bytes.format-int (. order id o)) (== i 2) ",\"status\":" (== i 3) (json.quote (st-name (. order status o)))
+      (== i 4) ",\"items\":[" (== i 5) (text.join (arr (len its) k (item-json (get its k (zero item)))) ",")
+      (== i 6) "],\"total\":" (== i 7) (json.quote (money (total o))) "}")))))
+
+; ---- tests
+(def it1 ((sku bytes) qty price) item (new item sku qty price))
+(def ord ((coupon bytes) (country bytes) (its (arr item))) order (new order 7 1 0 its coupon country 1000))
+(def two () (arr item) (arr 2 i (if (== i 0) (it1 "A1" 2 1500) (it1 "B2" 1 2000))))
+(test shop-st (and (bytes.eq (st-name 2) "shipped") (== (st-of "cancelled") 3)))
+(test shop-trans (and (== (transition 0 "pay") 1) (== (transition 2 "cancel") -1) (== (transition 1 "ship") 2)))
+(test shop-route (and (== (route-of "/orders") 1) (== (route-of "/orders/12/pay") 3) (== (route-of "/users/3/orders") 5) (== (route-of "/orders/012") 0)))
+(test shop-method (and (method-ok 2 "DELETE") (not (method-ok 5 "POST"))))
+(test shop-sub (== (subtotal (ord "" "CA" (two))) 5000))
+(test shop-disc (and (== (discount (ord "SAVE20" "CA" (two))) 1000) (== (discount (ord "SAVE10" "CA" (two))) 500)))
+(test shop-ship (and (== (shipping (ord "" "US" (two))) 800) (== (shipping (ord "" "FR" (two))) 1500)))
+(test shop-total (== (total (ord "SAVE10" "CA" (two))) (+ (+ 4500 500) 585)))
+(test shop-check (and (bytes.eq (check-order (ord "" "CA" (arr 1 i (it1 "a" 1 1)))) "sku") (bytes.eq (check-order (ord "" "CA" (two))) "")))
+(test shop-json (bytes.eq (item-json (it1 "A1" 2 1505)) "{\"sku\":\"A1\",\"qty\":2,\"price\":\"15.05\"}"))
+(test shop-order-json (bytes.starts-with (order-json (ord "" "CA" (two))) "{\"id\":7,\"status\":\"cart\",\"items\":[{\"sku\":\"A1\""))

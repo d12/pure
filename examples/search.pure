@@ -8,8 +8,8 @@
 (table member "u" (id int) (name bytes) (key id) (search by-name name))
 (table message "m" (id int) (team int) (body bytes) (key id) (search by-body team body))
 
-(def gym-names () (arr bytes) (arr 9 i (get (arr 9 j (if (== j 0) "The Arc" (if (== j 1) "The Attic" (if (== j 2) "SmíchOFF"
-  (if (== j 3) "The A" (if (== j 4) "Rise the Abyss" (if (== j 5) "Joe's Gym" (if (== j 6) "Bloc Shop Montréal" (if (== j 7) "Straßenblock" "Café-Bloc"))))))))) i "")))
+(def gym-names () (arr bytes) (arr 9 i (get (arr 9 j (if (== j 0) "The Arc" (== j 1) "The Attic" (== j 2) "SmíchOFF"
+  (== j 3) "The A" (== j 4) "Rise the Abyss" (== j 5) "Joe's Gym" (== j 6) "Bloc Shop Montréal" (== j 7) "Straßenblock" "Café-Bloc")) i "")))
 (def put-gym ((d db) i) db (case gym.saved (gym.save d (new gym (+ i 1) (get (gym-names) i "") "" (== (% i 4) 1))) (ok (d2) d2) (taken (x) d)))
 (def gyms () db (for i 0 9 acc (db-empty) (put-gym acc i)))
 (def ids ((h (arr search.hit))) (arr int) (arr (len h) i (. search.hit id (get h i (new search.hit 0 0)))))
@@ -17,9 +17,9 @@
 
 ; Crux's ranking: the gym typed exactly first, then names starting with it as words, then names starting with it,
 ; then names with a word starting with it, then names containing it ("The A" is never pushed out by "The Arc").
-(test search-gyms-ranked (ids-are (gym.by-name.hits (gyms) "the a") (arr 4 i (get (arr 4 j (if (== j 0) 4 (if (== j 1) 1 (if (== j 2) 2 5)))) i 0))))
+(test search-gyms-ranked (ids-are (gym.by-name.hits (gyms) "the a") (arr 4 i (get (arr 4 j (if (== j 0) 4 (== j 1) 1 (== j 2) 2 5)) i 0))))
 (test search-gyms-accents (and (== (gym.by-name.count (gyms) "smichoff") 1) (and (== (gym.by-name.count (gyms) "SMÍCH") 1) (== (gym.by-name.count (gyms) "montreal") 1))))
-(test search-gyms-punctuation (and (and (== (gym.by-name.count (gyms) "Joe’s") 1) (== (gym.by-name.count (gyms) "joes") 1)) (== (gym.by-name.count (gyms) "  joe's ") 1)))
+(test search-gyms-punctuation (and (== (gym.by-name.count (gyms) "Joe’s") 1) (== (gym.by-name.count (gyms) "joes") 1) (== (gym.by-name.count (gyms) "  joe's ") 1)))
 (test search-gyms-strasse (and (== (gym.by-name.count (gyms) "strassen") 1) (== (gym.by-name.count (gyms) "cafebloc") 1)))
 (test search-gyms-anywhere (== (gym.by-name.count (gyms) "byss") 1))                       ; 3+ bytes: anywhere in the name
 (test search-gyms-short-word-starts (ids-are (gym.by-name.hits (gyms) "ab") (arr 1 i 5))) ; 1-2 bytes: word starts only
@@ -27,11 +27,11 @@
 (test search-gyms-find (let r (gym.by-name.find (gyms) "the" 2) (and (== (len r) 2) (bytes-same (. gym name (get r 0 (new gym 0 "" "" 0))) "The Arc"))))
 
 ; Crux puts paying gyms after an exact match and before the rest: an app reorders hits by its own fields.
-(def gym-order ((d db) (h search.hit)) (let g (gym.get d (. search.hit id h)) (if (== (. search.hit rank h) 0) 0 (if (. gym paying g) 1 2))))
+(def gym-order ((d db) (h search.hit)) (let g (gym.get d (. search.hit id h)) (if (== (. search.hit rank h) 0) 0 (. gym paying g) 1 2)))
 (def gyms-for ((d db) (q bytes)) (arr int)
   (let h (gym.by-name.hits d q) (let order (for t 0 3 o (arr 0 i 0) (ints.concat o (search.compact (arr (len h) i i) (arr (len h) i (== (gym-order d (get h i (new search.hit 0 0))) t)))))
     (arr (len order) k (. search.hit id (get h (get order k 0) (new search.hit 0 0)))))))
-(test search-gyms-paying-first (ints.eq (gyms-for (gyms) "the a") (arr 4 i (get (arr 4 j (if (== j 0) 4 (if (== j 1) 2 (if (== j 2) 1 5)))) i 0))))
+(test search-gyms-paying-first (ints.eq (gyms-for (gyms) "the a") (arr 4 i (get (arr 4 j (if (== j 0) 4 (== j 1) 2 (== j 2) 1 5)) i 0))))
 
 ; Climbs are searched within one gym, by climb name or setter name.
 (def put-climb ((d db) id g (name bytes) (setter bytes)) db (case climb.saved (climb.save d (new climb id g name setter)) (ok (d2) d2) (taken (x) d)))
@@ -44,12 +44,12 @@
 (test search-climbs-valid (climb.valid (climbs)))
 
 ; @-mentions: the names starting with what was typed (tiers 0-2), in id order as Crux lists them.
-(def members () db (for i 0 4 acc (db-empty) (case member.saved (member.save acc (new member (+ i 1) (get (arr 4 j (if (== j 0) "Émile Durand" (if (== j 1) "Emily Chen" (if (== j 2) "Jo Emerson" "Emma Stone")))) i ""))) (ok (d2) d2) (taken (x) acc))))
+(def members () db (for i 0 4 acc (db-empty) (case member.saved (member.save acc (new member (+ i 1) (get (arr 4 j (if (== j 0) "Émile Durand" (== j 1) "Emily Chen" (== j 2) "Jo Emerson" "Emma Stone")) i ""))) (ok (d2) d2) (taken (x) acc))))
 (def mention ((d db) (q bytes)) (arr int) (let h (member.by-name.hits d q) (ints.merge-sort (search.compact (ids h) (arr (len h) i (<= (. search.hit rank (get h i (new search.hit 0 0))) 2))))))
-(test search-mention (and (ints.eq (mention (members) "emi") (arr 2 i (+ i 1))) (ints.eq (mention (members) "em") (arr 3 i (get (arr 3 j (if (== j 0) 1 (if (== j 1) 2 4))) i 0)))))
+(test search-mention (and (ints.eq (mention (members) "emi") (arr 2 i (+ i 1))) (ints.eq (mention (members) "em") (arr 3 i (get (arr 3 j (if (== j 0) 1 (== j 1) 2 4)) i 0)))))
 
 ; Team messages: every word, in any order.
-(def messages () db (for i 0 3 acc (db-empty) (case message.saved (message.save acc (new message (+ i 1) 7 (get (arr 3 j (if (== j 0) "Practice moved to Thursday at the Arc" (if (== j 1) "Bring your harness on thursday" "Comp results are up"))) i ""))) (ok (d2) d2) (taken (x) acc))))
+(def messages () db (for i 0 3 acc (db-empty) (case message.saved (message.save acc (new message (+ i 1) 7 (get (arr 3 j (if (== j 0) "Practice moved to Thursday at the Arc" (== j 1) "Bring your harness on thursday" "Comp results are up")) i ""))) (ok (d2) d2) (taken (x) acc))))
 (test search-messages-words (and (ids-are (message.by-body.words (messages) 7 "thursday arc") (arr 1 i 1)) (and (== (len (message.by-body.words (messages) 7 "thursday")) 2) (== (len (message.by-body.words (messages) 8 "thursday")) 0))))
 
 ; Gym requests: pg_trgm similarity >= 0.35 against existing names, typos included.

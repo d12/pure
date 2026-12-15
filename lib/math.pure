@@ -25,8 +25,8 @@
 (def math.sub-ok (a b) (let s (- a b) (>= (band (bxor a b) (bxor a s)) 0)))
 (def math.mul-ok (a b)
   (or (== a 0) (and (== (/ (* a b) a) b) (not (or (and (== a -1) (== b (math.min-int))) (and (== b -1) (== a (math.min-int))))))))
-(def math.add-sat (a b) (if (math.add-ok a b) (+ a b) (if (< a 0) (math.min-int) (math.max-int)))) ; saturating
-(def math.mul-sat (a b) (if (math.mul-ok a b) (* a b) (if (== (< a 0) (< b 0)) (math.max-int) (math.min-int))))
+(def math.add-sat (a b) (if (math.add-ok a b) (+ a b) (< a 0) (math.min-int) (math.max-int))) ; saturating
+(def math.mul-sat (a b) (if (math.mul-ok a b) (* a b) (== (< a 0) (< b 0)) (math.max-int) (math.min-int)))
 
 ; Bits.  shr is arithmetic; ushr is the logical shift.  Counts treat x as 64 unsigned bits.
 (def math.ushr (x k) (let s (band k 63) (if (== s 0) x (band (shr x s) (- (shl 1 (- 64 s)) 1)))))
@@ -54,7 +54,7 @@
       (let more (!= (math.ushr e (+ k 1)) 0)
         (new math.pw r (* (. math.pw b s) (. math.pw b s)) (and ok (or (not more) (math.mul-ok (. math.pw b s) (. math.pw b s)))))))))
 (def math.pw-run (b e) math.pw (for k 0 63 s (new math.pw 1 b 1) (math.pw-step s e k)))
-(def math.pow (b e) (if (< e 0) (if (== b 1) 1 (if (== b -1) (if (band e 1) -1 1) 0)) (. math.pw r (math.pw-run b e))))
+(def math.pow (b e) (if (< e 0) (if (== b 1) 1 (== b -1) (if (band e 1) -1 1) 0) (. math.pw r (math.pw-run b e))))
 (def math.pow-ok (b e) (or (< e 0) (. math.pw ok (math.pw-run b e))))
 
 ; Roots.  isqrt: the largest r with r*r <= n (0 for n <= 0), bit by bit with a division so nothing overflows.
@@ -75,15 +75,15 @@
 (def math.powmod (b e m) (if (<= m 1) 0 (let x (math.euclid-mod b m) ; e < 0 counts as 0
   (for k 0 63 r 1 (let d (math.mulmod r r m) (if (and (> e 0) (band (shr e (- 62 k)) 1)) (math.mulmod d x m) d))))))
 ; Miller-Rabin with the first 12 primes as bases: deterministic for every n < 3.3 * 10^24, so for every int.
-(def math.mr-base (i) (if (< i 6) (if (< i 3) (if (== i 0) 2 (if (== i 1) 3 5)) (if (== i 3) 7 (if (== i 4) 11 13)))
-  (if (< i 9) (if (== i 6) 17 (if (== i 7) 19 23)) (if (== i 9) 29 (if (== i 10) 31 37)))))
+(def math.mr-base (i) (if (< i 6) (if (< i 3) (if (== i 0) 2 (== i 1) 3 5) (== i 3) 7 (== i 4) 11 13)
+  (< i 9) (if (== i 6) 17 (== i 7) 19 23) (== i 9) 29 (== i 10) 31 37))
 (def math.mr-pass (n a d s) ; does base a fail to witness that n is composite?
-  (let x (math.powmod a d n) (or (or (== x 1) (== x (- n 1)))
+  (let x (math.powmod a d n) (or (== x 1) (== x (- n 1))
     (< (while j 1 s y x (>= y 0) (let z (math.mulmod y y n) (if (== z (- n 1)) -1 z))) 0))))
 (def math.is-prime (n)
-  (if (< n 2) 0 (if (< (while i 0 12 hit 0 (== hit 0) (let p (math.mr-base i) (if (== n p) 1 (if (== (% n p) 0) -1 0)))) 0) 0
-    (if (< n 1369) 1 (let s (math.ctz (- n 1)) (let d (shr (- n 1) s)
-      (== 0 (while i 0 12 bad 0 (== bad 0) (not (math.mr-pass n (math.mr-base i) d s))))))))))
+  (if (< n 2) 0 (< (while i 0 12 hit 0 (== hit 0) (let p (math.mr-base i) (if (== n p) 1 (== (% n p) 0) -1 0))) 0) 0
+    (< n 1369) 1 (let s (math.ctz (- n 1)) (let d (shr (- n 1) s)
+      (== 0 (while i 0 12 bad 0 (== bad 0) (not (math.mr-pass n (math.mr-base i) d s))))))))
 (def math.next-prime (n) (while k 0 1600 p (max 2 n) (not (math.is-prime p)) (+ p 1))) ; prime gaps below 2^63 are < 1600
 
 (def math.digits (n base) math.gp ; how many base-b digits |n| has (1 for 0); base < 2 counts as 10
@@ -94,34 +94,34 @@
 (def math.binomial (n k) ; C(n, k); every intermediate is a smaller binomial, so it is exact whenever the answer fits
   (if (or (< k 0) (> k n)) 0 (let j (min k (- n k)) (for i 0 j r 1 (let g (math.gcd r (+ i 1)) (* (/ r g) (/ (- n i) (/ (+ i 1) g))))))))
 
-(test math-basics (and (and (== (math.abs -5) 5) (== (math.abs (math.min-int)) (math.min-int)))
-  (and (and (== (math.sign -9) -1) (== (math.sign 0) 0)) (and (== (math.clamp 15 0 10) 10) (== (math.clamp -3 0 10) 0)))))
-(test math-avg (and (and (== (math.avg (math.max-int) (math.max-int)) (math.max-int)) (== (math.avg -3 0) -2)) (== (math.avg 7 8) 7)))
-(test math-floor-div (and (and (and (== (math.floor-div 7 2) 3) (== (math.floor-div -7 2) -4)) (and (== (math.floor-div 7 -2) -4) (== (math.floor-div -7 -2) 3)))
-  (and (and (== (math.floor-mod -7 2) 1) (== (math.floor-mod 7 -2) -1)) (and (== (math.euclid-mod -7 -2) 1) (== (math.floor-div 5 0) 0)))))
-(test math-div-ceil (and (and (== (math.div-ceil 7 2) 4) (== (math.div-ceil -7 2) -3)) (and (== (math.div-ceil 6 3) 2) (== (math.div-ceil 7 -2) -3))))
-(test math-overflow (and (and (and (math.add-ok 1 2) (not (math.add-ok (math.max-int) 1))) (and (not (math.sub-ok (math.min-int) 1)) (math.sub-ok -1 (math.max-int))))
-  (and (and (math.mul-ok 3037000499 3037000499) (not (math.mul-ok 3037000500 3037000500))) (and (not (math.mul-ok -1 (math.min-int))) (math.mul-ok -1 (math.max-int))))))
+(test math-basics (and (== (math.abs -5) 5) (== (math.abs (math.min-int)) (math.min-int))
+  (and (== (math.sign -9) -1) (== (math.sign 0) 0) (and (== (math.clamp 15 0 10) 10) (== (math.clamp -3 0 10) 0)))))
+(test math-avg (and (== (math.avg (math.max-int) (math.max-int)) (math.max-int)) (== (math.avg -3 0) -2) (== (math.avg 7 8) 7)))
+(test math-floor-div (and (== (math.floor-div 7 2) 3) (== (math.floor-div -7 2) -4) (and (== (math.floor-div 7 -2) -4) (== (math.floor-div -7 -2) 3))
+  (and (== (math.floor-mod -7 2) 1) (== (math.floor-mod 7 -2) -1) (and (== (math.euclid-mod -7 -2) 1) (== (math.floor-div 5 0) 0)))))
+(test math-div-ceil (and (== (math.div-ceil 7 2) 4) (== (math.div-ceil -7 2) -3) (and (== (math.div-ceil 6 3) 2) (== (math.div-ceil 7 -2) -3))))
+(test math-overflow (and (math.add-ok 1 2) (not (math.add-ok (math.max-int) 1)) (and (not (math.sub-ok (math.min-int) 1)) (math.sub-ok -1 (math.max-int)))
+  (and (math.mul-ok 3037000499 3037000499) (not (math.mul-ok 3037000500 3037000500)) (and (not (math.mul-ok -1 (math.min-int))) (math.mul-ok -1 (math.max-int))))))
 (test math-sat (and (== (math.add-sat (math.max-int) 5) (math.max-int)) (and (== (math.mul-sat (math.min-int) 2) (math.min-int)) (== (math.mul-sat -4 (math.min-int)) (math.max-int)))))
-(test math-bits (and (and (and (== (math.popcount -1) 64) (== (math.popcount 0) 0)) (and (== (math.popcount 255) 8) (== (math.popcount (math.min-int)) 1)))
-  (and (and (and (== (math.ctz 8) 3) (== (math.ctz 0) 64)) (and (== (math.clz 1) 63) (== (math.clz -1) 0)))
-    (and (and (== (math.clz 0) 64) (== (math.ushr -1 60) 15)) (and (== (math.rotl 1 65) 2) (== (math.rotr 1 1) (math.min-int)))))))
-(test math-pow2 (and (and (math.is-pow2 1024) (not (math.is-pow2 0))) (and (and (== (math.next-pow2 1000) 1024) (== (math.next-pow2 1024) 1024)) (and (== (math.ilog2 1) 0) (== (math.ilog2 1025) 10)))))
-(test math-ilog10 (and (and (== (math.ilog10 9) 0) (== (math.ilog10 10) 1)) (and (== (math.ilog10 (math.max-int)) 18) (== (math.ilog10 0) -1))))
-(test math-pow (and (and (and (== (math.pow 2 10) 1024) (== (math.pow 3 0) 1)) (and (== (math.pow -2 3) -8) (== (math.pow 2 64) 0)))
-  (and (and (and (math.pow-ok 10 18) (not (math.pow-ok 10 19))) (and (math.pow-ok 2 62) (not (math.pow-ok 2 63))))
-    (and (and (== (math.pow -1 -3) -1) (== (math.pow 5 -1) 0)) (and (math.pow-ok 0 100) (math.pow-ok -2 63))))))
-(test math-isqrt (and (and (and (== (math.isqrt 0) 0) (== (math.isqrt 15) 3)) (and (== (math.isqrt 16) 4) (== (math.isqrt (math.max-int)) 3037000499)))
+(test math-bits (and (== (math.popcount -1) 64) (== (math.popcount 0) 0) (and (== (math.popcount 255) 8) (== (math.popcount (math.min-int)) 1))
+  (and (== (math.ctz 8) 3) (== (math.ctz 0) 64) (and (== (math.clz 1) 63) (== (math.clz -1) 0))
+    (and (== (math.clz 0) 64) (== (math.ushr -1 60) 15) (and (== (math.rotl 1 65) 2) (== (math.rotr 1 1) (math.min-int)))))))
+(test math-pow2 (and (math.is-pow2 1024) (not (math.is-pow2 0)) (and (== (math.next-pow2 1000) 1024) (== (math.next-pow2 1024) 1024) (and (== (math.ilog2 1) 0) (== (math.ilog2 1025) 10)))))
+(test math-ilog10 (and (== (math.ilog10 9) 0) (== (math.ilog10 10) 1) (and (== (math.ilog10 (math.max-int)) 18) (== (math.ilog10 0) -1))))
+(test math-pow (and (== (math.pow 2 10) 1024) (== (math.pow 3 0) 1) (and (== (math.pow -2 3) -8) (== (math.pow 2 64) 0))
+  (and (math.pow-ok 10 18) (not (math.pow-ok 10 19)) (and (math.pow-ok 2 62) (not (math.pow-ok 2 63)))
+    (and (== (math.pow -1 -3) -1) (== (math.pow 5 -1) 0) (and (math.pow-ok 0 100) (math.pow-ok -2 63))))))
+(test math-isqrt (and (== (math.isqrt 0) 0) (== (math.isqrt 15) 3) (and (== (math.isqrt 16) 4) (== (math.isqrt (math.max-int)) 3037000499))
   (and (math.is-square 144) (== 0 (for n 0 5000 bad 0 (bor bad (let r (math.isqrt n) (or (> (* r r) n) (<= (* (+ r 1) (+ r 1)) n)))))))))
-(test math-gcd (and (and (and (== (math.gcd 12 18) 6) (== (math.gcd -12 18) 6)) (and (== (math.gcd 0 0) 0) (== (math.gcd 0 -7) 7)))
-  (and (and (== (math.gcd 7540113804746346429 4660046610375530309) 1) (== (math.lcm 4 6) 12)) (and (== (math.lcm 0 5) 0) (math.coprime 9 28)))))
-(test math-mod (and (and (== (math.mulmod 9223372036854775806 9223372036854775806 9223372036854775807) 1) (== (math.mulmod -1 3 7) 4))
-  (and (and (== (math.powmod 2 10 1000) 24) (== (math.powmod 3 200 1000000007) 136318165)) (and (== (math.powmod 5 0 7) 1) (== (math.powmod 5 3 1) 0)))))
-(test math-primes (and (and (== 25 (for n 0 100 c 0 (+ c (math.is-prime n)))) (== 168 (for n 0 1000 c 0 (+ c (math.is-prime n)))))
-  (and (and (math.is-prime 9223372036854775783) (not (math.is-prime 3215031751))) (and (not (math.is-prime 3825123056546413051)) (== (math.next-prime 1000000) 1000003)))))
-(test math-digits (and (and (== (math.ndigits 0 10) 1) (== (math.ndigits -999 10) 3)) (and (== (math.ndigits (math.min-int) 10) 19) (== (math.ndigits 255 16) 2))))
-(test math-combinatorics (and (and (== (math.factorial 20) 2432902008176640000) (== (math.factorial 0) 1))
-  (and (and (== (math.binomial 62 31) 465428353255261088) (== (math.binomial 5 2) 10)) (== (math.binomial 3 4) 0))))
+(test math-gcd (and (== (math.gcd 12 18) 6) (== (math.gcd -12 18) 6) (and (== (math.gcd 0 0) 0) (== (math.gcd 0 -7) 7))
+  (and (== (math.gcd 7540113804746346429 4660046610375530309) 1) (== (math.lcm 4 6) 12) (and (== (math.lcm 0 5) 0) (math.coprime 9 28)))))
+(test math-mod (and (== (math.mulmod 9223372036854775806 9223372036854775806 9223372036854775807) 1) (== (math.mulmod -1 3 7) 4)
+  (and (== (math.powmod 2 10 1000) 24) (== (math.powmod 3 200 1000000007) 136318165) (and (== (math.powmod 5 0 7) 1) (== (math.powmod 5 3 1) 0)))))
+(test math-primes (and (== 25 (for n 0 100 c 0 (+ c (math.is-prime n)))) (== 168 (for n 0 1000 c 0 (+ c (math.is-prime n))))
+  (and (math.is-prime 9223372036854775783) (not (math.is-prime 3215031751)) (and (not (math.is-prime 3825123056546413051)) (== (math.next-prime 1000000) 1000003)))))
+(test math-digits (and (== (math.ndigits 0 10) 1) (== (math.ndigits -999 10) 3) (and (== (math.ndigits (math.min-int) 10) 19) (== (math.ndigits 255 16) 2))))
+(test math-combinatorics (and (== (math.factorial 20) 2432902008176640000) (== (math.factorial 0) 1)
+  (and (== (math.binomial 62 31) 465428353255261088) (== (math.binomial 5 2) 10) (== (math.binomial 3 4) 0))))
 
 (prove math-abs-nonneg (x) (or (== x (math.min-int)) (>= (math.abs x) 0)))
 (prove math-clamp-range (x lo hi) (or (> lo hi) (math.between (math.clamp x lo hi) lo hi)))
@@ -129,7 +129,7 @@
 (prove math-floor-mod-sign (a b) (or (== b 0) (or (== (math.floor-mod a b) 0) (== (< (math.floor-mod a b) 0) (< b 0)))))
 ; a == floor-div * b + floor-mod: 64-bit division is too hard for both solvers, so checked exhaustively on a grid
 (test math-floor-identity (== 0 (for a -40 41 bad 0 (bor bad (for b -9 10 e 0 (bor e (!= (+ (* (math.floor-div a b) b) (math.floor-mod a b)) a)))))))
-(prove math-euclid-range (a b) (or (or (== b 0) (== b (math.min-int))) (and (>= (math.euclid-mod a b) 0) (< (math.euclid-mod a b) (math.abs b)))))
+(prove math-euclid-range (a b) (or (== b 0) (== b (math.min-int)) (and (>= (math.euclid-mod a b) 0) (< (math.euclid-mod a b) (math.abs b)))))
 (prove math-add-ok-exact (a b) (== (math.add-ok a b) (== (< (+ a b) a) (< b 0))))
 (prove math-popcount-is-ref (x) (== (math.popcount x) (math.popcount-ref x)))
 (prove math-ctz-is-ref (x) (== (math.ctz x) (math.ctz-ref x)))
@@ -139,5 +139,5 @@
 (prove math-popcount-complement (x) (== (+ (math.popcount x) (math.popcount (bxor x -1))) 64))
 (prove math-rotl-inverse (x k) (== (math.rotr (math.rotl x k) k) x))
 (prove math-ctz-bit (x) (or (== x 0) (and (band (shr x (math.ctz x)) 1) (== (band x (- (shl 1 (math.ctz x)) 1)) 0))))
-(prove math-addmod-range (a b m) (or (or (<= m 0) (or (< a 0) (>= a m))) (or (or (< b 0) (>= b m)) (and (>= (math.addmod a b m) 0) (< (math.addmod a b m) m)))))
+(prove math-addmod-range (a b m) (or (<= m 0) (or (< a 0) (>= a m)) (or (< b 0) (>= b m) (and (>= (math.addmod a b m) 0) (< (math.addmod a b m) m)))))
 (prove wrong-math-abs-nonneg (x) (>= (math.abs x) 0))

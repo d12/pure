@@ -233,7 +233,7 @@
   (set-by () "Geschraubt von %1")
   (you-sent () "Du hast diesen Boulder geschafft")
   (sends () "%1 Begehung|%1 Begehungen")))
-(def cl.tpl (loc (k cl.t)) bytes (if (== loc 26226) (cl.t.fr k) (if (== loc 28788) (cl.t.pt k) (if (== loc 26996) (cl.t.it k) (if (== loc 28268) (cl.t.nl k) (if (== loc 25971) (cl.t.es k) (if (== loc 26217) (cl.t.fi k) (if (== loc 25459) (cl.t.cs k) (if (== loc 30313) (cl.t.vi k) (if (== loc 25701) (cl.t.de k) (cl.t.en k)))))))))))
+(def cl.tpl (loc (k cl.t)) bytes (if (== loc 26226) (cl.t.fr k) (== loc 28788) (cl.t.pt k) (== loc 26996) (cl.t.it k) (== loc 28268) (cl.t.nl k) (== loc 25971) (cl.t.es k) (== loc 26217) (cl.t.fi k) (== loc 25459) (cl.t.cs k) (== loc 30313) (cl.t.vi k) (== loc 25701) (cl.t.de k) (cl.t.en k)))
 (sum cp.t (set-on) (sign-in) (mark-as-sent) (log-repeat) (undo) (title) (when) (attempts) (attempts-again) (invalid-date) (failed-send) (cancel) (submit-mark) (submit-repeat) (sends) (no-sends) (comments) (no-comments) (placeholder) (add-comment) (posting) (no-content) (failed-post) (repeat))
 (def cp.t.en ((k cp.t)) bytes (case cp.t k
   (set-on () "Set %1")
@@ -485,7 +485,7 @@
   (no-content () "Bitte gib einen Text ein oder füge einen Anhang hinzu.")
   (failed-post () "Posten fehlgeschlagen. Bitte versuch es später noch mal.")
   (repeat () "Wiederholung")))
-(def cp.tpl (loc (k cp.t)) bytes (if (== loc 26226) (cp.t.fr k) (if (== loc 28788) (cp.t.pt k) (if (== loc 26996) (cp.t.it k) (if (== loc 28268) (cp.t.nl k) (if (== loc 25971) (cp.t.es k) (if (== loc 26217) (cp.t.fi k) (if (== loc 25459) (cp.t.cs k) (if (== loc 30313) (cp.t.vi k) (if (== loc 25701) (cp.t.de k) (cp.t.en k)))))))))))
+(def cp.tpl (loc (k cp.t)) bytes (if (== loc 26226) (cp.t.fr k) (== loc 28788) (cp.t.pt k) (== loc 26996) (cp.t.it k) (== loc 28268) (cp.t.nl k) (== loc 25971) (cp.t.es k) (== loc 26217) (cp.t.fi k) (== loc 25459) (cp.t.cs k) (== loc 30313) (cp.t.vi k) (== loc 25701) (cp.t.de k) (cp.t.en k)))
 (sum gs.t (find-gym) (search) (loading) (failed) (no-results) (more))
 (def gs.t.en ((k gs.t)) bytes (case gs.t k
   (find-gym () "Find a gym")
@@ -557,7 +557,7 @@
   (failed () "Etwas ist schiefgelaufen. Bitte versuch es noch einmal.")
   (no-results () "Keine Ergebnisse")
   (more () "Tippen, um mehr Hallen zu finden")))
-(def gs.tpl (loc (k gs.t)) bytes (if (== loc 26226) (gs.t.fr k) (if (== loc 28788) (gs.t.pt k) (if (== loc 26996) (gs.t.it k) (if (== loc 28268) (gs.t.nl k) (if (== loc 25971) (gs.t.es k) (if (== loc 26217) (gs.t.fi k) (if (== loc 25459) (gs.t.cs k) (if (== loc 30313) (gs.t.vi k) (if (== loc 25701) (gs.t.de k) (gs.t.en k)))))))))))
+(def gs.tpl (loc (k gs.t)) bytes (if (== loc 26226) (gs.t.fr k) (== loc 28788) (gs.t.pt k) (== loc 26996) (gs.t.it k) (== loc 28268) (gs.t.nl k) (== loc 25971) (gs.t.es k) (== loc 26217) (gs.t.fi k) (== loc 25459) (gs.t.cs k) (== loc 30313) (gs.t.vi k) (== loc 25701) (gs.t.de k) (gs.t.en k)))
 (sum gp.t (follow) (following) (sign-in) (climbs) (switch) (activity) (empty) (failed-follow) (failed-unfollow) (climbers) (sends) (sent) (commented) (send-milestone) (like-milestone) (new-climb) (a-climb))
 (def gp.t.en ((k gp.t)) bytes (case gp.t k
   (follow () "Follow")
@@ -739,5 +739,5 @@
   (like-milestone () "%1 hat %2 Likes erreicht.")
   (new-climb () "Neuer Boulder: %1")
   (a-climb () "ein Boulder")))
-(def gp.tpl (loc (k gp.t)) bytes (if (== loc 26226) (gp.t.fr k) (if (== loc 28788) (gp.t.pt k) (if (== loc 26996) (gp.t.it k) (if (== loc 28268) (gp.t.nl k) (if (== loc 25971) (gp.t.es k) (if (== loc 26217) (gp.t.fi k) (if (== loc 25459) (gp.t.cs k) (if (== loc 30313) (gp.t.vi k) (if (== loc 25701) (gp.t.de k) (gp.t.en k)))))))))))
-(test cw-strings-well-formed (and (and (i18n.ok (gp.tpl (i18n.code "cs") (make gp.t sends)) 1 (i18n.code "cs") 1) (i18n.ok (gp.tpl (i18n.code "de") (make gp.t sent)) 2 (i18n.code "de") 0)) (and (bytes.eq (cl.tpl 0 (make cl.t climbs)) "Climbs") (bytes.eq (cl.tpl (i18n.code "fr") (make cl.t climbs)) "Blocs"))))
+(def gp.tpl (loc (k gp.t)) bytes (if (== loc 26226) (gp.t.fr k) (== loc 28788) (gp.t.pt k) (== loc 26996) (gp.t.it k) (== loc 28268) (gp.t.nl k) (== loc 25971) (gp.t.es k) (== loc 26217) (gp.t.fi k) (== loc 25459) (gp.t.cs k) (== loc 30313) (gp.t.vi k) (== loc 25701) (gp.t.de k) (gp.t.en k)))
+(test cw-strings-well-formed (and (i18n.ok (gp.tpl (i18n.code "cs") (make gp.t sends)) 1 (i18n.code "cs") 1) (i18n.ok (gp.tpl (i18n.code "de") (make gp.t sent)) 2 (i18n.code "de") 0) (and (bytes.eq (cl.tpl 0 (make cl.t climbs)) "Climbs") (bytes.eq (cl.tpl (i18n.code "fr") (make cl.t climbs)) "Blocs"))))

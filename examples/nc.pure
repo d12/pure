@@ -20,8 +20,8 @@
 (def nc.at ((args bytes) step (r sys.dialed)) nc.out (nc.main (new nc.in (sys.split args 32) "PING\r\n" step (arr 1 i r))))
 (test nc-asks-for-one-exchange
   (let d (get (. nc.out dial (nc.at "localhost 6379 --timeout=500" 0 (new sys.dialed 0 "" ""))) 0 (new sys.dial "" 0 "" 0 0 0 0))
-    (and (and (bytes-same (. sys.dial host d) "localhost") (== (. sys.dial port d) 6379))
-      (and (and (bytes-same (. sys.dial send d) "PING\r\n") (== (. sys.dial timeout d) 500)) (. sys.dial shut d)))))
+    (and (bytes-same (. sys.dial host d) "localhost") (== (. sys.dial port d) 6379)
+      (and (bytes-same (. sys.dial send d) "PING\r\n") (== (. sys.dial timeout d) 500) (. sys.dial shut d)))))
 (test nc-tls (. sys.dial tls (get (. nc.out dial (nc.at "example.com 443 --tls" 0 (new sys.dialed 0 "" ""))) 0 (new sys.dial "" 0 "" 0 0 0 0))))
 (test nc-prints-the-answer (let o (nc.at "h 1" 1 (new sys.dialed 1 "+PONG\r\n" "")) (and (bytes-same (. nc.out out o) "+PONG\r\n") (== (. nc.out code o) 0))))
 (test nc-reports-a-failure (let o (nc.at "h 1" 1 (new sys.dialed 0 "" "connect")) (and (bytes-same (. nc.out err o) "nc: connect\n") (== (. nc.out code o) 1))))

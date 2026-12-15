@@ -62,7 +62,7 @@
   (if (== (len s) 0) -1
     (for i 0 (len s) n 0
       (let c (bget s i 0)
-        (if (< n 0) n (if (or (< c 48) (> c 57)) -1 (if (> n (http.max-spool)) n (+ (* n 10) (- c 48)))))))))
+        (if (< n 0) n (or (< c 48) (> c 57)) -1 (> n (http.max-spool)) n (+ (* n 10) (- c 48)))))))
 (def http.content-length ((h bytes)) ; 0 without the header, -1 if malformed
   (let v (http.header-in h "content-length") (if (and (== (len v) 0) (not (http.has-header h "content-length"))) 0 (http.digits v))))
 (def http.has-header ((h bytes) (name bytes))
@@ -75,19 +75,19 @@
 (def http.frame-bytes ((in bytes))
   (let e (http.head-end in)
     (if (< e 0) (if (> (len in) (http.max-head)) -2 0)
-    (if (> e (http.max-head)) -2
-    (if (< (http.sp2 (http.req-line in)) 0) -1
+    (> e (http.max-head)) -2
+    (< (http.sp2 (http.req-line in)) 0) -1
       (let cl (http.content-length (http.head-block in))
-        (if (< cl 0) -1 (if (> cl (http.max-body)) -2
-          (let t (+ (+ e 4) cl) (if (< (len in) t) 0 t))))))))))
+        (if (< cl 0) -1 (> cl (http.max-body)) -2
+          (let t (+ (+ e 4) cl) (if (< (len in) t) 0 t)))))))
 (def http.need ((in bytes)) ; bytes the host should buffer before calling again: the whole request once its head is in
   (let e (http.head-end in) (if (< e 0) 0 (let cl (http.content-length (http.head-block in)) (if (< cl 0) 0 (+ (+ e 4) cl))))))
 
 ; a body longer than inline-max (up to max-spool) is spooled: its content-length once the head is in, else 0
 (def http.spool-len ((in bytes))
   (let e (http.head-end in)
-    (if (or (< e 0) (> e (http.max-head))) 0 (if (< (http.sp2 (http.req-line in)) 0) 0
-      (let cl (http.content-length (http.head-block in)) (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) cl 0))))))
+    (if (or (< e 0) (> e (http.max-head))) 0 (< (http.sp2 (http.req-line in)) 0) 0
+      (let cl (http.content-length (http.head-block in)) (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) cl 0)))))
 (def http.continue ((in bytes)) bytes (http.continue-h (http.head-block in)))
 (def http.continue-h ((h bytes)) bytes ; the interim reply a client that sent "expect: 100-continue" waits for
   (if (bytes.starts-with (bytes.to-lower (http.header-in h "expect")) "100-continue") "HTTP/1.1 100 Continue\r\n\r\n" ""))
@@ -104,22 +104,22 @@
 (def http.framer ((x http.in)) http.framing ; --frame http.framer; after a request with connection: close, the host closes
   (let in (. http.in in x) (let e (http.head-end in)
     (if (< e 0) (if (> (len in) (http.max-head)) (http.fail 413 "request too large\n") (new http.framing 0 0 0 "" 0 ""))
-    (if (> e (http.max-head)) (http.fail 413 "request too large\n")
+    (> e (http.max-head)) (http.fail 413 "request too large\n")
     (let l (http.req-line in) (if (< (http.sp2 l) 0) (http.fail 400 "bad request\n")
     (let h (bytes.slice in (+ (http.line-end in) 1) (+ e 2)) (let cl (http.content-length h)
     (if (< cl 0) (http.fail 400 "bad request\n")
-    (if (and (> cl (http.inline-max)) (<= cl (http.max-spool))) (new http.framing (+ e 4) 0 (not (http.keep-alive-hl h l)) (http.continue-h h) cl (http.want h))
-    (if (> cl (http.max-body)) (http.fail 413 "request too large\n")
-    (let t (+ (+ e 4) cl) (if (< (len in) t) (new http.framing 0 t 0 "" 0 "") (new http.framing t 0 (not (http.keep-alive-hl h l)) "" 0 (http.want h))))))))))))))))
+    (and (> cl (http.inline-max)) (<= cl (http.max-spool))) (new http.framing (+ e 4) 0 (not (http.keep-alive-hl h l)) (http.continue-h h) cl (http.want h))
+    (> cl (http.max-body)) (http.fail 413 "request too large\n")
+    (let t (+ (+ e 4) cl) (if (< (len in) t) (new http.framing 0 t 0 "" 0 "") (new http.framing t 0 (not (http.keep-alive-hl h l)) "" 0 (http.want h)))))))))))))
 (def http.framer-spec ((x http.in)) http.framing ; the framer as first written: each question asked of the whole buffer
   (let in (. http.in in x) (let sp (http.spool-len in)
     (if (> sp 0) (new http.framing (+ (http.head-end in) 4) 0 (not (http.keep-alive in)) (http.continue in) sp "")
     (let n (http.frame-bytes in)
     (if (> n 0) (new http.framing n 0 (not (http.keep-alive in)) "" 0 "")
-    (if (== n -1) (http.fail 400 "bad request\n") (if (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "" 0 "")))))))))
+    (== n -1) (http.fail 400 "bad request\n") (== n -2) (http.fail 413 "request too large\n") (new http.framing 0 (http.need in) 0 "" 0 "")))))))
 (def http.framing-eq ((a http.framing) (b http.framing))
-  (and (and (== (. http.framing len a) (. http.framing len b)) (== (. http.framing need a) (. http.framing need b)))
-    (and (and (== (. http.framing close a) (. http.framing close b)) (== (. http.framing spool a) (. http.framing spool b))) (bytes.eq (. http.framing out a) (. http.framing out b)))))
+  (and (== (. http.framing len a) (. http.framing len b)) (== (. http.framing need a) (. http.framing need b))
+    (and (== (. http.framing close a) (. http.framing close b)) (== (. http.framing spool a) (. http.framing spool b)) (bytes.eq (. http.framing out a) (. http.framing out b)))))
 (def http.framer-agrees ((b bytes)) (http.framing-eq (http.framer (http.input b)) (http.framer-spec (http.input b))))
 
 ; ---- parsing a framed request: x holds exactly one whole request
@@ -137,16 +137,16 @@
 (def http.keep-alive-hl ((h bytes) (l bytes)) ; HTTP/1.1 keeps the connection unless "connection: close"; 1.0 closes unless keep-alive
   (let c (bytes.to-lower (http.header-in h "connection"))
     (if (bytes.starts-with c "close") 0
-    (if (bytes.starts-with c "keep-alive") 1
-      (not (bytes.ends-with l "HTTP/1.0"))))))
+    (bytes.starts-with c "keep-alive") 1
+      (not (bytes.ends-with l "HTTP/1.0")))))
 
 ; ---- responses
 (def http.status-code (s) (if (or (< s 100) (> s 999)) 500 s))
 (def http.reason (s) bytes
-  (if (== s 200) "OK" (if (== s 201) "Created" (if (== s 204) "No Content" (if (== s 206) "Partial Content" (if (== s 301) "Moved Permanently" (if (== s 302) "Found"
-  (if (== s 303) "See Other" (if (== s 304) "Not Modified" (if (== s 400) "Bad Request" (if (== s 401) "Unauthorized" (if (== s 403) "Forbidden"
-  (if (== s 404) "Not Found" (if (== s 405) "Method Not Allowed" (if (== s 409) "Conflict" (if (== s 413) "Payload Too Large" (if (== s 416) "Range Not Satisfiable" (if (== s 422) "Unprocessable Content" (if (== s 429) "Too Many Requests"
-  (if (== s 500) "Internal Server Error" (if (== s 502) "Bad Gateway" (if (== s 503) "Service Unavailable" (if (== s 504) "Gateway Timeout" "Status")))))))))))))))))))))))
+  (if (== s 200) "OK" (== s 201) "Created" (== s 204) "No Content" (== s 206) "Partial Content" (== s 301) "Moved Permanently" (== s 302) "Found"
+  (== s 303) "See Other" (== s 304) "Not Modified" (== s 400) "Bad Request" (== s 401) "Unauthorized" (== s 403) "Forbidden"
+  (== s 404) "Not Found" (== s 405) "Method Not Allowed" (== s 409) "Conflict" (== s 413) "Payload Too Large" (== s 416) "Range Not Satisfiable" (== s 422) "Unprocessable Content" (== s 429) "Too Many Requests"
+  (== s 500) "Internal Server Error" (== s 502) "Bad Gateway" (== s 503) "Service Unavailable" (== s 504) "Gateway Timeout" "Status"))
 (def http.clean ((s bytes)) bytes (bytes (len s) i (let c (bget s i 0) (if (or (== c 13) (== c 10)) 32 c)))) ; no header injection
 (def http.cat3 ((a bytes) (b bytes) (c bytes)) bytes (bytes.concat (bytes.concat a b) c))
 (def http.line ((name bytes) (value bytes)) bytes (http.cat3 (http.clean name) ": " (bytes.concat (http.clean value) "\r\n")))
@@ -165,18 +165,18 @@
 (def http-gz-req ((ae bytes)) http.request (new http.request "GET" "/" "" (bytes.cat3 "accept-encoding: " ae "\r\n") "" 0 "" ""))
 (def http-gz-page () http.response (http.with-header (http.respond 200 (bytes 3000 i (+ 97 (% i 7)))) "content-type" "text/html; charset=utf-8"))
 (test http-compress-gzips (let r (http.compress (http-gz-req "gzip, deflate") (http-gz-page))
-  (and (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "gzip") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding"))
+  (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "gzip") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding")
     (and (< (len (. http.response body r)) 100) (bytes.eq (bytes.slice (. http.response body r) 0 3) "\x1f\x8b\x08")))))
-(test http-compress-declines (and (and (bytes.eq (. http.response body (http.compress (http-gz-req "br;q=0, gzip;q=0") (http-gz-page))) (. http.response body (http-gz-page)))
-    (bytes.eq (. http.response body (http.compress (http-gz-req "") (http-gz-page))) (. http.response body (http-gz-page))))
+(test http-compress-declines (and (bytes.eq (. http.response body (http.compress (http-gz-req "br;q=0, gzip;q=0") (http-gz-page))) (. http.response body (http-gz-page)))
+    (bytes.eq (. http.response body (http.compress (http-gz-req "") (http-gz-page))) (. http.response body (http-gz-page)))
   (and (bytes.eq (. http.response body (http.compress (http-gz-req "gzip") (http.respond 200 "short"))) "short")
     (bytes.eq (http.header-in (. http.response headers (http.compress (http-gz-req "gzip") (http.with-header (http.respond 200 (bytes 3000 i 0)) "content-type" "image/png"))) "content-encoding") ""))))
 (test http-compress-brotli (let r (http.compress (http-gz-req "gzip;q=0, deflate, br, zstd") (http-gz-page))
-  (and (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "br") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding"))
+  (and (bytes.eq (http.header-in (. http.response headers r) "content-encoding") "br") (bytes.eq (http.header-in (. http.response headers r) "vary") "accept-encoding")
     (and (< (len (. http.response body r)) 100) (bytes.eq (. http.response body r) (brotli (. http.response body (http-gz-page)) 3))))))
 (test http-compress-retags (let p (http.fresh "" (http-gz-page)) (let e (http.etag (. http.response body (http-gz-page)))
   (let br (http.compress (http-gz-req "br") p) (let gz (http.compress (http-gz-req "gzip") p)
-    (and (and (bytes.eq (http.header-in (. http.response headers br) "etag") (http.tagged e "-br")) (bytes.eq (http.header-in (. http.response headers gz) "etag") (http.tagged e "-gz")))
+    (and (bytes.eq (http.header-in (. http.response headers br) "etag") (http.tagged e "-br")) (bytes.eq (http.header-in (. http.response headers gz) "etag") (http.tagged e "-gz"))
       (and (bytes.eq (http.header-in (. http.response headers (http.compress (http-gz-req "") p)) "etag") e)
         (let n (http.fresh (http.tagged e "-br") (http-gz-page))
           (and (== (http.status n) 304) (bytes.eq (http.header-in (. http.response headers n) "etag") (http.tagged e "-br")))))))))))
@@ -207,18 +207,18 @@
 (def http.le4 (v) bytes (bytes 4 i (band (shr v (* 8 i)) 255)))
 (def http.gzip ((s bytes) level) bytes ; one gzip member, no name, time 0: the same bytes give the same file
   (bytes.cat3 "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" (deflate s level) (bytes.concat (http.le4 (crc32 0 s)) (http.le4 (len s)))))
-(def http.tok-end (c) (or (or (== c 0) (== c 44)) (or (== c 59) (== c 32))))
+(def http.tok-end (c) (or (== c 0) (== c 44) (or (== c 59) (== c 32))))
 (def http.accepts ((ae bytes) (tok bytes)) ; tok is listed in an accept-encoding value (lower case) and not refused with q=0
   (let i (bytes.find ae tok)
-    (and (and (>= i 0) (or (== i 0) (let c (bget ae (- i 1) 0) (or (== c 32) (== c 44)))))
+    (and (>= i 0) (or (== i 0) (let c (bget ae (- i 1) 0) (or (== c 32) (== c 44))))
       (and (http.tok-end (bget ae (+ i (len tok)) 0))
         (let q (bytes.trim (bytes.slice ae (+ i (len tok)) (+ (+ i (len tok)) 8)))
           (not (or (bytes.starts-with q ";q=0,") (or (bytes.eq q ";q=0") (bytes.starts-with q ";q=0.0")))))))))
 (def http.coding ((q http.request)) ; what the request accepts: 2 br, 1 gzip, 0 neither (br first, as every browser that sends it decodes it)
-  (let ae (bytes.to-lower (http.header q "accept-encoding")) (if (http.accepts ae "br") 2 (if (http.accepts ae "gzip") 1 0))))
+  (let ae (bytes.to-lower (http.header q "accept-encoding")) (if (http.accepts ae "br") 2 (http.accepts ae "gzip") 1 0)))
 (def http.compressible ((ct bytes)) ; a content type whose bytes shrink: text, JSON, JavaScript, XML, SVG, Wasm
-  (let t (bytes.to-lower ct) (or (or (bytes.starts-with t "text/") (bytes.contains t "json"))
-    (or (or (bytes.contains t "javascript") (bytes.contains t "xml")) (or (bytes.contains t "manifest") (bytes.starts-with t "application/wasm"))))))
+  (let t (bytes.to-lower ct) (or (bytes.starts-with t "text/") (bytes.contains t "json")
+    (or (bytes.contains t "javascript") (bytes.contains t "xml") (or (bytes.contains t "manifest") (bytes.starts-with t "application/wasm"))))))
 (def http.retag ((h bytes) (sfx bytes)) bytes ; the etag header's value with sfx inside its closing quote
   (let at (while i 0 (len h) r -1 (< r 0) (if (http.name-at h i "etag") i -1))
     (if (< at 0) h
@@ -226,7 +226,7 @@
         (if (!= (bget h (- e 1) 0) 34) h (bytes.cat3 (bytes.slice h 0 (- e 1)) sfx (bytes.slice h (- e 1) (len h))))))))
 (def http.compress-at ((q http.request) (r http.response) level quality) http.response
   (let h (. http.response headers r) (let b (. http.response body r) (let st (http.status-code (. http.response status r))
-    (if (or (or (< (len b) 1024) (> (len (. http.response blob r)) 0)) (or (or (== st 204) (== st 304)) (or (== st 206) (> (len (http.header-in h "content-encoding")) 0)))) r
+    (if (or (< (len b) 1024) (> (len (. http.response blob r)) 0) (or (== st 204) (== st 304) (or (== st 206) (> (len (http.header-in h "content-encoding")) 0)))) r
       (let c (if (http.compressible (http.header-in h "content-type")) (http.coding q) 0)
         (if (== c 0) r
           (let z (if (== c 2) (brotli b quality) (http.gzip b level))
@@ -260,7 +260,7 @@
       (if (== 0 (http.pct-w s i)) st (let o (. bytes.out o st)
         (new bytes.out (bset (. bytes.out b st) o (http.pct-byte s i)) (+ o 1)))))))))
 (def http.form ((body bytes) (name bytes)) bytes (http.pct-decode (http.form-raw body name)))
-(def http.unreserved (c) (or (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))) (or (and (>= c 48) (<= c 57)) (or (or (== c 45) (== c 46)) (or (== c 95) (== c 126))))))
+(def http.unreserved (c) (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)) (or (and (>= c 48) (<= c 57)) (or (== c 45) (== c 46) (or (== c 95) (== c 126))))))
 (def http.pct-encode ((s bytes)) bytes ; for a query value or a path segment: every byte but A-Z a-z 0-9 - . _ ~ as %XX
   (bytes.join (arr (len s) i (let c (bget s i 0) (if (http.unreserved c) (bytes 1 k c)
     (bytes 3 k (if (== k 0) 37 (let v (band (shr c (* 4 (- 2 k))) 15) (if (< v 10) (+ 48 v) (+ 55 v))))))))))
@@ -271,7 +271,7 @@
 (def http.form-has ((q bytes) (name bytes)) ; a name=value pair (or a bare name) is present, even with an empty value
   (while i 0 (len q) r 0 (== r 0) (and (or (== i 0) (== (bget q (- i 1) 0) 38)) (and (bytes.match-at q name i) (let c (bget q (+ i (len name)) 38) (or (== c 61) (== c 38)))))))
 (def http.query-has ((r http.request) (name bytes)) (http.form-has (. http.request query r) name))
-(test http-query-has (and (and (http.form-has "a=1&limit=" "limit") (http.form-has "x&b" "b")) (and (not (http.form-has "ab=1" "b")) (not (http.form-has "" "b")))))
+(test http-query-has (and (http.form-has "a=1&limit=" "limit") (http.form-has "x&b" "b") (and (not (http.form-has "ab=1" "b")) (not (http.form-has "" "b")))))
 (def http.is-form ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/x-www-form-urlencoded"))
 (def http.is-json ((r http.request)) (bytes.starts-with (bytes.to-lower (http.header r "content-type")) "application/json"))
 (def http.redirect ((location bytes)) http.response (http.with-header (http.respond 303 "") "location" location)) ; 303 See Other: after a POST
@@ -284,18 +284,18 @@
 (rec http.dblout (db db) (out bytes) (out-blob bytes) (log bytes))
 (def http.log-value ((v bytes)) bytes ; a logfmt value: control bytes become spaces (no line can be forged), quoted when needed
   (let c (bytes (len v) i (let b (bget v i 0) (if (or (< b 32) (== b 127)) 32 b)))
-    (if (and (> (len c) 0) (== (for i 0 (len c) q 0 (or q (let b (bget c i 0) (or (or (== b 32) (== b 34)) (or (== b 61) (== b 92)))))) 0)) c
+    (if (and (> (len c) 0) (== (for i 0 (len c) q 0 (or q (let b (bget c i 0) (or (== b 32) (== b 34) (or (== b 61) (== b 92)))))) 0)) c
       (bytes.cat3 "\"" (bytes.join (arr (len c) i (let b (bget c i 0) (if (or (== b 34) (== b 92)) (bytes 2 j (if (== j 0) 92 b)) (bytes 1 j b))))) "\""))))
 (def http.access-line ((req http.request) (r http.response)) bytes ; method=GET path=/a status=200 bytes=12, as Lograge writes
-  (bytes.join (arr 8 i (if (== i 0) "method=" (if (== i 1) (http.log-value (. http.request method req)) (if (== i 2) " path=" (if (== i 3) (http.log-value (. http.request path req))
-    (if (== i 4) " status=" (if (== i 5) (bytes.format-int (http.status-code (. http.response status r))) (if (== i 6) " bytes=" (bytes.format-int (len (. http.response body r)))))))))))))
+  (bytes.join (arr 8 i (if (== i 0) "method=" (== i 1) (http.log-value (. http.request method req)) (== i 2) " path=" (== i 3) (http.log-value (. http.request path req))
+    (== i 4) " status=" (== i 5) (bytes.format-int (http.status-code (. http.response status r))) (== i 6) " bytes=" (bytes.format-int (len (. http.response body r)))))))
 (def http.send-logged ((req http.request) (r http.response) (log bytes)) http.lout (let o (http.send r) (new http.lout (. http.out out o) (. http.out close o) (. http.out out-blob o) log)))
 (def http.send-tx-logged ((req http.request) (t http.tx) (log bytes)) http.dblout (let o (http.send-tx t) (new http.dblout (. http.dbout db o) (. http.dbout out o) (. http.dbout out-blob o) log)))
 (test http-access-line (bytes.eq (http.access-line (new http.request "GET" "/a b\n\"x" "" "" "" 0 "" "") (http.respond 404 "nope")) "method=GET path=\"/a b \\\"x\" status=404 bytes=4"))
 (def http.trap ((x http.in)) http.out ; --trap http.trap: a request whose wanted version cannot run is a 409 saying why; a database that could not be reached or
   ; whose commit outcome is unknown is a 503 to retry (the handler did nothing wrong); arena, steps and faults are a 500
   (let st (. http.in stale x) (new http.out (http.render (if (> (len st) 0) (http.text 409 (bytes.concat st "\n"))
-    (if (bytes.eq (. http.in error x) "database") (http.with-header (http.text 503 "database unavailable\n") "retry-after" "1") (http.text 500 "resource trap\n"))) 1) 1 "")))
+    (bytes.eq (. http.in error x) "database") (http.with-header (http.text 503 "database unavailable\n") "retry-after" "1") (http.text 500 "resource trap\n")) 1) 1 "")))
 (test http-trap-database-503 (bytes.starts-with (. http.out out (http.trap (new http.in "GET / HTTP/1.1\r\n\r\n" 0 "" "" "" "" "" "database" ""))) "HTTP/1.1 503 "))
 (test http-trap-arena-500 (bytes.starts-with (. http.out out (http.trap (new http.in "GET / HTTP/1.1\r\n\r\n" 0 "" "" "" "" "" "arena" ""))) "HTTP/1.1 500 "))
 ; the response with "pure-version: V" after its status line, V the app version that answered (docs/reload.md)
@@ -317,11 +317,11 @@
 (test http-frame-bad (and (== (http.frame-bytes "GARBAGE\r\n\r\n") -1) (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 4x\r\n\r\n") -1)))
 (test http-frame-big (and (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n") -2) (== (http.frame-bytes "POST / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n") -2)))
 (test http-framer-spools (let f (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 5000000\r\nexpect: 100-continue\r\n\r\nabc"))
-  (and (and (== (. http.framing len f) 66) (== (. http.framing spool f) 5000000)) (bytes.eq (. http.framing out f) "HTTP/1.1 100 Continue\r\n\r\n"))))
+  (and (== (. http.framing len f) 66) (== (. http.framing spool f) 5000000) (bytes.eq (. http.framing out f) "HTTP/1.1 100 Continue\r\n\r\n"))))
 (test http-framer-small-inline (let f (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc")) (and (== (. http.framing len f) 41) (== (. http.framing spool f) 0))))
 (test http-framer-too-big (bytes.starts-with (. http.framing out (http.framer (http.input "PUT /f HTTP/1.1\r\ncontent-length: 4294967297\r\n\r\n"))) "HTTP/1.1 413 "))
 (test http-body-ref (let r (http.parse (http.input "POST /e HTTP/1.1\r\ncontent-length: 4\r\n\r\nping")) (and (bytes.eq (blob-read (http.body-ref r) 0 10) "ping") (== (http.body-size r) 4))))
-(test http-framer-matches-spec (and (and (and (and (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n")) (and (http.framer-agrees "") (and (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\nping") (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\npi")))) (and (and (http.framer-agrees "GARBAGE\r\n\r\n") (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 4x\r\n\r\n") (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n"))) (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n") (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 5000000\r\nexpect: 100-continue\r\n\r\nabc") (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 4294967297\r\n\r\n"))))) (and (and (and (http.framer-agrees "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.0\r\n\r\n") (http.framer-agrees "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"))) (and (http.framer-agrees "GET / HTTP/1.1\r\nconnection: close\r\nx-a: 1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\r\nx-content-length: 5\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\ncontent-length:\r\n\r\n")))) (and (and (http.framer-agrees "GET /x\r\n\r\n") (and (http.framer-agrees "\r\n\r\n") (http.framer-agrees "GET  HTTP/1.1\r\n\r\n"))) (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 1048577\r\nconnection: close\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\n\n") (http.framer-agrees "GET / HTTP/1.1\nhost: a\r\n\r\nxyz")))))))
+(test http-framer-matches-spec (and (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\nhost: x\r\n") (and (http.framer-agrees "") (and (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\nping") (http.framer-agrees "POST /e HTTP/1.1\r\nContent-Length: 4\r\n\r\npi"))) (and (http.framer-agrees "GARBAGE\r\n\r\n") (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 4x\r\n\r\n") (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 99999999999999999999\r\n\r\n")) (and (http.framer-agrees "POST / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n") (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 5000000\r\nexpect: 100-continue\r\n\r\nabc") (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 4294967297\r\n\r\n")))) (and (http.framer-agrees "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.0\r\n\r\n") (http.framer-agrees "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")) (and (http.framer-agrees "GET / HTTP/1.1\r\nconnection: close\r\nx-a: 1\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\r\nx-content-length: 5\r\n\r\n") (http.framer-agrees "GET / HTTP/1.1\r\ncontent-length:\r\n\r\n"))) (and (http.framer-agrees "GET /x\r\n\r\n") (and (http.framer-agrees "\r\n\r\n") (http.framer-agrees "GET  HTTP/1.1\r\n\r\n")) (and (http.framer-agrees "PUT /f HTTP/1.1\r\ncontent-length: 1048577\r\nconnection: close\r\n\r\n") (and (http.framer-agrees "GET / HTTP/1.1\n\n") (http.framer-agrees "GET / HTTP/1.1\nhost: a\r\n\r\nxyz")))))))
 (test http-frame-pipelined (== (http.frame-bytes "GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n") 19))
 (test http-parse
   (let r (http.parse (http.input "GET /users/7?x=1&q=2 HTTP/1.1
@@ -329,8 +329,8 @@ Host: a
 User-Agent:  curl/8 
 
 "))
-    (and (and (bytes.eq (. http.request method r) "GET") (bytes.eq (. http.request path r) "/users/7"))
-      (and (and (bytes.eq (. http.request query r) "x=1&q=2") (bytes.eq (http.header r "user-agent") "curl/8"))
+    (and (bytes.eq (. http.request method r) "GET") (bytes.eq (. http.request path r) "/users/7")
+      (and (bytes.eq (. http.request query r) "x=1&q=2") (bytes.eq (http.header r "user-agent") "curl/8")
         (and (bytes.eq (http.header r "host") "a") (bytes.eq (http.header r "accept") ""))))))
 (test http-parse-body (bytes.eq (. http.request body (http.parse (http.input "POST /e HTTP/1.1
 content-length: 4
@@ -338,7 +338,7 @@ content-length: 4
 ping"))) "ping"))
 (test http-header-not-substring (bytes.eq (http.header-in "x-host: a\r\nhost: b\r\n" "host") "b"))
 (test http-keep-alive
-  (and (and (http.keep-alive "GET / HTTP/1.1\r\n\r\n") (not (http.keep-alive "GET / HTTP/1.0\r\n\r\n")))
+  (and (http.keep-alive "GET / HTTP/1.1\r\n\r\n") (not (http.keep-alive "GET / HTTP/1.0\r\n\r\n"))
     (and (not (http.keep-alive "GET / HTTP/1.1\r\nConnection: Close\r\n\r\n")) (http.keep-alive "GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n"))))
 (test http-render
   (bytes.eq (http.render (http.with-header (http.text 404 "no\n") "x-a" "1\r\nevil: 2") 0)
@@ -358,8 +358,8 @@ ab")) (and (== (. http.framing len f) 0) (== (. http.framing need f) 43))))
 content-length: 0
 
 "))
-(test http-pct-decode (and (and (bytes.eq (http.pct-decode "a%40b+c%2Fd") "a@b c/d") (bytes.eq (http.pct-decode "100%%41%zz%4") "100%A%zz%4")) (bytes.eq (http.pct-decode "") "")))
-(test http-form (let b "name=ada&x=1&email=a%40b.c&name=bob" (and (and (bytes.eq (http.form b "name") "ada") (bytes.eq (http.form b "email") "a@b.c")) (and (bytes.eq (http.form b "e") "") (bytes.eq (http.form-raw b "x") "1")))))
+(test http-pct-decode (and (bytes.eq (http.pct-decode "a%40b+c%2Fd") "a@b c/d") (bytes.eq (http.pct-decode "100%%41%zz%4") "100%A%zz%4") (bytes.eq (http.pct-decode "") "")))
+(test http-form (let b "name=ada&x=1&email=a%40b.c&name=bob" (and (bytes.eq (http.form b "name") "ada") (bytes.eq (http.form b "email") "a@b.c") (and (bytes.eq (http.form b "e") "") (bytes.eq (http.form-raw b "x") "1")))))
 (test http-status-clamped (bytes.starts-with (http.render (http.respond 42 "") 0) "HTTP/1.1 500 "))
 ; ---- proofs
 (prove http-status-in-range (s) (let c (http.status-code s) (and (>= c 100) (<= c 999))))
@@ -369,4 +369,4 @@ content-length: 0
 (prove http-pct-plain-kept ((s bytes) i) (or (http.pct-at s i) (or (== (bget s i 0) 43) (== (http.pct-byte s i) (bget s i 0)))))
 (prove wrong-http-any-status-kept (s) (== (http.status-code s) s))
 (test http-pct-encode-roundtrips (let s "a b&c=d/é~" (and (bytes.eq (http.pct-encode s) "a%20b%26c%3Dd%2F%C3%A9~") (bytes.eq (http.pct-decode (http.pct-encode s)) s))))
-(test http-qjoin-skips-empty (bytes.eq (http.qjoin (arr 3 i (if (== i 0) (http.qparam "a" "") (if (== i 1) (http.qparam "b" "x y") (http.qparam "c" "1"))))) "?b=x%20y&c=1"))
+(test http-qjoin-skips-empty (bytes.eq (http.qjoin (arr 3 i (if (== i 0) (http.qparam "a" "") (== i 1) (http.qparam "b" "x y") (http.qparam "c" "1")))) "?b=x%20y&c=1"))

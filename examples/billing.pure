@@ -68,8 +68,8 @@
 (def hook-tag ((r http.request)) bytes (mac "stripe-webhook" (stripe.signed (http.header r "stripe-signature") (. http.request body r))))
 (def postmark-tx ((d db) (r http.request) (c config)) http.tx
   (if (not (postmark.webhook-ok (http.header r "authorization") (. config postmark-password c))) (new http.tx d (http.text 401 "no\n"))
-    (if (not (json.valid (. http.request body r))) (new http.tx d (http.text 400 "not JSON\n"))
-      (new http.tx (email.on-event d (postmark.event-of (. http.request body r))) (http.text 200 "ok\n")))))
+    (not (json.valid (. http.request body r))) (new http.tx d (http.text 400 "not JSON\n"))
+      (new http.tx (email.on-event d (postmark.event-of (. http.request body r))) (http.text 200 "ok\n"))))
 (def unsubscribe-tx ((d db) (r http.request)) http.tx
   (let e (http.query r "e") (if (not (email.unsubscribe-ok e (http.query r "t"))) (new http.tx d (http.text 400 "This link is not valid.\n"))
     (new http.tx (db-put d (email.sup-key "broadcast" e) "unsubscribed") (http.text 200 "You are unsubscribed.\n")))))
@@ -82,26 +82,26 @@
   (let m (. http.request method r) (let p (. http.request path r) (let id (path-id p)
     (if (bytes.eq m "POST")
       (if (bytes.eq p "/gyms") (if (< (bytes.count-byte (. http.request body r) 10) 1) (new http.tx d (http.text 400 "name \\n email \\n locale\n")) (created d (. http.request body r)))
-      (if (bytes.eq p "/stripe/webhook") (webhook-tx d r (hook-tag r))
-      (if (bytes.eq p "/postmark/webhook") (postmark-tx d r c)
-      (if (and (bytes.eq (seg p 3) "checkout") (db-has d (gk "g/" id))) (new http.tx (enqueue d (. http.request now r) (make job checkout id)) (http.text 202 "queued\n"))
-        (new http.tx d (http.text 404 "no route\n"))))))
-      (if (and (bytes.eq (seg p 1) "gyms") (db-has d (gk "g/" id))) (new http.tx d (http.text 200 (show d id)))
-        (if (bytes.eq p "/unsubscribe") (unsubscribe-tx d r) (if (bytes.eq p "/jobs") (new http.tx d (http.text 200 (notes d))) (new http.tx d (http.text 404 "no route\n"))))))))))
+      (bytes.eq p "/stripe/webhook") (webhook-tx d r (hook-tag r))
+      (bytes.eq p "/postmark/webhook") (postmark-tx d r c)
+      (and (bytes.eq (seg p 3) "checkout") (db-has d (gk "g/" id))) (new http.tx (enqueue d (. http.request now r) (make job checkout id)) (http.text 202 "queued\n"))
+        (new http.tx d (http.text 404 "no route\n")))
+      (and (bytes.eq (seg p 1) "gyms") (db-has d (gk "g/" id))) (new http.tx d (http.text 200 (show d id)))
+      (bytes.eq p "/unsubscribe") (unsubscribe-tx d r) (bytes.eq p "/jobs") (new http.tx d (http.text 200 (notes d))) (new http.tx d (http.text 404 "no route\n")))))))
 (def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
 
 ; ---- applying an event, once.  Its subscription state comes from Stripe's copy of the event, fetched by id.
 (sum applied (done (db db)) (later)) ; later: what it is about is not known yet (a subscription before its checkout): not marked, retried
 (def sub-state ((s stripe.sub)) bytes
-  (bytes.join (arr 9 i (if (== (% i 2) 1) "\n" (let k (/ i 2) (if (== k 0) (. stripe.sub status s) (if (== k 1) (. stripe.sub id s)
-    (if (== k 2) (. stripe.sub customer s) (if (== k 3) (. stripe.sub price s) (bytes.format-int (. stripe.sub period-end s)))))))))))
+  (bytes.join (arr 9 i (if (== (% i 2) 1) "\n" (let k (/ i 2) (if (== k 0) (. stripe.sub status s) (== k 1) (. stripe.sub id s)
+    (== k 2) (. stripe.sub customer s) (== k 3) (. stripe.sub price s) (bytes.format-int (. stripe.sub period-end s))))))))
 (def apply ((d db) (e stripe.event) now (c config)) applied
   (let t (stripe.event-type e)
     (if (bytes.eq t "checkout.session.completed")
       (let s (stripe.session-of (bytes.slice (stripe.event-body e) (stripe.object e) (json.end (stripe.event-body e) (stripe.object e))))
         (let g (ref-gym (. stripe.session ref s)) (if (or (== g 0) (not (db-has d (gk "g/" g)))) (make applied done d) ; not ours: nothing to do
           (make applied done (db-put d (bytes.concat "sub/" (. stripe.session subscription s)) (be g))))))
-    (if (bytes.starts-with t "customer.subscription.")
+    (bytes.starts-with t "customer.subscription.")
       (let s (stripe.event-sub e) (let gb (db-get d (bytes.concat "sub/" (. stripe.sub id s)) "")
         (if (== (len gb) 0) (make applied later)
           (let g (jobs.at64 gb 0) (let was (line (db-get d (gk "gs/" g) "") 0) (let d2 (db-put d (gk "gs/" g) (sub-state s))
@@ -109,7 +109,7 @@
               (let gy (db-get d (gk "g/" g) "") (make applied done (email.deliver-later d2 now
                 (started-mail c (line gy 1) (line gy 0) (i18n.code (line gy 2)) (* 1000 (if (> (. stripe.sub trial-end s) 0) (. stripe.sub trial-end s) (. stripe.sub period-end s)))))))
               (make applied done d2))))))))
-      (make applied done d)))))
+      (make applied done d))))
 (def process ((d db) (e stripe.event) now (c config)) applied
   (if (stripe.seen d e) (make applied done d)
     (case applied (apply d e now c) (later () (make applied later))
@@ -140,7 +140,7 @@
 (def after-write ((d db) (j jobs.job) (o stripe.out) now) db
   (let n (stripe.next o)
     (if (== n 0) (jobs.done (db-put d (gk "gc/" (job-gym j)) (. stripe.session url (stripe.session-of (stripe.body o)))) j)
-      (if (== n 1) (jobs.retry d j now 8) (note (jobs.fail d j) j (stripe.message o))))))
+      (== n 1) (jobs.retry d j now 8) (note (jobs.fail d j) j (stripe.message o)))))
 (def after-event ((d db) (j jobs.job) (o stripe.event-out) now (c config)) db
   (case stripe.event-out o
     (got (e) (case applied (process d e now c) (done (d2) (jobs.done d2 j)) (later () (jobs.retry d j now 8))))
@@ -163,7 +163,7 @@
 (def nx ((o work-out)) work-next (. work-out next o))
 (def wdb ((o work-out)) db (. work-out db o))
 (test billing-checkout-call (case work-next (nx (work (at (world) "POST" "/gyms/1/checkout" "") (tk 2000) (cfg)))
-  (stripe.write (j q) (and (and (bytes.eq (. stripe.req idempotency-key q) "billing-checkout-1") (bytes.eq (. stripe.req path q) "/v1/checkout/sessions"))
+  (stripe.write (j q) (and (bytes.eq (. stripe.req idempotency-key q) "billing-checkout-1") (bytes.eq (. stripe.req path q) "/v1/checkout/sessions")
     (and (bytes.contains (. stripe.req body q) "client_reference_id=gym-1") (bytes.contains (. stripe.req body q) "metadata%5Bgym_id%5D=1"))))
   (done () 0) (stripe.events (j q) 0) (postmark.send (j q) 0)))
 (def co-job () jobs.job (case work-next (nx (work (at (world) "POST" "/gyms/1/checkout" "") (tk 2000) (cfg))) (stripe.write (j q) j) (done () (jobs.ran (jobs.pick (db-empty) 0 1))) (stripe.events (j q) j) (postmark.send (j q) j)))

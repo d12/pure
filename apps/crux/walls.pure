@@ -13,16 +13,16 @@
 (def add-refusal ((d db) (g gyms) uid) bytes ; CommunityWalls.add_refusal, "" when allowed
   (let manager (is-admin d uid (. gyms id g))
     (if (not (free-gym g)) (if manager "" "You do not have permission to post a wall for this gym")
-      (if (<= uid 0) "Sign in to add or change this gym's walls."
-        (if (or (. users admin (user-row d uid)) (< (wall-count d (. gyms id g)) 2)) ""
-          "Free gyms can have up to 2 walls. Remove one first, or ask your gym to upgrade for more.")))))
-(def pg-array ((a (arr int))) bytes (bytes.cat3 "{" (bytes.join (arr (* 2 (len a)) i (if (== (% i 2) 0) (bytes.format-int (get a (/ i 2) 0)) (if (< (+ i 1) (* 2 (len a))) "," "")))) "}"))
+      (<= uid 0) "Sign in to add or change this gym's walls."
+      (or (. users admin (user-row d uid)) (< (wall-count d (. gyms id g)) 2)) ""
+        "Free gyms can have up to 2 walls. Remove one first, or ask your gym to upgrade for more.")))
+(def pg-array ((a (arr int))) bytes (bytes.cat3 "{" (bytes.join (arr (* 2 (len a)) i (if (== (% i 2) 0) (bytes.format-int (get a (/ i 2) 0)) (< (+ i 1) (* 2 (len a))) "," ""))) "}"))
 (def wall-angles ((q http.request) adjustable lo hi (old bytes) ranged) bytes ; normalize_angles
   (if (not (pg.yes adjustable)) "{}"
     (let given (body-ints q "angles") (let from (if (> (len given) 0) given
-        (if (and (or (== (len (pg-ints old)) 0) ranged) (and (!= lo (pg.none)) (!= hi (pg.none))))
+        (and (or (== (len (pg-ints old)) 0) ranged) (and (!= lo (pg.none)) (!= hi (pg.none))))
           (let lo2 (min (iabs lo) (iabs hi)) (let hi2 (max (iabs lo) (iabs hi)) (let n (+ (/ (- hi2 lo2) 5) 1) (arr (+ n 1) i (if (< i n) (+ lo2 (* 5 i)) hi2)))))
-          (pg-ints old)))
+          (pg-ints old))
       (let ok (search.compact (arr (len from) i (iabs (get from i 0))) (arr (len from) i (if (<= (iabs (get from i 0)) 90) 1 0)))
         (pg-array (sort.unique-ints ok)))))))
 (def iabs (n) (if (< n 0) (- 0 n) n))
@@ -38,21 +38,21 @@
 (def api-add-wall ((x cx)) http.tx ; POST /api/gyms/:gym_slug/create_gym_wall
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let gid (on-gym x) (let g (gyms.get d gid) (let now (. http.request now q)
     (if (== gid 0) (fail d 404 (bytes.concat "Could not find gym " (route.seg q 3)))
-    (if (> (len (add-refusal d g uid)) 0) (fail d 403 (add-refusal d g uid))
-    (if (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to post an adjustable wall")
-    (if (and (bytes.eq (body-str q "type") "spray") (== (len (body-str q "cloudflare_image_id")) 0)) (fail d 422 "Spray walls require an image.")
+    (> (len (add-refusal d g uid)) 0) (fail d 403 (add-refusal d g uid))
+    (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to post an adjustable wall")
+    (and (bytes.eq (body-str q "type") "spray") (== (len (body-str q "cloudflare_image_id")) 0)) (fail d 422 "Spray walls require an image.")
       (let adj (adj-param q) (let lo (body-num q "min_angle" (pg.none)) (let hi (body-num q "max_angle" (pg.none))
         (save-wall d (with gym_walls (gym_walls.blank) (id (gym_walls.next-id d)) (gym_id gid) (scanned_photo_wall (bytes.eq (body-str q "type") "spray"))
             (name (body-str q "name")) (cloudflare_image_id (body-str q "cloudflare_image_id")) (predicted_holds_json (body-str q "predicted_holds_json"))
             (image_width (body-num q "image_width" (pg.none))) (image_height (body-num q "image_height" (pg.none))) (angle_adjustable adj)
             (minimum_angle (if (== lo (pg.none)) lo (iabs lo))) (maximum_angle (if (== hi (pg.none)) hi (iabs hi)))
-            (angles (wall-angles q adj lo hi "" 1)) (created_at now)) g (imgs x) now)))))))))))))))
+            (angles (wall-angles q adj lo hi "" 1)) (created_at now)) g (imgs x) now))))))))))))
 (def find-wall ((x cx)) gym_walls (let w (gym_walls.get (. cx db x) (route.id (. cx q x) 3)) (if (and (gym_walls.has (. cx db x) (. gym_walls id w)) (live-wall w)) w (zero gym_walls))))
 (def api-edit-wall ((x cx)) http.tx ; POST /api/gym_walls/:wall_id/edit_gym_wall
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let w (find-wall x) (let g (gyms.get d (. gym_walls gym_id w)) (let now (. http.request now q)
     (if (== (. gym_walls id w) 0) (fail d 404 (bytes.concat "Could not find gym wall " (route.seg q 3)))
-    (if (not (can-edit-walls d g uid)) (fail d 403 "You do not have permission to update this wall")
-    (if (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to update this wall to be adjustable")
+    (not (can-edit-walls d g uid)) (fail d 403 "You do not have permission to update this wall")
+    (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to update this wall to be adjustable")
       (let manager (is-admin d uid (. gyms id g)) (let adj (if manager (adj-param q) (. gym_walls angle_adjustable w))
         (let lo (if manager (body-num q "min_angle" (pg.none)) (. gym_walls minimum_angle w)) (let hi (if manager (body-num q "max_angle" (pg.none)) (. gym_walls maximum_angle w))
           (save-wall d (with gym_walls w (name (or-default (body-str q "name") (. gym_walls name w)))
@@ -61,20 +61,20 @@
               (image_width (body-num q "image_width" (. gym_walls image_width w))) (image_height (body-num q "image_height" (. gym_walls image_height w)))
               (angle_adjustable adj) (minimum_angle (if (== lo (pg.none)) lo (iabs lo))) (maximum_angle (if (== hi (pg.none)) hi (iabs hi)))
               (angles (if manager (wall-angles q adj lo hi (. gym_walls angles w) (or (!= lo (. gym_walls minimum_angle w)) (!= hi (. gym_walls maximum_angle w)))) (. gym_walls angles w))))
-            g (imgs x) now)))))))))))))))
+            g (imgs x) now)))))))))))))
 (def api-remove-wall ((x cx)) http.tx ; POST /api/gym_walls/:wall_id/destroy_gym_wall: soft delete (deleted_at)
   (let d (. cx db x) (let uid (. cx uid x) (let w (find-wall x) (let g (gyms.get d (. gym_walls gym_id w))
     (if (== (. gym_walls id w) 0) (fail d 404 (bytes.concat "Could not find gym wall " (route.seg (. cx q x) 3)))
-    (if (not (if (free-gym g) (> uid 0) (is-admin d uid (. gyms id g)))) (fail d 403 "You do not have permission to delete this wall")
+    (not (if (free-gym g) (> uid 0) (is-admin d uid (. gyms id g)))) (fail d 403 "You do not have permission to delete this wall")
       (let now (. http.request now (. cx q x))
-        (ok-json (walls-ok (gym_walls.save d (with gym_walls w (deleted_at now) (updated_at now))) d) (json.empty-obj))))))))))
+        (ok-json (walls-ok (gym_walls.save d (with gym_walls w (deleted_at now) (updated_at now))) d) (json.empty-obj)))))))))
 (def api-retired-walls ((x cx)) http.tx ; GET /api/gyms/:gym_slug/retired_gym_walls: wall history is not ported, so none
   (let d (. cx db x) (if (== (on-gym x) 0) (fail d 404 (bytes.concat "Could not find gym " (route.seg (. cx q x) 3))) (ok-json d (json.empty-arr)))))
 
 (def wall-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.post q "/api/gyms/:gym_slug/create_gym_wall") (api-add-wall x)
-    (if (route.post q "/api/gym_walls/:wall_id/edit_gym_wall") (api-edit-wall x)
-    (if (route.post q "/api/gym_walls/:wall_id/destroy_gym_wall") (api-remove-wall x)
-    (if (route.get q "/api/gyms/:gym_slug/retired_gym_walls") (api-retired-walls x)
-      (staff-calls x)))))))
+    (route.post q "/api/gym_walls/:wall_id/edit_gym_wall") (api-edit-wall x)
+    (route.post q "/api/gym_walls/:wall_id/destroy_gym_wall") (api-remove-wall x)
+    (route.get q "/api/gyms/:gym_slug/retired_gym_walls") (api-retired-walls x)
+      (staff-calls x))))

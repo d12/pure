@@ -18,10 +18,10 @@
 (def handle ((d db) (r http.request) (c cfg)) http.tx
   (let p (. http.request path r)
     (if (bytes.eq p "/hello") (new http.tx d (http.text 200 "hello\n"))
-    (if (bytes.eq p "/boom") (new http.tx d (http.text 200 (bytes 100000000000 i 0))) ; more than the arena holds: a trap
-    (if (bytes.starts-with p "/api/")
+    (bytes.eq p "/boom") (new http.tx d (http.text 200 (bytes 100000000000 i 0))) ; more than the arena holds: a trap
+    (bytes.starts-with p "/api/")
       (if (cors.preflight r) (new http.tx d (cors.answer (api-cors) r)) (new http.tx d (cors.apply (api-cors) r (http.json 200 "{\"ok\":true}"))))
-      (new http.tx d (http.text 404 "not found\n")))))))
+      (new http.tx d (http.text 404 "not found\n")))))
 
 ; a busy endpoint's guard without a commit: the framer counts each client against --limit ip=N/MS in memory
 (def framer ((x http.in)) ops.framing (ops.frame-by-ip x (ip.ranges "127.0.0.0/8 ::1") "x-forwarded-for" "ip"))
@@ -46,8 +46,8 @@
           (send (q d3) (new tres d3 0 (make tnext sentry.send j q) ""))
           (skip (d3) (tdone d3 0 (log.kvi "job" (. jobs.job kind j)))))))))))
     (sentry.send (j o x) (tdone (errors.after d j o (. tick.in now x)) 0
-      (log.line (arr 3 i (if (== i 0) "job=error-report" (if (== i 1) (log.kvi "attempt" (. jobs.job attempt j))
-        (log.kv "outcome" (case sentry.out o (sent (id) "sent") (rate-limited (w) "rate-limited") (retry (t s) "retry") (refused (s) "refused") (nonconforming (s b) "nonconforming")))))))))))
+      (log.line (arr 3 i (if (== i 0) "job=error-report" (== i 1) (log.kvi "attempt" (. jobs.job attempt j))
+        (log.kv "outcome" (case sentry.out o (sent (id) "sent") (rate-limited (w) "rate-limited") (retry (t s) "retry") (refused (s) "refused") (nonconforming (s b) "nonconforming"))))))))))
 
 ; ---- tests
 (def tcfg () cfg (new cfg "127.0.0.0/8" 2 "4505" "test"))

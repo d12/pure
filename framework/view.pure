@@ -28,7 +28,7 @@
 (def view.disabled ((n view.node) on) view.node (with view.node n (disabled (!= on 0))))
 (def view.text ((n view.node) (s bytes)) view.node (with view.node n (text s))) ; text before the children
 (def view.attr ((n view.node) (name bytes) (v bytes)) view.node ; any other attribute (html.attr's rules apply)
-  (let a (. view.node attrs n) (with view.node n (attrs (arr (+ (len a) 2) i (if (< i (len a)) (get a i "") (if (== i (len a)) name v)))))))
+  (let a (. view.node attrs n) (with view.node n (attrs (arr (+ (len a) 2) i (if (< i (len a)) (get a i "") (== i (len a)) name v))))))
 ; keys: space-separated key names ("Escape Enter ArrowDown ctrl+s"); pressed on the node or inside it, the shim sends
 ; event kind with value = the key (and prevents the browser's own action for it).  Modifiers: ctrl+ alt+ meta+, and
 ; shift+ before named keys ("shift+Tab"); a printed character comes as itself ("A", "?")
@@ -78,7 +78,7 @@
 
 ; ---- markup.  From the last node to the first, each depth keeps the html of the siblings gathered so far: a node takes
 ; the level below it as its children, then joins its own level.  Nodes deeper than 63 levels are dropped.
-(def view.void ((tag bytes)) (or (or (bytes.eq tag "input") (bytes.eq tag "img")) (or (or (bytes.eq tag "br") (bytes.eq tag "hr")) (bytes.eq tag "meta"))))
+(def view.void ((tag bytes)) (or (bytes.eq tag "input") (bytes.eq tag "img") (or (bytes.eq tag "br") (bytes.eq tag "hr") (bytes.eq tag "meta"))))
 (def view.a ((name bytes) (v bytes)) html.attrs (if (== (len v) 0) (html.no-attrs) (html.attr name v)))
 (def view.attrs ((n view.node)) html.attrs
   (let x (. view.node attrs n)
@@ -89,7 +89,7 @@
 (def view.one ((n view.node) (kids html)) html
   (let tag (. view.node tag n)
     (if (== (len tag) 0) (html.text (. view.node text n))
-      (if (view.void tag) (html.void tag (view.attrs n)) (html.el tag (view.attrs n) (html.cat (html.text (. view.node text n)) kids))))))
+      (view.void tag) (html.void tag (view.attrs n)) (html.el tag (view.attrs n) (html.cat (html.text (. view.node text n)) kids)))))
 (def view.html ((t (arr view.node))) html
   (let n (len t)
     (get (for k 0 n s (arr 65 i (html.empty))
@@ -116,10 +116,10 @@
 (def view.problem ((t (arr view.node)) i) bytes
   (let nd (get t i (view.z)) (let tag (. view.node tag nd)
     (if (and (or (bytes.eq tag "button") (bytes.eq tag "a")) (== (len (view.name t i)) 0)) (bytes.concat tag ": no accessible name (text or aria-label)")
-      (if (and (bytes.eq tag "dialog") (and (== (len (. view.node label nd)) 0) (== (len (view.attr-of nd "aria-labelledby")) 0))) "dialog: no accessible name (aria-labelledby or aria-label)"
-      (if (and (bytes.eq tag "img") (and (== (len (view.attr-of nd "alt")) 0) (not (bytes.eq (view.attr-of nd "role") "presentation")))) "img: no alt text"
-        (if (and (or (or (bytes.eq tag "input") (bytes.eq tag "select")) (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
-          (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") "")))))))
+      (and (bytes.eq tag "dialog") (and (== (len (. view.node label nd)) 0) (== (len (view.attr-of nd "aria-labelledby")) 0))) "dialog: no accessible name (aria-labelledby or aria-label)"
+      (and (bytes.eq tag "img") (and (== (len (view.attr-of nd "alt")) 0) (not (bytes.eq (view.attr-of nd "role") "presentation")))) "img: no alt text"
+      (and (or (bytes.eq tag "input") (bytes.eq tag "select") (bytes.eq tag "textarea")) (and (not (bytes.eq (view.attr-of nd "type") "hidden")) (not (view.labelled t i))))
+        (bytes.concat tag ": no label (aria-label, <label for>, or an enclosing <label>)") ""))))
 (def view.has-id ((t (arr view.node)) (id bytes)) (>= (view.find t id) 0))
 ; an option (role option) on a page with a keyboard-driven combobox or listbox (role combobox/listbox with
 ; data-keydown): the keyboard reaches options through that widget's aria-activedescendant while focus stays on it, so
@@ -132,23 +132,23 @@
   (let n (bytes.split-count ids 32) (for k 0 n ok 1 (and ok (let x (bytes.split-nth ids 32 k) (or (== (len x) 0) (view.has-id t x)))))))
 (def view.level ((tag bytes)) (if (and (== (len tag) 2) (and (== (bget tag 0 0) 104) (and (>= (bget tag 1 0) 49) (<= (bget tag 1 0) 54)))) (- (bget tag 1 0) 48) 0))
 (def view.acts ((tag bytes)) ; elements a keyboard can reach and press, so data-ev on them works without a mouse
-  (or (or (or (bytes.eq tag "button") (bytes.eq tag "a")) (or (bytes.eq tag "input") (bytes.eq tag "select")))
-    (or (or (bytes.eq tag "textarea") (bytes.eq tag "form")) (or (bytes.eq tag "summary") (bytes.eq tag "option")))))
+  (or (bytes.eq tag "button") (bytes.eq tag "a") (or (bytes.eq tag "input") (bytes.eq tag "select"))
+    (or (bytes.eq tag "textarea") (bytes.eq tag "form") (or (bytes.eq tag "summary") (bytes.eq tag "option")))))
 (def view.page-problem ((t (arr view.node)) i) bytes ; what needs the rest of the page: ids, references, heading order
   (let nd (get t i (view.z)) (let tag (. view.node tag nd) (let id (. view.node id nd)
     (if (and (> (len id) 0) (!= (view.find t id) i)) (bytes.concat "duplicate id " id)
-      (if (not (view.refs-ok t (view.attr-of nd "aria-describedby"))) (bytes.concat tag ": aria-describedby names a missing id")
-        (if (not (view.refs-ok t (view.attr-of nd "aria-labelledby"))) (bytes.concat tag ": aria-labelledby names a missing id")
-          (if (and (bytes.eq tag "label") (not (view.refs-ok t (view.attr-of nd "for")))) "label: for names a missing id"
-            (if (and (and (> (len (. view.node ev nd)) 0) (not (view.active-option t nd))) (and (not (view.acts tag)) (== (len (view.attr-of nd "tabindex")) 0)))
-              (bytes.concat tag ": has an event but no keyboard access (use a button or a link)")
-              (if (and (bytes.eq tag "a") (and (== (len (view.attr-of nd "href")) 0) (> (len (. view.node ev nd)) 0))) "a: an event but no href (use a button)"
-                (if (> (bytes.parse-int (view.attr-of nd "tabindex")) 0) (bytes.concat tag ": positive tabindex (changes the tab order)")
-                  (let lv (view.level tag)
-                    (if (== lv 0) ""
-                      (let prev (for k 0 i p 0 (let l (view.level (. view.node tag (get t k (view.z)))) (if (> l 0) l p)))
-                        (if (and (== lv 1) (> (for k 0 i c 0 (+ c (== (view.level (. view.node tag (get t k (view.z)))) 1))) 0)) "h1: a second h1 (one per screen)"
-                          (if (> lv (+ prev 1)) (bytes.cat3 tag ": skips a heading level after h" (bytes.format-int prev)) ""))))))))))))))))
+      (not (view.refs-ok t (view.attr-of nd "aria-describedby"))) (bytes.concat tag ": aria-describedby names a missing id")
+      (not (view.refs-ok t (view.attr-of nd "aria-labelledby"))) (bytes.concat tag ": aria-labelledby names a missing id")
+      (and (bytes.eq tag "label") (not (view.refs-ok t (view.attr-of nd "for")))) "label: for names a missing id"
+      (and (> (len (. view.node ev nd)) 0) (not (view.active-option t nd)) (and (not (view.acts tag)) (== (len (view.attr-of nd "tabindex")) 0)))
+        (bytes.concat tag ": has an event but no keyboard access (use a button or a link)")
+      (and (bytes.eq tag "a") (and (== (len (view.attr-of nd "href")) 0) (> (len (. view.node ev nd)) 0))) "a: an event but no href (use a button)"
+      (> (bytes.parse-int (view.attr-of nd "tabindex")) 0) (bytes.concat tag ": positive tabindex (changes the tab order)")
+        (let lv (view.level tag)
+          (if (== lv 0) ""
+            (let prev (for k 0 i p 0 (let l (view.level (. view.node tag (get t k (view.z)))) (if (> l 0) l p)))
+              (if (and (== lv 1) (> (for k 0 i c 0 (+ c (== (view.level (. view.node tag (get t k (view.z)))) 1))) 0)) "h1: a second h1 (one per screen)"
+                (> lv (+ prev 1)) (bytes.cat3 tag ": skips a heading level after h" (bytes.format-int prev)) "")))))))))
 (def view.problems ((t (arr view.node))) bytes ; every problem, one per line ("" when there are none)
   (bytes.join (arr (len t) k (let q (view.problem t k) (let q (if (> (len q) 0) q (view.page-problem t k))
     (if (> (len q) 0) (bytes.cat4 (bytes.format-int k) ": " q "\n") ""))))))

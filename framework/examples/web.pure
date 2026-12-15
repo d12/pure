@@ -25,7 +25,7 @@
   (if (or (== (len s) 0) (> (len s) 18)) -1
     (for i 0 (len s) n 0 (if (< n 0) n (let c (bget s i 0) (if (and (>= c 48) (<= c 57)) (+ (* n 10) (- c 48)) -1))))))
 (def pow10 (j) ; loop-free so digit code stays in the provable fragment (no loops inside a bytes lambda)
-  (if (== j 0) 1 (if (== j 1) 10 (if (== j 2) 100 (if (== j 3) 1000 (if (== j 4) 10000 (if (== j 5) 100000 (if (== j 6) 1000000 (if (== j 7) 10000000 (if (== j 8) 100000000 (if (== j 9) 1000000000 (if (== j 10) 10000000000 (if (== j 11) 100000000000 (if (== j 12) 1000000000000 (if (== j 13) 10000000000000 (if (== j 14) 100000000000000 (if (== j 15) 1000000000000000 (if (== j 16) 10000000000000000 (if (== j 17) 100000000000000000 1000000000000000000)))))))))))))))))))
+  (if (== j 0) 1 (== j 1) 10 (== j 2) 100 (== j 3) 1000 (== j 4) 10000 (== j 5) 100000 (== j 6) 1000000 (== j 7) 10000000 (== j 8) 100000000 (== j 9) 1000000000 (== j 10) 10000000000 (== j 11) 100000000000 (== j 12) 1000000000000 (== j 13) 10000000000000 (== j 14) 100000000000000 (== j 15) 1000000000000000 (== j 16) 10000000000000000 (== j 17) 100000000000000000 1000000000000000000))
 (def ndigits (n) (for j 1 19 k 1 (if (>= n (pow10 j)) (+ j 1) k)))
 (def digits ((n int)) bytes ; decimal digits of n >= 0
   (let k (ndigits n) (bytes k i (+ 48 (% (/ n (pow10 (- (- k 1) i))) 10)))))
@@ -69,13 +69,13 @@
 (def route ((req http.request) (ua bytes)) http.response
   (let p (. http.request path req) (let n (nsegs p) (let s0 (seg p 0)
     (if (bytes.eq p "/") (index req)
-    (if (and (== n 2) (bytes.eq s0 "hello")) (hello (seg p 1))
-    (if (and (== n 2) (bytes.eq s0 "users")) (if (is req "GET") (user (seg p 1)) (text 405 "GET only\n"))
-    (if (and (== n 3) (bytes.eq s0 "add")) (add (seg p 1) (seg p 2))
-    (if (bytes.eq p "/search") (search req)
-    (if (bytes.eq p "/echo") (echo req)
-    (if (bytes.eq p "/agent") (agent ua)
-      (not-found req))))))))))))
+    (and (== n 2) (bytes.eq s0 "hello")) (hello (seg p 1))
+    (and (== n 2) (bytes.eq s0 "users")) (if (is req "GET") (user (seg p 1)) (text 405 "GET only\n"))
+    (and (== n 3) (bytes.eq s0 "add")) (add (seg p 1) (seg p 2))
+    (bytes.eq p "/search") (search req)
+    (bytes.eq p "/echo") (echo req)
+    (bytes.eq p "/agent") (agent ua)
+      (not-found req))))))
 
 ; integration tests: plain Pure tests calling the handler on constructed requests
 (def req ((method bytes) (path bytes) (query bytes) (body bytes)) http.request (new http.request method path query "user-agent: test\r\n" body 0 "" ""))
@@ -106,7 +106,7 @@
 (prove echo-is-body ((req http.request)) (or (not (is req "POST")) (bytes.eq (. http.response body (echo req)) (. http.request body req))))
 (prove user-status ((id bytes)) (or (== (status-of (user id)) 200) (== (status-of (user id)) 400)))
 ; the whole router: every response has one of four statuses, for every request and header value (own solver ~0.5 s)
-(prove router-status ((req http.request) (ua bytes)) (let s (status-of (route req ua)) (or (or (== s 200) (== s 400)) (or (== s 404) (== s 405)))))
+(prove router-status ((req http.request) (ua bytes)) (let s (status-of (route req ua)) (or (== s 200) (== s 400) (or (== s 404) (== s 405)))))
 (prove wrong-text-always-ok (s (b bytes)) (== (status-of (text s b)) 200))
 ; Whole-router claims (every status of `handle` is one of 200/400/404/405) come back "unknown" from
 ; Z3 in 20 s: a target for the in-tree solver and for induction, not yet a proof.

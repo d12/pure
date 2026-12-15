@@ -1,0 +1,4 @@
+; load: lib/bytes.pure lib/text.pure lib/json.pure lib/sys.pure
+; kit: small functions for a web app (TASKS.md). Every function is pure; tests go at the bottom.
+
+(rec user (id int) (name bytes) (email bytes) (age int) (admin int) (tags (arr bytes)))

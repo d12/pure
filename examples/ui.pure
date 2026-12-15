@@ -35,9 +35,9 @@
 ; ---- events from the shim (framework/ui.pure): the element's data-ev, its data-arg and the field's value
 (def todo.decode ((e ui.ev)) todo.event
   (if (ui.is e "typed") (make todo.event typed (. ui.ev value e))
-    (if (ui.is e "add") (make todo.event add)
-      (if (ui.is e "remove") (make todo.event remove (ui.arg e))
-        (if (ui.is e "saved") (make todo.event saved (ui.ok e)) (make todo.event ignore))))))
+    (ui.is e "add") (make todo.event add)
+    (ui.is e "remove") (make todo.event remove (ui.arg e))
+    (ui.is e "saved") (make todo.event saved (ui.ok e)) (make todo.event ignore)))
 
 ; ---- view: a tree of nodes (framework/view.pure), rendered to the same sealed html as server pages (escaping by
 ; construction, no on* attributes).  Claims read the tree: "while saving, the Add button is disabled" is a field.
@@ -88,11 +88,11 @@
   (== (len (. todo.model items m)) 1)))
 (test todo-blank-add-ignored (let evs (arr 2 i (if (== i 0) (todo.typed "   ") (make todo.event add)))
   (and (== (len (. todo.model items (todo.run evs))) 0) (not (todo.posts (todo.last-fx evs) "")))))
-(test todo-failed-save-says-so (let m (todo.run (arr 3 i (if (== i 0) (todo.typed "a") (if (== i 1) (make todo.event add) (make todo.event saved 0)))))
+(test todo-failed-save-says-so (let m (todo.run (arr 3 i (if (== i 0) (todo.typed "a") (== i 1) (make todo.event add) (make todo.event saved 0))))
   (and (bytes.contains (html.bytes (todo.view m)) "<p role=\"status\">Could not save. Try again.</p>") (== (. todo.model saving m) 0))))
 (test todo-text-is-escaped (bytes.contains (todo.page (arr 2 i (if (== i 0) (todo.typed "<img src=x onerror=alert(1)>") (make todo.event add)))) "&lt;img"))
-(test todo-remove-second (let m (todo.run (arr 7 i (if (== i 0) (todo.typed "a") (if (== i 1) (make todo.event add) (if (== i 2) (make todo.event saved 1)
-    (if (== i 3) (todo.typed "b") (if (== i 4) (make todo.event add) (if (== i 5) (make todo.event saved 1) (todo.decode (ui.event "remove\t1\t"))))))))))
+(test todo-remove-second (let m (todo.run (arr 7 i (if (== i 0) (todo.typed "a") (== i 1) (make todo.event add) (== i 2) (make todo.event saved 1)
+    (== i 3) (todo.typed "b") (== i 4) (make todo.event add) (== i 5) (make todo.event saved 1) (todo.decode (ui.event "remove\t1\t")))))
   (and (== (len (. todo.model items m)) 1) (bytes.eq (get (. todo.model items m) 0 "") "a"))))
 
 ;; the browser entry end to end: one message in, the page and the request out
@@ -119,12 +119,12 @@
 (def todo.removes ((e todo.event)) (case todo.event e (remove (i) 1) (ignore () 0) (typed (t) 0) (add () 0) (saved (ok) 0)))
 (prove todo-items-kept ((m todo.model) (e todo.event) i)
   (let a (. todo.model items m) (let b (. todo.model items (. todo.step model (todo.update m e)))
-    (or (or (todo.removes e) (or (< i 0) (>= i (len a)))) (and (>= (len b) (len a)) (bytes-same (get a i "") (get b i "")))))))
+    (or (todo.removes e) (or (< i 0) (>= i (len a))) (and (>= (len b) (len a)) (bytes-same (get a i "") (get b i "")))))))
 ; remove i takes out item i and nothing else: the items after it move up by one
 (prove todo-remove-drops-one ((m todo.model) i j)
   (let a (. todo.model items m) (let b (. todo.model items (. todo.step model (todo.update m (make todo.event remove i))))
-    (or (or (< i 0) (>= i (len a))) (and (== (len b) (- (len a) 1))
-      (or (or (< j 0) (>= j (len b))) (bytes-same (get b j "") (get a (if (< j i) j (+ j 1)) ""))))))))
+    (or (< i 0) (>= i (len a)) (and (== (len b) (- (len a) 1))
+      (or (< j 0) (>= j (len b)) (bytes-same (get b j "") (get a (if (< j i) j (+ j 1)) ""))))))))
 ; ---- claims about the page itself: the view is a tree of nodes (framework/view.pure), so these read fields, not bytes.
 ; while a save is in flight, the Add button is disabled, after any event
 (prove todo-saving-disables-add ((m todo.model) (e todo.event))
@@ -142,12 +142,12 @@
 ; the same about the whole page, lists included: a free position k stands for every node (framework/view.pure)
 (prove todo-page-saving-disables-add ((m todo.model) (e todo.event) k)
   (let m2 (. todo.step model (todo.update m e)) (let n (view.nth (todo.tree m2) k)
-    (or (or (== (. todo.model saving m2) 0) (not (view.is n "add"))) (. view.node disabled n)))))
+    (or (== (. todo.model saving m2) 0) (not (view.is n "add")) (. view.node disabled n)))))
 (prove todo-page-field-shows-draft ((m todo.model) (s bytes) k)
   (let n (view.nth (todo.tree (. todo.step model (todo.update m (todo.typed s)))) k) (or (not (view.is n "draft")) (bytes-same (. view.node value n) s))))
 (prove wrong-todo-page-add-enabled ((m todo.model) (e todo.event) k) ; refuted by the first random samples, before the solvers
   (let m2 (. todo.step model (todo.update m e)) (let n (view.nth (todo.tree m2) k)
-    (or (or (== (. todo.model saving m2) 0) (not (view.is n "add"))) (not (. view.node disabled n))))))
+    (or (== (. todo.model saving m2) 0) (not (view.is n "add")) (not (. view.node disabled n))))))
 (prove todo-page-one-add ((m todo.model) j k) ; no row of the list ever takes the button's id
   (let t (todo.tree m) (or (== j k) (not (and (view.is (view.nth t j) "add") (view.is (view.nth t k) "add"))))))
 (test todo-page-is-accessible (let m (todo.run (arr 2 i (if (== i 0) (todo.typed "a") (make todo.event add))))
@@ -166,9 +166,9 @@
     (miss ()
       (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
         (html.page 200 (todo.page-at (todo.saved) (. http.request now q)))
-        (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/todos"))
+        (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/todos"))
           (http.json (if (bytes.eq (json.get-str (. http.request body q) "title") "fail") 500 201) "{}")
-          (http.respond 404 "not found\n"))))))
+          (http.respond 404 "not found\n")))))
 (def todo.serve ((x http.in)) http.out (http.send (todo.handle (http.parse x))))
 
 ;; server rendering resumes: the server's markup is exactly what the module's first step shows

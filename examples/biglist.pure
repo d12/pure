@@ -12,8 +12,8 @@
 (def bl.init () bl.model (new bl.model (vlist.new) (arr (bl.count) i (% (shr (* (+ i 1) 2654435761) 7) 11)) ""))
 (sum bl.event (none) (list (e vlist.event)) (typed (v bytes)) (go))
 (def bl.decode ((e ui.ev)) bl.event
-  (if (ui.is e "bl-list") (make bl.event list (vlist.decode "bl-list" e)) (if (ui.is e "bl.jump") (make bl.event typed (. ui.ev value e))
-    (if (ui.is e "bl.go") (make bl.event go) (make bl.event none)))))
+  (if (ui.is e "bl-list") (make bl.event list (vlist.decode "bl-list" e)) (ui.is e "bl.jump") (make bl.event typed (. ui.ev value e))
+    (ui.is e "bl.go") (make bl.event go) (make bl.event none)))
 (rec bl.step (model bl.model) (fx (arr ui.fx)))
 (def bl.update ((m bl.model) (e bl.event)) bl.step
   (case bl.event e

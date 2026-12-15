@@ -24,15 +24,15 @@
 ; Hangul (Unicode 3.12): S = 0xAC00 + (L * 21 + V) * 28 + T
 (def norm.hangul (cp) (and (>= cp 44032) (<= cp 55203)))
 (def norm.hlen (cp) (if (== 0 (% (- cp 44032) 28)) 2 3))
-(def norm.hpart (cp j) (let s (- cp 44032) (if (== j 0) (+ 4352 (/ s 588)) (if (== j 1) (+ 4449 (/ (% s 588) 28)) (+ 4519 (% s 28))))))
+(def norm.hpart (cp j) (let s (- cp 44032) (if (== j 0) (+ 4352 (/ s 588)) (== j 1) (+ 4449 (/ (% s 588) 28)) (+ 4519 (% s 28)))))
 
 ; One code point's full decomposition: its length and its j-th code point.  k = 1: compatibility, else canonical.
 (def norm.entry (cp k) (if (< cp 160) -1 (let o (if k (norm.find (normdata.compat) cp) -1)
   (if (>= o 0) (bor o 1073741824) (norm.find (normdata.canon) cp))))) ; bit 30: the offset is in the compat table
 (def norm.etab (e) bytes (if (band e 1073741824) (normdata.compat) (normdata.canon)))
-(def norm.dlen (cp e) (if (norm.hangul cp) (norm.hlen cp) (if (< e 0) 1 (bget (norm.etab e) (+ (band e 1073741823) 3) 0))))
-(def norm.dpart (cp e j) (if (norm.hangul cp) (norm.hpart cp j) (if (< e 0) cp
-  (norm.u24 (normdata.pool) (* 3 (+ (norm.u32 (norm.etab e) (+ (band e 1073741823) 4)) j))))))
+(def norm.dlen (cp e) (if (norm.hangul cp) (norm.hlen cp) (< e 0) 1 (bget (norm.etab e) (+ (band e 1073741823) 3) 0)))
+(def norm.dpart (cp e j) (if (norm.hangul cp) (norm.hpart cp j) (< e 0) cp
+  (norm.u24 (normdata.pool) (* 3 (+ (norm.u32 (norm.etab e) (+ (band e 1073741823) 4)) j)))))
 
 (def norm.decompose ((cps (arr int)) k) (arr int) ; full decomposition, not yet reordered
   (let n (len cps) (let es (arr n i (norm.entry (get cps i 0) k))
@@ -51,12 +51,12 @@
           (arr n i (get cps (get p i 0) 0))))))))
 
 (def norm.pair (a b) ; the primary composite of a and b, or -1
-  (if (and (and (>= a 4352) (<= a 4370)) (and (>= b 4449) (<= b 4469))) (+ 44032 (* 28 (+ (* 21 (- a 4352)) (- b 4449))))
-    (if (and (and (norm.hangul a) (== 0 (% (- a 44032) 28))) (and (>= b 4520) (<= b 4546))) (+ a (- b 4519))
+  (if (and (>= a 4352) (<= a 4370) (and (>= b 4449) (<= b 4469))) (+ 44032 (* 28 (+ (* 21 (- a 4352)) (- b 4449))))
+    (and (norm.hangul a) (== 0 (% (- a 44032) 28)) (and (>= b 4520) (<= b 4546))) (+ a (- b 4519))
       (let t (normdata.comp) (let n (norm.u32 t 0) (let key (bor (shl a 24) b)
         (let k (for s 0 11 k -1 (let x (shl 1 (- 10 s)) (let o (+ 4 (* 9 (+ k x)))
           (if (and (< (+ k x) n) (<= (bor (shl (norm.u24 t o) 24) (norm.u24 t (+ o 3))) key)) (+ k x) k))))
-          (let o (+ 4 (* 9 k)) (if (and (>= k 0) (== (bor (shl (norm.u24 t o) 24) (norm.u24 t (+ o 3))) key)) (norm.u24 t (+ o 6)) -1)))))))))
+          (let o (+ 4 (* 9 k)) (if (and (>= k 0) (== (bor (shl (norm.u24 t o) 24) (norm.u24 t (+ o 3))) key)) (norm.u24 t (+ o 6)) -1))))))))
 
 (rec norm.st (out (arr int)) (n int) (sp int) (last int)) ; composed so far, its length, the last starter's index, last class
 (def norm.compose ((cps (arr int))) (arr int)

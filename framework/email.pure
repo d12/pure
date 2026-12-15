@@ -19,15 +19,15 @@
 (def email.name ((s bytes) i) bytes ; the lower-case tag name after '<' (or '</') at i
   (let a (+ i (if (== (bget s (+ i 1) 0) 47) 2 1)) (let e (email.name-end s a) (bytes.to-lower (bytes.slice s a (if (< e 0) (len s) e))))))
 (def email.tag-end ((s bytes) i) (let g (bytes.find (bytes.slice s i (len s)) ">") (if (< g 0) -1 (+ i (+ g 1))))) ; index after the '>' of the tag at i
-(def email.is-tag ((s bytes) i) (and (== (bget s i 0) 60) (and (>= (email.tag-end s i) 0) (or (or (email.letter (bget s (+ i 1) 0)) (== (bget s (+ i 1) 0) 33)) (and (== (bget s (+ i 1) 0) 47) (email.letter (bget s (+ i 2) 0)))))))
-(def email.kept ((n bytes)) (or (or (bytes.eq n "strong") (bytes.eq n "b")) (or (or (bytes.eq n "em") (bytes.eq n "i")) (bytes.eq n "u"))))
+(def email.is-tag ((s bytes) i) (and (== (bget s i 0) 60) (and (>= (email.tag-end s i) 0) (or (email.letter (bget s (+ i 1) 0)) (== (bget s (+ i 1) 0) 33) (and (== (bget s (+ i 1) 0) 47) (email.letter (bget s (+ i 2) 0)))))))
+(def email.kept ((n bytes)) (or (bytes.eq n "strong") (bytes.eq n "b") (or (bytes.eq n "em") (bytes.eq n "i") (bytes.eq n "u"))))
 (def email.href-arg ((s bytes) i) ; <a ... href="%N" ...> at i: N-1, else -1
   (let t (bytes.slice s i (email.tag-end s i)) (let h (bytes.find t "href=") (if (< h 0) -1
     (let q (+ h 5) (let o (if (or (== (bget t q 0) 34) (== (bget t q 0) 39)) 1 0) (let d (bget t (+ (+ q o) 1) 0)
       (if (and (== (bget t (+ q o) 0) 37) (and (>= d 49) (<= d 57))) (- d 49) -1))))))))
 (def email.opener ((s bytes) i) ; an allowed opening tag at i: 1 a kept element, 2 <br>, 3 <a href="%N">, else 0
   (if (or (not (email.is-tag s i)) (== (bget s (+ i 1) 0) 47)) 0
-    (let n (email.name s i) (if (email.kept n) 1 (if (bytes.eq n "br") 2 (if (and (bytes.eq n "a") (>= (email.href-arg s i) 0)) 3 0))))))
+    (let n (email.name s i) (if (email.kept n) 1 (bytes.eq n "br") 2 (and (bytes.eq n "a") (>= (email.href-arg s i) 0)) 3 0))))
 (def email.next-open ((s bytes) p) (let r (while i p (len s) r -1 (< r 0) (if (> (email.opener s i) 0) i -1)) (if (< r 0) (len s) r)))
 (def email.close-of ((s bytes) o) (arr int) ; where the element opened at o ends: [start of its close tag, index after it]
   (let e (email.tag-end s o)
@@ -46,8 +46,8 @@
 (def email.element ((s bytes) o (args (arr bytes))) html
   (let k (email.opener s o) (let e (email.tag-end s o) (let c (get (email.close-of s o) 0 (len s)) (let inner (email.piece (bytes.slice s e c) args)
     (if (== k 2) (html.void "br" (html.no-attrs))
-      (if (== k 3) (html.el "a" (html.attr "href" (get args (email.href-arg s o) "")) inner)
-        (html.el (email.name s o) (html.no-attrs) inner))))))))
+      (== k 3) (html.el "a" (html.attr "href" (get args (email.href-arg s o) "")) inner)
+        (html.el (email.name s o) (html.no-attrs) inner)))))))
 (def email.rich ((tpl bytes) (args (arr bytes))) html
   (let n (email.units tpl)
     (html.join (arr (+ 1 (* 2 n)) j (let m (/ j 2)
@@ -60,12 +60,12 @@
 ; ---- the plain-text part, from the HTML a template made: tags removed, <br> and block ends become line breaks,
 ; a link becomes "label (url)", the five entities html.esc writes are decoded, <head> is dropped, at most one empty line
 (def email.at ((s bytes) i (w bytes)) (bytes.match-at s w i))
-(def email.ent-len ((s bytes) i) (if (email.at s i "&amp;") 5 (if (or (email.at s i "&lt;") (email.at s i "&gt;")) 4 (if (email.at s i "&quot;") 6 (if (email.at s i "&#39;") 5 1)))))
-(def email.ent ((s bytes) i) bytes (if (email.at s i "&amp;") "&" (if (email.at s i "&lt;") "<" (if (email.at s i "&gt;") ">" (if (email.at s i "&quot;") "\"" (if (email.at s i "&#39;") "'" "&"))))))
+(def email.ent-len ((s bytes) i) (if (email.at s i "&amp;") 5 (or (email.at s i "&lt;") (email.at s i "&gt;")) 4 (email.at s i "&quot;") 6 (email.at s i "&#39;") 5 1))
+(def email.ent ((s bytes) i) bytes (if (email.at s i "&amp;") "&" (email.at s i "&lt;") "<" (email.at s i "&gt;") ">" (email.at s i "&quot;") "\"" (email.at s i "&#39;") "'" "&"))
 (def email.unesc ((s bytes)) bytes
   (let am (bytes.scan-max (arr (len s) i (if (== (bget s i 0) 38) i -1)))
-    (flat (len s) i (let a (get am i -1) (if (== a i) (email.ent s i) (if (and (>= a 0) (< (- i a) (email.ent-len s a))) "" (bytes 1 k (bget s i 0))))))))
-(def email.block-end ((n bytes)) (or (or (or (bytes.eq n "/p") (bytes.eq n "/div")) (or (bytes.eq n "/tr") (bytes.eq n "/table"))) (or (or (bytes.eq n "/ul") (bytes.eq n "/ol")) (bytes.starts-with n "/h"))))
+    (flat (len s) i (let a (get am i -1) (if (== a i) (email.ent s i) (and (>= a 0) (< (- i a) (email.ent-len s a))) "" (bytes 1 k (bget s i 0)))))))
+(def email.block-end ((n bytes)) (or (bytes.eq n "/p") (bytes.eq n "/div") (or (bytes.eq n "/tr") (bytes.eq n "/table")) (or (bytes.eq n "/ul") (bytes.eq n "/ol") (bytes.starts-with n "/h"))))
 (def email.close-name ((s bytes) i) bytes (if (== (bget s (+ i 1) 0) 47) (bytes.concat "/" (email.name s i)) (email.name s i)))
 (def email.href ((s bytes) a) bytes ; the decoded href of the <a> at a
   (let t (bytes.slice s a (email.tag-end s a)) (let h (bytes.find t "href=\"") (if (< h 0) ""
@@ -75,8 +75,8 @@
     (if (or (== (len u) 0) (or (bytes.eq u label) (bytes.starts-with u "#"))) "" (bytes.cat3 " (" u ")")))))))
 (def email.tag-text ((s bytes) i (anchors (arr int))) bytes
   (let n (email.close-name s i)
-    (if (bytes.eq n "br") "\n" (if (email.block-end n) "\n\n" (if (bytes.eq n "li") "\n- " (if (bytes.eq n "hr") "\n\n" (if (bytes.eq n "/td") " "
-      (if (bytes.eq n "/a") (email.link-end s i anchors) ""))))))))
+    (if (bytes.eq n "br") "\n" (email.block-end n) "\n\n" (bytes.eq n "li") "\n- " (bytes.eq n "hr") "\n\n" (bytes.eq n "/td") " "
+      (bytes.eq n "/a") (email.link-end s i anchors) "")))
 (def email.text1 ((s bytes)) bytes ; one pass: tags translated, entities decoded, head and style dropped
   (let n (len s)
     (let lt (bytes.scan-max (arr n i (if (email.is-tag s i) i -1)))
@@ -86,10 +86,10 @@
     (let am (bytes.scan-max (arr n i (if (== (bget s i 0) 38) i -1)))
       (flat n i (let o (get lt i -1)
         (if (== o i) (if (> (get ho i -1) (get hc (- i 1) -1)) "" (email.tag-text s i an))
-        (if (and (>= o 0) (< i (email.tag-end s o))) ""
-        (if (> (get ho i -1) (get hc i -1)) ""
-        (let a (get am i -1) (if (== a i) (email.ent s i) (if (and (>= a 0) (< (- i a) (email.ent-len s a))) ""
-          (let c (bget s i 0) (if (or (== c 10) (== c 13)) "" (bytes 1 k c))))))))))))))))))
+        (and (>= o 0) (< i (email.tag-end s o))) ""
+        (> (get ho i -1) (get hc i -1)) ""
+        (let a (get am i -1) (if (== a i) (email.ent s i) (and (>= a 0) (< (- i a) (email.ent-len s a))) ""
+          (let c (bget s i 0) (if (or (== c 10) (== c 13)) "" (bytes 1 k c)))))))))))))))
 (def email.tidy ((t bytes)) bytes ; no space at a line's start, at most one empty line, none at the ends
   (let sp (bytes.scan-max (arr (len t) i (if (or (== (bget t i 0) 10) (!= (bget t i 0) 32)) i -1))) ; last byte that is a newline or not a space
     (let u (flat (len t) i (let c (bget t i 0) (if (and (== c 32) (let p (get sp i -1) (or (< p 0) (== (bget t p 0) 10)))) "" (bytes 1 k c))))
@@ -163,7 +163,7 @@
     (nonconforming (s b) (jobs.fail d j))))
 
 ; ---- tests
-(test email-rich (bytes.eq (html.bytes (email.rich "Hi <strong>%1</strong>, <a href=\"%2\" style=\"color: red\">pay %3</a><br>now <first>&</first> <script>x</script>" (arr 3 i (if (== i 0) "<Ada>" (if (== i 1) "https://pay.example/x?a=1&b=2" "$5")))))
+(test email-rich (bytes.eq (html.bytes (email.rich "Hi <strong>%1</strong>, <a href=\"%2\" style=\"color: red\">pay %3</a><br>now <first>&</first> <script>x</script>" (arr 3 i (if (== i 0) "<Ada>" (== i 1) "https://pay.example/x?a=1&b=2" "$5"))))
   "Hi <strong>&lt;Ada&gt;</strong>, <a href=\"https://pay.example/x?a=1&amp;b=2\">pay $5</a><br>now &amp; x"))
 (test email-rich-js-href (bytes.eq (html.bytes (email.rich "<a href=\"%1\">go</a>" (arr 1 i "javascript:alert(1)"))) "<a href=\"#\">go</a>"))
 (test email-rich-plain (bytes.eq (html.bytes (email.rich "5 < 6 and %1" (arr 1 i "<b>"))) "5 &lt; 6 and &lt;b&gt;"))

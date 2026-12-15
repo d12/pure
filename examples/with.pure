@@ -11,10 +11,10 @@
 (def renamed ((a account) (n bytes)) account (with account a (name n) (email (bytes.concat n "@example.com"))))
 
 (test with-keeps-others (let a (promote (renamed (blank) "ada"))
-  (and (and (. account admin a) (bytes.eq (. account theme a) "classic")) (and (bytes.eq (. account email a) "ada@example.com") (== (. account logins a) 0)))))
+  (and (. account admin a) (bytes.eq (. account theme a) "classic") (and (bytes.eq (. account email a) "ada@example.com") (== (. account logins a) 0)))))
 (test with-reads-the-old-value (== (. account logins (seen (seen (blank)))) 2))
 ; every field not named is the old value, for every record
 (prove with-only-admin ((a account)) (let b (promote a)
-  (and (and (== (. account id b) (. account id a)) (bytes-same (. account name b) (. account name a)))
-    (and (and (bytes-same (. account email b) (. account email a)) (bytes-same (. account theme b) (. account theme a))) (== (. account logins b) (. account logins a))))))
+  (and (== (. account id b) (. account id a)) (bytes-same (. account name b) (. account name a))
+    (and (bytes-same (. account email b) (. account email a)) (bytes-same (. account theme b) (. account theme a)) (== (. account logins b) (. account logins a))))))
 (prove wrong-with-keeps-admin ((a account)) (== (. account admin (promote a)) (. account admin a)))

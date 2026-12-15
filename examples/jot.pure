@@ -12,8 +12,8 @@
       (outbox.new (if ok (json.get-str flags "device") "")) "" 0))))
 (sum jot.event (none) (input (v bytes)) (add) (box (e outbox.event)))
 (def jot.decode ((e ui.ev)) jot.event
-  (if (ui.is e "jot.input") (make jot.event input (. ui.ev value e)) (if (ui.is e "jot.add") (make jot.event add)
-    (make jot.event box (outbox.decode "jot" e)))))
+  (if (ui.is e "jot.input") (make jot.event input (. ui.ev value e)) (ui.is e "jot.add") (make jot.event add)
+    (make jot.event box (outbox.decode "jot" e))))
 (rec jot.step (model jot.model) (box outbox.step))
 (def jot.with-box ((m jot.model) (s outbox.step)) jot.step ; an answered note: saved (2xx) or counted as refused
   (let ok (and (. outbox.step done s) (and (>= (. outbox.step status s) 200) (< (. outbox.step status s) 300))) (let xs (. jot.model saved m) (let n (len xs)
@@ -32,7 +32,7 @@
 (def jot.status ((m jot.model)) bytes
   (let b (. jot.model box m) (let n (outbox.count b) (let w (if (== n 1) "1 note" (bytes.concat (bytes.format-int n) " notes"))
     (if (not (. outbox.state online b)) (if (== n 0) "Offline. New notes will be saved when you're back." (bytes.concat "Offline. " (bytes.concat w " will be saved when you're back.")))
-      (if (> n 0) (bytes.cat3 "Saving " w "…") "All saved."))))))
+      (> n 0) (bytes.cat3 "Saving " w "…") "All saved.")))))
 (def jot.tree ((m jot.model)) (arr view.node)
   (let xs (. jot.model saved m) (let ps (. outbox.state items (. jot.model box m))
     (view.cat4
@@ -80,18 +80,18 @@
 (def jot.save ((d db) (body bytes)) http.tx
   (let key (json.get-str body "key") (let t (bytes.trim (bytes.slice (json.get-str body "text") 0 2000)) (let seen (outbox.seen d key)
     (if (> (len seen) 0) (new http.tx d (http.json 200 seen)) ; sent again: the same answer, nothing stored twice
-      (if (or (== (len key) 0) (== (len t) 0)) (new http.tx d (http.json 422 "{\"errors\":[1]}"))
+      (or (== (len key) 0) (== (len t) 0)) (new http.tx d (http.json 422 "{\"errors\":[1]}"))
         (let id (+ (jot.last d) 1) (let a (json.bytes (json.obj (json.f "id" (json.int id))))
-          (new http.tx (outbox.mark (db-put (db-put d (bytes.concat "jn/" (jot.be64 id)) t) "jn#" (jot.be64 id)) key a) (http.json 201 a))))))))))
+          (new http.tx (outbox.mark (db-put (db-put d (bytes.concat "jn/" (jot.be64 id)) t) "jn#" (jot.be64 id)) key a) (http.json 201 a)))))))))
 (def jot.handle ((d db) (q http.request)) http.tx
   (case assets.hit (assets.try q "ui")
     (hit (r) (new http.tx d r))
     (miss () (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
       (let flags (json.bytes (json.obj (json.f+ (json.f "device" (json.str (bytes.hex (bytes.slice (. http.request entropy q) 0 8)))) (json.f "notes" (json.strs (jot.notes d))))))
         (new http.tx d (html.page 200 (ui.doc "Notes" (ui.offline "/sw.js") "/ui.js" (ui.mount "/jot.wasm" flags (. http.request now q) (view.html (jot.tree (jot.boot flags))))))))
-      (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/api/notes")) (jot.save d (. http.request body q))
-        (new http.tx d (http.respond 404 "not found\n")))))))
+      (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/api/notes")) (jot.save d (. http.request body q))
+        (new http.tx d (http.respond 404 "not found\n"))))))
 (def jot.serve ((d db) (x http.in)) http.dbout (http.send-tx (jot.handle d (http.parse x))))
 (test jot-server-stores-once (let a (jot.save (db-empty) "{\"key\":\"d:1\",\"text\":\"milk\"}") (let b (jot.save (. http.tx db a) "{\"key\":\"d:1\",\"text\":\"milk\"}")
-  (and (and (== (. http.response status (. http.tx res a)) 201) (== (. http.response status (. http.tx res b)) 200))
+  (and (== (. http.response status (. http.tx res a)) 201) (== (. http.response status (. http.tx res b)) 200)
     (and (== (len (jot.notes (. http.tx db b))) 1) (bytes.eq (. http.response body (. http.tx res b)) "{\"id\":1}"))))))

@@ -9,10 +9,10 @@
 (def ta.main ((x ta.in)) ta.out
   (lets args (. ta.in args x) files (sys.positional args (arr 1 i "--min")) min (sys.option args "--min" "1")
     (if (or (!= (len files) 1) (not (bytes.is-int min))) (ta.fail "usage: tally FILE [--min N]\n" 64)
-      (if (== (. ta.in step x) 0) (new ta.out "" "" 0 1 files)
+      (== (. ta.in step x) 0) (new ta.out "" "" 0 1 files)
         (let f (get (. ta.in files x) 0 (zero sys.file))
           (if (not (. sys.file ok f)) (ta.fail (bytes.cat3 "error: cannot read " (. sys.file path f) "\n") 1)
-            (new ta.out (ta.report (sys.lines (. sys.file data f)) (bytes.parse-int min)) "" 0 0 (arr 0 i ""))))))))
+            (new ta.out (ta.report (sys.lines (. sys.file data f)) (bytes.parse-int min)) "" 0 0 (arr 0 i "")))))))
 (def ta.report ((lines (arr bytes)) min) bytes
   (lets ls (sort.bytes lines) n (len ls)
     (bytes.join (arr n i
@@ -24,12 +24,12 @@
 (def ta.none () (arr sys.file) (arr 0 i (zero sys.file)))
 (test ta-asks-to-read (bytes.eq (get (. ta.out read (ta.run (arr 1 i "f") 0 (ta.none))) 0 "") "f"))
 (test ta-usage (== (. ta.out code (ta.run (arr 0 i "") 0 (ta.none))) 64))
-(test ta-counts (bytes.eq (. ta.out out (ta.run (arr 3 i (if (== i 0) "f" (if (== i 1) "--min" "2"))) 1 (arr 1 i (new sys.file "f" 1 "b\na\nb\n"))))
+(test ta-counts (bytes.eq (. ta.out out (ta.run (arr 3 i (if (== i 0) "f" (== i 1) "--min" "2")) 1 (arr 1 i (new sys.file "f" 1 "b\na\nb\n"))))
   "     2  b\n"))
 (test ta-unreadable (== (. ta.out code (ta.run (arr 1 i "f") 1 (arr 1 i (new sys.file "f" 0 "")))) 1))
 
 ; Collections without recursion (docs/language.md, section 6): the idioms the table there names, checked here.
-(def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (if (== i 1) "ann" (if (== i 2) "bo" (if (== i 3) "ann" "cy"))))))
+(def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (== i 1) "ann" (== i 2) "bo" (== i 3) "ann" "cy")))
 (def ta.vals () (arr int) (arr 5 i (* 10 (+ i 1))))
 (def ta.sum-by ((keys (arr bytes)) (vals (arr int))) (arr int) ; per distinct key, in order of first appearance
   (lets g (sort.group-bytes keys) (for i 0 (len keys) s (arr (sort.groups g) j 0) (let d (get g i 0) (set s d (+ (get s d 0) (get vals i 0)))))))
@@ -51,10 +51,10 @@
   (for i 0 (len ls) s (new ta.st -1 0 (arr (len ls) j -1) (arr (len ls) j 0))
     (lets l (get ls i "") g (. ta.st group s) hdr (== (bget l 0 0) 72)
       (if hdr (new ta.st (+ g 1) (. ta.st err s) (set (. ta.st owner s) i (+ g 1)) (. ta.st sums s))
-        (if (< g 0) (new ta.st g (if (== (. ta.st err s) 0) (+ i 1) (. ta.st err s)) (. ta.st owner s) (. ta.st sums s))
+        (< g 0) (new ta.st g (if (== (. ta.st err s) 0) (+ i 1) (. ta.st err s)) (. ta.st owner s) (. ta.st sums s))
           (new ta.st g (. ta.st err s) (set (. ta.st owner s) i g)
-            (set (. ta.st sums s) g (+ (get (. ta.st sums s) g 0) (bytes.parse-int (bytes.trim l))))))))))
+            (set (. ta.st sums s) g (+ (get (. ta.st sums s) g 0) (bytes.parse-int (bytes.trim l)))))))))
 (test ta-groups (let s (ta.groups (sys.lines "H a\n  2\n  3\nH b\n  4\n"))
-  (and (and (== (. ta.st group s) 1) (== (. ta.st err s) 0)) (and (== (get (. ta.st sums s) 0 0) 5) (and (== (get (. ta.st sums s) 1 0) 4) (== (get (. ta.st owner s) 4 -1) 1))))))
+  (and (== (. ta.st group s) 1) (== (. ta.st err s) 0) (and (== (get (. ta.st sums s) 0 0) 5) (and (== (get (. ta.st sums s) 1 0) 4) (== (get (. ta.st owner s) 4 -1) 1))))))
 (test ta-groups-err (== (. ta.st err (ta.groups (sys.lines "  1\nH a\n  7\n  x\n"))) 1))
 (test ta-groups-big (== (get (. ta.st sums (ta.groups (arr 2001 i (if (== i 0) "H a" "  1")))) 0 0) 2000))

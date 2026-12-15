@@ -8,12 +8,12 @@
   (arr (min (len as) (len bs)) i (new pair<A,B> (get as i (zero A)) (get bs i (zero B))))))
 
 (rec player (name bytes) (points int))
-(def players () (arr player) (arr 4 i (new player (if (== i 0) "ann" (if (== i 1) "bo" (if (== i 2) "cy" "di"))) (% (* i 7) 5))))
+(def players () (arr player) (arr 4 i (new player (if (== i 0) "ann" (== i 1) "bo" (== i 2) "cy" "di") (% (* i 7) 5))))
 (def best ((ps (arr player)) k) (arr player) (top-k<player> ps (arr (len ps) i (. player points (get ps i (zero player)))) k))
 (def parse-age ((s bytes)) result<int,bytes> (if (bytes.is-int s) (make result<int,bytes> ok (bytes.parse-int s)) (make result<int,bytes> err (bytes.concat "not a number: " s))))
 
 (test generics-top (let b (best (players) 2) (and (== (len b) 2) (and (bytes-same (. player name (get b 0 (zero player))) "cy") (bytes-same (. player name (get b 1 (zero player))) "bo")))))
-(test generics-top-bytes (bytes-same (bytes.join (top-k<bytes> (arr 3 i (if (== i 0) "x" (if (== i 1) "y" "z"))) (arr 3 i i) 5)) "zyx"))
+(test generics-top-bytes (bytes-same (bytes.join (top-k<bytes> (arr 3 i (if (== i 0) "x" (== i 1) "y" "z")) (arr 3 i i) 5)) "zyx"))
 (test generics-zip (let z (zip<bytes,int> (arr 2 i (if (== i 0) "p" "q")) (arr 3 i (* i 10)))
   (and (== (len z) 2) (and (bytes-same (. pair<bytes,int> a (get z 1 (zero pair<bytes,int>))) "q") (== (. pair<bytes,int> b (get z 1 (zero pair<bytes,int>))) 10)))))
 (test generics-result (and (== (result.get<int,bytes> (parse-age "42") 0) 42)

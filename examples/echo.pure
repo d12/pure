@@ -32,8 +32,8 @@
                       (arr (+ (len kept) (len open)) k (if (< k (len kept)) (get (. echo.st ids st) (get kept k 0) 0) (. sys.conn id (get cs (get open (- k (len kept)) 0) (new sys.conn 0 0 "" "" 1)))))
                       (arr (+ (len kept) (len open)) k (if (< k (len kept)) (get (. echo.st rest st) (get kept k 0) "")
                         (let t (get texts (get open (- k (len kept)) 0) "") (let ls (sys.split t 10) (get ls (- (len ls) 1) ""))))))
-                    (new echo.out "" (if (sys.stopping (. echo.in signals x)) "echo: stopping\n" (if (> lp 0) (bytes.cat3 "listening on " (bytes.format-int lp) "\n") (if (== lp 0) "echo: cannot listen\n" "")))
-                      (== lp 0) (and (and (!= lp 0) (< ended (. echo.st max st))) (not (sys.stopping (. echo.in signals x)))) st2 (arr 0 i (new sys.listen "" 0)) rep -1)))))))))))))
+                    (new echo.out "" (if (sys.stopping (. echo.in signals x)) "echo: stopping\n" (> lp 0) (bytes.cat3 "listening on " (bytes.format-int lp) "\n") (== lp 0) "echo: cannot listen\n" "")
+                      (== lp 0) (and (!= lp 0) (< ended (. echo.st max st)) (not (sys.stopping (. echo.in signals x)))) st2 (arr 0 i (new sys.listen "" 0)) rep -1)))))))))))))
 
 (def echo.at ((st echo.st) (cs (arr sys.conn))) echo.out (echo.main (new echo.in (arr 0 i "") 1 st (arr 0 i 0) cs 0)))
 (test echo-listens (let o (echo.main (new echo.in (sys.split "7000 --max 3" 32) 0 (new echo.st 0 0 (arr 0 i 0) (arr 0 i "")) (arr 0 i 0) (arr 0 i (new sys.conn 0 0 "" "" 0)) 0))

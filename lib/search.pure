@@ -22,25 +22,25 @@
 (def search.entry (cp) ; offset of the last entry whose start is <= cp (cp >= 128: the first entry starts there)
   (let n (search.u32 0) (+ 4 (* 8 (for t 0 13 k 0 (let b (shl 1 (- 12 t)) (if (and (< (+ k b) n) (<= (search.start (+ k b)) cp)) (+ k b) k)))))))
 (def search.utf8 (c) bytes ; the UTF-8 encoding of code point c
-  (let n (if (< c 128) 1 (if (< c 2048) 2 (if (< c 65536) 3 4)))
-    (bytes n i (if (== i 0) (bor (if (== n 1) 0 (if (== n 2) 192 (if (== n 3) 224 240))) (shr c (* 6 (- n 1)))) (bor 128 (band (shr c (* 6 (- (- n 1) i))) 63))))))
+  (let n (if (< c 128) 1 (< c 2048) 2 (< c 65536) 3 4)
+    (bytes n i (if (== i 0) (bor (if (== n 1) 0 (== n 2) 192 (== n 3) 224 240) (shr c (* 6 (- n 1)))) (bor 128 (band (shr c (* 6 (- (- n 1) i))) 63))))))
 (def search.ascii-gone (c) ; ASCII bytes the fold removes: controls and [[:punct:]]
-  (or (or (< c 32) (== c 127)) (or (or (and (>= c 33) (<= c 47)) (and (>= c 58) (<= c 64))) (or (and (>= c 91) (<= c 96)) (and (>= c 123) (<= c 126))))))
+  (or (< c 32) (== c 127) (or (and (>= c 33) (<= c 47)) (and (>= c 58) (<= c 64)) (or (and (>= c 91) (<= c 96)) (and (>= c 123) (<= c 126))))))
 (def search.ascii (c) bytes
   (if (and (>= c 65) (<= c 90)) (bytes 1 k (+ c 32))
-    (if (or (== c 32) (and (>= c 9) (<= c 13))) " " (if (search.ascii-gone c) "" (bytes 1 k c)))))
+    (or (== c 32) (and (>= c 9) (<= c 13))) " " (search.ascii-gone c) "" (bytes 1 k c)))
 (def search.piece ((s bytes) i ok) bytes ; the fold of the code point starting at byte i ("" inside one); ok: s is valid UTF-8
   (let c (bget s i 0)
-    (if (< c 128) (search.ascii c) (if (not ok) (bytes 1 k c) (if (< c 192) ""
-      (let n (if (< c 224) 2 (if (< c 240) 3 4))
+    (if (< c 128) (search.ascii c) (not ok) (bytes 1 k c) (< c 192) ""
+      (let n (if (< c 224) 2 (< c 240) 3 4)
         (let cp (for j 1 n v (band c (shr 127 n)) (bor (shl v 6) (band (bget s (+ i j) 0) 63)))
           (let e (search.entry cp) (let kind (search.b (+ e 3)) (let data (search.u32 (+ e 4))
-            (if (== kind 0) (bytes.slice s i (+ i n)) (if (== kind 1) "" (if (== kind 2) " "
-              (if (== kind 3) (search.utf8 (+ cp (- data (shl (shr data 31) 32))))
-                (let p (+ (+ 4 (* 8 (search.u32 0))) (shr data 8)) (bytes (band data 255) j (search.b (+ p j))))))))))))))))))
+            (if (== kind 0) (bytes.slice s i (+ i n)) (== kind 1) "" (== kind 2) " "
+              (== kind 3) (search.utf8 (+ cp (- data (shl (shr data 31) 32))))
+                (let p (+ (+ 4 (* 8 (search.u32 0))) (shr data 8)) (bytes (band data 255) j (search.b (+ p j)))))))))))))
 (def search.squash ((t bytes)) bytes ; runs of spaces to one space, none at either end
   (let last (for i 0 (len t) l -1 (if (!= (bget t i 0) 32) i l))
-    (if (== 0 (while i 0 (len t) bad 0 (== bad 0) (and (== (bget t i 0) 32) (or (or (== i 0) (> i last)) (== (bget t (- i 1) 0) 32))))) t
+    (if (== 0 (while i 0 (len t) bad 0 (== bad 0) (and (== (bget t i 0) 32) (or (== i 0) (> i last) (== (bget t (- i 1) 0) 32))))) t
       (flat (+ last 1) i (let c (bget t i 0) (if (and (== c 32) (or (== i 0) (== (bget t (- i 1) 0) 32))) "" (bytes 1 k c)))))))
 (def search.fold ((s bytes)) bytes (let ok (bytes.utf8-ok s) (search.squash (flat (len s) i (search.piece s i ok)))))
 
@@ -63,8 +63,8 @@
 (def search.need ((fq bytes)) (arr int) ; trigrams every text containing fq (folded, not empty) has, as search matches it
   (if (< (len fq) 3) (search.grams (bytes.concat "\n" fq)) (search.grams fq)))
 (def search.tier ((doc bytes) (fq bytes)) ; 0 to 4 as above, 5 if fq does not occur
-  (if (bytes.contains doc (bytes.cat3 "\n" fq "\n")) 0 (if (bytes.contains doc (bytes.cat3 "\n" fq " ")) 1
-    (if (bytes.contains doc (bytes.concat "\n" fq)) 2 (if (bytes.contains doc (bytes.concat " " fq)) 3 (if (bytes.contains doc fq) 4 5))))))
+  (if (bytes.contains doc (bytes.cat3 "\n" fq "\n")) 0 (bytes.contains doc (bytes.cat3 "\n" fq " ")) 1
+    (bytes.contains doc (bytes.concat "\n" fq)) 2 (bytes.contains doc (bytes.concat " " fq)) 3 (bytes.contains doc fq) 4 5))
 (def search.worst ((fq bytes)) (if (< (len fq) 3) 3 4)) ; the last tier that matches: short queries match word starts only
 (def search.score (common nq nr) (/ (* 1000 common) (max 1 (- (+ nq nr) common)))) ; pg_trgm similarity, in 1/1000
 
@@ -132,23 +132,23 @@
                     (let best (ints.merge-sort (search.compact keys (arr m j (>= (get keys j 0) 0))))
                       (arr (min (max 0 limit) (len best)) k (let x (get best k 0) (new search.hit (band x 17592186044415) (- 1000 (shr x 44)))))))))))))))))))))
 (test search-fold-ascii (and (bytes-same (search.fold "  Joe's   Climbing-GYM! ") "joes climbinggym") (bytes-same (search.fold "") "")))
-(test search-fold-accents (and (and (bytes-same (search.fold "Smíchoff") "smichoff") (bytes-same (search.fold "Straße Œuvre") "strasse oeuvre"))
+(test search-fold-accents (and (bytes-same (search.fold "Smíchoff") "smichoff") (bytes-same (search.fold "Straße Œuvre") "strasse oeuvre")
   (and (bytes-same (search.fold "Łódź") "lodz") (bytes-same (search.fold "ÉCOLE d’escalade") "ecole descalade"))))
-(test search-fold-scripts (and (and (bytes-same (search.fold "Ελλάδα") "ελλαδα") (bytes-same (search.fold "Ёлка") "елка"))
+(test search-fold-scripts (and (bytes-same (search.fold "Ελλάδα") "ελλαδα") (bytes-same (search.fold "Ёлка") "елка")
   (and (bytes-same (search.fold "e\xcc\x81te\xcc\x81") "ete") (bytes-same (search.fold "ボルダリング") "ボルダリング"))))
 (test search-fold-idempotent (let s "Ǆungla — Bloc Café, ÅRHUS" (bytes-same (search.fold (search.fold s)) (search.fold s))))
 (test search-fold-invalid-utf8 (bytes-same (search.fold "AB\xff\xfeC") "ab\xff\xfec"))
 (test search-grams (let g (search.grams "\nab cd\n") (and (== (len g) 6) (== (get g 0 0) (+ (shl 32 16) (+ (shl 32 8) 97))))))
 (test search-need (and (== (len (search.need "a")) 1) (and (== (len (search.need "ab")) 2) (== (len (search.need "rock sp")) 5))))
-(test search-tiers (let doc "\nthe arc\n" (and (and (== (search.tier doc "the arc") 0) (== (search.tier doc "the") 1))
-  (and (and (== (search.tier doc "the a") 2) (== (search.tier doc "arc") 3)) (and (== (search.tier doc "rc") 4) (== (search.tier doc "x") 5))))))
+(test search-tiers (let doc "\nthe arc\n" (and (== (search.tier doc "the arc") 0) (== (search.tier doc "the") 1)
+  (and (== (search.tier doc "the a") 2) (== (search.tier doc "arc") 3) (and (== (search.tier doc "rc") 4) (== (search.tier doc "x") 5))))))
 (test search-words (let ws (search.words "rock sp") (and (== (len ws) 2) (and (== (search.words-tier "\nspot the rock\n" ws) 3) (== (search.words-tier "\nrock\n" ws) 5)))))
 (test search-score (and (== (search.score 4 4 4) 1000) (== (search.score 2 4 6) 250)))
 
-(prove search-utf8-ascii (c) (or (or (< c 0) (> c 127)) (let s (search.utf8 c) (and (== (len s) 1) (== (bget s 0 0) c)))))
+(prove search-utf8-ascii (c) (or (< c 0) (> c 127) (let s (search.utf8 c) (and (== (len s) 1) (== (bget s 0 0) c)))))
 (prove search-utf8-len (c) (or (< c 128) (or (> c 1114111) (let n (len (search.utf8 c)) (and (>= n 2) (<= n 4))))))
-(prove search-ascii-lower (c) (or (or (< c 65) (> c 90)) (== (bget (search.ascii c) 0 0) (+ c 32))))
-(prove search-ascii-no-upper (c) (or (or (< c 0) (> c 127)) (let s (search.ascii c) (or (== (len s) 0) (let b (bget s 0 0) (or (< b 65) (> b 90)))))))
+(prove search-ascii-lower (c) (or (< c 65) (> c 90) (== (bget (search.ascii c) 0 0) (+ c 32))))
+(prove search-ascii-no-upper (c) (or (< c 0) (> c 127) (let s (search.ascii c) (or (== (len s) 0) (let b (bget s 0 0) (or (< b 65) (> b 90)))))))
 
 ; Proofs see the index maintenance only through these summaries (post 1: no fact, so each call is an opaque value).
 ; A table's claims are about its row and its unique entries, which save writes after the search entries, so they

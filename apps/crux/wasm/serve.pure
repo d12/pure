@@ -15,15 +15,15 @@
     (json.f+ (json.f "sort" (json.str (http.query q "sort"))) (json.f "q" (json.str (http.query q "q"))))))))
 (def cw.climbs-flags ((d db) (q http.request) (c config) (slug bytes)) bytes
   (let s (http.pct-encode slug)
-    (bytes.join (arr 7 i (if (== i 0) "{\"gym\":" (if (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
-      (if (== i 2) ",\"page\":" (if (== i 3) (cw.api d q c (bytes.cat3 "/api/gyms/" s "/custom_climbs_paginated") "limit=500&sort=set_date")
-        (if (== i 4) ",\"f\":" (if (== i 5) (cw.filters q) "}"))))))))))
+    (bytes.join (arr 7 i (if (== i 0) "{\"gym\":" (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
+      (== i 2) ",\"page\":" (== i 3) (cw.api d q c (bytes.cat3 "/api/gyms/" s "/custom_climbs_paginated") "limit=500&sort=set_date")
+        (== i 4) ",\"f\":" (== i 5) (cw.filters q) "}")))))
 ; the language, as the React app picks it: Crux's preferred_app_language cookie, else the browser's Accept-Language,
 ; among Crux's 10 (?locale= first, to try one); the screens take it from their flags, so both renders agree
 (def cw.lang ((q http.request)) bytes
   (i18n.tag (i18n.pick (http.query q "locale") (cookie.get q "preferred_app_language") (http.header q "accept-language") (cw.langs) (i18n.en))))
-(def cw.with-lang ((q http.request) (f bytes)) bytes (bytes.join (arr 3 i (if (== i 0) "{\"lang\":\"" (if (== i 1) (cw.lang q) (bytes.concat "\"," (bytes.slice f 1 (len f))))))))
-(def cw.module ((q http.request) (name bytes)) bytes (bytes.join (arr 3 i (if (== i 0) (bytes.concat "/w/" name) (if (== i 1) (bytes.cat3 "." (cw.lang q) ".") "wasm"))))) ; built with strings.LANG.pure
+(def cw.with-lang ((q http.request) (f bytes)) bytes (bytes.join (arr 3 i (if (== i 0) "{\"lang\":\"" (== i 1) (cw.lang q) (bytes.concat "\"," (bytes.slice f 1 (len f)))))))
+(def cw.module ((q http.request) (name bytes)) bytes (bytes.join (arr 3 i (if (== i 0) (bytes.concat "/w/" name) (== i 1) (bytes.cat3 "." (cw.lang q) ".") "wasm")))) ; built with strings.LANG.pure
 (def cw.page ((title bytes) (wasm bytes) (flags bytes) now (view html)) http.response
   (http.with-header (html.page 200 (ui.doc title (ui.css "/w/crux.css") "/w/ui.js" (ui.mount wasm flags now view))) "cache-control" "no-store"))
 (def cw.climbs ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms/:gym/climbs
@@ -34,10 +34,10 @@
 (def cw.me ((q http.request)) (let v (viewer q) (if (== v (guest-id)) 0 v)))
 (def cw.climb-flags ((d db) (q http.request) (c config) (slug bytes) (id bytes)) bytes
   (let s (http.pct-encode slug) (let at (bytes.concat "/api/climbs/" id)
-    (bytes.join (arr 11 i (if (== i 0) "{\"gym\":" (if (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
-      (if (== i 2) ",\"climb\":" (if (== i 3) (cw.api d q c at "") (if (== i 4) ",\"sends\":" (if (== i 5) (cw.api d q c (bytes.concat at "/sends") "")
-        (if (== i 6) ",\"comments\":" (if (== i 7) (cw.api d q c (bytes.concat "/api/climb_comments/" id) "")
-          (if (== i 8) ",\"me\":" (if (== i 9) (bytes.format-int (cw.me q)) "}")))))))))))))))
+    (bytes.join (arr 11 i (if (== i 0) "{\"gym\":" (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
+      (== i 2) ",\"climb\":" (== i 3) (cw.api d q c at "") (== i 4) ",\"sends\":" (== i 5) (cw.api d q c (bytes.concat at "/sends") "")
+        (== i 6) ",\"comments\":" (== i 7) (cw.api d q c (bytes.concat "/api/climb_comments/" id) "")
+          (== i 8) ",\"me\":" (== i 9) (bytes.format-int (cw.me q)) "}"))))))
 (def cw.climb ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms/:gym/climbs/:id
   (let slug (route.seg q 3) (let id (bytes.format-int (route.id q 5)) (let now (. http.request now q)
     (if (or (== (find-gym d slug) 0) (!= (http.status (cw.get d q c (bytes.concat "/api/climbs/" id) "")) 200)) (fail d 404 "Could not find that climb")
@@ -45,22 +45,22 @@
         (tx d (cw.page (bytes.cat3 (. cp.climb name (. cp.model c m)) " · " (. cp.model gym m)) (cw.module q "climb") f now (cp.view m))))))))))
 (def cw.gyms ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms[?query=]
   (let qs (http.query q "query")
-    (let f (cw.with-lang q (bytes.join (arr 5 i (if (== i 0) "{\"query\":" (if (== i 1) (json.bytes (json.str qs))
-             (if (== i 2) (if (== (len qs) 0) "" ",\"found\":") (if (== i 3) (if (== (len qs) 0) "" (cw.api d q c "/api/search_gym_by_name" (bytes.concat "query=" (http.pct-encode qs)))) "}")))))))
+    (let f (cw.with-lang q (bytes.join (arr 5 i (if (== i 0) "{\"query\":" (== i 1) (json.bytes (json.str qs))
+             (== i 2) (if (== (len qs) 0) "" ",\"found\":") (== i 3) (if (== (len qs) 0) "" (cw.api d q c "/api/search_gym_by_name" (bytes.concat "query=" (http.pct-encode qs)))) "}"))))
       (tx d (cw.page (bytes.concat (gs.tpl (i18n.code (cw.lang q)) (make gs.t find-gym)) " · Crux") (cw.module q "gyms") f (. http.request now q) (gs.view (. gs.step model (gs.go (zero gs.model) (ui.init f)))))))))
 (def cw.gym ((d db) (q http.request) (c config)) http.tx ; GET /w/gyms/:gym
   (let slug (route.seg q 3) (let s (http.pct-encode slug)
     (if (== (find-gym d slug) 0) (fail d 404 "Couldn't find that gym")
-      (let f (gp.lean (gp.boot (cw.with-lang q (bytes.join (arr 7 i (if (== i 0) "{\"gym\":" (if (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
-               (if (== i 2) ",\"feed\":" (if (== i 3) (cw.api d q c (bytes.cat3 "/api/gyms/" s "/activity_feed") "")
-                 (if (== i 4) ",\"me\":" (if (== i 5) (bytes.format-int (cw.me q)) "}")))))))))))
+      (let f (gp.lean (gp.boot (cw.with-lang q (bytes.join (arr 7 i (if (== i 0) "{\"gym\":" (== i 1) (cw.api d q c (bytes.concat "/api/gym_by_slug/" s) "")
+               (== i 2) ",\"feed\":" (== i 3) (cw.api d q c (bytes.cat3 "/api/gyms/" s "/activity_feed") "")
+                 (== i 4) ",\"me\":" (== i 5) (bytes.format-int (cw.me q)) "}"))))))
         (tx d (cw.page (bytes.concat (. gp.model name (gp.boot f)) " · Crux") (cw.module q "gym") f (. http.request now q) (gp.view (. gp.step model (gp.go (zero gp.model) (ui.init f)))))))))))
 (def cw.handle ((d db) (q http.request) (c config)) http.tx
   (if (route.get q "/w/gyms") (cw.gyms d q c)
-  (if (route.get q "/w/gyms/:gym") (cw.gym d q c)
-  (if (route.get q "/w/gyms/:gym/climbs") (cw.climbs d q c)
-  (if (route.get q "/w/gyms/:gym/climbs/:id") (cw.climb d q c)
-    (if (bytes.starts-with (. http.request path q) "/w/")
+  (route.get q "/w/gyms/:gym") (cw.gym d q c)
+  (route.get q "/w/gyms/:gym/climbs") (cw.climbs d q c)
+  (route.get q "/w/gyms/:gym/climbs/:id") (cw.climb d q c)
+    (bytes.starts-with (. http.request path q) "/w/")
       (case assets.hit (assets.try q "w") (hit (r) (tx d r)) (miss () (fail d 404 "Not found")))
-      (handle d q c)))))))
+      (handle d q c)))
 (def cw.main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (cw.handle d (http.parse x) c)))

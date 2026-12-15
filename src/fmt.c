@@ -66,7 +66,8 @@ static int fmt_node(FN *n, int col, int tail) {
     if (n->w < FMT_INF && col + n->w + tail <= fmt_width) return col + fmt_flat(n);
     if (!n->nk) { bput(&fo, "()", 2); return col + 2; }
     int np = 0; for (int i = 1; i < n->nk; i++) np += n->kid[i]->k != 2;
-    int hdr = n->kid[0]->k == 1 ? -1 : fmt_header(n, np), lets = fmt_is(n->kid[0], "lets"), ci = col + 2, c = col + 1;
+    int hdr = n->kid[0]->k == 1 ? -1 : fmt_header(n, np), lets = fmt_is(n->kid[0], "lets") || (fmt_is(n->kid[0], "if") && np > 3), ci = col + 2, c = col + 1;
+    if (lets && np > 3 && fmt_is(n->kid[0], "if")) hdr = 2; /* (if c1 e1 / c2 e2 / ... / else): an arm per line */
     bput(&fo, "(", 1); int i = 0, part = -1, broke = 0, lastcode = n->nk - 1; while (lastcode > 0 && n->kid[lastcode]->k == 2) lastcode--;
     if (n->kid[0]->k == 2) { c = fmt_node(n->kid[0], c, 0); broke = 1; } else c = fmt_node(n->kid[0], c, i == lastcode ? tail + 1 : 0);
     for (i = 1; i < n->nk; i++) { FN *k = n->kid[i]; int t = i == lastcode ? tail + 1 : 0;
@@ -91,13 +92,17 @@ static int fmt_node(FN *n, int col, int tail) {
 static int fmt_col(const char *t) { const char *b = t; while (b > fmt_base && b[-1] != '\n') b--; return t - b; }
 static int fmt_first_on_line(const char *t) { const char *b = t; while (b > fmt_base && b[-1] != '\n') { b--; if (*b != ' ' && *b != '\t') return 0; } return 1; }
 static int fmt_lind(const char *t) { const char *b = t; while (b > fmt_base && b[-1] != '\n') b--; const char *e = b; while (*e == ' ' || *e == '\t') e++; return e - b; }
-static FN *fmt_sus_at, *fmt_sus_in;
+static FN *fmt_sus_at, *fmt_sus_in; static int fmt_sus_n;
 static void fmt_suspect(FN *l) {
     if (l->k != 1) return; int co = fmt_lind(l->t); /* the indentation of the line the form opens on: chains of lets on one line are common */
     int last = l->nk - 1; while (last > 0 && l->kid[last]->k == 2) last--; FN *h = l->nk ? l->kid[0] : 0;
+    int np = 0; for (int i = 1; i < l->nk; i++) np += l->kid[i]->k != 2;
+    int arms = fmt_is(h, "if") && np > 3, part = 0; /* a multi-arm if: a condition may start a line flush (a chain), a value may not */
     if (!(fmt_is(h, "let") || fmt_is(h, "lets") || fmt_is(h, "chain") || fmt_is(h, "if") || fmt_is(h, "and") || fmt_is(h, "or") || fmt_is(h, "with") || fmt_is(h, "case"))) last = l->nk;
-    for (int i = 1; i < last; i++) { FN *k = l->kid[i]; if (k->k == 2 || k->line <= l->line || !fmt_first_on_line(k->t)) continue; /* the continuation of a let or if may sit flush: chains */
-        if (fmt_col(k->t) <= co && (!fmt_sus_at || k->line < fmt_sus_at->line)) { fmt_sus_at = k; fmt_sus_in = l; } } /* the earliest line: where it went wrong */
+    else if ((fmt_is(h, "and") || fmt_is(h, "or")) && np > 2) last = 2; /* the parts of an and/or continue a chain: flush is fine */
+    for (int i = 1; i < last; i++) { FN *k = l->kid[i]; if (k->k == 2) continue; part++;
+        if (k->line <= l->line || !fmt_first_on_line(k->t)) continue; /* the continuation of a let or if may sit flush: chains */
+        if (fmt_col(k->t) < co + !(arms && part % 2)) { fmt_sus_n++; if (!fmt_sus_at || k->line < fmt_sus_at->line) { fmt_sus_at = k; fmt_sus_in = l; } } } /* the earliest line: where it went wrong */
     for (int i = 0; i < l->nk; i++) fmt_suspect(l->kid[i]);
 }
 /* the first line of a file whose indentation contradicts its parens, or 0; *in_line, *head: the form it is inside */
@@ -145,10 +150,12 @@ static int fmt_arity_bad(FN *l) {
     if (!l || l->k != 1) return 0; int bad = 0, m = 0; FN *h = 0;
     for (int i = 0; i < l->nk; i++) { if (l->kid[i]->k == 2) continue; if (!m) h = l->kid[i]; m++; bad += fmt_arity_bad(l->kid[i]); }
     if (!h || h->k != 0) return bad;
-    static const struct { const char *s; int n; } tb[] = { { "if", 3 }, { "and", 2 }, { "or", 2 }, { "not", 1 }, { "let", 3 }, { "len", 1 }, { "get", 3 }, { "bget", 3 },
+    static const struct { const char *s; int n; } tb[] = { { "not", 1 }, { "let", 3 }, { "len", 1 }, { "get", 3 }, { "bget", 3 },
         { "flat", 3 }, { "for", 6 }, { "while", 7 }, { "set", 3 }, { "bset", 3 }, { ".", 3 }, { "+", 2 }, { "*", 2 }, { "==", 2 }, { "!=", 2 }, { "<", 2 }, { "<=", 2 }, { ">", 2 }, { ">=", 2 } };
     for (size_t i = 0; i < sizeof tb / sizeof *tb; i++) if (fmt_is(h, tb[i].s)) return bad + (m - 1 != tb[i].n);
     if (fmt_is(h, "lets")) return bad + (m < 4 || m % 2);
+    if (fmt_is(h, "if")) return bad + (m < 4 || m % 2);
+    if (fmt_is(h, "and") || fmt_is(h, "or")) return bad + (m < 3);
     return bad;
 }
 /* Where in a top-level form a miscounted run of ) is.  Agents edit by replacing text, so the slip is a run of ) at the
@@ -185,7 +192,8 @@ static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, cons
             t.n = 0; bput(&t, s + a, at - a - (bal < 0 ? -bal : 0)); if (bal > 0) for (int q = 0; q < bal; q++) bput(&t, ")", 1); bput(&t, s + at, j - at);
             FN *top = fmt_parse(t.p, t.n); int lists = 0; for (int q = 0; q < top->nk; q++) lists += top->kid[q]->k == 1;
             if (*fmt_err || lists != 1) { fmt_free(top); continue; }
-            int v = 0; for (int q = 0; q < top->nk; q++) v += fmt_arity_bad(top->kid[q]); fmt_free(top);
+            int v = 0; for (int q = 0; q < top->nk; q++) v += fmt_arity_bad(top->kid[q]);
+            fmt_sus_n = 0; fmt_sus_at = 0; for (int q = 0; q < top->nk; q++) fmt_suspect(top->kid[q]); v = v * 64 + (fmt_sus_n < 63 ? fmt_sus_n : 63); fmt_free(top); /* then indentation that contradicts the parens */
             if (v < best) { best = v; nb = 0; }
             if (v == best) { if (nb < 3) { bl[nb] = lines[e]; bo[nb] = at; } nb++; } }
         free(t.p); *fmt_err = 0;

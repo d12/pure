@@ -27,6 +27,6 @@
 (test cw-gym-page (let r (cwt.get (world) "/w/gyms/granite-hall" "" 7)
   (and (== (http.status r) 200) (and (cwt.has r "<h1>Granite Hall</h1>") (and (cwt.has r ">Follow</button>") (cwt.has r "href=\"/w/gyms/granite-hall/climbs\""))))))
 (test cw-pages-speak-the-language (let r (cwt.get (world) "/w/gyms/granite-hall/climbs" "locale=fr" 7)
-  (and (and (cwt.has r "<h1>Blocs</h1>") (and (cwt.has r "&quot;lang&quot;:&quot;fr&quot;") (cwt.has r "data-wasm=\"/w/climbs.fr.wasm\""))) (and (cwt.has (cwt.get (world) "/w/gyms/granite-hall" "locale=de" 7) ">Folgen</button>")
+  (and (cwt.has r "<h1>Blocs</h1>") (and (cwt.has r "&quot;lang&quot;:&quot;fr&quot;") (cwt.has r "data-wasm=\"/w/climbs.fr.wasm\"")) (and (cwt.has (cwt.get (world) "/w/gyms/granite-hall" "locale=de" 7) ">Folgen</button>")
     (cwt.has (cwt.get (world) "/w/gyms/granite-hall/climbs/3" "locale=xx" 7) "Mark as sent")))))
 (test cw-gym-page-404 (== (http.status (cwt.get (world) "/w/gyms/nope" "" 7)) 404))

@@ -44,7 +44,7 @@
 
 ; printf's %.Nf and %.Ne: the exact binary value rounded half to even (as C and Python print), places in [0, 1100]
 (def float.zero-dg ((x float)) fm.dg (if (f== x 0.0) (new fm.dg (arr 1 i 0) 0) (fm.exact x)))
-(def float.special ((x float)) bytes (if (fnan x) "nan" (if (fm.neg x) "-inf" "inf")))
+(def float.special ((x float)) bytes (if (fnan x) "nan" (fm.neg x) "-inf" "inf"))
 (def float.fixed ((x float) places) bytes ; (float.fixed 2.675 2) = "2.67" (2.675 is 2.67499999...), "-0.00" keeps the sign
   (if (not (float.finite x)) (float.special x) (let p (max 0 (min 1100 places)) (let sg (if (fm.neg x) 1 0)
     (let g (float.zero-dg x) (let top (+ (. fm.dg e g) 1) (let keep (+ (+ top 1) p) ; a 0 in front takes the carry of 9.99 -> 10.0
@@ -53,7 +53,7 @@
         (let d (. fm.dg d r) (let rt (. fm.dg e r) (let hi (max rt 0) ; digit of 10^k is d[rt - k]
           (let s (while k 0 (+ hi 1) s hi (and (> s 0) (== (get d (- rt s) 0) 0)) (- s 1)) (let ni (+ s 1)
             (bytes (+ (+ sg ni) (if (> p 0) (+ p 1) 0)) i (if (< i sg) 45 (let j (- i sg)
-              (if (< j ni) (+ 48 (get d (- rt (- s j)) 0)) (if (== j ni) 46 (+ 48 (get d (+ rt (- j ni)) 0))))))))))))))))))))
+              (if (< j ni) (+ 48 (get d (- rt (- s j)) 0)) (== j ni) 46 (+ 48 (get d (+ rt (- j ni)) 0)))))))))))))))))))
 (def float.sci ((x float) places) bytes ; (float.sci 1234.5 2) = "1.23e+03"
   (if (not (float.finite x)) (float.special x) (let p (max 0 (min 1100 places))
     (let r (fm.round-to (float.zero-dg x) (+ p 1)) (let d (. fm.dg d r) (let e (if (f== x 0.0) 0 (. fm.dg e r))

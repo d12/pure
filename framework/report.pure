@@ -7,7 +7,7 @@
 (def report.max () 1000)
 (def report.where ((r http.request)) bytes (bytes.cat3 (. http.request method r) " " (. http.request path r)))
 (def report.detail ((x http.in) (r http.request)) bytes
-  (log.line (arr 3 i (if (== i 0) (log.kv "ip" (ops.peer x)) (if (== i 1) (log.kv "req" (ops.req-id x)) (log.kv "version" (bytes.slice (. http.in version x) 0 12)))))))
+  (log.line (arr 3 i (if (== i 0) (log.kv "ip" (ops.peer x)) (== i 1) (log.kv "req" (ops.req-id x)) (log.kv "version" (bytes.slice (. http.in version x) 0 12))))))
 ; a report of the app's own (a 500 it answers, an outcome it did not expect), in the handler's transaction
 (def report.error ((d db) (x http.in) (r http.request) (kind bytes) (message bytes)) db
   (errors.record d (. http.in now x) (report.max) (errors.hexid (. http.in entropy x)) "error" kind message (report.where r) (report.detail x r)))

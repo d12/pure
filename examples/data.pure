@@ -29,7 +29,7 @@
 (test grid-total (== (grid-sum (grid 4 3)) 18))
 
 (prove len-squares (n) (== (len (squares n)) (max n 0)))
-(prove get-squares (n i) (or (or (>= i n) (< i 0)) (== (get (squares n) i 0) (* i i))))
+(prove get-squares (n i) (or (>= i n) (< i 0) (== (get (squares n) i 0) (* i i))))
 (prove upper-len ((s bytes)) (== (len (upper s)) (len s)))
 (prove cat-len ((a bytes) (b bytes)) (== (len (cat a b)) (+ (len a) (len b))))
 (prove cat-right ((a bytes) (b bytes) i) (or (< i 0) (== (bget (cat a b) (+ (len a) i) 0) (bget b i 0))))

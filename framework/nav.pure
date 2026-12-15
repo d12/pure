@@ -16,7 +16,7 @@
 ; path by the same first step (the flags carry the path), so a deep link or a reload shows the right screen at once.
 (sum nav.event (none) (follow (href bytes)) (arrived (path bytes)))
 (def nav.decode ((e ui.ev)) nav.event
-  (if (ui.is e "nav") (make nav.event follow (. ui.ev value e)) (if (ui.is e "url") (make nav.event arrived (. ui.ev value e)) (make nav.event none))))
+  (if (ui.is e "nav") (make nav.event follow (. ui.ev value e)) (ui.is e "url") (make nav.event arrived (. ui.ev value e)) (make nav.event none)))
 (def nav.link ((n view.node) (href bytes)) view.node (view.on (view.attr n "href" href) "nav"))
 (def nav.a ((href bytes) (text bytes)) (arr view.node) (view.leaf (view.text (nav.link (view.n "a") href) text)))
 (def nav.go ((href bytes)) ui.fx (make ui.fx go href))
@@ -31,6 +31,6 @@
 
 (test nav-decodes (and (case nav.event (nav.decode (ui.event (ui.msg "nav" "" "/notes/3"))) (follow (h) (bytes.eq h "/notes/3")) (arrived (p) 0) (none () 0))
   (case nav.event (nav.decode (ui.event (ui.msg "url" "0" "/about"))) (arrived (p) (bytes.eq p "/about")) (follow (h) 0) (none () 0))))
-(test nav-parses (and (and (nav.match "/notes/:id" "/notes/12/?q=a") (== (nav.id "/notes/12?x=1" 2) 12))
+(test nav-parses (and (nav.match "/notes/:id" "/notes/12/?q=a") (== (nav.id "/notes/12?x=1" 2) 12)
   (and (bytes.eq (nav.query "/?q=caf%C3%A9&n=2" "q") "café") (and (not (nav.match "/notes/:id" "/notes")) (== (nav.id "/notes/x" 2) -1)))))
 (test nav-link-markup (bytes.eq (html.bytes (view.html (nav.a "/about" "About"))) "<a data-ev=\"nav\" href=\"/about\">About</a>"))

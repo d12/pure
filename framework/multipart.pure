@@ -28,9 +28,9 @@
 (def multipart.param ((h bytes) (key bytes)) bytes
   (let at (while i 0 (len h) r -1 (< r 0) (if (multipart.param-at h key i) (+ (+ i (len key)) 1) -1))
     (if (< at 0) ""
-      (if (== (bget h at 0) 34)
+      (== (bget h at 0) 34)
         (let e (while i (+ at 1) (len h) r -1 (< r 0) (if (== (bget h i 0) 34) i -1)) (bytes.slice h (+ at 1) (if (< e 0) (len h) e)))
-        (let e (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 59) i -1)) (bytes.trim (bytes.slice h at (if (< e 0) (len h) e))))))))
+        (let e (while i at (len h) r -1 (< r 0) (if (== (bget h i 0) 59) i -1)) (bytes.trim (bytes.slice h at (if (< e 0) (len h) e)))))))
 
 ; a part's header block, as http.header-in reads it ("name: value\r\n" lines)
 (def multipart.head ((head bytes)) multipart.part
@@ -72,7 +72,7 @@
   (and (bytes.eq (multipart.boundary "multipart/form-data; charset=utf-8; boundary=\"a b\"") "a b") (bytes.eq (multipart.boundary "text/plain; boundary=x") ""))))
 (test multipart-text (bytes.eq (multipart.text (blob-of (multipart.t-body)) (multipart.t-ct) "title" 100) "My photo"))
 (test multipart-file (let p (multipart.get (blob-of (multipart.t-body)) (multipart.t-ct) "avatar")
-  (and (and (. multipart.part ok p) (bytes.eq (. multipart.part filename p) "me.png"))
+  (and (. multipart.part ok p) (bytes.eq (. multipart.part filename p) "me.png")
     (and (bytes.eq (. multipart.part content-type p) "image/png") (bytes.eq (blob.all (. multipart.part data p)) "\x89PNG\r\n\x1a\n--not-the-end")))))
 (test multipart-missing (and (not (. multipart.part ok (multipart.get (blob-of (multipart.t-body)) (multipart.t-ct) "nope")))
   (not (. multipart.part ok (multipart.get (blob-of "garbage") (multipart.t-ct) "title")))))

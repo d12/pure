@@ -18,7 +18,7 @@
 (def toml.ws ((s bytes) p) (while i p (len s) q p (let c (bget s q 0) (bor (== c 32) (== c 9))) (+ q 1)))
 (def toml.cmt ((s bytes) p) ; past a comment at p (tab and printable bytes only), else p
   (if (== (bget s p 0) 35) (while i p (len s) q (+ p 1) (let c (bget s q -1) (bor (== c 9) (band (>= c 32) (!= c 127)))) (+ q 1)) p))
-(def toml.nl ((s bytes) p) (if (== (bget s p 0) 10) (+ p 1) (if (and (== (bget s p 0) 13) (== (bget s (+ p 1) 0) 10)) (+ p 2) -1)))
+(def toml.nl ((s bytes) p) (if (== (bget s p 0) 10) (+ p 1) (and (== (bget s p 0) 13) (== (bget s (+ p 1) 0) 10)) (+ p 2) -1))
 (def toml.eol ((s bytes) p) (let q (toml.cmt s (toml.ws s p)) (if (>= q (len s)) q (toml.nl s q)))) ; past the end of the line, -1 if more is on it
 (def toml.skipall ((s bytes) p) ; past blanks, comments and newlines
   (toml.cmt s (toml.ws s (while i p (+ (len s) 1) q p (>= (toml.nl s (toml.cmt s (toml.ws s q))) 0) (toml.nl s (toml.cmt s (toml.ws s q)))))))
@@ -36,18 +36,18 @@
   (if (== (bget p j 0) 2) (+ j 5) (+ 2 (while i (+ j 1) (len p) q (+ j 1) (not (and (== (bget p q 1) 0) (== (bget p (+ q 1) 0) 1))) (+ q 1)))))
 (def toml.is (i) bytes (bytes 5 j (if (== j 0) 2 (band (shr i (* 8 (- 4 j))) 255))))
 (def toml.be ((s bytes) a n) (for i 0 n v 0 (bor (shl v 8) (bget s (+ a i) 0))))
-(def toml.va (flag n) bytes (bytes 6 i (if (== i 0) 97 (if (== i 1) flag (band (shr n (* 8 (- 5 i))) 255)))))
+(def toml.va (flag n) bytes (bytes 6 i (if (== i 0) 97 (== i 1) flag (band (shr n (* 8 (- 5 i))) 255))))
 (def toml.v8 (tag n) bytes (bytes 9 i (if (== i 0) tag (band (shr n (* 8 (- 8 i))) 255))))
 
 ;; Strings.  Basic strings are found first (end and bad bytes), then decoded into a buffer as long as the raw text.
 (def toml.ctl-ok (c) (bor (== c 9) (band (>= c 32) (!= c 127)))) ; tab and printable bytes (and any byte of a UTF-8 sequence)
 (def toml.u8 (cp j) ; byte j of cp's UTF-8 encoding
-  (if (< cp 128) cp (if (< cp 2048) (if (== j 0) (bor 192 (shr cp 6)) (bor 128 (band cp 63)))
-  (if (< cp 65536) (if (== j 0) (bor 224 (shr cp 12)) (if (== j 1) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63))))
-    (if (== j 0) (bor 240 (shr cp 18)) (if (== j 1) (bor 128 (band (shr cp 12) 63)) (if (== j 2) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63)))))))))
-(def toml.u8n (cp) (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4))))
+  (if (< cp 128) cp (< cp 2048) (if (== j 0) (bor 192 (shr cp 6)) (bor 128 (band cp 63)))
+  (< cp 65536) (if (== j 0) (bor 224 (shr cp 12)) (== j 1) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63)))
+    (== j 0) (bor 240 (shr cp 18)) (== j 1) (bor 128 (band (shr cp 12) 63)) (== j 2) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63))))
+(def toml.u8n (cp) (if (< cp 128) 1 (< cp 2048) 2 (< cp 65536) 3 4))
 (def toml.hex ((s bytes) a n) (for i 0 n v 0 (let h (bytes.hex-val (bget s (+ a i) 0)) (if (or (< v 0) (< h 0)) -1 (+ (* v 16) h)))))
-(def toml.simple (c) (if (== c 98) 8 (if (== c 116) 9 (if (== c 110) 10 (if (== c 102) 12 (if (== c 114) 13 (if (== c 34) 34 (if (== c 92) 92 -1)))))))) ; \b \t \n \f \r \" \\
+(def toml.simple (c) (if (== c 98) 8 (== c 116) 9 (== c 110) 10 (== c 102) 12 (== c 114) 13 (== c 34) 34 (== c 92) 92 -1)) ; \b \t \n \f \r \" \\
 (rec toml.dk (b bytes) (o int) (q int) (bad int))
 (def toml.lskip ((s bytes) q e) ; a line-ending backslash at q: past it and all the blanks and newlines after it, -1 if no newline follows the blanks
   (let w (toml.ws s (+ q 1)) (if (< (toml.nl s w) 0) -1
@@ -57,33 +57,33 @@
             (let q (. toml.dk q st) (let o (. toml.dk o st) (let c (bget s q 0) (let c2 (bget s (+ q 1) 0)
               (if (!= c 92) (new toml.dk (bset (. toml.dk b st) o c) (+ o 1) (+ q 1) 0)
               (let x (toml.simple c2) (if (>= x 0) (new toml.dk (bset (. toml.dk b st) o x) (+ o 1) (+ q 2) 0)
-              (if (or (== c2 117) (== c2 85)) (let n (if (== c2 117) 4 8) (let cp (if (> (+ q (+ 2 n)) e) -1 (toml.hex s (+ q 2) n))
-                (if (or (or (< cp 0) (> cp 1114111)) (and (>= cp 55296) (<= cp 57343))) (new toml.dk (. toml.dk b st) o q 1)
+              (or (== c2 117) (== c2 85)) (let n (if (== c2 117) 4 8) (let cp (if (> (+ q (+ 2 n)) e) -1 (toml.hex s (+ q 2) n))
+                (if (or (< cp 0) (> cp 1114111) (and (>= cp 55296) (<= cp 57343))) (new toml.dk (. toml.dk b st) o q 1)
                   (new toml.dk (bset (bset (bset (bset (. toml.dk b st) o (toml.u8 cp 0)) (+ o 1) (toml.u8 cp 1)) (+ o 2) (toml.u8 cp 2)) (+ o 3) (toml.u8 cp 3))
                     (+ o (toml.u8n cp)) (+ q (+ 2 n)) 0))))
-              (let r (if ml (toml.lskip s q e) -1) (if (< r 0) (new toml.dk (. toml.dk b st) o q 1) (new toml.dk (. toml.dk b st) o r 0))))))))))))
+              (let r (if ml (toml.lskip s q e) -1) (if (< r 0) (new toml.dk (. toml.dk b st) o q 1) (new toml.dk (. toml.dk b st) o r 0)))))))))))
     (if (. toml.dk bad st) (toml.fail "bad escape in a string" (. toml.dk q st)) (new toml.sc (bytes.slice (. toml.dk b st) 0 (. toml.dk o st)) e ""))))
 (def toml.run ((s bytes) q c) (- (while i q (len s) k q (== (bget s k 0) c) (+ k 1)) q)) ; how many c start at q
 (def toml.ml-end ((s bytes) a quote esc) ; where a multi-line string's content ends (its closing quotes follow), -1 if it never closes or holds a bad byte
   (let r (while i a (+ (len s) 1) q a (>= q 0) ; q >= 0: scanning at q; <= -2: content ends at -2 - q; -1: bad
-           (let c (bget s q -1) (if (< c 0) -1 (if (and esc (== c 92)) (if (< (+ q 1) (len s)) (+ q 2) -1)
-           (if (== c quote) (let n (toml.run s q c) (if (< n 3) (+ q n) (if (> n 5) -1 (- -2 (+ q (- n 3))))))
-           (if (== c 10) (+ q 1) (if (== c 13) (if (== (bget s (+ q 1) 0) 10) (+ q 2) -1) (if (toml.ctl-ok c) (+ q 1) -1))))))))
+           (let c (bget s q -1) (if (< c 0) -1 (and esc (== c 92)) (if (< (+ q 1) (len s)) (+ q 2) -1)
+           (== c quote) (let n (toml.run s q c) (if (< n 3) (+ q n) (> n 5) -1 (- -2 (+ q (- n 3)))))
+           (== c 10) (+ q 1) (== c 13) (if (== (bget s (+ q 1) 0) 10) (+ q 2) -1) (toml.ctl-ok c) (+ q 1) -1)))
     (if (<= r -2) (- -2 r) -1)))
 (def toml.line-end ((s bytes) a quote esc) ; where a one-line string's content ends, -1 if it does not close on its line
   (let r (while i a (+ (len s) 1) q a (and (>= q 0) (!= (bget s q 0) quote))
-           (let c (bget s q -1) (if (and esc (== c 92)) (if (toml.ctl-ok (bget s (+ q 1) -1)) (+ q 2) -1) (if (toml.ctl-ok c) (+ q 1) -1))))
+           (let c (bget s q -1) (if (and esc (== c 92)) (if (toml.ctl-ok (bget s (+ q 1) -1)) (+ q 2) -1) (toml.ctl-ok c) (+ q 1) -1)))
     (if (and (>= r 0) (== (bget s r 0) quote)) r -1)))
 (def toml.string ((s bytes) p) toml.sc ; the string starting with the quote at p: decoded text
   (let c (bget s p 0) (let esc (== c 34) (if (>= (toml.run s p c) 3)
     (let a0 (+ p 3) (let a (if (>= (toml.nl s a0) 0) (toml.nl s a0) a0) (let ce (toml.ml-end s a c esc)
       (if (< ce 0) (toml.fail "unterminated or bad multi-line string" p)
-        (if esc (let d (toml.decode s a ce 1) (if (> (len (. toml.sc err d)) 0) d (new toml.sc (. toml.sc v d) (+ ce 3) "")))
-          (new toml.sc (bytes.slice s a ce) (+ ce 3) ""))))))
-    (if (and (== (bget s (+ p 1) 0) c) (!= (bget s (+ p 2) 0) c)) (new toml.sc "" (+ p 2) "") ; "" or ''
+        esc (let d (toml.decode s a ce 1) (if (> (len (. toml.sc err d)) 0) d (new toml.sc (. toml.sc v d) (+ ce 3) "")))
+          (new toml.sc (bytes.slice s a ce) (+ ce 3) "")))))
+    (and (== (bget s (+ p 1) 0) c) (!= (bget s (+ p 2) 0) c)) (new toml.sc "" (+ p 2) "") ; "" or ''
     (let ce (toml.line-end s (+ p 1) c esc) (if (< ce 0) (toml.fail "unterminated or bad string" p)
-      (if esc (let d (toml.decode s (+ p 1) ce 0) (if (> (len (. toml.sc err d)) 0) d (new toml.sc (. toml.sc v d) (+ ce 1) "")))
-        (new toml.sc (bytes.slice s (+ p 1) ce) (+ ce 1) "")))))))))
+      esc (let d (toml.decode s (+ p 1) ce 0) (if (> (len (. toml.sc err d)) 0) d (new toml.sc (. toml.sc v d) (+ ce 1) "")))
+        (new toml.sc (bytes.slice s (+ p 1) ce) (+ ce 1) "")))))))
 
 ;; Keys: bare or quoted parts joined by dots, encoded as a path.
 (def toml.part ((s bytes) p) toml.sc
@@ -101,21 +101,21 @@
 (def toml.tokc (c) (bor (toml.bare c) (bor (bor (== c 43) (== c 46)) (== c 58))))
 (def toml.d2 ((t bytes) a) (if (band (toml.dig (bget t a 0)) (toml.dig (bget t (+ a 1) 0))) (+ (* 10 (- (bget t a 0) 48)) (- (bget t (+ a 1) 0) 48)) -1))
 (def toml.leap (y) (and (== (% y 4) 0) (or (!= (% y 100) 0) (== (% y 400) 0))))
-(def toml.mdays (m y) (if (== m 2) (if (toml.leap y) 29 28) (if (or (or (== m 4) (== m 6)) (or (== m 9) (== m 11))) 30 31)))
+(def toml.mdays (m y) (if (== m 2) (if (toml.leap y) 29 28) (or (== m 4) (== m 6) (or (== m 9) (== m 11))) 30 31))
 (def toml.date-ok ((t bytes)) (let y1 (toml.d2 t 0) (let y2 (toml.d2 t 2) (let m (toml.d2 t 5) (let d (toml.d2 t 8)
-  (and (and (and (>= y1 0) (>= y2 0)) (and (== (bget t 4 0) 45) (== (bget t 7 0) 45)))
-    (and (and (>= m 1) (<= m 12)) (and (>= d 1) (<= d (toml.mdays m (+ (* 100 y1) y2)))))))))))
+  (and (>= y1 0) (>= y2 0) (and (== (bget t 4 0) 45) (== (bget t 7 0) 45))
+    (and (>= m 1) (<= m 12) (and (>= d 1) (<= d (toml.mdays m (+ (* 100 y1) y2)))))))))))
 (def toml.time-at ((t bytes) a) ; HH:MM:SS(.fraction) at a: where it ends, -1 if it is not one
   (let h (toml.d2 t a) (let m (toml.d2 t (+ a 3)) (let s (toml.d2 t (+ a 6))
-    (if (not (and (and (and (>= h 0) (< h 24)) (and (>= m 0) (< m 60))) (and (and (>= s 0) (< s 60)) (and (== (bget t (+ a 2) 0) 58) (== (bget t (+ a 5) 0) 58))))) -1
-      (if (!= (bget t (+ a 8) 0) 46) (+ a 8) (let e (while i (+ a 9) (len t) q (+ a 9) (toml.dig (bget t q 0)) (+ q 1)) (if (== e (+ a 9)) -1 e))))))))
+    (if (not (and (>= h 0) (< h 24) (and (>= m 0) (< m 60)) (and (>= s 0) (< s 60) (and (== (bget t (+ a 2) 0) 58) (== (bget t (+ a 5) 0) 58))))) -1
+      (!= (bget t (+ a 8) 0) 46) (+ a 8) (let e (while i (+ a 9) (len t) q (+ a 9) (toml.dig (bget t q 0)) (+ q 1)) (if (== e (+ a 9)) -1 e)))))))
 (def toml.offset-ok ((t bytes) k) (let c (bget t k 0) (if (or (== c 90) (== c 122)) (== (len t) (+ k 1))
-  (and (or (== c 43) (== c 45)) (and (== (len t) (+ k 6)) (let h (toml.d2 t (+ k 1)) (let m (toml.d2 t (+ k 4)) (and (== (bget t (+ k 3) 0) 58) (and (and (>= h 0) (< h 24)) (and (>= m 0) (< m 60)))))))))))
+  (and (or (== c 43) (== c 45)) (and (== (len t) (+ k 6)) (let h (toml.d2 t (+ k 1)) (let m (toml.d2 t (+ k 4)) (and (== (bget t (+ k 3) 0) 58) (and (>= h 0) (< h 24) (and (>= m 0) (< m 60)))))))))))
 (def toml.datetime ((t bytes)) ; the kind of date or time t is (79 O, 76 L, 68 D, 84 T), 0 if none
-  (if (and (>= (len t) 10) (== (bget t 4 0) 45)) (if (not (toml.date-ok t)) 0 (if (== (len t) 10) 68
-    (let sp (bget t 10 0) (if (not (or (or (== sp 84) (== sp 116)) (== sp 32))) 0 (let k (toml.time-at t 11) (if (< k 0) 0 (if (== k (len t)) 76 (if (toml.offset-ok t k) 79 0))))))))
-  (if (and (>= (len t) 8) (== (bget t 2 0) 58)) (if (== (toml.time-at t 0) (len t)) 84 0) 0)))
-(def toml.isd (c base) (if (== base 10) (toml.dig c) (if (== base 16) (>= (bytes.hex-val c) 0) (if (== base 8) (band (>= c 48) (<= c 55)) (band (>= c 48) (<= c 49))))))
+  (if (and (>= (len t) 10) (== (bget t 4 0) 45)) (if (not (toml.date-ok t)) 0 (== (len t) 10) 68
+    (let sp (bget t 10 0) (if (not (or (== sp 84) (== sp 116) (== sp 32))) 0 (let k (toml.time-at t 11) (if (< k 0) 0 (== k (len t)) 76 (toml.offset-ok t k) 79 0)))))
+  (and (>= (len t) 8) (== (bget t 2 0) 58)) (if (== (toml.time-at t 0) (len t)) 84 0) 0))
+(def toml.isd (c base) (if (== base 10) (toml.dig c) (== base 16) (>= (bytes.hex-val c) 0) (== base 8) (band (>= c 48) (<= c 55)) (band (>= c 48) (<= c 49))))
 (def toml.digs ((t bytes) a e base) ; t[a, e) is digits of base with each underscore between two digits
   (and (< a e) (== 0 (for i a e bad 0 (bor bad (let c (bget t i 0) (if (== c 95) (bor (bor (== i a) (== i (- e 1))) (bor (not (toml.isd (bget t (- i 1) 0) base)) (not (toml.isd (bget t (+ i 1) 0) base))))
     (not (toml.isd c base)))))))))
@@ -130,8 +130,8 @@
 (def toml.number ((t bytes)) toml.sc ; v = the encoded int or float, err if t is neither
   (let sg (bget t 0 0) (let a (if (or (== sg 43) (== sg 45)) 1 0) (let n (len t) (let body (bytes.slice t a n)
     (if (or (bytes.eq body "inf") (bytes.eq body "nan"))
-      (new toml.sc (toml.v8 102 (if (bytes.eq body "nan") 9221120237041090560 (if (== sg 45) -4503599627370496 9218868437227405312))) n "")
-    (let pfx (if (and (== a 0) (== (bget t 0 0) 48)) (let x (bget t 1 0) (if (== x 120) 16 (if (== x 111) 8 (if (== x 98) 2 0)))) 0)
+      (new toml.sc (toml.v8 102 (if (bytes.eq body "nan") 9221120237041090560 (== sg 45) -4503599627370496 9218868437227405312)) n "")
+    (let pfx (if (and (== a 0) (== (bget t 0 0) 48)) (let x (bget t 1 0) (if (== x 120) 16 (== x 111) 8 (== x 98) 2 0)) 0)
       (if (> pfx 0) (if (not (toml.digs t 2 n pfx)) (toml.fail "bad integer" 0) (let v (toml.uval t 2 n pfx) (if (< v 0) (toml.fail "integer out of range" 0) (new toml.sc (toml.v8 105 v) n ""))))
       (let ep (while i a n q a (and (< q n) (not (or (== (bget t q 0) 101) (== (bget t q 0) 69)))) (+ q 1))
         (let dp (while i a ep q a (and (< q ep) (!= (bget t q 0) 46)) (+ q 1))
@@ -139,18 +139,18 @@
             (if (not (and (toml.digs t a n 10) (toml.lead-ok t a n))) (toml.fail "bad number" 0)
               (let v (toml.nval t a n) (if (or (> v 0) (and (!= sg 45) (== v -9223372036854775808))) (toml.fail "integer out of range" 0)
                 (new toml.sc (toml.v8 105 (if (== sg 45) v (neg v))) n ""))))
-            (let ok (and (and (toml.digs t a dp 10) (toml.lead-ok t a dp)) (and (or (== dp ep) (toml.digs t (+ dp 1) ep 10))
+            (let ok (and (toml.digs t a dp 10) (toml.lead-ok t a dp) (and (or (== dp ep) (toml.digs t (+ dp 1) ep 10))
                       (or (== ep n) (let es (bget t (+ ep 1) 0) (toml.digs t (+ (+ ep 1) (or (== es 43) (== es 45))) n 10)))))
               (if (not ok) (toml.fail "bad number" 0) (new toml.sc (toml.v8 102 (f->bits (bytes->f (toml.strip t) 0.0))) n ""))))))))))))))
 (def toml.scalar ((s bytes) p) toml.sc ; a value that is not an array or inline table, at p
   (let c (bget s p 0) (if (or (== c 34) (== c 39)) (let r (toml.string s p) (if (> (len (. toml.sc err r)) 0) r (new toml.sc (bytes.concat "s" (. toml.sc v r)) (. toml.sc e r) "")))
     (let e0 (while i p (len s) q p (toml.tokc (bget s q 0)) (+ q 1))
-      (let e (if (and (and (== (- e0 p) 10) (== (bget s (+ p 4) 0) 45)) (and (== (bget s e0 0) 32) (toml.dig (bget s (+ e0 1) 0))))
+      (let e (if (and (== (- e0 p) 10) (== (bget s (+ p 4) 0) 45) (and (== (bget s e0 0) 32) (toml.dig (bget s (+ e0 1) 0))))
                (while i (+ e0 1) (len s) q (+ e0 1) (toml.tokc (bget s q 0)) (+ q 1)) e0)
         (let t (bytes.slice s p e) (if (== e p) (toml.fail "expected a value" p)
-          (if (bytes.eq t "true") (new toml.sc "b\x01" e "") (if (bytes.eq t "false") (new toml.sc "b\x00" e "")
+          (bytes.eq t "true") (new toml.sc "b\x01" e "") (bytes.eq t "false") (new toml.sc "b\x00" e "")
           (let k (toml.datetime t) (if (> k 0) (new toml.sc (bytes.concat (bytes 2 i (if (== i 0) 100 k)) t) e "")
-            (let r (toml.number t) (if (> (len (. toml.sc err r)) 0) (toml.fail (. toml.sc err r) p) (new toml.sc (. toml.sc v r) e ""))))))))))))))
+            (let r (toml.number t) (if (> (len (. toml.sc err r)) 0) (toml.fail (. toml.sc err r) p) (new toml.sc (. toml.sc v r) e ""))))))))))))
 
 ;; Defining keys and tables.  Each table carries how it came to be: I implicitly by a header's path, H by its header,
 ;; D by dotted keys, N inline (closed), M by dotted keys inside an inline table (closed once it ends), E an element of an
@@ -170,16 +170,16 @@
   (with toml.st x (mode 7) (look (bytes.concat base (bytes.slice rel 0 (toml.part-end rel 0)))) (wrel rel) (wj 0) (how how) (wp wp) (pk "")))
 (def toml.wstep ((x toml.st) (ex bytes)) toml.st ; one part: ex is what its path holds now
   (let rel (. toml.st wrel x) (let how (. toml.st how x) (let p2 (. toml.st look x) (let nj (toml.part-end rel (. toml.st wj x))
-    (let pre (if (or (== how 72) (== how 65)) 73 (if (== how 78) 77 how)) (let k (bget ex 0 0) (let f (bget ex 1 0) (let wp (. toml.st wp x)
+    (let pre (if (or (== how 72) (== how 65)) 73 (== how 78) 77 how) (let k (bget ex 0 0) (let f (bget ex 1 0) (let wp (. toml.st wp x)
       (if (< nj (len rel)) ; a part on the way: then on to the next one
-        (let next (if (== (len ex) 0) p2 (if (and (== k 116) (if (== pre 73) (and (!= f 78) (!= f 77)) (== f pre))) p2
-                    (if (and (and (== k 97) (== f 84)) (== pre 73)) (bytes.concat p2 (toml.is (- (toml.be ex 2 4) 1))) "")))
+        (let next (if (== (len ex) 0) p2 (and (== k 116) (if (== pre 73) (and (!= f 78) (!= f 77)) (== f pre))) p2
+                    (and (== k 97) (== f 84) (== pre 73)) (bytes.concat p2 (toml.is (- (toml.be ex 2 4) 1))) "")
           (if (== (len next) 0) (toml.bad x (if (== k 116) "cannot add to a table defined elsewhere" "a key on the way is not a table") wp)
             (with toml.st x (look (bytes.concat next (bytes.slice rel nj (toml.part-end rel nj)))) (wj nj) (pk (if (== (len ex) 0) p2 "")) (pv (bytes 2 i (if (== i 0) 116 pre))))))
-      (if (== how 72) (if (or (== (len ex) 0) (and (== k 116) (== f 73))) (with toml.st x (p wp) (mode 0) (cur p2) (pk p2) (pv "tH")) (toml.bad x "table defined twice" wp))
-      (if (== how 65) (let c (if (== (len ex) 0) 0 (if (and (== k 97) (== f 84)) (toml.be ex 2 4) -1))
+      (== how 72) (if (or (== (len ex) 0) (and (== k 116) (== f 73))) (with toml.st x (p wp) (mode 0) (cur p2) (pk p2) (pv "tH")) (toml.bad x "table defined twice" wp))
+      (== how 65) (let c (if (== (len ex) 0) 0 (and (== k 97) (== f 84)) (toml.be ex 2 4) -1)
         (if (< c 0) (toml.bad x "not an array of tables" wp) (with toml.st x (mode 8) (cur (bytes.concat p2 (toml.is c))) (pk p2) (pv (toml.va 84 (+ c 1))))))
-      (if (== (len ex) 0) (with toml.st x (p wp) (mode 1) (t p2) (pk "")) (toml.bad x "key defined twice" wp))))))))))))))
+      (== (len ex) 0) (with toml.st x (p wp) (mode 1) (t p2) (pk "")) (toml.bad x "key defined twice" wp)))))))))))
 (def toml.close ((x toml.st) q) toml.st ; the ] at q ends the array on top of the stack
   (let k (- (. toml.st dep x) 1) (with toml.st x (p (+ q 1)) (mode 2) (dep k) (pk (get (. toml.st sp x) k "")) (pv (toml.va 70 (shr (get (. toml.st si x) k 0) 2))))))
 (def toml.push ((x toml.st) (t bytes) kind p mode (v bytes)) toml.st
@@ -197,20 +197,20 @@
 (def toml.step ((s bytes) (x toml.st) (ex bytes)) toml.st
   (let p (. toml.st p x) (let mode (. toml.st mode x) (let k (- (. toml.st dep x) 1) (let top (get (. toml.st sp x) k "") (let ki (get (. toml.st si x) k 0)
     (if (== mode 7) (toml.wstep x ex)
-    (if (== mode 8) (with toml.st x (p (. toml.st wp x)) (mode 0) (pk (. toml.st cur x)) (pv "tE"))
-    (if (== mode 0) (let q (toml.skipall s p) (if (>= q (len s)) (toml.go x q 9) (if (== (bget s q 0) 91) (toml.header s x q) (toml.assign s x q (. toml.st cur x) 68))))
-    (if (== mode 1) (let c (bget s p 0) (let t (. toml.st t x)
+    (== mode 8) (with toml.st x (p (. toml.st wp x)) (mode 0) (pk (. toml.st cur x)) (pv "tE"))
+    (== mode 0) (let q (toml.skipall s p) (if (>= q (len s)) (toml.go x q 9) (== (bget s q 0) 91) (toml.header s x q) (toml.assign s x q (. toml.st cur x) 68)))
+    (== mode 1) (let c (bget s p 0) (let t (. toml.st t x)
       (if (== c 91) (toml.push x t 1 (+ p 1) 4 (toml.va 70 0))
-      (if (== c 123) (toml.push x t 2 (+ p 1) 3 "tN")
-        (let r (toml.scalar s p) (if (> (len (. toml.sc err r)) 0) (toml.bad x (. toml.sc err r) (. toml.sc e r)) (toml.put x (. toml.sc e r) 2 t (. toml.sc v r))))))))
-    (if (== mode 2) (if (< k 0) (let n (toml.eol s p) (if (< n 0) (toml.bad x "expected the end of the line after a value" p) (toml.go x n 0)))
-      (if (== (band ki 3) 1) (let q (toml.skipall s p) (let c (bget s q 0) (if (== c 44) (toml.go x (+ q 1) 4) (if (== c 93) (toml.close x q) (toml.bad x "expected , or ] in an array" q)))))
+      (== c 123) (toml.push x t 2 (+ p 1) 3 "tN")
+        (let r (toml.scalar s p) (if (> (len (. toml.sc err r)) 0) (toml.bad x (. toml.sc err r) (. toml.sc e r)) (toml.put x (. toml.sc e r) 2 t (. toml.sc v r)))))))
+    (== mode 2) (if (< k 0) (let n (toml.eol s p) (if (< n 0) (toml.bad x "expected the end of the line after a value" p) (toml.go x n 0)))
+      (== (band ki 3) 1) (let q (toml.skipall s p) (let c (bget s q 0) (if (== c 44) (toml.go x (+ q 1) 4) (== c 93) (toml.close x q) (toml.bad x "expected , or ] in an array" q))))
         (let q (toml.ws s p) (let c (bget s q 0) (if (== c 44) (toml.go x (+ q 1) 5)
-          (if (== c 125) (with toml.st x (p (+ q 1)) (mode 2) (dep k) (pk "")) (toml.bad x "expected , or } in an inline table" q)))))))
-    (if (== mode 4) (let q (toml.skipall s p) (if (== (bget s q 0) 93) (toml.close x q)
+          (== c 125) (with toml.st x (p (+ q 1)) (mode 2) (dep k) (pk "")) (toml.bad x "expected , or } in an inline table" q)))))
+    (== mode 4) (let q (toml.skipall s p) (if (== (bget s q 0) 93) (toml.close x q)
       (with toml.st x (p q) (mode 1) (t (bytes.concat top (toml.is (shr ki 2)))) (si (set (. toml.st si x) k (+ ki 4))) (pk ""))))
     (let q (toml.ws s p) (if (and (== mode 3) (== (bget s q 0) 125)) (with toml.st x (p (+ q 1)) (mode 2) (dep k) (pk ""))
-      (toml.assign s x q top 78)))))))))))))))
+      (toml.assign s x q top 78))))))))))
 (rec toml.lp (x toml.st) (d db))
 (def toml.parse ((s bytes)) toml.doc
   (if (not (bytes.utf8-ok s)) (new toml.doc 0 "not UTF-8" 1 (db-empty))
@@ -219,14 +219,14 @@
              (let y (toml.step s (. toml.lp x L) (db-get (. toml.lp d L) (. toml.st look (. toml.lp x L)) ""))
                (new toml.lp y (if (> (len (. toml.st pk y)) 0) (db-put (. toml.lp d L) (. toml.st pk y) (. toml.st pv y)) (. toml.lp d L)))))
       (let x (. toml.lp x L) (let ok (and (== (. toml.st mode x) 9) (== (len (. toml.st err x)) 0)) (let p (min (. toml.st p x) (len s))
-        (new toml.doc ok (if ok "" (if (> (len (. toml.st err x)) 0) (. toml.st err x) "too complex")) (if ok 0 (+ 1 (bytes.count-byte (bytes.slice s 0 p) 10))) (. toml.lp d L))))))))
+        (new toml.doc ok (if ok "" (> (len (. toml.st err x)) 0) (. toml.st err x) "too complex") (if ok 0 (+ 1 (bytes.count-byte (bytes.slice s 0 p) 10))) (. toml.lp d L))))))))
 
 ;; Reading values.
 (def toml.value ((v bytes)) toml.v
-  (let k (bget v 0 0) (if (== (len v) 0) (make toml.v none) (if (== k 115) (make toml.v str (bytes.slice v 1 (len v)))
-    (if (== k 105) (make toml.v int (toml.be v 1 8)) (if (== k 102) (make toml.v float (bits->f (toml.be v 1 8)))
-    (if (== k 98) (make toml.v bool (bget v 1 0)) (if (== k 100) (make toml.v time (bget v 1 0) (bytes.slice v 2 (len v)))
-    (if (== k 97) (make toml.v arr (toml.be v 2 4)) (make toml.v table))))))))))
+  (let k (bget v 0 0) (if (== (len v) 0) (make toml.v none) (== k 115) (make toml.v str (bytes.slice v 1 (len v)))
+    (== k 105) (make toml.v int (toml.be v 1 8)) (== k 102) (make toml.v float (bits->f (toml.be v 1 8)))
+    (== k 98) (make toml.v bool (bget v 1 0)) (== k 100) (make toml.v time (bget v 1 0) (bytes.slice v 2 (len v)))
+    (== k 97) (make toml.v arr (toml.be v 2 4)) (make toml.v table))))
 (rec toml.pp (path bytes) (p int) (bad int))
 (def toml.path ((q bytes)) bytes ; "a.b[2].'c d'" as a path; one that matches nothing if q is not a key with indexes
   (if (== (len q) 0) "" (let r (while i 0 (+ (len q) 1) r (new toml.pp "" 0 0) (and (< (. toml.pp p r) (len q)) (== (. toml.pp bad r) 0))
@@ -255,18 +255,18 @@
         (new toml.kc (set (. toml.kc keys st) i (toml.unks (. toml.kc k st) (len base) (len (. toml.kc k st)))) (toml.child d base (bytes.concat (. toml.kc k st) "\xff")) 0))))))))
 
 (def toml.t-doc () bytes "# a config\ntitle = \"TOML \\u00e9x\" # note\n[owner]\nname = 'Tom'\ndob = 1979-05-27T07:32:00-08:00\n\n[database]\nports = [ 8000, 8001,\n  8002, ]\nlimits = { cpu = 0x10, mem.max = 1_024 }\nratio = -2.5e-3\non = true\n\n[[products]]\nname = \"\"\"\nHammer \\\n   head\"\"\"\n[[products]]\nsku = 284_758_393\nwhen = 07:32:00.5\n[a.b.c]\nx = inf\n")
-(test toml-reads-a-document (let d (toml.parse (toml.t-doc)) (and (. toml.doc ok d) (and (and (bytes.eq (toml.str d "title" "") "TOML \xc3\xa9x") (bytes.eq (toml.str d "owner.name" "") "Tom"))
-  (and (and (== (toml.int d "database.ports[2]" 0) 8002) (== (toml.len d "database.ports") 3)) (and (and (== (toml.int d "database.limits.cpu" 0) 16) (== (toml.int d "database.limits.mem.max" 0) 1024))
-  (and (and (f== (toml.float d "database.ratio" 0.0) -0.0025) (toml.bool d "database.on" 0)) (and (and (bytes.eq (toml.str d "products[0].name" "") "Hammer head") (== (toml.int d "products[1].sku" 0) 284758393))
-  (and (and (== (toml.len d "products") 2) (bytes.eq (toml.str d "owner.dob" "") "1979-05-27T07:32:00-08:00")) (and (bytes.eq (toml.str d "products[1].when" "") "07:32:00.5") (f== (toml.float d "a.b.c.x" 0.0) (bits->f 9218868437227405312))))))))))))
+(test toml-reads-a-document (let d (toml.parse (toml.t-doc)) (and (. toml.doc ok d) (and (bytes.eq (toml.str d "title" "") "TOML \xc3\xa9x") (bytes.eq (toml.str d "owner.name" "") "Tom")
+  (and (== (toml.int d "database.ports[2]" 0) 8002) (== (toml.len d "database.ports") 3) (and (== (toml.int d "database.limits.cpu" 0) 16) (== (toml.int d "database.limits.mem.max" 0) 1024)
+  (and (f== (toml.float d "database.ratio" 0.0) -0.0025) (toml.bool d "database.on" 0) (and (bytes.eq (toml.str d "products[0].name" "") "Hammer head") (== (toml.int d "products[1].sku" 0) 284758393)
+  (and (== (toml.len d "products") 2) (bytes.eq (toml.str d "owner.dob" "") "1979-05-27T07:32:00-08:00") (and (bytes.eq (toml.str d "products[1].when" "") "07:32:00.5") (f== (toml.float d "a.b.c.x" 0.0) (bits->f 9218868437227405312))))))))))))
 (test toml-keys (let k (toml.keys (toml.parse (toml.t-doc)) "database") (and (== (len k) 4) (and (bytes.eq (get k 0 "") "limits") (bytes.eq (get k 3 "") "ratio")))))
 (def toml.t-err ((t bytes)) bytes (. toml.doc err (toml.parse t)))
-(test toml-refuses (and (and (and (bytes.eq (toml.t-err "a = 1\na = 2\n") "key defined twice") (bytes.eq (toml.t-err "[a]\n[a]\n") "table defined twice"))
-  (and (bytes.eq (toml.t-err "a = {b = 1}\na.c = 2\n") "cannot add to a table defined elsewhere") (bytes.eq (toml.t-err "x = 9223372036854775808\n") "integer out of range")))
-  (and (and (bytes.eq (toml.t-err "d = 2023-02-29\n") "bad number") (bytes.eq (toml.t-err "a = 1 b = 2\n") "expected the end of the line after a value"))
+(test toml-refuses (and (bytes.eq (toml.t-err "a = 1\na = 2\n") "key defined twice") (bytes.eq (toml.t-err "[a]\n[a]\n") "table defined twice")
+  (and (bytes.eq (toml.t-err "a = {b = 1}\na.c = 2\n") "cannot add to a table defined elsewhere") (bytes.eq (toml.t-err "x = 9223372036854775808\n") "integer out of range"))
+  (and (bytes.eq (toml.t-err "d = 2023-02-29\n") "bad number") (bytes.eq (toml.t-err "a = 1 b = 2\n") "expected the end of the line after a value")
     (and (== (. toml.doc line (toml.parse "a = 1\n\nb = [1,\n2,,]\n")) 4) (and (. toml.doc ok (toml.parse "x = -9223372036854775808")) (not (. toml.doc ok (toml.parse "a = 01"))))))))
 (test toml-strings (let d (toml.parse "a = \"\\U0001F600\\t\"\nb = '''\nC:\\x'''\nc = \"\"\"q\"\"\"\"\"\nd = ''\n") (and (. toml.doc ok d)
-  (and (and (bytes.eq (toml.str d "a" "") "\xf0\x9f\x98\x80\t") (bytes.eq (toml.str d "b" "") "C:\\x")) (and (bytes.eq (toml.str d "c" "") "q\"\"") (bytes.eq (toml.str d "d" "?") ""))))))
+  (and (bytes.eq (toml.str d "a" "") "\xf0\x9f\x98\x80\t") (bytes.eq (toml.str d "b" "") "C:\\x") (and (bytes.eq (toml.str d "c" "") "q\"\"") (bytes.eq (toml.str d "d" "?") ""))))))
 (test toml-arrays-of-tables-and-headers (let d (toml.parse "[[f]]\nn = 1\n[f.p]\nc = 2\n[[f]]\nn = 3\n[[f.v]]\nx = 4\n")
-  (and (. toml.doc ok d) (and (and (== (toml.int d "f[0].p.c" 0) 2) (== (toml.int d "f[1].v[0].x" 0) 4)) (== (toml.len d "f") 2)))))
+  (and (. toml.doc ok d) (and (== (toml.int d "f[0].p.c" 0) 2) (== (toml.int d "f[1].v[0].x" 0) 4) (== (toml.len d "f") 2)))))
 (test toml-ks-round-trip (and (bytes.eq (toml.unks (toml.ks "a\x00b") 0 (len (toml.ks "a\x00b"))) "a\x00b") (bytes.eq (toml.unks (toml.ks "port") 0 7) "port")))

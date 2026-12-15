@@ -34,8 +34,8 @@
 (def sentry.envelope ((e sentry.event)) bytes ; header, item header, item: one line each
   (let b (sentry.event-json e)
     (bytes.join (arr 6 i (if (== i 0) (json.bytes (json.obj (json.f "event_id" (json.str (. sentry.event id e)))))
-      (if (== i 2) (json.bytes (json.obj (json.f+ (json.f "type" (json.str "event")) (json.f "length" (json.int (len b))))))
-        (if (== i 4) b "\n")))))))
+      (== i 2) (json.bytes (json.obj (json.f+ (json.f "type" (json.str "event")) (json.f "length" (json.int (len b))))))
+        (== i 4) b "\n")))))
 (def sentry.send-req ((project bytes) (e sentry.event)) sentry.req
   (new sentry.req "POST" (bytes.cat3 "/api/" project "/envelope/") "" (sentry.envelope e) "application/x-sentry-envelope" 10000))
 
@@ -44,24 +44,24 @@
 (def sentry.mold ((r sentry.raw)) sentry.out
   (let t (. sentry.raw transport r) (let s (. sentry.raw status r) (let b (. sentry.raw body r)
     (if (!= t 0) (if (== t 4) (make sentry.out refused 0) (make sentry.out retry t 0)) ; 4: the address policy refused the host
-    (if (== s 429) (make sentry.out rate-limited (sentry.retry-ms (. sentry.raw retry-after r)))
-    (if (>= s 500) (make sentry.out retry 0 s)
-    (if (or (== s 400) (or (== s 401) (or (== s 403) (== s 413)))) (make sentry.out refused s)
-    (if (and (== s 200) (json.valid b)) (make sentry.out sent (json.get-str b "id"))
-      (make sentry.out nonconforming s b))))))))))
+    (== s 429) (make sentry.out rate-limited (sentry.retry-ms (. sentry.raw retry-after r)))
+    (>= s 500) (make sentry.out retry 0 s)
+    (or (== s 400) (or (== s 401) (or (== s 403) (== s 413)))) (make sentry.out refused s)
+    (and (== s 200) (json.valid b)) (make sentry.out sent (json.get-str b "id"))
+      (make sentry.out nonconforming s b))))))
 (contract sentry.send sentry.req sentry.out sentry.mold)
 
 ; ---- tests
 (def sentry.ev () sentry.event (new sentry.event "0123456789abcdef0123456789abcdef" 1765000000123 "" "trap.arena" "out of memory" "GET /users/:id" "peer=203.0.113.7 method=GET" "production" "ab12"))
 (test sentry-event-json (let b (sentry.event-json (sentry.ev)) (and (json.valid b)
-  (and (and (bytes.eq (json.get-str b "event_id") "0123456789abcdef0123456789abcdef") (bytes.eq (json.get-str b "level") "error"))
+  (and (bytes.eq (json.get-str b "event_id") "0123456789abcdef0123456789abcdef") (bytes.eq (json.get-str b "level") "error")
     (and (bytes.contains b "\"timestamp\":1765000000.123") (and (bytes.contains b "\"tags\":{\"peer\":\"203.0.113.7\",\"method\":\"GET\"}")
       (bytes.contains b "\"exception\":{\"values\":[{\"type\":\"trap.arena\",\"value\":\"out of memory\"}]}")))))))
 (test sentry-envelope-lines (let v (sentry.envelope (sentry.ev)) (and (== (bytes.count-byte v 10) 3) (and (json.valid (bytes.split-nth v 10 0)) (json.valid (bytes.split-nth v 10 2))))))
 (test sentry-req (let q (sentry.send-req "4505" (sentry.ev)) (and (bytes.eq (. sentry.req path q) "/api/4505/envelope/") (bytes.eq (. sentry.req method q) "POST"))))
 (def sentry.r (t s (b bytes) (ra bytes)) sentry.out (sentry.mold (new sentry.raw t s b ra)))
-(test sentry-mold (and (and (case sentry.out (sentry.r 0 200 "{\"id\":\"abc\"}" "") (sent (id) (bytes.eq id "abc")) (rate-limited (w) 0) (retry (t s) 0) (refused (s) 0) (nonconforming (s b) 0))
-    (case sentry.out (sentry.r 0 429 "" " 30") (rate-limited (w) (== w 30000)) (sent (id) 0) (retry (t s) 0) (refused (s) 0) (nonconforming (s b) 0)))
+(test sentry-mold (and (case sentry.out (sentry.r 0 200 "{\"id\":\"abc\"}" "") (sent (id) (bytes.eq id "abc")) (rate-limited (w) 0) (retry (t s) 0) (refused (s) 0) (nonconforming (s b) 0))
+    (case sentry.out (sentry.r 0 429 "" " 30") (rate-limited (w) (== w 30000)) (sent (id) 0) (retry (t s) 0) (refused (s) 0) (nonconforming (s b) 0))
   (and (case sentry.out (sentry.r 2 0 "" "") (retry (t s) (== t 2)) (sent (id) 0) (rate-limited (w) 0) (refused (s) 0) (nonconforming (s b) 0))
     (case sentry.out (sentry.r 0 413 "" "") (refused (s) (== s 413)) (sent (id) 0) (rate-limited (w) 0) (retry (t s) 0) (nonconforming (s b) 0)))))
 (prove sentry-retry-ms-range ((h bytes)) (let w (sentry.retry-ms h) (and (>= w 1000) (<= w 86399000))))

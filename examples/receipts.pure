@@ -82,12 +82,12 @@
 (def route ((req http.request)) next
   (let p (. http.request path req) (let m (. http.request method req) (let s1 (bytes.split-nth p 47 1) (let n (bytes.split-nth p 47 2)
     (if (not (and (== (bytes.split-count p 47) 3) (valid-name n))) (answer 404 "no route\n")
-    (if (bytes.eq s1 "inbox") (if (bytes.eq m "GET") (make next gmail.list (make list-st inbox) (gmail.list-req n 10 "")) (answer 405 "GET\n"))
-    (if (not (bytes.eq s1 "receipts")) (answer 404 "no route\n")
-    (if (bytes.eq m "PUT") (do-create (make put-st create n (. http.request body req) 1))
-    (if (bytes.eq m "GET") (make next s3.get (make get-st fetch n) (s3.get-req (key n)))
-    (if (bytes.eq m "DELETE") (make next s3.delete (make del-st remove n) (s3.delete-req (key n)))
-      (answer 405 "GET, PUT or DELETE\n"))))))))))))
+    (bytes.eq s1 "inbox") (if (bytes.eq m "GET") (make next gmail.list (make list-st inbox) (gmail.list-req n 10 "")) (answer 405 "GET\n"))
+    (not (bytes.eq s1 "receipts")) (answer 404 "no route\n")
+    (bytes.eq m "PUT") (do-create (make put-st create n (. http.request body req) 1))
+    (bytes.eq m "GET") (make next s3.get (make get-st fetch n) (s3.get-req (key n)))
+    (bytes.eq m "DELETE") (make next s3.delete (make del-st remove n) (s3.delete-req (key n)))
+      (answer 405 "GET, PUT or DELETE\n")))))))
 (def step ((ev event)) next
   (case event ev (start (x) (route (http.parse x)))
     (s3.put (st o) (after-put st o)) (s3.get (st o) (after-get st o)) (s3.delete (st o) (after-delete st o))

@@ -9,6 +9,6 @@
     "0123456789abcdef0123456789abcdef" ""))
 ; the frame tools/replay.py reads (printed as hex by pure query): status, headers and body in hex, then the tables
 (def replay.out ((t http.tx) (tables bytes)) bytes
-  (let r (. http.tx res t) (bytes.join (arr 6 i (if (== i 0) (bytes.format-int (http.status r)) (if (== i 2) (bytes.hex (. http.response headers r))
-    (if (== i 4) (bytes.hex (http.body r)) (if (== i 5) (bytes.concat "\n" tables) "\n"))))))))
+  (let r (. http.tx res t) (bytes.join (arr 6 i (if (== i 0) (bytes.format-int (http.status r)) (== i 2) (bytes.hex (. http.response headers r))
+    (== i 4) (bytes.hex (http.body r)) (== i 5) (bytes.concat "\n" tables) "\n")))))
 (test replay-frame (bytes.eq (replay.out (new http.tx (db-empty) (http.text 201 "hi")) "== t\n") "201\n636f6e74656e742d747970653a20746578742f706c61696e0d0a\n6869\n== t\n"))

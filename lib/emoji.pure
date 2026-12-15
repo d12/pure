@@ -14,10 +14,10 @@
 (def emoji.at ((cps (arr int)) i j) ; is the cluster cps[i, j) an emoji?
   (let c (get cps i 0) (let p (emoji.props c) (let b (shr p 8) (let c2 (get cps (+ i 1) -1)
     (if (== (band p 15) 6) (and (== (- j i) 2) (== (band (emoji.props c2) 15) 6))
-      (if (not (band b 4)) 0
-        (if (or (or (== c 35) (== c 42)) (and (>= c 48) (<= c 57))) (for k i j h 0 (bor h (== (get cps k 0) 8419)))
-          (if (band b 8) 1
-            (or (or (== c2 65039) (== c2 8205)) (band (shr (emoji.props c2) 8) 16)))))))))))
+      (not (band b 4)) 0
+      (or (== c 35) (== c 42) (and (>= c 48) (<= c 57))) (for k i j h 0 (bor h (== (get cps k 0) 8419)))
+      (band b 8) 1
+        (or (== c2 65039) (== c2 8205) (band (shr (emoji.props c2) 8) 16))))))))
 (def emoji.spans ((s bytes)) (arr int) ; for each emoji cluster: start code point << 32 | end code point
   (if (== 0 (for i 0 (len s) h 0 (bor h (shr (bget s i 0) 7)))) (arr 0 i 0)
     (let cps (utf8.decode s) (let b (grapheme.breaks cps) (let n (len cps)
@@ -39,4 +39,4 @@
 (test emoji-text-default (and (== (emoji.count "\xe2\x98\xba") 0) (== (emoji.count "\xe2\x98\xba\xef\xb8\x8f") 1))) ; ☺ vs ☺️
 (test emoji-keycap-flag (and (== (emoji.count "1\xef\xb8\x8f\xe2\x83\xa3 \xf0\x9f\x87\xa8\xf0\x9f\x87\xa6") 2) (== (emoji.count "1 2") 0)))
 (test emoji-skin (bytes.eq (emoji.first "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd!") "\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd"))
-(test emoji-only-strip (and (and (emoji.only "\xf0\x9f\x93\x9d\xf0\x9f\x8e\x89") (not (emoji.only "\xf0\x9f\x93\x9d x"))) (bytes.eq (emoji.strip "a\xf0\x9f\x93\x9db\xf0\x9f\x8e\x89c") "abc")))
+(test emoji-only-strip (and (emoji.only "\xf0\x9f\x93\x9d\xf0\x9f\x8e\x89") (not (emoji.only "\xf0\x9f\x93\x9d x")) (bytes.eq (emoji.strip "a\xf0\x9f\x93\x9db\xf0\x9f\x8e\x89c") "abc")))
