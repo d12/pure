@@ -77,6 +77,17 @@ before it, and a `)` with nothing open is one too many. On such an error the com
 at line 5`), and `pure fmt --fix-parens FILE` makes them (`fmt_fix_parens` in `src/fmt.c`), then runs the
 indentation check on the result, which still catches a paren misplaced inside a form.
 
+**Slips inside a form.** When an agent edits a form by replacing text, the slip is usually a run of `)` at the end of
+some line in the middle (a branch added to a long `if` chain), and the column-0 repair would put the closer at the
+form's end instead: that reads, but the `0` meant as one `if`'s else becomes another's fourth part. `fmt_locate` tries
+the edit at the end of every line of a form whose count is off by 1 or 2 and keeps the lines after which the form
+reads as one form with the fewest fixed-arity forms (`if` 3 parts, `let` 3, `and`/`or` 2, comparisons 2, ...) of the
+wrong size. One such line: the compiler names it (`hint: add 1 ) at the end of this line: in the (def route-of form
+(line 380), the only line where ...`) and `--fix-parens` makes that edit; two or three: it lists them and falls back to
+the column-0 repair. Measured on 250 random slips (one `)` dropped or added at a line end in the bookings eval build,
+Pure Draw, `framework/http.pure`, the feed app and `lib/json.pure`): 204 repaired exactly at the slipped line, 33
+narrowed to 2-3 lines, 13 left to the column-0 repair, none repaired at a wrong line.
+
 ## `pure lsp`: the language server
 
 `pure lsp` speaks the Language Server Protocol over stdio. `editors/vscode/` is a VS Code client of about ten
