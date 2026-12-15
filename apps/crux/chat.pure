@@ -2,8 +2,8 @@
 ; parents and coaches.  Athletes are never in it; members follow the roster (coaches and parents with access, not paused
 ; by the athlete rule's backstop); gym managers read and moderate it ("oversight"); once turned off, head coaches and
 ; managers still read it ("closed").  Ported: the chat and its polls, posting, read markers, the viewer's own mute,
-; settings (on/off, coaches-only) and the members list.  Not ported: editing, deleting, removing, reporting and
-; muting members, the batched push and email jobs, alert emails to the safeguarding chain.  The poll's `version` is a
+; settings (on/off, coaches-only), the members list, edits, deletes, removals and mutes.  Not ported: reports, the batched
+; push and email jobs, alert emails to the safeguarding chain, a timed mute's local end date in its notice.  The poll's `version` is a
 ; digest of the port's own values (Rails hashes microsecond timestamps the port does not keep).
 
 (def tchat ((c mq) (key bytes)) bytes (ae.text (. mq lang c) (bytes.concat "tchat." key))) ; Teams::Chat.t
@@ -280,6 +280,90 @@
       (let d1 (if (params.has q "enabled") (set-enabled c (ar-bool (params.str q "enabled")) d) d)
         (let d2 (if (params.has q "announcement_only") (set-mode (with mq c (d d1)) (ar-bool (params.str q "announcement_only")) d1) d1)
           (settings-json (with mq c (d d2)) d2)))))))
+;; ---- a message's own changes, and moderation (Teams::Chat.edit!, delete!, remove!, mute!, unmute!; alert emails and pushes are not sent)
+(def chat-msg-at ((c mq) id) team_chat_messages ; TeamChatMessage.where(team_id:).find(id): id 0 for none
+  (let d (. mq d c) (if (and (team_chat_messages.has d id) (== (. team_chat_messages team_id (team_chat_messages.get d id)) (. teams id (. mq t c)))) (team_chat_messages.get d id) (zero team_chat_messages))))
+(def chat-editable ((c mq) (mg team_chat_messages)) ; editable_by?: their own, still shown, within 15 minutes
+  (and (== (. team_chat_messages sender_id mg) (. mq uid c)) (not (hidden mg)) (> (. team_chat_messages created_at mg) (- (. mq now c) 900000))))
+(def cmsgs-save ((mg team_chat_messages) (d db)) db (case team_chat_messages.saved (team_chat_messages.save d mg) (ok (d2) d2) (taken (i) d)))
+(def chat-msg-answer ((c mq) (a cacc) id) http.tx ; { message }
+  (ok-json (. mq d c) (json.obj (json.f "message" (chat-msg c (team_chat_messages.get (. mq d c) id) (chat-opts c a))))))
+(def window-text ((x cx) (key bytes)) bytes (ae.fill (team-error x key) "minutes" "15"))
+(def chat-edit ((x cx) (c mq) (a cacc) (mg team_chat_messages)) http.tx ; POST .../chat/messages/:id/update { body }
+  (let d (. mq d c) (let code (post-code c a (chat-state c (. cacc m a))) (let b (bytes.trim (params.str (. cx q x) "body")) (let now (. mq now c)
+    (if (not (chat-editable c mg)) (refused d 422 "edit_window" (window-text x "messages.edit_window"))
+      (> (len code) 0) (refused d 422 code (if (bytes.eq code "archived") (team-error x "common.team_archived") (tchat-err x code)))
+      (== (len b) 0) (tx d (http.json 422 "{\"errors\":[\"Body can't be blank\"]}"))
+      (> (utf8.count b) 4000) (tx d (http.json 422 "{\"errors\":[\"Body is too long (maximum is 4000 characters)\"]}"))
+      (let ch (not (bytes.eq b (. team_chat_messages body mg)))
+        (let d1 (cmsgs-save (with team_chat_messages mg (body b) (edited_at now) (updated_at now)) d)
+          (let d2 (if (not ch) d1 (case team_chat_message_revisions.saved (team_chat_message_revisions.save d1 (with team_chat_message_revisions (team_chat_message_revisions.blank)
+                      (id (team_chat_message_revisions.next-id d1)) (team_chat_message_id (. team_chat_messages id mg)) (body (. team_chat_messages body mg)) (edited_by_id (. mq uid c)) (created_at now)))
+                    (ok (d3) d3) (taken (i) d1)))
+            (chat-msg-answer (with mq c (d d2)) a (. team_chat_messages id mg)))))))))))
+(def chat-delete ((x cx) (c mq) (a cacc) (mg team_chat_messages)) http.tx ; POST .../chat/messages/:id/destroy
+  (let d (. mq d c)
+    (if (not (chat-editable c mg)) (refused d 422 "delete_window" (window-text x "messages.delete_window"))
+      (archived c) (refused d 422 "archived" (team-error x "common.team_archived"))
+      (not (c-member a)) (refused d 422 "not_member" (tchat-err x "not_member"))
+      (let d1 (cmsgs-save (with team_chat_messages mg (deleted_at (. mq now c)) (updated_at (. mq now c))) d) (chat-msg-answer (with mq c (d d1)) a (. team_chat_messages id mg))))))
+(def subject-ids ((c mq) (m team_memberships) (d db)) (arr bytes) ; TeamSafeguardingEvent.record!'s subject_name and subject_email ("" for none)
+  (let uid (. team_memberships user_id m) (let hu (and (> (. team_memberships id m) 0) (users.has d uid))
+    (arr 2 i (if (== i 0) (if (and hu (> (len (. users name (users.get d uid))) 0)) (. users name (users.get d uid)) (. team_memberships departed_name m))
+               (if (and hu (> (len (. users email (users.get d uid))) 0)) (. users email (users.get d uid)) (. team_memberships departed_email m)))))))
+(def chat-event-on ((c mq) (kind bytes) (m team_memberships) (ks (arr bytes)) (vs (arr bytes)) (d db)) db ; record!(team, kind, actor: viewer, subject: m, KS: VS)
+  (let au (if (users.has d (. mq uid c)) (. users name (users.get d (. mq uid c))) "") (let si (subject-ids c m d) (let n (len ks)
+    (case team_safeguarding_events.saved (team_safeguarding_events.save d (with team_safeguarding_events (team_safeguarding_events.blank) (id (team_safeguarding_events.next-id d))
+        (team_id (. teams id (. mq t c))) (kind_ kind) (actor_id (. mq uid c))
+        (subject_membership_id (if (> (. team_memberships id m) 0) (. team_memberships id m) (. team_safeguarding_events subject_membership_id (team_safeguarding_events.blank))))
+        (data (jb (arr (+ n 3) i (if (== i 0) "actor_name" (== i 1) "subject_name" (== i 2) "subject_email" (get ks (- i 3) "")))
+                  (arr (+ n 3) i (let v (if (== i 0) au (< i 3) (get si (- i 1) "") "") (if (< i 3) (if (> (len v) 0) (json.quote v) "") (get vs (- i 3) ""))))))
+        (created_at (. mq now c))))
+      (ok (d2) d2) (taken (x) d))))))
+(def chat-notice ((c mq) (m team_memberships) (key bytes) (k2 bytes) (v2 bytes) (d db)) db ; Notification::TeamChatNotice to m's user, in their language
+  (let uid (. team_memberships user_id m)
+    (if (not (hears-any c uid)) d
+      (let u (users.get d uid) (let lg (if (has-lang (. users locale u)) (. users locale u) "en")
+        (let by (if (users.has d (. mq uid c)) (. users name (users.get d (. mq uid c))) "")
+          (notifs-ok (notifications.save d (with notifications (notifications.blank) (id (notifications.next-id d)) (type "Notification::TeamChatNotice") (user_id uid)
+            (post_type "TeamMembership") (post_id (. team_memberships id m)) (created_at (. mq now c)) (updated_at (. mq now c))
+            (generic_description (ae.fill (ae.fill (ae.fill (ae.text lg (bytes.concat "tchat." key)) "name" (if (> (len by) 0) by (ae.text lg "tmsg.someone"))) "team" (. teams name (. mq t c))) k2 v2)))) d)))))))
+(def chat-remove ((x cx) (c mq) (a cacc) (mg team_chat_messages)) http.tx ; POST .../chat/messages/:id/remove { reason? }
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let su (. team_chat_messages sender_id mg)
+    (let sm (if (team_memberships.has-by-team_id-user_id d tid su) (team_memberships.by-team_id-user_id d tid su) (zero team_memberships))
+      (let own (== su (. mq uid c)) (let rs (preview (params.str (. cx q x) "reason") 200)
+        (if (not (c-moderator a)) (refused d 422 "coaches_only" (tchat-err x "coaches_only"))
+          (archived c) (refused d 422 "archived" (team-error x "common.team_archived"))
+          (!= (. team_chat_messages removed_at mg) (pg.none)) (chat-msg-answer c a (. team_chat_messages id mg))
+          (and (not (c-head a)) (bytes.eq (. team_memberships status sm) "active") (mrole sm "head_coach") (not own)) (refused d 422 "remove_head_coach" (tchat-err x "remove_head_coach"))
+          (let d1 (cmsgs-save (with team_chat_messages mg (removed_at (. mq now c)) (removed_by_id (. mq uid c)) (updated_at (. mq now c))) d)
+            (let d2 (chat-event-on c "chat_message_removed" sm (arr 3 i (if (== i 0) "own" (== i 1) "reason" "message_id"))
+                      (arr 3 i (if (== i 0) (if own "true" "false") (== i 1) (if (> (len rs) 0) (json.quote rs) "null") (bytes.format-int (. team_chat_messages id mg)))) d1)
+              (let d3 (if (or own (not (bytes.eq (. team_memberships status sm) "active"))) d2
+                        (if (> (len rs) 0) (chat-notice c sm "removed_notice_reason" "reason" rs d2) (chat-notice c sm "removed_notice" "reason" "" d2)))
+                (chat-msg-answer (with mq c (d d3)) a (. team_chat_messages id mg)))))))))))))
+(def mute-ms ((dur bytes)) (if (bytes.eq dur "hour") 3600000 (bytes.eq dur "day") 86400000 (bytes.eq dur "week") 604800000 -1)) ; MUTE_DURATIONS (forever: -1)
+(def iso-s (t) bytes (let s (iso t) (bytes.concat (bytes.slice s 0 19) "Z"))) ; Time#iso8601 (whole seconds, UTC)
+(def chat-mute ((x cx) (c mq) (a cacc) (tg team_memberships) mute) http.tx ; POST .../chat/members/:id/mute { duration } and .../unmute -> { members }
+  (let d (. mq d c) (let dur (params.str (. cx q x) "duration") (let now (. mq now c)
+    (let on (and (== (. team_memberships team_id tg) (. teams id (. mq t c))) (> (. team_memberships id tg) 0))
+      (if (not (c-head a)) (refused d 422 "head_coaches_only" (tchat-err x "head_coaches_only"))
+        (archived c) (refused d 422 "archived" (team-error x "common.team_archived"))
+        (and mute (not (in-csv "hour,day,week,forever" dur))) (refused d 422 "mute_duration" (tchat-err x "mute_duration"))
+        (not (if mute (and on (in-chat c tg)) on)) (refused d 422 "mute_not_member" (tchat-err x "mute_not_member"))
+        (== (. team_memberships user_id tg) (. mq uid c)) (if mute (refused d 422 "mute_self" (tchat-err x "mute_self")) (refused d 422 "unmute_self" (tchat-err x "unmute_self")))
+        (and (mrole tg "head_coach") (not (. cacc mgr a))) (refused d 422 "mute_head_coach" (tchat-err x "mute_head_coach"))
+        (let s (state-row c tg d) (let was (post-muted c s)
+          (let d1 (if mute
+                    (let until (if (< (mute-ms dur) 0) (pg.none) (+ now (mute-ms dur)))
+                      (let d2 (state-save (with team_chat_members s (posting_muted_at now) (posting_muted_until until) (posting_muted_by_id (. mq uid c)) (updated_at now)) d)
+                        (let d3 (chat-event-on c "chat_member_muted" tg (arr 3 i (if (== i 0) "role" (== i 1) "until" "duration"))
+                                  (arr 3 i (if (== i 0) (json.quote (. team_memberships role tg)) (== i 1) (if (== until (pg.none)) "null" (json.quote (iso-s until))) (json.quote dur))) d2)
+                          (if (== until (pg.none)) (chat-notice c tg "muted_notice" "date" "" d3) (chat-notice c tg "muted_notice_until" "date" (iso-s until) d3)))))
+                    (or (not (team_chat_members.has d (. team_chat_members id s))) (== (. team_chat_members posting_muted_at s) (pg.none))) d
+                    (let d2 (state-save (with team_chat_members s (posting_muted_at (pg.none)) (posting_muted_until (pg.none)) (posting_muted_by_id (. team_chat_members posting_muted_by_id (team_chat_members.blank))) (updated_at now)) d)
+                      (if (not was) d2 (chat-event-on c "chat_member_unmuted" tg (arr 1 i "role") (arr 1 i (json.quote (. team_memberships role tg))) d2))))
+            (let c1 (with mq c (d d1)) (ok-json d1 (json.obj (json.f "members" (json.list (member-rows c1 (c-head a))))))))))))))))
 (def chat-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.is q "GET" "/api/gyms/:gym/teams/:team/chat/*") (chat-route x)
@@ -298,4 +382,12 @@
           (route.post q "/api/gyms/:gym/teams/:team/chat/read") (chat-read x c a)
           (route.post q "/api/gyms/:gym/teams/:team/chat/notifications") (chat-notif x c a)
           (route.get q "/api/gyms/:gym/teams/:team/chat/members") (ok-json d (json.obj (json.f "members" (json.list (member-rows c (c-head a))))))
+          (route.post q "/api/gyms/:gym/teams/:team/chat/members/:id/mute") (chat-mute x c a (mem c (route.id q 8)) 1)
+          (route.post q "/api/gyms/:gym/teams/:team/chat/members/:id/unmute") (chat-mute x c a (mem c (route.id q 8)) 0)
+          (or (route.post q "/api/gyms/:gym/teams/:team/chat/messages/:id/update") (route.post q "/api/gyms/:gym/teams/:team/chat/messages/:id/destroy")
+              (route.post q "/api/gyms/:gym/teams/:team/chat/messages/:id/remove"))
+            (let mg (chat-msg-at c (route.id q 8))
+              (if (== (. team_chat_messages id mg) 0) (fail d 404 (not-found x "record" ""))
+                (route.post q "/api/gyms/:gym/teams/:team/chat/messages/:id/update") (chat-edit x c a mg)
+                (route.post q "/api/gyms/:gym/teams/:team/chat/messages/:id/destroy") (chat-delete x c a mg) (chat-remove x c a mg)))
           (fail d 404 "Not found"))))))))))
