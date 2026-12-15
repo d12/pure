@@ -1,0 +1,213 @@
+; Competitions, part 2: joining (CompetitionRegistrationsController) and scorecards (CompetitionScorecardsController), with the logbook kept in step (Competitions::SendSync).
+; Loaded after comps.pure; comp-calls falls through to compsc-calls, which falls through to profile-calls.
+;; ---- shared
+(def cs-guest (uid) (<= uid 0)) ; current_user.nil? || current_user.guest?
+(def cs-err ((x cx) status (key bytes)) http.tx (fail (. cx db x) status (api-error x (bytes.concat "comp." key))))
+(def cs-open ((c competitions) now) (and (bytes.eq (. competitions status c) "published") (not (ended c now)))) ; joining_open?
+(def cs-finished ((c competitions)) (bytes.eq (. competitions status c) "finished"))
+(def cs-test ((c competitions)) (and (!= (. competitions test_of_competition_id c) (pg.none)) (> (. competitions test_of_competition_id c) 0)))
+(def cs-active-reg ((d db) cid uid) competition_registrations ; active_viewer_registration; id 0 for none
+  (let r (viewer-reg d cid uid) (if (and (> (. competition_registrations id r) 0) (reg-active r)) r (zero competition_registrations))))
+(def cs-blank ((s bytes)) (let t (bytes.trim s) (or (== (len t) 0) (bytes.eq t "null"))))
+(def cs-int-ok ((s bytes)) ; Integer(value.to_s, exception: false) for plain decimal integers, signs and surrounding spaces
+  (let t (bytes.trim s) (let b (if (or (== (bget t 0 0) 43) (== (bget t 0 0) 45)) (bytes.slice t 1 (len t)) t)
+    (and (> (len b) 0) (for i 0 (len b) ok 1 (and ok (>= (bget b i 0) 48) (<= (bget b i 0) 57)))))))
+(def cs-int ((s bytes)) (let t (bytes.trim s) (if (== (bget t 0 0) 43) (bytes.parse-int (bytes.slice t 1 (len t))) (bytes.parse-int t))))
+(def cs-pos (v) json (if (and (!= v (pg.none)) (> v 0)) (json.int v) (json.null)))
+(def cs-n (v) bytes (if (and (!= v (pg.none)) (> v 0)) (bytes.format-int v) "null"))
+;; ---- JSON
+(def result-json ((r competition_results)) json ; CompetitionResultBlueprint internal
+  (json.obj (json.f+ (json.f "id" (json.int (. competition_results id r)))
+    (json.f+ (json.f "attempts" (json.int (. competition_results attempts r)))
+    (json.f+ (json.f "competition_problem_id" (json.int (. competition_results competition_problem_id r)))
+    (json.f+ (json.f "registration_id" (json.int (. competition_results registration_id r)))
+    (json.f+ (json.f "send_id" (cs-pos (. competition_results send_id r)))
+    (json.f+ (json.f "top_attempt" (cs-pos (. competition_results top_attempt r)))
+    (json.f+ (json.f "updated_at" (json.str (iso (. competition_results updated_at r))))
+      (json.f "zone_attempt" (cs-pos (. competition_results zone_attempt r))))))))))))
+(def reg-reply ((d db) (r competition_registrations) (im bytes)) http.tx (ok-json d (json.obj (json.f "registration" (reg-json d r im)))))
+(def cs-values ((r competition_results)) bytes ; CompetitionScoreChange.values_of as jsonb prints it
+  (let none (<= (. competition_results attempts r) 0)
+    (jb (arr 3 i (if (== i 0) "attempts" (== i 1) "zone_attempt" "top_attempt"))
+      (arr 3 i (if (== i 0) (bytes.format-int (if none 0 (. competition_results attempts r))) none "null" (== i 1) (cs-n (. competition_results zone_attempt r)) (cs-n (. competition_results top_attempt r)))))))
+;; ---- joining
+(def cs-can-join ((d db) uid (c competitions) now) (and (not (cs-guest uid)) (or (not (team-comp c)) (> (band (team-role d uid c now) 2) 0)))) ; can_join?
+(def cs-division ((x cx) (c competitions)) ; chosen_division: the division id, 0 when the competition has none, -1 "no divisions", -2 "choose one"
+  (let ds (comp-divisions (. cx db x) (. competitions id c)) (let raw (body-str (. cx q x) "division_id")
+    (if (== (len ds) 0) (if (cs-blank raw) 0 -1)
+      (for i 0 (len ds) f -2 (if (and (== f -2) (bytes.eq (bytes.format-int (. competition_divisions id (get ds i (zero competition_divisions)))) (bytes.trim raw))) (. competition_divisions id (get ds i (zero competition_divisions))) f))))))
+(def cs-div-col (v) (if (> v 0) v (. competition_registrations division_id (competition_registrations.blank))))
+(def cs-reg-put ((d db) (r competition_registrations) dv (st bytes) now) competition_registrations ; assign division and status; updated_at only on a change
+  (let r2 (with competition_registrations r (division_id (cs-div-col dv)) (status st))
+    (if (and (> (. competition_registrations id r) 0) (== (max 0 (. competition_registrations division_id r)) (max 0 dv)) (bytes.eq (. competition_registrations status r) st)) r
+      (if (> (. competition_registrations id r) 0) (with competition_registrations r2 (updated_at now)) (with competition_registrations r2 (created_at now) (updated_at now))))))
+(def cs-reg-save ((d db) (r competition_registrations)) db (case competition_registrations.saved (competition_registrations.save d r) (ok (e) e) (taken (i) d)))
+(def reg-create ((x cx) (c competitions)) http.tx ; POST .../registration {division_id}
+  (let d (. cx db x) (let uid (. cx uid x) (let now (now-of x)
+    (if (not (cs-can-join d uid c now)) (cs-err x 403 "join.team_athletes_only")
+      (let dv (cs-division x c)
+        (if (== dv -1) (cs-err x 422 "join.no_divisions") (== dv -2) (cs-err x 422 "join.choose_division")
+          (not (cs-open c now)) (cs-err x 422 "join.closed")
+          (let r0 (viewer-reg d (. competitions id c) uid)
+            (if (and (> (. competition_registrations id r0) 0) (reg-active r0)) (cs-err x 422 "join.already_joined")
+              (bytes.eq (. competition_registrations status r0) "removed") (cs-err x 403 "join.removed")
+              (let r1 (if (> (. competition_registrations id r0) 0) r0
+                        (with competition_registrations (competition_registrations.blank) (id (competition_registrations.next-id d)) (competition_id (. competitions id c)) (user_id uid) (created_at now) (updated_at now)))
+                (let r (cs-reg-put d r1 dv "active" now) (let d1 (cs-reg-save d r) (reg-reply d1 r (imgs x))))))))))))))
+(def reg-update ((x cx) (c competitions)) http.tx ; PATCH .../registration {division_id}
+  (let d (. cx db x) (let uid (. cx uid x) (let now (now-of x) (let dv (cs-division x c)
+    (if (or (== dv -1) (== dv 0)) (cs-err x 422 "join.no_divisions") (== dv -2) (cs-err x 422 "join.choose_division")
+      (let r0 (cs-active-reg d (. competitions id c) uid)
+        (if (== (. competition_registrations id r0) 0) (cs-err x 404 "join.not_joined")
+          (not (cs-open c now)) (cs-err x 422 "join.ended")
+          (let r (cs-reg-put d r0 dv "active" now) (reg-reply (cs-reg-save d r) r (imgs x)))))))))))
+(def reg-destroy ((x cx) (c competitions)) http.tx ; DELETE .../registration
+  (let d (. cx db x) (let uid (. cx uid x) (let now (now-of x)
+    (let r0 (cs-active-reg d (. competitions id c) uid)
+      (if (== (. competition_registrations id r0) 0) (cs-err x 404 "join.not_joined")
+        (not (cs-open c now)) (cs-err x 422 "join.ended")
+        (let r (cs-reg-put d r0 (max 0 (. competition_registrations division_id r0)) "withdrawn" now) (reg-reply (cs-reg-save d r) r (imgs x)))))))))
+;; ---- scorecards
+(rec scr (reg competition_registrations) (code int)) ; scored_registration: code 0 ok (reg id 0 = none), 403 coaches only, 404 no such registration
+(def cs-other ((x cx)) (not (cs-blank (body-str (. cx q x) "registration_id")))) ; scoring_for_someone_else?
+(def cs-scored ((x cx) (c competitions)) scr
+  (let d (. cx db x) (let uid (. cx uid x)
+    (if (not (cs-other x)) (new scr (cs-active-reg d (. competitions id c) uid) 0)
+      (not (and (team-comp c) (comp-manage d uid c (now-of x)))) (new scr (zero competition_registrations) 403)
+      (let rid (cs-int (body-str (. cx q x) "registration_id"))
+        (if (and (competition_registrations.has d rid) (let r (competition_registrations.get d rid) (and (== (. competition_registrations competition_id r) (. competitions id c)) (reg-active r))))
+          (new scr (competition_registrations.get d rid) 0) (new scr (zero competition_registrations) 404)))))))
+(def cs-coach-lock ((c competitions) now) bytes ; coach_lock_reason's key, "" for none
+  (if (cs-finished c) "scorecard.finished" (comp-draft c) "scorecard.not_publicized" (not (started c now)) "scorecard.not_started" ""))
+(def cs-lock ((x cx) (c competitions) (r competition_registrations)) bytes ; lock_reason's key, "" for none
+  (let now (now-of x)
+    (if (cs-other x) (cs-coach-lock c now) (== (. competition_registrations id r) 0) "scorecard.join_to_score"
+      (cs-finished c) "scorecard.finished" (comp-draft c) "scorecard.not_publicized" (not (started c now)) "scorecard.not_started" (ended c now) "scorecard.ended" "")))
+(def cs-lock-json ((x cx) (k bytes)) json.fields (json.f+ (json.f "can_score" (json.bool (== (len k) 0))) (json.f "locked_reason" (if (== (len k) 0) (json.null) (json.str (api-error x (bytes.concat "comp." k)))))))
+(def cs-scr-fail ((x cx) (s scr)) http.tx (if (== (. scr code s) 403) (cs-err x 403 "scorecard.coaches_only") (fail (. cx db x) 404 (api-error x "not_found.record"))))
+(def cs-result-of ((d db) pid rid) competition_results ; the cell, id 0 if none
+  (if (competition_results.has-by-competition_problem_id-registration_i-f14089 d pid rid) (competition_results.by-competition_problem_id-registration_i-f14089 d pid rid) (zero competition_results)))
+(def scorecard ((x cx) (c competitions)) http.tx ; GET .../scorecard[?registration_id=]
+  (let d (. cx db x) (let s (cs-scored x c)
+    (if (> (. scr code s) 0) (cs-scr-fail x s)
+      (let r (. scr reg s) (let ps (if (sees-climbs d (. cx uid x) c (now-of x)) (comp-problems d (. competitions id c)) (arr 0 i (zero competition_problems)))
+        (ok-json d (json.obj (json.f+ (json.f "registration" (if (> (. competition_registrations id r) 0) (reg-json d r (imgs x)) (json.null)))
+          (json.f+ (cs-lock-json x (cs-lock x c r))
+            (json.f "cells" (json.list (arr (len ps) i (let p (get ps i (zero competition_problems)) (let res (cs-result-of d (. competition_problems id p) (. competition_registrations id r))
+              (json.obj (json.f+ (json.f "climb" (problem-json d p)) (json.f "result" (if (> (. competition_results id res) 0) (result-json res) (json.null))))))))))))))))))))
+(def cs-problem ((d db) (c competitions) pid) competition_problems ; competition.problems.find: id 0 if not this competition's
+  (if (and (competition_problems.has d pid) (== (. competition_problems competition_id (competition_problems.get d pid)) (. competitions id c))) (competition_problems.get d pid) (zero competition_problems)))
+(def climb-results ((x cx) (c competitions)) http.tx ; GET .../climbs/:climb/results (a mock comp's coaches)
+  (let d (. cx db x) (let now (now-of x)
+    (if (not (and (team-comp c) (comp-manage d (. cx uid x) c now))) (cs-err x 403 "scorecard.coaches_only")
+      (let p (cs-problem d c (route.id (. cx q x) 7))
+        (if (== (. competition_problems id p) 0) (fail d 404 (api-error x "not_found.record"))
+          (let all (comp-regs d (. competitions id c)) (let k (search.compact (arr (len all) i i) (arr (len all) i (reg-active (get all i (zero competition_registrations)))))
+            (let rs (arr (len k) i (get all (get k i 0) (zero competition_registrations))) (let ds (comp-divisions d (. competitions id c))
+              (let keys (arr (len rs) i (let r (get rs i (zero competition_registrations))
+                          (bytes.cat3 (cpad (for j 0 (len ds) f (len ds) (if (and (== f (len ds)) (== (. competition_divisions id (get ds j (zero competition_divisions))) (. competition_registrations division_id r))) j f)))
+                            (bytes.concat (case.lower (if (users.has d (. competition_registrations user_id r)) (. users name (users.get d (. competition_registrations user_id r))) "")) "\x01")
+                            (cpad (. competition_registrations id r)))))
+                (let o (sort.order-bytes keys)
+                  (ok-json d (json.obj (json.f+ (cs-lock-json x (cs-coach-lock c now))
+                    (json.f "rows" (json.list (arr (len rs) i (let r (get rs (get o i 0) (zero competition_registrations)) (let res (cs-result-of d (. competition_problems id p) (. competition_registrations id r))
+                      (json.obj (json.f+ (json.f "registration" (reg-json d r (imgs x))) (json.f "result" (if (> (. competition_results id res) 0) (result-json res) (json.null)))))))))))))))))))))))))
+;; ---- recording results
+(def cs-attr ((x cx) (a bytes)) bytes (api-error x (bytes.concat "ve.models.competition_result.attributes." a)))
+(def cs-full ((x cx) (a bytes) (m bytes)) bytes (ae.fill (ae.fill (api-error x "ve.format") "attribute" (cs-attr x a)) "message" m)) ; errors.full_messages
+(def cs-msg ((x cx) (k bytes) n) bytes (ae.fill (api-error x (bytes.concat "ve.messages." k)) "count" (bytes.format-int n)))
+(def cs-errs ((x cx) (r competition_results)) (arr bytes) ; CompetitionResult's validations, in order
+  (let at (. competition_results attempts r) (let z (. competition_results zone_attempt r) (let t (. competition_results top_attempt r) (let zs (!= z (pg.none)) (let ts (!= t (pg.none))
+    (let e (arr 8 i (if (== i 0) (if (< at 0) (cs-full x "attempts" (cs-msg x "greater_than_or_equal_to" 0)) "")
+                      (== i 1) (if (> at 100) (cs-full x "attempts" (cs-msg x "less_than_or_equal_to" 100)) "")
+                      (== i 2) (if (and zs (<= z 0)) (cs-full x "zone_attempt" (cs-msg x "greater_than" 0)) (and zs (> z 100)) (cs-full x "zone_attempt" (cs-msg x "less_than_or_equal_to" 100)) "")
+                      (== i 3) (if (and ts (<= t 0)) (cs-full x "top_attempt" (cs-msg x "greater_than" 0)) (and ts (> t 100)) (cs-full x "top_attempt" (cs-msg x "less_than_or_equal_to" 100)) "")
+                      (== i 4) (if (and ts (> t at)) (cs-full x "top_attempt" (api-error x "ve.models.competition_result.messages.after_last_attempt")) "")
+                      (== i 5) (if (and zs (> z at)) (cs-full x "zone_attempt" (api-error x "ve.models.competition_result.messages.after_last_attempt")) "")
+                      (== i 6) (if (and zs ts (> z t)) (cs-full x "zone_attempt" (api-error x "ve.models.competition_result.messages.after_top")) "") ""))
+      (let k (search.compact (arr 8 i i) (arr 8 i (> (len (get e i "")) 0))) (arr (len k) i (get e (get k i 0) ""))))))))))
+(def cs-day ((x cx) (c competitions)) ; logbook_date: the comp's first day for a coach's entry, else the app's date if valid, else the legacy (Eastern) date
+  (let now (now-of x)
+    (if (cs-other x) (time.days (+ (. competitions starts_at c) (zone-off (gyms.get (. cx db x) (. competitions gym_id c)))))
+      (let raw (body-str (. cx q x) "date") (let dd (if (cs-blank raw) (pg.none) (iso-day raw))
+        (if (and (!= dd (pg.none)) (<= dd (+ (time.days now) 1))) dd (eastern-day now)))))))
+(def cs-session ((d db) uid gid day now) db ; ClimbSession.for_day: find or create, with local_date
+  (if (> (climb_sessions.by-user_id-gym_id-date.count d uid gid day) 0) d
+    (sessions-ok (climb_sessions.save d (with climb_sessions (session-of d uid gid day now) (id (climb_sessions.next-id d)) (local_date (time.iso-date day)))) d)))
+(def cs-unsend ((d db) sid now) db ; send.destroy!: attempts nullified, feed items gone, counter cache, angle grade refreshed
+  (let s (sends.get d sid) (let c (climbs.get d (. sends climb_id s))
+    (ag-refresh (case climbs.saved (climbs.save (drop-send-items (sends.del (unlink-attempts d sid) sid) sid (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d))
+      (. climbs id c) (. sends angle s) "" 1 now))))
+(def send-sync ((d db) (r competition_results) (c competitions) uid cid day now) db ; Competitions::SendSync.sync!; r as saved
+  (if (or (cs-test c) (not (climbs.has d cid))) d
+    (let cl (climbs.get d cid) (let sid (. competition_results send_id r) (let has (and (!= sid (pg.none)) (> sid 0) (sends.has d sid))
+      (if (and (!= (. competition_results top_attempt r) (pg.none)) (> (. competition_results top_attempt r) 0))
+        (let d1 (if has d (let d0 (cs-session d uid (. climbs gym_id cl) day now) (let s (record-send d0 cl uid day "" (pg.none) now now)
+                  (case competition_results.saved (competition_results.save (. sent db s) (with competition_results r (send_id (. sent send s)) (updated_at now))) (ok (e) e) (taken (i) (. sent db s))))))
+          (let sd (sends.get d1 (. competition_results send_id (competition_results.get d1 (. competition_results id r))))
+            (set-pending-count (set-send-count d1 sd (. competition_results top_attempt r) now) cl uid day 0 (pg.none) now now)))
+        (let d1 (if has (cs-unsend (case competition_results.saved (competition_results.save d (with competition_results r (send_id (. competition_results send_id (competition_results.blank))) (updated_at now))) (ok (e) e) (taken (i) d)) sid now) d)
+          (set-pending-count d1 cl uid day (. competition_results attempts r) (pg.none) now now))))))))
+(def cs-change ((d db) (c competitions) (rg competition_registrations) pid uid (before bytes) (after bytes) now) db ; record_change: a mock comp keeps every change
+  (if (or (not (team-comp c)) (bytes.eq before after)) d
+    (case competition_score_changes.saved (competition_score_changes.save d (with competition_score_changes (competition_score_changes.blank) (id (competition_score_changes.next-id d))
+        (competition_id (. competitions id c)) (registration_id (. competition_registrations id rg)) (competition_problem_id pid) (changed_by_id uid) (before_ before) (after_ after) (created_at now)))
+      (ok (e) e) (taken (i) d))))
+(rec cell (r competition_results) (err bytes)) ; a cell after the edit, or the edit's refusal
+(def cs-save ((x cx) (c competitions) (rg competition_registrations) (p competition_problems) (old competition_results) (s cell)) http.tx ; save_result after the edit
+  (let d (. cx db x) (let now (now-of x)
+    (if (> (len (. cell err s)) 0) (fail d 422 (. cell err s))
+      (let r0 (. cell r s) (let es (cs-errs x r0)
+        (if (> (len es) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs es))))))
+          (let isnew (== (. competition_results id old) 0)
+            (let same (and (not isnew) (== (. competition_results attempts r0) (. competition_results attempts old)) (== (. competition_results zone_attempt r0) (. competition_results zone_attempt old)) (== (. competition_results top_attempt r0) (. competition_results top_attempt old)))
+            (let r1 (if isnew (with competition_results r0 (id (competition_results.next-id d)) (created_at now) (updated_at now)) same r0 (with competition_results r0 (updated_at now)))
+            (let d1 (case competition_results.saved (competition_results.save d r1) (ok (e) e) (taken (i) d))
+            (let d2 (send-sync d1 r1 c (. competition_registrations user_id rg) (. competition_problems climb_id p) (cs-day x c) now)
+            (let r2 (competition_results.get d2 (. competition_results id r1))
+            (let d3 (cs-change d2 c rg (. competition_problems id p) (. cx uid x) (cs-values (if isnew (zero competition_results) old)) (cs-values r2) now)
+              (if (== (. competition_results attempts r2) 0) (ok-json (competition_results.del d3 (. competition_results id r2)) (json.obj (json.f "result" (json.null))))
+                (ok-json d3 (json.obj (json.f "result" (result-json r2)))))))))))))))))))
+(def cs-score ((x cx) (c competitions) put) http.tx ; scorable_problem, then the edit: put 1 = PUT result, 0 = POST attempt
+  (let d (. cx db x) (let s (cs-scored x c)
+    (if (> (. scr code s) 0) (cs-scr-fail x s)
+      (let rg (. scr reg s) (let k (cs-lock x c rg)
+        (if (> (len k) 0) (cs-err x (if (> (. competition_registrations id rg) 0) 422 403) k)
+          (let p (cs-problem d c (route.id (. cx q x) 7))
+            (if (== (. competition_problems id p) 0) (fail d 404 (api-error x "not_found.record"))
+              (let old (cs-result-of d (. competition_problems id p) (. competition_registrations id rg))
+                (let base (if (> (. competition_results id old) 0) old
+                            (with competition_results (competition_results.blank) (competition_problem_id (. competition_problems id p)) (registration_id (. competition_registrations id rg)) (attempts 0)))
+                  (cs-save x c rg p old (if put (cs-put x base) (cs-attempt x p base))))))))))))))
+(def cs-put ((x cx) (r competition_results)) cell ; PUT: attempts, zone_attempt, top_attempt as whole numbers (blank = null, but attempts is required)
+  (let q (. cx q x) (let a (body-str q "attempts") (let z (body-str q "zone_attempt") (let t (body-str q "top_attempt")
+    (if (not (cs-int-ok a)) (new cell r (api-error x "comp.scorecard.whole_number.attempts"))
+      (and (not (cs-blank z)) (not (cs-int-ok z))) (new cell r (api-error x "comp.scorecard.whole_number.zone_attempt"))
+      (and (not (cs-blank t)) (not (cs-int-ok t))) (new cell r (api-error x "comp.scorecard.whole_number.top_attempt"))
+      (new cell (with competition_results r (attempts (cs-int a)) (zone_attempt (if (cs-blank z) (. competition_results zone_attempt (competition_results.blank)) (cs-int z)))
+        (top_attempt (if (cs-blank t) (. competition_results top_attempt (competition_results.blank)) (cs-int t)))) "")))))))
+(def cs-attempt ((x cx) (p competition_problems) (r competition_results)) cell ; POST attempt {zone?, top?}: one more attempt, the zone and/or top reached on it
+  (let q (. cx q x) (let zone (body-bool q "zone") (let top (body-bool q "top")
+    (if (and (!= (. competition_results top_attempt r) (pg.none)) (> (. competition_results top_attempt r) 0)) (new cell r (api-error x "comp.scorecard.already_topped"))
+      (>= (. competition_results attempts r) 100) (new cell r (api-error x "comp.scorecard.max_attempts"))
+      (let n (+ (. competition_results attempts r) 1) (let hasz (and (!= (. competition_results zone_attempt r) (pg.none)) (> (. competition_results zone_attempt r) 0))
+        (new cell (with competition_results r (attempts n)
+            (zone_attempt (if (and (not hasz) (or zone (and top (!= (. competition_problems zone_points p) (pg.none))))) n (. competition_results zone_attempt r)))
+            (top_attempt (if top n (. competition_results top_attempt r)))) ""))))))))
+;; ---- routes
+(def compsc-calls ((x cx)) http.tx
+  (let q (. cx q x) (let reg (or (route.post q "/api/gyms/:gym/competitions/:competition/registration") (route.is q "PATCH" "/api/gyms/:gym/competitions/:competition/registration") (route.is q "DELETE" "/api/gyms/:gym/competitions/:competition/registration"))
+    (if (or reg (route.get q "/api/gyms/:gym/competitions/:competition/scorecard") (route.is q "PUT" "/api/gyms/:gym/competitions/:competition/climbs/:climb/result")
+          (route.post q "/api/gyms/:gym/competitions/:competition/climbs/:climb/result/attempt") (route.get q "/api/gyms/:gym/competitions/:competition/climbs/:climb/results"))
+      (let c (comp-gate x)
+        (if (== (. competitions id c) 0) (comp-404 x c)
+          (and reg (cs-guest (. cx uid x))) (cs-err x 401 "join.sign_in")
+          (< (. competitions id c) 0) (comp-404 x c)
+          (route.post q "/api/gyms/:gym/competitions/:competition/registration") (reg-create x c)
+          (route.is q "PATCH" "/api/gyms/:gym/competitions/:competition/registration") (reg-update x c)
+          (route.is q "DELETE" "/api/gyms/:gym/competitions/:competition/registration") (reg-destroy x c)
+          (route.get q "/api/gyms/:gym/competitions/:competition/scorecard") (scorecard x c)
+          (route.is q "PUT" "/api/gyms/:gym/competitions/:competition/climbs/:climb/result") (cs-score x c 1)
+          (route.post q "/api/gyms/:gym/competitions/:competition/climbs/:climb/result/attempt") (cs-score x c 0)
+          (climb-results x c)))
+      (compsa-calls x)))))

@@ -124,7 +124,7 @@
       (<= me 0) (pa-err d 401 "Unauthorized")
       (not (bytes.eq (route.seg q 2) "v1")) (pa-err d 400 "Invalid API version")
       (let gid (pa-access-gym d q)
-        (if (and (> gid 0) (not (. config api-gym-limits-off c)) (> (len (pa-gym-refusal d me gid)) 0)) (pa-err d 403 (pa-gym-refusal d me gid))
+        (if (and (> gid 0) (== (band (. config spec-stubs c) 1) 0) (> (len (pa-gym-refusal d me gid)) 0)) (pa-err d 403 (pa-gym-refusal d me gid))
           (pa-calls d q c me))))))
 ; ---- climbs (ClimbBlueprint default and full, SendBlueprint default)
 (def pa-foot-name ((d db) (k bytes)) json ; Climb#foot_rules_name
@@ -603,5 +603,5 @@
                               (modifications_json (pa-mods d p s b hs)) (author_proposed_grade (if official "" (params.str q "grade"))) (created_at now))
                       (let errs (climb-errors d cl)
                         (if (> (len errs) 0) (pa-err d 422 (bytes.join (arr (len errs) i (bytes.concat (if (== i 0) "" ", ") (get errs i "")))))
-                          (let d2 (pa-spend (save-climb-db d (zero climbs) (drawn-img cl now) (arr 0 i 0) 0 now "" (no-agp) 0) aid me gid now)
+                          (let d2 (pa-spend (save-climb-db d (zero climbs) (drawn-img cl now) (arr 0 i 0) 0 now (no-scan) (no-agp) 0) aid me gid now)
                             (tx d2 (http.json 201 (json.bytes (pa-climb-full d2 (climbs.get d2 id) (. config images-url c) now))))))))))))))))))))))))))))))

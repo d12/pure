@@ -1,0 +1,387 @@
+; Api::Teams::RosterController#update and #remove: a coach changes someone's role, groups or birth year, or takes them off
+; the team (POST .../members/:id/update | remove), with the safeguarding rules and records Teams::Messages keeps for both.
+; Load after scans.pure (then comps.pure).  Alert emails, Teams::Slots/Assignments/MockComps clean-up and MinorPrivacy defaults are not done.
+
+(rec rout (st int) (code bytes) (msg bytes)) ; a refusal: status 0 when allowed; code "" for a plain { errors }
+(def ro (st (code bytes) (msg bytes)) rout (new rout st code msg))
+(def ro-fail ((d db) (a rout)) http.tx (if (> (len (. rout code a)) 0) (refused d (. rout st a) (. rout code a) (. rout msg a)) (fail d (. rout st a) (. rout msg a))))
+(def tm-put ((m team_memberships) (d db)) db (case team_memberships.saved (team_memberships.save d m) (ok (d2) d2) (taken (z) d)))
+(def tm-saved ((c mq) (m team_memberships) (d db)) db ; update!: approved_role follows the role while active (before_save), updated_at now
+  (tm-put (with team_memberships m (approved_role (if (bytes.eq (. team_memberships status m) "active") (. team_memberships role m) (. team_memberships approved_role m))) (updated_at (. mq now c))) d))
+
+;; ---- who
+(def rs-rows ((c mq) uid) (arr team_memberships) ; the user's rows on the gym's teams, by id
+  (let d (. mq d c) (let n (if (> uid 0) (min (team_memberships.by-user_id.count d uid) 1000) 0) (let rs (arr n i (team_memberships.by-user_id.nth d uid i))
+    (let k (search.compact (arr n i i) (arr n i (let r (get rs i (zero team_memberships))
+              (and (teams.has d (. team_memberships team_id r)) (== (. teams gym_id (teams.get d (. team_memberships team_id r))) (. gyms id (. mq g c)))))))
+      (let o (sort.order-ints (arr (len k) i (. team_memberships id (get rs (get k i 0) (zero team_memberships)))))
+        (arr (len k) i (get rs (get k (get o i 0) 0) (zero team_memberships)))))))))
+(def rs-uname ((c mq) uid) bytes (let d (. mq d c) (if (users.has d uid) (. users name (users.get d uid)) "")))
+(def rs-name ((c mq) uid) bytes (let d (. mq d c) (if (not (users.has d uid)) "" (let u (users.get d uid) (if (> (len (. users name u)) 0) (. users name u) (. users email u)))))) ; name.presence || email
+(def own-age ((g gyms)) (if (and (bytes.eq (bytes.to-upper (. gyms country_code g)) "CA") (bytes.eq (bytes.to-upper (. gyms region_code g)) "QC")) 14 13)) ; Teams::MinimumAge.age
+(def too-young ((c mq) y) (and (!= y (pg.none)) (> y (- (year-of (. mq now c)) (own-age (. mq g c)))))) ; MinimumAge.too_young?
+(def u13-msg ((x cx) (c mq) (name bytes) edit) bytes ; MinimumAge.message
+  (let age (bytes.format-int (own-age (. mq g c)))
+    (if edit (ae.fill (team-error x "messages.under_13_edit") "age" age)
+      (== (len name) 0) (ae.fill (team-error x "messages.under_13_self") "age" age)
+      (ae.fill (ae.fill (team-error x "messages.under_13") "name" name) "age" age))))
+(def under13-recorded ((c mq) uid) ; a birth year at the gym under the own-account line (refuse_athlete!)
+  (let rs (rs-rows c uid) (let late (- (year-of (. mq now c)) (own-age (. mq g c)))
+    (for i 0 (len rs) f 0 (or f (let r (get rs i (zero team_memberships)) (or (> (. team_memberships birth_year r) late) (> (. team_memberships former_athlete_birth_year r) late))))))))
+(def adult-row ((r team_memberships) skip) ; an active or waiting parent or coach row, not skip
+  (and (!= (. team_memberships id r) skip) (in-csv "active,pending_approval" (. team_memberships status r)) (in-csv "head_coach,coach,guardian" (. team_memberships role r))))
+(def holding ((c mq) uid skip) team_memberships ; the first parent or coach row at the gym (by id), id 0 for none
+  (let rs (rs-rows c uid) (for i 0 (len rs) h (zero team_memberships) (if (> (. team_memberships id h) 0) h (let r (get rs i (zero team_memberships)) (if (adult-row r skip) r h))))))
+(def last-head ((c mq) (r team_memberships) mgr) ; changing or removing r leaves the team no head coach (managers act as one anyway)
+  (and (mrole r "head_coach") (not mgr)
+    (let d (. mq d c) (let tid (. teams id (. mq t c))
+      (not (for i 0 (min (team_memberships.by-team.count d tid) 20000) f 0 (or f (let m (team_memberships.by-team.nth d tid i)
+        (and (!= (. team_memberships id m) (. team_memberships id r)) (bytes.eq (. team_memberships status m) "active") (bytes.eq (. team_memberships role m) "head_coach"))))))))))
+
+;; ---- messaging history (Teams::Messages.history?, involved_user_ids, reports)
+(def team-msg ((c mq) mid) ; message mid is in one of the team's conversations
+  (let d (. mq d c) (and (team_messages.has d mid) (let cid (. team_messages team_conversation_id (team_messages.get d mid))
+    (and (team_conversations.has d cid) (== (. team_conversations team_id (team_conversations.get d cid)) (. teams id (. mq t c))))))))
+(def rep-senders ((c mq) uid) (arr int) ; the senders of the team's messages uid reported (reporter_records)
+  (let d (. mq d c) (let n (if (> uid 0) (min (notifications.by-user_id-type.count d uid "Notification::TeamMessageReported") 20000) 0)
+    (let ns (arr n i (notifications.by-user_id-type.nth d uid "Notification::TeamMessageReported" i))
+      (let k (search.compact (arr n i i) (arr n i (let r (get ns i (zero notifications)) (and (reported-by-reporter r) (team-msg c (. notifications post_id r))))))
+        (arr (len k) i (. team_messages sender_id (team_messages.get d (. notifications post_id (get ns (get k i 0) (zero notifications)))))))))))
+(def rep-made ((c mq) uid) (len (rep-senders c uid)))
+(def chat-made-senders ((c mq) uid) (arr int) ; Teams::Chat.reports_made(team, uid): the reported chat messages' senders
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let n (min (team_message_reports.by-team_id.count d tid) 20000) (let rs (arr n i (team_message_reports.by-team_id.nth d tid i))
+    (let k (search.compact (arr n i i) (arr n i (let r (get rs i (zero team_message_reports)) (and (> uid 0) (== (. team_message_reports reporter_id r) uid) (> (. team_message_reports team_chat_message_id r) 0)))))
+      (arr (len k) i (. team_message_reports sender_id (get rs (get k i 0) (zero team_message_reports))))))))))
+(def chat-against ((c mq) uid) ; distinct chat messages of uid's that were reported (Teams::Chat.reports_against)
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let n (min (team_message_reports.by-team_id.count d tid) 20000)
+    (let u (ints-uniq (arr n i (let r (team_message_reports.by-team_id.nth d tid i)
+              (if (and (> uid 0) (== (. team_message_reports sender_id r) uid) (> (. team_message_reports team_chat_message_id r) 0)) (. team_message_reports team_chat_message_id r) 0))))
+      (for i 0 (len u) k 0 (if (> (get u i 0) 0) (+ k 1) k)))))))
+(def open-against ((c mq) uid) ; open reports of messages uid sent on the team
+  (let d (. mq d c) (let tid (. teams id (. mq t c))
+    (if (<= uid 0) 0 (for i 0 (min (team_message_reports.by-team_id.count d tid) 20000) n 0 (let r (team_message_reports.by-team_id.nth d tid i)
+      (if (and (== (. team_message_reports sender_id r) uid) (bytes.eq (. team_message_reports status r) "open")) (+ n 1) n)))))))
+(def wrote-in ((c mq) cid uid) (let d (. mq d c) (for j 0 (min (team_messages.by-conv.count d cid) 20000) f 0 (or f (== (. team_messages sender_id (team_messages.by-conv.nth d cid j)) uid)))))
+(def team-convs ((c mq)) ; the team's conversations with a message
+  (let d (. mq d c) (let tid (. teams id (. mq t c))
+    (for i 0 (min (team_conversations.by-team_id.count d tid) 20000) n 0 (if (!= (. team_conversations last_message_at (team_conversations.by-team_id.nth d tid i)) (pg.none)) (+ n 1) n)))))
+(def rs-history ((c mq) (m team_memberships)) ; Teams::Messages.history?
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let id (. team_memberships id m) (let uid (. team_memberships user_id m) (let n (min (team_conversations.by-team_id.count d tid) 20000)
+    (or (for i 0 n f 0 (or f (let v (team_conversations.by-team_id.nth d tid i)
+          (and (!= (. team_conversations last_message_at v) (pg.none))
+            (or (== (. team_conversations coach_membership_id v) id) (== (. team_conversations guardian_membership_id v) id) (== (. team_conversations athlete_membership_id v) id))))))
+      (and (> uid 0) (for i 0 n f 0 (or f (let v (team_conversations.by-team_id.nth d tid i) (and (conv-athletic v) (wrote-in c (. team_conversations id v) uid))))))
+      (> (rep-made c uid) 0) (> (len (chat-made-senders c uid)) 0))))))))
+(def rhc ((c mq) uid) (+ (team-reported (. mq d c) (. teams id (. mq t c)) uid) (chat-against c uid))) ; refuse_reported_head_coach!'s count
+(def rhc-msg ((x cx) (c mq) uid) bytes
+  (let n (rhc c uid) (ae.fill (ae.fill (team-error x (if (== n 1) "roster.reported_head_coach_needs_manager.one" "roster.reported_head_coach_needs_manager.other")) "count" (bytes.format-int n)) "name" (rs-uname c uid))))
+(def conv-uids ((c mq) (v team_conversations)) (arr int) ; conversation_user_ids: its people, then everyone who wrote in it
+  (let d (. mq d c) (let ps (if (conv-athletic v) (parents-of c (. team_conversations athlete_membership_id v)) (arr 0 i 0)) (let cid (. team_conversations id v)
+    (let n (min (team_messages.by-conv.count d cid) 20000)
+      (ints-plus (arr (+ 3 (len ps)) i (. team_memberships user_id (mem c (if (== i 0) (. team_conversations coach_membership_id v) (== i 1) (. team_conversations guardian_membership_id v)
+                                                                          (== i 2) (. team_conversations athlete_membership_id v) (get ps (- i 3) 0)))))
+        (arr n i (. team_messages sender_id (team_messages.by-conv.nth d cid i)))))))))
+(def athletic-involved ((c mq) (m team_memberships) (v team_conversations)) ; involved_athlete_conversations includes v
+  (let id (. team_memberships id m) (let uid (. team_memberships user_id m)
+    (and (conv-athletic v) (!= (. team_conversations last_message_at v) (pg.none))
+      (or (== (. team_conversations coach_membership_id v) id) (== (. team_conversations athlete_membership_id v) id) (linked c id (. team_conversations athlete_membership_id v))
+        (let r (member-row c (. team_conversations id v) id) (and (> (. team_conversation_members id r) 0) (!= (. team_conversation_members left_at r) (pg.none))))
+        (and (> uid 0) (wrote-in c (. team_conversations id v) uid)))))))
+(def uniq-keep ((a (arr int)) skip) (arr int) ; first appearances, without zeros and skip
+  (let k (search.compact (arr (len a) i i) (arr (len a) i (let v (get a i 0) (and (> v 0) (!= v skip) (not (for j 0 i f 0 (or f (== (get a j 0) v))))))))
+    (arr (len k) i (get a (get k i 0) 0))))
+(def involved ((c mq) (m team_memberships)) (arr int) ; Teams::Messages.involved_user_ids
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let id (. team_memberships id m) (let uid (. team_memberships user_id m)
+    (let n (min (team_conversations.by-team_id.count d tid) 20000) (let vs (arr n i (team_conversations.by-team_id.nth d tid i))
+      (let pk (search.compact (arr n i i) (arr n i (let v (get vs i (zero team_conversations))
+                (and (bytes.eq (. team_conversations kind_ v) "parent") (!= (. team_conversations last_message_at v) (pg.none))
+                  (or (== (. team_conversations coach_membership_id v) id) (== (. team_conversations guardian_membership_id v) id))))))
+        (let ak (search.compact (arr n i i) (arr n i (athletic-involved c m (get vs i (zero team_conversations)))))
+          (let pa (flat-ints (arr (len pk) i (let v (get vs (get pk i 0) (zero team_conversations))
+                    (arr 2 j (. team_memberships user_id (mem c (if (== j 0) (. team_conversations coach_membership_id v) (. team_conversations guardian_membership_id v))))))))
+            (let at (flat-ints (arr (len ak) i (conv-uids c (get vs (get ak i 0) (zero team_conversations)))))
+              (uniq-keep (ints-plus (ints-plus pa at) (ints-plus (rep-senders c uid) (chat-made-senders c uid))) uid))))))))))))
+
+;; ---- the athlete rule (Teams::Messages.refuse_adult_role!)
+(def adult-refusal ((x cx) (c mq) (r team_memberships) (nr bytes)) rf ; code "" when allowed
+  (let uid (. team_memberships user_id r) (let d (. mq d c) (let none (new rf "" "")
+    (if (not (users.has d uid)) none
+      (and (bytes.eq nr "athlete") (not (kid-user c uid)) (under13-recorded c uid)) (new rf "under_13" (u13-msg x c (rs-name c uid) 0))
+      (and (bytes.eq nr "athlete") (not (. teams adult (. mq t c))))
+        (let h (holding c uid (. team_memberships id r))
+          (if (== (. team_memberships id h) 0) none
+            (new rf "athlete_role_adult" (ae.fill (ae.fill (team-error x "messages.athlete_role_adult") "name" (rs-name c uid)) "team" (. teams name (teams.get d (. team_memberships team_id h)))))))
+      (not (in-csv "guardian,coach,head_coach" nr)) none
+      (let b (block-detail c uid 1)
+        (if (== (len (. bd reason b)) 0) none
+          (let st (teams.get d (. bd tid b)) (let variant (if (and (bytes.eq (. bd reason b) "athlete") (not (. teams adult st))) "_youth" "")
+            (new rf (bytes.concat "adult_role_" (. bd reason b))
+              (ae.fill (ae.fill (team-error x (bytes.cat3 "messages.adult_role_" (. bd reason b) variant)) "name" (rs-name c uid)) "team" (. teams name st))))))))))))
+
+;; ---- links (TeamGuardianship.remember_relationships!, Teams::Messages.parents_unlinked!)
+(def jb-put ((s bytes) (k bytes) (v bytes)) bytes ; the jsonb object s with member k = v (JSON), printed as Postgres does
+  (let e (if (and (> (len s) 0) (== (json.kind s (jo-at s)) 6)) (json.entries s (jo-at s)) (arr 0 i 0)) (let n (/ (len e) 2)
+    (let ks (arr n i (json.str-at s (get e (* 2 i) 0))) (let has (in-csv-arr ks k) (let m (+ n (if has 0 1))
+      (jb (arr m i (if (< i n) (get ks i "") k))
+          (arr m i (if (and (< i n) (not (bytes.eq (get ks i "") k))) (let p (get e (+ (* 2 i) 1) 0) (bytes.trim (bytes.slice s p (json.end s p)))) v)))))))))
+(def links-at ((d db) id side) (arr team_guardianships) ; side 0: id as the parent (athlete_guardianships), 1: as the athlete (guardian_guardianships)
+  (if (== side 0) (let n (min (team_guardianships.by-guardian.count d id) 200) (arr n i (team_guardianships.by-guardian.nth d id i)))
+    (let n (min (team_guardianships.by-athlete_membership_id.count d id) 200) (arr n i (team_guardianships.by-athlete_membership_id.nth d id i)))))
+(def links-del ((ls (arr team_guardianships)) (d db)) db (for i 0 (len ls) dd d (team_guardianships.del dd (. team_guardianships id (get ls i (zero team_guardianships))))))
+(def unlink-one ((c mq) aid gid (why bytes) (d db)) db ; parents_unlinked! for one link: the parent's state in each of the athlete's conversations says when it went
+  (let n (min (team_conversations.by-athlete_membership_id.count d aid) 1000) (let vs (arr n i (team_conversations.by-athlete_membership_id.nth d aid i)) (let now (. mq now c)
+    (for i 0 n dd d (let v (get vs i (zero team_conversations))
+      (if (not (conv-athletic v)) dd
+        (let cid (. team_conversations id v)
+          (let r (if (team_conversation_members.has-by-team_conversation_id-team_membership_-afbd50 dd cid gid) (team_conversation_members.by-team_conversation_id-team_membership_-afbd50 dd cid gid)
+                   (with team_conversation_members (team_conversation_members.blank) (id (team_conversation_members.next-id dd)) (team_conversation_id cid) (team_membership_id gid) (created_at now)))
+            (case team_conversation_members.saved (team_conversation_members.save dd (with team_conversation_members r (left_at now) (left_reason why) (updated_at now)))
+              (ok (d2) d2) (taken (z) dd)))))))))))
+(def remember ((c mq) (ls (arr team_guardianships)) (why bytes) (d db)) db ; TeamGuardianship.remember_relationships!
+  (let now (. mq now c)
+    (let d1 (for i 0 (len ls) dd d (let l (get ls i (zero team_guardianships)) (unlink-one c (. team_guardianships athlete_membership_id l) (. team_guardianships guardian_membership_id l) why dd)))
+      (let d2 (for i 0 (len ls) dd d1 (let l (get ls i (zero team_guardianships))
+                (case team_guardianship_endings.saved (team_guardianship_endings.save dd (with team_guardianship_endings (team_guardianship_endings.blank) (id (team_guardianship_endings.next-id dd))
+                    (guardian_membership_id (. team_guardianships guardian_membership_id l)) (athlete_membership_id (. team_guardianships athlete_membership_id l))
+                    (reason why) (ended_at now) (created_at now) (updated_at now)))
+                  (ok (d3) d3) (taken (z) dd))))
+        (for i 0 (len ls) dd d2 (let l (get ls i (zero team_guardianships)) (let aid (. team_guardianships athlete_membership_id l)
+          (if (not (team_memberships.has dd aid)) dd
+            (let a (team_memberships.get dd aid)
+              (tm-put (with team_memberships a (former_guardian_relationships (jb-put (. team_memberships former_guardian_relationships a)
+                        (bytes.format-int (. team_guardianships guardian_membership_id l)) (json.quote (. team_guardianships relationship l))))) dd))))))))))
+
+;; ---- row changes
+(def groups-del ((c mq) id (keep (arr int)) (d db)) db ; id's group memberships outside keep
+  (let n (min (team_group_memberships.by-team_membership_id.count d id) 200) (let gs (arr n i (team_group_memberships.by-team_membership_id.nth d id i))
+    (for i 0 n dd d (let g (get gs i (zero team_group_memberships)) (if (in-ints keep (. team_group_memberships team_group_id g)) dd (team_group_memberships.del dd (. team_group_memberships id g))))))))
+(def set-groups ((c mq) id (want (arr int)) (d db)) db ; TeamMembership#set_groups!: exactly the team's groups among want
+  (let tid (. teams id (. mq t c)) (let n (min (team_groups.by-team_id.count d tid) 500) (let gs (arr n i (. team_groups id (team_groups.by-team_id.nth d tid i)))
+    (let k (search.compact (arr n i i) (arr n i (in-ints want (get gs i 0)))) (let ids (arr (len k) i (get gs (get k i 0) 0))
+      (for i 0 (len ids) dd (groups-del c id ids d) (let gid (get ids i 0)
+        (if (team_group_memberships.has-by-team_group_id-team_membership_id dd gid id) dd
+          (case team_group_memberships.saved (team_group_memberships.save dd (with team_group_memberships (team_group_memberships.blank) (id (team_group_memberships.next-id dd))
+              (team_group_id gid) (team_membership_id id) (created_at (. mq now c)) (updated_at (. mq now c))))
+            (ok (d2) d2) (taken (z) dd)))))))))))
+(def med-left ((c mq) (m team_memberships) (d db)) db ; Teams::Medical.membership_changed! (info already past its purge date is not purged here)
+  (let id (. team_memberships id m)
+    (if (not (team_medical_infos.has-by-athlete_membership_id d id)) d
+      (let r (team_medical_infos.by-athlete_membership_id d id)
+        (let r2 (if (and (bytes.eq (. team_memberships status m) "active") (mrole m "athlete"))
+                  (if (or (== (. team_medical_infos purge_after r) (pg.none)) (archived c)) r (with team_medical_infos r (purge_after (pg.none)) (review_reason "rejoined")))
+                  (if (!= (. team_medical_infos purge_after r) (pg.none)) r (with team_medical_infos r (purge_after (+ (. mq now c) 2419200000)))))
+          (case team_medical_infos.saved (team_medical_infos.save d r2) (ok (d2) d2) (taken (z) d)))))))
+(def ev-year ((s bytes) (k bytes)) ; a birth_year_changed event's from or to: pg.none for null
+  (let at (json.field s 0 k) (let kd (if (< at 0) 1 (json.kind s at)) (if (== kd 1) (pg.none) (== kd 4) (params.to-i (json.str-at s at)) (json.int-at s at 0)))))
+(def athlete-kept ((c mq) (r team_memberships)) team_memberships ; before_update when an athlete row changes role: when its athlete time ended, and the youngest year it had
+  (if (not (and (mrole r "athlete") (or (not (bytes.eq (. team_memberships status r) "removed")) (bytes.eq (. team_memberships approved_role r) "athlete")))) r
+    (let d (. mq d c) (let id (. team_memberships id r) (let ne (min (team_safeguarding_events.by-subject.count d id) 1000)
+      (let es (arr ne i (team_safeguarding_events.by-subject.nth d id i))
+        (let ys (flat-ints (arr (+ ne 1) i (if (== i 0) (arr 1 j (. team_memberships birth_year r))
+                  (let e (get es (- i 1) (zero team_safeguarding_events))
+                    (if (bytes.eq (. team_safeguarding_events kind_ e) "birth_year_changed")
+                      (arr 2 j (ev-year (. team_safeguarding_events data e) (if (== j 0) "from" "to"))) (arr 0 j 0))))))
+          (let anynil (for i 0 (len ys) f 0 (or f (== (get ys i 0) (pg.none))))
+            (let mx (for i 0 (len ys) b (pg.none) (if (> (get ys i 0) b) (get ys i 0) b))
+              (with team_memberships r (former_athlete_at (if (== (. team_memberships former_athlete_at r) (pg.none)) (. mq now c) (. team_memberships former_athlete_at r)))
+                (former_athlete_birth_year (if (and (not (. teams adult (. mq t c))) anynil) (pg.none) mx))))))))))))
+(def change-role ((c mq) (r team_memberships) (nr bytes) (d db)) db ; TeamMembership#change_role!
+  (if (bytes.eq nr (. team_memberships role r)) d
+    (let id (. team_memberships id r)
+      (let d1 (if (bytes.eq nr "athlete") d (groups-del c id (arr 0 i 0) d))
+        (let ag (links-at d1 id 0) (let gg (links-at d1 id 1)
+          (let d2 (if (bytes.eq nr "guardian") d1 (remember c ag "role_changed" d1))
+            (let d3 (if (bytes.eq nr "athlete") d2 (remember c gg "role_changed" d2))
+              (let d4 (if (bytes.eq nr "guardian") d3 (links-del ag d3))
+                (let d5 (if (bytes.eq nr "athlete") d4 (links-del gg d4))
+                  (let r2 (with team_memberships (athlete-kept c (team_memberships.get d5 id)) (role nr))
+                    (let d6 (tm-saved c r2 d5) (med-left c (team_memberships.get d6 id) d6)))))))))))))
+(def set-year ((c mq) id ny (d db)) db (let m (team_memberships.get d id) (if (== (. team_memberships birth_year m) ny) d (tm-saved c (with team_memberships m (birth_year ny)) d))))
+(def revoke-invites ((c mq) aid (d db)) db ; open invites naming the athlete, revoked
+  (let tid (. teams id (. mq t c)) (let n (min (team_invitations.by-team_id.count d tid) 20000) (let vs (arr n i (team_invitations.by-team_id.nth d tid i))
+    (for i 0 n dd d (let v (get vs i (zero team_invitations))
+      (if (and (== (. team_invitations athlete_membership_id v) aid) (== (. team_invitations accepted_at v) (pg.none)) (== (. team_invitations revoked_at v) (pg.none)))
+        (case team_invitations.saved (team_invitations.save dd (with team_invitations v (revoked_at (. mq now c)) (updated_at (. mq now c)))) (ok (d2) d2) (taken (z) dd))
+        dd)))))))
+(def remove-row ((c mq) id (d db)) db ; TeamMembership#remove!
+  (let r (team_memberships.get d id)
+    (let d1 (if (mrole r "athlete") (revoke-invites c id d) d)
+      (let d2 (groups-del c id (arr 0 i 0) d1)
+        (let ag (links-at d2 id 0) (let gg (links-at d2 id 1)
+          (let d3 (links-del gg (links-del ag (remember c gg "athlete_removed" (remember c ag "removed" d2))))
+            (let r2 (with team_memberships (team_memberships.get d3 id) (status "removed") (removed_at (. mq now c)))
+              (let d4 (tm-saved c r2 d3) (med-left c (team_memberships.get d4 id) d4))))))))))
+
+;; ---- records and notices
+(def grant-former ((c mq) id (why bytes) (d db)) db ; grant_former_access!: 30 days from now, never shortened; report readers' window too
+  (let ends (+ (. mq now c) 2592000000) (let m (team_memberships.get d id)
+    (let m1 (if (or (== (. team_memberships former_access_until m) (pg.none)) (< (. team_memberships former_access_until m) ends))
+              (with team_memberships m (former_access_until ends) (former_access_reason why) (updated_at (. mq now c))) m)
+      (let m2 (if (and (in-csv "removed,cut_off,declined" why) (or (== (. team_memberships report_access_until m1) (pg.none)) (< (. team_memberships report_access_until m1) ends)))
+                (with team_memberships m1 (report_access_until ends)) m1)
+        (tm-put m2 d))))))
+(def cut-off ((c mq) (gs (arr int)) via (cause bytes) (d db)) db ; Teams::Messages.parents_cut_off! (emails and alerts are not sent)
+  (let why (if (bytes.eq cause "removed") "removed" (bytes.eq cause "declined") "declined" "cut_off")
+    (let d1 (for i 0 (len gs) dd d (if (mrole (team_memberships.get dd (get gs i 0)) "guardian") (grant-former c (get gs i 0) why dd) dd))
+      (for i 0 (len gs) dd d1 (let g (team_memberships.get dd (get gs i 0))
+        (if (not (mrole g "guardian")) dd
+          (chat-event-on c why g (arr 3 k (if (== k 0) "cause" (== k 1) "until" "athlete_membership_id"))
+            (arr 3 k (if (== k 0) (json.quote cause)
+                       (== k 1) (if (== (. team_memberships former_access_until g) (pg.none)) "null" (json.quote (iso-s (. team_memberships former_access_until g))))
+                       (if (> via 0) (bytes.format-int via) "null"))) dd)))))))
+(def notify-removed ((c mq) (ids (arr int)) (d db)) db ; Teams::MemberNotifications.notify_removed: a neutral in-app notice, in their language
+  (for i 0 (len ids) dd d (let m (team_memberships.get dd (get ids i 0)) (let uid (. team_memberships user_id m)
+    (if (not (hears-any c uid)) dd
+      (let u (users.get dd uid) (let lg (if (has-lang (. users locale u)) (. users locale u) "en")
+        (notifs-ok (notifications.save dd (with notifications (notifications.blank) (id (notifications.next-id dd)) (type "Notification::TeamMembershipEnded") (user_id uid)
+          (post_type "TeamMembership") (post_id (. team_memberships id m)) (created_at (. mq now c)) (updated_at (. mq now c))
+          (generic_description (trunc255 (ae.fill (ae.fill (ae.text lg "tmn.removed") "name" (rs-name c uid)) "team" (. teams name (. mq t c))))))) dd))))))))
+(def coach-removed ((c mq) (m team_memberships) (d db)) db ; Teams::Messages.coach_removed! (the alert emails are not sent)
+  (let id (. team_memberships id m) (let uid (. team_memberships user_id m) (let tid (. teams id (. mq t c))
+    (let nc (for i 0 (min (team_conversations.by-team_id.count d tid) 20000) n 0 (let v (team_conversations.by-team_id.nth d tid i)
+              (if (and (== (. team_conversations coach_membership_id v) id) (!= (. team_conversations last_message_at v) (pg.none))) (+ n 1) n)))
+      (let nr (+ (rep-made c uid) (len (chat-made-senders c uid))) (let na (open-against c uid) (let inv (involved c m)
+        (let d1 (chat-event-on c "coach_removed" m (arr 4 i (if (== i 0) "conversations" (== i 1) "reports" (== i 2) "reports_against" "involved_user_ids"))
+                  (arr 4 i (if (== i 0) (bytes.format-int nc) (== i 1) (bytes.format-int nr) (== i 2) (bytes.format-int na)
+                             (bytes.cat3 "[" (bytes.join (arr (len inv) j (bytes.concat (if (> j 0) ", " "") (bytes.format-int (get inv j 0))))) "]"))) d)
+          (if (and (== nc 0) (== nr 0) (== na 0)) d1
+            (let r (team_memberships.get d1 id) (let ends (+ (. mq now c) 2592000000)
+              (if (and (!= (. team_memberships report_access_until r) (pg.none)) (>= (. team_memberships report_access_until r) ends)) d1
+                (tm-put (with team_memberships r (report_access_until ends)) d1))))))))))))))
+(def jint (v) bytes (if (== v (pg.none)) "null" (bytes.format-int v)))
+(def role-event ((c mq) (m team_memberships) (was bytes) (d db)) db ; Teams::Messages.role_changed!: gaining or losing head coach
+  (let to (. team_memberships role m)
+    (if (or (bytes.eq was to) (not (or (bytes.eq was "head_coach") (bytes.eq to "head_coach")))) d
+      (chat-event-on c "role_changed" m (arr 3 i (if (== i 0) "from" (== i 1) "to" "conversations"))
+        (arr 3 i (if (== i 0) (json.quote was) (== i 1) (json.quote to) (bytes.format-int (team-convs c)))) d))))
+(def adult-gained ((c mq) (m team_memberships) (d db)) db ; Teams::Messages.adult_role_gained!: a former youth athlete (or an adult team's athlete) became a parent or coach
+  (if (not (and (bytes.eq (. team_memberships status m) "active") (mrole m "head_coach,coach,guardian"))) d
+    (let rs (rs-rows c (. team_memberships user_id m)) (let id (. team_memberships id m)
+      (let youth (for i 0 (len rs) f 0 (or f (let r (get rs i (zero team_memberships))
+                   (and (!= (. team_memberships id r) id) (or (mrole r "athlete") (!= (. team_memberships former_athlete_at r) (pg.none)))
+                     (not (. teams adult (teams.get d (. team_memberships team_id r))))))))
+        (let at (if youth -1 (for i 0 (len rs) f -1 (if (>= f 0) f (let r (get rs i (zero team_memberships))
+                  (if (and (!= (. team_memberships id r) id) (mrole r "athlete") (. teams adult (teams.get d (. team_memberships team_id r)))) i f)))))
+          (if (and (not youth) (< at 0)) d
+            (chat-event-on c (if youth "former_youth_athlete" "adult_athlete_role") m (arr 2 i (if (== i 0) "role" "source_team"))
+              (arr 2 i (if (== i 0) (json.quote (. team_memberships role m))
+                         (< at 0) "null" (json.quote (. teams name (teams.get d (. team_memberships team_id (get rs at (zero team_memberships)))))))) d))))))))
+(def hand-over ((c mq) id (d db)) db ; Teams::Medical.hand_over!: an athlete now certainly an adult manages their own medical info; they and their parents are told
+  (let a (team_memberships.get d id) (let uid (. team_memberships user_id a)
+    (if (not (and (bytes.eq (. team_memberships status a) "active") (mrole a "athlete") (> (team_guardianships.by-athlete_membership_id.count d id) 0)
+               (not (for i 0 (min (team_medical_events.by-athlete.count d id) 5000) f 0 (or f (bytes.eq (. team_medical_events action (team_medical_events.by-athlete.nth d id i)) "handed_over"))))
+               (or (. teams adult (. mq t c)) (and (!= (. team_memberships birth_year a) (pg.none)) (< (. team_memberships birth_year a) (cutoff-of c))))
+               (users.has d uid) (not (bytes.eq (. users provider (users.get d uid)) "deleted")) (hears-any c uid)))
+      d
+      (let c0 (with mq c (uid 0) (d d)) (let ps (let ls (links-at d id 1) (let gs (ints-sorted (arr (len ls) i (. team_guardianships guardian_membership_id (get ls i (zero team_guardianships)))))
+                                                 (let k (search.compact (arr (len gs) i i) (arr (len gs) i (let g (mem c (get gs i 0)) (and (mrole g "guardian") (bytes.eq (. team_memberships status g) "active")))))
+                                                   (arr (len k) i (. team_memberships user_id (mem c (get gs (get k i 0) 0)))))))
+        (let d1 (med-log c0 "handed_over" "" id "{}" d)
+          (let d2 (for i 0 (len ps) dd d1 (if (hears-any c (get ps i 0)) (med-notify c0 a (get ps i 0) "handed_over_parent" 0 dd) dd))
+            (med-notify c0 a uid "handed_over_own" 0 d2)))))))))
+
+;; ---- update
+(def by-param ((q http.request)) (let s (bytes.trim (params.str q "birth_year")) (if (== (len s) 0) (pg.none) (params.to-i s)))) ; params[:birth_year].presence&.to_i
+(def upd-check ((x cx) (c mq) (r team_memberships) head mgr) rout ; the role checks, in RosterController#update's order
+  (let q (. cx q x) (let rk (has-key q "role") (let nr (params.str q "role") (let ch (and rk (not (bytes.eq nr (. team_memberships role r))))
+    (let uid (. team_memberships user_id r) (let ath (mrole r "athlete")
+      (if (and ch (not head)) (ro 403 "" (team-error x "roster.head_coaches_change_roles"))
+        (and ch (not (in-csv "head_coach,coach,athlete,guardian" nr))) (ro 422 "" (team-error x "common.unknown_role"))
+        (and ch (last-head c r mgr)) (ro 422 "" (team-error x "roster.needs_head_coach"))
+        (and ch (kid-user c uid)) (ro 422 "" (team-error x "child_profiles.athletes_only"))
+        (and (or (mrole r "head_coach,coach") (in-csv "head_coach,coach" nr)) (not head)) (ro 403 "" (team-error x "roster.head_coaches_manage_coaches"))
+        (and (bytes.eq nr "head_coach") (not (mrole r "head_coach")) (users.has (. mq d c) uid) (not mgr) (> (rhc c uid) 0)) (ro 422 "reported_head_coach" (rhc-msg x c uid))
+        (and rk (or ath (mrole r "guardian")) (in-csv "head_coach,coach" nr))
+          (ro 422 "" (team-error x (if (not ath) "roster.invite_parent_as_coach"
+                                      (and (== (. team_memberships birth_year r) (pg.none)) (not (. teams adult (. mq t c)))) "roster.invite_coaches_youth" "roster.invite_coaches")))
+        ch (let f (adult-refusal x c r nr) (ro (if (> (len (. rf code f)) 0) 422 0) (. rf code f) (. rf text f)))
+        (ro 0 "" "")))))))))
+(def adult-elsewhere ((c mq) (r team_memberships)) ; a parent or coach row at the gym besides r
+  (let rs (rs-rows c (. team_memberships user_id r)) (for i 0 (len rs) f 0 (or f (adult-row (get rs i (zero team_memberships)) (. team_memberships id r))))))
+(def upd-by ((x cx) (c mq) (r team_memberships) head becomes ny) rout ; the birth year checks (it is changing)
+  (let uid (. team_memberships user_id r) (let cut (cutoff-of c) (let nm (rs-uname c uid) (let kid (kid-user c uid)
+    (let on-adult (and (. teams adult (. mq t c)) becomes (bytes.eq (. team_memberships status r) "active"))
+      (if (and (!= ny (pg.none)) (not becomes)) (ro 422 "" (team-error x "roster.birth_year_athletes_only"))
+        (and kid (== ny (pg.none))) (ro 422 "" (ae.fill (team-error x "child_profiles.enter_birth_year") "name" nm))
+        (and kid (< ny cut)) (ro 422 "" (ae.fill (team-error x "child_profiles.adult") "name" nm))
+        (and (not kid) (too-young c ny)) (ro 422 "under_13" (u13-msg x c nm 1))
+        (and on-adult (== ny (pg.none))) (ro 422 "" (team-error x "messages.adult_team_birth_year"))
+        (and on-adult (> ny cut)) (ro 422 "" (ae.fill (team-error x "messages.adult_team_minor") "name" nm))
+        (not (or head (and (== (. team_memberships birth_year r) (pg.none)) (!= ny (pg.none)) (> ny cut)))) (ro 403 "" (team-error x "roster.birth_year_head_coach"))
+        (and (!= ny (pg.none)) (> ny cut) (adult-elsewhere c r)) (ro 422 "birth_year_minor" (ae.fill (team-error x "messages.birth_year_minor") "name" nm))
+        (ro 0 "" ""))))))))
+(def roster-update ((x cx) (c mq) (r team_memberships) head mgr) http.tx ; POST .../members/:id/update { role?, group_ids?, birth_year? }
+  (let q (. cx q x) (let d (. mq d c) (let rk (has-key q "role") (let nr (params.str q "role")
+    (let a (upd-check x c r head mgr)
+      (if (> (. rout st a) 0) (ro-fail d a)
+        (let ch (and rk (not (bytes.eq nr (. team_memberships role r))))
+          (let leaves (or (mrole r "guardian") (bytes.eq nr "guardian") (and (mrole r "head_coach,coach") (not (in-csv "head_coach,coach" nr))))
+            (let becomes (if rk (bytes.eq nr "athlete") (mrole r "athlete"))
+              (if (and ch leaves (rs-history c r)) (fail d 422 (team-error x "roster.remove_instead"))
+                (and (has-key q "group_ids") (not becomes)) (fail d 422 (team-error x "roster.only_athletes_in_groups"))
+                (let ny (by-param q) (let byc (and (has-key q "birth_year") (!= ny (. team_memberships birth_year r)))
+                  (let b (if byc (upd-by x c r head becomes ny) (ro 0 "" ""))
+                    (if (> (. rout st b) 0) (ro-fail d b) (upd-write x c r byc ny))))))))))))))))
+(def upd-write ((x cx) (c mq) (r team_memberships) byc ny) http.tx
+  (let q (. cx q x) (let d (. mq d c) (let rk (has-key q "role") (let nr (params.str q "role") (let id (. team_memberships id r) (let was (. team_memberships role r)
+    (let cut (if (and rk (mrole r "athlete") (not (bytes.eq nr "athlete"))) (only-guardians c r) (arr 0 i 0))
+      (let d1 (if rk (change-role c r nr d) d)
+        (let d2 (if (has-key q "birth_year") (set-year c id ny d1) d1)
+          (let d3 (if (has-key q "group_ids") (set-groups c id (params.ints q "group_ids") d2) d2)
+            (let d4 (if (> (len cut) 0) (notify-removed c cut (cut-off c cut id "role_changed" d3)) d3)
+              (let d5 (if byc (hand-over c id (chat-event-on c "birth_year_changed" (team_memberships.get d4 id) (arr 2 i (if (== i 0) "from" "to"))
+                                                  (arr 2 i (jint (if (== i 0) (. team_memberships birth_year r) ny))) d4)) d4)
+                (let d6 (if rk (role-event c (team_memberships.get d5 id) was d5) d5)
+                  (let d7 (if (and rk (not (in-csv "head_coach,coach,guardian" was))) (adult-gained c (team_memberships.get d6 id) d6) d6)
+                    (ok-json d7 (roster-member d7 (team_memberships.get d7 id) (. mq im c) 1 0 (arr 0 i 0) -1)))))))))))))))))
+(def only-guardians ((c mq) (a team_memberships)) (arr int) ; guardians_only_of_this_athlete: active parents with no other active athlete on the team
+  (let d (. mq d c) (let aid (. team_memberships id a) (let n (min (team_guardianships.by-athlete_membership_id.count d aid) 200)
+    (let gs (arr n i (mem c (. team_guardianships guardian_membership_id (team_guardianships.by-athlete_membership_id.nth d aid i))))
+      (let k (search.compact (arr n i i) (arr n i (let g (get gs i (zero team_memberships))
+                (and (> (. team_memberships id g) 0) (bytes.eq (. team_memberships status g) "active")
+                  (let gid (. team_memberships id g) (not (for j 0 (min (team_guardianships.by-guardian.count d gid) 200) f 0 (or f (let l (team_guardianships.by-guardian.nth d gid j)
+                    (and (!= (. team_guardianships athlete_membership_id l) aid) (bytes.eq (. team_memberships status (mem c (. team_guardianships athlete_membership_id l))) "active")))))))))))
+        (arr (len k) i (. team_memberships id (get gs (get k i 0) (zero team_memberships))))))))))
+
+;; ---- remove
+(def roster-remove ((x cx) (c mq) (r team_memberships) head mgr) http.tx ; POST .../members/:id/remove { guardian_ids? }
+  (let q (. cx q x) (let d (. mq d c) (let id (. team_memberships id r) (let coachr (mrole r "head_coach,coach")
+    (let cut (if (mrole r "athlete") (only-guardians c r) (arr 0 i 0))
+      (let gi (let a (params.ints q "guardian_ids") (let k (search.compact (arr (len a) i i) (arr (len a) i (> (get a i 0) 0))) (arr (len k) i (get a (get k i 0) 0))))
+        (if (and coachr (not head)) (fail d 403 (team-error x "roster.head_coaches_remove_coaches"))
+          (and (mrole r "guardian") (not head)) (fail d 403 (team-error x "roster.head_coaches_remove_parents"))
+          (last-head c r mgr) (fail d 422 (team-error x "roster.needs_head_coach"))
+          (and (not head) (for i 0 (len cut) f 0 (or f (rs-history c (mem c (get cut i 0)))))) (fail d 403 (team-error x "roster.athlete_parent_has_messages"))
+          (and (mrole r "athlete") (> (len gi) 0) (not head)) (fail d 403 (team-error x "roster.head_coaches_remove_parents"))
+          (let gs (if (and (mrole r "athlete") (> (len gi) 0)) (let k (search.compact (arr (len cut) i i) (arr (len cut) i (in-ints gi (get cut i 0)))) (ints-sorted (arr (len k) i (get cut (get k i 0) 0)))) (arr 0 i 0))
+            (let d1 (for i 0 (len gs) dd (remove-row c id d) (remove-row c (get gs i 0) dd))
+              (let d2 (if coachr (coach-removed c (team_memberships.get d1 id) d1) d1)
+                (let d3 (if (mrole r "guardian") (cut-off c (arr 1 i id) 0 "removed" d2) (> (len cut) 0) (cut-off c cut id "athlete_removed" d2) d2)
+                  (let d4 (if coachr d3 (notify-removed c (ints-plus (arr 1 i id) cut) d3))
+                    (tx d4 (http.json 200 (bytes.cat3 "{\"ok\":true,\"removed_ids\":[" (bytes.join (arr (+ 1 (len gs)) i (bytes.concat (if (> i 0) "," "") (bytes.format-int (if (== i 0) id (get gs (- i 1) 0)))))) "]}"))))))))))))))))
+
+;; ---- routes
+(def member-of ((x cx) (c mq) upd head) team_memberships ; RosterController#member: an active row, or for a head coach's birth-year-only update a removed athlete row; id 0 for none
+  (let q (. cx q x) (let d (. mq d c) (let id (route.id q 7)
+    (if (not (and (> id 0) (team_memberships.has d id))) (zero team_memberships)
+      (let m (team_memberships.get d id)
+        (if (!= (. team_memberships team_id m) (. teams id (. mq t c))) (zero team_memberships)
+          (bytes.eq (. team_memberships status m) "active") m
+          (and upd head (has-key q "birth_year") (not (has-key q "role")) (not (has-key q "group_ids")) (mrole m "athlete") (bytes.eq (. team_memberships status m) "removed")) m
+          (zero team_memberships))))))))
+(def roster-route ((x cx)) http.tx
+  (let tid (team-at x) (let q (. cx q x)
+    (if (<= tid 0) (team-gate x tid)
+      (let c (mq-of x tid) (let d (. mq d c) (let uid (. mq uid c) (let vm (tm-of d tid uid) (let mgr (manages-teams d uid (. mq g c) (. mq now c))
+        (let head (or mgr (mrole vm "head_coach")) (let upd (bytes.eq (route.seg q 8) "update")
+          (if (not (or mgr (mrole vm "head_coach,coach"))) (fail d 403 (team-error x "common.coaches_only"))
+            (archived c) (fail d 422 (team-error x "common.team_archived"))
+            (let r (member-of x c upd head)
+              (if (== (. team_memberships id r) 0) (fail d 404 (not-found x "team_membership" (route.seg q 7)))
+                (== (. team_memberships user_id r) uid) (fail d 422 (team-error x "roster.use_leave_team"))
+                upd (roster-update x c r head mgr)
+                (roster-remove x c r head mgr)))))))))))))))
+(def roster-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove")) (roster-route x)
+      (comp-calls x))))

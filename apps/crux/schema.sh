@@ -24,6 +24,13 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "gym_id", "poster_id", "active", "grade", "area", "color", "created_at", "updated_at", "number", "cached_preview_image_url", "cloudflare_image_id", "likes_count", "climb_comments_count", "sends_count", "private_comments_count", "climb_beta_subscriptions_count", "aggregate_rating", "climb_ratings_count", "relative_difficulty", "community_ghost", "import_id", "name", "description", "climb_type", "foot_rules", "author_proposed_grade", "climb_grade_proposals_count", "original_image_cloudflare_id", "modifications_json", "original_image_width", "original_image_height", "original_image_crop_x1", "original_image_crop_y1", "original_image_crop_x2", "original_image_crop_y2", "image_focus_point_x", "image_focus_point_y", "unset_at", "gym_wall_id", "angle", "draft", "render_spec", "wall_photo_id", "no_matching", "team_id", "has_circuit" FROM "climbs" ORDER BY "id") TO 'climbs.copy'
 \copy (SELECT "id", "gym_id", "user_id", "parent_type", "parent_id", "body", "cached_preview_image_url", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "user_in_attachment_id", "created_at", "updated_at" FROM "comment_replies" ORDER BY "id") TO 'comment_replies.copy'
 \copy (SELECT "id", "user_id", "gym_id", "event_type", "points", "created_at", "updated_at" FROM "community_leaderboard_point_events" ORDER BY "id") TO 'community_leaderboard_point_events.copy'
+\copy (SELECT "id", "competition_id", "name", "position", "description", "created_at", "updated_at" FROM "competition_divisions" ORDER BY "id") TO 'competition_divisions.copy'
+\copy (SELECT "id", "competition_id", "kind", "scheduled_for", "sent_at", "created_at", "updated_at" FROM "competition_notifications" ORDER BY "id") TO 'competition_notifications.copy'
+\copy (SELECT "id", "competition_id", "climb_id", "number", "points", "created_at", "updated_at", "has_zone", "zone_points", "flash_points", "attempt_penalty", "points_overridden" FROM "competition_problems" ORDER BY "id") TO 'competition_problems.copy'
+\copy (SELECT "id", "competition_id", "user_id", "division_id", "status", "created_at", "updated_at" FROM "competition_registrations" ORDER BY "id") TO 'competition_registrations.copy'
+\copy (SELECT "id", "competition_problem_id", "registration_id", "attempts", "zone_attempt", "top_attempt", "send_id", "created_at", "updated_at" FROM "competition_results" ORDER BY "id") TO 'competition_results.copy'
+\copy (SELECT "id", "competition_id", "registration_id", "competition_problem_id", "changed_by_id", "before", "after", "created_at" FROM "competition_score_changes" ORDER BY "id") TO 'competition_score_changes.copy'
+\copy (SELECT "id", "gym_id", "name", "slug", "description", "rules", "status", "starts_at", "ends_at", "created_by_id", "created_at", "updated_at", "scoring_settings", "finished_at", "visibility", "test_of_competition_id", "team_id", "points_rule" FROM "competitions" ORDER BY "id") TO 'competitions.copy'
 \copy (SELECT "id", "user_id", "climb_comment_id", "created_at", "updated_at", "subject_type", "subject_id" FROM "fist_bumps" ORDER BY "id") TO 'fist_bumps.copy'
 \copy (SELECT "id", "user_id", "gym_id", "climbs_remaining", "created_at", "updated_at" FROM "free_tier_climb_allowances" ORDER BY "id") TO 'free_tier_climb_allowances.copy'
 \copy (SELECT "id", "gym_id", "user_id", "created_at", "updated_at", "can_access_dashboard", "can_manage_gym", "role" FROM "gym_admins" ORDER BY "id") TO 'gym_admins.copy'
@@ -38,6 +45,8 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "name", "scanned_photo_wall", "cloudflare_image_id", "predicted_holds_json", "image_height", "image_width", "angle_adjustable", "minimum_angle", "maximum_angle", "deleted_at", "gym_id", "created_at", "updated_at", "default_wall", "active_climb_id", "current_photo_id", "active_climb_activated_at", "angles", "active_climb_angle" FROM "gym_walls" ORDER BY "id") TO 'gym_walls.copy'
 \copy (SELECT "id", "name", "areas", "created_at", "updated_at", "url_slug", "icon_url", "banner_url", "description", "short_name", "location", "public", "enable_unset_banners", "climb_report_email", "private_contact_email", "hold_colors", "gym_type", "public_contact_email", "official_climbs_enabled", "users_who_viewed_not_supported_page", "auto_adjust_grades", "homewall_approved", "free_tier_contacted_at", "internal_notes", "maximum_scanned_walls", "disabled_setting_on_photos", "public_homewall_sets_enabled", "large_walls", "opted_in_activity_feed_items", "led_features_enabled", "pending_payment_session_id", "pending_payment_plan", "pending_payment_spray_wall_count", "free_tier_canned_email_sent_at", "pending_admin_claim_code", "disabled_foot_rules", "demo_state", "merged_into_gym_id", "country_code", "country_source", "region_code", "climb_appearance", "no_matching_by_default", "teams_preview", "time_zone", "disabled_climb_tag_ids", "kind", "status", "lat", "lng", "address_line1", "address_line2", "city", "postal_code", "website", "phone", "chain_id", "grade_scale_confirmed" FROM "gyms" ORDER BY "id") TO 'gyms.copy'
 \copy (SELECT "id", "from_photo_id", "to_photo_id", "pairs", "from_hold_ids", "to_hold_ids", "match_rate", "unmatched_from", "unmatched_to", "carry_forward", "scan_digest_from", "scan_digest_to", "computed_at", "created_at", "updated_at", "colour_swaps", "pair_colour_match", "unmatched_from_presence" FROM "hold_mappings" ORDER BY "id") TO 'hold_mappings.copy'
+\copy (SELECT "id", "user_id", "status", "result", "error", "created_at", "updated_at", "large_wall" FROM "hold_prediction_requests" ORDER BY "id") TO 'hold_prediction_requests.copy'
+\copy (SELECT "id", "wall_photo_id", "gym_wall_id", "climb_id", "user_id", "hold_prediction_request_id", "kind", "source", "base", "model_version", "prediction_json", "prediction_width", "prediction_height", "prediction_scores", "saved_holds", "saved_width", "saved_height", "saved_digest", "previous_digest", "kept", "drawn", "deleted", "edited", "editor_version", "payload_error", "created_at", "updated_at", "base_wall_photo_id" FROM "hold_scan_edits" ORDER BY "id") TO 'hold_scan_edits.copy'
 \copy (SELECT "id", "user_id", "key", "request_method", "request_path", "response_status", "response_body", "body_omitted", "locked_at", "created_at", "updated_at" FROM "idempotency_keys" ORDER BY "id") TO 'idempotency_keys.copy'
 \copy (SELECT "id", "user_id", "team_membership_id", "already_hidden", "created_at" FROM "minor_profile_defaults" ORDER BY "id") TO 'minor_profile_defaults.copy'
 \copy (SELECT "id", "type", "user_id", "read_at", "climb_comment_id", "fist_bumper_id", "created_at", "updated_at", "dismissed_at", "generic_description", "generic_notification_url", "post_id", "post_type" FROM "notifications" ORDER BY "id") TO 'notifications.copy'
@@ -64,6 +73,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_id", "name", "measure", "load", "hangboard", "default_key", "archived_at", "created_at", "updated_at" FROM "team_exercises" ORDER BY "id") TO 'team_exercises.copy'
 \copy (SELECT "id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_group_memberships" ORDER BY "id") TO 'team_group_memberships.copy'
 \copy (SELECT "id", "team_id", "name", "color", "position", "created_at", "updated_at" FROM "team_groups" ORDER BY "id") TO 'team_groups.copy'
+\copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "reason", "ended_at", "created_at", "updated_at" FROM "team_guardianship_endings" ORDER BY "id") TO 'team_guardianship_endings.copy'
 \copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "relationship", "created_at", "updated_at" FROM "team_guardianships" ORDER BY "id") TO 'team_guardianships.copy'
 \copy (SELECT "id", "team_id", "email", "role", "invited_by_id", "token_digest", "athlete_membership_id", "group_ids", "message", "expires_at", "last_sent_at", "accepted_at", "accepted_by_id", "revoked_at", "created_at", "updated_at", "parent_emails", "birth_year", "child_name", "child_birth_year" FROM "team_invitations" ORDER BY "id") TO 'team_invitations.copy'
 \copy (SELECT "id", "team_id", "athlete_membership_id", "actor_id", "actor_role", "action", "data", "created_at", "actor_name" FROM "team_medical_events" ORDER BY "id") TO 'team_medical_events.copy'
@@ -109,6 +119,13 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.climbs=climbs.copy \
   --rows load.comment_replies=comment_replies.copy \
   --rows load.community_leaderboard_point_events=community_leaderboard_point_events.copy \
+  --rows load.competition_divisions=competition_divisions.copy \
+  --rows load.competition_notifications=competition_notifications.copy \
+  --rows load.competition_problems=competition_problems.copy \
+  --rows load.competition_registrations=competition_registrations.copy \
+  --rows load.competition_results=competition_results.copy \
+  --rows load.competition_score_changes=competition_score_changes.copy \
+  --rows load.competitions=competitions.copy \
   --rows load.fist_bumps=fist_bumps.copy \
   --rows load.free_tier_climb_allowances=free_tier_climb_allowances.copy \
   --rows load.gym_admins=gym_admins.copy \
@@ -123,6 +140,8 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.gym_walls=gym_walls.copy \
   --rows load.gyms=gyms.copy \
   --rows load.hold_mappings=hold_mappings.copy \
+  --rows load.hold_prediction_requests=hold_prediction_requests.copy \
+  --rows load.hold_scan_edits=hold_scan_edits.copy \
   --rows load.idempotency_keys=idempotency_keys.copy \
   --rows load.minor_profile_defaults=minor_profile_defaults.copy \
   --rows load.notifications=notifications.copy \
@@ -149,6 +168,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_exercises=team_exercises.copy \
   --rows load.team_group_memberships=team_group_memberships.copy \
   --rows load.team_groups=team_groups.copy \
+  --rows load.team_guardianship_endings=team_guardianship_endings.copy \
   --rows load.team_guardianships=team_guardianships.copy \
   --rows load.team_invitations=team_invitations.copy \
   --rows load.team_medical_events=team_medical_events.copy \

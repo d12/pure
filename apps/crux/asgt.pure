@@ -253,6 +253,7 @@
   (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
     (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/hide")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/report")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs/everyone") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/destroy_many")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/by_key/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/update") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/destroy")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel/destroy"))
@@ -261,7 +262,7 @@
 (def asgt-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
     (if (<= tid 0) (team-gate x tid)
-      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c))) (let id (route.id q 7)
+      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c)) 0) (let id (route.id q 7)
         (let co (. av coach (. ac v (. wc y w)))
             (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (bytes.contains (. http.request path q) "/notes/"))
               (if (not (and (> id 0) (team_assignments.has d id) (asg-visible (. wc y w) (team_assignments.get d id) 1))) (fail d 404 (not-found x "record" ""))
@@ -272,6 +273,7 @@
                       (if (== (. team_assignment_notes id r) 0) (fail d 404 (not-found x "record" ""))
                         (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update") (note-update w r)
                         (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (note-destroy w r)
+                        (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/report") (note-report w r "error_code")
                         (note-hide w r))))))
               (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (other-user w)) (fail d 409 (tt w "training.other_user"))
               (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (other-user w)) (fail d 409 (tt w "training.other_user"))

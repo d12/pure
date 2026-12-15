@@ -234,6 +234,8 @@ def run(trace, a, cols, files, keys, worker=None):
     # language preference) are passed on
     cookies = "; ".join(c.strip() for c in q["headers"].get("cookie", "").split(";") if c.strip() and not c.strip().startswith(a.session_cookie + "="))
     hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie") + (f"cookie: {cookies}\r\n" if cookies else "")
+    # --spec-header: a header naming a stub the recording's example had (the adapter reads it), for traces whose spec matches
+    hdr += "".join(f"{x.partition('=')[2]}\r\n" for x in a.spec_header if re.search(x.partition("=")[0], tr.get("spec") or ""))
     body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
     form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
             f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
@@ -279,7 +281,10 @@ def run(trace, a, cols, files, keys, worker=None):
         jdiff(json.loads(rs["body"]), json.loads(body), "$", ign, diffs)
     except ValueError:
         if rs["body"].strip() != body.strip():
-            diffs.append(f"body: Rails {rs['body'][:80]!r}, Pure {body[:80]!r}")
+            rb, pb = rs["body"].strip(), body.strip()
+            at = next((i for i in range(min(len(rb), len(pb))) if rb[i] != pb[i]), min(len(rb), len(pb)))
+            at = max(0, at - 30)  # from just before the first difference
+            diffs.append(f"body at {at}: Rails {rb[at:at + 80]!r}, Pure {pb[at:at + 80]!r}")
     diffs += rowdiff(cols, rails_post, pure_post, set(a.ignore_col), ("Rails", "Pure"))
     diffs += [f"{t} (no table in the port): Rails writes it" for t in missing]
     raw = {t: [l for l in v.split("\n") if l] for t, v in tr["post"].items()}
@@ -299,6 +304,7 @@ def main():
     ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at; ROUTE_REGEX@PATH only on matching routes")
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
+    ap.add_argument("--spec-header", action="append", default=[], help="SPEC_REGEX=NAME: VALUE: add that request header to traces whose spec (file:line and description) matches, for an adapter to mirror a stub that example had")
     ap.add_argument("--fresh-uuids", action="store_true", help="a UUID neither the request nor the rows before it hold (a random one both apps make) is compared by where it first appears, not by value")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
     ap.add_argument("--session-cookie", default="_crux_app_session", help="the old app's session cookie, not passed on")
@@ -344,7 +350,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids]).encode())
+                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
