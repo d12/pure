@@ -35,12 +35,17 @@
       (let k (. xv.page k z) (let v (db-get d (xv.ekey room (db-get d k "")) "")
         (new xv.page (db-next d k "") (bytes.concat (. xv.page out z) (bytes.concat (bytes.slice v 8 (len v)) "\n")) (live.at64 k (len pre)) (+ (. xv.page n z) 1)))))))
 (def xv.frame (upto (lines bytes)) bytes (ws.text (json.bytes (json.obj (json.f+ (json.f+ (json.f "channel" (json.str "room")) (json.f "upto" (json.int upto))) (json.f "els" (json.str lines)))))))
+; the page after a cursor with out already framed.  A view ((cached ...) taking the db first, docs/caching.md): every
+; subscriber of a room at the same cursor gets the same frame, so `pure serve` builds it once per worker and keeps it
+; until a commit writes a key it read
+(def xv.framed ((d db) (room bytes) after) xv.page (let p (xv.since d room after) (with xv.page p (out (xv.frame (. xv.page upto p) (. xv.page out p))))))
+(cached xv.framed-cached xv.framed)
 (def xv.deliver ((d db) (st bytes) (pre bytes)) live.out ; to a subscribed connection: what is new after its cursor
   (let room (live.cred st) (let i (live.find st 1 (live.key st 0))
     (if (or (< i 0) (== (len room) 0)) (live.ws-out d pre st)
-      (let c (live.cursor st i) (let p (xv.since d room c)
+      (let c (live.cursor st i) (let p (xv.framed-cached d room c)
         (if (== (. xv.page n p) 0) (live.ws-out d pre st)
-          (let o (live.ws-out d (bytes.concat pre (xv.frame (. xv.page upto p) (. xv.page out p))) (live.set-cursor st i (. xv.page upto p)))
+          (let o (live.ws-out d (bytes.concat pre (. xv.page out p)) (live.set-cursor st i (. xv.page upto p)))
             (if (< (. xv.page upto p) (xv.last d room)) (live.with-notify o (live.be64 (xv.topic room))) o)))))))))
 (def xv.room-ok ((r bytes)) (and (xs.id-ok r) (!= (bget r 0 0) 126)))
 (def xv.command ((d db) (st bytes) (m bytes)) live.out

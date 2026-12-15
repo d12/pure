@@ -21,8 +21,8 @@ again: /* servers may close a keep-alive connection after some requests (Puma do
     if (fd >= 0) { close(fd); r->reconnects++; }
     fd = socket(AF_INET, SOCK_STREAM, 0); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (connect(fd, (void *)&a, sizeof a)) { perror("connect"); exit(1); }
-    const char *m = getenv("METHOD"), *body = getenv("BODY"); if (!body) body = ""; /* METHOD=POST BODY=x: a write load */
-    char req[1024], buf[65536]; int rl = snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: localhost\r\ncontent-length: %zu\r\n\r\n%s", m ? m : "GET", path, strlen(body), body);
+    const char *m = getenv("METHOD"), *body = getenv("BODY"), *hd = getenv("HEADER"); if (!body) body = ""; /* METHOD=POST BODY=x: a write load; HEADER="name: value" */
+    char req[2048], buf[65536]; int rl = snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: localhost\r\n%s%scontent-length: %zu\r\n\r\n%s", m ? m : "GET", path, hd ? hd : "", hd ? "\r\n" : "", strlen(body), body);
     while (!stop) {
         double t0 = now(); if (write(fd, req, rl) != rl) goto again;
         int n = 0; long need = -1;
