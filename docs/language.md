@@ -2,6 +2,17 @@
 
 Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure` (section 7's in `examples/tally.pure`), so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
 
+## 0. How to work: fewest tool calls
+
+Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls (measured on the ledger eval, `evals/results.md`):
+
+1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
+2. **Library in one call.** Run `build/pure map lib/A.pure lib/B.pure ... ` for every library you might need, in one command. Trust the one-line docs. Read a body (`build/pure map FILE NAME...`) only for an edge case the doc leaves open, and batch every such name into one command.
+3. **Write the whole program in one write.** Do not grow it piece by piece.
+4. **Check with one script.** Write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
+5. **On a paren error** run `build/pure fmt --fix-parens FILE`; never count parens by hand.
+6. **Finish in one call:** delivery files, notes and the commit together.
+
 ## 1. Find your way before you read files
 
 Use `pure map` before you read whole files. Large apps are 90 to 130 KB of source, and `pure map` answers most planning questions in one call.
