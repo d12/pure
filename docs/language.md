@@ -234,7 +234,7 @@ pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --
 - **Trimming.** `bytes.trim` drops ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`; a spec that names a narrower set needs its own trim.
 - **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
 
-The server card: the calls a JSON API needs beyond the section 7 card, with parameters, result and edge cases, so you need not map `framework/http.pure` or `lib/json.pure`. Tables: section 5. For a name not here, `build/pure map FILE NAME`.
+The server card: the calls a JSON API needs beyond the section 7 card, with parameters, result and edge cases, so you need not map `framework/http.pure` or `lib/json.pure`. Tables: section 5 (`T.next-id` is 1 + the highest id ever saved, so ids are never reused). The template loads `lib/sys.pure`, `lib/sort.pure`, `lib/text.pure`, `lib/utf8.pure` and `lib/time.pure` too, so every card name works in a copy. For a name not here, `build/pure map FILE NAME`.
 
 ```
 ; request (framework/http.pure); r = (http.parse x)
@@ -244,6 +244,8 @@ http.query (r "limit") -> bytes           ; first occurrence, %XY and + decoded;
 http.query-has (r "limit") -> int         ; present, even with an empty value
 ; repeated parameters (tag=a&tag=b): walk (sys.split (. http.request query r) 38), split each at "=", http.pct-decode the value
 http.body-size (r) -> int                 ; declared body length
+; body limits: answer your own limit (413) in the handler on http.body-size, as the template does, never in frame
+;   (closing before the body is read resets the client); a body over 1 MiB is spooled (body "", in blob), over 16 MiB the framer answers 413
 bytes.split-nth (s 47 k) -> bytes         ; path segment k by "/" ("/notes/12": k 1 = "notes", 2 = "12")
 ; response
 (new http.response status headers body "")   ; headers: "name: value\r\n" lines, e.g. "etag: \"3\"\r\nlocation: /notes/1\r\n"

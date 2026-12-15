@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/table.pure lib/json.pure framework/http.pure
+; load: lib/bytes.pure lib/sys.pure lib/sort.pure lib/text.pure lib/utf8.pure lib/time.pure lib/table.pure lib/json.pure framework/http.pure
 ; The template for a JSON API with durable storage (docs/language.md, section 8): copy it and grow it.
 ;   pure serve framework/examples/api.pure main --frame frame --trap http.trap --db DIR --config-env --port 8080
 ; (`; load:` brings in the libraries.)  ADMIN_TOKEN in the environment fills the config field admin-token.
@@ -60,8 +60,7 @@
             (case note.saved (note.save d n2) (ok (d2) (note-res d2 200 n2 0)) (taken (x) (fail d 409 "conflict"))))))))))
 (def list-notes ((d db)) res ; oldest first; T.after d id limit pages by key (docs/tables.md)
   (lets k (note.count d) items (arr k i (note-json (note.nth d i)))
-    (new res d 200 "" (bytes.cat3 "{\"items\":[" (text-join items) "]}"))))
-(def text-join ((a (arr bytes))) bytes (bytes.join (arr (len a) i (if (== i 0) (get a i "") (bytes.concat "," (get a i ""))))))
+    (new res d 200 "" (bytes.cat3 "{\"items\":[" (text.join items ",") "]}"))))
 
 ; Tests call handle on literal requests against a literal database: no server, no disk.
 (def cfg0 () cfg (new cfg "s3cret"))
