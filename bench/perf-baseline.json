@@ -71,8 +71,8 @@
     "run.strings": 33000698,
     "size.pure-rt": 3690192,
     "size.pure-rt-lite": 330848,
-    "warm.reuse": 464,
-    "warm.test": 211096363,
+    "warm.reuse": 470,
+    "warm.test": 217675801,
     "warm.verify": 0
   },
   "x86_64 glibc 2.43 gcc 15.2.0": {
