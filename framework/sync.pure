@@ -1,0 +1,33 @@
+; load: lib/bytes.pure lib/json.pure framework/http.pure framework/html.pure framework/ui.pure framework/outbox.pure
+; One codebase on the server and in the browser (docs/frontend-wasm.md, "One codebase").  A page's island holds a
+; slice of the database (a db: lib/wdb.pure in Wasm) and renders it with the app's own read functions, the same ones
+; the server renders with.  A write is a call of one of the app's own write functions, encoded as bytes: the island
+; runs it at once on its slice (optimistic), queues it in the outbox (framework/outbox.pure: kept offline, sent in
+; order, resent safely), and the server runs the same function on the real database as the signed-in user, then
+; answers with the viewer's fresh slice.  The island shows (its slice from the last answer) with the calls still
+; queued replayed over it, so a refusal or another user's write is corrected by the next answer, never by app code.
+; The server trusts no result from the browser: only the call's arguments cross, and the viewer is the session's.
+;
+;   (sync.copy-key from to k)       a slice builder's step: k's value from the real db into the slice, if present
+;   (sync.pack d) (sync.unpack s)   a slice as text for flags and bodies: every key and value "N:"-prefixed, in hex
+;   (sync.send st call)             queue a call (the app's encoding) in the outbox, as a POST of {"key","call"} to /sync
+;   (sync.calls st)                 the calls still queued, in order: the island replays them over its slice
+;   (sync.call body) (sync.key body)   the server's side of a POST: the call's bytes and the outbox key (outbox.seen)
+(def sync.copy-key ((from db) (to db) (k bytes)) db (if (db-has from k) (db-put to k (db-get from k "")) to))
+(def sync.pack ((d db)) bytes
+  (bytes.hex (flat (min (db-count d) 2000) i (let k (db-nth d i "") (bytes.concat (outbox.lp k) (outbox.lp (db-get d k "")))))))
+(def sync.unpack ((s bytes)) db ; a damaged or empty text gives the rows before the damage
+  (let ss (outbox.strings (bytes.unhex s)) (for i 0 (/ (len ss) 2) d (db-empty) (db-put d (get ss (* 2 i) "") (get ss (+ (* 2 i) 1) "")))))
+(def sync.send ((st outbox.state) (call bytes)) outbox.state (outbox.add st "/sync" call (json.f "call" (json.str (bytes.hex call)))))
+(def sync.calls ((st outbox.state)) (arr bytes) (let xs (. outbox.state items st) (arr (len xs) i (. outbox.item note (get xs i (zero outbox.item))))))
+(def sync.call ((body bytes)) bytes (bytes.unhex (json.get-str body "call")))
+(def sync.key ((body bytes)) bytes (json.get-str body "key"))
+
+(def sync.t-db () db (db-put (db-put (db-put (db-empty) "a" "1") "b\x00\xff" "") "" "\n2:x"))
+(test sync-pack-roundtrip (let d (sync.unpack (sync.pack (sync.t-db)))
+  (and (== (db-count d) 3) (and (bytes.eq (db-get d "" "?") "\n2:x") (and (bytes.eq (db-get d "b\x00\xff" "?") "") (bytes.eq (db-get d "a" "") "1"))))))
+(test sync-damaged-is-partial (== (db-count (sync.unpack (bytes.slice (sync.pack (sync.t-db)) 0 9))) 0))
+(test sync-copy-key (let d (sync.copy-key (sync.t-db) (sync.copy-key (sync.t-db) (db-empty) "a") "zz") (and (== (db-count d) 1) (bytes.eq (db-get d "a" "") "1"))))
+(test sync-send-queues-the-call (let st (sync.send (outbox.new "dev") "p\x00hi")
+  (and (bytes.eq (get (sync.calls st) 0 "") "p\x00hi")
+    (and (bytes.eq (sync.call (. outbox.item body (outbox.head st))) "p\x00hi") (bytes.eq (sync.key (. outbox.item body (outbox.head st))) "dev:1")))))
