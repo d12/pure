@@ -64,6 +64,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_assignment_id", "team_resource_id", "created_at", "updated_at" FROM "team_assignment_resources" ORDER BY "id") TO 'team_assignment_resources.copy'
 \copy (SELECT "id", "team_assignment_id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_assignment_targets" ORDER BY "id") TO 'team_assignment_targets.copy'
 \copy (SELECT "id", "team_id", "title", "description", "due_on", "published_at", "archived_at", "created_by_id", "created_at", "updated_at", "archived_reason", "reminded_at", "series_id", "starts_on", "skipped_at", "series_schedule" FROM "team_assignments" ORDER BY "id") TO 'team_assignments.copy'
+\copy (SELECT "id", "user_id", "token_version", "last_fetched_at", "created_at", "updated_at" FROM "team_calendar_feeds" ORDER BY "id") TO 'team_calendar_feeds.copy'
 \copy (SELECT "id", "team_id", "team_charge_id", "reference", "amount_cents", "currency", "payment_method", "paid_at", "recorded_by_id", "note", "receipt_sent_at", "created_at", "updated_at", "charge_amount_cents", "owed_after_cents", "receipt_sent_to" FROM "team_charge_payments" ORDER BY "id") TO 'team_charge_payments.copy'
 \copy (SELECT "id", "team_id", "team_fee_id", "athlete_membership_id", "description", "amount_cents", "currency", "due_on", "status", "paid_at", "payment_method", "recorded_by_id", "note", "gateway_reference", "created_at", "updated_at", "base_amount_cents", "adjustment_kind", "adjustment_note", "installment_number", "not_needed", "discount_cents", "price_change_id", "discount_percent", "receipt_sent_at", "paid_cents", "receipt_sent_to" FROM "team_charges" ORDER BY "id") TO 'team_charges.copy'
 \copy (SELECT "id", "team_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "posting_muted_at", "posting_muted_until", "posting_muted_by_id", "created_at", "updated_at", "emailed_at" FROM "team_chat_members" ORDER BY "id") TO 'team_chat_members.copy'
@@ -75,6 +76,10 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_id", "coach_membership_id", "guardian_membership_id", "last_message_at", "coach_last_read_at", "guardian_last_read_at", "created_at", "updated_at", "kind", "athlete_membership_id" FROM "team_conversations" ORDER BY "id") TO 'team_conversations.copy'
 \copy (SELECT "id", "team_id", "team_fee_id", "amount_cents", "from_on", "message", "created_by_id", "created_at", "updated_at" FROM "team_dues_price_changes" ORDER BY "id") TO 'team_dues_price_changes.copy'
 \copy (SELECT "id", "team_id", "reference", "charges", "total_cents", "currency", "paid_at", "payment_method", "recorded_by_id", "undone_by_id", "undone_at", "created_at", "updated_at" FROM "team_dues_undos" ORDER BY "id") TO 'team_dues_undos.copy'
+\copy (SELECT "id", "team_event_id", "athlete_membership_id", "status", "note", "recorded_by_id", "created_at", "updated_at" FROM "team_event_attendances" ORDER BY "id") TO 'team_event_attendances.copy'
+\copy (SELECT "id", "team_event_id", "athlete_membership_id", "status", "note", "responded_by_id", "created_at", "updated_at" FROM "team_event_rsvps" ORDER BY "id") TO 'team_event_rsvps.copy'
+\copy (SELECT "id", "team_event_slot_id", "team_membership_id", "comment", "added_by_id", "created_at", "updated_at" FROM "team_event_slot_signups" ORDER BY "id") TO 'team_event_slot_signups.copy'
+\copy (SELECT "id", "team_event_id", "title", "note", "needed", "position", "series_key", "created_by_id", "created_at", "updated_at" FROM "team_event_slots" ORDER BY "id") TO 'team_event_slots.copy'
 \copy (SELECT "id", "team_id", "kind", "title", "description", "location", "starts_at", "ends_at", "all_day", "series_id", "competition_id", "team_group_id", "rsvp_enabled", "cancelled_at", "created_by_id", "created_at", "updated_at", "former_group_name", "cancel_reason", "rsvp_from", "ask_everyone", "rescheduled_at" FROM "team_events" ORDER BY "id") TO 'team_events.copy'
 \copy (SELECT "id", "team_id", "name", "measure", "load", "hangboard", "default_key", "archived_at", "created_at", "updated_at" FROM "team_exercises" ORDER BY "id") TO 'team_exercises.copy'
 \copy (SELECT "id", "team_id", "name", "description", "amount_cents", "currency", "schedule", "installments_count", "first_due_on", "team_group_id", "archived_at", "created_by_id", "created_at", "updated_at", "excluded_membership_ids", "schedule_locked_at", "deleted_group_name" FROM "team_fees" ORDER BY "id") TO 'team_fees.copy'
@@ -167,6 +172,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_assignment_resources=team_assignment_resources.copy \
   --rows load.team_assignment_targets=team_assignment_targets.copy \
   --rows load.team_assignments=team_assignments.copy \
+  --rows load.team_calendar_feeds=team_calendar_feeds.copy \
   --rows load.team_charge_payments=team_charge_payments.copy \
   --rows load.team_charges=team_charges.copy \
   --rows load.team_chat_members=team_chat_members.copy \
@@ -178,6 +184,10 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_conversations=team_conversations.copy \
   --rows load.team_dues_price_changes=team_dues_price_changes.copy \
   --rows load.team_dues_undos=team_dues_undos.copy \
+  --rows load.team_event_attendances=team_event_attendances.copy \
+  --rows load.team_event_rsvps=team_event_rsvps.copy \
+  --rows load.team_event_slot_signups=team_event_slot_signups.copy \
+  --rows load.team_event_slots=team_event_slots.copy \
   --rows load.team_events=team_events.copy \
   --rows load.team_exercises=team_exercises.copy \
   --rows load.team_fees=team_fees.copy \
