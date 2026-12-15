@@ -23,6 +23,10 @@
 (def pg.int ((l bytes) i) (let s (pg.raw l i) (if (bytes.is-int s) (bytes.parse-int s) (pg.none))))
 (def pg.id ((l bytes) i) (let s (pg.raw l i) (if (bytes.is-int s) (bytes.parse-int s) 0)))
 (def pg.bool ((l bytes) i) (bytes.eq (pg.raw l i) "t"))
+; a nullable boolean with no default: NULL is a third state (Rails answers it as null), so it reads as pg.none, and
+; only pg.yes is true (pg.none is a nonzero int)
+(def pg.nbool ((l bytes) i) (if (pg.null l i) (pg.none) (pg.bool l i)))
+(def pg.yes (n) (== n 1))
 ; timestamp (Rails' datetime, stored as UTC) or timestamptz: milliseconds since the epoch, as lib/time.pure's instants
 (def pg.time ((l bytes) i) (if (pg.null l i) (pg.none) (time.parse-utc (pg.raw l i) (pg.none))))
 ; date: a day number (days since 1970-01-01), as lib/time.pure's dates
@@ -63,6 +67,7 @@
 (def pg.w-int (n) bytes (if (== n (pg.none)) (pg.nul) (bytes.format-int n)))
 (def pg.w-id (n) bytes (if (== n 0) (pg.nul) (bytes.format-int n)))
 (def pg.w-bool (n) bytes (if (== n 0) "f" "t"))
+(def pg.w-nbool (n) bytes (if (== n (pg.none)) (pg.nul) (pg.w-bool n)))
 (def pg.w-date (n) bytes (if (== n (pg.none)) (pg.nul) (time.iso-date n)))
 (def pg.w-frac (ms) bytes (if (== ms 0) "" (if (== (% ms 100) 0) (bytes.concat "." (bytes.format-int (/ ms 100)))
   (if (== (% ms 10) 0) (bytes.concat "." (time.pad (/ ms 10) 2)) (bytes.concat "." (time.pad ms 3))))))
