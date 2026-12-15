@@ -536,7 +536,7 @@
     (created_at (iso (. climbs created_at c))) (description (. climbs description c)) (draft (. climbs draft c)) (foot_rules (. climbs foot_rules c))
     (full_image_url (let shown (if (== (len img) 0) photo img) (if (bytes.contains shown "imagedelivery") shown (image-url g shown im)))) ; drawn climbs (no image): the photo, the renderer is not ported
     (grade (. climbs grade c)) (grade_index (grade-index d (. gyms id g) (. climbs grade c))) (gym_name (. gyms name g)) (gym_slug (. gyms url_slug g))
-    (has_beta_videos (let cid (. climbs id c) (for i 0 (min (climb_comments.by-climb_id.count d cid) 2000) h 0 (or h (bytes.eq (. climb_comments cloudflare_attachment_type (climb_comments.by-climb_id.nth d cid i)) "stream"))))) (has_circuit (. climbs has_circuit c)) (image_focus_point_x (. climbs image_focus_point_x c)) (rating (if (bytes.eq (. climbs climb_type c) "custom") (or-default (. climbs aggregate_rating c) "null") ""))
+    (has_beta_videos (let cid (. climbs id c) (for i 0 (min (climb_comments.by-climb_id.count d cid) 2000) h 0 (or h (bytes.eq (. climb_comments cloudflare_attachment_type (climb_comments.by-climb_id.nth d cid i)) "stream"))))) (has_circuit (. climbs has_circuit c)) (image_focus_point_x (. climbs image_focus_point_x c)) (rating (if (bytes.eq (. climbs climb_type c) "custom") (rj-float (. climbs aggregate_rating c)) ""))
     (image_focus_point_y (. climbs image_focus_point_y c))
     (image_height (crop (. climbs original_image_crop_y1 c) (. climbs original_image_crop_y2 c) (. climbs original_image_height c)))
     (image_width (crop (. climbs original_image_crop_x1 c) (. climbs original_image_crop_x2 c) (. climbs original_image_width c)))
@@ -850,13 +850,11 @@
 (def body-int ((q http.request) (name bytes)) (params.int q name 0)) ; params as Rails reads them: JSON, form or query (framework/params.pure)
 (def body-str ((q http.request) (name bytes)) bytes (params.str q name))
 (def ratings-ok ((s climb_ratings.saved) (d db)) db (case climb_ratings.saved s (ok (d2) d2) (taken (i) d)))
-(def avg-text (sum n) bytes ; sum/n as Ruby prints a Float: up to 15 decimals, trailing zeros dropped, at least one
-  (if (== n 0) "" (let w (/ sum n) (let r (- sum (* w n))
-    (let digs (bytes.concat "" (flat 15 k (let v (/ (* (% (for j 0 k a r (% (* a 10) n)) n) 10) n) (bytes.format-int v))))
-      (let t (for k 0 15 e 1 (if (!= (bget digs k 48) 48) (+ k 1) e)) (bytes.cat3 (bytes.format-int w) "." (bytes.slice digs 0 t))))))))
-(def rerate ((d db) cid) db ; the climb's aggregate_rating and climb_ratings_count after a change
+(def pg-float ((v float)) bytes (let t (f->bytes v) (if (bytes.ends-with t ".0") (bytes.slice t 0 (- (len t) 2)) t))) ; a float8 as Postgres prints it (no exponent: ratings)
+(def rerate ((d db) cid now) db ; the climb's aggregate_rating (climb.update: updated_at when it changed) and climb_ratings_count after a change
   (let n (climb_ratings.by-climb_id.count d cid) (let sum (for i 0 n a 0 (+ a (. climb_ratings rating (climb_ratings.by-climb_id.nth d cid i))))
-    (case climbs.saved (climbs.save d (with climbs (climbs.get d cid) (aggregate_rating (avg-text sum n)) (climb_ratings_count n))) (ok (d2) d2) (taken (i) d)))))
+    (let c (climbs.get d cid) (let ag (if (== n 0) "" (pg-float (f/ (int->f sum) (int->f n))))
+    (case climbs.saved (climbs.save d (with climbs c (aggregate_rating ag) (climb_ratings_count n) (updated_at (if (bytes.eq ag (. climbs aggregate_rating c)) (. climbs updated_at c) now)))) (ok (d2) d2) (taken (i) d)))))))
 (def api-rate ((x cx)) http.tx ; POST /api/climbs/:climb_id/rate {rating}: 0 removes the viewer's rating
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let v (body-int (. cx q x) "rating") (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
@@ -866,7 +864,7 @@
         (let now (. http.request now (. cx q x))
         (let d1 (if (== v 0) (if had (climb_ratings.del d (. climb_ratings id old)) d)
                   (ratings-ok (climb_ratings.save d (if had (with climb_ratings old (rating v) (updated_at now)) (new climb_ratings (climb_ratings.next-id d) v cid uid now now))) d))
-          (ok-json (rerate d1 cid) (json.empty-obj)))))))))))))
+          (ok-json (rerate d1 cid (. http.request now (. cx q x))) (json.empty-obj)))))))))))))
 (def api-get-rating ((x cx)) http.tx ; GET /api/climbs/:climb_id/get_rating
   (let d (. cx db x) (let cid (route.id (. cx q x) 3)
     (ok-json d (json.obj (json.f "rating" (json.int (if (climb_ratings.has-by-climb_id-user_id d cid (. cx uid x)) (. climb_ratings rating (climb_ratings.by-climb_id-user_id d cid (. cx uid x))) 0))))))))
@@ -976,7 +974,7 @@
       (let p (private_comments.get d id) (let d1 (private_comments.del d id)
         (ok-json (if (bytes.eq (. private_comments subject_type p) "Climb") (bump-notes d1 (. private_comments subject_id p)) d1) (json.obj (json.f "message" (json.str "OK"))))))))))
 (def api-viewed ((x cx)) http.tx ; POST /api/climbs/:id/viewed: the climb-viewed webhook is not ported
-  (if (== (. cx uid x) (guest-id)) (tx (. cx db x) (http.json 401 "{}")) (on-climb x (json.empty-obj))))
+  (if (== (. cx uid x) (guest-id)) (tx (. cx db x) (http.text 401 " ")) (on-climb x (json.empty-obj))))
 (def climb-extras ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/climbs/:id/sends") (api-climb-sends x)
@@ -1413,6 +1411,8 @@
 ; ---- routing (config/routes.rb order).  Files first, then sign-in, then pages and the API with the viewer known.
 (def viewer ((q http.request)) ; the signed-in user's id from the session cookie, or the guest
   (case session.found (session.load q (cookie-name)) (none () (guest-id)) (live (s) (let v (session.data s) (if (bytes.is-int v) (bytes.parse-int v) (guest-id))))))
+(def live-viewer ((d db) (q http.request)) ; current_user: a deleted account's or a child profile's session is the guest's
+  (let v (viewer q) (if (and (> v 0) (users.has d v) (let p (. users provider (users.get d v)) (or (bytes.eq p "deleted") (bytes.eq p "child_profile")))) (guest-id) v)))
 (def cross-site ((q http.request) (c config)) ; Api::ApiController#cross_site_request?
   (let o (http.header q "origin") (if (> (len o) 0) (not (bytes.eq o (. config base-url c))) (bytes.eq (http.header q "sec-fetch-site") "cross-site"))))
 (def unsafe ((q http.request)) (not (csrf.safe-method (. http.request method q))))
@@ -1574,7 +1574,7 @@
     (route.get q "/api/gyms/:gym_slug/climb_sync_state") (api-sync-state x)
     (route.get q "/api/climbs/:id") (api-climb x)
     (route.post q "/api/select_gym") (api-select-gym x) ; guests may pick a gym too
-    (and (unsafe q) (== (. cx uid x) (guest-id))) (tx d (http.json 401 "{}")) ; ensure_user_is_authenticated: writes need an account
+    (and (unsafe q) (== (. cx uid x) (guest-id))) (tx d (http.text 401 " ")) ; ensure_user_is_authenticated: writes need an account
     (outbox-write q) (outbox x)
       (api-writes x)))))
 ; ---- writes the app's outbox sends with an Idempotency-Key run once (IdempotentRequests, docs/offline_outbox.md in Crux):
@@ -1656,9 +1656,13 @@
     (route.post q "/api/update_attempts_count") (api-attempts x)
     (route.get q "/api/sends/:id") (api-send-show x)
       (climb-extras x)))))
-(def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
-  (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
-    (abs-url x (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms"))))))))
+(def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to the remembered gym's slug as it is, else their first team's gym (then remembered)
+  (let d (. cx db x) (let uid (. cx uid x) (let ck (cookie.get (. cx q x) (gym-cookie))
+    (let ts (if (or (== uid (guest-id)) (> (len ck) 0)) (arr 0 i 0) (my-gated d uid 0))
+    (let ts1 (if (> (len ts) 0) (. gyms url_slug (gyms.get d (. teams gym_id (teams.get d (get ts 0 0))))) "")
+    (let r (http.with-header (http.respond 302 "") "location"
+             (abs-url x (if (== uid (guest-id)) "/login" (> (len ck) 0) (bytes.concat "/app/gyms/" ck) (> (len ts1) 0) (bytes.concat "/app/gyms/" ts1) "/app/gyms")))
+      (tx d (if (> (len ts1) 0) (cookie.set r (gym-cookie) ts1 630720000) r)))))))))
 (def abs-url ((x cx) (path bytes)) bytes ; redirect_to a path: the full URL on the request's host
   (let q (. cx q x) (let h (http.header q "host") (if (== (len h) 0) path
     (bytes.concat (if (bytes.eq (http.header q "x-forwarded-proto") "https") "https://" "http://") (bytes.concat h path))))))
@@ -1711,7 +1715,7 @@
       (route.post q "/users/auth/google_oauth2/callback") (callback d q (google c))
       (route.post q "/users/auth/apple/callback") (callback d q (apple c))
       (pa-path q) (public-api d q c) ; publicapi.pure: ActionController::API, no session, CSRF or cross-site check
-        (let x (new cx d q (viewer q) c)
+        (let x (new cx d q (live-viewer d q) c)
           (if (and (unsafe q) (cross-site q c)) (fail d 403 "Cross-site request refused")
             (route.get q "/api/*") (api (visit x)) (route.is q "POST" "/api/*") (api (visit x)) (route.is q "DELETE" "/api/*") (api (visit x)) (pages x))))))))
 (def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
