@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$CLAUDE_CODE_REMOTE\" = true ] && [ ! -e \"$CLAUDE_PROJECT_DIR/build/pure\" ] && cd \"$CLAUDE_PROJECT_DIR\" && make warm >&2 || true",
+            "timeout": 240
+          }
+        ]
+      }
+    ]
+  }
+}
