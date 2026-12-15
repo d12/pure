@@ -7,7 +7,7 @@ Read this before writing Pure. It is the working subset of `docs/design.md` (the
 Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls:
 
 1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
-2. **Do not map whole libraries.** For a command-line program the library card in section 7 is the API you need. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
+2. **Do not map whole libraries.** The library cards are the API you need: section 7 for a command-line program, section 7 and 8 for a server. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
 3. **Write the whole program in one write.** Do not grow it piece by piece.
 4. **Check with one script.** Write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
 5. **On a paren error** run `build/pure fmt --fix-parens FILE`; never count parens by hand.
@@ -233,6 +233,46 @@ pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --
 - **Limits.** A request has no step limit on loops; it is bounded by the arena (memory) only. `--max-steps` applies to effect flows.
 - **Trimming.** `bytes.trim` drops ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`; a spec that names a narrower set needs its own trim.
 - **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
+
+The server card: the calls a JSON API needs beyond the section 7 card, with parameters, result and edge cases, so you need not map `framework/http.pure` or `lib/json.pure`. Tables: section 5 (`T.next-id` is 1 + the highest id ever saved, so ids are never reused). The template loads `lib/sys.pure`, `lib/sort.pure`, `lib/text.pure`, `lib/utf8.pure` and `lib/time.pure` too, so every card name works in a copy. For a name not here, `build/pure map FILE NAME`.
+
+```
+; request (framework/http.pure); r = (http.parse x)
+(. http.request method r) path query headers body now   ; path without the query; now = wall-clock ms
+http.header (r "if-match") -> bytes       ; case-insensitive name, value trimmed, "" if absent
+http.query (r "limit") -> bytes           ; first occurrence, %XY and + decoded; "" when absent or empty
+http.query-has (r "limit") -> int         ; present, even with an empty value
+; repeated parameters (tag=a&tag=b): walk (sys.split (. http.request query r) 38), split each at "=", http.pct-decode the value
+http.body-size (r) -> int                 ; declared body length
+; body limits: answer your own limit (413) in the handler on http.body-size, as the template does, never in frame
+;   (closing before the body is read resets the client); a body over 1 MiB is spooled (body "", in blob), over 16 MiB the framer answers 413
+bytes.split-nth (s 47 k) -> bytes         ; path segment k by "/" ("/notes/12": k 1 = "notes", 2 = "12")
+; response
+(new http.response status headers body "")   ; headers: "name: value\r\n" lines, e.g. "etag: \"3\"\r\nlocation: /notes/1\r\n"
+http.json (status body) -> http.response  ; with content-type: application/json
+http.with-header (resp name value) -> http.response   ; an empty value is left out
+http.render (resp 0) -> bytes             ; the wire bytes: put in (new http.dbout d (http.render ...) "")
+; JSON in (lib/json.pure): positions into the body bytes b; the document starts at 0
+json.valid (b) -> int                     ; strict RFC 8259, UTF-8 checked
+json.kind (b at) -> int                   ; 0 nothing, 1 null, 2 bool, 3 number, 4 string, 5 array, 6 object
+json.field (b at "name") -> int           ; position of member name of the object at at, or -1
+json.entries (b at) -> (arr int)          ; [key0 value0 key1 value1 ...] positions; json.str-at a key for its name
+json.elements (b at) -> (arr int)         ; position of each array element; json.length (b at)
+json.str-at (b at) -> bytes               ; decoded string, "" if not a string
+json.int-at (b at dflt) -> int            ; an integer with no fraction/exponent that fits 64 bits, else dflt
+json.bool-at (b at dflt) -> int           ; 1 true, 0 false, else dflt
+json.num-at (b at) -> bytes               ; a number as written ("12.50"), "" if none
+json.get-str (b "name") json.get-int (b "name" dflt)   ; members of the top-level object
+json.canonical (b) -> bytes               ; one byte form per value (compare two bodies for equality)
+; JSON out
+json.quote (s) -> bytes                   ; "s" with escapes; build objects with bytes.cat3/join, or:
+json.bytes (json.obj (json.f+ (json.f "id" (json.int 1)) (json.f "tags" (json.strs tags))))
+json.null () json.bool (b) json.int (n) json.str (s) json.strs (arr) json.ints (arr) json.list (arr of json)
+; dates (lib/time.pure); t = ms since the epoch, z = day number
+time.valid-date (y m d) -> int; time.days-from-civil (y m d) -> z; time.civil (z) -> time.date (y m d); time.weekday (z): 0 = Sunday
+time.at (y mo d h mi s) -> t; time.parts-of (t) -> time.parts; time.iso (t) -> "YYYY-MM-DDTHH:MM:SS.mmmZ"; time.iso-date (z) -> "YYYY-MM-DD"
+time.day () = 86400000 (ms); time.pad (n w) -> zero-padded digits
+```
 
 ## 9. Commands (from the repository root; `make` builds `build/pure`)
 

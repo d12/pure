@@ -4,6 +4,11 @@ One row per app and language per run, newest run first. Written by the pure-eval
 
 | Run | Commit | App | Language | Tests | Requirements | Time | Tokens | Tool calls | Lines |
 |---|---|---|---|---|---|---|---|---|---|
+| srv-s1c | server card | tasks-api | pure | 21/21 | 15/15 | 7.6 min | 111k | 24 | |
+| srv-s1b | server card | tasks-api | pure | 21/21 | 15/15 | 6.8 min | 112k | 18 | |
+| srv-s1a | server card | tasks-api | pure | 21/21 | 15/15 | 4.3 min | 110k | 18 | |
+| srv-b0b | `8675b02` | tasks-api | pure | 21/21 | 15/15 | 6.4 min | 120k | 14 | |
+| srv-b0a | `8675b02` | tasks-api | pure | 21/21 | 15/15 | 4.4 min | 107k | 20 | |
 | change3b | `8675b02c8` | bookings-changes | pure | 37/37 | 26/26 | 3.9 min | 119k | 29 | 722 |
 | change3a | `8675b02c8` | bookings-changes | pure | 37/37 | 26/26 | 3.8 min | 119k | 31 | 720 |
 | read-r1c | library card | ledger | pure | 37/37 | 17/17 | 4.9 min | 100k | 11 | |
@@ -49,3 +54,5 @@ Process guidance (2026-12-15; Nat: tune how agents work, not only what they read
 Reading less (2026-12-15; three builders at once): main at `fbab5cc` plus a 3 KB library card in docs/language.md section 7 (every call a text program needs, with parameters, result and edge cases) in place of the library table, and section 0 telling builders not to map whole libraries (`pure map` of the five libraries a CLI needs is 21 KB). All 37/37. Calls by kind (LEARN/WRITE/BUILD-ERR/RUN-BUG/TEST/OTHER): 4/1/0/0/4/4, 3/1/1/1/3/3, 4/1/0/0/4/2. Tokens 96-104k (mean 100k) vs 109-114k (mean 112k) for the four process runs before it and 104-115k over the six tuning runs: the first change that moved tokens below the band, about 10%. Calls 11-13. Builders read language.md, the template and at most one targeted lookup; the one run-time bug was `bytes.nth-byte-pos` with k = 0 (now on the card).
 
 change3a/b (2026-12-15): Pure only, two at once, after PR 344 (the paren hint names the slipped line inside a form) and PR 342 (language.md section 0). Calls 38 -> 31 and 29; BUILD-ERR calls 9 -> 3 and 0; tokens unchanged at 119k. Both still spend 4-6 calls learning migrations for CHG-5 (`pure serve` refuses a changed layout; old layouts declared as `-v1` tables, `pure migrate` in `run`), which Rust and Python do not need. One builder's own harness hid the load error behind "connection refused" and it ran the server by hand to read it.
+
+Server card (2026-12-15; five tasks-api builders at once, the first Pure tasks-api builds): b0 = main with the library card from PR 345; s1 = plus a 3 KB server card in docs/language.md section 8 (request, response, JSON in/out, dates). All 21/21. Calls by kind (LEARN/WRITE/BUILD-ERR/RUN-BUG/TEST/OTHER): b0 6/3/2/0/7/2 and 7/1/0/0/4/2; s1 6/1/4/1/4/2, 6/2/2/0/6/2, 6/3/2/0/10/3. Tokens 107-120k (mean 113k) vs 110-112k (mean 111k): no change. Unlike ledger, server builders still looked things up with the card: body limits and spooling (413), `T.next-id`, which file a prefix lives in (the template did not load `lib/sys.pure`), serve flags; those are now on the card and the template loads every library the cards name. The calls that grew were TEST: each builder wrote its own HTTP check script, and with five servers on one machine fixed ports collided (one builder's `pkill -f` stopped two other runs' servers), so the TEST counts here are inflated. Run server builds one at a time; a check-script template (free port, kill by pid) is the next candidate.
