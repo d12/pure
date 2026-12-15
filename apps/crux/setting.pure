@@ -45,12 +45,13 @@
 (def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan bytes) (ag agp) rg) http.tx ; rg: recalculate the grade after
   (let errs (climb-errors d c0)
     (if (> (len errs) 0) (climb-invalid d errs)
-      (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0) (let cid (. climbs id c)
-      (let d1 (climbs-ok (climbs.save dp (with climbs c (updated_at now))) dp)
-        (let d2 (if settags (set-tags d1 cid tags) d1)
-          (let d3 (sync-angle (published d2 before c now) before cid now)
-          (let d4 (put-angle-grades (if rg (regrade d3 cid now) d3) before cid ag now)
-            (ok-json d4 (climb-json d4 (climbs.get d4 cid) uid im))))))))))))
+      (let d4 (save-climb-db d before c0 tags settags now scan ag rg) (ok-json d4 (climb-json d4 (climbs.get d4 (. climbs id c0)) uid im))))))
+(def save-climb-db ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags now (scan bytes) (ag agp) rg) db ; a valid climb (climb-errors empty) saved with its callbacks
+  (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0) (let cid (. climbs id c)
+    (let d1 (climbs-ok (climbs.save dp (with climbs c (updated_at now))) dp)
+      (let d2 (if settags (set-tags d1 cid tags) d1)
+        (let d3 (sync-angle (published d2 before c now) before cid now)
+          (put-angle-grades (if rg (regrade d3 cid now) d3) before cid ag now))))))))
 ; the poster's grades at an adjustable wall's other angles (angle_grades_param), checked before anything is saved
 (rec agp (err bytes) (angles (arr int)) (grades (arr bytes)))
 (def no-agp () agp (new agp "" (arr 0 i 0) (arr 0 i "")))
@@ -97,7 +98,12 @@
 (def crop-changed ((b climbs) (c climbs))
   (or (!= (. climbs original_image_crop_x1 c) (was b (. climbs original_image_crop_x1 b))) (!= (. climbs original_image_crop_x2 c) (was b (. climbs original_image_crop_x2 b)))
       (!= (. climbs original_image_crop_y1 c) (was b (. climbs original_image_crop_y1 b))) (!= (. climbs original_image_crop_y2 c) (was b (. climbs original_image_crop_y2 b)))))
-(def climb-derived ((d db) (b climbs) (c climbs)) climbs
+(def circuit-markers ((s bytes)) ; Climb.circuit_markers?: a holds_highlight with a non-empty circuitMarkers array
+  (and (json.valid s) (== (json.kind s 0) 5)
+    (for i 0 (min (json.length s 0) 5000) f 0 (or f (let h (json.at s 0 i) (let m (json.field s h "circuitMarkers")
+      (and (== (json.kind s h) 6) (bytes.eq (json.str-at s (json.field s h "type")) "holds_highlight") (>= m 0) (== (json.kind s m) 5) (> (json.length s m) 0))))))))
+(def climb-derived ((d db) (b climbs) (c0 climbs)) climbs ; before_save: has_circuit, assign_wall_photo, update_image_focus_point, refresh_render_spec
+  (let c (with climbs c0 (has_circuit (circuit-markers (. climbs modifications_json c0))))
   (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c)
   (let c1 (if (not (photo-inputs-changed b c)) c
             (with climbs c (wall_photo_id (if (and (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d gid img)) (. wall_photos id (wall_photos.by-gym_id-cloudflare_image_id d gid img)) 0))))
@@ -106,7 +112,7 @@
     (if (or (== (. climbs id b) 0) (crop-changed b c) (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b)))
             (not (bytes.eq (cf-img c) (cf-img b))) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
             (!= (. climbs original_image_width c) (. climbs original_image_width b)) (!= (. climbs original_image_height c) (. climbs original_image_height b)))
-      (with climbs c2 (render_spec (render-spec c2 (. climbs updated_at c)))) c2))))))
+      (with climbs c2 (render_spec (render-spec c2 (. climbs updated_at c)))) c2)))))))
 (def mark-coords ((s bytes) axis) (arr bytes) ; every draw point's and hold highlight's mask point's coordinate on axis, as written
   (let at (json.skip-ws s 0) (if (!= (json.kind s at) 5) (arr 0 i "")
     (let es (json.elements s at) (list.flatten<bytes> (arr (len es) k (let e (get es k 0) (let ty (json.str-at s (json.field s e "type"))
