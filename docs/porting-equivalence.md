@@ -31,13 +31,15 @@ each of those definitions are unchanged: the rule `pure test` selects by. An edi
 traces that entered it (on four synthetic traces, changing `api-climb`'s 404 replayed 1 and reused 3; a comment edit
 replayed none). `--all` replays everything.
 
-**One process (`--one-process`).** Each trace used to start four processes (two `pure load`, two `pure query`), and a
+**One process (the default; `--per-trace` is the old way).** Each trace used to start four processes (two `pure load`, two `pure query`), and a
 start, which loads and compiles the port, is about 90 ms of the ~0.1 s each takes. With `--one-process` every job keeps
 one `pure query` console open; per trace it sends one form that loads the rows into a database value (`db-empty` and
 the port's `load.T` functions, through loaders tools/replay.py generates per table), runs the request and dumps both
 sides. Traced code is compiled once per console, before the forms fork. 400 synthetic Crux traces (rows in `gyms`, four
 routes) take 1.7 s instead of 42 s (sandbox Xeon, -j 4), with identical results; an edit to one handler then replays
-only its traces. It skips one thing `pure load` does: the whole-table validation pass after loading.
+only its traces. It skips one thing `pure load` does: the whole-table validation pass after loading. On the 1,492 real
+Crux traces (with `--alias` and `--lockbox`, -j 4) both modes gave identical results, 3 min 0.7 s against 8.3 s, so it is the
+default; `--per-trace` runs the old way.
 
 **Replay.** 299 traces take 51 s, 0.17 s each. Each trace costs two `pure load` runs and two `pure query` runs, every one of them loading the port from scratch. Result:
 
