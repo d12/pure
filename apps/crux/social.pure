@@ -27,11 +27,41 @@
       (gym_slug (. gyms url_slug (gyms.get d (. climbs gym_id (climbs.get d (. climb_comments climb_id c))))))
       (number_of_fistbumps (bumps d "ClimbComment" id)) (pinned_at (iso (. climb_comments pinned_at c))) (type "PublicClimbComment")
       (user_has_fistbumped (bumped d "ClimbComment" id uid)) (user_in_attachment (nid (. climb_comments user_in_attachment_id c))))))))
+(def comment-shown ((d db) (c climb_comments) uid (im bytes) now (lg bytes)) S.SerializedClimbComment ; a team minor hidden from the viewer is not named (CommentBlueprint)
+  (with S.SerializedClimbComment (comment-shape d c uid im) (body (hide-mentions d (. climb_comments body c) uid now lg))
+    (user_in_attachment (let t (. climb_comments user_in_attachment_id c) (if (hidden-from d t uid now) (json.none) (nid t))))))
+(def reply-shown ((d db) (r comment_replies) uid (im bytes) now (lg bytes)) S.SerializedCommentReply
+  (with S.SerializedCommentReply (reply-shape d r uid im) (body (hide-mentions d (. comment_replies body r) uid now lg))
+    (user_in_attachment (let t (. comment_replies user_in_attachment_id r) (if (hidden-from d t uid now) (json.none) (nid t))))))
+(def post-gone ((d db) (ty bytes) id viewer now) ; ensure_post_visible_to_team_viewer! for a comment or reply: missing, about a team climb the viewer
+  ; doesn't see, or by a team minor hidden from them (all 404)
+  (if (bytes.eq ty "ClimbComment") (or (not (climb_comments.has d id)) (let cm (climb_comments.get d id)
+      (or (hidden-from d (. climb_comments user_id cm) viewer now) (not (sees-team-climb d (climbs.get d (. climb_comments climb_id cm)) viewer now)))))
+    (or (not (comment_replies.has d id)) (hidden-from d (. comment_replies user_id (comment_replies.get d id)) viewer now))))
+(def sees-team-climb ((d db) (c climbs) viewer now) (or (<= (. climbs team_id c) 0) (sees-team d viewer (. climbs team_id c) now))) ; Teams::Access.can_see_climb?
+(def unseen ((d db) viewer author now) (or (blocks d viewer author) (hidden-from d author viewer now))) ; not_blocked_by leaves it out
+; @[name:ID] mentions (Teams::MinorPrivacy::MENTION, /@\[([^\]]+)\]/): one naming a team minor hidden from the viewer reads "@Hidden climber"
+(rec hm (out bytes) (from int) (past int))
+(def mention-end ((b bytes) i) ; the index of the "]" closing a mention that starts at i, or -1
+  (if (not (bytes.match-at b "@[" i)) -1 (let e (bytes.index-of-byte (bytes.slice b (+ i 2) (len b)) 93) (if (<= e 0) -1 (+ (+ i 2) e)))))
+(def lead-int ((s bytes)) ; the number its leading digits spell, -1 when it has none
+  (let k (while j 0 (len s) e 0 (and (< e (len s)) (rx.digit (bget s e 0))) (+ e 1)) (if (== k 0) -1 (bytes.parse-int (bytes.slice s 0 k)))))
+(def mention-hidden ((d db) (inner bytes) viewer now) ; does a number after its name name a hidden team minor?
+  (let n (for i 0 (len inner) k 0 (if (== (bget inner i 0) 58) (+ k 1) k))
+    (for j 1 (+ n 1) h 0 (or h (let u (lead-int (bytes.split-nth inner 58 j)) (and (> u 0) (hidden-from d u viewer now)))))))
+(def hide-mentions ((d db) (b bytes) viewer now (lg bytes)) bytes ; Teams::MinorPrivacy.without_hidden_mentions
+  (if (not (bytes.contains b "@[")) b
+    (let r (for i 0 (len b) h (new hm "" 0 0)
+             (if (< i (. hm past h)) h (let e (mention-end b i) (if (< e 0) h
+               (mention-hidden d (bytes.slice b (+ i 2) e) viewer now)
+                 (new hm (bytes.cat3 (. hm out h) (bytes.slice b (. hm from h) i) (bytes.concat "@" (ae.text lg "frontend.app.competitions.leaderboard.hidden_climber"))) (+ e 1) (+ e 1))
+               (new hm (. hm out h) (. hm from h) (+ e 1))))))
+      (bytes.concat (. hm out r) (bytes.slice b (. hm from r) (len b))))))
 (def nid (id) (if (> id 0) id (json.none))) ; a nullable id: 0 is NULL
-(def comment-json ((d db) (c climb_comments) uid (im bytes) now) json ; with the writer, as the controllers add it
-  (json.obj (json.f+ (S.SerializedClimbComment.fields (comment-shape d c uid im)) (json.f "user" (user-json d (. climb_comments user_id c) im uid now)))))
-(def comment-json-listed ((d db) (c climb_comments) uid (im bytes) now) json ; as the comments list has it: the writer, without user_id
-  (json.obj (json.f+ (S.SerializedClimbComment.fields (with S.SerializedClimbComment (comment-shape d c uid im) (user_id (json.none)))) (json.f "user" (user-json d (. climb_comments user_id c) im uid now)))))
+(def comment-json ((d db) (c climb_comments) uid (im bytes) now (lg bytes)) json ; with the writer, as the controllers add it
+  (json.obj (json.f+ (S.SerializedClimbComment.fields (comment-shown d c uid im now lg)) (json.f "user" (user-json d (. climb_comments user_id c) im uid now)))))
+(def comment-json-listed ((d db) (c climb_comments) uid (im bytes) now (lg bytes)) json ; as the comments list has it: the writer, without user_id
+  (json.obj (json.f+ (S.SerializedClimbComment.fields (with S.SerializedClimbComment (comment-shown d c uid im now lg) (user_id (json.none)))) (json.f "user" (user-json d (. climb_comments user_id c) im uid now)))))
 (def reply-shape ((d db) (r comment_replies) uid (im bytes)) S.SerializedCommentReply
   (let att (. comment_replies cloudflare_attachment_id r) (let ty (. comment_replies cloudflare_attachment_type r) (let id (. comment_replies id r)
     (with S.SerializedCommentReply (S.SerializedCommentReply.default) (id id) (body (. comment_replies body r)) (cloudflare_attachment_id att)
@@ -40,10 +70,10 @@
       (gym_slug (if (gyms.has d (. comment_replies gym_id r)) (. gyms url_slug (gyms.get d (. comment_replies gym_id r))) ""))
       (number_of_fistbumps (bumps d "CommentReply" id)) (type "CommentReply") (user_has_fistbumped (bumped d "CommentReply" id uid))
       (user_in_attachment (nid (. comment_replies user_in_attachment_id r))))))))
-(def reply-json ((d db) (r comment_replies) uid (im bytes) now) json
-  (json.obj (json.f+ (S.SerializedCommentReply.fields (reply-shape d r uid im)) (json.f "user" (user-json d (. comment_replies user_id r) im uid now)))))
-(def reply-json-listed ((d db) (r comment_replies) uid (im bytes) now) json
-  (json.obj (json.f+ (S.SerializedCommentReply.fields (with S.SerializedCommentReply (reply-shape d r uid im) (user_id (json.none)))) (json.f "user" (user-json d (. comment_replies user_id r) im uid now)))))
+(def reply-json ((d db) (r comment_replies) uid (im bytes) now (lg bytes)) json
+  (json.obj (json.f+ (S.SerializedCommentReply.fields (reply-shown d r uid im now lg)) (json.f "user" (user-json d (. comment_replies user_id r) im uid now)))))
+(def reply-json-listed ((d db) (r comment_replies) uid (im bytes) now (lg bytes)) json
+  (json.obj (json.f+ (S.SerializedCommentReply.fields (with S.SerializedCommentReply (reply-shown d r uid im now lg) (user_id (json.none)))) (json.f "user" (user-json d (. comment_replies user_id r) im uid now)))))
 (def bump-target ((d db) (a activity_feed_items)) bytes ; whose fist bumps an item shows: its comment's, its send's, or its own
   (if (climb_comments.has d (. activity_feed_items climb_comment_id a)) "ClimbComment" (sends.has d (. activity_feed_items a_send_id a)) "Send" "ActivityFeedItem"))
 (def bump-id ((d db) (a activity_feed_items))
@@ -52,17 +82,17 @@
   (let t (bump-target d a) (if (bytes.eq t "ClimbComment") (. climb_comments comment_replies_count (climb_comments.get d (. activity_feed_items climb_comment_id a)))
     (bytes.eq (. activity_feed_items activity_type a) "new_climb_posted") (nz (. climbs climb_comments_count (climbs.get d (. activity_feed_items climb_id a))))
       (bytes.eq t "Send") (nz (. sends comment_replies_count (sends.get d (. activity_feed_items a_send_id a)))) (. activity_feed_items comment_replies_count a))))
-(def item-shape ((d db) (a activity_feed_items) uid (im bytes) now) S.SerializedActivityFeedItem
+(def item-shape ((d db) (a activity_feed_items) uid (im bytes) now (lg bytes)) S.SerializedActivityFeedItem
   (let att (. activity_feed_items cloudflare_attachment_id a) (let ty (. activity_feed_items cloudflare_attachment_type a)
   (let poster (if (> (. activity_feed_items user_id a) 0) (. activity_feed_items user_id a) (. climb_comments user_id (climb_comments.get d (. activity_feed_items climb_comment_id a))))
   (let cid (. activity_feed_items climb_id a) (let bt (bump-target d a) (let bi (bump-id d a)
-    (with S.SerializedActivityFeedItem (S.SerializedActivityFeedItem.default) (id (. activity_feed_items id a)) (body (. activity_feed_items body a))
+    (with S.SerializedActivityFeedItem (S.SerializedActivityFeedItem.default) (id (. activity_feed_items id a)) (body (hide-mentions d (. activity_feed_items body a) uid now lg))
       (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (created_at (iso (. activity_feed_items created_at a)))
       (full_image_url (att-full ty att im (pg.yes (. activity_feed_items processed a)))) (preview_image_url (att-preview ty att im)) (processed (. activity_feed_items processed a)) (user_id (. activity_feed_items user_id a))
       (activity_feed_item_type (. activity_feed_items activity_type a)) (angle (. activity_feed_items angle a))
       (climb (if (climbs.has d cid) (climb-json d (climbs.get d cid) uid im) (json.null)))
       (climb_comment (if (climb_comments.has d (. activity_feed_items climb_comment_id a))
-        (comment-json d (climb_comments.get d (. activity_feed_items climb_comment_id a)) uid im now) (json.null)))
+        (comment-json d (climb_comments.get d (. activity_feed_items climb_comment_id a)) uid im now lg) (json.null)))
       (send (if (sends.has d (. activity_feed_items a_send_id a)) (S.SerializedSend.json (send-shape d (sends.get d (. activity_feed_items a_send_id a)) im uid 0 now)) (json.null)))
       (comment_replies_count (item-replies d a)) (comments_enabled (. activity_feed_items comments_enabled a)) (cta_text (. activity_feed_items cta_text a))
       (cta_url (. activity_feed_items cta_url a)) (gym_slug (if (gyms.has d (. activity_feed_items gym_id a)) (. gyms url_slug (gyms.get d (. activity_feed_items gym_id a))) ""))
@@ -95,12 +125,13 @@
 (def api-comments ((x cx)) http.tx ; GET /api/climb_comments/:id: the climb's comments, oldest first
   (let d (. cx db x) (let c (seen-climb x) (let cid (. climbs id c) (if (== cid 0) (no-climb x)
     (let m (min (climb_comments.by-climb_id.count d cid) 5000) (let all (arr m i (climb_comments.by-climb_id.nth d cid i))
-      (let cs (let k (search.compact (arr m i i) (arr m i (not (blocks d (. cx uid x) (. climb_comments user_id (get all i (zero climb_comments))))))) (arr (len k) i (get all (get k i 0) (zero climb_comments))))
+      (let cs (let k (search.compact (arr m i i) (arr m i (not (unseen d (. cx uid x) (. climb_comments user_id (get all i (zero climb_comments))) (now-of x))))) (arr (len k) i (get all (get k i 0) (zero climb_comments))))
       (let n (len cs) (let o (sort.order-ints (arr n i (. climb_comments created_at (get cs i (zero climb_comments)))))
-        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json-listed d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x) (now-of x)))))))))))))))))
+        (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json-listed d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x) (now-of x) (lang-of x)))))))))))))))))
 (def api-comment ((x cx)) http.tx ; GET /api/climb_comments/:id/show
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
-    (if (climb_comments.has d id) (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x) (now-of x))) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))))))
+    (if (post-gone d "ClimbComment" id (. cx uid x) (now-of x)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
+      (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x) (now-of x) (lang-of x)))))))
 (def comment-points ((d db) (r climb_comments) (c climbs) now) db ; ClimbComment#create_community_leaderboard_point_event
   (if (not (gym-climb c)) d
     (let who (if (> (. climb_comments user_in_attachment_id r) 0) (. climb_comments user_in_attachment_id r) (. climb_comments user_id r))
@@ -127,7 +158,7 @@
                       (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (user_in_attachment_id (if (> (len ty) 0) (if (> at 0) at uid) 0)) (processed (processed-on-save ty (pg.none))) (angle a))
             (let d1 (comment-points (count-comments (comments-ok (climb_comments.save d row) d) cid) row c now)
               (let d2 (if (gym-climb c) (items-ok (activity_feed_items.save d1 (with activity_feed_items (new-item d1 uid (. climbs gym_id c) cid "climb_comment" now) (climb_comment_id id))) d1) d1)
-                (ok-json (comment-notices d2 row c now) (comment-json d2 row uid (imgs x) now)))))))))))))))))))))
+                (ok-json (comment-notices d2 row c now) (comment-json d2 row uid (imgs x) now (lang-of x))))))))))))))))))))))
 (def api-delete-comment ((x cx)) http.tx ; POST /api/delete_comment/:id: the writer's (or an admin's); its feed item, replies and bumps go with it
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let uid (. cx uid x)
     (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
@@ -173,8 +204,11 @@
                   has (fist_bumps.del d (. fist_bumps id (fist_bumps.by-subject-user.nth d ty id uid 0))) d)
           (ok-json (bump-count d1 ty id) (json.obj (json.f "message" (json.str "OK"))))))))))))))
 (def api-bumpers ((x cx) (ty bytes)) http.tx ; GET /api/bumpers/:climb_comment_id, /api/comment_replies/:id/bumpers
-  (let d (. cx db x) (let id (route.id (. cx q x) 3) (let n (min (bumps d ty id) 5000)
-    (ok-json d (json.list (arr n i (user-json d (. fist_bumps user_id (fist_bumps.by-subject_type-subject_id.nth d ty id i)) (imgs x) (. cx uid x) (now-of x)))))))))
+  (let d (. cx db x) (let id (route.id (. cx q x) 3) (let n (min (bumps d ty id) 5000) (let me (. cx uid x)
+    (if (post-gone d ty id me (now-of x)) (fail d 404 (not-found x (if (bytes.eq ty "ClimbComment") "climb_comment" "comment_reply") (route.seg (. cx q x) 3)))
+      (let all (arr n i (. fist_bumps user_id (fist_bumps.by-subject_type-subject_id.nth d ty id i)))
+      (let k (search.compact (arr n i i) (arr n i (not (hidden-from d (get all i 0) me (now-of x)))))
+        (ok-json d (json.list (arr (len k) i (user-json d (get all (get k i 0) 0) (imgs x) me (now-of x)))))))))))))
 
 ; ---- replies (parent: ClimbComment, ActivityFeedItem, Send; comment_replies_count on the parent)
 (def replies-ok ((s comment_replies.saved) (d db)) db (case comment_replies.saved s (ok (d2) d2) (taken (i) d)))
@@ -191,11 +225,11 @@
   (bytes.eq ty "Send") (if (sends.has d id) (. climbs gym_id (climbs.get d (. sends climb_id (sends.get d id)))) 0) 0))
 (def api-replies ((x cx)) http.tx ; GET /api/climb_comments/:id/replies: oldest first
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let n (min (comment_replies.by-parent_type-parent_id.count d "ClimbComment" id) 5000)
-    (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
+    (if (post-gone d "ClimbComment" id (. cx uid x) (now-of x)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
       (let all (arr n i (comment_replies.by-parent_type-parent_id.nth d "ClimbComment" id i))
-      (let rs (let k (search.compact (arr n i i) (arr n i (not (blocks d (. cx uid x) (. comment_replies user_id (get all i (zero comment_replies))))))) (arr (len k) i (get all (get k i 0) (zero comment_replies))))
+      (let rs (let k (search.compact (arr n i i) (arr n i (not (unseen d (. cx uid x) (. comment_replies user_id (get all i (zero comment_replies))) (now-of x))))) (arr (len k) i (get all (get k i 0) (zero comment_replies))))
       (let o (sort.order-ints (arr (len rs) i (. comment_replies created_at (get rs i (zero comment_replies)))))
-        (ok-json d (json.list (arr (len rs) i (reply-json-listed d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x) (now-of x)))))))))))))
+        (ok-json d (json.list (arr (len rs) i (reply-json-listed d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x) (now-of x) (lang-of x)))))))))))))
 (def api-add-reply ((x cx)) http.tx ; POST /api/comment_replies {parent_type, parent_id, body, cloudflare_attachment_*, user_in_attachment_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let ty (body-str q "parent_type") (let pid (body-int q "parent_id") (let gid (parent-gym d ty pid)
     (if (== gid 0) (fail d 404 (not-found x "reply_parent" ""))
@@ -205,7 +239,7 @@
                     (user_in_attachment_id (if (> at 0) at 0)) (created_at now) (updated_at now)
                     (processed (processed-on-save (body-str q "cloudflare_attachment_type") (pg.none))))
           (let d1 (reply-notices (reply-count (replies-ok (comment_replies.save d row) d) ty pid) row now)
-            (ok-json d1 (reply-json d1 row uid (imgs x) now)))))))))))))))
+            (ok-json d1 (reply-json d1 row uid (imgs x) now (lang-of x))))))))))))))))
 (def api-delete-reply ((x cx)) http.tx ; POST /api/comment_replies/:id/destroy: the writer's own
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
     (if (or (not (comment_replies.has d id)) (!= (. comment_replies user_id (comment_replies.get d id)) (. cx uid x))) (fail d 404 (not-found x "reply_short" ""))
@@ -221,7 +255,7 @@
 (def feed-ok ((d db) (a activity_feed_items) (g gyms) uid all pinned now) ; one item of the feed (ActivityFeedController#index);
   ; all: the viewer sees every draft (gym or site admin); pinned items skip the type filter, unpinned ones need a processed comment
   (let cid (. activity_feed_items climb_id a) (let cc (. activity_feed_items climb_comment_id a)
-    (and (or pinned (feed-type g (. activity_feed_items activity_type a))) (not (blocks d uid (. activity_feed_items user_id a)))
+    (and (or pinned (feed-type g (. activity_feed_items activity_type a))) (not (unseen d uid (. activity_feed_items user_id a) now))
       (and (shown-in-feed d (. activity_feed_items user_id a) uid)
              (or pinned (or (not (climb_comments.has d cc)) (pg.yes (. climb_comments processed (climb_comments.get d cc)))))
         (or (not (climbs.has d cid)) (let c (climbs.get d cid) (and (gym-climb c) (or all (sees-climb d c uid now))))))))))
@@ -239,7 +273,7 @@
       (let take (min room (len ok))
         (ok-json d (json.obj (json.f+
           (json.f "items" (json.list (arr (+ (len pins) take) i
-            (S.SerializedActivityFeedItem.json (item-shape d (if (< i (len pins)) (activity_feed_items.by-gym_id.nth d gid (get pins (get po i 0) 0)) (get rows (get ok (- i (len pins)) 0) (zero activity_feed_items))) uid (imgs x) (now-of x))))))
+            (S.SerializedActivityFeedItem.json (item-shape d (if (< i (len pins)) (activity_feed_items.by-gym_id.nth d gid (get pins (get po i 0) 0)) (get rows (get ok (- i (len pins)) 0) (zero activity_feed_items))) uid (imgs x) (now-of x) (lang-of x))))))
           (json.f "has_more" (json.bool (> (len ok) room))))))))))))))))))))))
 
 (def social-calls ((x cx)) http.tx

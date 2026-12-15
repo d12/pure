@@ -665,8 +665,9 @@
     (user (if wu (user-obj d (user-row d (. sends user_id s)) im me now) (json.null)))))
 (def api-climb-sends ((x cx)) http.tx ; GET /api/climbs/:id/sends: everyone's sends of it, oldest first
   (let d (. cx db x) (let c (seen-climb x) (if (== (. climbs id c) 0) (no-climb x)
-    (let n (min (sends.by-climb_id.count d (. climbs id c)) 1000)
-      (ok-json d (json.list (arr n i (S.SerializedSend.json (send-shape d (sends.by-climb_id.nth d (. climbs id c) i) (imgs x) (. cx uid x) 1 (now-of x)))))))))))
+    (let n (min (sends.by-climb_id.count d (. climbs id c)) 1000) (let all (arr n i (sends.by-climb_id.nth d (. climbs id c) i))
+    (let k (search.compact (arr n i i) (arr n i (not (hidden-from d (. sends user_id (get all i (zero sends))) (. cx uid x) (now-of x))))) ; not a hidden team minor's
+      (ok-json d (json.list (arr (len k) i (S.SerializedSend.json (send-shape d (get all (get k i 0) (zero sends)) (imgs x) (. cx uid x) 1 (now-of x)))))))))))))
 (def api-grade-suggestions ((x cx)) http.tx ; GET /api/climbs/:id/grade_suggestions_by_user: the setter's grade unless they proposed one, then every proposal
   (let d (. cx db x) (let c (seen-climb x) (let g (. climbs author_proposed_grade c) (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
