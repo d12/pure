@@ -37,7 +37,7 @@ const say = async (p, t) => { await p.fill("textarea[name=body]", t); await p.cl
   await say(ada, "hello <world>");
   await ada.waitForFunction(() => document.querySelector("ul.feed li"), null, { timeout: 3000 });
   check("a post shows before the server answers", await posts(ada) === "ada: hello <world>" && await status(ada) === "Sending…", [await posts(ada), await status(ada)]);
-  check("with the server's own markup: escaped, its predicted id", (await ada.innerHTML("ul.feed")).includes('<li id="post-1"><a href="/users/ada">ada</a>: hello &lt;world&gt;'), await ada.innerHTML("ul.feed"));
+  check("with the server's own markup: escaped, its predicted id", (await ada.innerHTML("ul.feed")).includes('<li id="post-1"><a href="/u/ada" data-ev="fc.go" data-pre="fc.pre">ada</a>: hello &lt;world&gt;'), await ada.innerHTML("ul.feed"));
   const shown = async () => (await ada.innerHTML("ul.feed")).replace(/datetime="[^"]*"/g, ""); // the server's clock, not the page's, stamps the post
   const before = await shown(); release();
   await ada.waitForFunction(() => document.querySelector("p.sync").textContent === "", null, { timeout: 3000 });

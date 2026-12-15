@@ -12,6 +12,15 @@ export function attach(H, root, send, going, hot, url) {
   const sizes = new ResizeObserver(es => { for (const e of es) where(e.target); });
   H.after.push(() => { for (const t of root.querySelectorAll("[data-scroll]")) if (!seen.has(t)) { seen.add(t); sizes.observe(t); } });
   on("scroll", e => { const t = e.target; if (t.dataset?.scroll && root.contains(t)) where(t); }, true);
+  // data-pre=KIND on a link: the screen it opens is worth fetching before the click.  KIND is sent with value = the
+  // href when a pointer comes over the link or it takes focus (arg "1": a click is likely), and when links come within
+  // 200 px of the view (arg "0", one message for all that appeared together, so the app can ask for them in one request).  The
+  // patcher reuses a link's node for another screen's link, so each node is reported again when its href changes.
+  const shown = new WeakMap(), aimed = new WeakMap(), href = t => t.getAttribute("href");
+  const viz = new IntersectionObserver(es => { const v = es.filter(e => e.isIntersecting).map(e => (viz.unobserve(e.target), e.target)); if (v.length) send(v[0].dataset.pre, "0", v.map(href).join(" ")); }, { rootMargin: "200px" });
+  H.after.push(() => { for (const t of root.querySelectorAll("[data-pre]")) if (shown.get(t) != href(t)) { shown.set(t, href(t)); viz.unobserve(t); viz.observe(t); } });
+  const aim = e => { const t = e.target.closest?.("[data-pre]"); if (t && root.contains(t) && aimed.get(t) != href(t)) { aimed.set(t, href(t)); send(t.dataset.pre, "1", href(t)); } };
+  on("pointerover", aim); on("focusin", aim);
   // data-drag=KIND on a row's handle (the row: the nearest element with data-key): drag the row among its keyed
   // siblings with a mouse, pen or finger.  It follows the pointer (class "dragging"); on release the app gets event
   // KIND with arg = the row's key and value = the index it was dropped at among the others, and decides.  A drag of
