@@ -26,6 +26,18 @@ A table generates its record `T` and these functions:
 
 Fields are `int`, `bytes`, `option<int>` or `option<bytes>`; arrays and records are not stored, so a list (tags) is one `bytes` field you encode (joined with a byte that cannot occur) or another table. Changing a table's fields, key or indexes changes its stored layout and needs a `(migration ...)`. Adding a check does not.
 
+**Changing a table that already holds data** (a new field, key or index). `pure serve` refuses a database stamped with another layout and never migrates, so keep the old layout under a new name, map each row, and run `pure migrate` before `pure serve` in the run script:
+
+```
+(table room-v1 "r" (id int) (name bytes) (key id))                   ; the old form, renamed; same tag "r"
+(table room "r" (id int) (name bytes) (buffer int) (key id))         ; the new one
+(def room-1-2 ((o room-v1)) room (new room (. room-v1 id o) (. room-v1 name o) 0))
+(migration rooms-add-buffer (from room-v1) (to room) (via room-1-2))
+; run: pure migrate APP.pure --db "$DATA_DIR" && exec pure serve APP.pure main ... --db "$DATA_DIR"
+```
+
+A fresh or already-migrated database is a no-op for `pure migrate`. A second change adds `room-v2` and a migration from `room-v1` to `room-v2` and one from `room-v2` to `room`: chains run in declaration order. To test it, keep a data directory written by the old program and start the new one on it. Details: `docs/tables.md`, Migrations.
+
 ## 2. The server
 
 Copy `framework/examples/api.pure` (a notes API: tables, routing on method and path segments, JSON in and out, ETag/If-Match, JSON error bodies, an admin token, tests on literal requests). Its header has the run line:
