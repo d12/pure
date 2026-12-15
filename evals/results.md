@@ -4,6 +4,12 @@ One row per app and language per run, newest run first. Written by the pure-eval
 
 | Run | Commit | App | Language | Tests | Requirements | Time | Tokens | Tool calls | Lines |
 |---|---|---|---|---|---|---|---|---|---|
+| lean-l3 | lean page | ledger | pure | 37/37 | 17/17 | 4.3 min | 99k | 13 | |
+| lean-l2 | lean page | ledger | pure | 37/37 | 17/17 | 4.6 min | 107k | 19 | |
+| lean-l1 | lean page | ledger | pure | 37/37 | 17/17 | 4.4 min | 96k | 14 | |
+| lean-b3 | `261b2b6` | ledger | pure | 36/37 | 15/17 | 3.9 min | 96k | 14 | |
+| lean-b2 | `261b2b6` | ledger | pure | 37/37 | 17/17 | 4.1 min | 99k | 12 | |
+| lean-b1 | `261b2b6` | ledger | pure | 37/37 | 17/17 | 4.4 min | 99k | 12 | |
 | recipe-m1a | migration recipe | bookings-changes | pure | 37/37 | 26/26 | 3.2 min | 117k | 24 | |
 | guide-h1a | design guide | tasks-api | pure | 21/21 | 15/15 | 3.1 min | 94k | 12 | |
 | guide-g1b | design guide | ledger | pure | 37/37 | 17/17 | 4.4 min | 96k | 12 | |
@@ -77,3 +83,6 @@ Split language page (2026-12-15; one builder at a time): docs/language.md had gr
 Design guide (2026-12-15; Nat: agents need help solving problems without recursion, but every guide costs tokens; one builder at a time): "Loops in place of recursion" in docs/language.md section 6 (1.7 KB, about 450 tokens read by every builder): a table translating loop variables, array updates, early exit, recursive walks and parsers, memoised recursion and name trees into Pure loops, and `ta.groups` in examples/tally.pure as a tested worked example (a state record whose arrays update in place). All pass. Ledger 12 calls/94k and 12/96k against 11/97k, 14/95k, 13/102k for the three builds before it (mean 95k vs 98k, calls 12 vs 12.7), with no compile errors and no behaviour bugs in either; both builders said they used the state-record pattern and the tree idiom directly. tasks-api 12/94k against 13/97k and 11/100k: the guide costs servers nothing measurable. Inside run-to-run noise, but it does not add cost, so it stays inline rather than on demand.
 
 Migration recipe (2026-12-15; one builder): `docs/lang-server.md` gained a 1 KB recipe for changing a table that already holds data (the old layout renamed `-v1`, a row function, `(migration ...)`, `pure migrate` before `pure serve` in `run`), checked end to end. bookings-changes Pure: 24 calls / 117k / 3.2 min, 37/37, against 31 and 29 calls / 119k / 3.8-3.9 min for change3a/b. The builder still opened docs/tables.md once, but the upgrade worked first time ("lang-server.md had the exact recipe"); one paren slip, fixed by `--fix-parens`. One run, so within noise on tokens; calls and time down. Evidence: evals/migrate-recipe in the project files.
+
+Lean page (2026-12-15; six ledger builders at once, after `evals/syntax` showed an 11 KB page cut a small write probe's wall time 16%): `docs/language.md` cut from 21.6 to 17.7 KB by moving what only changes to the repository's apps need (`pure map`, layout, summaries, app commands, the reading table) to a separate page. Ledger: 249 s/98k/12.7 calls with the current page against 267 s/101k/15.3 with the lean one, correctness 36-37/37 either way. No gain on an app build, as with the split pages before (PR 358): what the write probe saved was sections an app build needs (the CLI program, library card, idioms). Not shipped.
+
