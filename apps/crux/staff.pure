@@ -3,8 +3,11 @@
 ; new staff are "staff" (GymEntitlements' :roles mode with official climbs).
 
 (def staff-ok ((s gym_admins.saved) (d db)) db (case gym_admins.saved s (ok (d2) d2) (taken (i) d)))
-(def gym-manager ((d db) gid uid) ; current_user.admin? || GymAdmin.for(...).can_manage_gym
-  (or (. users admin (user-row d uid)) (and (gym_admins.has-by-gym_id-user_id d gid uid) (bytes.eq (. gym_admins role (gym_admins.by-gym_id-user_id d gid uid)) "admin"))))
+(def gym-manager ((d db) gid uid) (allowed d uid (gyms.get d gid) "manage_gym")) ; current_user.admin? || GymAdmin.for(...).can_manage_gym (nothing at a community-run free gym)
+(def assignable ((d db) gid) bytes ; GymAdmin.assignable_roles: setters only where the plan has official climbs
+  (let g (gyms.get d gid) (let m (roles-mode d g) (if (bytes.eq m "roles") (if (entitled d g "official_climbs") "admin,staff,setter" "admin,staff") (bytes.eq m "legacy") "admin,staff" "admin"))))
+(def role-refusal ((x cx) gid (role bytes)) bytes ; "" when the gym's plan lets staff have role
+  (if (in-csv (assignable (. cx db x) gid) role) "" (role-ok role) (gym-error x "gyms.role_not_on_plan") (ae.fill (gym-error x "gyms.unknown_role") "role" role)))
 (def staff-json ((d db) (a gym_admins) (im bytes)) json ; GymAdminBlueprint :internal
   (let u (users.get d (. gym_admins user_id a))
     (json.obj (json.f+ (json.f+ (json.f+ (json.f "id" (json.int (. users id u))) (json.f "canManageGym" (json.bool (bytes.eq (. gym_admins role a) "admin"))))
@@ -13,22 +16,22 @@
 (def first-staff ((d db) gid) gym_admins ; the earliest (created_at, then id)
   (let n (gym_admins.by-gym_id.count d gid) (let all (arr n i (gym_admins.by-gym_id.nth d gid i))
     (if (== n 0) (zero gym_admins) (get all (get (sort.order-ints (arr n i (. gym_admins created_at (get all i (zero gym_admins))))) 0 0) (zero gym_admins))))))
-(def no-gym ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find gym " (route.seg (. cx q x) 3))))
-(def no-staff-rights ((d db) gid) http.tx (fail d 403 (bytes.concat "You do not have permission to manage admins for gym " (. gyms name (gyms.get d gid)))))
+(def no-gym ((x cx)) http.tx (fail (. cx db x) 404 (ae.fill (gym-error x "common.gym_not_found") "gym" (route.seg (. cx q x) 3))))
+(def no-staff-rights ((x cx) (d db) gid) http.tx (fail d 403 (ae.fill (gym-error x "gyms.no_permission_manage_admins") "gym" (. gyms name (gyms.get d gid)))))
 (def role-ok ((r bytes)) (in-csv "admin,staff,setter" r))
 (def api-staff ((x cx)) http.tx ; GET /api/gyms/:gym_slug/admins
   (let d (. cx db x) (let gid (on-gym x)
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (fail d 403 (bytes.concat "You do not have permission to view admins for gym " (. gyms name (gyms.get d gid))))
+    (not (gym-manager d gid (. cx uid x))) (fail d 403 (ae.fill (gym-error x "gyms.no_permission_view_admins") "gym" (. gyms name (gyms.get d gid))))
       (let n (gym_admins.by-gym_id.count d gid) (let all (arr n i (gym_admins.by-gym_id.nth d gid i))
         (let k (search.compact (arr n i i) (arr n i (if (users.has d (. gym_admins user_id (get all i (zero gym_admins)))) 1 0)))
           (ok-json d (json.list (arr (len k) i (staff-json d (get all (get k i 0) (zero gym_admins)) (imgs x))))))))))))
 (def api-add-staff ((x cx)) http.tx ; POST /api/gyms/:gym_slug/add_admin {user_id, role}
-  (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let who (body-num q "user_id" 0) (let role (or-default (body-str q "role") "staff") (let now (. http.request now q)
+  (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let who (body-num q "user_id" 0) (let role (or-default (body-str q "role") (if (bytes.eq (roles-mode d (gyms.get d gid)) "admins_only") "admin" "staff")) (let now (. http.request now q)
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (no-staff-rights d gid)
-    (not (users.has d who)) (fail d 404 (bytes.concat "Could not find user " (bytes.format-int who)))
-    (not (role-ok role)) (fail d 422 (bytes.concat "Unknown role " role))
+    (not (gym-manager d gid (. cx uid x))) (no-staff-rights x d gid)
+    (not (users.has d who)) (fail d 404 (ae.fill (gym-error x "gyms.user_not_found") "user" (body-str q "user_id")))
+    (> (len (role-refusal x gid role)) 0) (fail d 422 (role-refusal x gid role))
       (let d1 (if (gym_admins.has-by-gym_id-user_id d gid who) d
                 (staff-ok (gym_admins.save d (with gym_admins (gym_admins.blank) (id (gym_admins.next-id d)) (gym_id gid) (user_id who) (role role)
                   (can_manage_gym (bytes.eq role "admin")) (created_at now) (updated_at now))) d))
@@ -39,14 +42,14 @@
 (def api-remove-staff ((x cx)) http.tx ; POST /api/gyms/:gym_slug/remove_admin {user_id}
   (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let who (body-num q "user_id" 0)
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (no-staff-rights d gid)
-    (not (users.has d who)) (fail d 404 (bytes.concat "Could not find user " (bytes.format-int who)))
-    (== (. gym_admins user_id (first-staff d gid)) who) (fail d 403 (bytes.concat "You cannot remove the first admin for gym " (. gyms name (gyms.get d gid))))
+    (not (gym-manager d gid (. cx uid x))) (no-staff-rights x d gid)
+    (not (users.has d who)) (fail d 404 (ae.fill (gym-error x "gyms.user_not_found") "user" (body-str q "user_id")))
+    (== (. gym_admins user_id (first-staff d gid)) who) (fail d 403 (ae.fill (gym-error x "gyms.cannot_remove_first_admin") "gym" (. gyms name (gyms.get d gid))))
       (ok-json (if (gym_admins.has-by-gym_id-user_id d gid who) (gym_admins.del d (. gym_admins id (gym_admins.by-gym_id-user_id d gid who))) d) (json.empty-obj))))))))
 (def set-role ((d db) (x cx) gid who (role bytes) (answer int)) http.tx ; the checks update_admin_role and toggle_can_manage_gym share
   (let a (gym_admins.by-gym_id-user_id d gid who) (let me (. cx uid x) (let now (. http.request now (. cx q x))
-    (if (and (not (bytes.eq role "admin")) (and (== who me) (not (. users admin (user-row d me))))) (fail d 403 "You can't remove your own admin rights. Ask another admin to change your role.")
-    (and (not (bytes.eq role "admin")) (and (> (. gym_admins id a) 0) (== (. gym_admins id (first-staff d gid)) (. gym_admins id a)))) (fail d 403 "The gym's first admin stays an admin")
+    (if (and (not (bytes.eq role "admin")) (and (== who me) (not (. users admin (user-row d me))))) (fail d 403 (gym-error x "gyms.cannot_demote_yourself"))
+    (and (not (bytes.eq role "admin")) (and (> (. gym_admins id a) 0) (== (. gym_admins id (first-staff d gid)) (. gym_admins id a)))) (fail d 403 (gym-error x "gyms.first_admin_stays_admin"))
       (let row (if (gym_admins.has-by-gym_id-user_id d gid who) (with gym_admins a (role role) (can_manage_gym (bytes.eq role "admin")) (updated_at now))
                  (with gym_admins (gym_admins.blank) (id (gym_admins.next-id d)) (gym_id gid) (user_id who) (role role) (can_manage_gym (bytes.eq role "admin")) (created_at now) (updated_at now)))
         (let d1 (staff-ok (gym_admins.save d row) d)
@@ -54,21 +57,21 @@
 (def api-staff-role ((x cx)) http.tx ; POST /api/gyms/:gym_slug/update_admin_role {user_id, role}
   (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let who (body-num q "user_id" 0) (let role (body-str q "role")
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (no-staff-rights d gid)
-    (not (gym_admins.has-by-gym_id-user_id d gid who)) (fail d 404 (bytes.concat "Could not find staff member " (bytes.format-int who)))
-    (not (role-ok role)) (fail d 422 (bytes.concat "Unknown role " role))
+    (not (gym-manager d gid (. cx uid x))) (no-staff-rights x d gid)
+    (not (gym_admins.has-by-gym_id-user_id d gid who)) (fail d 404 (ae.fill (gym-error x "gyms.staff_member_not_found") "user" (body-str q "user_id")))
+    (> (len (role-refusal x gid role)) 0) (fail d 422 (role-refusal x gid role))
       (set-role d x gid who role 1))))))))
 (def api-toggle-manager ((x cx)) http.tx ; POST /api/gyms/:gym_slug/toggle_can_manage_gym {user_id, can_manage_gym}
   (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let who (body-num q "user_id" 0)
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (no-staff-rights d gid)
-    (not (users.has d who)) (fail d 404 (bytes.concat "Could not find user " (bytes.format-int who)))
+    (not (gym-manager d gid (. cx uid x))) (no-staff-rights x d gid)
+    (not (users.has d who)) (fail d 404 (ae.fill (gym-error x "gyms.user_not_found") "user" (body-str q "user_id")))
       (let on (cast-bool q "can_manage_gym") (let a (gym_admins.by-gym_id-user_id d gid who)
         (set-role d x gid who (if on "admin" (bytes.eq (. gym_admins role a) "admin") "staff" (or-default (. gym_admins role a) "staff")) 0)))))))))
 (def api-gym-info ((x cx)) http.tx ; POST /api/gyms/:gym_slug/update_info {name, short_name, location, description, public_contact_email, ...}
   (let d (. cx db x) (let q (. cx q x) (let gid (on-gym x) (let g (gyms.get d gid) (let partnered (bytes.eq (. gyms gym_type g) "partnered")
     (if (== gid 0) (no-gym x)
-    (not (gym-manager d gid (. cx uid x))) (fail d 403 (bytes.concat "You do not have permission to manage gym " (. gyms name g)))
+    (not (gym-manager d gid (. cx uid x))) (fail d 403 (ae.fill (gym-error x "common.no_permission_manage_gym") "gym" (. gyms name g)))
     (== (len (body-str q "name")) 0) (fail d 400 "Name is required")
     (and partnered (== (len (body-str q "description")) 0)) (fail d 400 "Description is required")
       (let home (bytes.eq (. gyms gym_type g) "homewall")

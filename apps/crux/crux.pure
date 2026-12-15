@@ -659,8 +659,8 @@
           (gym_follows.has-by-user_id-gym_id d uid gid) (gym_follows.del d (. gym_follows id (gym_follows.by-user_id-gym_id d uid gid))) d)))))))
 (def users-ok ((s users.saved) (d db)) db (case users.saved s (ok (d2) d2) (taken (i) d)))
 (def api-select-gym ((x cx)) http.tx ; POST /api/select_gym {gym_url_slug}: remembered in a cookie; a first gym is followed
-  (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (json.get-str (. http.request body q) "gym_url_slug")) (let uid (. cx uid x)
-    (if (== gid 0) (fail d 404 (not-found x "gym" ""))
+  (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (body-str q "gym_url_slug")) (let uid (. cx uid x)
+    (if (== gid 0) (fail d 404 (not-found x "gym" (body-str q "gym_url_slug")))
       (let u (user-row d uid) (let first (and (!= uid (guest-id)) (and (== (gym_follows.by-user_id.count d uid) 0) (not (. users followed_their_first_gym u))))
         (let d1 (if first (users-ok (users.save (follow d uid gid (. http.request now q)) (with users u (followed_their_first_gym 1))) d) d)
           (tx d1 (cookie.set (http.json 200 "{}") (gym-cookie) (. gyms url_slug (gyms.get d gid)) 630720000)))))))))))
