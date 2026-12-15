@@ -1,0 +1,554 @@
+; load: lib/bytes.pure lib/json.pure
+; Pure standard library: YAML 1.2 documents (config files, CI workflows, Kubernetes manifests, translation catalogs).
+; Load with lib/bytes.pure and lib/json.pure:  pure test lib/bytes.pure lib/json.pure lib/yaml.pure my.pure
+; (yaml.parse text) reads a stream of documents and gives a yaml.doc: ok, the error and its line, how many documents,
+; and the values as a db value from paths to encoded values.  Document i's path is 0x02 + 4-byte i; below it each
+; mapping key is 0x01 + key (0x00 as 0x00 0xff) + 0x00 0x01 and each sequence index 0x02 + 4-byte index, as in
+; lib/toml.pure, so a mapping's keys sort as bytes and a sequence's items in order.  Plain scalars resolve by the YAML 1.2
+; core schema (null, bool, int, float, else string); quoted and block scalars, and the !!str or ! tags, are strings.
+; Supported: block mappings and sequences (compact forms too), flow collections over several lines, plain, single- and
+; double-quoted scalars with line folding and every escape, literal and folded block scalars with chomping and
+; indentation indicators, anchors and aliases (copied, at most 4 entries per byte of text plus 100,000: no alias bombs),
+; explicit "? key" entries with scalar keys, alias keys, merge keys (<<: *a, <<: [*a, *b]), directives and --- / ... between
+; documents.  Refused: keys that are collections or block scalars, keys defined twice.  Other tags are read past and do not
+; change values.
+; (yaml.get doc "spec.containers[0].name") reads a value of the first document (yaml.get-in for document i), the typed
+; yaml.str/int/float/bool/len/keys take a default, and (yaml.json doc i) gives document i as JSON text.  The parse is
+; one loop whose steps each read at most one path and write at most one, so the db is updated in place and the time is
+; linear in the text; nesting is at most 64 deep.
+(sum yaml.v (none) (null) (str (s bytes)) (int (i int)) (float (f float)) (bool (b int)) (arr (n int)) (map))
+(rec yaml.doc (ok int) (err bytes) (line int) (docs int) (d db))
+(rec yaml.sc (v bytes) (e int) (err bytes)) ; a scanned piece: its text, where it ends, why it failed ("" if it did not)
+(def yaml.fail ((why bytes) p) yaml.sc (new yaml.sc "" p why))
+
+;; Paths and encodings (as lib/toml.pure).
+(def yaml.ks ((k bytes)) bytes ; a key as a path part
+  (if (< (bytes.index-of-byte k 0) 0) (bytes.cat3 "\x01" k "\x00\x01")
+    (let o (for i 0 (len k) st (new bytes.out (bytes (+ (* 2 (len k)) 3) j 1) 1) (let c (bget k i 0) (let b (. bytes.out b st) (let o (. bytes.out o st)
+             (if (== c 0) (new bytes.out (bset (bset b o 0) (+ o 1) 255) (+ o 2)) (new bytes.out (bset b o c) (+ o 1)))))))
+      (bytes.concat (bytes.slice (. bytes.out b o) 0 (. bytes.out o o)) "\x00\x01"))))
+(def yaml.unks ((p bytes) a e) bytes ; the key of the part p[a, e)
+  (let k (bytes.slice p (+ a 1) (- e 2)) (if (< (bytes.index-of-byte k 0) 0) k
+    (let o (for i 0 (len k) st (new bytes.out (bytes (len k) j 0) 0) (let c (bget k i 0) (if (and (> i 0) (and (== c 255) (== (bget k (- i 1) 0) 0))) st
+             (new bytes.out (bset (. bytes.out b st) (. bytes.out o st) c) (+ (. bytes.out o st) 1)))))
+      (bytes.slice (. bytes.out b o) 0 (. bytes.out o o))))))
+(def yaml.part-end ((p bytes) j) ; where the path part at j ends
+  (if (== (bget p j 0) 2) (+ j 5) (+ 2 (while i (+ j 1) (len p) q (+ j 1) (not (and (== (bget p q 1) 0) (== (bget p (+ q 1) 0) 1))) (+ q 1)))))
+(def yaml.is (i) bytes (bytes 5 j (if (== j 0) 2 (band (shr i (* 8 (- 4 j))) 255))))
+(def yaml.be ((s bytes) a n) (for i 0 n v 0 (bor (shl v 8) (bget s (+ a i) 0))))
+(def yaml.va (n) bytes (bytes 5 i (if (== i 0) 97 (band (shr n (* 8 (- 4 i))) 255))))
+(def yaml.v8 (tag n) bytes (bytes 9 i (if (== i 0) tag (band (shr n (* 8 (- 8 i))) 255))))
+
+;; Bytes and lines.  A byte of -1 is the end of the text, which ends a line too.
+(def yaml.isws (c) (bor (== c 32) (== c 9)))
+(def yaml.isbrk (c) (bor (bor (== c 10) (== c 13)) (== c -1)))
+(def yaml.wsend (c) (bor (yaml.isws c) (yaml.isbrk c)))
+(def yaml.isfi (c) (bor (bor (== c 44) (bor (== c 91) (== c 93))) (bor (== c 123) (== c 125))))
+(def yaml.dig (c) (band (>= c 48) (<= c 57)))
+(def yaml.ws ((s bytes) p) (while i p (len s) q p (yaml.isws (bget s q -1)) (+ q 1)))
+(def yaml.sps ((s bytes) p) (while i p (len s) q p (== (bget s q -1) 32) (+ q 1)))
+(def yaml.nl ((s bytes) p) (let c (bget s p -1) (if (== c 10) (+ p 1) (if (== c 13) (if (== (bget s (+ p 1) 0) 10) (+ p 2) (+ p 1)) (if (< c 0) p -1)))))
+(def yaml.lend ((s bytes) p) (while i p (len s) q p (not (yaml.isbrk (bget s q -1))) (+ q 1)))
+(def yaml.eol ((s bytes) p ls) ; past blanks, a comment and the line break at p (line starting at ls), -1 if more is on the line
+  (let q (yaml.ws s p) (yaml.nl s (if (and (== (bget s q 0) 35) (or (or (> q p) (== q ls)) (yaml.isws (bget s (- p 1) 0)))) (yaml.lend s q) q))))
+(def yaml.marker ((s bytes) q) ; --- or ... at the line start q
+  (let c (bget s q 0) (and (or (== c 45) (== c 46)) (and (and (== (bget s (+ q 1) 0) c) (== (bget s (+ q 2) 0) c)) (yaml.wsend (bget s (+ q 3) -1))))))
+(def yaml.skipl ((s bytes) q cm) ; the first line at or after the line start q with content (comment lines blank if cm)
+  (while i q (+ (len s) 1) r q (and (< r (len s)) (let c (bget s (yaml.ws s r) -1) (bor (yaml.isbrk c) (band cm (== c 35))))) (yaml.nl s (yaml.lend s r))))
+(def yaml.tokend ((s bytes) p flow) (while i p (len s) q p (let c (bget s q -1) (not (bor (yaml.wsend c) (band flow (yaml.isfi c))))) (+ q 1)))
+(def yaml.isdash ((s bytes) p) (and (== (bget s p 0) 45) (yaml.wsend (bget s (+ p 1) -1))))
+(def yaml.brkin ((s bytes) a e) (< (while i a e q a (and (< q e) (not (yaml.isbrk (bget s q -1)))) (+ q 1)) e))
+(def yaml.props ((s bytes) p flow) ; past the anchors and tags at p and the blanks after them
+  (while i p (+ (len s) 1) q p (let c (bget s q 0) (or (== c 38) (== c 33))) (yaml.ws s (yaml.tokend s q flow))))
+(def yaml.panchor ((s bytes) p flow) bytes ; the name of the last anchor among the properties at p, "" if none
+  (. yaml.sc v (while i p (+ (len s) 1) st (new yaml.sc "" p "") (let c (bget s (. yaml.sc e st) 0) (or (== c 38) (== c 33)))
+    (let q (. yaml.sc e st) (let e (yaml.tokend s q flow) (new yaml.sc (if (== (bget s q 0) 38) (bytes.slice s (+ q 1) e) (. yaml.sc v st)) (yaml.ws s e) ""))))))
+(def yaml.strtag ((nm bytes)) (or (or (== (len nm) 0) (bytes.eq nm "!str")) (bytes.eq nm "<tag:yaml.org,2002:str>")))
+
+;; Plain scalars: a first pass finds where one ends, then yaml.fold reads its text.
+(rec yaml.pl (q int) (last int) (why int))
+(def yaml.pline ((s bytes) p flow) yaml.pl ; plain text on the line from p: last = past its last non-blank byte; why it stops: 0 line end, 1 a ": ", 2 a flow indicator, 3 a comment
+  (while i p (+ (len s) 1) st (new yaml.pl p p -1) (< (. yaml.pl why st) 0)
+    (let q (. yaml.pl q st) (let c (bget s q -1) (let last (. yaml.pl last st)
+      (if (yaml.isbrk c) (new yaml.pl q last 0)
+      (if (and (== c 58) (let d (bget s (+ q 1) -1) (bor (yaml.wsend d) (band flow (yaml.isfi d))))) (new yaml.pl q last 1)
+      (if (band flow (yaml.isfi c)) (new yaml.pl q last 2)
+      (if (and (== c 35) (and (> q p) (yaml.isws (bget s (- q 1) 0)))) (new yaml.pl q last 3)
+        (new yaml.pl (+ q 1) (if (yaml.isws c) last (+ q 1)) -1))))))))))
+(def yaml.pstart ((s bytes) p flow) ; can a plain scalar start at p
+  (let c (bget s p -1) (let d (bget s (+ p 1) -1)
+    (if (< c 0) 0 (if (>= (bytes.index-of-byte "[]{},#&*!|>'\"%@`" c) 0) 0
+      (if (or (or (== c 45) (== c 63)) (== c 58)) (not (bor (yaml.wsend d) (band flow (yaml.isfi d)))) 1))))))
+(def yaml.pend ((s bytes) p n flow) ; where the plain scalar at p ends (past its last non-blank byte): it goes on over lines indented past n
+  (. yaml.pl last (while i 0 (+ (len s) 1) st (yaml.pline s p flow) (== (. yaml.pl why st) 0)
+    (let q (yaml.skipl s (yaml.nl s (yaml.lend s (. yaml.pl last st))) 0) (let sp (yaml.sps s q) (let r (yaml.ws s sp)
+      (if (or (or (>= q (len s)) (<= (- sp q) n)) (or (yaml.marker s q) (== (bget s r 0) 35))) (new yaml.pl q (. yaml.pl last st) 4)
+        (let g (yaml.pline s r flow) (if (== (. yaml.pl last g) r) (new yaml.pl q (. yaml.pl last st) 4) g)))))))))
+
+;; Quoted scalars.
+(def yaml.qend ((s bytes) p n) ; the closing quote of the quoted scalar at p, -1 if it does not close or a line of it is a document marker or not indented past n
+  (let qc (bget s p 0) (let r (while i (+ p 1) (+ (len s) 2) q (+ p 1) (>= q 0)
+      (let c (bget s q -1) (if (< c 0) -1
+        (if (== c qc) (if (and (== qc 39) (== (bget s (+ q 1) 0) 39)) (+ q 2) (- -2 q))
+        (if (and (== qc 34) (== c 92)) (+ q 2)
+        (if (or (== c 10) (== c 13)) (let q2 (yaml.nl s q) (let sp (yaml.sps s q2)
+            (if (or (yaml.marker s q2) (and (<= (- sp q2) n) (not (yaml.isbrk (bget s (yaml.ws s sp) -1))))) -1 q2)))
+          (+ q 1)))))))
+    (if (<= r -2) (- -2 r) -1))))
+(def yaml.esc (c) ; the byte of a one-letter escape, -1 if none
+  (if (== c 48) 0 (if (== c 97) 7 (if (== c 98) 8 (if (or (== c 116) (== c 9)) 9 (if (== c 110) 10 (if (== c 118) 11 (if (== c 102) 12 (if (== c 114) 13 (if (== c 101) 27
+    (if (or (or (== c 32) (== c 34)) (or (== c 47) (== c 92))) c -1)))))))))))
+(def yaml.escu (c) (if (== c 78) 133 (if (== c 95) 160 (if (== c 76) 8232 (if (== c 80) 8233 -1))))) ; \N \_ \L \P
+(def yaml.u8 (cp j) ; byte j of cp's UTF-8 encoding
+  (if (< cp 128) cp (if (< cp 2048) (if (== j 0) (bor 192 (shr cp 6)) (bor 128 (band cp 63)))
+  (if (< cp 65536) (if (== j 0) (bor 224 (shr cp 12)) (if (== j 1) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63))))
+    (if (== j 0) (bor 240 (shr cp 18)) (if (== j 1) (bor 128 (band (shr cp 12) 63)) (if (== j 2) (bor 128 (band (shr cp 6) 63)) (bor 128 (band cp 63)))))))))
+(def yaml.u8n (cp) (if (< cp 128) 1 (if (< cp 2048) 2 (if (< cp 65536) 3 4))))
+(def yaml.hex ((s bytes) a n) (for i 0 n v 0 (let h (bytes.hex-val (bget s (+ a i) 0)) (if (or (< v 0) (< h 0)) -1 (+ (* v 16) h)))))
+(rec yaml.fd (b bytes) (o int) (q int) (lnw int) (k int) (sk int) (bad int))
+(def yaml.fold ((s bytes) a e kind) yaml.sc ; the text of scalar source s[a, e): kind 0 plain, 1 single-quoted, 2 double-quoted.  A line
+  ; break and the blanks around it become a space, or n newlines if n empty lines follow; lnw is where the text ends if a break comes
+  (let st (while i 0 (+ (* 2 (- e a)) 2) st (new yaml.fd (bytes (+ (* 2 (- e a)) 8) j 0) 0 a 0 0 0 0) (and (< (. yaml.fd q st) e) (== (. yaml.fd bad st) 0))
+    (let q (. yaml.fd q st) (let o (. yaml.fd o st) (let c (bget s q 0) (let b (. yaml.fd b st) (let k (. yaml.fd k st)
+      (if (. yaml.fd sk st)
+        (if (yaml.isws c) (new yaml.fd b o (+ q 1) (. yaml.fd lnw st) k 1 0)
+        (if (or (== c 10) (== c 13)) (new yaml.fd (bset b o 10) (+ o 1) (yaml.nl s q) (+ o 1) (+ k 1) 1 0)
+          (if (== k 0) (new yaml.fd (bset b o 32) (+ o 1) q (+ o 1) 0 0 0) (new yaml.fd b o q o 0 0 0))))
+      (if (or (== c 10) (== c 13)) (new yaml.fd b (. yaml.fd lnw st) (yaml.nl s q) (. yaml.fd lnw st) 0 1 0)
+      (if (and (== kind 1) (== c 39)) (new yaml.fd (bset b o 39) (+ o 1) (+ q 2) (+ o 1) 0 0 0)
+      (if (and (== kind 2) (== c 92))
+        (let d (bget s (+ q 1) 0) (let x (yaml.esc d)
+          (if (>= x 0) (new yaml.fd (bset b o x) (+ o 1) (+ q 2) (+ o 1) 0 0 0)
+          (if (or (== d 10) (== d 13)) (new yaml.fd b o (yaml.nl s (+ q 1)) o 1 1 0)
+          (let n (if (== d 120) 2 (if (== d 117) 4 (if (== d 85) 8 0)))
+            (let cp (if (> n 0) (if (> (+ q (+ 2 n)) e) -1 (yaml.hex s (+ q 2) n)) (yaml.escu d))
+              (if (or (or (< cp 0) (> cp 1114111)) (and (>= cp 55296) (<= cp 57343))) (new yaml.fd b o q o 0 0 1)
+                (new yaml.fd (bset (bset (bset (bset b o (yaml.u8 cp 0)) (+ o 1) (yaml.u8 cp 1)) (+ o 2) (yaml.u8 cp 2)) (+ o 3) (yaml.u8 cp 3))
+                  (+ o (yaml.u8n cp)) (+ q (+ 2 n)) (+ o (yaml.u8n cp)) 0 0 0))))))))
+        (new yaml.fd (bset b o c) (+ o 1) (+ q 1) (if (yaml.isws c) (. yaml.fd lnw st) (+ o 1)) 0 0 0)))))))))))
+    (if (. yaml.fd bad st) (yaml.fail "bad escape in a string" a) (new yaml.sc (bytes.concat (bytes.slice (. yaml.fd b st) 0 (. yaml.fd o st))
+      (if (and (and (> kind 0) (. yaml.fd sk st)) (== (. yaml.fd k st) 0)) " " "")) e "")))) ; a quote right after a break: the break is a space
+(def yaml.quoted ((s bytes) p n) yaml.sc ; the quoted scalar at p (lines indented past n): its text, e past the closing quote
+  (let e (yaml.qend s p n) (if (< e 0) (yaml.fail "unterminated or badly indented quoted string" p)
+    (let r (yaml.fold s (+ p 1) e (if (== (bget s p 0) 34) 2 1)) (if (> (len (. yaml.sc err r)) 0) r (new yaml.sc (. yaml.sc v r) (+ e 1) ""))))))
+(def yaml.plain ((s bytes) p n flow) yaml.sc (let e (yaml.pend s p n flow) (new yaml.sc (. yaml.sc v (yaml.fold s p e 0)) e "")))
+
+;; Block scalars: | keeps line breaks, > folds them; the header may give the indentation (1-9) and chomping (- strip, + keep).
+(rec yaml.bh (q int) (ml int) (ind int))
+(def yaml.bind ((s bytes) r n) ; the content indentation of block lines from r (parent indentation n), -1 if a leading empty line is indented past it
+  (let h (while i r (+ (len s) 1) h (new yaml.bh r 0 -2) (and (== (. yaml.bh ind h) -2) (< (. yaml.bh q h) (len s)))
+           (let q (. yaml.bh q h) (let sp (yaml.sps s q) (if (yaml.isbrk (bget s sp -1)) (new yaml.bh (yaml.nl s sp) (max (. yaml.bh ml h) (- sp q)) -2) (new yaml.bh q (. yaml.bh ml h) (- sp q))))))
+    (let ind (. yaml.bh ind h) (let ml (. yaml.bh ml h) (if (<= ind n) (max (+ n 1) ml) (if (> ml ind) -1 ind))))))
+(rec yaml.bl (q int) (lc int) (trail int) (stop int))
+(def yaml.blines ((s bytes) r ind) yaml.bl ; the block's lines from r: q where the block ends, lc the end of its last content line (-1 if none), trail the empty lines after it
+  (while i r (+ (len s) 1) st (new yaml.bl r -1 0 0) (and (== (. yaml.bl stop st) 0) (< (. yaml.bl q st) (len s)))
+    (let q (. yaml.bl q st) (let sp (yaml.sps s q) (let c (bget s sp -1) (let e (yaml.lend s q)
+      (if (and (== ind 0) (yaml.marker s q)) (new yaml.bl q (. yaml.bl lc st) (. yaml.bl trail st) 1)
+      (if (and (yaml.isbrk c) (<= (- sp q) ind)) (new yaml.bl (yaml.nl s e) (. yaml.bl lc st) (+ (. yaml.bl trail st) 1) 0)
+      (if (>= (- sp q) ind) (new yaml.bl (yaml.nl s e) e 0 0)
+        (new yaml.bl q (. yaml.bl lc st) (. yaml.bl trail st) 1))))))))))
+(rec yaml.bt (b bytes) (o int) (q int) (col int) (prev int) (pf int) (ex int))
+(def yaml.btext ((s bytes) a e ind folded) bytes ; block lines s[a, e) without their indentation, joined (or folded: a break between two
+  ; lines that are not more indented becomes a space, and is dropped before empty lines); prev: 1 a normal line, 2 a more indented one;
+  ; pf: the break after the last content line is not written yet; ex: empty lines since
+  (let st (while i 0 (+ (* 2 (- e a)) 2) st (new yaml.bt (bytes (+ (- e a) 2) j 0) 0 a 0 0 0 0) (< (. yaml.bt q st) e)
+    (let q (. yaml.bt q st) (let c (bget s q 0) (let b (. yaml.bt b st) (let o (. yaml.bt o st) (let col (. yaml.bt col st) (let prev (. yaml.bt prev st) (let pf (. yaml.bt pf st)
+      (if (or (== c 10) (== c 13))
+        (if (and folded (and (> prev 0) (== pf 0))) (new yaml.bt b o (yaml.nl s q) 0 prev 1 0)
+          (new yaml.bt (bset b o 10) (+ o 1) (yaml.nl s q) 0 prev pf (+ (. yaml.bt ex st) 1)))
+      (if (and (< col ind) (== c 32)) (new yaml.bt b o (+ q 1) (+ col 1) prev pf (. yaml.bt ex st))
+      (if (> col ind) (new yaml.bt (bset b o c) (+ o 1) (+ q 1) col prev pf 0)
+        (let more (yaml.isws c) (let sep (if (and folded pf) (if (and (== prev 1) (not more)) (if (== (. yaml.bt ex st) 0) 32 -1) 10) -1)
+          (if (< sep 0) (new yaml.bt (bset b o c) (+ o 1) (+ q 1) (+ ind 1) (+ 1 more) 0 0)
+            (new yaml.bt (bset (bset b o sep) (+ o 1) c) (+ o 2) (+ q 1) (+ ind 1) (+ 1 more) 0 0)))))))))))))))
+    (bytes.slice (. yaml.bt b st) 0 (. yaml.bt o st))))
+(def yaml.ind-ch (c) (band (>= c 49) (<= c 57)))
+(def yaml.chomp-ch (c) (bor (== c 43) (== c 45)))
+(def yaml.block ((s bytes) p n ls) yaml.sc ; the block scalar whose | or > is at p (parent indentation n): its text, e = the start of the line after it
+  (let h1 (bget s (+ p 1) 0) (let h2 (bget s (+ p 2) 0)
+  (let m (if (yaml.ind-ch h1) (- h1 48) (if (and (yaml.ind-ch h2) (yaml.chomp-ch h1)) (- h2 48) 0))
+  (let ch (if (yaml.chomp-ch h1) h1 (if (and (yaml.chomp-ch h2) (yaml.ind-ch h1)) h2 0))
+  (let r (yaml.eol s (+ (+ p 1) (+ (> m 0) (> ch 0))) ls) (if (< r 0) (yaml.fail "bad block scalar header" p)
+  (let ind (if (> m 0) (+ n m) (yaml.bind s r n)) (if (< ind 0) (yaml.fail "a leading empty line is indented past the block's text" p)
+  (let L (yaml.blines s r ind) (let lc (. yaml.bl lc L)
+  (let body (if (< lc 0) "" (yaml.btext s r lc ind (== (bget s p 0) 62)))
+    (new yaml.sc (if (== ch 45) body (if (== ch 43) (bytes.concat body (bytes (+ (. yaml.bl trail L) (>= lc 0)) i 10)) (if (< lc 0) "" (bytes.concat body "\n"))))
+      (. yaml.bl q L) "")))))))))))))
+
+;; Resolving plain scalars (YAML 1.2 core schema).
+(def yaml.digs-end ((t bytes) a) (while i a (len t) q a (yaml.dig (bget t q -1)) (+ q 1)))
+(def yaml.dec ((t bytes) a) ; minus the value of the decimal digits t[a..], 1 past -2^63
+  (for i a (len t) v 0 (let d (- (bget t i 0) 48) (if (> v 0) v (if (< v (/ (+ -9223372036854775808 d) 10)) 1 (- (* v 10) d))))))
+(def yaml.based ((t bytes) base) ; the digits after 0o or 0x: value, -1 if none, a bad digit or past 2^63 - 1
+  (if (<= (len t) 2) -1 (for i 2 (len t) v 0 (let h (bytes.hex-val (bget t i 0)) (if (or (< v 0) (or (< h 0) (>= h base))) -1 (if (> v (/ (- 9223372036854775807 h) base)) -1 (+ (* v base) h)))))))
+(def yaml.fnum ((t bytes)) bytes ; t as a float literal bytes->f reads, "" if t is not a YAML float
+  (let sg (bget t 0 0) (let a (if (or (== sg 43) (== sg 45)) 1 0) (let i1 (yaml.digs-end t a) (let dot (== (bget t i1 0) 46) (let i2 (if dot (yaml.digs-end t (+ i1 1)) i1)
+    (let x (bget t i2 0) (let ee (or (== x 101) (== x 69)) (let es (bget t (+ i2 1) 0) (let j (+ (+ i2 1) (or (== es 43) (== es 45))) (let k (if ee (yaml.digs-end t j) i2)
+      (if (or (and (== i1 a) (<= i2 (+ i1 1))) (or (!= k (len t)) (and ee (== k j)))) ""
+        (bytes.cat4 (if (== sg 45) "-" "") (if (> i1 a) (bytes.slice t a i1) "0") (bytes.concat "." (if (> i2 (+ i1 1)) (bytes.slice t (+ i1 1) i2) "0"))
+          (if ee (bytes.cat3 "e" (if (== es 45) "-" "") (bytes.slice t j k)) ""))))))))))))))
+(def yaml.inf ((t bytes)) (or (or (bytes.eq t ".inf") (bytes.eq t ".Inf")) (bytes.eq t ".INF")))
+(def yaml.resolve ((t bytes)) bytes ; a plain scalar's encoded value
+  (let n (len t) (let c (bget t 0 0) (let a (if (or (== c 43) (== c 45)) 1 0)
+  (if (or (== n 0) (or (bytes.eq t "~") (or (bytes.eq t "null") (or (bytes.eq t "Null") (bytes.eq t "NULL"))))) "n"
+  (if (or (bytes.eq t "true") (or (bytes.eq t "True") (bytes.eq t "TRUE"))) "b\x01"
+  (if (or (bytes.eq t "false") (or (bytes.eq t "False") (bytes.eq t "FALSE"))) "b\x00"
+  (let x (if (and (> n a) (== (yaml.digs-end t a) n)) (yaml.dec t a) 1)
+  (if (and (<= x 0) (or (== c 45) (!= x -9223372036854775808))) (yaml.v8 105 (if (== c 45) x (neg x)))
+  (let b (if (and (== c 48) (== (bget t 1 0) 111)) (yaml.based t 8) (if (and (== c 48) (== (bget t 1 0) 120)) (yaml.based t 16) -1))
+  (if (>= b 0) (yaml.v8 105 b)
+  (let f (yaml.fnum t) (if (> (len f) 0) (yaml.v8 102 (f->bits (bytes->f f 0.0)))
+  (if (yaml.inf (bytes.slice t a n)) (yaml.v8 102 (if (== c 45) -4503599627370496 9218868437227405312))
+  (if (or (bytes.eq t ".nan") (or (bytes.eq t ".NaN") (bytes.eq t ".NAN"))) (yaml.v8 102 9221120237041090560)
+    (bytes.concat "s" t))))))))))))))))
+
+;; Keys and flow collections: lookahead on one line.
+(def yaml.keyline ((s bytes) p0) ; does a block mapping entry start at p0 (? key, an alias key, or key: on this line)
+  (let p (yaml.props s p0 0) (let c (bget s p -1)
+    (if (and (== c 63) (yaml.wsend (bget s (+ p 1) -1))) 1
+    (if (== c 42) (let q (yaml.ws s (yaml.tokend s p 0)) (and (== (bget s q 0) 58) (yaml.wsend (bget s (+ q 1) -1))))
+    (if (or (== c 34) (== c 39)) (let e (yaml.qend s p -1)
+        (and (>= e 0) (and (not (yaml.brkin s p e)) (let q (yaml.ws s (+ e 1)) (and (== (bget s q 0) 58) (yaml.wsend (bget s (+ q 1) -1)))))))
+      (and (yaml.pstart s p 0) (== (. yaml.pl why (yaml.pline s p 0)) 1))))))))
+(def yaml.fskip ((s bytes) p n) ; past blanks, comments and line breaks in a flow collection whose lines are indented past n; -1 a comment
+  ; without a blank before it, -2 a document marker, -3 a line not indented enough
+  (let r (while i p (+ (len s) 2) q p (>= q 0)
+           (let q1 (yaml.ws s q) (let cm (== (bget s q1 0) 35)
+             (if (and cm (not (or (> q1 q) (yaml.wsend (bget s (- q1 1) -1))))) -1
+               (let q2 (if cm (yaml.lend s q1) q1) (let c (bget s q2 -1)
+                 (if (or (== c 10) (== c 13)) (let q3 (yaml.nl s q2) (let sp (yaml.sps s q3) (let w (bget s (yaml.ws s sp) -1)
+                     (if (yaml.marker s q3) -2 (if (and (<= (- sp q3) n) (not (or (yaml.isbrk w) (== w 35)))) -3 q3)))))
+                   (- -10 q2))))))))
+    (if (<= r -10) (- -10 r) r)))
+(def yaml.fskip-err (r) bytes (if (== r -1) "a comment needs a blank before it" (if (== r -2) "a document marker inside a flow collection" "a flow collection's line is not indented enough")))
+(def yaml.flowkey ((s bytes) q0 n) ; does a single-pair mapping (key: value) start at q0 in a flow sequence
+  (let q (yaml.props s q0 1) (let c (bget s q -1) (let d (bget s (+ q 1) -1)
+    (if (and (== c 63) (or (yaml.wsend d) (yaml.isfi d))) 1
+    (if (== c 58) (or (yaml.wsend d) (yaml.isfi d))
+      (let e (if (or (== c 34) (== c 39)) (let e1 (yaml.qend s q n) (if (< e1 0) -1 (+ e1 1))) (if (yaml.pstart s q 1) (yaml.pend s q n 1) -1))
+        (and (>= e 0) (== (bget s (yaml.ws s e) 0) 58)))))))))
+
+;; The stream.  One loop; each step reads at most one path (look; or, copying an alias, the first key at or after sq and
+;; its value) and writes at most one (pk, pv), so the db is the loop's own accumulator, updated in place.  Modes: 0 a line
+;; start, 1 content at p in column col, 2 a block mapping key, 3 checking it, 4 the end of a line after a node, 6 copying an
+;; alias, 7 a flow collection's next entry, 8 its closing bracket, 9 done, 10 a flow mapping key, 11 checking it, 12 its
+;; value, 13 a flow node, 14 after a flow node, 15 ending a document, 16 and 17 an alias key, 18 checking a ? key, 19 an alias.
+;; A node is pending (pend) at path pt when its parent (indented pn; a mapping's if pm) expects one; inl: on its key's line.
+;; Level k of the stack: path sp[k], kind sk[k] (1 block sequence, 2 block mapping, 3 flow sequence, 4 flow mapping, 5 a
+;; single key: value in a flow sequence), indentation sn[k], next index si[k].  Anchors are stored at 0xfe + name: the
+;; anchored path, or v + the value for an anchor on a key.
+;; The state is split so that a step's updates copy few words: yaml.st holds what most steps change, yaml.cs (field c) the rest.
+(rec yaml.cs (docs int) (dopen int) (dir int) (ret int) (err bytes) (sq bytes) (anc bytes) (copies int) (cap int) (kt bytes) (ka bytes) (kq int) (kc int))
+(rec yaml.st (p int) (mode int) (ls int) (col int) (pend int) (pt bytes) (pn int) (pm int) (inl int) (tg int) (pr int)
+  (dep int) (sp (arr bytes)) (lv (arr int)) (look bytes) (pk bytes) (pv bytes) (kp bytes) (c yaml.cs))
+(def yaml.lvp (kind ind i) (bor (bor kind (shl (+ ind 1) 3)) (shl i 24))) ; a level packed: kind, indentation + 1 (21 bits), next index
+(def yaml.tk ((x yaml.st) k d) (if (< k 0) d (band (get (. yaml.st lv x) k 0) 7)))
+(def yaml.tn ((x yaml.st) k d) (if (< k 0) d (- (band (shr (get (. yaml.st lv x) k 0) 3) 2097151) 1)))
+(def yaml.ti ((x yaml.st) k d) (if (< k 0) d (shr (get (. yaml.st lv x) k 0) 24)))
+(def yaml.next ((x yaml.st) k) (arr int) (set (. yaml.st lv x) k (+ (get (. yaml.st lv x) k 0) 16777216))) ; the top's next index + 1
+(def yaml.go ((x yaml.st) p mode) yaml.st (with yaml.st x (p p) (mode mode) (pk "")))
+(def yaml.to ((x yaml.st) p mode) yaml.st (with yaml.st x (p p) (mode mode)))
+(def yaml.bad ((x yaml.st) (why bytes) p) yaml.st (with yaml.st x (p p) (pk "") (c (with yaml.cs (. yaml.st c x) (err why)))))
+(def yaml.node ((x yaml.st) (v bytes) p mode) yaml.st ; the pending node is v
+  (with yaml.st x (p p) (mode mode) (pend 0) (tg 0) (pr 0) (pk (. yaml.st pt x)) (pv v)))
+(def yaml.nodel ((s bytes) (x yaml.st) (v bytes) e) yaml.st ; the pending node is v, a scalar ending at e: then the line ends
+  (let r (yaml.eol s e (. yaml.st ls x)) (if (>= r 0) (yaml.node x v r 0) (yaml.node x v e 4))))
+(def yaml.empty ((x yaml.st)) bytes (if (. yaml.st tg x) "s" "n"))
+(def yaml.push ((x yaml.st) (t bytes) kind ind si0 (v bytes)) yaml.st ; a new collection at t
+  (let k (. yaml.st dep x) (if (>= k 64) (yaml.bad x "nested too deeply" (. yaml.st p x))
+    (with yaml.st x (dep (+ k 1)) (sp (set (. yaml.st sp x) k t)) (lv (set (. yaml.st lv x) k (yaml.lvp kind ind si0)))
+      (pend 0) (tg 0) (pr 0) (pk t) (pv v)))))
+(def yaml.pop ((x yaml.st) p mode) yaml.st ; close the top collection (a sequence gets its length; a mapping with << merges them first)
+  (let k (- (. yaml.st dep x) 1) (let kind (yaml.tk x k 0)
+    (if (and (or (== kind 2) (== kind 4)) (> (yaml.ti x k 0) 0))
+      (with yaml.st x (p p) (mode 21) (pk "") (c (with yaml.cs (. yaml.st c x) (ret mode) (kt (bytes.concat "\xfd" (get (. yaml.st sp x) k ""))))))
+    (with yaml.st x (p p) (mode mode) (dep k) (pk (if (or (== kind 1) (== kind 3)) (get (. yaml.st sp x) k "") "")) (pv (yaml.va (yaml.ti x k 0))))))))
+(def yaml.want ((x yaml.st) (t bytes) n pm) yaml.st (with yaml.st x (pend 1) (pt t) (pn n) (pm pm) (tg 0) (pr 0)))
+(def yaml.dash ((s bytes) (x yaml.st) p) yaml.st ; past the - at p: the item is on this line or the next
+  (let ls (. yaml.st ls x) (let q (yaml.ws s (+ p 1)) (let r (yaml.eol s q ls)
+    (if (>= r 0) (with yaml.st x (p r) (mode 0) (inl 0)) (with yaml.st x (p q) (col (- q ls)) (mode 1) (inl 0)))))))
+(def yaml.alias ((s bytes) (x yaml.st) p flow ret) yaml.st
+  (let e (yaml.tokend s p flow) (with yaml.st x (p e) (mode 19) (look (bytes.concat "\xfe" (bytes.slice s (+ p 1) e))) (pk "") (c (with yaml.cs (. yaml.st c x) (ret ret))))))
+(def yaml.prop ((s bytes) (x yaml.st) p flow) yaml.st ; an anchor (stored now) or a tag (!!str and ! make the node a string)
+  (let e (yaml.tokend s p flow) (let nm (bytes.slice s (+ p 1) e)
+    (if (== (bget s p 0) 38) (with yaml.st x (pr 1) (pk (bytes.concat "\xfe" nm)) (pv (. yaml.st pt x)))
+      (with yaml.st x (pr 1) (tg (or (. yaml.st tg x) (yaml.strtag nm))) (pk ""))))))
+
+(def yaml.line ((s bytes) (x yaml.st)) yaml.st
+  (let p (. yaml.st p x) (let q (yaml.skipl s p 1) (let dopen (. yaml.cs dopen (. yaml.st c x)) (let docs (. yaml.cs docs (. yaml.st c x))
+    (if (>= q (len s)) (if (. yaml.cs dir (. yaml.st c x)) (yaml.bad x "a directive needs ---" q) (yaml.go x (len s) 15))
+    (if (yaml.marker s q)
+      (if dopen (yaml.go x q 15)
+        (if (== (bget s q 0) 46) (let r (yaml.eol s (+ q 3) q) (if (< r 0) (yaml.bad x "expected the end of the line after ..." q) (yaml.go x r 0)))
+          (let y (let wb (yaml.want x (yaml.is docs) -1 0) (with yaml.st wb (ls q) (pk "") (c (with yaml.cs (. yaml.st c wb) (dopen 1) (dir 0)))))
+            (let r (yaml.eol s (+ q 3) q) (if (>= r 0) (with yaml.st y (p r) (inl 0)) (let w (yaml.ws s (+ q 3)) (yaml.cont s (with yaml.st y (p w) (inl 1) (col (- w q)) (mode 1))))))))) ; content right away: one step
+    (if (and (== (bget s q 0) 37) (not dopen)) (with yaml.st x (p (yaml.nl s (yaml.lend s q))) (pk "") (c (with yaml.cs (. yaml.st c x) (dir 1))))
+      (let sp (yaml.sps s q) (let r (yaml.ws s sp)
+        (if (and (== (bget s sp 0) 9) (or (yaml.keyline s r) (yaml.isdash s r))) (yaml.bad x "a tab in indentation" sp)
+        (if (. yaml.cs dir (. yaml.st c x)) (yaml.bad x "a directive needs ---" q)
+          (let y (if dopen x (let wb (yaml.want x (yaml.is docs) -1 0) (with yaml.st wb (c (with yaml.cs (. yaml.st c wb) (dopen 1))))))
+            (yaml.cont s (with yaml.st y (ls q) (col (- sp q)) (p r) (inl 0) (mode 1) (pk ""))))))))))))))))
+(def yaml.cont ((s bytes) (x yaml.st)) yaml.st
+  (let p (. yaml.st p x) (let c (. yaml.st col x) (let ch (bget s p -1) (let dash (yaml.isdash s p) (let ls (. yaml.st ls x) (let pn (. yaml.st pn x)
+  (let k (- (. yaml.st dep x) 1) (let tk (yaml.tk x k 0) (let tn (yaml.tn x k -9) (let inl (. yaml.st inl x)
+  (if (. yaml.st pend x)
+    (if (not (or inl (or (> c pn) (and (== c pn) (and dash (. yaml.st pm x)))))) (yaml.node x (yaml.empty x) p 1)
+    (let pt (. yaml.st pt x)
+    (if (and (not inl) dash) (yaml.dash s (yaml.want (yaml.push x pt 1 c 1 (yaml.va 0)) (bytes.concat pt (yaml.is 0)) c 0) p)
+    (if (yaml.keyline s p) (if inl (yaml.bad x "a mapping cannot start on the line of its key" p) (yaml.to (yaml.push x pt 2 c 0 "t") p 2))
+    (if (or (== ch 38) (== ch 33)) (let y (yaml.prop s x p 0) (let q (yaml.ws s (yaml.tokend s p 0)) (let r (yaml.eol s q ls)
+        (if (>= r 0) (with yaml.st y (p r) (mode 0) (inl 0)) (with yaml.st y (p q) (col (- q ls)))))))
+    (if (== ch 42) (yaml.alias s x p 0 4)
+    (if (or (== ch 124) (== ch 62)) (let r (yaml.block s p pn ls) (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) p) (yaml.node x (bytes.concat "s" (. yaml.sc v r)) (. yaml.sc e r) 0)))
+    (if (or (== ch 91) (== ch 123)) (yaml.to (yaml.push x pt (if (== ch 91) 3 4) pn 0 (if (== ch 91) (yaml.va 0) "t")) (+ p 1) 7)
+    (if (or (== ch 34) (== ch 39)) (let r (yaml.quoted s p pn) (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) p) (yaml.nodel s x (bytes.concat "s" (. yaml.sc v r)) (. yaml.sc e r))))
+    (if (not (yaml.pstart s p 0)) (yaml.bad x "unexpected character" p)
+      (let r (yaml.plain s p pn 0) (yaml.nodel s x (if (. yaml.st tg x) (bytes.concat "s" (. yaml.sc v r)) (yaml.resolve (. yaml.sc v r))) (. yaml.sc e r)))))))))))))
+  (if (and (>= k 0) (<= tk 2))
+    (if (> tn c) (yaml.pop x p 1)
+    (if (and (and (== tk 1) (== tn c)) (and (not dash) (and (> k 0) (and (== (yaml.tk x (- k 1) 0) 2) (== (yaml.tn x (- k 1) 0) c))))) (yaml.pop x p 1)
+    (if (and (== tn c) (and (== tk 1) dash))
+      (let si (yaml.ti x k 0) (yaml.dash s (with yaml.st (yaml.want x (bytes.concat (get (. yaml.st sp x) k "") (yaml.is si)) c 0) (lv (yaml.next x k)) (pk "")) p))
+    (if (and (and (== tn c) (== tk 2)) (yaml.keyline s p)) (yaml.key s (yaml.go x p 2))
+      (yaml.bad x "bad indentation, or content after the document" p)))))
+    (yaml.bad x "bad indentation, or content after the document" p))))))))))))))
+(def yaml.key ((s bytes) (x yaml.st)) yaml.st ; a block mapping entry at p: ? key, alias key or key
+  (let p (. yaml.st p x) (let k (- (. yaml.st dep x) 1) (let top (get (. yaml.st sp x) k "") (let c (yaml.tn x k 0) (let ls (. yaml.st ls x)
+  (if (and (== (bget s p 0) 63) (yaml.wsend (bget s (+ p 1) -1)))
+    (let q (yaml.props s (yaml.ws s (+ p 1)) 0) (let ch (bget s q -1)
+      (if (or (>= (yaml.eol s q ls) 0) (>= (bytes.index-of-byte "[{-?|>*" ch) 0)) (yaml.bad x "complex keys are not supported" p)
+        (let r (if (or (== ch 34) (== ch 39)) (yaml.quoted s q c) (yaml.plain s q c 0))
+          (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) q)
+            (let n (yaml.eol s (. yaml.sc e r) ls) (if (< n 0) (yaml.bad x "complex keys are not supported" q)
+              (let kp (bytes.concat top (yaml.ks (. yaml.sc v r))) (with yaml.st x (p n) (mode 18) (kp kp) (look kp) (pk ""))))))))))
+    (let q (yaml.props s p 0) (let ch (bget s q -1)
+      (if (== ch 42) (let e (yaml.tokend s q 0) (let r (yaml.ws s e)
+          (with yaml.st x (mode 16) (look (bytes.concat "\xfe" (bytes.slice s (+ q 1) e))) (pk "") (c (with yaml.cs (. yaml.st c x) (kq (yaml.ws s (+ r 1))) (kc 1) (ka "") (ret 3))))))
+        (let r (if (or (== ch 34) (== ch 39)) (yaml.quoted s q -1) (let e (. yaml.pl last (yaml.pline s q 0)) (new yaml.sc (bytes.slice s q e) e "")))
+          (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) q)
+            (let kp (bytes.concat top (yaml.ks (. yaml.sc v r))) (let cq (yaml.ws s (. yaml.sc e r))
+              (if (and (not (or (== ch 34) (== ch 39))) (bytes.eq (. yaml.sc v r) "<<")) (yaml.merge s x (yaml.ws s (+ cq 1)))
+              (with yaml.st x (mode 3) (look kp) (kp kp) (pk "") (c (with yaml.cs (. yaml.st c x) (kt (. yaml.sc v r)) (ka (yaml.panchor s p 0)) (kq (yaml.ws s (+ cq 1))) (kc 1)))))))))))))))))))
+(def yaml.kchk ((s bytes) (x yaml.st) (ex bytes)) yaml.st ; the key at kp is new: its value comes next
+  (if (> (len ex) 0) (yaml.bad x "key defined twice" (. yaml.st p x))
+    (let n (yaml.tn x (- (. yaml.st dep x) 1) 0) (let q (. yaml.cs kq (. yaml.st c x)) (let ls (. yaml.st ls x) (let ka (. yaml.cs ka (. yaml.st c x))
+      (let y (let wb (yaml.want x (. yaml.st kp x) n 1) (with yaml.st wb (pk (if (> (len ka) 0) (bytes.concat "\xfe" ka) "")) (pv (bytes.concat "vs" (. yaml.cs kt (. yaml.st c x)))) (c (with yaml.cs (. yaml.st c wb) (ka "")))))
+        (let r (yaml.eol s q ls) (if (>= r 0) (with yaml.st y (p r) (mode 0) (inl 0))
+          (let z (with yaml.st y (p q) (col (- q ls)) (inl 1) (mode 1)) (if (> (len ka) 0) z (yaml.cont s z)))))))))))) ; the value right away unless the anchor is stored
+(def yaml.xkchk ((s bytes) (x yaml.st) (ex bytes)) yaml.st ; a ? key is new: its value is on a : line at the mapping's indentation, else null
+  (let p (. yaml.st p x) (if (> (len ex) 0) (yaml.bad x "key defined twice" p)
+    (let c (yaml.tn x (- (. yaml.st dep x) 1) 0) (let q (yaml.skipl s p 1) (let sp (yaml.sps s q)
+      (if (and (< q (len s)) (and (== (- sp q) c) (and (== (bget s sp 0) 58) (yaml.wsend (bget s (+ sp 1) -1)))))
+        (let y (with yaml.st (yaml.want x (. yaml.st kp x) c 1) (ls q) (pk "")) (let q2 (yaml.ws s (+ sp 1)) (let r2 (yaml.eol s q2 q)
+          (if (>= r2 0) (with yaml.st y (p r2) (mode 0)) (with yaml.st y (p q2) (col (- q2 q)) (inl 0) (mode 1))))))
+        (with yaml.st x (mode 0) (pk (. yaml.st kp x)) (pv "n")))))))))
+(def yaml.kfrom ((x yaml.st) (v bytes)) yaml.st ; an alias key whose anchored value is v: a string or an integer
+  (let t (bget v 0 0) (if (or (== t 115) (== t 105))
+    (let kt (if (== t 115) (bytes.slice v 1 (len v)) (bytes.format-int (yaml.be v 1 8))) (let kp (bytes.concat (get (. yaml.st sp x) (- (. yaml.st dep x) 1) "") (yaml.ks kt))
+      (with yaml.st x (mode (. yaml.cs ret (. yaml.st c x))) (look kp) (kp kp) (pk "") (c (with yaml.cs (. yaml.st c x) (kt kt) (ka ""))))))
+    (yaml.bad x "an alias key must name a string or an integer" (. yaml.st p x)))))
+(def yaml.kalias ((x yaml.st) (ex bytes)) yaml.st
+  (if (== (len ex) 0) (yaml.bad x "unknown anchor" (. yaml.st p x)) (if (== (bget ex 0 0) 118) (yaml.kfrom x (bytes.slice ex 1 (len ex))) (with yaml.st x (mode 17) (look ex) (pk "")))))
+(def yaml.after ((s bytes) (x yaml.st)) yaml.st
+  (let p (. yaml.st p x) (let r (yaml.eol s p (. yaml.st ls x))
+    (if (< r 0) (yaml.bad x (if (== (bget s (yaml.ws s p) 0) 58) "mapping values are not allowed here" "expected the end of the line") p) (yaml.go x r 0)))))
+(def yaml.a1 ((x yaml.st) (ex bytes)) yaml.st ; an alias: its anchor is ex
+  (if (== (len ex) 0) (yaml.bad x "unknown anchor" (. yaml.st p x))
+    (if (== (bget ex 0 0) 118) (yaml.node x (bytes.slice ex 1 (len ex)) (. yaml.st p x) (. yaml.cs ret (. yaml.st c x)))
+      (if (bytes.starts-with (. yaml.st pt x) ex) (yaml.bad x "an alias inside its own anchor" (. yaml.st p x))
+        (with yaml.st x (mode 6) (pk "") (c (with yaml.cs (. yaml.st c x) (anc ex) (sq ex))))))))
+(def yaml.acopy ((x yaml.st) (k bytes) (v bytes)) yaml.st ; copying an alias: k is the next key at or after sq, v its value
+  (let anc (. yaml.cs anc (. yaml.st c x)) (if (and (>= (len k) (len anc)) (bytes.starts-with k anc))
+    (if (>= (. yaml.cs copies (. yaml.st c x)) (. yaml.cs cap (. yaml.st c x))) (yaml.bad x "too many alias copies" (. yaml.st p x))
+      (with yaml.st x (pk (bytes.concat (. yaml.st pt x) (bytes.slice k (len anc) (len k)))) (pv v) (c (with yaml.cs (. yaml.st c x) (copies (+ (. yaml.cs copies (. yaml.st c x)) 1)) (sq (bytes.concat k "\x00"))))))
+    (with yaml.st x (mode (. yaml.cs ret (. yaml.st c x))) (pend 0) (tg 0) (pr 0) (pk "") (c (with yaml.cs (. yaml.st c x) (sq "")))))))
+
+;; Merge keys (<<: *a, or <<: [*a, *b]): each source is recorded at 0xfd + the mapping's path + 4-byte i (the level's index
+;; counts them); when the mapping closes, the keys of each source that it does not have yet are copied in, sources in order,
+;; so keys written in the mapping win, then earlier sources.
+(def yaml.mi (i) bytes (bytes 5 j (if (== j 0) 0 (band (shr i (* 8 (- 4 j))) 255)))) ; a merge record's suffix: sorts before the mapping's own entries
+(def yaml.merge ((s bytes) (x yaml.st) q) yaml.st ; the value of a << key at q
+  (let l (== (bget s q 0) 91) (let a (if l (yaml.fskip s (+ q 1) -1) q)
+    (if (or (< a 0) (!= (bget s a 0) 42)) (yaml.bad x "a merge key needs an alias or a list of aliases" q)
+      (let e (yaml.tokend s a 1) (with yaml.st x (mode 23) (look (bytes.concat "\xfe" (bytes.slice s (+ a 1) e))) (pk "") (c (with yaml.cs (. yaml.st c x) (kq e) (kc l)))))))))
+(def yaml.mrec ((s bytes) (x yaml.st) (ex bytes)) yaml.st ; a merge source's anchor is ex: record it, then the next alias or the line's end
+  (let k (- (. yaml.st dep x) 1) (let q (. yaml.cs kq (. yaml.st c x)) (let ls (. yaml.st ls x)
+    (if (or (== (len ex) 0) (== (bget ex 0 0) 118)) (yaml.bad x "a merge source must be an anchored mapping" q)
+      (let y (with yaml.st x (lv (yaml.next x k)) (pk (bytes.concat (bytes.concat "\xfd" (get (. yaml.st sp x) k "")) (yaml.mi (yaml.ti x k 0)))) (pv ex))
+        (if (not (. yaml.cs kc (. yaml.st c x))) (let r (yaml.eol s q ls) (if (< r 0) (yaml.bad x "expected the end of the line" q) (with yaml.st y (p r) (mode 0))))
+          (let f (yaml.fskip s q -1) (let c (bget s f 0)
+            (if (== c 93) (let r (yaml.eol s (+ f 1) ls) (if (< r 0) (yaml.bad x "expected the end of the line" f) (with yaml.st y (p r) (mode 0))))
+              (let a (if (== c 44) (yaml.fskip s (+ f 1) -1) -1)
+                (if (or (< a 0) (!= (bget s a 0) 42)) (yaml.bad x "a merge key needs an alias or a list of aliases" f)
+                  (let e (yaml.tokend s a 1) (with yaml.st y (look (bytes.concat "\xfe" (bytes.slice s (+ a 1) e))) (c (with yaml.cs (. yaml.st c y) (kq e)))))))))))))))))
+(def yaml.mnext ((x yaml.st) (k bytes) (v bytes)) yaml.st ; k: the next merge record at or after kt, v its source
+  (let d (- (. yaml.st dep x) 1) (let base (bytes.concat "\xfd" (get (. yaml.st sp x) d ""))
+    (if (and (and (== (len k) (+ (len base) 5)) (== (bget k (len base) 1) 0)) (bytes.starts-with k base))
+      (with yaml.st x (mode 24) (c (with yaml.cs (. yaml.st c x) (kt (bytes.concat k "\x00")) (anc v) (sq (bytes.concat v "\x00")) (ka "\xff"))))
+      (yaml.pop (with yaml.st x (lv (set (. yaml.st lv x) d (band (get (. yaml.st lv x) d 0) 16777215)))) (. yaml.st p x) (. yaml.cs ret (. yaml.st c x)))))))
+(def yaml.mtop ((x yaml.st) (k bytes)) bytes ; the mapping's path + the first part of k below the source
+  (let anc (. yaml.cs anc (. yaml.st c x)) (bytes.concat (get (. yaml.st sp x) (- (. yaml.st dep x) 1) "") (bytes.slice k (len anc) (yaml.part-end k (len anc))))))
+(def yaml.mcopy ((x yaml.st) (k bytes) (v bytes) (ex bytes)) yaml.st ; k: the next entry of the source at or after sq, v its value, ex what the mapping has at its key
+  (let c (. yaml.st c x) (let anc (. yaml.cs anc c) (let rel (bytes.slice k (len anc) (len k)) (let mp (get (. yaml.st sp x) (- (. yaml.st dep x) 1) "")
+    (if (not (and (> (len k) (len anc)) (bytes.starts-with k anc))) (with yaml.st x (mode 21) (pk ""))
+    (if (>= (. yaml.cs copies c) (. yaml.cs cap c)) (yaml.bad x "too many alias copies" (. yaml.st p x))
+    (let c2 (with yaml.cs c (sq (bytes.concat k "\x00")) (copies (+ (. yaml.cs copies c) 1)))
+      (if (bytes.starts-with rel (. yaml.cs ka c)) (with yaml.st x (pk "") (c c2))
+      (if (< (yaml.part-end rel 0) (len rel)) (with yaml.st x (pk (bytes.concat mp rel)) (pv v) (c c2))
+      (if (> (len ex) 0) (with yaml.st x (pk "") (c (with yaml.cs c2 (ka rel))))
+        (with yaml.st x (pk (bytes.concat mp rel)) (pv v) (c (with yaml.cs c2 (ka "\xff")))))))))))))))
+(def yaml.flow ((s bytes) (x yaml.st)) yaml.st ; the next entry of the flow collection on top, or its end
+  (let k (- (. yaml.st dep x) 1) (let n (yaml.tn x k 0) (let q (yaml.fskip s (. yaml.st p x) n)
+    (if (< q 0) (yaml.bad x (yaml.fskip-err q) (. yaml.st p x)) (let c (bget s q -1)
+      (if (== (yaml.tk x k 0) 3)
+        (if (== c 93) (yaml.go x q 8)
+          (let si (yaml.ti x k 0) (let pt (bytes.concat (get (. yaml.st sp x) k "") (yaml.is si)) (let y (with yaml.st x (lv (yaml.next x k)))
+            (if (yaml.flowkey s q n) (yaml.to (yaml.push y pt 5 n 0 "t") q 10) (with yaml.st (yaml.want y pt n 0) (p q) (mode 13) (pk "")))))))
+        (if (== c 125) (yaml.go x q 8) (yaml.go x q 10)))))))))
+(def yaml.close ((s bytes) (x yaml.st)) yaml.st
+  (let p (. yaml.st p x) (let k (- (. yaml.st dep x) 1) (if (!= (bget s p 0) (if (== (yaml.tk x k 0) 3) 93 125)) (yaml.bad x "mismatched bracket" p)
+    (yaml.pop x (+ p 1) (if (and (> k 0) (>= (yaml.tk x (- k 1) 0) 3)) 14 4))))))
+(def yaml.fkey ((s bytes) (x yaml.st)) yaml.st ; a flow mapping key at p
+  (let p (. yaml.st p x) (let k (- (. yaml.st dep x) 1) (let n (yaml.tn x k 0) (let top (get (. yaml.st sp x) k "")
+  (let q0 (yaml.props s p 1) (let c0 (bget s q0 -1) (let d0 (bget s (+ q0 1) -1)
+  (let q (if (and (== c0 63) (or (yaml.wsend d0) (yaml.isfi d0))) (yaml.fskip s (+ q0 1) n) q0)
+  (if (< q 0) (yaml.bad x (yaml.fskip-err q) p) (let c (bget s q -1)
+  (if (== c 42) (let e (yaml.tokend s q 1) (let f (yaml.fskip s e n) (if (< f 0) (yaml.bad x (yaml.fskip-err f) p) (let kc (== (bget s f 0) 58)
+      (with yaml.st x (mode 16) (look (bytes.concat "\xfe" (bytes.slice s (+ q 1) e))) (pk "") (c (with yaml.cs (. yaml.st c x) (kc kc) (kq (+ f kc)) (ka "") (ret 11))))))))
+    (let r (if (or (== c 34) (== c 39)) (yaml.quoted s q n) (if (== c 58) (new yaml.sc "" q "") (if (yaml.pstart s q 1) (yaml.plain s q n 1) (yaml.fail "expected a key" q))))
+      (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) (. yaml.sc e r))
+        (let f (yaml.fskip s (. yaml.sc e r) n) (if (< f 0) (yaml.bad x (yaml.fskip-err f) p)
+          (let kc (== (bget s f 0) 58) (let kp (bytes.concat top (yaml.ks (. yaml.sc v r)))
+            (with yaml.st x (mode 11) (look kp) (kp kp) (pk "") (c (with yaml.cs (. yaml.st c x) (kt (. yaml.sc v r)) (ka (yaml.panchor s p 1)) (kc kc) (kq (+ f kc)))))))))))))))))))))))
+(def yaml.fkchk ((x yaml.st) (ex bytes)) yaml.st
+  (if (> (len ex) 0) (yaml.bad x "key defined twice" (. yaml.st p x))
+    (let ka (. yaml.cs ka (. yaml.st c x)) (if (. yaml.cs kc (. yaml.st c x))
+      (let wb (yaml.want x (. yaml.st kp x) (yaml.tn x (- (. yaml.st dep x) 1) 0) 0) (with yaml.st wb (p (. yaml.cs kq (. yaml.st c x))) (mode 12) (pk (if (> (len ka) 0) (bytes.concat "\xfe" ka) "")) (pv (bytes.concat "vs" (. yaml.cs kt (. yaml.st c x)))) (c (with yaml.cs (. yaml.st c wb) (ka "")))))
+      (if (== (yaml.tk x (- (. yaml.st dep x) 1) 0) 5) (yaml.bad x "expected : after a key" (. yaml.cs kq (. yaml.st c x)))
+        (with yaml.st x (p (. yaml.cs kq (. yaml.st c x))) (mode 14) (pk (. yaml.st kp x)) (pv "n")))))))
+(def yaml.fval ((s bytes) (x yaml.st)) yaml.st
+  (let q (yaml.fskip s (. yaml.st p x) (yaml.tn x (- (. yaml.st dep x) 1) 0))
+    (if (< q 0) (yaml.bad x (yaml.fskip-err q) (. yaml.st p x)) (let c (bget s q -1)
+      (if (or (or (== c 44) (== c 93)) (== c 125)) (yaml.node x "n" q 14) (yaml.go x q 13))))))
+(def yaml.fnode ((s bytes) (x yaml.st)) yaml.st ; the pending node of a flow collection at p
+  (let p (. yaml.st p x) (let ch (bget s p -1) (let n (yaml.tn x (- (. yaml.st dep x) 1) 0) (let pt (. yaml.st pt x)
+    (if (or (== ch 91) (== ch 123)) (yaml.to (yaml.push x pt (if (== ch 91) 3 4) n 0 (if (== ch 91) (yaml.va 0) "t")) (+ p 1) 7)
+    (if (or (== ch 38) (== ch 33)) (let f (yaml.fskip s (yaml.tokend s p 1) n) (if (< f 0) (yaml.bad x (yaml.fskip-err f) p) (with yaml.st (yaml.prop s x p 1) (p f))))
+    (if (== ch 42) (yaml.alias s x p 1 14)
+    (if (or (or (== ch 44) (== ch 93)) (== ch 125)) (if (. yaml.st pr x) (yaml.node x (yaml.empty x) p 14) (yaml.bad x "expected a value" p))
+    (if (or (== ch 34) (== ch 39)) (let r (yaml.quoted s p n) (if (> (len (. yaml.sc err r)) 0) (yaml.bad x (. yaml.sc err r) p) (yaml.node x (bytes.concat "s" (. yaml.sc v r)) (. yaml.sc e r) 14)))
+    (if (yaml.pstart s p 1) (let r (yaml.plain s p n 1) (yaml.node x (if (. yaml.st tg x) (bytes.concat "s" (. yaml.sc v r)) (yaml.resolve (. yaml.sc v r))) (. yaml.sc e r) 14))
+      (yaml.bad x "expected a value" p))))))))))))
+(def yaml.fafter ((s bytes) (x yaml.st)) yaml.st
+  (let k (- (. yaml.st dep x) 1) (let q (yaml.fskip s (. yaml.st p x) (yaml.tn x k 0)) (let tk (yaml.tk x k 0)
+    (if (< q 0) (yaml.bad x (yaml.fskip-err q) (. yaml.st p x)) (let c (bget s q -1)
+      (if (== tk 5) (with yaml.st x (p q) (dep k) (pk ""))
+      (if (== c 44) (yaml.go x (+ q 1) 7)
+      (if (== c (if (== tk 3) 93 125)) (yaml.go x q 8) (yaml.bad x "expected , or a closing bracket" q))))))))))
+(def yaml.end ((s bytes) (x yaml.st)) yaml.st ; ending a document: its pending node, then its open collections, one per step
+  (if (. yaml.st pend x) (yaml.node x (yaml.empty x) (. yaml.st p x) 15)
+    (if (> (. yaml.st dep x) 0) (yaml.pop x (. yaml.st p x) 15)
+      (with yaml.st x (mode (if (< (. yaml.st p x) (len s)) 0 9)) (pk "") (c (with yaml.cs (. yaml.st c x) (docs (+ (. yaml.cs docs (. yaml.st c x)) (. yaml.cs dopen (. yaml.st c x)))) (dopen 0)))))))
+(def yaml.step ((s bytes) (x yaml.st) (ex bytes) (k bytes) (v bytes)) yaml.st
+  (let m (. yaml.st mode x)
+    (if (== m 0) (yaml.line s x) (if (== m 1) (yaml.cont s x) (if (== m 2) (yaml.key s x) (if (== m 3) (yaml.kchk s x ex) (if (== m 4) (yaml.after s x)
+    (if (== m 6) (yaml.acopy x k v) (if (== m 7) (yaml.flow s x) (if (== m 8) (yaml.close s x) (if (== m 10) (yaml.fkey s x) (if (== m 11) (yaml.fkchk x ex)
+    (if (== m 12) (yaml.fval s x) (if (== m 13) (yaml.fnode s x) (if (== m 14) (yaml.fafter s x) (if (== m 15) (yaml.end s x)
+    (if (== m 16) (yaml.kalias x ex) (if (== m 17) (yaml.kfrom x ex) (if (== m 18) (yaml.xkchk s x ex)
+    (if (== m 21) (yaml.mnext x k v) (if (== m 23) (yaml.mrec s x ex) (if (== m 24) (yaml.mcopy x k v ex) (yaml.a1 x ex)))))))))))))))))))))))
+(rec yaml.lp (x yaml.st) (d db))
+(def yaml.reads (m) (or (or (== m 3) (== m 11)) (and (>= m 16) (and (!= m 21) (!= m 24))))) ; the modes that read look
+(def yaml.seeks ((x yaml.st) m) bytes (if (or (== m 6) (== m 24)) (. yaml.cs sq (. yaml.st c x)) (if (== m 21) (. yaml.cs kt (. yaml.st c x)) ""))) ; where the modes that scan seek
+(def yaml.parse ((t bytes)) yaml.doc
+  (let s (if (and (== (bget t 0 0) 239) (and (== (bget t 1 0) 187) (== (bget t 2 0) 191))) (bytes.slice t 3 (len t)) t) ; past a byte order mark
+  (if (not (bytes.utf8-ok s)) (new yaml.doc 0 "not UTF-8" 1 0 (db-empty))
+    (let cap (+ (* 4 (len s)) 100000)
+    (let L (while i 0 (+ (* 16 (+ (len s) 64)) cap) L (new yaml.lp (new yaml.st 0 0 0 0 0 "" -1 0 0 0 0 0 (arr 64 i "") (arr 64 i 0) "" "" "" ""
+                                                                        (new yaml.cs 0 0 0 0 "" "" "" 0 cap "" "" 0 0)) (db-empty))
+             (and (!= (. yaml.st mode (. yaml.lp x L)) 9) (== (len (. yaml.cs err (. yaml.st c (. yaml.lp x L)))) 0))
+             (let m (. yaml.st mode (. yaml.lp x L))
+               (let k (if (or (or (== m 6) (== m 21)) (== m 24)) (db-seek (. yaml.lp d L) (yaml.seeks (. yaml.lp x L) m) "") "") (let v (if (> (len k) 0) (db-get (. yaml.lp d L) k "") "")
+               (let ex (if (yaml.reads m) (db-get (. yaml.lp d L) (. yaml.st look (. yaml.lp x L)) "") (if (== m 24) (db-get (. yaml.lp d L) (yaml.mtop (. yaml.lp x L) k) "") ""))
+                 (let y (yaml.step s (. yaml.lp x L) ex k v) (new yaml.lp y (if (> (len (. yaml.st pk y)) 0) (db-put (. yaml.lp d L) (. yaml.st pk y) (. yaml.st pv y)) (. yaml.lp d L)))))))))
+      (let x (. yaml.lp x L) (let ok (and (== (. yaml.st mode x) 9) (== (len (. yaml.cs err (. yaml.st c x))) 0)) (let p (min (. yaml.st p x) (len s))
+        (new yaml.doc ok (if ok "" (if (> (len (. yaml.cs err (. yaml.st c x))) 0) (. yaml.cs err (. yaml.st c x)) "too complex")) (if ok 0 (+ 1 (bytes.count-byte (bytes.slice s 0 p) 10))) (. yaml.cs docs (. yaml.st c x)) (. yaml.lp d L))))))))))
+
+;; Reading values.
+(def yaml.value ((v bytes)) yaml.v
+  (let k (bget v 0 0) (if (== (len v) 0) (make yaml.v none) (if (== k 110) (make yaml.v null) (if (== k 115) (make yaml.v str (bytes.slice v 1 (len v)))
+    (if (== k 105) (make yaml.v int (yaml.be v 1 8)) (if (== k 102) (make yaml.v float (bits->f (yaml.be v 1 8)))
+    (if (== k 98) (make yaml.v bool (bget v 1 0)) (if (== k 97) (make yaml.v arr (yaml.be v 1 4)) (make yaml.v map))))))))))
+(rec yaml.pp (path bytes) (p int) (bad int))
+(def yaml.path ((q bytes)) bytes ; "a.b[2].\"c.d\"" as a path below a document: keys split at dots ("..." quotes one), [n] indexes
+  (let r (while i 0 (+ (len q) 1) r (new yaml.pp "" 0 0) (and (< (. yaml.pp p r) (len q)) (== (. yaml.pp bad r) 0))
+    (let p (. yaml.pp p r) (let path (. yaml.pp path r) (let c (bget q p 0)
+      (if (== c 91) (let e (while j (+ p 1) (len q) e (+ p 1) (yaml.dig (bget q e 0)) (+ e 1))
+          (if (or (== e (+ p 1)) (!= (bget q e 0) 93)) (new yaml.pp path p 1)
+            (let n (+ e 1) (new yaml.pp (bytes.concat path (yaml.is (bytes.parse-int (bytes.slice q (+ p 1) e)))) (+ n (== (bget q n 0) 46)) 0))))
+        (let qt (== c 34) (let a (+ p qt) (let e (while j a (len q) e a (let d (bget q e 0) (if qt (!= d 34) (and (!= d 46) (!= d 91)))) (+ e 1))
+          (if (and qt (!= (bget q e 0) 34)) (new yaml.pp path p 1)
+            (let n (+ e qt) (new yaml.pp (bytes.concat path (yaml.ks (bytes.slice q a e))) (+ n (== (bget q n 0) 46)) 0)))))))))))
+    (if (. yaml.pp bad r) "\xff" (. yaml.pp path r))))
+(def yaml.get-in ((doc yaml.doc) i (q bytes)) yaml.v (yaml.value (db-get (. yaml.doc d doc) (bytes.concat (yaml.is i) (yaml.path q)) "")))
+(def yaml.get ((doc yaml.doc) (q bytes)) yaml.v (yaml.get-in doc 0 q))
+(def yaml.str ((doc yaml.doc) (q bytes) (dflt bytes)) bytes (case yaml.v (yaml.get doc q) (str (s) s) (none () dflt) (null () dflt) (int (i) dflt) (float (f) dflt) (bool (b) dflt) (arr (n) dflt) (map () dflt)))
+(def yaml.int ((doc yaml.doc) (q bytes) dflt) (case yaml.v (yaml.get doc q) (int (i) i) (none () dflt) (null () dflt) (str (s) dflt) (float (f) dflt) (bool (b) dflt) (arr (n) dflt) (map () dflt)))
+(def yaml.float ((doc yaml.doc) (q bytes) (dflt float)) float (case yaml.v (yaml.get doc q) (float (f) f) (int (i) (int->f i)) (none () dflt) (null () dflt) (str (s) dflt) (bool (b) dflt) (arr (n) dflt) (map () dflt)))
+(def yaml.bool ((doc yaml.doc) (q bytes) dflt) (case yaml.v (yaml.get doc q) (bool (b) b) (none () dflt) (null () dflt) (str (s) dflt) (int (i) dflt) (float (f) dflt) (arr (n) dflt) (map () dflt)))
+(def yaml.len ((doc yaml.doc) (q bytes)) (case yaml.v (yaml.get doc q) (arr (n) n) (none () 0) (null () 0) (str (s) 0) (int (i) 0) (float (f) 0) (bool (b) 0) (map () 0)))
+(rec yaml.kc (keys (arr bytes)) (k bytes) (n int))
+(def yaml.child ((d db) (base bytes) (k bytes)) bytes ; the first key-named child of base at or after key k, "" if none
+  (let c (db-seek d k "") (if (and (> (len c) (len base)) (and (bytes.starts-with c base) (== (bget c (len base) 0) 1)))
+    (bytes.slice c 0 (yaml.part-end c (len base))) "")))
+(def yaml.keys ((doc yaml.doc) (q bytes)) (arr bytes) ; the keys of a mapping of the first document, in byte order
+  (let d (. yaml.doc d doc) (let base (bytes.concat (yaml.is 0) (yaml.path q)) (let lo (bytes.concat base "\x01")
+    (let n (while i 0 (+ (db-count d) 1) st (new yaml.kc (arr 0 j "") (yaml.child d base lo) 0) (> (len (. yaml.kc k st)) 0)
+             (new yaml.kc (. yaml.kc keys st) (yaml.child d base (bytes.concat (. yaml.kc k st) "\xff")) (+ (. yaml.kc n st) 1)))
+      (. yaml.kc keys (for i 0 (. yaml.kc n n) st (new yaml.kc (arr (. yaml.kc n n) j "") (yaml.child d base lo) 0)
+        (new yaml.kc (set (. yaml.kc keys st) i (yaml.unks (. yaml.kc k st) (len base) (len (. yaml.kc k st)))) (yaml.child d base (bytes.concat (. yaml.kc k st) "\xff")) 0))))))))
+
+;; As JSON.  The keys below a path come in depth-first order, so each entry's text depends only on it and its neighbours:
+;; the brackets the previous entry leaves open and this one does not need, a comma, its key, its value ([ or { if the next
+;; entry is inside it).
+(rec yaml.kn (b bytes) (q int) (n int))
+(def yaml.kinds ((k bytes) a) yaml.kn ; for each part of path k from a: ] if it is an index, } if a key; n parts
+  (while i a (+ (len k) 1) st (new yaml.kn (bytes (- (len k) a) j 0) a 0) (< (. yaml.kn q st) (len k))
+    (let q (. yaml.kn q st) (new yaml.kn (bset (. yaml.kn b st) (. yaml.kn n st) (if (== (bget k q 0) 2) 93 125)) (yaml.part-end k q) (+ (. yaml.kn n st) 1)))))
+(def yaml.closers ((k bytes) a to) bytes ; the brackets that close the collections around path k deeper than to parts, innermost first
+  (let kn (yaml.kinds k a) (let n (. yaml.kn n kn) (if (<= n to) "" (bytes (- n to) j (bget (. yaml.kn b kn) (- (- n 1) j) 0))))))
+(def yaml.lastpart ((k bytes) a) (while i a (+ (len k) 1) q a (< (yaml.part-end k q) (len k)) (yaml.part-end k q)))
+(def yaml.jval ((v bytes)) bytes ; a scalar as JSON (.inf and .nan as null)
+  (let t (bget v 0 0) (if (== t 115) (json.quote (bytes.slice v 1 (len v))) (if (== t 105) (bytes.format-int (yaml.be v 1 8))
+    (if (== t 102) (let f (bits->f (yaml.be v 1 8)) (if (or (fnan f) (f== (f- f f) (f- f f))) (if (fnan f) "null" (f->bytes f)) "null"))
+    (if (== t 98) (if (bget v 1 0) "true" "false") "null"))))))
+(def yaml.jpiece ((d db) (P bytes) (C bytes) (N bytes) first a) bytes
+  (let cn (. yaml.kn n (yaml.kinds C a)) (let lp (yaml.lastpart C a) (let v (db-get d C "") (let t (bget v 0 0)
+  (let open (and (> (len N) (len C)) (bytes.starts-with N C))
+    (bytes.cat3 (if (or first (and (> (len C) (len P)) (bytes.starts-with C P))) "" (bytes.concat (yaml.closers P a cn) ","))
+      (if (and (> (len C) a) (== (bget C lp 0) 1)) (bytes.concat (json.quote (yaml.unks C lp (len C))) ":") "")
+      (if (== t 97) (if open "[" "[]") (if (== t 116) (if open "{" "{}") (yaml.jval v))))))))))
+(def yaml.json-at ((doc yaml.doc) i (q bytes)) bytes ; the value at path q of document i as JSON text (mapping keys in byte order), "null" if none
+  (let d (. yaml.doc d doc) (let X (bytes.concat (yaml.is i) (yaml.path q)) (let a (len X) (let lo (db-rank d X) (let hi (db-rank d (bytes.concat X "\x03"))
+    (if (or (>= lo hi) (not (bytes.eq (db-nth d lo "") X))) "null"
+      (bytes.concat (flat (- hi lo) j (let C (db-nth d (+ lo j) "") (yaml.jpiece d (if (== j 0) "" (db-nth d (+ lo (- j 1)) "")) C (if (< (+ lo (+ j 1)) hi) (db-nth d (+ lo (+ j 1)) "") "") (== j 0) a)))
+        (yaml.closers (db-nth d (- hi 1) "") a 0)))))))))
+(def yaml.json ((doc yaml.doc) i) bytes (yaml.json-at doc i ""))
+
+(def yaml.t-doc () bytes "# a service\nname: web\nimage: \"nginx:1.27\"\nreplicas: 3\nratio: .5\nenabled: yes\non: true\nports:\n- 80\n- 0x1BB\nlabels: {tier: front, zone: ~}\nenv:\n  - name: A\n    value: |\n      line 1\n      line 2\n  - name: B\n    value: >-\n      folded\n      text\nbase: &b {cpu: 1, mem: 2}\ncopy: *b\n")
+(test yaml-reads-a-document (let d (yaml.parse (yaml.t-doc)) (and (. yaml.doc ok d) (and (and (bytes.eq (yaml.str d "name" "") "web") (bytes.eq (yaml.str d "image" "") "nginx:1.27"))
+  (and (and (== (yaml.int d "replicas" 0) 3) (f== (yaml.float d "ratio" 0.0) 0.5)) (and (and (bytes.eq (yaml.str d "enabled" "") "yes") (yaml.bool d "on" 0))
+  (and (and (== (yaml.len d "ports") 2) (== (yaml.int d "ports[1]" 0) 443)) (and (and (bytes.eq (yaml.str d "labels.tier" "") "front") (case yaml.v (yaml.get d "labels.zone") (null () 1) (none () 0) (str (s) 0) (int (i) 0) (float (f) 0) (bool (b) 0) (arr (n) 0) (map () 0)))
+  (and (and (bytes.eq (yaml.str d "env[0].value" "") "line 1\nline 2\n") (bytes.eq (yaml.str d "env[1].value" "") "folded text"))
+    (and (== (yaml.int d "copy.mem" 0) 2) (== (len (yaml.keys d "copy")) 2)))))))))))
+(test yaml-json (let d (yaml.parse "a:\n  - [1, 'two', {b: null}]\n  - {}\nc: \"\\u00e9\"\n") (bytes.eq (yaml.json d 0) "{\"a\":[[1,\"two\",{\"b\":null}],{}],\"c\":\"\xc3\xa9\"}")))
+(test yaml-stream (let d (yaml.parse "%YAML 1.2\n---\na: 1\n...\n--- |\n  text\n---\n") (and (== (. yaml.doc docs d) 3)
+  (and (bytes.eq (yaml.json d 1) "\"text\\n\"") (bytes.eq (yaml.json d 2) "null")))))
+(def yaml.t-err ((t bytes)) bytes (. yaml.doc err (yaml.parse t)))
+(test yaml-refuses (and (and (bytes.eq (yaml.t-err "a: 1\na: 2\n") "key defined twice") (bytes.eq (yaml.t-err "a: *x\n") "unknown anchor"))
+  (and (and (bytes.eq (yaml.t-err "a: b: c\n") "a mapping cannot start on the line of its key") (bytes.eq (yaml.t-err "a: &x [*x]\n") "an alias inside its own anchor"))
+    (and (== (. yaml.doc line (yaml.parse "a: 1\nb:\n  - 1\n - 2\n")) 4) (bytes.eq (yaml.t-err "[a, b\n") "expected , or a closing bracket")))))
+(test yaml-alias-bomb (let d (yaml.parse "a: &a [1, 2, 3, 4, 5, 6, 7, 8, 9]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: [*e, *e, *e, *e, *e, *e, *e, *e, *e]\n")
+  (bytes.eq (. yaml.doc err d) "too many alias copies")))
+(test yaml-path-round-trip (and (bytes.eq (yaml.path "a.\"b.c\"[2]") (bytes.cat3 (yaml.ks "a") (yaml.ks "b.c") (yaml.is 2))) (bytes.eq (yaml.unks (yaml.ks "x\x00y") 0 (len (yaml.ks "x\x00y"))) "x\x00y")))
+(test yaml-merge-keys (let d (yaml.parse "a: &a {x: 1, y: 2}\nb: &b {y: 3, z: 4}\nc:\n  <<: [*a, *b]\n  x: 0\n") (and (. yaml.doc ok d)
+  (and (and (== (yaml.int d "c.x" 9) 0) (== (yaml.int d "c.y" 9) 2)) (and (== (yaml.int d "c.z" 9) 4) (== (len (yaml.keys d "c")) 3))))))

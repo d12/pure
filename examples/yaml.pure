@@ -1,0 +1,14 @@
+; load: lib/bytes.pure lib/json.pure lib/yaml.pure
+; YAML to JSON as a command: `pure run ... examples/yaml.pure ym.main [PATH] < FILE` prints each document of the stream as
+; one line of JSON, or with PATH (keys split at dots, [n] for items) the value there in the first document.  A stream that
+; is not YAML (or uses what lib/yaml.pure refuses) prints the error and its line and exits 1.
+(rec ym.in (args (arr bytes)) (stdin bytes))
+(rec ym.out (out bytes) (code int))
+(def ym.main ((x ym.in)) ym.out
+  (let doc (yaml.parse (. ym.in stdin x)) (let q (get (. ym.in args x) 0 "")
+    (if (not (. yaml.doc ok doc)) (new ym.out (bytes.cat4 "error: line " (bytes.format-int (. yaml.doc line doc)) ": " (bytes.concat (. yaml.doc err doc) "\n")) 1)
+      (new ym.out (if (== (len q) 0) (flat (. yaml.doc docs doc) i (bytes.concat (yaml.json doc i) "\n")) (bytes.concat (yaml.json-at doc 0 q) "\n")) 0)))))
+(def ym.t-run ((s bytes) (q bytes)) bytes (. ym.out out (ym.main (new ym.in (arr 1 i q) s))))
+(test ym-path (bytes.eq (ym.t-run "a:\n  b: [1, {c: x}]\n" "a.b[1]") "{\"c\":\"x\"}\n"))
+(test ym-stream (bytes.eq (ym.t-run "--- 1\n--- [a, ~]\n" "") "1\n[\"a\",null]\n"))
+(test ym-error (== (. ym.out code (ym.main (new ym.in (arr 0 i "") "a: 1\na: 2\n"))) 1))
