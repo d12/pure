@@ -32,6 +32,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "competition_problem_id", "registration_id", "attempts", "zone_attempt", "top_attempt", "send_id", "created_at", "updated_at" FROM "competition_results" ORDER BY "id") TO 'competition_results.copy'
 \copy (SELECT "id", "competition_id", "registration_id", "competition_problem_id", "changed_by_id", "before", "after", "created_at" FROM "competition_score_changes" ORDER BY "id") TO 'competition_score_changes.copy'
 \copy (SELECT "id", "gym_id", "name", "slug", "description", "rules", "status", "starts_at", "ends_at", "created_by_id", "created_at", "updated_at", "scoring_settings", "finished_at", "visibility", "test_of_competition_id", "team_id", "points_rule" FROM "competitions" ORDER BY "id") TO 'competitions.copy'
+\copy (SELECT "id", "user_id", "gym_id", "kinds", "status", "summary", "progress", "storage_key", "byte_size", "error_message", "started_at", "finished_at", "expires_at", "created_at", "updated_at" FROM "data_exports" ORDER BY "id") TO 'data_exports.copy'
 \copy (SELECT "id", "user_id", "climb_comment_id", "created_at", "updated_at", "subject_type", "subject_id" FROM "fist_bumps" ORDER BY "id") TO 'fist_bumps.copy'
 \copy (SELECT "id", "user_id", "gym_id", "climbs_remaining", "created_at", "updated_at" FROM "free_tier_climb_allowances" ORDER BY "id") TO 'free_tier_climb_allowances.copy'
 \copy (SELECT "id", "gym_id", "user_id", "created_at", "updated_at", "can_access_dashboard", "can_manage_gym", "role" FROM "gym_admins" ORDER BY "id") TO 'gym_admins.copy'
@@ -148,6 +149,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.competition_results=competition_results.copy \
   --rows load.competition_score_changes=competition_score_changes.copy \
   --rows load.competitions=competitions.copy \
+  --rows load.data_exports=data_exports.copy \
   --rows load.fist_bumps=fist_bumps.copy \
   --rows load.free_tier_climb_allowances=free_tier_climb_allowances.copy \
   --rows load.gym_admins=gym_admins.copy \
