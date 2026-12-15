@@ -420,6 +420,53 @@
                                 (let d7 (tm-saved c (with team_memberships m (birth_year y)) d5) (birth-event (iv-c c (. team_invitations invited_by_id v)) (team_memberships.get d7 id) y d7)) d5)
                         (ok-json d6 (roster-member d6 (team_memberships.get d6 id) (. mq im c) 1 0 (arr 0 i 0) -1))))))))))))))))))
 
+;; ---- guardianships
+(def gl-json ((l team_guardianships)) json ; TeamGuardianshipBlueprint internal
+  (json.obj (json.f+ (json.f "id" (json.int (. team_guardianships id l))) (json.f+ (json.f "athlete_membership_id" (json.int (. team_guardianships athlete_membership_id l)))
+    (json.f+ (json.f "guardian_membership_id" (json.int (. team_guardianships guardian_membership_id l))) (json.f "relationship" (json.nstr (. team_guardianships relationship l))))))))
+(def gl-row ((c mq) id (role bytes)) team_memberships ; team.memberships.active.<role>s.find(id), id 0 if not
+  (let m (mem c id) (if (and (== (. team_memberships team_id m) (. teams id (. mq t c))) (bytes.eq (. team_memberships status m) "active") (mrole m role)) m (zero team_memberships))))
+(def gl-link ((x cx) (c mq) head) http.tx ; POST .../guardianships { guardian_membership_id, athlete_membership_id, relationship? }
+  (let q (. cx q x) (let d (. mq d c) (let now (. mq now c)
+    (let g (gl-row c (params.to-i (params.str q "guardian_membership_id")) "guardian") (let a (gl-row c (params.to-i (params.str q "athlete_membership_id")) "athlete")
+      (if (not head) (fail d 403 (team-error x "roster.head_coaches_link_parents"))
+        (== (. team_memberships id g) 0) (fail d 404 (not-found x "team_membership" (params.str q "guardian_membership_id")))
+        (== (. team_memberships id a) 0) (fail d 404 (not-found x "team_membership" (params.str q "athlete_membership_id")))
+        (let f (adult-refusal x c g "guardian")
+          (if (> (len (. rf code f)) 0) (refused d 422 (. rf code f) (. rf text f))
+            (let gid (. team_memberships id g) (let aid (. team_memberships id a) (let had (team_guardianships.has-by-guardian_membership_id-athlete_member-f8bf5b d gid aid)
+              (let rel (if (has-key q "relationship") (bytes.trim (params.str q "relationship")) "")
+                (let l0 (if had (team_guardianships.by-guardian_membership_id-athlete_member-f8bf5b d gid aid)
+                          (with team_guardianships (team_guardianships.blank) (id (team_guardianships.next-id d)) (guardian_membership_id gid) (athlete_membership_id aid) (created_at now) (updated_at now)))
+                  (let l1 (if (has-key q "relationship") (with team_guardianships l0 (relationship rel)) l0)
+                    (let l2 (if (or had (> (len (. team_guardianships relationship l1)) 0)) l1
+                              (let s (. team_memberships former_guardian_relationships a) (let at (json.field s 0 (bytes.format-int gid))
+                                (with team_guardianships l1 (relationship (if (and (>= at 0) (== (json.kind s at) 4)) (json.str-at s at) ""))))))
+                      (let l3 (if (and had (not (bytes.eq (. team_guardianships relationship l2) (. team_guardianships relationship l0)))) (with team_guardianships l2 (updated_at now)) l2)
+                        (let d1 (case team_guardianships.saved (team_guardianships.save d l3) (ok (z) z) (taken (z) d))
+                          (let d2 (if had d1
+                                    (let d3 (chat-event-on c "linked" g (arr 2 i (if (== i 0) "athlete_membership_id" "athlete_name"))
+                                              (arr 2 i (if (== i 0) (bytes.format-int aid) (let n (rs-uname c (. team_memberships user_id a)) (if (== (len n) 0) "null" (json.quote n))))) d1)
+                                      (let d4 (guardian-added (with mq c (d d3)) g a d3)
+                                        (let pu (. team_memberships user_id g) (let au (. team_memberships user_id a)
+                                          (if (or (== pu au) (not (iv-minor c a)) (kid-user c au) (not (tm-ok d4 g))
+                                                  (for i 0 (min (team_memberships.by-user_id.count d4 au) 200) h 0 (or h (let own (. team_memberships id (team_memberships.by-user_id.nth d4 au i))
+                                                    (for j 0 (min (notifications.by-post.count d4 "TeamMembership" own) 500) k 0 (or k (let n (notifications.by-post.nth d4 "TeamMembership" own j)
+                                                      (and (== (. notifications user_id n) pu) (bytes.eq (. notifications type n) "Notification::TeamProfileHidden")))))))))
+                                            d4
+                                            (iv-tmn c pu "profile_hidden_child" "Notification::TeamProfileHidden" aid (ae.fill (ae.text (iv-ulang d4 pu) "tmn.profile_hidden_child") "name" (rs-name c au)) d4)))))))
+                            (tx d2 (http.json 201 (json.bytes (gl-json (team_guardianships.get d2 (. team_guardianships id l3)))))))))))))))))))))))))
+(def gl-unlink ((x cx) (c mq) head) http.tx ; POST .../guardianships/:id/destroy
+  (let q (. cx q x) (let d (. mq d c) (let id (route.id q 7)
+    (if (not head) (fail d 403 (team-error x "roster.head_coaches_unlink_parents"))
+      (not (and (team_guardianships.has d id) (== (. team_memberships team_id (mem c (. team_guardianships athlete_membership_id (team_guardianships.get d id)))) (. teams id (. mq t c)))))
+        (fail d 404 (not-found x "record" ""))
+      (let l (team_guardianships.get d id) (let gid (. team_guardianships guardian_membership_id l) (let aid (. team_guardianships athlete_membership_id l)
+        (let d1 (links-del (arr 1 i l) (remember c (arr 1 i l) "unlinked" d))
+          (let g (team_memberships.get d1 gid)
+            (let d2 (if (and (bytes.eq (. team_memberships status g) "active") (not (tm-ok d1 g))) (notify-removed c (arr 1 i gid) (cut-off (with mq c (d d1)) (arr 1 i gid) aid "unlinked" d1)) d1)
+              (ok-json d2 (json.obj (json.f "ok" (json.bool 1)))))))))))))))
+
 ;; ---- routes
 (def member-of ((x cx) (c mq) upd head) team_memberships ; RosterController#member: an active row, or for a head coach's birth-year-only update a removed athlete row; id 0 for none
   (let q (. cx q x) (let d (. mq d c) (let id (route.id q 7)
@@ -436,6 +483,7 @@
         (let head (or mgr (mrole vm "head_coach")) (let upd (bytes.eq (route.seg q 8) "update")
           (if (not (or mgr (mrole vm "head_coach,coach"))) (fail d 403 (team-error x "common.coaches_only"))
             (archived c) (fail d 422 (team-error x "common.team_archived"))
+            (bytes.eq (route.seg q 6) "guardianships") (if (bytes.eq (route.seg q 8) "destroy") (gl-unlink x c head) (gl-link x c head))
             (in-csv "approve,decline" (route.seg q 8))
               (let id (route.id q 7) (if (and (> id 0) (team_memberships.has d id) (== (. team_memberships team_id (team_memberships.get d id)) tid) (bytes.eq (. team_memberships status (team_memberships.get d id)) "pending_approval"))
                 (if (bytes.eq (route.seg q 8) "approve") (roster-approve x c (team_memberships.get d id) head mgr) (roster-decline x c (team_memberships.get d id) head))
@@ -447,6 +495,7 @@
                 (roster-remove x c r head mgr)))))))))))))))
 (def roster-calls ((x cx)) http.tx
   (let q (. cx q x)
-    (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove") (route.post q "/api/gyms/:gym/teams/:team/members/:id/approve") (route.post q "/api/gyms/:gym/teams/:team/members/:id/decline")) (roster-route x)
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove") (route.post q "/api/gyms/:gym/teams/:team/members/:id/approve") (route.post q "/api/gyms/:gym/teams/:team/members/:id/decline")
+          (route.post q "/api/gyms/:gym/teams/:team/guardianships") (route.post q "/api/gyms/:gym/teams/:team/guardianships/:id/destroy")) (roster-route x)
       (route.post q "/api/gyms/:gym/teams/:team/leave") (team-leave x)
       (comp-calls x))))
