@@ -16,7 +16,8 @@
  * come: one that was rejected, or that was live and has been passed (the files moved on: the later version runs),
  * is decided at once from a history the workers share, and an unknown one waits at most --reload-wait-ms.  A message
  * that cannot run is answered by --trap with the input's `stale` field saying why. */
-static int rl_on, rl_poll = 20, rl_wait = 2000; static double rl_last;
+static int rl_on, rl_poll = 20, rl_wait = 2000; static double rl_last; /* rl_on: 1 --reload (follow the files), 2 --swap (production: look only when told, SIGHUP) */
+static volatile sig_atomic_t rl_hup; static void rl_hup_sig(int sig) { (void)sig; rl_hup = 1; }
 static H rl_live, rl_tried; static char rl_hex[33], rl_dhex[33]; static int rl_bad; static char rl_err[480];
 static u64 rl_reloads, rl_rejects; static double rl_last_ms;
 static H *rl_dfh; static char **rl_dtxt; static size_t *rl_dlen; static struct stat *rl_seen; /* the disk as last read */
@@ -31,7 +32,7 @@ static void rl_event(int wd, const char *name) {
     for (int i = 0; i < ld_n; i++) if (!rl_dirty[i] && (wd < 0 || (rl_wd[i] == wd && !strcmp(rl_bname[i], name)))) { rl_dirty[i] = 1; rl_ndirty++; }
 }
 static void rl_watch(int ep) { /* in each worker (after the fork: an inotify queue is drained by one reader) */
-    if (!rl_on) return; rl_wfd = os_watch_open(); if (rl_wfd < 0) return;
+    if (rl_on != 1) return; rl_wfd = os_watch_open(); if (rl_wfd < 0) return;
     rl_wd = xmalloc(ld_n * sizeof(int)); rl_dirty = xcalloc(ld_n, 1); rl_bname = xmalloc(ld_n * sizeof(char *));
     for (int i = 0; i < ld_n; i++) { const char *p = ld_paths[i], *sl = strrchr(p, '/'); char d[4096];
         if (sl) snprintf(d, sizeof d, "%.*s", (int)(sl - p) ? (int)(sl - p) : 1, p); else snprintf(d, sizeof d, ".");
@@ -259,6 +260,11 @@ static void rl_check(int force) {
 }
 /* the framer asked for version w: 1 run the message, 0 park it, -1 answer it with --trap (why) */
 static int rl_want(const char *w, size_t n, Conn *c, char *why, size_t wn) {
+    if (rl_on == 2) { /* --swap: a request never makes the server read its files; the live version, or one it passed, runs */
+        if (n == 6 && !memcmp(w, "latest", 6)) return 1;
+        if (!strncmp(rl_hex, w, n)) return 1; RlEnt *e = rl_find(w, n);
+        if (e && e->st == 2) { snprintf(why, wn, "version %.*s was not swapped in: %s; still serving %s", (int)n, w, e->err, rl_hex); return -1; }
+        if (e) return 1; snprintf(why, wn, "version %.*s is not live (live version %s); pure serve --swap changes version only when told (SIGHUP)", (int)n, w, rl_hex); return -1; }
     if (n == 6 && !memcmp(w, "latest", 6)) {
         if (!rl_on) { snprintf(why, wn, "latest: pure serve runs without --reload, so it does not follow the files; live version %s", rl_hex); return -1; }
         rl_check(1); if (rl_bad) { snprintf(why, wn, "the files on disk (version %s) were not loaded: %s; still serving %s", rl_dhex, rl_err, rl_hex); return -1; }
@@ -281,7 +287,7 @@ static void rl_park_del(Conn *c) { if (!c->parked) return; c->parked = 0; for (i
 static void ready_add(Conn *c, int dead); static void run_conn(Conn *c);
 static void fs_rescan(void);
 static void rl_turn(void) { /* once per loop turn: look at the files; parked messages try again at every look */
-    if (!rl_on) return; double t = now(); fs_rescan();
+    if (rl_on != 1) return; double t = now(); fs_rescan();
     if (rl_wfd >= 0) { H v = rl_live; rl_check(0); if (!rl_npark || (heq(v, rl_live) && (t - rl_last) * 1e3 < rl_poll)) return; rl_last = t; }
     else { if ((t - rl_last) * 1e3 < rl_poll) return; rl_check(0); }
     if (!rl_npark) return; int n = rl_npark; Conn **p = xmalloc(n * sizeof *p); memcpy(p, rl_park, n * sizeof *p);
@@ -289,6 +295,6 @@ static void rl_turn(void) { /* once per loop turn: look at the files; parked mes
     for (int i = 0; i < n; i++) { run_conn(p[i]); ready_add(p[i], 0); }
     free(p);
 }
-static int rl_wait_ms(void) { if (!rl_on) return -1; double t = now();
+static int rl_wait_ms(void) { if (rl_on != 1) return -1; double t = now();
     if (rl_wfd >= 0) { int w = 1000 - (int)((t - rl_full) * 1e3); if (rl_npark) { int p = rl_poll - (int)((t - rl_last) * 1e3); if (p < w) w = p; } return w < 0 ? 0 : w; } /* events wake the loop; parked messages still time out */
     int w = rl_poll - (int)((t - rl_last) * 1e3); return w < 0 ? 0 : w; }
