@@ -158,6 +158,21 @@ static int fmt_arity_bad(FN *l) {
     if (fmt_is(h, "and") || fmt_is(h, "or")) return bad + (m < 3);
     return bad;
 }
+/* Lines whose indentation disagrees with their depth: for two consecutive code lines, a deeper start should sit further
+ * right, an equal one at the same column, a shallower one further left.  Agents indent what they mean, so among repairs
+ * that read the same to the arity check, the one that makes the parens agree with the indentation is the slipped line. */
+static int fmt_indent_bad(const char *s, size_t n) {
+    int bad = 0, d = 0, pd = -1, pc = -1; size_t i = 0;
+    while (i < n) { int c = 0; while (i < n && s[i] == ' ') { c++; i++; }
+        int code = i < n && s[i] != '\n' && s[i] != ';' && s[i] != ')';
+        if (code) { if (pd >= 0 && ((c > pc) != (d > pd) || (c == pc) != (d == pd))) bad++; pd = d; pc = c; }
+        for (; i < n && s[i] != '\n'; i++) { char ch = s[i];
+            if (ch == ';') { while (i < n && s[i] != '\n') i++; break; }
+            if (ch == '"') { for (i++; i < n && s[i] != '"'; i++) if (s[i] == '\\') i++; continue; }
+            if (ch == '(') d++; else if (ch == ')') d--; }
+        i++; }
+    return bad;
+}
 /* Where in a top-level form a miscounted run of ) is.  Agents edit by replacing text, so the slip is a run of ) at the
  * end of some line inside the form, not at its end where the column-0 rule (fmt_fix_parens) puts the repair.  For each
  * form whose count is off by 1 or 2, try the edit at the end of every line of it: keep the edits after which the form
@@ -193,7 +208,7 @@ static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, cons
             FN *top = fmt_parse(t.p, t.n); int lists = 0; for (int q = 0; q < top->nk; q++) lists += top->kid[q]->k == 1;
             if (*fmt_err || lists != 1) { fmt_free(top); continue; }
             int v = 0; for (int q = 0; q < top->nk; q++) v += fmt_arity_bad(top->kid[q]);
-            fmt_sus_n = 0; fmt_sus_at = 0; for (int q = 0; q < top->nk; q++) fmt_suspect(top->kid[q]); v = v * 64 + (fmt_sus_n < 63 ? fmt_sus_n : 63); fmt_free(top); /* then indentation that contradicts the parens */
+            fmt_sus_n = 0; fmt_sus_at = 0; for (int q = 0; q < top->nk; q++) fmt_suspect(top->kid[q]); int ib = fmt_indent_bad(t.p, t.n); v = (v * 256 + (ib < 255 ? ib : 255)) * 64 + (fmt_sus_n < 63 ? fmt_sus_n : 63); fmt_free(top); /* then indentation that contradicts the parens */
             if (v < best) { best = v; nb = 0; }
             if (v == best) { if (nb < 3) { bl[nb] = lines[e]; bo[nb] = at; } nb++; } }
         free(t.p); *fmt_err = 0;
