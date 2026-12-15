@@ -10,6 +10,7 @@ pure fmt FILES...          # rewrite in place (prints each file it changed)
 pure fmt --check FILES...  # exit 1 and name the files that are not formatted
 pure fmt -                 # stdin to stdout (what editors call)
 pure fmt --parens FILES... # only report lines whose indentation contradicts the parens
+pure fmt --fix-parens FILES... # repair miscounted close parens (column-0 rule), then the --parens check
 pure fmt --width N ...     # line width, default 100
 ```
 
@@ -67,6 +68,14 @@ the compiler says `2: (let x value body): let takes 3, given 2`, and now adds
 The hint is printed after any error while loading a file (`die_hint` in `src/base.c`); `pure fmt --parens`
 runs only the check. For an unclosed form it points inside the form, at the first line that went wrong, not at
 the end of the file.
+
+**Miscounted closers.** Agents most often miscount the run of `)))))` that ends a form (an eval builder spent 9 of
+its 32 tool calls counting them by hand). Every top-level form starts in column 0 and nothing nested does, so the
+count is determined: every form still open where a `(` starts in column 0 closes at the end of the last code line
+before it, and a `)` with nothing open is one too many. On such an error the compiler prints each edit
+(`a.pure:4: hint: add 1 ) at the end of the line: the (def a.f form opened at line 2 is not closed before the form
+at line 5`), and `pure fmt --fix-parens FILE` makes them (`fmt_fix_parens` in `src/fmt.c`), then runs the
+indentation check on the result, which still catches a paren misplaced inside a form.
 
 ## `pure lsp`: the language server
 
