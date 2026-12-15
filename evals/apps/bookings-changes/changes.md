@@ -1,6 +1,6 @@
 # bookings: change requests
 
-The service in `SPEC.md` is live. Make these four changes, in order. Each one amends `SPEC.md`: where a change says nothing, `SPEC.md` still holds, and everything that worked before keeps working except where a change says otherwise. Requirement ids are `CHG-n`; the scenarios are examples, not the test cases.
+The service in `SPEC.md` is live. Make these four changes, in order, and keep its data across the upgrade (CHG-5). Each one amends `SPEC.md`: where a change says nothing, `SPEC.md` still holds, and everything that worked before keeps working except where a change says otherwise. Requirement ids are `CHG-n`; the scenarios are examples, not the test cases.
 
 ## Change 1
 
@@ -48,3 +48,8 @@ It counts the room's **confirmed** bookings whose `start`, in the room's local t
 
 ### Requirement: CHG-4 The admin books for a user
 `POST /bookings` by the admin SHALL be allowed (it was `forbidden`) when the body names the user with `user_id`: an integer naming an existing user, validated after `waitlist` (`validation` with field `user_id` if missing or invalid). The booking belongs to that user (its `user_id`, their visibility and list) and is created by the BKG-11 rules, except that the quota (rule 3) is not checked. For a user's own request `user_id` stays an unknown member (it fails as one). A booking the admin made counts toward the user's quota afterwards like any other. Idempotency keys (BKG-18) work for the admin too, as the admin's own keys, independent of every user's.
+
+## Throughout
+
+### Requirement: CHG-5 Upgrade in place
+The changed service SHALL start on a `DATA_DIR` written by the service as it was before these changes (this repository's first commit) and keep everything in it: users and tokens, rooms (read back with `buffer` 0), bookings (with `checked_in` null), the id sequences and idempotency keys (a response remembered before CHG-2 may be replayed without `checked_in`). The grader only starts `run`, so any upgrade step SHALL happen inside it.
