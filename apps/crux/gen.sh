@@ -6,7 +6,7 @@ set -e
 CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
-  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys,community_leaderboard_point_events,idempotency_keys,gym_subscriptions,climb_angle_grades,teams,team_memberships,team_guardianships,team_safeguarding_events,minor_profile_defaults \
+  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys,community_leaderboard_point_events,idempotency_keys,gym_subscriptions,climb_angle_grades,teams,team_memberships,team_guardianships,team_safeguarding_events,minor_profile_defaults,gym_foot_rules,gym_info_pages,gym_info_page_views \
   ${CRUX_DROP:-} \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
@@ -26,6 +26,7 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'user_blocks=(index by-blocker blocker_id)' \
   --clause 'climb_angle_grades=(index by-climb climb_id)' \
   --clause 'teams=(index by-gym gym_id)' \
+  --clause 'climbs=(index by-team team_id)' \
   --clause 'team_memberships=(index by-team team_id)' \
   --clause 'team_guardianships=(index by-guardian guardian_membership_id)' \
   --clause 'team_safeguarding_events=(index by-subject subject_membership_id)'

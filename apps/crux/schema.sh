@@ -24,7 +24,10 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "climb_comment_id", "created_at", "updated_at", "subject_type", "subject_id" FROM "fist_bumps" ORDER BY "id") TO 'fist_bumps.copy'
 \copy (SELECT "id", "gym_id", "user_id", "created_at", "updated_at", "can_access_dashboard", "can_manage_gym", "role" FROM "gym_admins" ORDER BY "id") TO 'gym_admins.copy'
 \copy (SELECT "id", "user_id", "gym_id", "created_at", "updated_at" FROM "gym_follows" ORDER BY "id") TO 'gym_follows.copy'
+\copy (SELECT "id", "gym_id", "name", "created_at", "updated_at" FROM "gym_foot_rules" ORDER BY "id") TO 'gym_foot_rules.copy'
 \copy (SELECT "id", "gym_id", "name", "min_v_grade", "max_v_grade", "color", "position" FROM "gym_grades" ORDER BY "id") TO 'gym_grades.copy'
+\copy (SELECT "id", "user_id", "gym_id", "created_at", "updated_at" FROM "gym_info_page_views" ORDER BY "id") TO 'gym_info_page_views.copy'
+\copy (SELECT "id", "gym_id", "enabled", "content", "created_at", "updated_at", "content_updated_at" FROM "gym_info_pages" ORDER BY "id") TO 'gym_info_pages.copy'
 \copy (SELECT "id", "old_slug", "gym_id", "created_at", "updated_at" FROM "gym_slug_redirects" ORDER BY "id") TO 'gym_slug_redirects.copy'
 \copy (SELECT "id", "gym_id", "responsible_user_id", "plan_name", "stripe_subscription_id", "active", "created_at", "updated_at", "free_climbs_remaining", "trial_ends_at", "exempt_from_qty_validation", "trial_extended_at", "trial_started_on", "trial_source" FROM "gym_subscriptions" ORDER BY "id") TO 'gym_subscriptions.copy'
 \copy (SELECT "id", "name", "scanned_photo_wall", "cloudflare_image_id", "predicted_holds_json", "image_height", "image_width", "angle_adjustable", "minimum_angle", "maximum_angle", "deleted_at", "gym_id", "created_at", "updated_at", "default_wall", "active_climb_id", "current_photo_id", "active_climb_activated_at", "angles", "active_climb_angle" FROM "gym_walls" ORDER BY "id") TO 'gym_walls.copy'
@@ -63,7 +66,10 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/l
   --rows load.fist_bumps=fist_bumps.copy \
   --rows load.gym_admins=gym_admins.copy \
   --rows load.gym_follows=gym_follows.copy \
+  --rows load.gym_foot_rules=gym_foot_rules.copy \
   --rows load.gym_grades=gym_grades.copy \
+  --rows load.gym_info_page_views=gym_info_page_views.copy \
+  --rows load.gym_info_pages=gym_info_pages.copy \
   --rows load.gym_slug_redirects=gym_slug_redirects.copy \
   --rows load.gym_subscriptions=gym_subscriptions.copy \
   --rows load.gym_walls=gym_walls.copy \
