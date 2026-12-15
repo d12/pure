@@ -9,10 +9,10 @@
 (def ta.main ((x ta.in)) ta.out
   (lets args (. ta.in args x) files (sys.positional args (arr 1 i "--min")) min (sys.option args "--min" "1")
     (if (or (!= (len files) 1) (not (bytes.is-int min))) (ta.fail "usage: tally FILE [--min N]\n" 64)
-      (if (== (. ta.in step x) 0) (new ta.out "" "" 0 1 files)
+      (== (. ta.in step x) 0) (new ta.out "" "" 0 1 files)
         (let f (get (. ta.in files x) 0 (zero sys.file))
           (if (not (. sys.file ok f)) (ta.fail (bytes.cat3 "error: cannot read " (. sys.file path f) "\n") 1)
-            (new ta.out (ta.report (sys.lines (. sys.file data f)) (bytes.parse-int min)) "" 0 0 (arr 0 i ""))))))))
+            (new ta.out (ta.report (sys.lines (. sys.file data f)) (bytes.parse-int min)) "" 0 0 (arr 0 i "")))))))
 (def ta.report ((lines (arr bytes)) min) bytes
   (lets ls (sort.bytes lines) n (len ls)
     (bytes.join (arr n i
@@ -24,12 +24,12 @@
 (def ta.none () (arr sys.file) (arr 0 i (zero sys.file)))
 (test ta-asks-to-read (bytes.eq (get (. ta.out read (ta.run (arr 1 i "f") 0 (ta.none))) 0 "") "f"))
 (test ta-usage (== (. ta.out code (ta.run (arr 0 i "") 0 (ta.none))) 64))
-(test ta-counts (bytes.eq (. ta.out out (ta.run (arr 3 i (if (== i 0) "f" (if (== i 1) "--min" "2"))) 1 (arr 1 i (new sys.file "f" 1 "b\na\nb\n"))))
+(test ta-counts (bytes.eq (. ta.out out (ta.run (arr 3 i (if (== i 0) "f" (== i 1) "--min" "2")) 1 (arr 1 i (new sys.file "f" 1 "b\na\nb\n"))))
   "     2  b\n"))
 (test ta-unreadable (== (. ta.out code (ta.run (arr 1 i "f") 1 (arr 1 i (new sys.file "f" 0 "")))) 1))
 
 ; Collections without recursion (docs/language.md, section 6): the idioms the table there names, checked here.
-(def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (if (== i 1) "ann" (if (== i 2) "bo" (if (== i 3) "ann" "cy"))))))
+(def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (== i 1) "ann" (== i 2) "bo" (== i 3) "ann" "cy")))
 (def ta.vals () (arr int) (arr 5 i (* 10 (+ i 1))))
 (def ta.sum-by ((keys (arr bytes)) (vals (arr int))) (arr int) ; per distinct key, in order of first appearance
   (lets g (sort.group-bytes keys) (for i 0 (len keys) s (arr (sort.groups g) j 0) (let d (get g i 0) (set s d (+ (get s d 0) (get vals i 0)))))))

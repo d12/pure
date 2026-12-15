@@ -23,7 +23,7 @@
     (if (== d 32768) (case.at t cp) (+ cp (if (>= d 32768) (- d 65536) d)))))
 (def case.at ((t bytes) cp) ; cp's image: a code point (>= 0), or -1 - d for the pool string d (offset << 8 | length)
   (let o (case.entry t cp) (let k (bget t (+ o 3) 0) (let d (case.u32 t (+ o 4)) (let sd (if (>= d 2147483648) (- d 4294967296) d)
-    (if (== k 3) (+ cp sd) (if (== k 5) (if (band (- cp (case.u24 t o)) 1) cp (+ cp sd)) (if (== k 4) (- -1 d) cp))))))))
+    (if (== k 3) (+ cp sd) (== k 5) (if (band (- cp (case.u24 t o)) 1) cp (+ cp sd)) (== k 4) (- -1 d) cp))))))
 (def case.has ((t bytes) cp) (== (bget t (+ (case.entry t cp) 3) 0) 1)) ; a property table: is cp in it?
 (def case.cased (cp) (case.has (casedata.cased) cp))
 (def case.ignorable (cp) (case.has (casedata.ignorable) cp))
@@ -34,12 +34,12 @@
 (def case.sigma ((cps (arr int)) i) ; the image of a capital sigma at i: final or not
   (let b (while j 0 i r -1 (and (< r 0) (< j i)) (let c (get cps (- (- i 1) j) 0) (if (case.ignorable c) -1 c)))
     (let n (len cps) (let a (while j (+ i 1) n r -2 (== r -2) (let c (get cps j 0) (if (case.ignorable c) -2 c)))
-      (if (and (and (>= b 0) (case.cased b)) (or (< a 0) (not (case.cased a)))) 962 963)))))
+      (if (and (>= b 0) (case.cased b) (or (< a 0) (not (case.cased a)))) 962 963)))))
 (def case.lower-img ((cps (arr int)) i) (let c (get cps i 0) (if (== c 931) (case.sigma cps i) (case.low (casedata.lower) (casedata.lower-low) c))))
-(def case.w (r) (if (< r 0) (band (- -1 r) 255) (if (< r 128) 1 (if (< r 2048) 2 (if (< r 65536) 3 4))))) ; bytes of an image's UTF-8
+(def case.w (r) (if (< r 0) (band (- -1 r) 255) (< r 128) 1 (< r 2048) 2 (< r 65536) 3 4)) ; bytes of an image's UTF-8
 (def case.b (r k) ; byte k of it (images are valid code points: they come from valid text or U+FFFD)
   (if (< r 0) (bget (casedata.pool) (+ (shr (- -1 r) 8) k) 0) (let w (case.w r)
-    (if (== w 1) r (if (== k 0) (bor (if (== w 2) 192 (if (== w 3) 224 240)) (shr r (* 6 (- w 1)))) (bor 128 (band (shr r (* 6 (- (- w 1) k))) 63)))))))
+    (if (== w 1) r (== k 0) (bor (if (== w 2) 192 (== w 3) 224 240) (shr r (* 6 (- w 1)))) (bor 128 (band (shr r (* 6 (- (- w 1) k))) 63))))))
 (def case.write ((im (arr int))) bytes ; the images' UTF-8: widths summed, then each written in place
   (let n (len im) (let m (for i 0 n t 0 (+ t (case.w (get im i 0))))
     (. bytes.out b (for i 0 n st (new bytes.out (bytes m k 0) 0)
@@ -62,5 +62,5 @@
 (test case-dotted-i (bytes-same (case.lower "İ") "i\xcc\x87"))
 (test case-title (and (bytes-same (case.title "hello wORLD ǆemal") "Hello World ǅemal") (bytes-same (case.title "o'neil 3rd") "O'Neil 3Rd")))
 (test case-invalid (bytes-same (case.upper "a\xffb") "A\xef\xbf\xbdB"))
-(prove case-ascii-image (r) (or (or (< r 0) (>= r 128)) (and (== (case.w r) 1) (== (case.b r 0) r))))
+(prove case-ascii-image (r) (or (< r 0) (>= r 128) (and (== (case.w r) 1) (== (case.b r 0) r))))
 (prove case-width-in-range (r) (or (< r 0) (and (>= (case.w r) 1) (<= (case.w r) 4))))

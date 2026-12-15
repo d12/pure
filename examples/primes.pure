@@ -36,6 +36,6 @@
     (and (== (primes.main.work (new primes.seg 1000 2000)) (primes.slow 1000 2000)) (== (primes.main.work (new primes.seg 7 8)) 1))))
 (test primes-splits-and-sums
   (let o (primes.main (new primes.in (arr 2 i (if (== i 0) "5000000" "--jobs=3")) 0 (arr 0 i 0)))
-    (and (and (== (len (. primes.out work o)) 3) (== (. primes.out jobs o) 3))
+    (and (== (len (. primes.out work o)) 3) (== (. primes.out jobs o) 3)
       (and (== (. primes.seg hi (get (. primes.out work o) 2 (new primes.seg 0 0))) 5000000)
         (bytes-same (. primes.out out (primes.main (new primes.in (arr 1 i "10") 1 (arr 2 i (+ i 4))))) "9\n")))))

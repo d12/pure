@@ -18,15 +18,15 @@
     (find (q) (new gs.step (with gs.model m (query q) (waiting (+ (. gs.model waiting m) 1))) (make gs.req wait)))
     (pause () (let w (max 0 (- (. gs.model waiting m) 1))
       (if (> w 0) (gs.stay (with gs.model m (waiting w))) ; another keystroke came since: its own pause asks
-        (if (bytes.eq (. gs.model query m) (. gs.model asked m)) (gs.stay (with gs.model m (waiting 0)))
-          (new gs.step (with gs.model m (waiting 0) (out (+ (. gs.model out m) 1)) (asked (. gs.model query m))) (make gs.req ask (. gs.model query m)))))))
+        (bytes.eq (. gs.model query m) (. gs.model asked m)) (gs.stay (with gs.model m (waiting 0)))
+          (new gs.step (with gs.model m (waiting 0) (out (+ (. gs.model out m) 1)) (asked (. gs.model query m))) (make gs.req ask (. gs.model query m))))))
     (found (ok b) (let o (max 0 (- (. gs.model out m) 1))
       (if (> o 0) (gs.stay (with gs.model m (out o))) ; a later request is still out: this reply is stale
-        (if (not ok) (gs.stay (with gs.model m (out 0) (failed 1)))
-          (gs.stay (with gs.model m (out 0) (failed 0) (raw b) (shown (. gs.model asked m))))))))))
+        (not ok) (gs.stay (with gs.model m (out 0) (failed 1)))
+          (gs.stay (with gs.model m (out 0) (failed 0) (raw b) (shown (. gs.model asked m)))))))))
 (def gs.decode ((e ui.ev)) gs.event
-  (if (ui.is e "find") (make gs.event find (. ui.ev value e)) (if (ui.is e "pause") (make gs.event pause)
-    (if (ui.is e "found") (make gs.event found (ui.ok e) (. ui.ev value e)) (make gs.event ignore)))))
+  (if (ui.is e "find") (make gs.event find (. ui.ev value e)) (ui.is e "pause") (make gs.event pause)
+    (ui.is e "found") (make gs.event found (ui.ok e) (. ui.ev value e)) (make gs.event ignore)))
 (def gs.wire ((m gs.model) (r gs.req)) (arr ui.fx)
   (case gs.req r
     (none () (ui.none))
@@ -46,10 +46,10 @@
 (def gs.results ((m gs.model)) html
   (let s (. gs.model raw m) (let st (cl.starts s (json.field s 0 "gyms")) (let n (json.int-at s (json.field s 0 "totalCount") 0)
     (if (. gs.model failed m) (html.el "p" (html.attr "class" "cw-muted") (html.text (gs.s m (make gs.t failed))))
-      (if (and (== (len st) 0) (> (len (. gs.model shown m)) 0)) (html.el "p" (html.attr "class" "cw-muted") (html.text (gs.s m (make gs.t no-results))))
+      (and (== (len st) 0) (> (len (. gs.model shown m)) 0)) (html.el "p" (html.attr "class" "cw-muted") (html.text (gs.s m (make gs.t no-results))))
         (html.cat (html.el "ul" (html.attr "class" "cw-gyms") (html.join (arr (len st) i (gs.row s (get st i -1)))))
           (if (> n (len st)) (html.el "p" (html.attr "class" "cw-muted") (html.text (gs.s m (make gs.t more))))
-            (html.empty)))))))))
+            (html.empty))))))))
 (def gs.view ((m gs.model)) html
   (html.el "div" (html.attr "class" "cw-app") (html.cat4
     (html.el "header" (html.attr "class" "cw-bar") (html.el "div" (html.no-attrs) (html.el "h1" (html.no-attrs) (html.text (gs.s m (make gs.t find-gym))))))
@@ -80,7 +80,7 @@
 (test gs-typing-waits-for-a-pause (let m (gs.run (gs.run (gs.m0) (ui.msg "find" "" "gr")) (ui.msg "find" "" "gra"))
   (and (not (gs.asks (gs.req-of m (ui.msg "pause" "" "")) "gr")) (gs.asks (gs.req-of (gs.run m (ui.msg "pause" "" "")) (ui.msg "pause" "" "")) "gra"))))
 (test gs-reply-shows-gyms (let p (gs.page (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "gra")) (ui.msg "pause" "" "")) (ui.msg "found" "200" (gs.reply))))
-  (and (and (bytes.contains p "href=\"/w/gyms/granite-hall/climbs\"") (bytes.contains p "Élan &lt;Boulders&gt;"))
+  (and (bytes.contains p "href=\"/w/gyms/granite-hall/climbs\"") (bytes.contains p "Élan &lt;Boulders&gt;")
     (bytes.contains p "Type to find more gyms"))))
 (test gs-stale-reply-dropped (let m (gs.run (gs.run (gs.run (gs.run (gs.run (gs.m0) (ui.msg "find" "" "g")) (ui.msg "pause" "" "")) (ui.msg "find" "" "gx")) (ui.msg "pause" "" ""))
     (ui.msg "found" "200" (gs.reply))) ; the reply to "g" arrives while "gx" is out
@@ -102,6 +102,6 @@
 ; at 0 and update keeps it there or above)
 (prove gs-shows-only-the-latest (w o (q bytes) (a bytes) (ok int) (b bytes))
   (let m2 (. gs.step model (gs.update (gs.m w o q a) (make gs.event found ok b)))
-    (or (or (not ok) (or (< o 0) (> o 1))) (and (bytes-same (. gs.model raw m2) b) (bytes-same (. gs.model shown m2) a)))))
+    (or (not ok) (or (< o 0) (> o 1)) (and (bytes-same (. gs.model raw m2) b) (bytes-same (. gs.model shown m2) a)))))
 (prove wrong-gs-every-reply-shows (w o (q bytes) (a bytes) (b bytes))
   (bytes-same (. gs.model raw (. gs.step model (gs.update (gs.m w o q a) (make gs.event found 1 b)))) b))

@@ -37,36 +37,36 @@
 (def s3.common ((r s3.raw)) ; 1 throttled, 2 server-error, 3 denied, 4 wrong-region, 5 no-bucket, 6 unreachable
   (let s (. s3.raw status r) (let c (s3.code r)
     (if (!= (. s3.raw transport r) 0) 6
-    (if (or (== s 429) (and (== s 503) (bytes.eq c "SlowDown"))) 1
-    (if (or (== s 500) (== s 503)) 2
-    (if (== s 403) 3
-    (if (or (== s 301) (and (== s 400) (bytes.eq c "AuthorizationHeaderMalformed"))) 4
-    (if (and (== s 404) (bytes.eq c "NoSuchBucket")) 5 0)))))))))
+    (or (== s 429) (and (== s 503) (bytes.eq c "SlowDown"))) 1
+    (or (== s 500) (== s 503)) 2
+    (== s 403) 3
+    (or (== s 301) (and (== s 400) (bytes.eq c "AuthorizationHeaderMalformed"))) 4
+    (and (== s 404) (bytes.eq c "NoSuchBucket")) 5 0))))
 (def s3.unquote ((e bytes)) bytes (if (and (> (len e) 1) (== (bget e 0 0) 34)) (bytes.slice e 1 (- (len e) 1)) e))
 
 (def s3.put-mold ((r s3.raw)) s3.put-out
   (let s (. s3.raw status r) (let k (s3.common r)
-    (if (== k 1) (make s3.put-out throttled) (if (== k 2) (make s3.put-out server-error s) (if (== k 3) (make s3.put-out denied (s3.code r))
-    (if (== k 4) (make s3.put-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.put-out no-bucket)
-    (if (== k 6) (make s3.put-out unreachable (. s3.raw transport r))
-    (if (and (== s 200) (> (len (. s3.raw etag r)) 0)) (make s3.put-out stored (s3.unquote (. s3.raw etag r)))
-    (if (== s 412) (make s3.put-out exists)
-      (make s3.put-out nonconforming s (. s3.raw body r)))))))))))))
+    (if (== k 1) (make s3.put-out throttled) (== k 2) (make s3.put-out server-error s) (== k 3) (make s3.put-out denied (s3.code r))
+    (== k 4) (make s3.put-out wrong-region (. s3.raw x-amz-bucket-region r)) (== k 5) (make s3.put-out no-bucket)
+    (== k 6) (make s3.put-out unreachable (. s3.raw transport r))
+    (and (== s 200) (> (len (. s3.raw etag r)) 0)) (make s3.put-out stored (s3.unquote (. s3.raw etag r)))
+    (== s 412) (make s3.put-out exists)
+      (make s3.put-out nonconforming s (. s3.raw body r))))))
 (def s3.get-mold ((r s3.raw)) s3.get-out
   (let s (. s3.raw status r) (let k (s3.common r)
-    (if (== k 1) (make s3.get-out throttled) (if (== k 2) (make s3.get-out server-error s) (if (== k 3) (make s3.get-out denied (s3.code r))
-    (if (== k 4) (make s3.get-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.get-out no-bucket)
-    (if (== k 6) (make s3.get-out unreachable (. s3.raw transport r))
-    (if (== s 200) (make s3.get-out found (. s3.raw body r) (s3.unquote (. s3.raw etag r)))
-    (if (and (== s 404) (bytes.eq (s3.code r) "NoSuchKey")) (make s3.get-out missing)
-      (make s3.get-out nonconforming s (. s3.raw body r)))))))))))))
+    (if (== k 1) (make s3.get-out throttled) (== k 2) (make s3.get-out server-error s) (== k 3) (make s3.get-out denied (s3.code r))
+    (== k 4) (make s3.get-out wrong-region (. s3.raw x-amz-bucket-region r)) (== k 5) (make s3.get-out no-bucket)
+    (== k 6) (make s3.get-out unreachable (. s3.raw transport r))
+    (== s 200) (make s3.get-out found (. s3.raw body r) (s3.unquote (. s3.raw etag r)))
+    (and (== s 404) (bytes.eq (s3.code r) "NoSuchKey")) (make s3.get-out missing)
+      (make s3.get-out nonconforming s (. s3.raw body r))))))
 (def s3.delete-mold ((r s3.raw)) s3.delete-out
   (let s (. s3.raw status r) (let k (s3.common r)
-    (if (== k 1) (make s3.delete-out throttled) (if (== k 2) (make s3.delete-out server-error s) (if (== k 3) (make s3.delete-out denied (s3.code r))
-    (if (== k 4) (make s3.delete-out wrong-region (. s3.raw x-amz-bucket-region r)) (if (== k 5) (make s3.delete-out no-bucket)
-    (if (== k 6) (make s3.delete-out unreachable (. s3.raw transport r))
-    (if (or (== s 204) (== s 200)) (make s3.delete-out deleted) ; S3 answers 204 whether or not the key existed
-      (make s3.delete-out nonconforming s (. s3.raw body r))))))))))))
+    (if (== k 1) (make s3.delete-out throttled) (== k 2) (make s3.delete-out server-error s) (== k 3) (make s3.delete-out denied (s3.code r))
+    (== k 4) (make s3.delete-out wrong-region (. s3.raw x-amz-bucket-region r)) (== k 5) (make s3.delete-out no-bucket)
+    (== k 6) (make s3.delete-out unreachable (. s3.raw transport r))
+    (or (== s 204) (== s 200)) (make s3.delete-out deleted) ; S3 answers 204 whether or not the key existed
+      (make s3.delete-out nonconforming s (. s3.raw body r))))))
 (contract s3.put s3.req s3.put-out s3.put-mold)
 (contract s3.get s3.req s3.get-out s3.get-mold)
 (contract s3.delete s3.req s3.delete-out s3.delete-mold)
@@ -86,13 +86,13 @@
 (def s3.head-mold ((h s3.head-raw)) s3.head-out ; a HEAD answer has no body, so no error code: 404 is missing (NoSuchBucket looks the same)
   (let s (. s3.head-raw status h) (let t (. s3.head-raw transport h)
     (if (!= t 0) (make s3.head-out unreachable t)
-    (if (or (== s 429) (== s 503)) (make s3.head-out throttled)
-    (if (== s 500) (make s3.head-out server-error s)
-    (if (== s 403) (make s3.head-out denied "")
-    (if (or (== s 301) (== s 400)) (make s3.head-out wrong-region (. s3.head-raw x-amz-bucket-region h))
-    (if (== s 404) (make s3.head-out missing)
-    (if (and (== s 200) (>= (s3.size (. s3.head-raw content-length h)) 0)) (make s3.head-out found (s3.size (. s3.head-raw content-length h)) (s3.unquote (. s3.head-raw etag h)))
-      (make s3.head-out nonconforming s "")))))))))))
+    (or (== s 429) (== s 503)) (make s3.head-out throttled)
+    (== s 500) (make s3.head-out server-error s)
+    (== s 403) (make s3.head-out denied "")
+    (or (== s 301) (== s 400)) (make s3.head-out wrong-region (. s3.head-raw x-amz-bucket-region h))
+    (== s 404) (make s3.head-out missing)
+    (and (== s 200) (>= (s3.size (. s3.head-raw content-length h)) 0)) (make s3.head-out found (s3.size (. s3.head-raw content-length h)) (s3.unquote (. s3.head-raw etag h)))
+      (make s3.head-out nonconforming s "")))))
 (contract s3.head s3.req s3.head-out s3.head-mold)
 
 ; ---- mold tests: raw responses as S3 sends them (bodies from the S3 error-response reference)

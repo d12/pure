@@ -35,10 +35,10 @@
         (if (< (bytes.find all c) 0) c ""))))))
 (def cf.multipart ((ps (arr cf.part)) (b bytes)) bytes
   (bytes.concat (bytes.join (arr (len ps) i (let p (get ps i (new cf.part "" "" "" ""))
-      (bytes.join (arr 9 j (if (== j 0) (bytes.cat3 "--" b "\r\nContent-Disposition: form-data; name=\"") (if (== j 1) (. cf.part name p)
-        (if (== j 2) "\"" (if (== j 3) (if (== (len (. cf.part filename p)) 0) "" (bytes.cat3 "; filename=\"" (. cf.part filename p) "\""))
-        (if (== j 4) "\r\n" (if (== j 5) (if (== (len (. cf.part type p)) 0) "" (bytes.cat3 "Content-Type: " (. cf.part type p) "\r\n"))
-        (if (== j 6) "\r\n" (if (== j 7) (. cf.part data p) "\r\n")))))))))))))
+      (bytes.join (arr 9 j (if (== j 0) (bytes.cat3 "--" b "\r\nContent-Disposition: form-data; name=\"") (== j 1) (. cf.part name p)
+        (== j 2) "\"" (== j 3) (if (== (len (. cf.part filename p)) 0) "" (bytes.cat3 "; filename=\"" (. cf.part filename p) "\""))
+        (== j 4) "\r\n" (== j 5) (if (== (len (. cf.part type p)) 0) "" (bytes.cat3 "Content-Type: " (. cf.part type p) "\r\n"))
+        (== j 6) "\r\n" (== j 7) (. cf.part data p) "\r\n"))))))
     (bytes.cat3 "--" b "--\r\n")))
 (def cf.form ((m bytes) (acct bytes) (rest bytes) (ps (arr cf.part)) timeout) cf.req
   (let b (cf.boundary ps) (cf.mk m acct rest "" (cf.multipart ps b) (bytes.concat "multipart/form-data; boundary=" b) timeout)))
@@ -49,24 +49,24 @@
 (def cf.image-upload-url ((acct bytes) (expiry bytes) signed) cf.req ; a one-time URL a browser uploads to; expiry: ISO 8601 UTC, 2 min to 6 h ahead
   (cf.form "POST" acct "images/v2/direct_upload" (arr 2 i (if (== i 0) (cf.field "requireSignedURLs" (cf.flag signed)) (cf.field "expiry" expiry))) 10000))
 (def cf.image-upload ((acct bytes) (name bytes) (type bytes) (data bytes) (meta bytes) signed) cf.req ; meta: a JSON object ("" for none)
-  (cf.form "POST" acct "images/v1" (arr (if (== (len meta) 0) 2 3) i (if (== i 0) (new cf.part "file" name type data) (if (== i 1) (cf.field "requireSignedURLs" (cf.flag signed)) (cf.field "metadata" meta)))) 30000))
+  (cf.form "POST" acct "images/v1" (arr (if (== (len meta) 0) 2 3) i (if (== i 0) (new cf.part "file" name type data) (== i 1) (cf.field "requireSignedURLs" (cf.flag signed)) (cf.field "metadata" meta))) 30000))
 (def cf.image-blob ((acct bytes) (id bytes)) cf.req (cf.mk "GET" acct (bytes.cat3 "images/v1/" (cf.seg id) "/blob") "" "" "" 15000)) ; the original file
 (def cf.image-delete ((acct bytes) (id bytes)) cf.req (cf.mk "DELETE" acct (bytes.concat "images/v1/" (cf.seg id)) "" "" "" 30000))
 (def cf.image-url ((hash bytes) (id bytes) (variant bytes)) bytes ; a public delivery URL
-  (bytes.join (arr 6 i (if (== i 0) "https://imagedelivery.net/" (if (== i 1) hash (if (== i 2) "/" (if (== i 3) id (if (== i 4) "/" variant))))))))
+  (bytes.join (arr 6 i (if (== i 0) "https://imagedelivery.net/" (== i 1) hash (== i 2) "/" (== i 3) id (== i 4) "/" variant))))
 ; a signed delivery URL for an image that requires one: sig is the hex HMAC-SHA256 of "/HASH/ID/VARIANT?exp=E" under the
 ; Images signing key, held by the runtime under --key KEYNAME; exp in Unix seconds
 (def cf.sign-input ((hash bytes) (id bytes) (variant bytes) exp) bytes
   (bytes.concat (bytes.slice (cf.image-url hash id variant) 25 1000000) (bytes.concat "?exp=" (bytes.format-int exp))))
 (def cf.signed-url ((hash bytes) (id bytes) (variant bytes) exp (tag bytes)) bytes
-  (bytes.join (arr 4 i (if (== i 0) (cf.image-url hash id variant) (if (== i 1) "?exp=" (if (== i 2) (bytes.concat (bytes.format-int exp) "&sig=") (bytes.hex tag)))))))
+  (bytes.join (arr 4 i (if (== i 0) (cf.image-url hash id variant) (== i 1) "?exp=" (== i 2) (bytes.concat (bytes.format-int exp) "&sig=") (bytes.hex tag)))))
 (def cf.signed-image-url ((keyname bytes) (hash bytes) (id bytes) (variant bytes) exp) bytes
   (cf.signed-url hash id variant exp (mac keyname (cf.sign-input hash id variant exp))))
 
 ; ---- Stream
 (def cf.stream-upload-url ((acct bytes) max-seconds (meta bytes)) cf.req ; a one-time basic upload URL (under 200 MB); meta: JSON object or ""
   (cf.mk "POST" acct "stream/direct_upload" ""
-    (bytes.join (arr 5 i (if (== i 0) "{\"maxDurationSeconds\":" (if (== i 1) (bytes.format-int max-seconds) (if (== i 2) (if (== (len meta) 0) "" ",\"meta\":") (if (== i 3) meta "}"))))))
+    (bytes.join (arr 5 i (if (== i 0) "{\"maxDurationSeconds\":" (== i 1) (bytes.format-int max-seconds) (== i 2) (if (== (len meta) 0) "" ",\"meta\":") (== i 3) meta "}")))
     "application/json" 10000))
 (def cf.stream-tus ((acct bytes) length (metadata bytes)) cf.req ; a resumable (tus) upload a browser continues at the answer's location
   (new cf.req "POST" (bytes.concat (cf.base acct) "stream") "direct_user=true" "" "" "" "1.0.0" (bytes.format-int length) metadata 10000))
@@ -83,7 +83,7 @@
     (let p (bytes.trim (bytes.split-nth h 44 i)) (if (bytes.starts-with p (bytes.concat name "=")) (bytes.slice p (+ 1 (len name)) (len p)) "")))))
 (def cf.hook-ok ((tag-of-input bytes) (header bytes) now-ms max-age) ; tag-of-input: the HMAC of (cf.hook-input header body)
   (let t (cf.hook-part header "time") (let s (cf.hook-part header "sig1")
-    (and (and (bytes.is-int t) (> (len t) 0))
+    (and (bytes.is-int t) (> (len t) 0)
       (and (<= (let dt (- (bytes.parse-int t) (/ now-ms 1000)) (if (< dt 0) (- 0 dt) dt)) max-age) (bytes.ct-eq (bytes.hex tag-of-input) (bytes.to-lower s)))))))
 (def cf.hook-input ((header bytes) (body bytes)) bytes (bytes.cat3 (cf.hook-part header "time") "." body))
 (def cf.stream-hook-ok ((keyname bytes) (header bytes) (body bytes) now-ms max-age)
@@ -95,8 +95,8 @@
   (cf.mk "POST" acct "browser-rendering/pdf" "" (bytes.cat3 (bytes.concat "{\"html\":" (json.quote html)) ",\"pdfOptions\":{\"printBackground\":true,\"preferCSSPageSize\":true}" (cf.render-opts)) "application/json" 120000))
 (def cf.screenshot ((acct bytes) (html bytes) w h quality) cf.req
   (cf.mk "POST" acct "browser-rendering/screenshot" ""
-    (bytes.join (arr 8 i (if (== i 0) (bytes.concat "{\"html\":" (json.quote html)) (if (== i 1) ",\"viewport\":{\"width\":" (if (== i 2) (bytes.cat3 (bytes.format-int w) ",\"height\":" (bytes.format-int h))
-      (if (== i 3) "},\"screenshotOptions\":{\"type\":\"jpeg\",\"quality\":" (if (== i 4) (bytes.format-int quality) (if (== i 5) ",\"fullPage\":false}" (if (== i 6) (cf.render-opts) "")))))))))
+    (bytes.join (arr 8 i (if (== i 0) (bytes.concat "{\"html\":" (json.quote html)) (== i 1) ",\"viewport\":{\"width\":" (== i 2) (bytes.cat3 (bytes.format-int w) ",\"height\":" (bytes.format-int h))
+      (== i 3) "},\"screenshotOptions\":{\"type\":\"jpeg\",\"quality\":" (== i 4) (bytes.format-int quality) (== i 5) ",\"fullPage\":false}" (== i 6) (cf.render-opts) "")))
     "application/json" 120000))
 
 ; ---- the contract
@@ -107,13 +107,13 @@
 (def cf.mold ((r cf.raw)) cf.out
   (let t (. cf.raw transport r) (let s (. cf.raw status r) (let b (. cf.raw body r)
     (if (!= t 0) (make cf.out unavailable t 0)
-    (if (or (== s 429) (and (>= s 500) (<= s 599))) (make cf.out unavailable 0 s)
-    (if (== s 404) (make cf.out missing)
-    (if (and (>= s 400) (<= s 499)) (make cf.out refused s b)
-    (if (or (< s 200) (> s 299)) (make cf.out nonconforming s b)
-    (if (not (cf.json-type (. cf.raw content-type r))) (make cf.out ok b (. cf.raw location r)) ; a file, or a tus creation (empty body)
-    (if (or (not (json.valid b)) (!= (json.bool-at b (json.field b 0 "success") 0) 1)) (make cf.out nonconforming s b)
-      (let a (json.field b 0 "result") (make cf.out ok (if (< a 0) "" (bytes.slice b (json.skip-ws b a) (json.end b a))) (. cf.raw location r))))))))))))))
+    (or (== s 429) (and (>= s 500) (<= s 599))) (make cf.out unavailable 0 s)
+    (== s 404) (make cf.out missing)
+    (and (>= s 400) (<= s 499)) (make cf.out refused s b)
+    (or (< s 200) (> s 299)) (make cf.out nonconforming s b)
+    (not (cf.json-type (. cf.raw content-type r))) (make cf.out ok b (. cf.raw location r)) ; a file, or a tus creation (empty body)
+    (or (not (json.valid b)) (!= (json.bool-at b (json.field b 0 "success") 0) 1)) (make cf.out nonconforming s b)
+      (let a (json.field b 0 "result") (make cf.out ok (if (< a 0) "" (bytes.slice b (json.skip-ws b a) (json.end b a))) (. cf.raw location r))))))))
 (contract cf.call cf.req cf.out cf.mold)
 
 (def cf.result ((o cf.out)) bytes (case cf.out o (ok (r l) r) (missing () "") (refused (s e) "") (unavailable (t s) "") (nonconforming (s b) "")))
@@ -127,18 +127,18 @@
 ; ---- tests (shapes from Cloudflare's API documentation; signatures checked against Python's hmac)
 (def cf.run (t s (b bytes) (ct bytes)) cf.out (cf.mold (new cf.raw t s b ct "")))
 (test cf-image-upload-url-request (let q (cf.image-upload-url "acct1" "2026-12-14T12:00:00Z" 1)
-  (and (and (bytes.eq (. cf.req path q) "/client/v4/accounts/acct1/images/v2/direct_upload") (bytes.eq (. cf.req method q) "POST"))
+  (and (bytes.eq (. cf.req path q) "/client/v4/accounts/acct1/images/v2/direct_upload") (bytes.eq (. cf.req method q) "POST")
     (let b (bytes.slice (. cf.req content-type q) 30 1000)
       (and (bytes.starts-with (. cf.req content-type q) "multipart/form-data; boundary=pure-cf-")
         (bytes.eq (. cf.req body q) (bytes.join (arr 3 i (if (== i 0) (bytes.cat3 "--" b "\r\nContent-Disposition: form-data; name=\"requireSignedURLs\"\r\n\r\ntrue\r\n")
-          (if (== i 1) (bytes.cat3 "--" b "\r\nContent-Disposition: form-data; name=\"expiry\"\r\n\r\n2026-12-14T12:00:00Z\r\n") (bytes.cat3 "--" b "--\r\n")))))))))))
+          (== i 1) (bytes.cat3 "--" b "\r\nContent-Disposition: form-data; name=\"expiry\"\r\n\r\n2026-12-14T12:00:00Z\r\n") (bytes.cat3 "--" b "--\r\n"))))))))))
 (test cf-boundary-avoids-content ; a file holding the boundary the hash would pick gets another
   (let ps (arr 1 i (new cf.part "file" "a.bin" "" "x")) (let b0 (cf.boundary ps)
     (let ps2 (arr 1 i (new cf.part "file" "a.bin" "" b0)) (< (bytes.find b0 (cf.boundary ps2)) 0)))))
 (test cf-image-upload-file (let q (cf.image-upload "a" "p.jpg" "image/jpeg" "\xff\xd8JPEG" "{\"user\":7}" 1)
   (and (>= (bytes.find (. cf.req body q) "name=\"file\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8JPEG\r\n") 0)
     (>= (bytes.find (. cf.req body q) "name=\"metadata\"\r\n\r\n{\"user\":7}\r\n") 0))))
-(test cf-paths (and (and (bytes.eq (. cf.req path (cf.image-delete "a" "x/y")) "/client/v4/accounts/a/images/v1/x%2Fy") (bytes.eq (. cf.req method (cf.stream-delete "a" "u1")) "DELETE"))
+(test cf-paths (and (bytes.eq (. cf.req path (cf.image-delete "a" "x/y")) "/client/v4/accounts/a/images/v1/x%2Fy") (bytes.eq (. cf.req method (cf.stream-delete "a" "u1")) "DELETE")
   (and (bytes.eq (. cf.req path (cf.stream-download "a" "u1")) "/client/v4/accounts/a/stream/u1/downloads")
     (let q (cf.stream-tus "a" 1048576 "name dGVzdA==") (and (bytes.eq (. cf.req query q) "direct_user=true") (and (bytes.eq (. cf.req upload-length q) "1048576") (bytes.eq (. cf.req tus-resumable q) "1.0.0")))))))
 (test cf-stream-upload-body (and (bytes.eq (. cf.req body (cf.stream-upload-url "a" 180 "{\"env\":\"production\"}")) "{\"maxDurationSeconds\":180,\"meta\":{\"env\":\"production\"}}")
@@ -149,10 +149,10 @@
   (and (bytes.eq (cf.upload-id o) "2cdc28f0-017a-49c4-9ed7-87056c83901") (bytes.eq (cf.upload-to o) "https://upload.imagedelivery.net/Vi7wi5KSItxGFsWRG2Us6Q/2cdc28f0"))))
 (test cf-file-body (bytes.eq (cf.result (cf.run 0 200 "%PDF-1.7 ..." "application/pdf")) "%PDF-1.7 ..."))
 (test cf-tus-location (bytes.eq (cf.location (cf.mold (new cf.raw 0 201 "" "" "https://upload.videodelivery.net/tus/90c68cb5cd4fd5350b1962279c90bec0?tusv2=true"))) "https://upload.videodelivery.net/tus/90c68cb5cd4fd5350b1962279c90bec0?tusv2=true"))
-(test cf-outcomes (and (and (cf.done (cf.run 0 404 "{}" "application/json")) (cf.retry (cf.run 0 503 "" "")))
-  (and (and (cf.retry (cf.run 2 0 "" "")) (not (cf.done (cf.run 0 200 "{\"success\":false,\"errors\":[]}" "application/json"))))
+(test cf-outcomes (and (cf.done (cf.run 0 404 "{}" "application/json")) (cf.retry (cf.run 0 503 "" ""))
+  (and (cf.retry (cf.run 2 0 "" "")) (not (cf.done (cf.run 0 200 "{\"success\":false,\"errors\":[]}" "application/json")))
     (case cf.out (cf.run 0 400 "{\"success\":false,\"errors\":[{\"code\":5400,\"message\":\"Bad request\"},{\"code\":10000,\"message\":\"Authentication error\"}]}" "application/json")
-      (refused (s e) (and (and (== s 400) (== (get (cf.codes e) 1 0) 10000)) (bytes.eq (cf.messages e) "Bad request; Authentication error")))
+      (refused (s e) (and (== s 400) (== (get (cf.codes e) 1 0) 10000) (bytes.eq (cf.messages e) "Bad request; Authentication error")))
       (ok (r l) 0) (missing () 0) (unavailable (t s) 0) (nonconforming (s b) 0)))))
 (test cf-stream-ready (let r "{\"uid\":\"u1\",\"readyToStream\":true,\"status\":{\"state\":\"ready\",\"pctComplete\":\"100.000000\"}}"
   (and (cf.ready r) (bytes.eq (cf.state r) "ready"))))
@@ -162,7 +162,7 @@
     "https://imagedelivery.net/hash1/img-1/public?exp=1797235200&sig=b515e8c49d00e63939bfe6e31d4dc827c214dffd169f4f4cd97c8c125d89a34a")))
 ; python3 -c "import hmac,hashlib;print(hmac.new(b'whsec-test',b'1797235200.{\"uid\":\"u1\"}',hashlib.sha256).hexdigest())"
 (test cf-stream-hook-vector (let h "time=1797235200,sig1=SIG" (let body "{\"uid\":\"u1\"}" (let tag (hmac-sha256 "whsec-test" (cf.hook-input h body))
-  (and (and (bytes.eq (cf.hook-input h body) "1797235200.{\"uid\":\"u1\"}") (not (cf.hook-ok tag h 1797235200000 3600)))
+  (and (bytes.eq (cf.hook-input h body) "1797235200.{\"uid\":\"u1\"}") (not (cf.hook-ok tag h 1797235200000 3600))
     (let h2 (bytes.concat "time=1797235200,sig1=" (bytes.hex tag))
       (and (cf.hook-ok tag h2 1797235300000 3600) (not (cf.hook-ok tag h2 1797245200000 3600)))))))))
 (test cf-signed-image-url-shape (bytes.starts-with (cf.signed-image-url "cf-images" "h" "i" "v" 10) "https://imagedelivery.net/h/i/v?exp=10&sig="))

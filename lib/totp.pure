@@ -29,7 +29,7 @@
     ; all three steps are computed whatever matches, so the time says nothing about which one did
     (let a (== g (totp.hotp key (- c 1) 6)) (let b (== g (totp.hotp key c 6)) (let e (== g (totp.hotp key (+ c 1) 6))
       (if (< g 0) -1
-        (if (and b (> c last)) c (if (and a (> (- c 1) last)) (- c 1) (if (and e (> (+ c 1) last)) (+ c 1) -1))))))))))
+        (and b (> c last)) c (and a (> (- c 1) last)) (- c 1) (and e (> (+ c 1) last)) (+ c 1) -1)))))))
 (def totp.secret ((entropy bytes)) bytes (bytes.slice (blake3 (bytes.concat "totp.secret " entropy)) 0 20))
 (def totp.b32 ((secret bytes)) bytes (let e (codec.b32 secret) (bytes.slice e 0 (bytes.index-of-byte (bytes.concat e "=") 61))))
 (def totp.uri ((issuer bytes) (account bytes) (secret bytes)) bytes
@@ -40,12 +40,12 @@
 ; ---- tests: RFC 6238 appendix B (SHA-1, 8 digits) and RFC 4226 appendix D
 (def totp.k () bytes "12345678901234567890")
 (def totp-at (t) bytes (totp.text (totp.hotp (totp.k) (/ t 30) 8) 8))
-(test totp-rfc6238 (and (and (bytes.eq (totp-at 59) "94287082") (bytes.eq (totp-at 1111111109) "07081804"))
-  (and (and (bytes.eq (totp-at 1111111111) "14050471") (bytes.eq (totp-at 1234567890) "89005924")) (and (bytes.eq (totp-at 2000000000) "69279037") (bytes.eq (totp-at 20000000000) "65353130")))))
-(test totp-rfc4226 (and (and (== (totp.hotp (totp.k) 0 6) 755224) (== (totp.hotp (totp.k) 1 6) 287082)) (== (totp.hotp (totp.k) 9 6) 520489)))
+(test totp-rfc6238 (and (bytes.eq (totp-at 59) "94287082") (bytes.eq (totp-at 1111111109) "07081804")
+  (and (bytes.eq (totp-at 1111111111) "14050471") (bytes.eq (totp-at 1234567890) "89005924") (and (bytes.eq (totp-at 2000000000) "69279037") (bytes.eq (totp-at 20000000000) "65353130")))))
+(test totp-rfc4226 (and (== (totp.hotp (totp.k) 0 6) 755224) (== (totp.hotp (totp.k) 1 6) 287082) (== (totp.hotp (totp.k) 9 6) 520489)))
 (test totp-code (bytes.eq (totp.code (totp.k) 59000) "287082"))
-(test totp-parse (and (and (== (totp.parse "287 082") 287082) (== (totp.parse "012345") 12345)) (and (== (totp.parse "28708") -1) (== (totp.parse "28708a") -1))))
-(test totp-match-window (and (and (== (totp.match (totp.k) "287082" 59000 0) 1) (== (totp.match (totp.k) "287082" 89000 0) 1))
+(test totp-parse (and (== (totp.parse "287 082") 287082) (== (totp.parse "012345") 12345) (and (== (totp.parse "28708") -1) (== (totp.parse "28708a") -1))))
+(test totp-match-window (and (== (totp.match (totp.k) "287082" 59000 0) 1) (== (totp.match (totp.k) "287082" 89000 0) 1)
   (and (== (totp.match (totp.k) "287082" 29000 -1) 1) (== (totp.match (totp.k) "287082" 119000 0) -1))))
 (test totp-match-once (== (totp.match (totp.k) "287082" 59000 1) -1))
 (test totp-uri (bytes.eq (totp.uri "Feed App" "ada@x" (totp.k)) "otpauth://totp/Feed%20App:ada%40x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Feed%20App&algorithm=SHA1&digits=6&period=30"))

@@ -23,8 +23,9 @@ static void why_show(const char *lead, WN *e, i64 v, int ty) {
 }
 static void why_walk(WN *e) {
     i64 v; int ty; const char *h = e->head >= 0 ? sym_name[e->head] : "";
-    if (!strcmp(h, "and") && e->nk == 3) { if (why_eval(e->k[1], &v, &ty) && v == 0) why_walk(e->k[1]); else why_walk(e->k[2]); return; }
-    if (!strcmp(h, "if") && e->nk == 4 && why_eval(e->k[1], &v, &ty)) { why_walk(e->k[v ? 2 : 3]); return; }
+    if (!strcmp(h, "and") && e->nk >= 3) { for (int i = 1; i < e->nk - 1; i++) if (why_eval(e->k[i], &v, &ty) && v == 0) { why_walk(e->k[i]); return; } why_walk(e->k[e->nk - 1]); return; }
+    if (!strcmp(h, "if") && e->nk >= 4 && e->nk % 2 == 0) { /* (if c1 e1 c2 e2 ... else): the arm taken */
+        for (int i = 1; i + 2 < e->nk; i += 2) { if (!why_eval(e->k[i], &v, &ty)) break; if (v) { why_walk(e->k[i + 1]); return; } if (i + 4 > e->nk) { why_walk(e->k[e->nk - 1]); return; } } }
     if (!strcmp(h, "let") && e->nk == 4 && e->k[1]->head < 0 && !e->k[1]->nk) { size_t n0 = why_pre.n; bprintf(&why_pre, "(let %.*s %.*s ", e->k[1]->n, e->k[1]->t, e->k[2]->n, e->k[2]->t); why_close++;
         why_walk(e->k[3]); why_pre.n = n0; why_close--; return; }
     if (why_eval(e, &v, &ty)) why_show("  false: ", e, v, ty); else printf("%s  false: %.*s\n", why_ind, e->n > 120 ? 120 : e->n, e->t);

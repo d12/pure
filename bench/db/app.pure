@@ -16,13 +16,13 @@
 (rec fs (heads (arr int)) (n int) (sum int) (b0 int))
 
 (def cat ((a bytes) (b bytes)) bytes (bytes.concat a b))
-(def sp ((a bytes) (b bytes)) bytes (bytes (+ (+ (len a) 1) (len b)) i (if (< i (len a)) (bget a i 0) (if (== i (len a)) 32 (bget b (- (- i (len a)) 1) 0)))))
+(def sp ((a bytes) (b bytes)) bytes (bytes (+ (+ (len a) 1) (len b)) i (if (< i (len a)) (bget a i 0) (== i (len a)) 32 (bget b (- (- i (len a)) 1) 0))))
 (def num (n) bytes (bytes.format-int n))
 (def be64 (n) bytes (bytes 8 i (band (shr n (* 8 (- 7 i))) 255)))
 (def unbe64 ((s bytes) at) (for i 0 8 n 0 (bor (shl n 8) (bget s (+ at i) 0))))
 (def hex16 (n) bytes (bytes 16 i (let d (band (shr n (* 4 (- 15 i))) 15) (if (< d 10) (+ 48 d) (+ 87 d)))))
 (def key1 (c a) bytes (bytes 9 i (if (== i 0) c (band (shr a (* 8 (- 8 i))) 255))))
-(def key2 (c a b) bytes (bytes 17 i (if (== i 0) c (if (< i 9) (band (shr a (* 8 (- 8 i))) 255) (band (shr b (* 8 (- 16 i))) 255)))))
+(def key2 (c a b) bytes (bytes 17 i (if (== i 0) c (< i 9) (band (shr a (* 8 (- 8 i))) 255) (band (shr b (* 8 (- 16 i))) 255))))
 (def pre (c (s bytes)) bytes (bytes (+ 1 (len s)) i (if (== i 0) c (bget s (- i 1) 0))))
 (def succ ((k bytes)) bytes (bytes (+ (len k) 1) i (bget k i 0))) ; the least key above k
 (def field ((p bytes) k) bytes (bytes.split-nth p 47 k))
@@ -31,8 +31,8 @@
 
 (def user-val (posts followers following logins (name bytes) (email bytes)) bytes
   (let nl (len name) (bytes (+ 33 (+ nl (len email))) i
-    (if (< i 32) (band (shr (if (< i 8) posts (if (< i 16) followers (if (< i 24) following logins))) (* 8 (- 7 (% i 8)))) 255)
-    (if (== i 32) nl (if (< i (+ 33 nl)) (bget name (- i 33) 0) (bget email (- (- i 33) nl) 0)))))))
+    (if (< i 32) (band (shr (if (< i 8) posts (< i 16) followers (< i 24) following logins) (* 8 (- 7 (% i 8)))) 255)
+    (== i 32) nl (< i (+ 33 nl)) (bget name (- i 33) 0) (bget email (- (- i 33) nl) 0)))))
 (def u-int ((v bytes) k) (unbe64 v (* 8 k)))
 (def u-name ((v bytes)) bytes (bytes.slice v 33 (+ 33 (bget v 32 0))))
 (def u-add ((v bytes) k dx) bytes
@@ -103,16 +103,16 @@
 (def app ((d db) (h hreq)) hres
   (let p (. hreq path h) (let c (bget p 1 0)
     (if (== c 97) (auth d (field p 2))
-    (if (== c 117) (user d (int-at p 2))
-    (if (== c 101) (email d (field p 2))
-    (if (== c 112) (posts d (int-at p 2))
-    (if (== c 102) (feed d (int-at p 2))
-    (if (== c 110) (new-post d (int-at p 2) (. hreq body h))
-    (if (== c 111) (follow d (int-at p 2) (int-at p 3))
-    (if (== c 108) (login d (int-at p 2) (field p 3))
-    (if (== c 76) (bulk d (int-at p 2) (int-at p 3) (int-at p 4))
-    (if (== c 99) (ok d (num (db-count d)))
-    (nf d))))))))))))))
+    (== c 117) (user d (int-at p 2))
+    (== c 101) (email d (field p 2))
+    (== c 112) (posts d (int-at p 2))
+    (== c 102) (feed d (int-at p 2))
+    (== c 110) (new-post d (int-at p 2) (. hreq body h))
+    (== c 111) (follow d (int-at p 2) (int-at p 3))
+    (== c 108) (login d (int-at p 2) (field p 3))
+    (== c 76) (bulk d (int-at p 2) (int-at p 3) (int-at p 4))
+    (== c 99) (ok d (num (db-count d)))
+    (nf d)))))
 
 (def main ((d db) (x http.in)) http.dbout ; on the web framework (docs/architecture.md)
   (let r (http.parse x) (let o (app d (new hreq (. http.request method r) (. http.request path r) (. http.request body r)))

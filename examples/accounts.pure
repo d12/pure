@@ -20,11 +20,11 @@
 
 (def acct.signup-with ((d db) (email bytes) (pw bytes) (entropy bytes) now cost) acct.out
   (if (not (password.acceptable pw)) (make acct.out refused "Passwords are 8 to 1024 bytes.")
-    (if (user.has-by-email d email)
+    (user.has-by-email d email)
       (make acct.out done (acct.mail d now email "Your account" "Someone tried to sign up with this address. You already have an account: sign in, or reset your password.") (acct.check-mail))
       (let id (user.next-id d)
         (let e (acct.saved (user.save d (new user id email (password.hash-with pw entropy cost) 0)) d)
-          (make acct.out done (acct.mail e now email "Confirm your email" (bytes.concat "Confirm: " (bytes.concat (acct.base) (bytes.concat "/confirm?t=" (auth.confirm-token id email now))))) (acct.check-mail)))))))
+          (make acct.out done (acct.mail e now email "Confirm your email" (bytes.concat "Confirm: " (bytes.concat (acct.base) (bytes.concat "/confirm?t=" (auth.confirm-token id email now))))) (acct.check-mail))))))
 (def acct.signup ((d db) (email bytes) (pw bytes) (entropy bytes) now) acct.out (acct.signup-with d email pw entropy now (acct.cost)))
 
 (def acct.confirm ((d db) (t bytes) now) acct.out
@@ -82,9 +82,9 @@
 (def ada-pw () bytes (. user pw (user.by-email (ada) "ada@x")))
 (def confirmed () db (out-db (acct.confirm (ada) (auth.confirm-token 1 "ada@x" 1000) 2000)))
 (def signin ((d db) (pw bytes) now) acct.out (acct.signin-with d "ada@x" pw "e9" now (c)))
-(test accounts-signup-mails (let d (ada) (and (and (user.has-by-email d "ada@x") (not (. user confirmed (user.get d 1)))) (== (mails d) 1))))
+(test accounts-signup-mails (let d (ada) (and (user.has-by-email d "ada@x") (not (. user confirmed (user.get d 1))) (== (mails d) 1))))
 (test accounts-signup-same-answer (let o (acct.signup-with (ada) "ada@x" "another one" "e2" 1000 (c))
-  (and (and (bytes.eq (out-msg o) (acct.check-mail)) (== (mails (out-db o)) 2)) (password.verify (. user pw (user.get (out-db o) 1)) "correct horse"))))
+  (and (bytes.eq (out-msg o) (acct.check-mail)) (== (mails (out-db o)) 2) (password.verify (. user pw (user.get (out-db o) 1)) "correct horse"))))
 (test accounts-short-password (not (ok (acct.signup-with (db-empty) "ada@x" "short" "e1" 1000 (c)))))
 (test accounts-unconfirmed-cannot-sign-in (bytes.eq (out-msg (signin (ada) "correct horse" 3000)) "Confirm your email first."))
 (test accounts-confirm-then-sign-in (let d (confirmed) (and (. user confirmed (user.get d 1)) (bytes.eq (out-msg (signin d "correct horse" 3000)) "Signed in."))))
@@ -98,7 +98,7 @@
 (test accounts-forgot-same-answer (and (bytes.eq (out-msg (acct.forgot (confirmed) "bob@x" 1000)) (out-msg (acct.forgot (confirmed) "ada@x" 1000)))
   (and (== (mails (out-db (acct.forgot (ada) "ada@x" 1000))) 2) (== (mails (out-db (acct.forgot (ada) "bob@x" 1000))) 1))))
 (test accounts-reset (let t (auth.reset-token 1 (ada-pw) 5000) (let d (out-db (acct.reset-with (ada) t "brand new pw" "e3" 6000 (c)))
-  (and (and (bytes.eq (out-msg (signin d "brand new pw" 7000)) "Signed in.") (bytes.eq (out-msg (signin d "correct horse" 7000)) "Wrong email or password."))
+  (and (bytes.eq (out-msg (signin d "brand new pw" 7000)) "Signed in.") (bytes.eq (out-msg (signin d "correct horse" 7000)) "Wrong email or password.")
     (not (ok (acct.reset-with d t "third one!" "e4" 7000 (c)))))))) ; the link worked once
 (test accounts-reset-expired (not (ok (acct.reset-with (ada) (auth.reset-token 1 (ada-pw) 5000) "brand new pw" "e3" 905000 (c)))))
 (test accounts-reset-clears-lockout (let d (for i 0 10 e (confirmed) (out-db (signin e "nope" 3000)))

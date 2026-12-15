@@ -58,27 +58,27 @@
 (def cl.at ((m cl.model) i) cl.climb (get (. cl.model climbs m) i (zero cl.climb)))
 (def cl.passes ((m cl.model) (c cl.climb) (lf bytes))
   (let s (. cl.model sent m) (let w (. cl.model wall m)
-    (and (and (if (bytes.eq s "Sent") (> (. cl.climb mine c) 0) (if (bytes.eq s "Unsent") (== (. cl.climb mine c) 0) 1))
-              (or (== (len w) 0) (bytes.eq w (. cl.climb wall c))))
+    (and (if (bytes.eq s "Sent") (> (. cl.climb mine c) 0) (bytes.eq s "Unsent") (== (. cl.climb mine c) 0) 1)
+              (or (== (len w) 0) (bytes.eq w (. cl.climb wall c)))
       (or (== (len lf) 0) (or (bytes.contains (bytes.to-lower (. cl.climb name c)) lf) (bytes.contains (bytes.to-lower (. cl.climb setter c)) lf)))))))
 (def cl.grade-pos ((gs (arr cl.grade)) (g bytes)) ; place in the gym's scale; unknown grades and Ungraded last
   (for i 0 (len gs) r 1000000 (if (and (== r 1000000) (bytes.eq (. cl.grade name (get gs i (zero cl.grade))) g)) i r)))
 (def cl.order ((m cl.model) (ix (arr int))) (arr int) ; a stable permutation of ix; "" keeps the API's order (newest first)
   (let n (len ix) (let s (. cl.model sort m)
     (if (bytes.eq s "grade") (sort.order-ints (arr n k (cl.grade-pos (. cl.model grades m) (. cl.climb grade (cl.at m (get ix k 0))))))
-      (if (bytes.eq s "sends") (sort.order-ints-desc (arr n k (. cl.climb sends (cl.at m (get ix k 0)))))
-        (if (bytes.eq s "name") (sort.order-bytes (arr n k (bytes.to-lower (. cl.climb name (cl.at m (get ix k 0))))))
-          (arr n k k)))))))
+      (bytes.eq s "sends") (sort.order-ints-desc (arr n k (. cl.climb sends (cl.at m (get ix k 0)))))
+      (bytes.eq s "name") (sort.order-bytes (arr n k (bytes.to-lower (. cl.climb name (cl.at m (get ix k 0))))))
+        (arr n k k)))))
 (def cl.shown ((m cl.model)) (arr int) ; indices into climbs
   (let n (len (. cl.model climbs m)) (let lf (bytes.to-lower (bytes.trim (. cl.model find m)))
     (let ix (list.where<int> (arr n i i) (arr n i (cl.passes m (cl.at m i) lf))) (list.pick<int> ix (cl.order m ix))))))
-(def cl.filtered ((m cl.model)) (or (or (> (len (. cl.model sent m)) 0) (> (len (. cl.model wall m)) 0)) (> (len (. cl.model find m)) 0)))
+(def cl.filtered ((m cl.model)) (or (> (len (. cl.model sent m)) 0) (> (len (. cl.model wall m)) 0) (> (len (. cl.model find m)) 0)))
 
 ; ---- update: every event, every model; the address is a value
 (def cl.url ((m cl.model)) bytes
   (bytes.concat (bytes.cat3 "/w/gyms/" (http.pct-encode (. cl.model slug m)) "/climbs")
-    (http.qjoin (arr 4 i (if (== i 0) (http.qparam "sent" (. cl.model sent m)) (if (== i 1) (http.qparam "wall" (. cl.model wall m))
-      (if (== i 2) (http.qparam "sort" (. cl.model sort m)) (http.qparam "q" (. cl.model find m)))))))))
+    (http.qjoin (arr 4 i (if (== i 0) (http.qparam "sent" (. cl.model sent m)) (== i 1) (http.qparam "wall" (. cl.model wall m))
+      (== i 2) (http.qparam "sort" (. cl.model sort m)) (http.qparam "q" (. cl.model find m)))))))
 (def cl.update ((m cl.model) (e cl.event)) cl.step
   (let m2 (case cl.event e
       (ignore () m)
@@ -90,9 +90,9 @@
     (new cl.step m2 (case cl.event e (ignore () "") (find (q) (cl.url m2)) (sent (v) (cl.url m2)) (wall (w) (cl.url m2)) (sort (s) (cl.url m2)) (clear () (cl.url m2))))))
 (def cl.decode ((e ui.ev)) cl.event
   (let v (. ui.ev value e)
-    (if (ui.is e "find") (make cl.event find v) (if (ui.is e "sent") (make cl.event sent (. ui.ev arg e))
-      (if (ui.is e "wall") (make cl.event wall v) (if (ui.is e "sort") (make cl.event sort v)
-        (if (ui.is e "clear") (make cl.event clear) (make cl.event ignore))))))))
+    (if (ui.is e "find") (make cl.event find v) (ui.is e "sent") (make cl.event sent (. ui.ev arg e))
+      (ui.is e "wall") (make cl.event wall v) (ui.is e "sort") (make cl.event sort v)
+      (ui.is e "clear") (make cl.event clear) (make cl.event ignore))))
 
 ; ---- view
 (def cl.hex-ok ((s bytes)) (and (or (== (len s) 4) (== (len s) 7)) (and (== (bget s 0 0) 35) (for i 1 (len s) ok 1 (and ok (>= (bytes.hex-val (bget s i 0)) 0))))))
@@ -101,7 +101,7 @@
 (def cl.grade-style ((gs (arr cl.grade)) (g bytes)) bytes ; the gym's colour for the grade, and dark or light text on it
   (let p (cl.grade-pos gs g) (let c (. cl.grade color (get gs p (zero cl.grade))) (let bg (if (cl.hex-ok c) c "#5f6368")
     (let lum (/ (+ (+ (* 299 (cl.channel bg 0)) (* 587 (cl.channel bg 1))) (* 114 (cl.channel bg 2))) 1000)
-      (bytes.join (arr 4 i (if (== i 0) "background:" (if (== i 1) bg (if (== i 2) ";color:" (if (> lum 160) "#1b1b1f" "#fff")))))))))))
+      (bytes.join (arr 4 i (if (== i 0) "background:" (== i 1) bg (== i 2) ";color:" (> lum 160) "#1b1b1f" "#fff"))))))))
 (def cl.plural (n (one bytes) (many bytes)) bytes (bytes.cat3 (bytes.format-int n) " " (if (== n 1) one many)))
 (def cl.say (loc (k cl.t)) bytes (i18n.fill (cl.tpl loc k) (arr 0 i ""))) ; a key's words in language loc
 (def cl.say1 (loc (k cl.t) (a bytes)) bytes (i18n.fill (cl.tpl loc k) (arr 1 i a)))
@@ -113,8 +113,8 @@
       (if (or (== (len r) 0) (or (bytes.eq r "0") (bytes.starts-with r "0.0"))) "" (bytes.concat " · ★ " (bytes.slice r 0 (min (len r) 3)))))))
 (def cl.second (loc (c cl.climb)) bytes ; a custom climb's setter, else its wall
   (if (and (bytes.eq (. cl.climb kind c) "custom") (> (len (. cl.climb setter c)) 0)) (cl.say1 loc (make cl.t set-by) (. cl.climb setter c))
-    (if (bytes.eq (. cl.climb wall c) "Default") "" (. cl.climb wall c))))
-(def cl.climb-url ((m cl.model) id) bytes (bytes.join (arr 4 i (if (== i 0) "/w/gyms/" (if (== i 1) (http.pct-encode (. cl.model slug m)) (if (== i 2) "/climbs/" (bytes.format-int id)))))))
+    (bytes.eq (. cl.climb wall c) "Default") "" (. cl.climb wall c)))
+(def cl.climb-url ((m cl.model) id) bytes (bytes.join (arr 4 i (if (== i 0) "/w/gyms/" (== i 1) (http.pct-encode (. cl.model slug m)) (== i 2) "/climbs/" (bytes.format-int id)))))
 (def cl.tile ((m cl.model) (c cl.climb)) html
   (let loc (. cl.model lang m) (let title (if (> (len (. cl.climb name c)) 0) (. cl.climb name c) (cl.say loc (make cl.t untitled))) (let g (. cl.climb grade c) (let sec (cl.second loc c)
     (html.el "li" (ui.key (bytes.format-int (. cl.climb id c)))
@@ -143,8 +143,8 @@
       (html.el "div" (html.attrs+ (html.attr "class" "cw-seg") (html.attr "role" "group")) (html.cat3 (cl.seg m "All" (make cl.t all-climbs)) (cl.seg m "Sent" (make cl.t sent)) (cl.seg m "Unsent" (make cl.t not-sent))))
       (if (< (len ws) 2) (html.empty)
         (cl.select "wall" (cl.say loc (make cl.t wall)) (. cl.model wall m) (arr (+ (len ws) 1) i (if (== i 0) "" (get ws (- i 1) ""))) (arr (+ (len ws) 1) i (if (== i 0) (cl.say loc (make cl.t all)) (get ws (- i 1) "")))))
-      (cl.select "sort" (cl.say loc (make cl.t sort)) (. cl.model sort m) (arr 4 i (if (== i 0) "" (if (== i 1) "grade" (if (== i 2) "sends" "name"))))
-        (arr 4 i (cl.say loc (if (== i 0) (make cl.t newest) (if (== i 1) (make cl.t by-grade) (if (== i 2) (make cl.t most-sends) (make cl.t by-name))))))))))))
+      (cl.select "sort" (cl.say loc (make cl.t sort)) (. cl.model sort m) (arr 4 i (if (== i 0) "" (== i 1) "grade" (== i 2) "sends" "name"))
+        (arr 4 i (cl.say loc (if (== i 0) (make cl.t newest) (== i 1) (make cl.t by-grade) (== i 2) (make cl.t most-sends) (make cl.t by-name))))))))))
 (def cl.count ((m cl.model) n) bytes ; Crux's "Climbs (3)", "Climbs (1/3)" when filtered
   (let t (len (. cl.model climbs m)) (cl.say1 (. cl.model lang m) (make cl.t count) (if (== n t) (bytes.format-int t) (bytes.cat3 (bytes.format-int n) "/" (bytes.format-int t))))))
 (def cl.empty ((m cl.model)) html
@@ -179,17 +179,17 @@
 (def cl.names ((m cl.model)) bytes (let ix (cl.shown m) (bytes.join (arr (len ix) k (bytes.concat (. cl.climb name (cl.at m (get ix k 0))) ",")))))
 (def cl.page ((m cl.model)) bytes (html.bytes (cl.view m)))
 (test cl-boot-reads-the-api (let m (cl.m0)
-  (and (and (== (len (. cl.model climbs m)) 3) (bytes.eq (cl.names m) "Roof,Crux,Warmup,"))
+  (and (== (len (. cl.model climbs m)) 3) (bytes.eq (cl.names m) "Roof,Crux,Warmup,")
     (and (bytes.eq (. cl.model gym m) "Granite Hall") (== (len (. cl.model walls m)) 2)))))
 (test cl-tiles-show-grade-sent-and-meta (let p (cl.page (cl.m0))
-  (and (and (bytes.contains p "aria-label=\"You&#39;ve sent this climb\">✓</span>") (bytes.contains p "1 send · ★ 4.2"))
+  (and (bytes.contains p "aria-label=\"You&#39;ve sent this climb\">✓</span>") (bytes.contains p "1 send · ★ 4.2")
     (and (bytes.contains p "href=\"/w/gyms/granite-hall/climbs/2\"") (bytes.contains p "Set by Bo")))))
 (test cl-grade-colours (let p (cl.page (cl.m0))
   (and (bytes.contains p "style=\"background:#ffeb3b;color:#1b1b1f\">V0") (and (bytes.contains p "style=\"background:#1e88e5;color:#fff\">V1")
     (bytes.contains p "style=\"background:#5f6368;color:#fff\">V2"))))) ; a colour that is not #hex is not let into the style
 (test cl-press-sent (let m (cl.run (cl.m0) (ui.msg "sent" "Sent" "")) (and (bytes.eq (cl.names m) "Roof,") (bytes.contains (cl.page m) "Climbs (1/3)"))))
 (test cl-speaks-the-flags-language (let m (cl.boot (bytes.concat "{\"lang\":\"fr\"," (bytes.slice (cl.flags) 1 (len (cl.flags))))) (let p (cl.page m)
-  (and (and (bytes.contains p "<h1>Blocs</h1>") (bytes.contains p "Ouvert par Bo")) (and (bytes.contains p "1 réussite · ★ 4.2") (bytes.contains (cl.lean m) "\"lang\":\"fr\""))))))
+  (and (bytes.contains p "<h1>Blocs</h1>") (bytes.contains p "Ouvert par Bo") (and (bytes.contains p "1 réussite · ★ 4.2") (bytes.contains (cl.lean m) "\"lang\":\"fr\""))))))
 (test cl-press-not-sent (bytes.eq (cl.names (cl.run (cl.m0) (ui.msg "sent" "Unsent" ""))) "Crux,Warmup,"))
 (test cl-pick-wall (bytes.eq (cl.names (cl.run (cl.m0) (ui.msg "wall" "" "Cave"))) "Roof,Warmup,"))
 (test cl-search-name-or-setter (and (bytes.eq (cl.names (cl.run (cl.m0) (ui.msg "find" "" "ROO"))) "Roof,") (bytes.eq (cl.names (cl.run (cl.m0) (ui.msg "find" "" " bo"))) "Crux,")))

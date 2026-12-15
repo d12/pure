@@ -68,3 +68,7 @@
 ## 2026-12-14 (Nat, on PR 258)
 
 > Hi, why are we making pure easier to write by hand?? This was explicitly a project goal, we're not devoting resources to improving human experience that could have gone towards improving agentic experience. Ensure this is codified and this sort of work is not done again. And if that work was at the expense of performance or features, it must be undone.
+
+## 2026-12-15 (Nat, on paren slips)
+
+> No, I don't want to change how schema works. I would like some sort of an eval for how often the agent slips up on parens though. We need to figure out how to improve that since that's going to be a persistent problem. Perhaps a syntax change is in order? Try a variety of experiments and see what works.

@@ -33,10 +33,10 @@
 (def handle ((d db) (r req)) tx
   (let m (. req method r)
     (if (== m 1) (get-user d (. req id r))
-    (if (== m 2) (create-user d (. req body r))
-    (if (== m 3) (delete-user d (. req id r))
-    (if (== m 4) (new tx d (new resp 200 (be64 (count-users d))))
-    (new tx d (new resp 405 ""))))))))
+    (== m 2) (create-user d (. req body r))
+    (== m 3) (delete-user d (. req id r))
+    (== m 4) (new tx d (new resp 200 (be64 (count-users d))))
+    (new tx d (new resp 405 "")))))
 
 ; Over HTTP, through the web framework (framework/http.pure, docs/architecture.md):
 ;   pure serve lib/bytes.pure framework/http.pure examples/db.pure main --frame http.framer --trap http.trap --db DIR --port 8080
@@ -48,8 +48,8 @@
 (def parse-int ((s bytes) (from int)) (for i from (len s) n 0 (let c (bget s i 0) (if (and (>= c 48) (<= c 57)) (+ (* n 10) (- c 48)) n))))
 (def http ((d db) (h hreq)) hres
   (let p (. hreq path h) (let m (. hreq method h)
-    (let r (if (eq p "/users") (new req (if (eq m "POST") 2 (if (eq m "GET") 4 0)) 0 (. hreq body h))
-             (if (has-prefix p "/users/") (new req (if (eq m "GET") 1 (if (eq m "DELETE") 3 0)) (parse-int p 7) "") (new req -1 0 "")))
+    (let r (if (eq p "/users") (new req (if (eq m "POST") 2 (eq m "GET") 4 0) 0 (. hreq body h))
+             (has-prefix p "/users/") (new req (if (eq m "GET") 1 (eq m "DELETE") 3 0) (parse-int p 7) "") (new req -1 0 ""))
       (if (< (. req method r) 0) (new hres d 404 "not found\n")
         (let t (handle d r) (let s (status t)
           (new hres (after t) s (if (or (== s 201) (== (. req method r) 4)) (cat (fmt (unbe64 (body t))) "\n") (cat (body t) (if (== s 200) "\n" "")))))))))))

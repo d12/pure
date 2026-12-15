@@ -12,10 +12,10 @@
       (let s (sort.floats xs)
         (bytes.join (arr 9 k
           (if (== k 0) (bytes.cat3 "count   " (bytes.format-int (len xs)) (if (== (len xs) (len ws)) "\n" (bytes.cat3 " (skipped " (bytes.format-int (- (len ws) (len xs))) ")\n")))
-          (if (== k 1) (sm.line "mean    " (stats.mean xs) p) (if (== k 2) (sm.line "stdev   " (stats.stdev xs) p)
-          (if (== k 3) (sm.line "min     " (stats.quantile-of s 0.0) p) (if (== k 4) (sm.line "median  " (stats.quantile-of s 0.5) p)
-          (if (== k 5) (sm.line "p90     " (stats.quantile-of s 0.9) p) (if (== k 6) (sm.line "p99     " (stats.quantile-of s 0.99) p)
-          (if (== k 7) (sm.line "max     " (stats.quantile-of s 1.0) p) ""))))))))))))))
+          (== k 1) (sm.line "mean    " (stats.mean xs) p) (== k 2) (sm.line "stdev   " (stats.stdev xs) p)
+          (== k 3) (sm.line "min     " (stats.quantile-of s 0.0) p) (== k 4) (sm.line "median  " (stats.quantile-of s 0.5) p)
+          (== k 5) (sm.line "p90     " (stats.quantile-of s 0.9) p) (== k 6) (sm.line "p99     " (stats.quantile-of s 0.99) p)
+          (== k 7) (sm.line "max     " (stats.quantile-of s 1.0) p) "")))))))
 (def sm.main ((x sm.in)) sm.out
   (new sm.out (sm.report (sys.words (. sm.in stdin x)) (sys.option-int (. sm.in args x) "--places" 3)) "" 0))
 

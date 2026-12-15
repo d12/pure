@@ -36,7 +36,7 @@
 (def stats.percentile ((xs (arr float)) (p float)) float (stats.quantile xs (f/ p 100.0)))
 (def stats.median ((xs (arr float))) float ; the middle element, or the mean of the middle two
   (let s (sort.floats xs) (let n (len s) (if (== n 0) (stats.nan)
-    (if (band n 1) (get s (shr n 1) 0.0) (f/ (f+ (get s (- (shr n 1) 1) 0.0) (get s (shr n 1) 0.0)) 2.0))))))
+    (band n 1) (get s (shr n 1) 0.0) (f/ (f+ (get s (- (shr n 1) 1) 0.0) (get s (shr n 1) 0.0)) 2.0)))))
 
 ; Two variables: covariance (sample), Pearson's correlation, and the least-squares line y = slope x + intercept.
 (def stats.cross ((xs (arr float)) (ys (arr float))) float ; sum of (x - mx)(y - my) over the shorter length
@@ -54,16 +54,16 @@
 ; Histograms: counts of xs in bins equal-width bins over [lo, hi] (the last bin includes hi; values outside are left out).
 (def stats.histogram ((xs (arr float)) (lo float) (hi float) bins) (arr int)
   (let w (f- hi lo) (for i 0 (len xs) h (arr (max 0 bins) j 0)
-    (let x (get xs i 0.0) (if (or (or (f< x lo) (f< hi x)) (or (<= bins 0) (not (f< 0.0 w)))) h
+    (let x (get xs i 0.0) (if (or (f< x lo) (f< hi x) (or (<= bins 0) (not (f< 0.0 w)))) h
       (let b (min (- bins 1) (f->int (ffloor (f* (f/ (f- x lo) w) (int->f bins))))) (set h b (+ (get h b 0) 1))))))))
 
-(def stats.t-xs () (arr float) (arr 6 i (if (== i 0) 2.0 (if (== i 1) 4.0 (if (== i 2) 4.0 (if (== i 3) 5.0 (if (== i 4) 7.0 9.0)))))))
-(test stats-moments (let xs (stats.t-xs) (and (and (f== (stats.mean xs) 5.166666666666667) (f== (stats.pvariance xs) 5.138888888888889))
+(def stats.t-xs () (arr float) (arr 6 i (if (== i 0) 2.0 (== i 1) 4.0 (== i 2) 4.0 (== i 3) 5.0 (== i 4) 7.0 9.0)))
+(test stats-moments (let xs (stats.t-xs) (and (f== (stats.mean xs) 5.166666666666667) (f== (stats.pvariance xs) 5.138888888888889)
   (and (f== (stats.variance xs) 6.166666666666667) (f== (stats.median xs) 4.5)))))
-(test stats-quantiles (let xs (stats.t-xs) (and (and (f== (stats.quantile xs 0.0) 2.0) (f== (stats.quantile xs 1.0) 9.0))
+(test stats-quantiles (let xs (stats.t-xs) (and (f== (stats.quantile xs 0.0) 2.0) (f== (stats.quantile xs 1.0) 9.0)
   (and (f== (stats.percentile xs 25.0) 4.0) (f== (stats.percentile xs 90.0) 8.0)))))
 (test stats-empty (and (fnan (stats.mean (arr 0 i 0.0))) (and (fnan (stats.variance (arr 1 i 3.0))) (fnan (stats.median (arr 0 i 0.0))))))
-(test stats-sum-compensated (f== (stats.sum (arr 3 i (if (== i 0) 1e100 (if (== i 1) 1.0 -1e100)))) 1.0))
+(test stats-sum-compensated (f== (stats.sum (arr 3 i (if (== i 0) 1e100 (== i 1) 1.0 -1e100))) 1.0))
 (test stats-line (let l (stats.fit (arr 4 i (int->f i)) (arr 4 i (f+ 1.0 (f* 2.0 (int->f i))))) (and (f== (. stats.line slope l) 2.0) (f== (. stats.line intercept l) 1.0))))
 (test stats-correlation (and (f== (stats.correlation (stats.t-xs) (stats.t-xs)) 1.0) (f== (stats.correlation (arr 3 i (int->f i)) (arr 3 i (int->f (neg i)))) -1.0)))
 (test stats-histogram (let h (stats.histogram (stats.t-xs) 0.0 10.0 5) (and (== (get h 1 0) 1) (and (== (get h 2 0) 3) (and (== (get h 3 0) 1) (== (get h 4 0) 1))))))

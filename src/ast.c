@@ -298,9 +298,15 @@ static Node *conv(SX *x) {
     if (!x->n) die("() is not an expression: every form is (name parts...)");
     if (x->kid[0]->k != 1) die("a form starts with a name, as in (f x) or (if c a b); here it starts with %s (there are no function values, and a value is never called)", x->kid[0]->k == 2 ? "another form" : x->kid[0]->k == 3 ? "a string" : "a number");
     int h = x->kid[0]->sym;
-    if (h == S_if) { if (x->n != 4) { int el = 0; for (int i = 1; i < x->n; i++) el |= x->kid[i]->k == 1 && !strcmp(sym_name[x->kid[i]->sym], "else");
-            die("(if cond then else): if takes 3, given %d%s", x->n - 1, el ? "; there is no else keyword: the third part is the else" : x->n < 4 ? "; every if has an else (an expression always has a value)" : ""); } Node *e = mk(K_IF, 3); for (int i = 0; i < 3; i++) e->kid[i] = conv(x->kid[i + 1]); return e; }
-    if (h == S_and || h == S_or) { if (x->n != 3) die("(%s a b) takes 2, given %d", sym_name[h], x->n - 1); Node *e = mk(h == S_and ? K_AND : K_OR, 2); e->kid[0] = conv(x->kid[1]); e->kid[1] = conv(x->kid[2]); return e; }
+    if (h == S_if) { /* (if c1 e1 c2 e2 ... else) is (if c1 e1 (if c2 e2 ... else)): a chain is one form, so adding an arm never
+        * touches a run of close parens (agents slipped there most: evals/parens) */
+        if (x->n < 4 || x->n % 2) { int el = 0; for (int i = 1; i < x->n; i++) el |= x->kid[i]->k == 1 && !strcmp(sym_name[x->kid[i]->sym], "else");
+            die("(if c1 e1 c2 e2 ... else): conditions and values in pairs, then the else; given %d part%s%s", x->n - 1, x->n == 2 ? "" : "s", el ? "; there is no else keyword: the last part is the else" : x->n < 4 ? "; every if has an else (an expression always has a value)" : ""); }
+        Node *top = 0, **slot = &top; for (int i = 1; i + 2 < x->n; i += 2) { Node *e = mk(K_IF, 3); e->kid[0] = conv(x->kid[i]); e->kid[1] = conv(x->kid[i + 1]); *slot = e; slot = &e->kid[2]; }
+        *slot = conv(x->kid[x->n - 1]); return top; }
+    if (h == S_and || h == S_or) { /* (and a b c) is (and (and a b) c) */
+        if (x->n < 3) die("(%s a b ...) takes at least 2, given %d", sym_name[h], x->n - 1);
+        Node *e = conv(x->kid[1]); for (int i = 2; i < x->n; i++) { Node *p = mk(h == S_and ? K_AND : K_OR, 2); p->kid[0] = e; p->kid[1] = conv(x->kid[i]); e = p; } return e; }
     if (h == S_let) {
         if (x->n > 1 && x->kid[1]->k == 2) die("(let x value body): let binds one bare name, not a list; for several, (lets a 1 b 2 body)");
         if (x->n != 4) die("(let x value body): let takes 3, given %d%s", x->n - 1, x->n > 4 && (x->n - 2) % 2 == 0 ? "; for several bindings, (lets a 1 b 2 body)" : "");

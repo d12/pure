@@ -59,14 +59,14 @@
 (def ui.is ((e ui.ev) (kind bytes)) (bytes.eq (. ui.ev kind e) kind))
 (def ui.arg ((e ui.ev)) (bytes.parse-int (. ui.ev arg e)))
 (def ui.ok ((e ui.ev)) (let s (ui.arg e) (and (>= s 200) (< s 300)))) ; a fetch reply with a 2xx status
-(def ui.msg ((kind bytes) (arg bytes) (value bytes)) bytes (bytes.join (arr 5 i (if (== i 0) kind (if (== i 1) "\t" (if (== i 2) arg (if (== i 3) "\t" value))))))) ; what the shim sends: for tests
+(def ui.msg ((kind bytes) (arg bytes) (value bytes)) bytes (bytes.join (arr 5 i (if (== i 0) kind (== i 1) "\t" (== i 2) arg (== i 3) "\t" value)))) ; what the shim sends: for tests
 
 ; ---- sockets: what an event says about socket tag
 (sum ui.sock (none) (open) (message (text bytes)) (closed (code int)))
 (def ui.sock-of ((tag bytes) (e ui.ev)) ui.sock
   (if (not (ui.is e tag)) (make ui.sock none)
-    (let a (. ui.ev arg e) (if (bytes.eq a "open") (make ui.sock open) (if (bytes.eq a "message") (make ui.sock message (. ui.ev value e))
-      (if (bytes.eq a "closed") (make ui.sock closed (bytes.parse-int (. ui.ev value e))) (make ui.sock none)))))))
+    (let a (. ui.ev arg e) (if (bytes.eq a "open") (make ui.sock open) (bytes.eq a "message") (make ui.sock message (. ui.ev value e))
+      (bytes.eq a "closed") (make ui.sock closed (bytes.parse-int (. ui.ev value e))) (make ui.sock none)))))
 ; ---- pointer input on a drawing surface (data-pointer, ui.pointer): what = "down" "move" "up" "dbl" "wheel" "leave"
 ; "size" (or "" for another event); x y in CSS px from the surface's corner (for "size": width and height); b the button
 ; (down, up) or buttons held (move); mods 1 shift, 2 alt, 4 ctrl or meta; dx dy a wheel's deltas in px
@@ -87,7 +87,7 @@
     (arr (min (bytes.split-count value 10) 1000) i (let l (bytes.split-nth value 10 i)
       (new ui.file (bytes.split-nth l 9 0) (bytes.split-nth l 9 1) (bytes.parse-int (bytes.split-nth l 9 2)) (bytes.split-nth l 9 3) (bytes.split-nth l 9 4))))))
 (def ui.file-line ((id bytes) (name bytes) size (type bytes)) bytes ; what the shim sends for one file (for tests)
-  (bytes.join (arr 7 i (if (== i 0) id (if (== i 2) name (if (== i 4) (bytes.format-int size) (if (== i 6) type "\t")))))))
+  (bytes.join (arr 7 i (if (== i 0) id (== i 2) name (== i 4) (bytes.format-int size) (== i 6) type "\t"))))
 
 ; ---- effects
 (def ui.fetch ((tag bytes) (url bytes)) ui.fx (make ui.fx fetch tag "GET" url "" ""))
@@ -95,25 +95,25 @@
 (def ui.send ((tag bytes) (method bytes) (url bytes) (body bytes)) ui.fx (make ui.fx fetch tag method url body "application/json"))
 (def ui.fx-fields ((f ui.fx)) (arr bytes) ; an effect as its kind and arguments
   (case ui.fx f
-    (fetch (t m u b ty) (arr 6 i (if (== i 0) "fetch" (if (== i 1) t (if (== i 2) m (if (== i 3) u (if (== i 4) b ty)))))))
+    (fetch (t m u b ty) (arr 6 i (if (== i 0) "fetch" (== i 1) t (== i 2) m (== i 3) u (== i 4) b ty)))
     (go (u) (arr 2 i (if (== i 0) "go" u)))
     (replace (u) (arr 2 i (if (== i 0) "replace" u)))
-    (after (ms t) (arr 3 i (if (== i 0) "after" (if (== i 1) (bytes.format-int ms) t))))
+    (after (ms t) (arr 3 i (if (== i 0) "after" (== i 1) (bytes.format-int ms) t)))
     (focus (s) (arr 2 i (if (== i 0) "focus" s)))
     (title (s) (arr 2 i (if (== i 0) "title" s)))
-    (store (k v) (arr 3 i (if (== i 0) "store" (if (== i 1) k v))))
-    (recall (k t) (arr 3 i (if (== i 0) "recall" (if (== i 1) k t))))
-    (upload (t p m u f fl) (arr 7 i (if (== i 0) "upload" (if (== i 1) t (if (== i 2) p (if (== i 3) m (if (== i 4) u (if (== i 5) f fl))))))))
+    (store (k v) (arr 3 i (if (== i 0) "store" (== i 1) k v)))
+    (recall (k t) (arr 3 i (if (== i 0) "recall" (== i 1) k t)))
+    (upload (t p m u f fl) (arr 7 i (if (== i 0) "upload" (== i 1) t (== i 2) p (== i 3) m (== i 4) u (== i 5) f fl)))
     (abort (t) (arr 2 i (if (== i 0) "abort" t)))
-    (socket (t u) (arr 3 i (if (== i 0) "socket" (if (== i 1) t u))))
-    (say (t x) (arr 3 i (if (== i 0) "say" (if (== i 1) t x))))
+    (socket (t u) (arr 3 i (if (== i 0) "socket" (== i 1) t u)))
+    (say (t x) (arr 3 i (if (== i 0) "say" (== i 1) t x)))
     (hangup (t) (arr 2 i (if (== i 0) "hangup" t)))
-    (scroll (q t) (arr 3 i (if (== i 0) "scroll" (if (== i 1) q (bytes.format-int t)))))
-    (download (n t d) (arr 4 i (if (== i 0) "download" (if (== i 1) n (if (== i 2) t d)))))
-    (png (n v k b) (arr 5 i (if (== i 0) "png" (if (== i 1) n (if (== i 2) v (if (== i 3) (bytes.format-int k) b))))))
+    (scroll (q t) (arr 3 i (if (== i 0) "scroll" (== i 1) q (bytes.format-int t))))
+    (download (n t d) (arr 4 i (if (== i 0) "download" (== i 1) n (== i 2) t d)))
+    (png (n v k b) (arr 5 i (if (== i 0) "png" (== i 1) n (== i 2) v (== i 3) (bytes.format-int k) b)))
     (copy (t) (arr 2 i (if (== i 0) "copy" t)))
-    (read (t f) (arr 3 i (if (== i 0) "read" (if (== i 1) t f))))
-    (dataurl (t f k) (arr 4 i (if (== i 0) "dataurl" (if (== i 1) t (if (== i 2) f (bytes.format-int k))))))))
+    (read (t f) (arr 3 i (if (== i 0) "read" (== i 1) t f)))
+    (dataurl (t f k) (arr 4 i (if (== i 0) "dataurl" (== i 1) t (== i 2) f (bytes.format-int k))))))
 ; ---- out: the view and the effects, each string as "N:" and its N bytes, each effect as "K:" and its K strings.  Length
 ; prefixes need no escaping, so the module ships no JSON writer for its effects (framework/ui.js reads them by bytes).
 (def ui.fx-flat ((f ui.fx)) bytes
@@ -122,8 +122,8 @@
       (let x (get xs (shr (- j 1) 1) "") (if (== (band j 1) 1) (bytes.concat (bytes.format-int (len x)) ":") x)))))))
 (def ui.out ((h html) (fx (arr ui.fx))) bytes
   (let m (html.bytes h)
-    (bytes.join (arr (+ 3 (len fx)) i (if (== i 0) (bytes.format-int (len m)) (if (== i 1) ":" (if (== i 2) m
-      (ui.fx-flat (get fx (- i 3) (make ui.fx title ""))))))))))
+    (bytes.join (arr (+ 3 (len fx)) i (if (== i 0) (bytes.format-int (len m)) (== i 1) ":" (== i 2) m
+      (ui.fx-flat (get fx (- i 3) (make ui.fx title ""))))))))
 (def ui.view-of ((out bytes)) bytes ; the markup in an out message (for tests)
   (let c (bytes.index-of-byte out 58) (bytes.slice out (+ c 1) (+ (+ c 1) (bytes.parse-int (bytes.slice out 0 c))))))
 ; the effects in an out message as JSON, [["kind","arg",...],...] with after's delay a number (for tests: readable expectations)
@@ -137,11 +137,11 @@
             (new ui.tk (set (. ui.tk a z) n (bor (shl q 32) v)) (+ n 1) (+ q v) (- k 1)))))))))))
 (def ui.fx-of ((out bytes)) bytes
   (let c (bytes.index-of-byte out 58) (let z (ui.fx-tokens out (+ (+ c 1) (bytes.parse-int (bytes.slice out 0 c)))) (let a (. ui.tk a z) (let n (. ui.tk n z)
-    (bytes.join (arr (+ n 2) j (if (== j 0) "[" (if (== j (+ n 1)) (if (> n 0) "]]" "]")
+    (bytes.join (arr (+ n 2) j (if (== j 0) "[" (== j (+ n 1)) (if (> n 0) "]]" "]")
       (let t (get a (- j 1) 0) (if (< t 0) (if (== j 1) "[" "],[")
         (let x (bytes.slice out (shr t 32) (+ (shr t 32) (band t 4294967295)))
           (let pk (get a (- j 2) 0) (let num (and (< (get a (- j 3) -1) 0) (and (>= pk 0) (bytes.eq (bytes.slice out (shr pk 32) (+ (shr pk 32) (band pk 4294967295))) "after")))
-            (bytes.concat (if (< pk 0) "" ",") (if num x (json.quote x)))))))))))))))))
+            (bytes.concat (if (< pk 0) "" ",") (if num x (json.quote x))))))))))))))))
 (def ui.none () (arr ui.fx) (arr 0 i (make ui.fx title "")))
 (def ui.one ((f ui.fx)) (arr ui.fx) (arr 1 i f))
 ; ---- attributes the shim reads
@@ -190,8 +190,8 @@
   (and (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "chat" "closed" "1006"))) (closed (c) (== c 1006)) (none () 0) (open () 0) (message (t) 0))
     (case ui.sock (ui.sock-of "chat" (ui.event (ui.msg "other" "open" ""))) (none () 1) (open () 0) (message (t) 0) (closed (c) 0)))))
 (test ui-pointer-events (let p (ui.ptr-of "c" (ui.event (ui.msg "c" "down" "12 -3 0 5"))) (let w (ui.ptr-of "c" (ui.event (ui.msg "c" "wheel" "4 5 -16 120 4")))
-  (and (and (bytes.eq (. ui.ptr what p) "down") (and (== (. ui.ptr y p) -3) (== (. ui.ptr mods p) 5)))
-    (and (and (== (. ui.ptr dy w) 120) (== (. ui.ptr dx w) -16)) (and (== (. ui.ptr mods w) 4) (bytes.eq (. ui.ptr what (ui.ptr-of "d" (ui.event (ui.msg "c" "up" "1 1 0 0")))) "")))))))
+  (and (bytes.eq (. ui.ptr what p) "down") (and (== (. ui.ptr y p) -3) (== (. ui.ptr mods p) 5))
+    (and (== (. ui.ptr dy w) 120) (== (. ui.ptr dx w) -16) (and (== (. ui.ptr mods w) 4) (bytes.eq (. ui.ptr what (ui.ptr-of "d" (ui.event (ui.msg "c" "up" "1 1 0 0")))) "")))))))
 (test ui-download-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx download "a.svg" "image/svg+xml" "x y")))) "[[\"download\",\"a.svg\",\"image/svg+xml\",\"x y\"]]"))
 (test ui-files-none (== (len (ui.files "")) 0))
 (test ui-upload-fx (bytes.eq (ui.fx-of (ui.out (html.empty) (ui.one (make ui.fx upload "p.sent" "p.progress" "POST" "/photos" "f1" "photo"))))

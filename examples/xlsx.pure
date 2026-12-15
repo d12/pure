@@ -17,7 +17,7 @@
 (def xl.value ((d xml.doc) c (ss (arr bytes))) bytes
   (let t (xml.attr d c "t") (let v (xml.first d c "v")
     (if (bytes.eq t "inlineStr") (xml.text d (xml.first d c "is"))
-      (if (< v 0) "" (let s (xml.text d v) (if (bytes.eq t "s") (get ss (bytes.parse-int s) "") s)))))))
+      (< v 0) "" (let s (xml.text d v) (if (bytes.eq t "s") (get ss (bytes.parse-int s) "") s))))))
 (def xl.rows ((sheet bytes) (ss (arr bytes))) (arr (arr bytes))
   (let d (xml.parse sheet) (let rows (xml.all d -1 "row") ; a row's r attribute places it: writers leave empty rows out
     (let num (arr (len rows) k (let n (bytes.parse-int (xml.attr d (get rows k 0) "r")) (if (> n 0) (- n 1) k)))
@@ -31,10 +31,10 @@
 (def xl.main ((x xl.in)) xl.out
   (let f (get (. xl.in files x) 0 (new sys.file "" 0 ""))
     (if (== (len (. xl.in args x)) 0) (new xl.out "" "usage: xl.main BOOK.xlsx\n" 2 0 (arr 0 i ""))
-    (if (== (. xl.in step x) 0) (new xl.out "" "" 0 1 (arr 1 i (get (. xl.in args x) 0 "")))
-    (if (not (. sys.file ok f)) (new xl.out "" "xlsx: cannot read the file\n" 1 0 (arr 0 i ""))
-    (if (< (zip.eocd (. sys.file data f)) 0) (new xl.out "" "xlsx: not an .xlsx (ZIP) file\n" 1 0 (arr 0 i ""))
-      (new xl.out (xl.csv (. sys.file data f)) "" 0 0 (arr 0 i ""))))))))
+    (== (. xl.in step x) 0) (new xl.out "" "" 0 1 (arr 1 i (get (. xl.in args x) 0 "")))
+    (not (. sys.file ok f)) (new xl.out "" "xlsx: cannot read the file\n" 1 0 (arr 0 i ""))
+    (< (zip.eocd (. sys.file data f)) 0) (new xl.out "" "xlsx: not an .xlsx (ZIP) file\n" 1 0 (arr 0 i ""))
+      (new xl.out (xl.csv (. sys.file data f)) "" 0 0 (arr 0 i "")))))
 
 ; ---- tests: a two-sheet book built here (what Excel writes, minus the parts this reader does not need)
 (def xl.book () bytes (zip.archive (arr 2 i (if (== i 0) "xl/sharedStrings.xml" "xl/worksheets/sheet1.xml"))

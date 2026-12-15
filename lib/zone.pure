@@ -36,7 +36,7 @@
 (def zone.type ((r bytes) s) ; the local time type in force at unix second s
   (let n (zone.u16 r 1) (let tr (zone.u16 r 4)
     (let k (for t 0 17 p 0 (let b (shl 1 (- 16 t)) (if (and (<= (+ p b) n) (<= (zone.i64 r (+ tr (* 8 (- (+ p b) 1)))) s)) (+ p b) p)))
-      (if (== k 0) 0 (if (and (== k n) (== (zone.b r 3) 1)) (zone.rule-type r s) (zone.b r (+ (+ tr (* 8 n)) (- k 1)))))))))
+      (if (== k 0) 0 (and (== k n) (== (zone.b r 3) 1)) (zone.rule-type r s) (zone.b r (+ (+ tr (* 8 n)) (- k 1))))))))
 (def zone.period-at ((r bytes) t) tz.period ; offset, DST flag and abbreviation at instant t (ms)
   (let e (+ (zone.types r) (* 7 (zone.type r (time.fdiv t 1000))))
     (new tz.period (zone.i32 r e) (zone.b r (+ e 4)) (bytes (zone.b r (+ e 6)) i (zone.b r (+ (zone.b r (+ e 5)) i))))))
@@ -53,7 +53,7 @@
       (+ ok (and (== (zone.offset r t) (tz.offset z t)) (bytes.eq (. tz.period abbr (zone.period-at r t)) (tz.abbr z t))))))))))
 (test zone-new-york (zone-agrees "America/New_York"))
 (test zone-paris-london (and (zone-agrees "Europe/Paris") (zone-agrees "Europe/London")))
-(test zone-southern-and-odd (and (and (zone-agrees "Australia/Sydney") (zone-agrees "Asia/Kolkata")) (and (zone-agrees "Australia/Lord_Howe") (zone-agrees "Pacific/Chatham"))))
+(test zone-southern-and-odd (and (zone-agrees "Australia/Sydney") (zone-agrees "Asia/Kolkata") (and (zone-agrees "Australia/Lord_Howe") (zone-agrees "Pacific/Chatham"))))
 (test zone-utc-literal (and (bytes.eq (zone.of "UTC") (zone.utc)) (bytes.eq (zone.of "No/Such_Zone") (zone.utc))))
 (test zone-round-trip (and (bytes.eq (zone.read (zone.hex-of "Asia/Tokyo")) (zone.of "Asia/Tokyo")) (bytes.eq (zone.read "zz") (zone.utc))))
 (test zone-garbled-is-total (let r (bytes.slice (zone.of "Europe/Paris") 0 40) (and (not (zone.ok r)) (== (zone.offset r 1765000000000) (zone.offset r 1765000000000)))))

@@ -40,7 +40,7 @@
 ; ---- tests
 (def rate.hits ((d db) n now) db (for i 0 n e d (. rate.verdict db (rate.hit e "ip:1" now 3 60000))))
 (test rate-admits-limit (let d (rate.hits (db-empty) 3 1000) (and (== (rate.count d "ip:1" 1000 60000) 3)
-  (let v (rate.hit d "ip:1" 1500 3 60000) (and (and (not (. rate.verdict ok v)) (== (. rate.verdict retry-ms v) 58500)) (== (. rate.verdict count v) 3))))))
+  (let v (rate.hit d "ip:1" 1500 3 60000) (and (not (. rate.verdict ok v)) (== (. rate.verdict retry-ms v) 58500) (== (. rate.verdict count v) 3))))))
 (test rate-new-window (let v (rate.hit (rate.hits (db-empty) 3 1000) "ip:1" 60000 3 60000) (and (. rate.verdict ok v) (== (. rate.verdict count v) 1))))
 (test rate-keys-apart (let d (rate.hits (db-empty) 3 1000) (and (. rate.verdict ok (rate.hit d "ip:2" 1000 3 60000)) (== (rate.left d "ip:2" 1000 3 60000) 3))))
 (test rate-refused-writes-nothing (let d (rate.hits (db-empty) 3 1000) (let e (. rate.verdict db (rate.hit d "ip:1" 1000 3 60000)) (and (== (db-count e) 1) (bytes.eq (db-get e (rate.key "ip:1") "") (db-get d (rate.key "ip:1") ""))))))
@@ -60,4 +60,4 @@
 (prove rate-other-keys-unchanged ((d db) (name bytes) now limit p (k bytes))
   (or (bytes-same k (rate.key name)) (bytes-same (db-get (. rate.verdict db (rate.hit d name now limit p)) k "?") (db-get d k "?"))))
 (prove rate-retry-in-window ((d db) (name bytes) now limit p)
-  (let v (rate.hit d name now limit p) (or (or (. rate.verdict ok v) (< now 0)) (and (> (. rate.verdict retry-ms v) 0) (<= (. rate.verdict retry-ms v) (rate.period p))))))
+  (let v (rate.hit d name now limit p) (or (. rate.verdict ok v) (< now 0) (and (> (. rate.verdict retry-ms v) 0) (<= (. rate.verdict retry-ms v) (rate.period p))))))

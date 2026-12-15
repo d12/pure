@@ -24,12 +24,12 @@
   (not-sent (transport int)) (maybe-sent (transport int)) (refused) (nonconforming (status int) (body bytes)))
 (def webpush.mold ((r webpush.raw)) webpush.out
   (let t (. webpush.raw transport r) (let s (. webpush.raw status r)
-    (if (== t 1) (make webpush.out not-sent t) (if (== t 4) (make webpush.out refused) (if (!= t 0) (make webpush.out maybe-sent t)
-      (if (and (>= s 200) (<= s 202)) (make webpush.out delivered)
-        (if (or (== s 404) (== s 410)) (make webpush.out gone) (if (== s 413) (make webpush.out too-large)
-          (if (== s 429) (make webpush.out rate-limited (. webpush.raw retry-after r))
-            (if (or (== s 400) (or (== s 401) (== s 403))) (make webpush.out rejected s)
-              (if (and (>= s 500) (<= s 599)) (make webpush.out server-error s) (make webpush.out nonconforming s (. webpush.raw body r))))))))))))))
+    (if (== t 1) (make webpush.out not-sent t) (== t 4) (make webpush.out refused) (!= t 0) (make webpush.out maybe-sent t)
+      (and (>= s 200) (<= s 202)) (make webpush.out delivered)
+      (or (== s 404) (== s 410)) (make webpush.out gone) (== s 413) (make webpush.out too-large)
+      (== s 429) (make webpush.out rate-limited (. webpush.raw retry-after r))
+      (or (== s 400) (or (== s 401) (== s 403))) (make webpush.out rejected s)
+      (and (>= s 500) (<= s 599)) (make webpush.out server-error s) (make webpush.out nonconforming s (. webpush.raw body r))))))
 (contract webpush.send webpush.req webpush.out webpush.mold)
 ; worth trying again later (with backoff): the same message may still be delivered.  A push is not idempotent, but a
 ; duplicate notification is the lesser harm, and a topic makes the service replace an undelivered one.
@@ -40,7 +40,7 @@
 ; ---- subscriptions
 (def webpush.sub-of ((endpoint bytes) (p256dh bytes) (auth bytes)) webpush.sub (new webpush.sub endpoint (codec.unb64url p256dh) (codec.unb64url auth)))
 (def webpush.sub-ok ((s webpush.sub)) ; well formed: an https endpoint, a 65-byte point and a 16-byte secret (the runtime still checks the host)
-  (and (and (bytes.starts-with (. webpush.sub endpoint s) "https://") (== (len (. webpush.sub p256dh s)) 65)) (== (len (. webpush.sub auth s)) 16)))
+  (and (bytes.starts-with (. webpush.sub endpoint s) "https://") (== (len (. webpush.sub p256dh s)) 65) (== (len (. webpush.sub auth s)) 16)))
 
 ; ---- RFC 8291: the message for one subscription.  salt: 16 bytes, sk: the sender's ephemeral private key (32 bytes).
 (def webpush.hkdf1 ((salt bytes) (ikm bytes) (info bytes) n) bytes ; HKDF-SHA256 for one block of output (n <= 32)
@@ -49,7 +49,7 @@
 (def webpush.max-plain () 3993) ; 4096-byte record: 86 bytes of header, 16 of tag, 1 delimiter
 (def webpush.seal ((s webpush.sub) (plain bytes) (salt bytes) (sk bytes)) bytes ; the aes128gcm body, or "" if a key is bad or plain too long
   (let ua (. webpush.sub p256dh s) (let as (p256-public sk) (let z (p256-ecdh sk ua)
-    (if (or (or (!= (len z) 32) (!= (len as) 65)) (or (!= (len salt) 16) (> (len plain) (webpush.max-plain)))) ""
+    (if (or (!= (len z) 32) (!= (len as) 65) (or (!= (len salt) 16) (> (len plain) (webpush.max-plain)))) ""
       (let ikm (webpush.hkdf1 (. webpush.sub auth s) z (bytes.concat (bytes.cat3 "WebPush: info\x00" ua as) "") 32)
         (let cek (webpush.hkdf1 salt ikm "Content-Encoding: aes128gcm\x00" 16) (let nonce (webpush.hkdf1 salt ikm "Content-Encoding: nonce\x00" 12)
           (bytes.concat (bytes.cat3 salt (webpush.be32 4096) (bytes.concat "\x41" as)) (aes128gcm cek nonce (bytes.concat plain "\x02")))))))))))
@@ -88,14 +88,14 @@
 (test webpush-too-long-empty (== (len (webpush.encrypt (webpush.rfc-sub) (bytes 3994 i 0) (bytes 32 i i))) 0))
 (test webpush-max-fits (== (len (webpush.encrypt (webpush.rfc-sub) (bytes 3993 i 0) (bytes 32 i i))) 4096))
 (test webpush-vapid-shape (let v (webpush.vapid "https://push.example.net" 1700000000 "mailto:ops@example.com")
-  (and (and (bytes.starts-with v "vapid t=eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.") (>= (bytes.find v ", k=B") 0)) (== (len (webpush.app-key)) 87))))
+  (and (bytes.starts-with v "vapid t=eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.") (>= (bytes.find v ", k=B") 0) (== (len (webpush.app-key)) 87))))
 (test webpush-jwt-claims (bytes.eq (codec.unb64url (bytes.slice (webpush.jwt-of "https://a.b" 5 "mailto:x@y") 37 1000)) "{\"aud\":\"https://a.b\",\"exp\":5,\"sub\":\"mailto:x@y\"}"))
-(test webpush-mold (and (and (== (webpush.retryable (webpush.mold (new webpush.raw 0 503 "" ""))) 1) (== (webpush.retryable (webpush.mold (new webpush.raw 0 410 "" ""))) 0))
+(test webpush-mold (and (== (webpush.retryable (webpush.mold (new webpush.raw 0 503 "" ""))) 1) (== (webpush.retryable (webpush.mold (new webpush.raw 0 410 "" ""))) 0)
   (and (== (webpush.retryable (webpush.mold (new webpush.raw 4 0 "" ""))) 0) (== (webpush.retryable (webpush.mold (new webpush.raw 2 0 "" ""))) 1))))
 
 ; ---- proofs over every raw response
-(prove webpush-gone-final ((r webpush.raw)) (or (or (!= (. webpush.raw transport r) 0) (and (!= (. webpush.raw status r) 404) (!= (. webpush.raw status r) 410)))
+(prove webpush-gone-final ((r webpush.raw)) (or (!= (. webpush.raw transport r) 0) (and (!= (. webpush.raw status r) 404) (!= (. webpush.raw status r) 410))
   (case webpush.out (webpush.mold r) (gone () 1) (delivered () 0) (too-large () 0) (rate-limited (a) 0) (rejected (s) 0) (server-error (s) 0) (not-sent (t) 0) (maybe-sent (t) 0) (refused () 0) (nonconforming (s b) 0))))
 (prove webpush-refused-not-retried (t s) (or (!= t 4) (not (webpush.retryable (webpush.mold (new webpush.raw t s "" ""))))))
-(prove webpush-2xx-delivered (s) (or (or (< s 200) (> s 202)) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))
-(prove wrong-webpush-5xx-final (s) (or (or (< s 500) (> s 599)) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))
+(prove webpush-2xx-delivered (s) (or (< s 200) (> s 202) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))
+(prove wrong-webpush-5xx-final (s) (or (< s 500) (> s 599) (not (webpush.retryable (webpush.mold (new webpush.raw 0 s "" ""))))))

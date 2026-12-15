@@ -56,7 +56,7 @@
   (let n (len s) (. sys.wcut at (for i 0 (+ n 1) st (new sys.wcut (arr (for i 0 n c 0 (+ c (sys.word-at s i))) j "") 0 -1)
     (let sp (bor (== i n) (bytes.is-space (bget s i 0))) (let b (. sys.wcut b st)
       (if (< b 0) (if sp st (new sys.wcut (. sys.wcut at st) (. sys.wcut k st) i))
-        (if sp (new sys.wcut (set (. sys.wcut at st) (. sys.wcut k st) (bytes.slice s b i)) (+ (. sys.wcut k st) 1) -1) st))))))))
+        sp (new sys.wcut (set (. sys.wcut at st) (. sys.wcut k st) (bytes.slice s b i)) (+ (. sys.wcut k st) 1) -1) st)))))))
 (def sys.unlines ((a (arr bytes))) bytes ; each line followed by \n
   (bytes.join (arr (* 2 (len a)) i (if (== (band i 1) 0) (get a (shr i 1) "") "\n"))))
 
@@ -67,7 +67,7 @@
 (def sys.flag ((args (arr bytes)) (name bytes)) (let e (sys.dashes args) (let r (sys.index-of args name) (and (>= r 0) (< r e))))) ; 1 if the bare flag name occurs before "--"
 (def sys.option ((args (arr bytes)) (name bytes) (d bytes)) bytes ; value of --name=V or --name V (the FIRST occurrence, d if absent), stops at "--"
   (let e (sys.dashes args) (let p (bytes.concat name "=")
-    (let r (while i 0 e r -1 (< r 0) (let a (get args i "") (if (bytes.starts-with a p) (* 2 i) (if (and (bytes.eq a name) (< (+ i 1) e)) (+ (* 2 i) 1) -1))))
+    (let r (while i 0 e r -1 (< r 0) (let a (get args i "") (if (bytes.starts-with a p) (* 2 i) (and (bytes.eq a name) (< (+ i 1) e)) (+ (* 2 i) 1) -1)))
       (if (< r 0) d (let a (get args (shr r 1) "") (if (band r 1) (get args (+ (shr r 1) 1) d) (bytes.slice a (len p) (len a)))))))))
 (def sys.option-int ((args (arr bytes)) (name bytes) d) ; the option as a decimal int, d if absent or not an int
   (let v (sys.option args name "") (if (bytes.is-int v) (bytes.parse-int v) d)))
@@ -77,9 +77,9 @@
 (def sys.positional ((args (arr bytes)) (vals (arr bytes))) (arr bytes) ; args that are not options/flags; vals names the options that take a value
   (let e (sys.dashes args)
     (sys.pick args (sys.where (arr (len args) i
-      (if (> i e) 1 (if (== i e) 0
+      (if (> i e) 1 (== i e) 0
         (let a (get args i "") (let prev (get args (- i 1) "")
-          (and (not (sys.is-opt a)) (not (and (and (> i 0) (< (- i 1) e)) (>= (sys.index-of vals prev) 0)))))))))))))
+          (and (not (sys.is-opt a)) (not (and (> i 0) (< (- i 1) e) (>= (sys.index-of vals prev) 0))))))))))))
 
 ; The environment arrives as NAME=value entries sorted bytewise.
 (def sys.get ((url bytes)) sys.req (new sys.req url "" (arr 0 i "") "" 0 ""))
@@ -95,7 +95,7 @@
 ; (rows int) (the terminal's size, asked each step; 0 when there is none).  Colour follows the NO_COLOR convention.
 (def sys.color-ok (tty (env (arr bytes))) (and (band tty 2) (bytes.eq (sys.env-get env "NO_COLOR" "") "")))
 (def sys.paint ((sgr bytes) (s bytes) on) bytes ; s in an ANSI style ("1" bold, "31" red, "1;32" ...) when on
-  (if on (bytes.join (arr 5 i (if (== i 0) "\x1b[" (if (== i 1) sgr (if (== i 2) "m" (if (== i 3) s "\x1b[0m")))))) s))
+  (if on (bytes.join (arr 5 i (if (== i 0) "\x1b[" (== i 1) sgr (== i 2) "m" (== i 3) s "\x1b[0m"))) s))
 ; signals: the (signals int) input's bits, the signals received since the last step (docs/programs.md)
 (def sys.sig-int () 1) (def sys.sig-term () 2) (def sys.sig-hup () 4) (def sys.sig-winch () 8) (def sys.sig-usr1 () 16) (def sys.sig-usr2 () 32)
 (def sys.stopping (sigs) (!= 0 (band sigs 3))) ; ^C or SIGTERM: time to finish up
@@ -124,6 +124,6 @@
       (for j 0 (len x) o2 o (set o2 (+ at j) (get x j "")))))))))
 (def sys.path ((dir bytes) (name bytes)) bytes ; dir/name, without doubling a trailing /
   (if (== (bget dir (- (len dir) 1) 0) 47) (bytes.concat dir name) (bytes.cat3 dir "/" name)))
-(test sys-flatten (let f (sys.flatten (arr 3 i (sys.split (if (== i 0) "a,b" (if (== i 1) "" "c")) 44)))
+(test sys-flatten (let f (sys.flatten (arr 3 i (sys.split (if (== i 0) "a,b" (== i 1) "" "c") 44)))
   (and (== (len f) 4) (bytes.eq (bytes.join f) "abc"))))
 (test sys-path (and (bytes.eq (sys.path "a" "b") "a/b") (bytes.eq (sys.path "/" "etc") "/etc")))

@@ -7,15 +7,15 @@
 (rec wc.in (args (arr bytes)) (stdin bytes) (step int) (files (arr sys.file)))
 (rec wc.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)))
 
-(def wc.count ((s bytes)) (arr int) (arr 3 i (if (== i 0) (bytes.count-byte s 10) (if (== i 1) (len (sys.words s)) (len s)))))
+(def wc.count ((s bytes)) (arr int) (arr 3 i (if (== i 0) (bytes.count-byte s 10) (== i 1) (len (sys.words s)) (len s))))
 (def wc.pad ((s bytes) w) bytes (bytes.concat (bytes (max 0 (- w (len s))) i 32) s))
 (def wc.line ((c (arr int)) lines-only (name bytes)) bytes
   (bytes.join (arr 4 i (if (== i 3) (if (== (len name) 0) "\n" (bytes.cat3 " " name "\n"))
-    (if (and lines-only (> i 0)) "" (bytes.concat (if (== i 0) "" " ") (wc.pad (bytes.format-int (get c i 0)) 7)))))))
+    (and lines-only (> i 0)) "" (bytes.concat (if (== i 0) "" " ") (wc.pad (bytes.format-int (get c i 0)) 7))))))
 (def wc.main ((x wc.in)) wc.out
   (let names (sys.positional (. wc.in args x) (arr 0 i "")) (let l (sys.flag (. wc.in args x) "-l")
     (if (== (len names) 0) (new wc.out (wc.line (wc.count (. wc.in stdin x)) l "") "" 0 0 (arr 0 i ""))
-    (if (== (. wc.in step x) 0) (new wc.out "" "" 0 1 names)
+    (== (. wc.in step x) 0) (new wc.out "" "" 0 1 names)
     (let fs (. wc.in files x)
       (let cs (arr (len fs) i (wc.count (. sys.file data (get fs i (new sys.file "" 0 "")))))
         (let total (arr 3 j (for i 0 (len fs) s 0 (+ s (if (. sys.file ok (get fs i (new sys.file "" 0 ""))) (get (get cs i (arr 0 k 0)) j 0) 0))))
@@ -24,7 +24,7 @@
               (bytes.join (arr (+ (len fs) (> (len fs) 1)) i (if (== i (len fs)) (wc.line total l "total")
                 (let f (get fs i (new sys.file "" 0 "")) (if (. sys.file ok f) (wc.line (get cs i (arr 0 k 0)) l (. sys.file path f)) "")))))
               (bytes.join (arr (len fs) i (let f (get fs i (new sys.file "" 0 "")) (if (. sys.file ok f) "" (bytes.cat3 "wc: " (. sys.file path f) ": cannot read\n")))))
-              (> bad 0) 0 (arr 0 i "")))))))))))
+              (> bad 0) 0 (arr 0 i ""))))))))))
 
 (def wc.args ((s bytes)) (arr bytes) (if (== (len s) 0) (arr 0 i "") (sys.split s 32)))
 (def wc.run ((args bytes) (stdin bytes) step (files (arr sys.file))) wc.out (wc.main (new wc.in (wc.args args) stdin step files)))
