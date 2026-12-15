@@ -270,4 +270,4 @@
             (if (and (or mk (not (bytes.eq act "rsvp"))) (not (ec-coach e))) (fail d 403 (team-error x "common.coaches_only"))
               (!= (. teams archived_at (. mq t (ec-c e))) (pg.none)) (fail d 422 (team-error x "common.team_archived"))
               mk (ev-create x e) (ev-act x e act)))))))
-      (profile-calls x)))))
+      (slot-calls x)))))
