@@ -531,11 +531,12 @@ static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) re
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
  * loop runs and, with a database, it can pin the current version. */
 static int hst_health = -1; static struct stat hst_st;
-static int hst_health_head(char *b, int cap);
+static int hst_health_head(char *b, int cap); static const char *hst_swap_state(void);
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = hst_health_head(b, 1024); n += snprintf(b + n, 256, " worker %d calls %llu version %s", dbs_w, (unsigned long long)hst_calls, rl_hex);
     if (rl_on) n += snprintf(b + n, 128, " reloads %llu rejected %llu last-reload-ms %.3f%s", (unsigned long long)rl_reloads, (unsigned long long)rl_rejects, rl_last_ms, rl_bad ? " disk-rejected" : "");
+    if (rl_on == 2) n += snprintf(b + n, 32, " swap %s", hst_swap_state()); /* ok: every worker runs this version; pending; rejected */
     if (lv_r) n += snprintf(b + n, 160, " live %llu subs %llu pushes %llu published %llu overruns %llu", (unsigned long long)lv_conns, (unsigned long long)lv_nsubs, (unsigned long long)lv_pushes, (unsigned long long)lv_pubs, (unsigned long long)lv_overruns);
     if (lm_n) n += snprintf(b + n, 64, " limited %llu", (unsigned long long)lm_refused);
     n += snprintf(b + n, 128, " traps %llu log-lines %llu log-dropped %llu", (unsigned long long)hst_traps, (unsigned long long)lg_lines, (unsigned long long)lg_dropped);
@@ -693,7 +694,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (dbdir && !hst_pidfile) { snprintf(hst_pidbuf, sizeof hst_pidbuf, "%s/serve.pid", dbdir); hst_pidfile = hst_pidbuf; }
     if (hst_takeover) { if (!hst_pidfile) die("serve: --takeover needs --db DIR or --pid-file FILE to find the running server"); hst_takeover_fork(); }
     signal(SIGPIPE, SIG_IGN);
-    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); } /* no SA_RESTART: the wait returns EINTR */
+    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); if (rl_on == 2) { st.sa_handler = rl_hup_sig; sigaction(SIGHUP, &st, 0); } } /* no SA_RESTART: the wait returns EINTR */
     /* everything that can refuse the program happens before a running server is told to stop: compiling, the blob directory, endpoints */
     if (dbdir) mkdir(dbdir, 0755);
     blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
@@ -715,7 +716,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid(); /* each worker owns its arena copy and its own listening socket */
     hst_ops_forked();
     if (tk_on()) { int nw = workers < tk_nw ? workers : tk_nw; tk_last = now_ms() - tk_poll + (double)tk_poll * (dbs_w + 1) / nw; } /* spread the workers' polls over --tick-ms */
-    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on ? ", reloading on save" : "");
+    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on == 1 ? ", reloading on save" : rl_on == 2 ? ", swapping on SIGHUP" : "");
     if (!dbs_w) hst_ready();
     serve_loop(hst_ls); return 0;
 }

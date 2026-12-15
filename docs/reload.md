@@ -110,7 +110,7 @@ On the 100k-definition program in 1,001 files: startup 0.21 s with recorded resu
 
 ## Limits
 
-- Development only. Production deploys restart (`deploy/`), and nothing here changes what a server without `--reload` does, except that it reports its version.
+- `--reload` is for development. Production uses the same path through `--swap` (`docs/deploy-aws.md`): no polling or file events, the files are read only on `SIGHUP`, a request cannot make the server look, and the health port says `swap ok` once every worker runs the new version. Without either flag, a server only reports its version.
 - Flows parked on a contract call when a reload lands continue under the new code.
 - Removed definitions are dropped from the store; code compiled for them stays in the code region until restart (as with `pure session`, the region only grows).
 - A code generator failure after a reload's checks passed (a definition too large to compile) still ends the server, as it does at startup.

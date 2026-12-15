@@ -4,4 +4,4 @@
 # Settings: /etc/pure/serve.env (PURE_WORKERS, PURE_PORT, PURE_HEALTH_PORT, PURE_ARGS for anything else).
 exec /usr/local/bin/pure serve /srv/pure/app/*.pure xv.main --frame live.framer --trap live.trap --push xv.push \
   --files ui=/srv/pure/app/ui --db /var/lib/pure --workers "${PURE_WORKERS:-2}" --port "${PURE_PORT:-8080}" \
-  --health-port "${PURE_HEALTH_PORT:-8081}" --metrics /run/pure/metrics.prom --drain-ms "${PURE_DRAIN_MS:-10000}" ${PURE_ARGS:-} "$@"
+  --health-port "${PURE_HEALTH_PORT:-8081}" --metrics /run/pure/metrics.prom --drain-ms "${PURE_DRAIN_MS:-10000}" --swap ${PURE_ARGS:-} "$@"
