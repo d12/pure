@@ -63,12 +63,12 @@
 (def new-item ((d db) uid gid cid (kind bytes) now) activity_feed_items
   (with activity_feed_items (activity_feed_items.blank) (id (activity_feed_items.next-id d)) (user_id uid) (gym_id gid) (climb_id cid) (activity_type kind) (created_at now) (updated_at now) (processed 1)))
 (def gym-climb ((c climbs)) (and (<= (. climbs team_id c) 0) (not (bytes.eq (. climbs climb_type c) "competition")))) ; !hidden_from_gym?
-(def items-for-send ((d db) (c climbs) uid sid now) db ; Send#create_climb_sent_activity_feed_item_if_needed and the milestone item
-  (if (or (not (bytes.eq (. climbs climb_type c) "custom")) (> (. climbs team_id c) 0)) d
-    (let d1 (items-ok (activity_feed_items.save d (with activity_feed_items (new-item d uid (. climbs gym_id c) (. climbs id c) "climb_sent" now) (a_send_id sid))) d)
-      (let n (sends.by-climb_id.count d1 (. climbs id c)) (let every (if (bytes.eq (. gyms gym_type (gyms.get d1 (. climbs gym_id c))) "homewall") 5 10)
-        (if (or (!= (% n every) 0) (> (milestone-items d1 (. climbs id c) n) 0)) d1
-          (items-ok (activity_feed_items.save d1 (with activity_feed_items (new-item d1 0 (. climbs gym_id c) (. climbs id c) "send_milestone" now) (milestone_count n))) d1)))))))
+(def items-for-send ((d db) (c climbs) uid sid now) db ; Send#create_milestone_activity_feed_item_if_needed, then #create_climb_sent_activity_feed_item_if_needed
+  (if (or (or (not (bytes.eq (. climbs climb_type c) "custom")) (> (. climbs team_id c) 0)) (child-profile d uid)) d
+    (let n (sends.by-climb_id.count d (. climbs id c)) (let every (if (bytes.eq (. gyms gym_type (gyms.get d (. climbs gym_id c))) "homewall") 5 10)
+      (let d1 (if (or (!= (% n every) 0) (> (milestone-items d (. climbs id c) n) 0)) d
+                (items-ok (activity_feed_items.save d (with activity_feed_items (new-item d 0 (. climbs gym_id c) (. climbs id c) "send_milestone" now) (milestone_count n))) d))
+        (items-ok (activity_feed_items.save d1 (with activity_feed_items (new-item d1 uid (. climbs gym_id c) (. climbs id c) "climb_sent" now) (a_send_id sid))) d1))))))
 (def milestone-items ((d db) cid n) (for i 0 (activity_feed_items.by-climb_id.count d cid) k 0
   (let a (activity_feed_items.by-climb_id.nth d cid i) (if (and (bytes.eq (. activity_feed_items activity_type a) "send_milestone") (== (. activity_feed_items milestone_count a) n)) (+ k 1) k))))
 (def drop-send-items ((d db) sid cid) db ; the send's own feed item goes with it (dependent: :destroy)
@@ -86,32 +86,43 @@
         (ok-json d (json.obj (json.f "comments" (json.list (arr n i (comment-json d (get cs (get o i 0) (zero climb_comments)) (. cx uid x) (imgs x)))))))))))))))))
 (def api-comment ((x cx)) http.tx ; GET /api/climb_comments/:id/show
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
-    (if (climb_comments.has d id) (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x))) (fail d 404 "Couldn't find that comment")))))
+    (if (climb_comments.has d id) (ok-json d (comment-json d (climb_comments.get d id) (. cx uid x) (imgs x))) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))))))
+(def comment-points ((d db) (r climb_comments) (c climbs) now) db ; ClimbComment#create_community_leaderboard_point_event
+  (if (not (gym-climb c)) d
+    (let who (if (> (. climb_comments user_in_attachment_id r) 0) (. climb_comments user_in_attachment_id r) (. climb_comments user_id r))
+      (if (not (bytes.eq (. climb_comments cloudflare_attachment_type r) "stream")) (add-points d who (. climbs gym_id c) "post_comment" now)
+        (let others (for i 0 (climb_comments.by-climb_id.count d (. climbs id c)) k 0 (let o (climb_comments.by-climb_id.nth d (. climbs id c) i)
+                      (if (and (!= (. climb_comments id o) (. climb_comments id r)) (bytes.eq (. climb_comments cloudflare_attachment_type o) "stream")) (+ k 1) k)))
+          (add-points d who (. climbs gym_id c) (if (> others 0) "post_beta_video" "post_first_beta_video") now))))))
+(def bump-points ((d db) (ty bytes) id uid now) db ; FistBump#create_community_leaderboard_point_event: a bump of someone else's comment
+  (if (not (and (bytes.eq ty "ClimbComment") (climb_comments.has d id))) d
+    (let cm (climb_comments.get d id) (let c (climbs.get d (. climb_comments climb_id cm))
+      (if (or (> (. climbs team_id c) 0) (== (. climb_comments user_id cm) uid)) d (add-points d uid (. climbs gym_id c) "fistbump" now))))))
 (def api-add-comment ((x cx)) http.tx ; POST /api/climbs/:climb_id/comments, /api/post_climb_comment {climb_id, body, cloudflare_attachment_id, ...}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x)
     (let cid (if (route.post q "/api/post_climb_comment") (body-int q "climb_id") (route.id q 3)) (let c (climbs.get d cid)
-    (if (or (not (climbs.has d cid)) (not (visible c uid))) (fail d 404 (bytes.concat "Could not find climb " (bytes.format-int cid)))
+    (if (or (not (climbs.has d cid)) (not (visible c uid))) (fail d 404 (not-found x "climb" (bytes.format-int cid)))
       (let b (body-str q "body") (let att (body-str q "cloudflare_attachment_id") (let ty (body-str q "cloudflare_attachment_type")
-      (if (and (== (len b) 0) (== (len att) 0)) (fail d 422 "Add a comment or an attachment")
+      (if (and (== (len b) 0) (== (len att) 0)) (fail d 422 (api-error x "body_or_attachment"))
         (let now (. http.request now q) (let id (climb_comments.next-id d) (let at (body-int q "user_in_attachment_id")
           (let row (with climb_comments (climb_comments.blank) (id id) (climb_id cid) (user_id uid) (body b) (created_at now) (updated_at now)
                       (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (user_in_attachment_id (if (> (len ty) 0) (if (> at 0) at uid) (pg.none))) (processed (processed-on-save ty (pg.none))))
-            (let d1 (count-comments (comments-ok (climb_comments.save d row) d) cid)
+            (let d1 (comment-points (count-comments (comments-ok (climb_comments.save d row) d) cid) row c now)
               (let d2 (if (gym-climb c) (items-ok (activity_feed_items.save d1 (with activity_feed_items (new-item d1 uid (. climbs gym_id c) cid "climb_comment" now) (climb_comment_id id))) d1) d1)
                 (ok-json (comment-notices d2 row c now) (comment-json d2 row uid (imgs x))))))))))))))))))))
 (def api-delete-comment ((x cx)) http.tx ; POST /api/delete_comment/:id: the writer's (or an admin's); its feed item, replies and bumps go with it
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let uid (. cx uid x)
-    (if (not (climb_comments.has d id)) (fail d 404 "Couldn't find that comment")
-      (let c (climb_comments.get d id) (if (not (or (== (. climb_comments user_id c) uid) (. users admin (user-row d uid)))) (fail d 403 "You can't do that")
+    (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
+      (let c (climb_comments.get d id) (if (not (or (== (. climb_comments user_id c) uid) (. users admin (user-row d uid)))) (fail d 403 (api-error x "permission_denied"))
         (let n (activity_feed_items.by-climb_comment_id.count d id) (let items (arr n i (. activity_feed_items id (activity_feed_items.by-climb_comment_id.nth d id i)))
           (let d1 (for i 0 n e d (activity_feed_items.del e (get items i 0)))
             (let d2 (drop-notices (drop-replies (drop-bumps (climb_comments.del d1 id) "ClimbComment" id) "ClimbComment" id) "ClimbComment" id)
               (ok-json (count-comments d2 (. climb_comments climb_id c)) (json.obj (json.f "message" (json.str "OK")))))))))))))))
 (def api-pin-comment ((x cx)) http.tx ; POST /api/climb_comments/:id/pin {pinned}: the climb's setter or the gym's admins
   (let d (. cx db x) (let q (. cx q x) (let id (route.id q 3) (let uid (. cx uid x)
-    (if (not (climb_comments.has d id)) (fail d 404 "Couldn't find that comment")
+    (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
       (let c (climb_comments.get d id) (let cl (climbs.get d (. climb_comments climb_id c))
-        (if (not (or (== (. climbs poster_id cl) uid) (is-admin d uid (. climbs gym_id cl)))) (fail d 403 "You can't do that")
+        (if (not (or (== (. climbs poster_id cl) uid) (is-admin d uid (. climbs gym_id cl)))) (fail d 403 (api-error x "permission_denied"))
           (let on (not (bytes.eq (body-str q "pinned") "false")) (let now (. http.request now q)
             (let row (with climb_comments c (processed (processed-on-save (. climb_comments cloudflare_attachment_type c) (. climb_comments processed c))) (pinned_at (if on (if (== (. climb_comments pinned_at c) (pg.none)) now (. climb_comments pinned_at c)) (pg.none))))
               (ok-json (comments-ok (climb_comments.save d row) d)
@@ -138,9 +149,9 @@
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let p (post-of d (route.seg q 3) (route.id q 4))
     (if (== (len (. post ty p)) 0) (fail d 404 "Couldn't find post")
       (let ty (. post ty p) (let id (. post id p) (let has (bumped d ty id uid)
-        (let d1 (if on (if has d (bump-notices (case fist_bumps.saved (fist_bumps.save d (with fist_bumps (fist_bumps.blank) (id (fist_bumps.next-id d)) (user_id uid)
+        (let d1 (if on (if has d (bump-notices (bump-points (case fist_bumps.saved (fist_bumps.save d (with fist_bumps (fist_bumps.blank) (id (fist_bumps.next-id d)) (user_id uid)
                                     (climb_comment_id (if (bytes.eq ty "ClimbComment") id (pg.none))) (created_at (. http.request now q)) (updated_at (. http.request now q)) (subject_type ty) (subject_id id)))
-                                  (ok (z) z) (taken (i) d)) ty id uid (. http.request now q)))
+                                  (ok (z) z) (taken (i) d)) ty id uid (. http.request now q)) ty id uid (. http.request now q)))
                   (if has (fist_bumps.del d (. fist_bumps id (fist_bumps.by-subject-user.nth d ty id uid 0))) d))
           (ok-json (bump-count d1 ty id) (json.obj (json.f "message" (json.str "OK"))))))))))))))
 (def api-bumpers ((x cx) (ty bytes)) http.tx ; GET /api/bumpers/:climb_comment_id, /api/comment_replies/:id/bumpers
@@ -162,14 +173,14 @@
   (if (bytes.eq ty "Send") (if (sends.has d id) (. climbs gym_id (climbs.get d (. sends climb_id (sends.get d id)))) 0) 0))))
 (def api-replies ((x cx)) http.tx ; GET /api/climb_comments/:id/replies: oldest first
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let n (min (comment_replies.by-parent_type-parent_id.count d "ClimbComment" id) 5000)
-    (if (not (climb_comments.has d id)) (fail d 404 "Couldn't find that comment")
+    (if (not (climb_comments.has d id)) (fail d 404 (not-found x "climb_comment" (route.seg (. cx q x) 3)))
       (let all (arr n i (comment_replies.by-parent_type-parent_id.nth d "ClimbComment" id i))
       (let rs (let k (search.compact (arr n i i) (arr n i (not (blocks d (. cx uid x) (. comment_replies user_id (get all i (zero comment_replies))))))) (arr (len k) i (get all (get k i 0) (zero comment_replies))))
       (let o (sort.order-ints (arr (len rs) i (. comment_replies created_at (get rs i (zero comment_replies)))))
         (ok-json d (json.list (arr (len rs) i (reply-json d (get rs (get o i 0) (zero comment_replies)) (. cx uid x) (imgs x)))))))))))))
 (def api-add-reply ((x cx)) http.tx ; POST /api/comment_replies {parent_type, parent_id, body, cloudflare_attachment_*, user_in_attachment_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let ty (body-str q "parent_type") (let pid (body-int q "parent_id") (let gid (parent-gym d ty pid)
-    (if (== gid 0) (fail d 404 "Couldn't find what you replied to")
+    (if (== gid 0) (fail d 404 (not-found x "reply_parent" ""))
       (let now (. http.request now q) (let id (comment_replies.next-id d) (let at (body-int q "user_in_attachment_id")
         (let row (with comment_replies (comment_replies.blank) (id id) (gym_id gid) (user_id uid) (parent_type ty) (parent_id pid) (body (body-str q "body"))
                     (cloudflare_attachment_id (body-str q "cloudflare_attachment_id")) (cloudflare_attachment_type (body-str q "cloudflare_attachment_type"))
@@ -179,7 +190,7 @@
             (ok-json d1 (reply-json d1 row uid (imgs x))))))))))))))))
 (def api-delete-reply ((x cx)) http.tx ; POST /api/comment_replies/:id/destroy: the writer's own
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
-    (if (or (not (comment_replies.has d id)) (!= (. comment_replies user_id (comment_replies.get d id)) (. cx uid x))) (fail d 404 "Couldn't find that reply")
+    (if (or (not (comment_replies.has d id)) (!= (. comment_replies user_id (comment_replies.get d id)) (. cx uid x))) (fail d 404 (not-found x "reply_short" ""))
       (let r (comment_replies.get d id)
         (ok-json (reply-count (drop-notices (drop-bumps (comment_replies.del d id) "CommentReply" id) "CommentReply" id) (. comment_replies parent_type r) (. comment_replies parent_id r)) (json.obj (json.f "message" (json.str "OK")))))))))
 
@@ -198,7 +209,7 @@
         (or (not (climbs.has d cid)) (let c (climbs.get d cid) (and (gym-climb c) (or all (visible c uid))))))))))
 (def api-activity-feed ((x cx)) http.tx
   (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (route.seg q 3)) (let uid (. cx uid x)
-    (if (== gid 0) (fail d 404 "Couldn't find that gym")
+    (if (== gid 0) (fail d 404 (not-found x "gym_short" ""))
       (let g (gyms.get d gid) (let after (http.query q "after") (let all (is-admin d uid gid)
       (let n (min (activity_feed_items.by-gym_id.count d gid) 50000)
       (let pins (if (> (len after) 0) (arr 0 i 0)

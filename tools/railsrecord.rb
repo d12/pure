@@ -18,7 +18,8 @@ module PureRecord
   # under parallel_tests each process writes its own subdirectory (TEST_ENV_NUMBER is "" for the first, then 2, 3, ...)
   DIR = ENV.key?("TEST_ENV_NUMBER") ? File.join(ENV.fetch("RECORD_DIR", "traces"), "p#{ENV["TEST_ENV_NUMBER"].then { |n| n.empty? ? "1" : n }}") : ENV.fetch("RECORD_DIR", "traces")
   COPIES = File.read(ENV.fetch("RECORD_SQL")).scan(/^\\copy \((SELECT .*? FROM "([^"]+)" ORDER BY [^)]*)\) TO/).map { |sql, t| [t, sql] }
-  HEADERS = %w[CONTENT_TYPE HTTP_ORIGIN HTTP_SEC_FETCH_SITE HTTP_ACCEPT HTTP_ACCEPT_LANGUAGE HTTP_X_CRUX_CLIENT HTTP_IDEMPOTENCY_KEY HTTP_COOKIE]
+  HEADERS = %w[CONTENT_TYPE HTTP_ORIGIN HTTP_SEC_FETCH_SITE HTTP_ACCEPT HTTP_ACCEPT_LANGUAGE HTTP_X_CRUX_CLIENT HTTP_IDEMPOTENCY_KEY HTTP_COOKIE
+               HTTP_X_CLIENT_TIME HTTP_X_CLIENT_NOW HTTP_X_CLIENT_USER_ID HTTP_REFERER HTTP_USER_AGENT HTTP_X_FORWARDED_FOR HTTP_CF_CONNECTING_IP HTTP_IF_NONE_MATCH]
   KEEP = %w[content-type location cache-control set-cookie]
   @n = 0
   class << self
@@ -64,7 +65,10 @@ module PureRecord
       req, res = session.request, session.response
       warden = req.env["warden"]
       viewer = warden&.user(scope: :user, run_callbacks: false)&.id
-      body = req.env["RAW_POST_DATA"] || (req.body.rewind; req.body.read) rescue ""
+      body = (req.env["RAW_POST_DATA"] || (req.body.rewind; req.body.read) rescue "").to_s.b
+      # a body that is not UTF-8 (an image upload) is kept as base64 (request.body_base64)
+      text = body.dup.force_encoding("UTF-8")
+      b64 = !text.valid_encoding?
       FileUtils.mkdir_p(DIR)
       self.n += 1
       File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate(
@@ -73,9 +77,9 @@ module PureRecord
         action: req.path_parameters.values_at(:controller, :action).compact.join("#"),
         request: { method: req.request_method, path: req.path, query: req.query_string,
                    headers: HEADERS.filter_map { |h| v = req.env[h]; [h.sub(/^HTTP_/, "").downcase.tr("_", "-"), v] if v }.to_h,
-                   body: body.to_s.dup.force_encoding("UTF-8") },
+                   body: b64 ? "" : text, body_base64: (b64 ? [body].pack("m0") : nil) }.compact,
         response: { status: res.status, headers: res.headers.to_h.select { |k, _| KEEP.include?(k.downcase) }.transform_keys(&:downcase),
-                    body: res.body.to_s.dup.force_encoding("UTF-8") },
+                    body: res.body.to_s.dup.force_encoding("UTF-8").then { |t| t.valid_encoding? ? t : t.scrub } },
         pre: pre, post: snapshot))
       status
     end
