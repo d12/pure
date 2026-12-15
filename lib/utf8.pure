@@ -48,7 +48,7 @@
 (def utf8.sanitize ((s bytes)) bytes (if (bytes.utf8-ok s) s (utf8.encode (utf8.decode s))))
 
 ; Slicing by code point: characters [from, to), clamped like bytes.slice; never splits a sequence.
-(def utf8.slice ((s bytes) from to) bytes
+(def utf8.slice ((s bytes) from to) bytes ; code points [from, to), clamped; never splits a sequence
   (let o (utf8.offsets s) (let n (len o) (let lo (max 0 (min from n)) (let hi (max lo (min to n))
     (bytes.slice s (get o lo (len s)) (get o hi (len s))))))))
 (def utf8.at ((s bytes) k) (let o (utf8.offsets s) (let i (get o k -1) (if (< i 0) -1 (let w (utf8.width-at s i) (if (== w 0) 65533 (utf8.cp-at s i w)))))))

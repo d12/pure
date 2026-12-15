@@ -32,21 +32,21 @@
     (arr (+ c 1) k (bytes.slice s (if (== k 0) 0 (+ (get m (- k 1) 0) (len sep))) (if (== k c) (len s) (get m k 0)))))))
 (def text.split-once ((s bytes) (sep bytes) side) bytes ; side 0: before the first sep, 1: after it ("" if no sep; s for side 0)
   (let i (bytes.find s sep) (if (< i 0) (if side "" s) (if side (bytes.slice s (+ i (len sep)) (len s)) (bytes.slice s 0 i)))))
-(def text.join ((parts (arr bytes)) (sep bytes)) bytes
+(def text.join ((parts (arr bytes)) (sep bytes)) bytes ; parts with sep between them; [] -> ""
   (flat (max 0 (- (* 2 (len parts)) 1)) i (if (band i 1) sep (get parts (shr i 1) ""))))
-(def text.repeat ((s bytes) n) bytes (let w (len s) (bytes (* (max n 0) w) i (bget s (% i w) 0))))
+(def text.repeat ((s bytes) n) bytes (let w (len s) (bytes (* (max n 0) w) i (bget s (% i w) 0)))) ; s n times; "" when n <= 0
 (def text.reverse ((s bytes)) bytes (bytes (len s) i (bget s (- (- (len s) 1) i) 0)))
 (def text.common-prefix ((a bytes) (b bytes)) ; the length of the longest common prefix
   (let m (min (len a) (len b)) (while i 0 m r m (== r m) (if (!= (bget a i 0) (bget b i 0)) i m))))
 
 ; Padding to a width in bytes with the byte c; a string already that long is unchanged.
-(def text.pad-left ((s bytes) w c) bytes (let k (- w (len s)) (if (<= w (len s)) s (bytes w i (if (< i k) c (bget s (- i k) 0))))))
-(def text.pad-right ((s bytes) w c) bytes (let k (- w (len s)) (if (<= w (len s)) s (bytes w i (if (< i (len s)) (bget s i 0) c)))))
+(def text.pad-left ((s bytes) w c) bytes (let k (- w (len s)) (if (<= w (len s)) s (bytes w i (if (< i k) c (bget s (- i k) 0)))))) ; s padded on the left with byte c to w bytes (bytes, not characters); never truncates
+(def text.pad-right ((s bytes) w c) bytes (let k (- w (len s)) (if (<= w (len s)) s (bytes w i (if (< i (len s)) (bget s i 0) c))))) ; s padded on the right with byte c to w bytes; never truncates
 (def text.center ((s bytes) w c) bytes (let k (- w (len s)) (if (<= w (len s)) s (let l (shr k 1) (bytes w i (if (and (>= i l) (< i (+ l (len s)))) (bget s (- i l) 0) c))))))
 (def text.strip-prefix ((s bytes) (p bytes)) bytes (if (bytes.starts-with s p) (bytes.slice s (len p) (len s)) s))
 (def text.strip-suffix ((s bytes) (p bytes)) bytes (if (bytes.ends-with s p) (bytes.slice s 0 (- (len s) (len p))) s))
-(def text.trim-left ((s bytes)) bytes (bytes.slice s (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i)) (len s)))
-(def text.trim-right ((s bytes)) bytes
+(def text.trim-left ((s bytes)) bytes (bytes.slice s (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i)) (len s))) ; drops leading ASCII whitespace (bytes.is-space)
+(def text.trim-right ((s bytes)) bytes ; drops trailing ASCII whitespace (bytes.is-space)
   (bytes.slice s 0 (while k 0 (len s) r 0 (== r 0) (if (bytes.is-space (bget s (- (- (len s) 1) k) 0)) 0 (- (len s) k)))))
 
 ; ASCII character classes and case.
