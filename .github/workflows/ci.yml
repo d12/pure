@@ -56,15 +56,13 @@ jobs:
       - run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw
   # Main only: every example's tests and claims, then the compiler, AWS-LC and those results as the artifact a new agent
   # container restores (`make warm`, tools/warm.py), so it neither builds AWS-LC nor re-proves what main proved.
-  # Off every pull request's path: one run at a time, the newest push waiting, while the other jobs go on.
+  # Off every pull request's path.  No concurrency group: a queued job superseded by a newer push is cancelled, which
+  # marks main's whole run cancelled though its tests passed; overlapping runs only cost free minutes.
   warm:
     name: Warm start for agent sessions
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    concurrency:
-      group: warm-main
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compiler
