@@ -5,7 +5,9 @@
 //   first load   cold cache: first contentful paint, when the island is running (window.pure), the bytes of the
 //                page, and the bytes of the screens its visible links preloaded (in the 3 s after it loads)
 //   server       the time and uncompressed size of one GET /sync for 9 screens, unthrottled
-//   navigation   click to the next screen painted (an author's posts, the next page of the timeline):
+//   scroll       total time stuck at the bottom of the timeline while scrolling until 6 pages (120 posts) are shown, at 500,
+//                1,000 and 2,000 px/s: next page fetched when its link is wholly on screen, or a screen's height ahead
+//   navigation   click to the next screen painted (an author's posts; the timeline's next pages are the scroll's):
 //                  page load  the same screen as a full server-rendered page load (what the app does without the island)
 //                  on click   the island fetches the screen's slice when the link is clicked (no preloading)
 //                  hover      the pointer rests on the link HOVER ms before the click, as a person aiming at it does
@@ -43,8 +45,10 @@ const api = async (method, p, body, tok) => {
   for (let i = 0; i < 21; i++) { const t = performance.now(); const r = await fetch(url + q, { headers: { authorization: "Bearer " + v.token, "accept-encoding": "br" } }); const b = await r.arrayBuffer(); ms.push(performance.now() - t); out.syncRawBytes = b.byteLength; }
   out.syncMs = Math.round(med(ms.map(x => x * 10))) / 10;
   const ctx = await browser.newContext({ serviceWorkers: "block" });
-  await ctx.addInitScript(() => { // sessionStorage.mode: "none" no preloading, "hover" only on hover (links coming into view are not reported)
-    const mode = sessionStorage.mode; if (mode) window.IntersectionObserver = class { observe() {} unobserve() {} };
+  await ctx.addInitScript(() => { // sessionStorage.mode: "none" no preloading, "hover" only on hover (links coming into view are not reported), "bottom" links reported only once wholly on screen
+    const mode = sessionStorage.mode, IO = window.IntersectionObserver;
+    if (mode == "bottom") window.IntersectionObserver = class extends IO { constructor(f) { super(f, { threshold: 1 }); } }; // a link counts once wholly on screen
+    else if (mode) window.IntersectionObserver = class { observe() {} unobserve() {} };
     if (mode == "none") for (const n of ["pointerover", "focusin"]) addEventListener(n, e => e.stopPropagation(), true);
   });
   await ctx.addInitScript(() => { let p; Object.defineProperty(window, "pure", { configurable: true, get: () => p, set: x => { p = x; window.readyAt = performance.now(); } }); });
@@ -71,7 +75,7 @@ const api = async (method, p, body, tok) => {
   const islandNav = await page.evaluate(() => !!document.querySelector("#pure-root a[data-pre]"));
   // click to paint.  The click's time is taken in the page; painted is the first frame after the new screen's marker
   // is in the document (an island screen), or the new page's first contentful paint (a page load).
-  const screens = [["author", () => page.locator("ul.feed li a").first(), "h2"], ["older", () => page.locator("a.older"), "a.newer"]];
+  const screens = [["author", () => page.locator("ul.feed li a").first(), "h2"]];
   const watch = sel => page.evaluate(sel => new Promise(res => {
     const t0 = performance.now(); window.t0 = t0;
     const seen = () => { if (document.querySelector(sel)) { o.disconnect(); requestAnimationFrame(() => res(performance.now() - t0)); return 1; } };
@@ -97,6 +101,32 @@ const api = async (method, p, body, tok) => {
       w = watch(marker); await link().evaluate(a => a.click()); r.visible.push(await w);
     }
     out.nav[name] = Object.fromEntries(Object.entries(r).map(([k, x]) => [k, med(x)]));
+  }
+  // infinite scroll: the reader scrolls the timeline at SPEED px/s until 120 rows (6 pages of 20) are on the page.  A stall is the time spent at
+  // the bottom with nothing more to show.  "bottom" fetches the next page when its link is wholly on screen (the
+  // usual infinite scroll); "ahead" is the island as built, when the link comes within a screen's height.
+  if (islandNav) {
+    out.scroll = {};
+    for (const speed of [500, 1000, 2000]) for (const mode of ["bottom", "ahead"]) {
+      const st = [];
+      for (let i = 0; i < RUNS; i++) {
+        await page.evaluate(m => sessionStorage.mode = m, mode == "ahead" ? "" : mode); await home();
+        st.push(await page.evaluate(speed => new Promise(res => {
+          let stall = 0, h = document.documentElement.scrollHeight, t = performance.now();
+          const end = performance.now() + 60000;
+          const tick = () => {
+            const now = performance.now(), dt = now - t; t = now;
+            const H = document.documentElement.scrollHeight;
+            if (H > h) h = H;
+            if (document.querySelectorAll("ul.feed li").length >= 120 || now > end) return res(Math.round(stall));
+            if (scrollY + innerHeight >= H - 1) stall += dt; else scrollBy(0, speed * dt / 1000);
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        }), speed));
+      }
+      out.scroll[speed + "px/s " + mode] = med(st);
+    }
   }
   out.errors = errors;
   console.log(JSON.stringify(out, null, 1));

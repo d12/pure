@@ -254,8 +254,16 @@
 (def sync-get ((d db) uid (r req)) res
   (let q (http.form-raw (. req query r) "s")
     (new res d (http.text 200 (for i 0 (min 16 (+ 1 (bytes.count-byte q 44))) o (outbox.lp q)
-      (if (> (len o) 262144) o (let sc (scr-at (bytes.split-nth q 44 i)) (let x (island-of d uid sc)
-        (bytes.cat3 o (outbox.lp (scr-url sc)) (outbox.lp (if (. island agrees x) (sync.pack (. island slice x)) "")))))))))))
+      (if (> (len o) 262144) o (bytes.concat o (sync-pages d uid (scr-at (bytes.split-nth q 44 i))))))))))
+; a screen's entry; for a later page of a list, the two pages after it too: whoever pages through a list (the island
+; appending pages as the reader scrolls) wants them next, and one round trip then covers three pages of scrolling
+(rec sync-acc (out bytes) (s scr) (go int))
+(def scr-later ((s scr)) (case scr s (home (b) (!= b (top))) (author (n b) (!= b (top)))))
+(def sync-pages ((d db) uid (sc scr)) bytes
+  (. sync-acc out (for k 0 (if (scr-later sc) 3 1) a (new sync-acc "" sc 1)
+    (if (not (. sync-acc go a)) a (let s (. sync-acc s a) (let x (island-of d uid s) (let w (walk-of d uid s)
+      (new sync-acc (bytes.cat3 (. sync-acc out a) (outbox.lp (scr-url s)) (outbox.lp (if (. island agrees x) (sync.pack (. island slice x)) "")))
+        (scr-next s w) (. walk full w)))))))))
 (def sync-post ((d db) uid (r req)) res ; a call from the island; a key seen before is answered as before, nothing run twice
   (let b (. req body r) (let key (sync.key b) (let seen (outbox.seen d key)
     (if (> (len seen) 0) (new res d (http.text (if (bytes.eq seen "422") 422 200) (sync.pack (home-slice d uid))))
@@ -363,20 +371,28 @@
   (if (< q 0) (scr-make url (top)) (scr-make (bytes.slice url 0 q) (bytes.parse-int (bytes.slice url (+ q 8) (len url)))))))
 (def nav-a ((url bytes) (more html.attrs) (h html)) html
   (html.el "a" (html.attrs+ (html.attrs3 (html.attr "href" url) (html.attr "data-ev" "fc.go") (html.attr "data-pre" "fc.pre")) more) h))
-(def more-link ((w walk) (next scr) loc) html
-  (if (. walk full w) (nav-a (scr-url next) (html.attr "class" "older") (html.text (tr loc (make t older)))) (html.empty)))
+; a screen's page of rows: its walk, and the screen showing the next page (after the last row scanned)
+(def walk-of ((d db) uid (s scr)) walk (case scr s (home (b) (feed-walk d uid b 20)) (author (n b) (author-walk d (user-id d n) b 20))))
+(def scr-next ((s scr) (w walk)) scr (case scr s (home (b) (make scr home (. walk last w))) (author (n b) (make scr author n (. walk last w)))))
+; link 0: the next page is already shown below (the island appends pages as they near the view: client.pure)
+(def more-link ((w walk) (s scr) loc link) html
+  (if (and link (. walk full w)) (nav-a (scr-url (scr-next s w)) (html.attr "class" "older") (html.text (tr loc (make t older)))) (html.empty)))
 (def post-list ((d db) (w walk) (v view)) html (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i) v)))))
-(def timeline ((d db) uid (v view) before) html
-  (let w (feed-walk d uid before 20) (let loc (. view loc v)
+(def rows ((d db) uid (s scr) (v view) link) html ; a later page shown under a screen: its rows and the link on
+  (let w (walk-of d uid s) (html.cat (post-list d w v) (more-link w s (. view loc v) link))))
+(def timeline-at ((d db) uid (v view) before link) html
+  (let s (make scr home before) (let w (walk-of d uid s) (let loc (. view loc v)
     (html.cat3 (if (== before (top)) (html.empty) (nav-a "/" (html.attr "class" "newer") (html.text (tr loc (make t latest)))))
       (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text (tr loc (make t nothing-yet))))
         (html.cat (html.el "p" (html.attr "class" "count") (trn loc (make t posts (. walk n w)) (. walk n w))) (post-list d w v)))
-      (more-link w (make scr home (. walk last w)) loc)))))
-(def author-posts ((d db) (name bytes) (v view) before) html
-  (let w (author-walk d (user-id d name) before 20) (let loc (. view loc v)
+      (more-link w s loc link))))))
+(def timeline ((d db) uid (v view) before) html (timeline-at d uid v before 1))
+(def author-posts ((d db) (name bytes) (v view) before link) html
+  (let s (make scr author name before) (let w (walk-of d 0 s) (let loc (. view loc v)
     (html.cat4 (nav-a "/" (html.attr "class" "newer") (html.text (tr loc (make t title)))) (html.el "h2" (html.no-attrs) (html.text name))
-      (post-list d w v) (more-link w (make scr author name (. walk last w)) loc)))))
-(def screen ((d db) uid (s scr) (v view)) html (case scr s (home (b) (timeline d uid v b)) (author (n b) (author-posts d n v b))))
+      (post-list d w v) (more-link w s loc link))))))
+(def screen-at ((d db) uid (s scr) (v view) link) html (case scr s (home (b) (timeline-at d uid v b link)) (author (n b) (author-posts d n v b link))))
+(def screen ((d db) uid (s scr) (v view)) html (screen-at d uid s v 1))
 (def avatar-img ((d db) uid) html
   (if (< (storage.attached d (owner-key uid) "avatar") 0) (html.empty)
     (html.void "img" (html.attrs3 (html.attr "src" (bytes.cat3 "/users/" (user-name d uid) "/avatar")) (html.attr "alt" "") (html.attr "width" "48")))))
