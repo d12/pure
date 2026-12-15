@@ -116,7 +116,10 @@ def rowdiff(cols, want, got, ignore, label):
                 for i, (x, y) in enumerate(zip(a, b)):
                     c = cs[i] if i < len(cs) else str(i)
                     if x != y and f"{t}.{c}" not in ignore:
-                        out.append(f"{t} {k}.{c}: {label[0]} {x[:60]!r}, {label[1]} {y[:60]!r}")
+                        at = next((j for j in range(min(len(x), len(y))) if x[j] != y[j]), min(len(x), len(y)))
+                        lo = max(0, at - 20)  # long cells: from just before the first difference
+                        pre = "…" if lo else ""
+                        out.append(f"{t} {k}.{c}: {label[0]} {pre + x[lo:lo + 60]!r}, {label[1]} {pre + y[lo:lo + 60]!r}")
     return out
 
 

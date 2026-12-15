@@ -187,6 +187,19 @@ sys.flatten (arr of arrays) -> (arr bytes); bytes.scan-sum (a) s[i] = a[0]+..+a[
 | totals over a tree of names (`a:b:c`) | map `:` to `\x00` so a bytewise sort puts each subtree right after its node; sort once, `bytes.scan-sum` the amounts, and a node's total is the sum over `[lower(name), lower(name ++ "\x01"))` by two `sort.lower-bytes` |
 | build a list | compute its length, then `(arr n i ...)`; or make an `(arr n i PIECES)` of arrays and `sys.flatten` it. Appending in a `for` copies the array on each step (O(n²)) |
 
+**Loops in place of recursion.** Design the algorithm as you would with mutable variables, then translate it mechanically; do not search for a clever whole-array formulation.
+
+| You would write | Write |
+|---|---|
+| a loop over items with variables `cur`, `err`, `out[]` | `(for i 0 n s (new R cur err out) BODY)`: the variables are one record `R`; every branch of BODY ends in `(new R ...)` with each field's next value |
+| `out[i] = v`, `count[k] += 1` inside that loop | `(set (. R out s) i v)` as that field's next value: updated in place, O(1) per step |
+| `break` / return early | `(while i 0 n s START (CONTINUE? s) BODY)`, or keep a `done` field and leave the state unchanged once it is set |
+| a recursive tree walk or recursive-descent parser | an explicit stack: an `(arr int)` field plus a depth field in the state, `set` to push, depth - 1 to pop; bound the loop by the input length |
+| recursion with memo (DP) | an array filled in index order: `(for i 0 n t (arr n j 0) (set t i (f (get t (- i 1) 0) ...)))` |
+| a tree of `a:b:c` names | sorted keys with `:` as `\x00` (the tree-totals idiom above) |
+
+`ta.groups` in `examples/tally.pure` is the worked example: lines `H name` start a group, indented lines add to it, and an indented line before any header is an error at its line, in one loop whose state record holds the current group, the first error, each line's owner and each group's sum. Write each step as `(new R ...)` with each array field written as `(set (. R f s) i v)` or passed on as `(. R f s)`, not `(with R s ...)` (which copies the arrays every step).
+
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix, naming the line inside the form where the run is short or long (`hint: add 1 ) at the end of this line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
 ## 7. Commands (from the repository root; `make` builds `build/pure`)

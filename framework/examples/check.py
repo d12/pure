@@ -57,6 +57,7 @@ def check(name, got, want):
         return g == w
     if not sub(got, want): fails.append(name); print(f"FAIL {name}\n  want {want!r}\n  got  {got!r}")
 
+# ---- replace from here: your cases (keep start/stop/req/check above and the __main__ block below) ----
 def cases():
     auth = {"Authorization": "Bearer secret"}
     st, h, b = req("POST", "/notes", {"title": "hi"}, auth)
@@ -69,6 +70,7 @@ def cases():
     restart(kill=True)
     check("survives SIGKILL", req("GET", "/notes/1")[::2], (200, {"title": "hi"}))
 
+# ---- end of your cases ----
 if __name__ == "__main__":
     start()
     try: cases()

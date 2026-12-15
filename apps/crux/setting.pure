@@ -1,7 +1,7 @@
 ; Crux on Pure: setting climbs (ClimbsController#create, #edit, #unset, #mark_active, #publish, #save_as_draft,
-; #destroy) and image uploads in development.  Not ported: adjustable-wall angle grades, hold scans and hold ids,
-; render specs (the climb renderer: a drawn climb shows its photo), spray-wall limits, free-tier allowances, team and
-; imported climbs, webhooks and gym media.  In production image uploads go to Cloudflare Images, which is not
+; #destroy) and image uploads in development.  Not ported: the poster's grades at other angles, hold scans and
+; hold ids, wall photos, render specs (the climb renderer: a drawn climb shows its photo), free-tier allowances,
+; imports (setter, dates, new wall angles), webhooks and gym media.  In production image uploads go to Cloudflare Images, which is not
 ; wired yet (generate_image_upload_url answers 501); in development (dev-sign-in = 1) they are kept as blobs and
 ; served at /dev/images/ID/VARIANT.
 
@@ -27,7 +27,7 @@
       (== i 2) (if (gym-grade d (. gyms id g) (. climbs grade c)) "" "Grade must be one of the gym's grades")
       (== i 3) (if (> (len (. climbs cloudflare_image_id c)) 0) "" (> (len (. climbs original_image_cloudflare_id c)) 0) "" "Image must be attached")
       (== i 4) (if (or (not custom) (and (> (len (. climbs name c)) 0) (<= (chars (. climbs name c)) 50))) "" "Name must be present and less than 50 characters")
-        (or (not custom) (<= (chars (. climbs description c)) 500)) "" "Description must be present and less than 500 characters"))
+        (or (not custom) (<= (chars (option.get<bytes> (. climbs description c) "")) 500)) "" "Description must be present and less than 500 characters"))
       (keep-texts errs))))))
 (def keep-texts ((a (arr bytes))) (arr bytes) (let k (search.compact (arr (len a) i i) (arr (len a) i (if (> (len (get a i "")) 0) 1 0))) (arr (len k) i (get a (get k i 0) ""))))
 (def climb-invalid ((d db) (errs (arr bytes))) http.tx
@@ -56,26 +56,36 @@
   (and (not (bytes.eq (. gyms gym_type g) "homewall")) (and (. gyms disabled_setting_on_photos g) (and (entitled d g "set_anywhere")
     (not (or (site-admin d uid) (and (> uid 0) (> (len (staff-role d uid g)) 0))))))))
 (def spray-wall ((d db) gid wid) (and (gym_walls.has d wid) (let w (gym_walls.get d wid) (and (== (. gym_walls gym_id w) gid) (pg.yes (. gym_walls scanned_photo_wall w))))))
+(def post-import ((d db) uid (g gyms) (q http.request)) ; an import: import_id, from a site admin or the gym's staff
+  (and (> (len (body-str q "import_id")) 0) (or (site-admin d uid) (gym_admins.has-by-gym_id-user_id d (. gyms id g) uid))))
 (def api-post-climb ((x cx)) http.tx ; POST /api/post_climb
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let gid (body-num q "gym_id" 0) (let g (gyms.get d gid) (let custom (cast-bool q "custom") (let now (. http.request now q)
     (if (not (gyms.has d gid)) (fail d 404 (not-found x "gym" (body-str q "gym_id")))
+    (let slug (body-str q "team") (let tid (team-of d gid slug)
+    (if (and (> (len slug) 0) (not (team-view d uid tid now))) (fail d 404 (not-found x "team" slug))
+    (and (> (len slug) 0) (not (team-post d uid tid now))) (fail d 403 (api-error x "climbs.coaches_post_team_climbs"))
     (and (not custom) (not (allowed d uid g "official_climbs"))) (fail d 403 (api-error x "climbs.staff_official_climbs"))
     (and (not custom) (not (entitled d g "official_climbs"))) (fail d 403 (api-error x "climbs.plan_no_official_climbs"))
     (not (can-post d g uid)) (fail d 403 (api-error x "climbs.admins_post_here"))
-    (and custom (and (spray-only d g uid) (not (spray-wall d gid (body-num q "wallId" 0))))) (fail d 403 (api-error x "climbs.spray_walls_only"))
-    (and (body-has q "wallId") (and (not (body-null q "wallId")) (not (gym_walls.has d (body-num q "wallId" 0))))) (fail d 422 (api-error x "climbs.wall_removed"))
-      (let id (climbs.next-id d) (let ang (body-num q "angle" (pg.none))
+    (and custom (and (== tid 0) (and (spray-only d g uid) (not (spray-wall d gid (body-num q "wallId" 0)))))) (fail d 403 (api-error x "climbs.spray_walls_only"))
+    (let wid (body-num q "wallId" 0) (let w (gym_walls.get d wid) (let ang0 (body-num q "angle" (pg.none)) (let ang (if (== ang0 (pg.none)) ang0 (max ang0 (- 0 ang0)))
+      (let was (if (and (gym_walls.has d wid) (pg.yes (. gym_walls angle_adjustable w))) (pg-ints (. gym_walls angles w)) (arr 0 i 0))
+    (if (and (> (len (body-str q "wallId")) 0) (not (and (gym_walls.has d wid) (== (. gym_walls gym_id w) gid)))) (fail d 422 (api-error x "climbs.wall_removed"))
+    (and (== ang (pg.none)) (and (> (len was) 0) (not (post-import d uid g q)))) (fail d 422 (api-error x "climbs.adjustable_wall_needs_angle"))
+    (and (!= ang (pg.none)) (and (> (len was) 0) (and (not (in-ints was ang)) (not (post-import d uid g q)))))
+      (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
+      (let id (climbs.next-id d)
         (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id uid) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
-                 (angle (if (== ang (pg.none)) ang (max ang (- 0 ang)))) (grade (body-str q "grade")) (climb_type (if custom "custom" "official"))
+                 (angle ang) (team_id tid) (grade (body-str q "grade")) (climb_type (if custom "custom" "official"))
                  (cloudflare_image_id (body-str q "image_id")) (original_image_cloudflare_id (body-str q "unedited_image_id")) (number 0)
-                 (name (body-str q "name")) (description (body-str q "description")) (foot_rules (body-str q "foot_rules"))
+                 (name (body-str q "name")) (description (make option<bytes> some (body-str q "description"))) (foot_rules (body-str q "foot_rules"))
                  (no_matching (if (body-null q "no_matching") (and custom (. gyms no_matching_by_default g)) (cast-bool q "no_matching")))
                  (modifications_json (body-str q "modifications_json"))
                  (original_image_width (body-num q "original_image_width" (pg.none))) (original_image_height (body-num q "original_image_height" (pg.none)))
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
-          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x))))))))))))))
+          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x))))))))))))))))))))))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
 (def api-edit-climb ((x cx)) http.tx ; POST /api/climbs/:id/edit
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
@@ -85,7 +95,7 @@
         (let c1 (with climbs c (grade (if (and custom (body-has q "grade")) (. climbs grade c) (body-str q "grade")))
                   (author_proposed_grade (if (and custom (body-has q "grade")) (body-str q "grade") (. climbs author_proposed_grade c)))
                   (gym_wall_id (body-num q "wallId" 0)) (name (body-str q "name")) (color (if custom (. climbs color c) (body-str q "color")))
-                  (description (if custom (body-str q "description") (. climbs description c))) (foot_rules (if custom (body-str q "foot_rules") (. climbs foot_rules c)))
+                  (description (if custom (if (body-null q "description") (make option<bytes> none) (make option<bytes> some (body-str q "description"))) (. climbs description c))) (foot_rules (if custom (body-str q "foot_rules") (. climbs foot_rules c)))
                   (no_matching (if (and custom (body-has q "no_matching")) (cast-bool q "no_matching") (. climbs no_matching c)))
                   (angle (if (body-has q "angle") (if (== ang (pg.none)) ang (max ang (- 0 ang))) (. climbs angle c)))
                   (cloudflare_image_id (if (> (len (body-str q "new_cloudflare_image_id")) 0) (body-str q "new_cloudflare_image_id")
