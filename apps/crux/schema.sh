@@ -44,9 +44,16 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "body", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "subject_type", "subject_id", "created_at", "updated_at" FROM "private_comments" ORDER BY "id") TO 'private_comments.copy'
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
+\copy (SELECT "id", "team_id", "title", "description", "due_on", "published_at", "archived_at", "created_by_id", "created_at", "updated_at", "archived_reason", "reminded_at", "series_id", "starts_on", "skipped_at", "series_schedule" FROM "team_assignments" ORDER BY "id") TO 'team_assignments.copy'
+\copy (SELECT "id", "team_id", "kind", "title", "description", "location", "starts_at", "ends_at", "all_day", "series_id", "competition_id", "team_group_id", "rsvp_enabled", "cancelled_at", "created_by_id", "created_at", "updated_at", "former_group_name", "cancel_reason", "rsvp_from", "ask_everyone", "rescheduled_at" FROM "team_events" ORDER BY "id") TO 'team_events.copy'
+\copy (SELECT "id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_group_memberships" ORDER BY "id") TO 'team_group_memberships.copy'
+\copy (SELECT "id", "team_id", "name", "color", "position", "created_at", "updated_at" FROM "team_groups" ORDER BY "id") TO 'team_groups.copy'
 \copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "relationship", "created_at", "updated_at" FROM "team_guardianships" ORDER BY "id") TO 'team_guardianships.copy'
 \copy (SELECT "id", "team_id", "user_id", "role", "status", "birth_year", "removed_at", "created_at", "updated_at", "former_access_until", "former_access_reason", "former_access_revoked_at", "former_access_revoked_by_id", "report_access_until", "departed_name", "departed_email", "former_athlete_at", "former_athlete_birth_year", "former_guardian_relationships", "approved_role" FROM "team_memberships" ORDER BY "id") TO 'team_memberships.copy'
+\copy (SELECT "id", "team_registration_submission_id", "team_id", "name", "birth_year", "email", "team_group_id", "status", "decided_by_id", "decided_at", "team_invitation_id", "athlete_membership_id", "created_at", "updated_at", "kind", "link_reason", "primary_athlete_id", "link_membership_id", "link_refused_at", "place_released_at", "child_profile", "child_user_id" FROM "team_registration_athletes" ORDER BY "id") TO 'team_registration_athletes.copy'
+\copy (SELECT "id", "team_id", "token", "title", "intro", "open", "opens_on", "closes_on", "capacity", "group_mode", "group_ids", "waiver_ids", "team_fee_id", "questions", "created_by_id", "created_at", "updated_at" FROM "team_registrations" ORDER BY "id") TO 'team_registrations.copy'
 \copy (SELECT "id", "team_id", "kind", "actor_id", "subject_membership_id", "data", "created_at" FROM "team_safeguarding_events" ORDER BY "id") TO 'team_safeguarding_events.copy'
+\copy (SELECT "id", "team_id", "title", "required", "current_version_id", "created_by_id", "archived_at", "last_reminded_at", "created_at", "updated_at" FROM "team_waivers" ORDER BY "id") TO 'team_waivers.copy'
 \copy (SELECT "id", "gym_id", "name", "slug", "description", "emoji", "accent_color", "season_name", "archived_at", "created_by_id", "created_at", "updated_at", "safeguarding_contact_email", "comp_standings_visible", "adult", "reminder_settings", "load_unit", "athlete_messages_off_at", "athlete_messages_off_by_id" FROM "teams" ORDER BY "id") TO 'teams.copy'
 \copy (SELECT "id", "blocker_id", "blocked_id", "created_at", "updated_at" FROM "user_blocks" ORDER BY "id") TO 'user_blocks.copy'
 \copy (SELECT "id", "email", "name", "created_at", "updated_at", "provider", "uid", "expires_at", "expires", "token_ciphertext", "refresh_token_ciphertext", "admin", "google_profile_image_url", "have_declined_onboarding", "mentionable", "profile_hidden", "posts_hidden_from_social_feed", "custom_profile_picture_cloudflare_id", "remember_created_at", "remember_token", "unsubscribed_from_email", "hidden_from_community_leaderboards", "notification_settings_new_sets", "notification_settings_climb_comment_mentions", "notification_settings_new_beta_on_followed_climb", "followed_their_first_gym", "private_gym_allowlist", "cm_climbed", "patreon", "notification_settings_new_replies_on_comments", "notification_settings_comments_on_custom_climbs", "notification_settings_sends_on_custom_climbs", "notification_settings_gym_announcements", "dark_mode", "patreon_tier", "display_patreon_badge", "free_tier_gym_1_week_trial_start_date", "denied_notifications_permissions_popup", "last_pestered_about_patreon_at", "swipe_animations_enabled", "send_animations_enabled", "notified_about_sticker_giveaway_at", "import_id", "compact_mode", "notification_settings_fistbumps_on_sends", "notification_settings_new_replies_on_sends", "excluded_from_api_rate_limit", "official_climbs_layout", "custom_climbs_layout", "patreon_user_id", "patreon_grace_ends_at", "supporters_page_name", "theme", "supporters_page_announced_at", "locale", "climb_appearance", "notification_settings_competitions", "notification_settings_teams", "instagram_share_prompt_opted_out_at", "instagram_handle", "instagram_share_always_allowed_at" FROM "users" ORDER BY "id") TO 'users.copy'
@@ -95,9 +102,16 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.private_comments=private_comments.copy \
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
+  --rows load.team_assignments=team_assignments.copy \
+  --rows load.team_events=team_events.copy \
+  --rows load.team_group_memberships=team_group_memberships.copy \
+  --rows load.team_groups=team_groups.copy \
   --rows load.team_guardianships=team_guardianships.copy \
   --rows load.team_memberships=team_memberships.copy \
+  --rows load.team_registration_athletes=team_registration_athletes.copy \
+  --rows load.team_registrations=team_registrations.copy \
   --rows load.team_safeguarding_events=team_safeguarding_events.copy \
+  --rows load.team_waivers=team_waivers.copy \
   --rows load.teams=teams.copy \
   --rows load.user_blocks=user_blocks.copy \
   --rows load.users=users.copy \
