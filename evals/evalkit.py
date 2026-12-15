@@ -27,8 +27,8 @@ class Ctx:
         except subprocess.TimeoutExpired:
             raise AssertionError(f"timed out after {timeout} s: {argv[1:]}")
         return Result(p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"))
-    def server(s, data_dir=None, env=None):
-        srv = Server(s.run, data_dir or s.tmpdir(), s.scratch, env); s.servers.append(srv); srv.start(); return srv
+    def server(s, data_dir=None, env=None, run=None):
+        srv = Server(run or s.run, data_dir or s.tmpdir(), s.scratch, env); s.servers.append(srv); srv.start(); return srv
     def cleanup(s):
         for srv in s.servers: srv.stop(signal.SIGKILL)
 
