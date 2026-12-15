@@ -12,6 +12,7 @@ quality are compared. Nat runs it by asking a Claude Code session in this reposi
 | `tasks-api` | HTTP + durable storage: JSON task service (validation, errors, filters, cursor paging, conditional updates, restart and SIGKILL durability, concurrency) | `apps/tasks-api/spec.md`, 15 requirements | 21 cases over HTTP |
 | `shopping-list` | full stack: a shared list in the browser (add/merge/rename/filters, persistence, live sync between pages, text safety) | `apps/shopping-list/spec.md`, 13 requirements | 11 Playwright cases (Chromium) |
 | `bookings` | the hard one: a room booking service (bearer auth and an admin, rooms with UTC offsets and opening hours, 15-minute slots, overlap conflicts, per-user quota, a waitlist promoted in order, availability, filtered cursor paging, idempotency keys, a strict error check order, restart/SIGKILL durability, concurrency) | `apps/bookings/spec.md`, 21 requirements | 30 cases over HTTP (hundreds of assertions); the server gets `ADMIN_TOKEN` too |
+| `bookings-changes` | change an existing codebase: the passing `bookings` build from run hard1 in the builder's language (`apps/bookings-changes/base/LANG/`), four change requests made and committed one by one (buffer time, check-in, a usage report, admin bookings for a user) and an upgrade in place on the old version's data | `apps/bookings-changes/changes.md`, 5 requirements on top of the 21 | 37 cases (the 30 `bookings` cases amended, 7 new); each `CHG-n` commit can be graded too |
 
 Specs are in OpenSpec style: numbered requirements with SHALL statements and example scenarios. They are language
 neutral and fix only the observable surface: `run` (and an optional `build`) at the submission root, arguments and
@@ -23,6 +24,7 @@ not the test cases.
 | File | What |
 |---|---|
 | `brief.md` | The one brief every builder gets (rendered per language by `prepare.py`): rules, what to deliver, the final report |
+| `brief-change.md` | The brief for a change app (`apps/NAME-changes/` with `changes.md` and `base/LANG/`): the workspace starts as the base code, `SPEC.md` is the base app's spec, `CHANGES.md` the requests; `run`/`build` may name `@TOOLCHAIN@` |
 | `prepare.py` | Makes a run's workspaces: `ROOT/RUN/APP-LANG/` (git repo with `SPEC.md`, `BRIEF.md`) and, for Pure, `ROOT/RUN/toolchains/APP/` |
 | `grade.py` | `python3 evals/grade.py APP SUBMISSION --json OUT`: runs `build`, every hidden case, maps cases to requirements; also code size and a contamination check |
 | `report.py` | `python3 evals/report.py RUN_DIR`: the comparison table (`report.md`) from `grades/` and `metrics.json` |
