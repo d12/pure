@@ -5,9 +5,9 @@ One row per app and language per run, newest run first. Written by the pure-eval
 | Run | Commit | App | Language | Tests | Requirements | Time | Tokens | Tool calls | Lines |
 |---|---|---|---|---|---|---|---|---|---|
 | chk-c1b | check.py | tasks-api | pure | 21/21 | 15/15 | 3.0 min | 94k | 14 | |
-| chk-c0b | `22b8e04` | tasks-api | pure | 21/21 | 15/15 | 8.3 min | 102k | 16 | |
+| chk-c0b | `c4564bf` | tasks-api | pure | 21/21 | 15/15 | 8.3 min | 102k | 16 | |
 | chk-c1a | check.py | tasks-api | pure | 21/21 | 15/15 | 3.7 min | 105k | 13 | |
-| chk-c0a | `22b8e04` | tasks-api | pure | 21/21 | 15/15 | 5.3 min | 91k | 13 | |
+| chk-c0a | `c4564bf` | tasks-api | pure | 21/21 | 15/15 | 5.3 min | 91k | 13 | |
 | srv-s1c | server card | tasks-api | pure | 21/21 | 15/15 | 7.6 min | 111k | 24 | |
 | srv-s1b | server card | tasks-api | pure | 21/21 | 15/15 | 6.8 min | 112k | 18 | |
 | srv-s1a | server card | tasks-api | pure | 21/21 | 15/15 | 4.3 min | 110k | 18 | |
