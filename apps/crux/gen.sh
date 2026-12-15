@@ -7,7 +7,7 @@ CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys,community_leaderboard_point_events,idempotency_keys,gym_subscriptions,climb_angle_grades,teams,team_memberships,team_guardianships,team_safeguarding_events,minor_profile_defaults,gym_foot_rules,gym_info_pages,gym_info_page_views,active_users,wall_photos,gym_wall_changes \
-  ${CRUX_DROP:-} --opt climbs.description \
+  ${CRUX_DROP:-} --opt climbs.description --opt climbs.cloudflare_image_id \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
   --clause 'climbs=(index by-list gym_id active climb_type)' \
@@ -32,5 +32,5 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'team_safeguarding_events=(index by-subject subject_membership_id)' \
   --clause 'gym_wall_changes=(index by-gym gym_id)'
 python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure --num SerializedClimb.rating --num SerializedClimb.image_focus_point_x --num SerializedClimb.image_focus_point_y \
-  --plain-id SerializedGymGrade --opt SerializedClimb.description --opt SerializedUser.last_pestered_about_patreon_at --opt SerializedUser.notified_about_sticker_giveaway_at --optional SerializedClimbComment.user_id --optional SerializedCommentReply.user_id --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
+  --plain-id SerializedGymGrade --opt SerializedClimb.description --opt SerializedClimb.cloudflare_image_id --opt SerializedUser.last_pestered_about_patreon_at --opt SerializedUser.notified_about_sticker_giveaway_at --optional SerializedClimbComment.user_id --optional SerializedCommentReply.user_id --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
   SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry SerializedPrivateComment SerializedClimbComment SerializedCommentReply SerializedActivityFeedItem SerializedClimbList SerializedBadgedClimb

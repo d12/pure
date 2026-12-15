@@ -11,7 +11,7 @@
 (def granite () gyms (with gyms (zero gyms) (id 1) (name "Granite Hall") (url_slug "granite-hall") (public 1) (location "Testville") (gym_type "partnered")))
 (def climb-row (id (name bytes) (grade bytes) poster draft) climbs
   (with climbs (zero climbs) (id id) (gym_id 1) (poster_id poster) (active 1) (grade grade) (name name) (climb_type "custom") (gym_wall_id 1)
-    (cloudflare_image_id "img") (original_image_cloudflare_id "photo") (draft draft) (created_at (+ 1795000000000 (* id 3600000))) (angle (pg.none))))
+    (cloudflare_image_id (make option<bytes> some "img")) (original_image_cloudflare_id "photo") (draft draft) (created_at (+ 1795000000000 (* id 3600000))) (angle (pg.none))))
 (def world () db (demo.into (db-empty)))
 (def demo.into ((d0 db)) db
   (let d (put-gym (put-gym d0 (granite)) (with gyms (zero gyms) (id 2) (name "Élan Boulders") (url_slug "elan-boulders") (public 1)))

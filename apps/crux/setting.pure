@@ -25,7 +25,7 @@
       (if (== i 0) (if (or custom (gym-color g (. climbs color c))) "" "Color must be one of the gym's hold colors")
       (== i 1) (if (and (gym_walls.has d (. climbs gym_wall_id c)) (== (. gym_walls gym_id w) (. gyms id g))) "" "Wall must be in the list of gym walls")
       (== i 2) (if (gym-grade d (. gyms id g) (. climbs grade c)) "" "Grade must be one of the gym's grades")
-      (== i 3) (if (> (len (. climbs cloudflare_image_id c)) 0) "" (> (len (. climbs original_image_cloudflare_id c)) 0) "" "Image must be attached")
+      (== i 3) (if (> (len (cf-img c)) 0) "" (> (len (. climbs original_image_cloudflare_id c)) 0) "" "Image must be attached")
       (== i 4) (if (or (not custom) (and (> (len (. climbs name c)) 0) (<= (chars (. climbs name c)) 50))) "" "Name must be present and less than 50 characters")
         (or (not custom) (<= (chars (option.get<bytes> (. climbs description c) "")) 500)) "" "Description must be present and less than 500 characters"))
       (keep-texts errs))))))
@@ -74,7 +74,7 @@
   (let c2 (if (or (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b))) (crop-changed b c))
             (with climbs c1 (image_focus_point_x (focus-at c 0)) (image_focus_point_y (focus-at c 1))) c1)
     (if (or (== (. climbs id b) 0) (crop-changed b c) (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b)))
-            (not (bytes.eq (. climbs cloudflare_image_id c) (. climbs cloudflare_image_id b))) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
+            (not (bytes.eq (cf-img c) (cf-img b))) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
             (!= (. climbs original_image_width c) (. climbs original_image_width b)) (!= (. climbs original_image_height c) (. climbs original_image_height b)))
       (with climbs c2 (render_spec (render-spec c2 (. climbs updated_at c)))) c2))))))
 (def mark-coords ((s bytes) axis) (arr bytes) ; every draw point's and hold highlight's mask point's coordinate on axis, as written
@@ -124,7 +124,7 @@
       (let id (climbs.next-id d)
         (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id uid) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
                  (angle ang) (team_id tid) (grade (body-str q "grade")) (climb_type (if custom "custom" "official"))
-                 (cloudflare_image_id (body-str q "image_id")) (original_image_cloudflare_id (body-str q "unedited_image_id")) (number 0)
+                 (cloudflare_image_id (if (body-null q "image_id") (make option<bytes> none) (make option<bytes> some (body-str q "image_id")))) (original_image_cloudflare_id (body-str q "unedited_image_id")) (number 0)
                  (name (body-str q "name")) (description (make option<bytes> some (body-str q "description"))) (foot_rules (body-str q "foot_rules"))
                  (no_matching (if (body-null q "no_matching") (and custom (. gyms no_matching_by_default g)) (cast-bool q "no_matching")))
                  (modifications_json (body-str q "modifications_json"))
@@ -132,7 +132,9 @@
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
-          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))))))))))))))))))))))
+          (save-climb d (zero climbs) (drawn-img c now) (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))))))))))))))))))))))
+(def drawn-img ((c climbs) now) climbs ; Climb#use_drawing_when_no_image_uploaded: no image id but drawable -> ""
+  (if (and (not (option.is-some<bytes> (. climbs cloudflare_image_id c))) (> (len (render-spec c now)) 0)) (with climbs c (cloudflare_image_id (make option<bytes> some ""))) c))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
 (def team-archived ((d db) (c climbs) uid now) ; Teams::Climbs.archived_for?: a team climb whose team is archived, to all but the gym's managers
   (and (teams.has d (. climbs team_id c)) (and (!= (. teams archived_at (teams.get d (. climbs team_id c))) (pg.none)) (not (manages-teams d uid (gyms.get d (. climbs gym_id c)) now)))))
@@ -154,8 +156,8 @@
                   (description (if custom (if (body-null q "description") (make option<bytes> none) (make option<bytes> some (body-str q "description"))) (. climbs description c))) (foot_rules (if custom (body-str q "foot_rules") (. climbs foot_rules c)))
                   (no_matching (if (and custom (body-has q "no_matching")) (cast-bool q "no_matching") (. climbs no_matching c)))
                   (angle (if (body-has q "angle") (if (== ang (pg.none)) ang (max ang (- 0 ang))) (. climbs angle c)))
-                  (cloudflare_image_id (if (> (len (body-str q "new_cloudflare_image_id")) 0) (body-str q "new_cloudflare_image_id")
-                    (and (not (body-null q "modifications_json")) (not (bytes.eq (body-str q "modifications_json") (. climbs modifications_json c)))) "" (. climbs cloudflare_image_id c)))
+                  (cloudflare_image_id (if (> (len (body-str q "new_cloudflare_image_id")) 0) (make option<bytes> some (body-str q "new_cloudflare_image_id"))
+                    (and (not (body-null q "modifications_json")) (not (bytes.eq (body-str q "modifications_json") (. climbs modifications_json c)))) (make option<bytes> some "") (. climbs cloudflare_image_id c)))
                   (modifications_json (if (body-null q "modifications_json") (. climbs modifications_json c) (body-str q "modifications_json")))
                   (original_image_cloudflare_id (if (body-has q "new_cloudflare_unedited_image_id") (body-str q "new_cloudflare_unedited_image_id") (. climbs original_image_cloudflare_id c)))
                   (original_image_width (body-num q "original_image_width" (. climbs original_image_width c))) (original_image_height (body-num q "original_image_height" (. climbs original_image_height c)))
