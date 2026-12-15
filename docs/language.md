@@ -4,10 +4,10 @@ Read this before writing Pure. It is the working subset of `docs/design.md` (the
 
 ## 0. How to work: fewest tool calls
 
-Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls (measured on the ledger eval, `evals/results.md`):
+Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls:
 
 1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
-2. **Library in one call.** Run `build/pure map lib/A.pure lib/B.pure ... ` for every library you might need, in one command. Trust the one-line docs. Read a body (`build/pure map FILE NAME...`) only for an edge case the doc leaves open, and batch every such name into one command.
+2. **Do not map whole libraries.** For a command-line program the library card in section 7 is the API you need. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
 3. **Write the whole program in one write.** Do not grow it piece by piece.
 4. **Check with one script.** Write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
 5. **On a paren error** run `build/pure fmt --fix-parens FILE`; never count parens by hand.
@@ -156,18 +156,47 @@ build/pure build prog.pure ta.main -o prog     # a native executable (ms to buil
 build/pure run prog.pure ta.main ARGS...       # or run from source (compiles on each start)
 ```
 
-The library functions a text-processing program needs (`build/pure map lib/text.pure text.` prints any module's API with one-line docs):
+The library card for a text-processing program: every call below, with its parameters, result and edge cases, so you need not map the libraries. Module `X.` is in `lib/X.pure` (`utf8.` in `lib/utf8.pure`). For a name not here, `build/pure map lib/X.pure NAME` (one name) or `build/pure map lib/X.pure X.` (a module's index).
 
-| Need | Call |
-|---|---|
-| lines, fields, words | `sys.lines s` (drops `\n`/`\r\n`), `sys.split s 58` (by byte), `text.split s ", "`, `text.split-once`, `sys.words s` |
-| trim, case, find | `bytes.trim`, `text.trim-left`, `text.trim-right`, `bytes.find s p`, `text.find-from`, `bytes.starts-with`, `bytes.ends-with`, `text.replace`, `bytes.to-lower` |
-| numbers | `bytes.is-int`, `bytes.parse-int`, `bytes.format-int`, `text.group-digits n ","` (1,234,567), `text.pad-left s w 32`, `text.pad-right`, `text.repeat` |
-| join | `bytes.join parts`, `text.join parts sep`, `bytes.cat3`/`cat4`, `sys.unlines` (each line + `\n`) |
-| arguments | `sys.option args "--n" "default"` (first occurrence; walk `args` yourself when the last must win), `sys.option-int`, `sys.flag`, `sys.positional args (arr 1 i "--n")` (options with values named) |
-| sorting (stable) | `sort.bytes a`, `sort.ints a`, `sort.order-bytes a` / `sort.order-ints a` (the permutation), then `sort.then-bytes`; `sort.unique-bytes`, `sort.group-bytes` |
-| UTF-8 | `utf8.count`, `utf8.slice`, `utf8.truncate` (`lib/utf8.pure`) |
-| maps, sets | sorted arrays + `sort.lower-bytes` (binary search), or `lib/map.pure` |
+```
+; lines, fields, words
+sys.lines (s) -> (arr bytes)              ; without \n or \r\n; a lone \r stays
+sys.split (s c) -> (arr bytes)            ; by byte c, empty fields kept: "a::b" -> [a "" b], "" -> [""]
+text.split (s sep) -> (arr bytes)         ; by a byte string
+text.split-once (s sep side) -> bytes     ; side 0: before the first sep, 1: after it ("" if none)
+sys.words (s) -> (arr bytes)              ; runs of non-space bytes
+; trim, find, compare
+bytes.trim (s) text.trim-left (s) text.trim-right (s) -> bytes   ; ASCII space \t \n \v \f \r (bytes.is-space c)
+bytes.find (s p) -> int                   ; first index of p, or -1; text.find-from (s p from)
+bytes.index-of-byte (s c) -> int          ; -1 if absent; bytes.count-byte (s c); bytes.nth-byte-pos (s c k): k-th from 1 (k = 0 gives len s), len s if fewer
+bytes.starts-with (s p) bytes.ends-with (s p) bytes.contains (s p) -> int
+bytes.eq (a b) -> int                     ; never == on bytes; bytes.compare (a b) -> -1/0/1 bytewise
+bytes.slice (s from to) -> bytes          ; [from, to), clamped; (bget s i d) is byte i or d
+text.replace (s old new) bytes.to-lower (s) bytes.to-upper (s) -> bytes
+; numbers and layout
+bytes.is-int (s) -> int                   ; [+-]?[0-9]+; bytes.parse-int (s): its value, 0 if not is-int
+bytes.format-int (n) -> bytes             ; text.group-digits (n ",") -> "-1,234,567"
+text.pad-left (s w c) text.pad-right (s w c) -> bytes   ; to w BYTES with byte c (32 = space); never truncates
+text.repeat (s n) -> bytes
+; joining
+bytes.join (parts) text.join (parts sep) sys.unlines (lines) -> bytes   ; unlines: each line + \n
+bytes.cat3 (a b c) bytes.cat4 (a b c d) -> bytes
+; arguments (args excludes the program name)
+sys.option (args "--n" "default") -> bytes   ; --n V or --n=V, FIRST occurrence; walk args yourself when the last must win
+sys.option-int (args "--n" d) -> int; sys.flag (args "--x") -> int
+sys.positional (args (arr 1 i "--n")) -> (arr bytes)   ; non-option args; names the options that take a value
+; UTF-8 (by code point)
+utf8.count (s) -> int; utf8.slice (s from to) -> bytes; utf8.truncate (s n tail) -> bytes (at most n characters)
+; sorting (all stable) and searching
+sort.bytes (a) sort.ints (a) sort.unique-bytes (a)                    ; sorted copies
+sort.order-bytes (keys) sort.order-ints (keys) sort.order-ints-desc (keys) -> (arr int)   ; the permutation
+sort.then-bytes (order keys) -> (arr int)  ; re-sort an order stably by keys; apply with sort.permute-bytes (a order)
+sort.group-bytes (keys) -> (arr int)       ; group id per key, ids by first appearance; sort.groups (ids) = count; sort.firsts (ids)
+sort.lower-bytes (sorted x) sort.lower-int (sorted x) -> int   ; first index with element >= x, len if none
+; arrays
+sys.where (flags) -> (arr int)            ; indices of non-zero flags; sys.pick (a ix) -> (arr bytes)
+sys.flatten (arr of arrays) -> (arr bytes); bytes.scan-sum (a) s[i] = a[0]+..+a[i]; bytes.scan-max (a)
+```
 
 `text.pad-left` and `text.pad-right` count bytes; for UTF-8 text pad by `utf8.count`. Bytes may hold any byte, `\x00` included.
 
