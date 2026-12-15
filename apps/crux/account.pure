@@ -100,9 +100,9 @@
       (if (< h 0) (json.nofields) (json.f "holds" (json.obj (for i 0 9 f (json.nofields) (let v (json.field b h (get ts i "")) (if (< v 0) f (json.f+ f (json.f (get ts i "") (hold-json b v)))))))))))))))
 (def api-appearance ((x cx)) http.tx ; POST /api/update_climb_appearance {climb_appearance}
   (let d (. cx db x) (let b (. http.request body (. cx q x)) (let at (if (json.valid b) (json.field b 0 "climb_appearance") -1)
-    (if (< at 0) (invalid d "param is missing or the value is empty: climb_appearance")
+    (if (< at 0) (invalid d "param is missing or the value is empty or invalid: climb_appearance")
       (let e (look-error b at) (if (> (len e) 0) (invalid d e)
-        (save-me x (with users (me x) (climb_appearance (json.bytes (look-json b at))))))))))))
+        (save-me x (with users (me x) (climb_appearance (let t (json.bytes (look-json b at)) (jv t (jtop t))))))))))))) ; jsonb as Postgres prints it
 (def sample-score ((c climbs)) ; ClimbAppearanceSample.best_in, roughly: a drawn climb with holds, then active, then newest
   (+ (* (if (bytes.contains (. climbs render_spec c) "\"holds\"") 4 0) 1) (if (. climbs active c) 2 0)))
 (def sample-in ((d db) gid uid now) climbs ; the best gym_public climb the viewer may see with a photo, id 0 if none
