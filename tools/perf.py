@@ -4,7 +4,8 @@ compared with the baseline committed in bench/perf-baseline.json.
 
     python3 tools/perf.py                 # measure everything, compare, exit 1 on a regression (or a stale baseline)
     python3 tools/perf.py --only req-     # metrics whose name starts with a prefix (repeatable)
-    python3 tools/perf.py --update        # measure and write the baseline (commit it, saying why it moved)
+    python3 tools/perf.py --update        # measure and write this machine's baseline (commit it, saying why it moved)
+    python3 tools/perf.py --update-from-ci   # CI runner's baseline from what its perf job measured for HEAD
     python3 tools/perf.py --needed        # CI: print needed=true|false: false when every input is as it was at the last pass
 
 Times are counted in instructions retired, under valgrind (cachegrind, no cache simulation): the same binary on the
@@ -25,7 +26,7 @@ Metrics (Ir = instructions; each line of the baseline is one):
   warm.reuse, warm.verify exact: tests reused on a warm `pure test`; files tools/verify.py reruns when nothing changed
   size.F                  bytes of a binary (the runtime linked into programs `pure build` writes)
 """
-import argparse, concurrent.futures as cf, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures as cf, glob, hashlib, io, json, os, platform, re, shutil, subprocess, sys, tempfile, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PURE = os.path.join(ROOT, "build/pure")
@@ -36,7 +37,10 @@ PIN = {"OPENSSL_ia32cap": "0:0", "GLIBC_TUNABLES": "glibc.cpu.hwcaps=" + ",".joi
     "AVX2 ERMS FSRM AVX AVX512F AVX512VL AVX512BW AVX512DQ BMI1 BMI2 LZCNT MOVBE POPCNT RTM SSE4_2 SSSE3 SSE4_1 FMA XSAVEC".split())) +
     ":glibc.cpu.x86_non_temporal_threshold=0x400000:glibc.cpu.x86_rep_movsb_threshold=0x2000:glibc.cpu.x86_rep_stosb_threshold=0x800"
     ":glibc.cpu.x86_data_cache_size=0x8000:glibc.cpu.x86_shared_cache_size=0x100000"}
-TOL = 0.03  # Ir and sizes; exact counts use 0
+TOL = 0.03
+# the counts in load, compile and prove go through glibc (malloc, qsort, ld.so), so each glibc keeps its own baseline:
+# the sandbox's Ubuntu 24.04 and CI's runner differ by up to 6% there (generated code agrees to 0.1%)
+HOST = f"{platform.machine()} {' '.join(os.confstr('CS_GNU_LIBC_VERSION').split()) if hasattr(os, 'confstr') else platform.system()}"  # Ir and sizes; exact counts use 0
 VG = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--smc-check=all-non-file", "--trace-children=yes",
       "--cachegrind-out-file=/dev/null"]
 
@@ -157,10 +161,34 @@ def inputs_key():
     return h.hexdigest()
 
 
+def write_base(base):
+    with open(BASE, "w") as f:
+        f.write("{\n" + ",\n".join(f'  "{h}": {{\n' + ",\n".join(f'    "{k}": {m[k]}' for k in sorted(m)) + "\n  }"
+                                     for h, m in sorted(base.items())) + "\n}\n")
+
+
+def from_ci(base):
+    """the metrics CI's perf job measured for this commit (artifact perf-measured), into that runner's section"""
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    gh = lambda path: subprocess.run(["gh", "api", path], cwd=ROOT, capture_output=True, check=True).stdout
+    for run in json.loads(gh(f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={sha}&per_page=20"))["workflow_runs"]:
+        for art in json.loads(gh(f"repos/{{owner}}/{{repo}}/actions/runs/{run['id']}/artifacts"))["artifacts"]:
+            if art["name"] == "perf-measured":
+                with zipfile.ZipFile(io.BytesIO(gh(f"repos/{{owner}}/{{repo}}/actions/artifacts/{art['id']}/zip"))) as z:
+                    got = json.loads(z.read("perf.json"))
+                base.setdefault(got["host"], {}).update(got["metrics"])
+                write_base(base)
+                print(f"wrote {len(got['metrics'])} metrics for {got['host']} (CI run {run['id']}) to {os.path.relpath(BASE, ROOT)}")
+                return 0
+    sys.exit(f"no perf-measured artifact for {sha[:12]} yet: push, wait for CI's perf job, then rerun")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--only", action="append", default=[])
     ap.add_argument("--update", action="store_true")
+    ap.add_argument("--update-from-ci", action="store_true")
+    ap.add_argument("--out")
     ap.add_argument("--needed", action="store_true")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     a = ap.parse_args()
@@ -172,16 +200,24 @@ def main():
             same = False
         print(f"needed={'false' if same else 'true'}")
         return 0
+    allb = json.load(open(BASE)) if os.path.exists(BASE) else {}
+    if a.update_from_ci:
+        return from_ci(allb)
     if not shutil.which("valgrind"):
         sys.exit("perf.py needs valgrind (apt-get install valgrind)")
     got = measure(a.only, a.jobs)
-    base = json.load(open(BASE)) if os.path.exists(BASE) else {}
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump({"host": HOST, "metrics": got}, f, indent=1)
     if a.update:
-        base.update(got)
-        with open(BASE, "w") as f:
-            f.write("{\n" + ",\n".join(f'  "{k}": {base[k]}' for k in sorted(base)) + "\n}\n")
-        print(f"wrote {len(got)} metrics to {os.path.relpath(BASE, ROOT)}")
+        allb.setdefault(HOST, {}).update(got)
+        write_base(allb)
+        print(f"wrote {len(got)} metrics for {HOST} to {os.path.relpath(BASE, ROOT)}")
         return 0
+    bh = HOST if HOST in allb else next(iter(sorted(allb)), HOST)
+    base = allb.get(bh, {})
+    if bh != HOST:
+        print(f"no baseline for {HOST}: comparing with {bh}'s (load, compile and prove counts differ by a few % between glibcs)")
     bad = []
     print(f"{'metric':24} {'baseline':>15} {'now':>15} {'change':>8}")
     for k in sorted(got):
@@ -196,14 +232,15 @@ def main():
             bad.append((k, st))
     if bad:
         print(f"\n{len(bad)} metric(s) outside ±{TOL * 100:.0f}% of bench/perf-baseline.json: " + ", ".join(f"{k} {s}" for k, s in bad))
-        print("A regression: fix it.  An intended change (a feature that costs, or a speedup): run "
-              "`python3 tools/perf.py --update` (add --only for just those) and commit the baseline, saying why in the PR.")
+        print("A regression: fix it.  An intended change (a feature that costs, or a speedup): `python3 tools/perf.py --update` "
+              "(--only for just those) for this machine, then after CI's perf job ran on the push `python3 tools/perf.py "
+              "--update-from-ci` for CI's runner; commit bench/perf-baseline.json, saying why in the PR.")
         return 1
     if not a.only:
         os.makedirs(os.path.dirname(stamp), exist_ok=True)
         with open(stamp, "w") as f:
             f.write(inputs_key() + "\n")
-    print(f"\n{len(got)} metrics within ±{TOL * 100:.0f}% of the baseline")
+    print(f"\n{len(got)} metrics within ±{TOL * 100:.0f}% of the baseline for {bh}")
     return 0
 
 
