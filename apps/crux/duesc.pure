@@ -1,0 +1,153 @@
+; Team dues, part 3: one charge's edits (head coaches: add a one-off charge, adjust, waive, cancel, reopen, cancel for good) and the
+; athletes who left (cancel_departed, restore_athlete's "back on the team"), as Teams::Dues does them.
+; Loaded after duesw.pure; duesw-calls falls through to duesc-calls, which falls through to profile-calls.
+
+(def dc-text ((q http.request) (k bytes)) bytes (bytes.trim (params.str q k))) ; a param's text, "" when missing or null
+(def dc-int ((t bytes)) ; Integer(text, 10): pg.none unless [+-]?digits
+  (let n (len t) (let s (if (and (> n 0) (or (== (bget t 0 0) 45) (== (bget t 0 0) 43))) 1 0)
+    (if (or (<= n s) (not (for i s n f 1 (and f (params.digit (bget t i 0)))))) (pg.none) (params.to-i t)))))
+(def dc-pct ((t bytes)) ; BigDecimal(percent) in hundredths, rounded half up; pg.none when it isn't a number
+  (let n (len t) (let dot (bytes.index-of-byte t 46) (let ip (if (< dot 0) t (bytes.slice t 0 dot)) (let fp (if (< dot 0) "" (bytes.slice t (+ dot 1) n))
+    (if (or (== n 0) (== (len ip) 0) (not (for i 0 (len ip) f 1 (and f (params.digit (bget ip i 0))))) (not (for i 0 (len fp) f 1 (and f (params.digit (bget fp i 0)))))) (pg.none)
+      (+ (* (params.to-i ip) 100) (let f3 (bytes.slice (bytes.concat fp "000") 0 3) (/ (+ (params.to-i f3) 5) 10)))))))))
+(def dc-save ((d db) (ch team_charges) now) db ; update! with the after_save lock (paid or waived locks the fee)
+  (let was (if (team_charges.has d (. team_charges id ch)) (. team_charges status (team_charges.get d (. team_charges id ch))) "")
+    (let d1 (ch-put d (with team_charges ch (updated_at now)))
+      (if (and (c-fee ch) (not (bytes.eq was (. team_charges status ch))) (in-csv "paid,waived,processing" (. team_charges status ch))) (lock-fee d1 (. team_charges team_fee_id ch) now) d1))))
+(def dc-price ((d db) (ch team_charges)) ; current_amount: the fee's price for that payment now
+  (let fid (. team_charges team_fee_id ch) (let k (. team_charges installment_number ch)
+    (if (not (team_fees.has d fid)) (c-orig ch) (let ps (cplan d (team_fees.get d fid)) (if (and (>= k 1) (<= k (len ps))) (get ps (- k 1) 0) (c-orig ch)))))))
+(def dc-reopen-at ((ch team_charges) base) team_charges ; reopen_attributes merged in
+  (let disc (disc-on ch base) (let a (if (c-custom ch) (. team_charges amount_cents ch) (- base disc))
+    (if (> a 0) (let c1 (with team_charges ch (amount_cents a) (base_amount_cents base)) (if (c-disc ch) (with team_charges c1 (discount_cents disc)) c1))
+      (with team_charges ch (amount_cents base) (base_amount_cents base) (adjustment_kind "") (adjustment_note "") (discount_cents (pg.none)) (discount_percent (pg.none)))))))
+(def dc-settle ((d db) (ch team_charges) now) db ; settle_if_paid_off!
+  (if (not (and (c-st ch "open") (> (. team_charges paid_cents ch) 0) (== (. team_charges amount_cents ch) (. team_charges paid_cents ch)))) (dc-save d ch now)
+    (let n (min (team_charge_payments.by-team_charge_id.count d (. team_charges id ch)) 2000)
+      (let last (for j 0 n b (zero team_charge_payments) (let p (team_charge_payments.by-team_charge_id.nth d (. team_charges id ch) j)
+                  (if (or (== (. team_charge_payments id b) 0) (> (. team_charge_payments paid_at p) (. team_charge_payments paid_at b))
+                          (and (== (. team_charge_payments paid_at p) (. team_charge_payments paid_at b)) (> (. team_charge_payments id p) (. team_charge_payments id b)))) p b)))
+        (dc-save (dc-save d ch now) (with team_charges ch (status "paid") (paid_at (if (> (. team_charge_payments id last) 0) (. team_charge_payments paid_at last) now))
+          (payment_method (. team_charge_payments payment_method last)) (recorded_by_id (if (> (. team_charge_payments id last) 0) (. team_charge_payments recorded_by_id last) 0)) (gateway_reference "")) now)))))
+(def dc-below ((x cx) (ch team_charges) amount) bytes ; refuse_below_paid!
+  (if (< amount (. team_charges paid_cents ch)) (ae.fill (team-error x "dues.below_part_paid") "amount" (money (. team_charges paid_cents ch) (. team_charges currency ch))) ""))
+(def dc-adjust ((x cx) (q dq) (ch team_charges)) dwr ; Teams::Dues.adjust!
+  (let d (dq-d q) (let now (. mq now (. dq c q)) (let rq (. cx q x)
+    (let kind (params.str rq "kind") (let note (bytes.trim (params.str rq "note")) (let base (c-orig ch)
+      (if (not (c-st ch "open")) (dw-fail d (team-error x "dues.only_open_adjusted"))
+        (== (len kind) 0)
+          (let b2 (if (c-fee ch) (dc-price d ch) base)
+            (if (> (len (dc-below x ch b2)) 0) (dw-fail d (dc-below x ch b2))
+              (new dwr (dc-settle d (with team_charges ch (amount_cents b2) (base_amount_cents (if (c-fee ch) b2 (. team_charges base_amount_cents ch))) (adjustment_kind "") (adjustment_note "")
+                (discount_cents (pg.none)) (discount_percent (pg.none))) now) "" "")))
+        (not (in-csv "discount,sibling_discount,custom" kind)) (dw-fail d (team-error x "dues.unknown_adjustment"))
+        (let pt (dc-text rq "percent") (let p0 (if (== (len pt) 0) (pg.none) (dc-pct pt))
+          (if (and (> (len pt) 0) (== p0 (pg.none))) (dw-fail d (team-error x "dues.enter_amount"))
+            (and (!= p0 (pg.none)) (not (and (> p0 0) (<= p0 10000)))) (dw-fail d (team-error x "dues.percent_range"))
+            (let p (if (bytes.eq kind "custom") (pg.none) p0) (let at (dc-int (dc-text rq "amount_cents"))
+              (if (and (== p (pg.none)) (== at (pg.none))) (dw-fail d (team-error x "dues.enter_amount"))
+                (let amount (if (!= p (pg.none)) (pct-of base p) at) (let na (if (bytes.eq kind "custom") amount (- base amount))
+                  (if (and (not (bytes.eq kind "custom")) (or (<= amount 0) (< na 0))) (dw-fail d (team-error x "dues.discount_too_big"))
+                    (and (bytes.eq kind "custom") (< amount 0)) (dw-fail d (team-error x "dues.enter_amount"))
+                    (> (len (dc-below x ch na)) 0) (dw-fail d (dc-below x ch na))
+                    (new dwr (dc-settle d (with team_charges ch (base_amount_cents base) (amount_cents na) (adjustment_kind kind) (adjustment_note note)
+                      (discount_cents (if (bytes.eq kind "custom") (pg.none) amount)) (discount_percent p) (status (if (== na 0) "waived" "open"))) now) "" ""))))))))))))))))))
+(def dc-one ((x cx) (q dq) (ch team_charges) (act bytes)) dwr ; waive!, void!, reopen!, cancel_for_good!
+  (let d (dq-d q) (let now (. mq now (. dq c q)) (let uid (. mq uid (. dq c q)) (let rq (. cx q x)
+    (if (bytes.eq act "waive")
+        (if (not (c-st ch "open")) (dw-fail d (team-error x "dues.only_open_waived"))
+          (new dwr (dc-save d (with team_charges ch (status "waived") (note (bytes.trim (params.str rq "note"))) (recorded_by_id uid) (paid_at (pg.none)) (payment_method "")) now) "" ""))
+      (bytes.eq act "void")
+        (if (c-st ch "paid") (dw-fail d (team-error x "dues.paid_cannot_cancel")) (> (. team_charges paid_cents ch) 0) (dw-fail d (team-error x "dues.part_paid_cancel"))
+          (new dwr (dc-save d (with team_charges ch (status "void") (recorded_by_id uid)) now) "" ""))
+      (bytes.eq act "reopen")
+        (if (not (or (c-st ch "waived") (c-st ch "void"))) (dw-fail d (team-error x "dues.only_waived_or_cancelled_reopen"))
+          (let c1 (if (and (c-fee ch) (== (. team_charges paid_cents ch) 0)) (dc-reopen-at ch (dc-price d ch)) ch)
+            (new dwr (dc-save d (with team_charges c1 (status "open") (not_needed 0) (note "") (recorded_by_id 0)) now) "" "")))
+      (if (not (. team_charges not_needed ch)) (dw-fail d (team-error x "dues.not_needed_only"))
+        (new dwr (dc-save d (with team_charges ch (not_needed 0) (recorded_by_id uid)) now) "" ""))))))))
+(def dc-ve ((x cx) (attr bytes) (key bytes) n) bytes (ve-full x attr (ae.fill (api-error x (bytes.concat "ve.messages." key)) "count" (bytes.format-int n))))
+(def dc-create ((x cx) (q dq)) http.tx ; create_charge: Teams::Dues.add_charge! and TeamCharge's validations
+  (let c (. dq c q) (let d (dq-d q) (let rq (. cx q x) (let tid (dq-tid q)
+    (let aid (params.to-i (params.str rq "athlete_membership_id"))
+      (if (not (and (team_memberships.has d aid) (let m (team_memberships.get d aid) (and (== (. team_memberships team_id m) tid) (mrole m "athlete") (bytes.eq (. team_memberships status m) "active")))))
+          (fail d 422 (team-error x "dues.athletes_only"))
+        (let desc (ae.squish (params.str rq "description")) (let amt (dc-int (dc-text rq "amount_cents")) (let due (iso-day (params.str rq "due_on"))
+          (let errs (arr 4 k (if (== k 0) (if (== amt (pg.none)) (dc-ve x "Amount cents" "not_a_number" 0) (< amt 0) (dc-ve x "Amount cents" "greater_than_or_equal_to" 0) (> amt 10000000) (dc-ve x "Amount cents" "less_than_or_equal_to" 10000000) "")
+                               (== k 1) (if (== due (pg.none)) (ve-full x (api-error x "ve.models.team_charge.attributes.due_on") (api-error x "ve.messages.blank")) "")
+                               (== k 2) (if (== (len desc) 0) (dc-ve x "Description" "blank" 0) "")
+                               (if (> (len (utf8.decode desc)) 80) (dc-ve x "Description" "too_long.other" 80) "")))
+            (let es (texts-where errs (arr 4 k (> (len (get errs k "")) 0)))
+              (if (> (len es) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs es))))))
+                (let d1 (case team_charges.saved (team_charges.save d (with team_charges (team_charges.blank) (id (team_charges.next-id d)) (team_id tid) (athlete_membership_id aid) (description desc)
+                            (amount_cents amt) (currency (dues-currency (. mq g c))) (due_on due) (created_at (. mq now c)) (updated_at (. mq now c))))
+                          (ok (d2) d2) (taken (z) d))
+                  (tx d1 (http.json 201 (json.bytes (dues-json x (new dq (with mq c (d d1)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))))))))))))))))))
+(def dc-departed ((x cx) (q dq)) http.tx ; cancel_departed!
+  (let c (. dq c q) (let d (dq-d q) (let rq (. cx q x) (let tid (dq-tid q) (let now (. mq now c)
+    (let only (and (params.json-body rq) (>= (json.field (. http.request body rq) 0 "athlete_ids") 0)) (let want (body-ints rq "athlete_ids")
+      (let cs (by-id-ch (team-charges d tid))
+        (let hit (keep-ch cs (search.compact (arr (len cs) i i) (arr (len cs) i (let ch (get cs i (zero team_charges)) (let a (. team_charges athlete_membership_id ch)
+                   (and (c-st ch "open") (team_memberships.has d a) (let m (team_memberships.get d a) (and (== (. team_memberships team_id m) tid) (mrole m "athlete") (not (bytes.eq (. team_memberships status m) "active"))))
+                        (or (not only) (in-ints want a))))))))
+          (let d1 (for i 0 (len hit) dd d (let ch (get hit i (zero team_charges))
+                    (ch-put dd (if (> (. team_charges paid_cents ch) 0) (with team_charges ch (status "waived") (note "Left the team") (recorded_by_id (. mq uid c)) (updated_at now))
+                                 (with team_charges ch (status "void") (not_needed 1) (note "Left the team") (recorded_by_id (. mq uid c)) (updated_at now))))))
+            (let j (json.bytes (dues-json x (new dq (with mq c (d d1)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))
+              (tx d1 (http.json 200 (bytes.concat (bytes.slice j 0 (- (len j) 1)) (bytes.cat3 ",\"cancelled_count\":" (bytes.format-int (len hit)) "}"))))))))))))))))
+(def dc-restore ((x cx) (q dq) aid) http.tx ; restore_athlete: Teams::Dues.restore_left!
+  (let c (. dq c q) (let d (dq-d q) (let rq (. cx q x) (let tid (dq-tid q) (let now (. mq now c)
+    (if (not (and (team_memberships.has d aid) (let m (team_memberships.get d aid) (and (== (. team_memberships team_id m) tid) (mrole m "athlete") (bytes.eq (. team_memberships status m) "active")))))
+        (fail d 404 (not-found x "team_membership" (route.seg rq 8)))
+      (let mode (params.str rq "mode")
+        (if (not (in-csv "all,upcoming,none" mode)) (fail d 422 (team-error x "dues.pick_charge"))
+          (let left (left-charges q (team-charges d tid) (arr 1 i aid))
+            (let keys (uniq-ints (arr (len left) j (let ch (get left j (zero team_charges)) (if (c-fee ch) (. team_charges team_fee_id ch) 0))))
+              (let ord (for k 0 (len keys) acc (arr 0 j (zero team_charges)) (let fk (get keys k 0)
+                         (dc-cat acc (keep-ch left (search.compact (arr (len left) j j) (arr (len left) j (let ch (get left j (zero team_charges)) (== (if (c-fee ch) (. team_charges team_fee_id ch) 0) fk))))))))
+                (let r (for i 0 (len ord) acc (new dwr d "" "") (let ch (team_charges.get (. dwr d acc) (. team_charges id (get ord i (zero team_charges))))
+                         (if (or (bytes.eq mode "all") (and (bytes.eq mode "upcoming") (>= (. team_charges due_on ch) (. dq td q))))
+                             (new dwr (dc-restore-one (. dwr d acc) ch now) "" (bytes.concat (. dwr ref acc) "x"))
+                           (new dwr (dc-save (. dwr d acc) (with team_charges ch (not_needed 0) (note "Not charged") (recorded_by_id (. mq uid c))) now) "" (. dwr ref acc)))))
+                  (let d1 (. dwr d r)
+                    (let j (json.bytes (dues-json x (new dq (with mq c (d d1)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))
+                      (tx d1 (http.json 200 (bytes.concat (bytes.slice j 0 (- (len j) 1)) (bytes.cat3 ",\"restored\":" (bytes.format-int (len (. dwr ref r))) "}")))))))))))))))))))
+(def dc-cat ((a (arr team_charges)) (b (arr team_charges))) (arr team_charges) (arr (+ (len a) (len b)) i (if (< i (len a)) (get a i (zero team_charges)) (get b (- i (len a)) (zero team_charges)))))
+(def dc-restore-one ((d db) (ch team_charges) now) db ; restore_outside!
+  (if (not (c-fee ch)) (dc-save d (with team_charges ch (status "open") (not_needed 0) (note "")) now)
+    (let base (dc-price d ch)
+      (if (or (c-custom ch) (> (- base (disc-on ch base)) 0)) (dc-save d (with team_charges (dc-reopen-at ch base) (status "open") (not_needed 0) (note "")) now)
+        (dc-save d (with team_charges ch (note "")) now)))))
+
+;; ---- routes
+(def dc-result ((x cx) (q dq) (r dwr)) http.tx
+  (let d (. dwr d r)
+    (if (> (len (. dwr err r)) 0) (fail d 422 (. dwr err r))
+      (ok-json d (dues-json x (new dq (with mq (. dq c q) (d d)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q)))))))
+(def dc-route ((q http.request)) bytes ; which head coach action, "" for none
+  (if (route.post q "/api/gyms/:gym/teams/:team/dues/charges") "create"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/charges/:id/adjust") "adjust"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/charges/:id/waive") "waive"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/charges/:id/void") "void"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/charges/:id/reopen") "reopen"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/charges/:id/cancel_for_good") "cancel_for_good"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/cancel_departed") "cancel_departed"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/athletes/:id/restore") "restore" ""))
+(def duesc-calls ((x cx)) http.tx
+  (let q (. cx q x) (let act (dc-route q)
+    (if (> (len act) 0)
+        (let tid (team-at x)
+          (if (<= tid 0) (team-gate x tid)
+            (let dq0 (dq-of x tid) (let d (dq-d dq0)
+              (if (not (or (. dq coach dq0) (payer dq0))) (fail d 404 (team-error x "common.not_found"))
+                (not (. dq coach dq0)) (fail d 403 (team-error x "common.coaches_only"))
+                (not (. dq head dq0)) (fail d 403 (team-error x "common.head_coaches_only"))
+                (!= (. teams archived_at (. mq t (. dq c dq0))) (pg.none)) (fail d 422 (team-error x "common.team_archived"))
+                (bytes.eq act "create") (dc-create x dq0)
+                (bytes.eq act "cancel_departed") (dc-departed x dq0)
+                (bytes.eq act "restore") (dc-restore x dq0 (params.to-i (route.seg q 8)))
+                (let id (params.to-i (route.seg q 8))
+                  (if (not (and (team_charges.has d id) (== (. team_charges team_id (team_charges.get d id)) tid))) (fail d 404 (api-error x "not_found.record"))
+                    (bytes.eq act "adjust") (dc-result x dq0 (dc-adjust x dq0 (team_charges.get d id)))
+                    (dc-result x dq0 (dc-one x dq0 (team_charges.get d id) act)))))))))
+      (profile-calls x)))))
