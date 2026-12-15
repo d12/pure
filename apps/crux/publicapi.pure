@@ -603,5 +603,5 @@
                               (modifications_json (pa-mods d p s b hs)) (author_proposed_grade (if official "" (params.str q "grade"))) (created_at now))
                       (let errs (climb-errors d cl)
                         (if (> (len errs) 0) (pa-err d 422 (bytes.join (arr (len errs) i (bytes.concat (if (== i 0) "" ", ") (get errs i "")))))
-                          (let d2 (pa-spend (save-climb-db d (zero climbs) (drawn-img cl now) (arr 0 i 0) 0 now "" (no-agp) 0) aid me gid now)
+                          (let d2 (pa-spend (save-climb-db d (zero climbs) (drawn-img cl now) (arr 0 i 0) 0 now (no-scan) (no-agp) 0) aid me gid now)
                             (tx d2 (http.json 201 (json.bytes (pa-climb-full d2 (climbs.get d2 id) (. config images-url c) now))))))))))))))))))))))))))))))
