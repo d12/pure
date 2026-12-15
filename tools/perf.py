@@ -30,6 +30,12 @@ import argparse, concurrent.futures as cf, glob, hashlib, json, os, re, shutil, 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PURE = os.path.join(ROOT, "build/pure")
 BASE = os.path.join(ROOT, "bench/perf-baseline.json")
+# glibc and AWS-LC pick memcpy, strlen and crypto variants by CPUID, and a runner may be Intel or AMD: pin both to the
+# plain x86-64 versions so the count depends on the binaries and glibc's version, not on the CPU
+PIN = {"OPENSSL_ia32cap": "0:0", "GLIBC_TUNABLES": "glibc.cpu.hwcaps=" + ",".join("-" + c for c in (
+    "AVX2 ERMS FSRM AVX AVX512F AVX512VL AVX512BW AVX512DQ BMI1 BMI2 LZCNT MOVBE POPCNT RTM SSE4_2 SSSE3 SSE4_1 FMA XSAVEC".split())) +
+    ":glibc.cpu.x86_non_temporal_threshold=0x400000:glibc.cpu.x86_rep_movsb_threshold=0x2000:glibc.cpu.x86_rep_stosb_threshold=0x800"
+    ":glibc.cpu.x86_data_cache_size=0x8000:glibc.cpu.x86_shared_cache_size=0x100000"}
 TOL = 0.03  # Ir and sizes; exact counts use 0
 VG = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--smc-check=all-non-file", "--trace-children=yes",
       "--cachegrind-out-file=/dev/null"]
@@ -53,7 +59,7 @@ def loads(f):
 
 def ir(cmd, env=None):
     """instructions retired by cmd and every process it forks, and its output"""
-    e = {**os.environ, "PURE_CACHE": "off", **(env or {})}
+    e = {**os.environ, "PURE_CACHE": "off", **PIN, **(env or {})}
     p = subprocess.run(VG + cmd, cwd=ROOT, env=e, capture_output=True, text=True)
     n = [int(x.replace(",", "")) for x in re.findall(r"I\s+refs:\s+([\d,]+)", p.stderr)]
     if p.returncode or not n:
@@ -107,7 +113,7 @@ def warm():
     try:
         f = loads("examples/app/feed.pure")
         env = dict(os.environ, PURE_CACHE=f"{t}/c")
-        subprocess.run([PURE, "test"] + f, cwd=ROOT, env=env, capture_output=True, check=True)
+        subprocess.run([PURE, "test"] + f, cwd=ROOT, env={**env, **PIN}, capture_output=True, check=True)
         n, err = ir([PURE, "test"] + f, {"PURE_CACHE": f"{t}/c"})
         m = re.search(r"(\d+) results reused", err)
         venv = dict(env, PURE_VERIFY_STATE=f"{t}/v.json")
