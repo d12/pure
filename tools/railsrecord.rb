@@ -36,7 +36,8 @@ module PureRecord
     def val(v, depth = 0)
       return "..." if depth > 12
       case v
-      when nil, true, false, Integer, Float, String then v
+      when nil, true, false, Integer, Float then v
+      when String then (t = v.dup.force_encoding("UTF-8")).valid_encoding? ? t : { "base64" => [v].pack("m0") } # binary (image bytes)
       when Symbol then v.to_s
       when Array then v.map { |x| val(x, depth + 1) }
       when Hash then v.to_h { |k, x| [k.to_s, val(x, depth + 1)] }
