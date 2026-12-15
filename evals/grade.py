@@ -34,6 +34,13 @@ def contaminated(root, canaries):
             hits += [os.path.relpath(os.path.join(d, f), root) for c in canaries if c.encode() in t]
     return hits
 
+def spec_files(app):
+    # A change app (apps/NAME-changes/changes.md) is graded on its base app's spec plus the changes.
+    d = os.path.join(HERE, "apps", app)
+    if os.path.exists(os.path.join(d, "changes.md")):
+        return [os.path.join(HERE, "apps", app[:-len("-changes")], "spec.md"), os.path.join(d, "changes.md")]
+    return [os.path.join(d, "spec.md")]
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("app"); ap.add_argument("submission"); ap.add_argument("--json"); ap.add_argument("--only")
@@ -53,7 +60,7 @@ def main():
             out["build"] = {"code": p.returncode, "seconds": round(time.time() - t0, 1), "tail": p.stderr.decode("utf-8", "replace")[-2000:] if p.returncode else ""}
         except subprocess.TimeoutExpired:
             out["build"] = {"code": -1, "seconds": 600, "tail": "timeout"}
-    reqs = sorted(set(re.findall(r"Requirement: ([A-Z]+-\d+)", open(os.path.join(HERE, "apps", a.app, "spec.md")).read())), key=lambda r: int(r.split("-")[1]))
+    reqs = list(dict.fromkeys(re.findall(r"Requirement: ([A-Z]+-\d+)", "".join(open(f).read() for f in spec_files(a.app)))))
     if not os.access(os.path.join(sub, "run"), os.X_OK):
         out["error"] = "no executable run"; tests = []
     else:
