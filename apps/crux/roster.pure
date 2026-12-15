@@ -360,6 +360,32 @@
                   (let d4 (if coachr d3 (notify-removed c (ints-plus (arr 1 i id) cut) d3))
                     (tx d4 (http.json 200 (bytes.cat3 "{\"ok\":true,\"removed_ids\":[" (bytes.join (arr (+ 1 (len gs)) i (bytes.concat (if (> i 0) "," "") (bytes.format-int (if (== i 0) id (get gs (- i 1) 0)))))) "]}"))))))))))))))))
 
+;; ---- leave
+(def team-leave ((x cx)) http.tx ; POST .../leave: RosterController#leave (the reported member's alert emails are not sent)
+  (let tid (team-at x)
+    (if (<= tid 0) (team-gate x tid)
+      (let c (mq-of x tid) (let d (. mq d c) (let uid (. mq uid c)
+        (let r (if (and (> uid 0) (team_memberships.has-by-team_id-user_id d tid uid)) (team_memberships.by-team_id-user_id d tid uid) (zero team_memberships))
+          (let n (min (team_memberships.by-team.count d tid) 20000) (let all (arr n i (team_memberships.by-team.nth d tid i))
+            (let others (others-count all (. team_memberships id r))
+              (if (not (and (> (. team_memberships id r) 0) (in-csv "active,pending_approval" (. team_memberships status r)))) (fail d 422 (team-error x "roster.not_on_team"))
+                (and (mrole r "head_coach") (not (manages-teams d uid (. mq g c) (. mq now c))) (== (get others 0 0) 0))
+                  (fail d 422 (team-error x (if (> (get others 1 0) 0) "roster.only_head_coach" "roster.only_coach")))
+                (let id (. team_memberships id r) (let cut (if (mrole r "athlete") (only-guardians c r) (arr 0 i 0))
+                  (let d1 (remove-row c id d)
+                    (let d2 (if (not (mrole r "head_coach,coach,guardian")) d1
+                              (chat-event-on c "left" (team_memberships.get (grant-former c id "left" d1) id) (arr 1 i "role") (arr 1 i (json.quote (. team_memberships role r))) (grant-former c id "left" d1)))
+                      (let d3 (if (== (len cut) 0) d2 (notify-removed c cut (cut-off c cut id "athlete_left" d2)))
+                        (let d4 (if (not (mrole r "athlete")) d3
+                                  (let ks (search.compact (arr n i i) (arr n i (let m (get all i (zero team_memberships)) (and (mrole m "head_coach,coach") (tm-ok d3 m) (!= (. team_memberships user_id m) uid) (gated-user c (. team_memberships user_id m))))))
+                                    (let us (ints-sorted (arr (len ks) i (. team_memberships user_id (get all (get ks i 0) (zero team_memberships)))))
+                                      (for i 0 (len us) dd d3 (let u (get us i 0)
+                                        (iv-tmn c u "left" "Notification::TeamMemberUpdate" id (ae.fill (ae.fill (ae.text (iv-ulang dd u) "tmn.left") "name" (rs-name c uid)) "team" (. teams name (. mq t c))) dd))))))
+                          (ok-json d4 (json.obj (json.f "ok" (json.bool 1)))))))))))))))))))))
+(def others-count ((all (arr team_memberships)) skip) (arr int) ; [other active head coaches, other active coaches of either kind]
+  (arr 2 w (for i 0 (len all) n 0 (let m (get all i (zero team_memberships))
+    (if (and (!= (. team_memberships id m) skip) (bytes.eq (. team_memberships status m) "active") (mrole m (if (== w 0) "head_coach" "head_coach,coach"))) (+ n 1) n)))))
+
 ;; ---- routes
 (def member-of ((x cx) (c mq) upd head) team_memberships ; RosterController#member: an active row, or for a head coach's birth-year-only update a removed athlete row; id 0 for none
   (let q (. cx q x) (let d (. mq d c) (let id (route.id q 7)
@@ -384,4 +410,5 @@
 (def roster-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove")) (roster-route x)
+      (route.post q "/api/gyms/:gym/teams/:team/leave") (team-leave x)
       (comp-calls x))))
