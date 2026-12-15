@@ -22,8 +22,15 @@
 (def table.field ((v bytes) at n) bytes (table.slice v at (+ at n)))
 (def table.age-join (a b) (if (or (== a 0) (== b 0)) 0 (max a b))) ; encrypted fields: a row's key age from its fields' (0 fails, 2 stale, 1 current)
 (def table.ones (n) bytes (bytes n i 255))
+; Positions relative to a key, which generated scans use instead of db-rank itself.  Each is a function of the keys
+; between its bounds only, though db-rank's own value depends on every key before its argument: so under `pure serve`
+; production code runs native copies of these three (src/memo.c) that compute the same and log only that range as
+; read, which keeps a cached view valid across writes elsewhere (docs/caching.md).  Never inlined, so the copies apply.
+(def table.count-in ((d db) (lo bytes) (hi bytes)) (- (db-rank d hi) (db-rank d lo)))          ; keys in [lo, hi) (negative if hi < lo)
+(def table.nth-from ((d db) (p bytes) i) bytes (db-nth d (+ (db-rank d p) i) ""))             ; the i-th key from p up ("" past either end)
+(def table.nth-before ((d db) (q bytes) i) bytes (db-nth d (- (- (db-rank d q) 1) i) ""))     ; the i-th key below q, going down
 ; number of keys k with p <= k < p ++ ff^(m+1): every such key starts with p, and every p ++ x with |x| <= m is one
-(def table.span ((d db) (p bytes) m) (- (db-rank d (table.cat p (table.ones (+ m 1)))) (db-rank d p)))
+(def table.span ((d db) (p bytes) m) (table.count-in d p (table.cat p (table.ones (+ m 1)))))
 ; validations ((check NAME RULE) in a table, docs/tables.md): (present f) and (chars f "set")
 (def table.blank (c) (or (== c 32) (and (>= c 9) (<= c 13))))                 ; ASCII whitespace, as Rails' blank?
 (def table.present ((s bytes)) (for i 0 (len s) ok 0 (or ok (not (table.blank (bget s i 0))))))

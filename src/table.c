@@ -274,7 +274,7 @@ static void tb_rollup_gen(Buf *o, Table *t, int x) {
     bprintf(o, "(def %s.%s.get ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") %s.%s (let k (%s.%s.key", T, R, T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (%s.%s.dec k (db-get d k \"\") (- (len k) 8))))\n", T, R);
     /* the groups whose last by field is in [lo, hi), in order (days of a window), and their totals */
     bprintf(o, "(def %s.%s.range ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) (arr %s.%s) (let p (%s.%s.gpre", T, R, T, R); tb_names(o, t, fl, np, "");
-    bprintf(o, ") (let a (db-rank d (table.cat p (table.key-int lo))) (let b (db-rank d (table.cat p (table.key-int (max lo hi))))\n  (arr (- b a) i (let k (db-nth d (+ a i) \"\") (%s.%s.dec k (db-get d k \"\") (len p))))))))\n", T, R);
+    bprintf(o, ") (let a (table.cat p (table.key-int lo)) (arr (table.count-in d a (table.cat p (table.key-int (max lo hi)))) i (let k (table.nth-from d a i) (%s.%s.dec k (db-get d k \"\") (len p)))))))\n", T, R);
     bprintf(o, "(def %s.%s.total ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " lo hi) %s.%s (let g (%s.%s.range d", T, R, T, R); tb_names(o, t, fl, np, ""); bprintf(o, " lo hi) (new %s.%s (len g)", T, R);
     bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s count (get g i (new %s.%s 0 0", T, R, T, R); for (int j = 0; j < NS; j++) bprintf(o, " 0"); bprintf(o, ")))))");
     for (int j = 0; j < NS; j++) { const char *G = RS(j); bprintf(o, " (for i 0 (len g) s 0 (+ s (. %s.%s %s (get g i (new %s.%s 0 0", T, R, G, T, R); for (int q = 0; q < NS; q++) bprintf(o, " 0"); bprintf(o, ")))))"); }
@@ -283,9 +283,9 @@ static void tb_rollup_gen(Buf *o, Table *t, int x) {
     if (t->rord[x] >= 0) { const char *V = t->rord[x] ? RS(t->rord[x] - 1) : "count";
         /* the leaderboard: the top limit groups, and one group's place (1 = first; 0 if it has no rows) */
         bprintf(o, "(def %s.%s.top ((d db)", T, R); tb_params(o, t, fl, np); bprintf(o, " limit) (arr %s.%s) (let p (%s.%s.opre", T, R, T, R); tb_names(o, t, fl, np, "");
-        bprintf(o, ") (let a (db-rank d p) (arr (min (max 0 limit) (table.span d p 16)) i (%s.%s.get d", T, R); tb_names(o, t, fl, np, ""); bprintf(o, " (table.at-key-int (db-nth d (+ a i) \"\") (+ (len p) 8)))))))\n");
+        bprintf(o, ") (arr (min (max 0 limit) (table.span d p 16)) i (%s.%s.get d", T, R); tb_names(o, t, fl, np, ""); bprintf(o, " (table.at-key-int (table.nth-from d p i) (+ (len p) 8))))))\n");
         bprintf(o, "(def %s.%s.place ((d db)", T, R); tb_params(o, t, fl, n); bprintf(o, ") (let g (%s.%s.get d", T, R); tb_names(o, t, fl, n, ""); bprintf(o, ") (let p (%s.%s.opre", T, R); tb_names(o, t, fl, np, "");
-        bprintf(o, ") (if (== (. %s.%s count g) 0) 0 (+ 1 (- (db-rank d (table.cat (table.cat p (table.desc (. %s.%s %s g))) (table.key-int %s))) (db-rank d p)))))))\n", T, R, T, R, V, L); }
+        bprintf(o, ") (if (== (. %s.%s count g) 0) 0 (+ 1 (table.count-in d p (table.cat (table.cat p (table.desc (. %s.%s %s g))) (table.key-int %s))))))))\n", T, R, T, R, V, L); }
 }
 static int tb_dec_lets(Buf *o, Table *t, const int *vf, int nv, int hdr) { /* n<i>, a<i>: each bytes field's length and start in a row value v */
     int nb = 0; char at[32]; snprintf(at, sizeof at, "%d", hdr);
@@ -369,24 +369,24 @@ static void table_expand(SX *f, Buf *o) {
         /* key rotation: the row encrypted again under the current key (indexes hold no encrypted field, so only the row changes) */
         bprintf(o, "(def %s.reencrypt ((d db)", T); tb_params(o, t, t->pk, npk); bprintf(o, ") db (let k (%s.key", T); tb_names(o, t, t->pk, npk, ""); bprintf(o, ") (if (db-has d k) (db-put d k (%s.enc (%s.at d k))) d)))\n", T, T); }
     bprintf(o, "(def %s.count ((d db)) (table.span d (%s.rows) %d))\n", T, T, kb);
-    bprintf(o, "(def %s.nth ((d db) i) %s (%s.at d (if (and (>= i 0) (< i (%s.count d))) (db-nth d (+ (db-rank d (%s.rows)) i) \"\") \"\")))\n", T, T, T, T, T);
+    bprintf(o, "(def %s.nth ((d db) i) %s (%s.at d (if (and (>= i 0) (< i (%s.count d))) (table.nth-from d (%s.rows) i) \"\")))\n", T, T, T, T, T);
     if (onepk) {
         bprintf(o, "(def %s.next-id ((d db)) (+ 1 (table.at64 (db-get d (%s.seq-key) \"\") 0)))\n", T, T);
         /* pages by key: up to limit rows with key < before (newest first), or > after (oldest first) */
-        bprintf(o, "(def %s.before ((d db) before limit) (arr %s) (let lo (db-rank d (%s.rows)) (let hi (db-rank d (%s.key before))\n"
-                   "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (- (- hi 1) i) \"\"))))))\n", T, T, T, T, T);
-        bprintf(o, "(def %s.after ((d db) after limit) (arr %s) (let lo (db-rank d (table.cat (%s.key after) \"\\x00\")) (let hi (+ (db-rank d (%s.rows)) (%s.count d))\n"
-                   "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (+ lo i) \"\"))))))\n", T, T, T, T, T, T);
+        bprintf(o, "(def %s.before ((d db) before limit) (arr %s) (let q (%s.key before)\n"
+                   "  (arr (min (max 0 limit) (table.count-in d (%s.rows) q)) i (%s.at d (table.nth-before d q i)))))\n", T, T, T, T, T);
+        bprintf(o, "(def %s.after ((d db) after limit) (arr %s) (let a (table.cat (%s.key after) \"\\x00\")\n"
+                   "  (arr (min (max 0 limit) (table.count-in d a (table.cat (%s.rows) (table.ones %d)))) i (%s.at d (table.nth-from d a i)))))\n", T, T, T, T, kb + 1, T);
     }
     /* a composite key's leading field groups rows (has-many without an index): count, nth, and pages by the second */
     if (npk >= 2) { const char *F = sym_name[t->fsym[t->pk[0]]]; int rest = 8 * (npk - 1);
         bprintf(o, "(def %s.%s.count ((d db) v) (table.span d (table.cat (%s.rows) (table.key-int v)) %d))\n", T, F, T, rest);
-        bprintf(o, "(def %s.%s.nth ((d db) v i) %s (let p (table.cat (%s.rows) (table.key-int v)) (%s.at d (if (and (>= i 0) (< i (table.span d p %d))) (db-nth d (+ (db-rank d p) i) \"\") \"\"))))\n", T, F, T, T, T, rest);
+        bprintf(o, "(def %s.%s.nth ((d db) v i) %s (let p (table.cat (%s.rows) (table.key-int v)) (%s.at d (if (and (>= i 0) (< i (table.span d p %d))) (table.nth-from d p i) \"\"))))\n", T, F, T, T, T, rest);
         if (npk == 2) {
-            bprintf(o, "(def %s.%s.before ((d db) v before limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let lo (db-rank d p) (let hi (db-rank d (table.cat p (table.key-int before)))\n"
-                       "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (- (- hi 1) i) \"\")))))))\n", T, F, T, T, T);
-            bprintf(o, "(def %s.%s.after ((d db) v after limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let lo (db-rank d (table.cat (table.cat p (table.key-int after)) \"\\x00\")) (let hi (+ (db-rank d p) (table.span d p 8))\n"
-                       "  (arr (min (max 0 limit) (- hi lo)) i (%s.at d (db-nth d (+ lo i) \"\")))))))\n", T, F, T, T, T); } }
+            bprintf(o, "(def %s.%s.before ((d db) v before limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let q (table.cat p (table.key-int before))\n"
+                       "  (arr (min (max 0 limit) (table.count-in d p q)) i (%s.at d (table.nth-before d q i))))))\n", T, F, T, T, T);
+            bprintf(o, "(def %s.%s.after ((d db) v after limit) (arr %s) (let p (table.cat (%s.rows) (table.key-int v)) (let a (table.cat (table.cat p (table.key-int after)) \"\\x00\")\n"
+                       "  (arr (min (max 0 limit) (table.count-in d a (table.cat p (table.ones 9)))) i (%s.at d (table.nth-from d a i))))))\n", T, F, T, T, T); } }
     /* indexes */
     for (int x = 0; x < t->ni; x++) { const char *I = sym_name[t->isym[x]]; int n = t->inf[x]; const int *fl = t->ifl[x];
         if (t->isrch[x]) { tb_search(o, t, x); continue; }
@@ -409,12 +409,12 @@ static void table_expand(SX *f, Buf *o) {
             bprintf(o, "(def %s.%s.count ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, ") (table.span d (%s.%s.prefix", T, I); tb_names(o, t, fl, n, ""); bprintf(o, ") %d))\n", kb);
             if (n + 2 <= 6) { /* the i-th row (in key order) among those with these values */
                 bprintf(o, "(def %s.%s.nth ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, " i) %s (let p (%s.%s.prefix", T, T, I); tb_names(o, t, fl, n, "");
-                bprintf(o, ") (let k (if (and (>= i 0) (< i (table.span d p %d))) (db-nth d (+ (db-rank d p) i) \"\") \"\") (%s.at d (if (== (len k) 0) \"\" (table.cat (%s.rows) (table.slice k (- (len k) %d) (len k))))))))\n", kb, T, T, kb); }
+                bprintf(o, ") (let k (if (and (>= i 0) (< i (table.span d p %d))) (table.nth-from d p i) \"\") (%s.at d (if (== (len k) 0) \"\" (table.cat (%s.rows) (table.slice k (- (len k) %d) (len k))))))))\n", kb, T, T, kb); }
             if (onepk && n + 3 <= 6) {
                 bprintf(o, "(def %s.%s.before ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, " before limit) (arr %s) (let p (%s.%s.prefix", T, T, I); tb_names(o, t, fl, n, "");
-                bprintf(o, ") (let lo (db-rank d p) (let hi (db-rank d (table.cat p (table.key-int before)))\n  (arr (min (max 0 limit) (- hi lo)) i (let k (db-nth d (- (- hi 1) i) \"\") (%s.at d (table.cat (%s.rows) (table.slice k (- (len k) 8) (len k))))))))))\n", T, T);
+                bprintf(o, ") (let q (table.cat p (table.key-int before))\n  (arr (min (max 0 limit) (table.count-in d p q)) i (let k (table.nth-before d q i) (%s.at d (table.cat (%s.rows) (table.slice k (- (len k) 8) (len k)))))))))\n", T, T);
                 bprintf(o, "(def %s.%s.after ((d db)", T, I); tb_params(o, t, fl, n); bprintf(o, " after limit) (arr %s) (let p (%s.%s.prefix", T, T, I); tb_names(o, t, fl, n, "");
-                bprintf(o, ") (let lo (db-rank d (table.cat (table.cat p (table.key-int after)) \"\\x00\")) (let hi (+ (db-rank d p) (table.span d p 8))\n  (arr (min (max 0 limit) (- hi lo)) i (let k (db-nth d (+ lo i) \"\") (%s.at d (table.cat (%s.rows) (table.slice k (- (len k) 8) (len k))))))))))\n", T, T); }
+                bprintf(o, ") (let a (table.cat (table.cat p (table.key-int after)) \"\\x00\")\n  (arr (min (max 0 limit) (table.count-in d a (table.cat p (table.ones 9)))) i (let k (table.nth-from d a i) (%s.at d (table.cat (%s.rows) (table.slice k (- (len k) 8) (len k)))))))))\n", T, T); }
         } }
     /* writes: unlink drops a row's index entries; save checks unique indexes, then replaces row and entries */
     bprintf(o, "(def %s.unlink ((d db) (r %s)) db ", T, T); for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, "(db-del "); bprintf(o, "d"); for (int x = 0; x < t->ni; x++) if (!t->ispec[x]) bprintf(o, " (%s.%s.of r))", T, sym_name[t->isym[x]]); bprintf(o, ")\n");

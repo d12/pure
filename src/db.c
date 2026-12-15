@@ -812,6 +812,7 @@ static int db_wlog_meets(i64 k) {
 /* blobs and presigned URLs (src/blob.c, after the outgoing transport it signs with) */
 static i64 blob_of_prim(i64 b); static i64 blob_oft_prim(i64 b); static i64 blob_read_prim(i64 r, i64 o, i64 n); static i64 blob_readt_prim(i64 r, i64 o, i64 n);
 static i64 blob_find_prim(i64 r, i64 p, i64 f); static i64 file_ref_prim(i64 n, i64 p); static i64 file_reft_prim(i64 n, i64 p); static i64 blob_findt_prim(i64 r, i64 p, i64 f); static i64 presign_prim(i64 n, i64 t, i64 a); static i64 presignt_prim(i64 n, i64 t, i64 a);
+static const char *dbn_name[3] = { "table.count-in", "table.nth-from", "table.nth-before" };
 static void db_init(void) {
     static const struct { const char *name; void *p, *t; int np, pty[4], rty; } P[DB_NPRIM] = {
         [DB_EMPTY] = { "db-empty", db_empty, dbt_empty, 0, { 0 }, T_DB },
@@ -915,8 +916,30 @@ static void db_init(void) {
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
+    for (int i = 0; i < 3; i++) memo_mark[intern(dbn_name[i], strlen(dbn_name[i]))] = 1; /* their production slots may hold the native copies (db_serve_logged) */
 }
+/* lib/table.pure's positions relative to a key (table.count-in, table.nth-from, table.nth-before): the same values as
+ * their Pure definitions, by the same db_rank and db_nth, but logged as the range they depend on instead of every key
+ * below a rank's argument.  count-in is a difference of two ranks, so a key outside [lo, hi) moves both or neither; the
+ * i-th key from p is a function of the keys in [p, that key] (or of every key >= p when there is none), and going down
+ * of [that key, p).  A sum past the ends is "" on both sides of any edit (rank + i cannot wrap into [0, count)).
+ * Production code only (pure serve): db_init marks them never inlined, so every call reaches the slot. */
+static i64 dbn_empty(void) { i64 *b = db_alloc(8); b[0] = 0; return (i64)b; }
+static i64 dbn_count_in(i64 d, i64 lo, i64 hi) { i64 r = (i64)((u64)db_rank(d, hi) - (u64)db_rank(d, lo)); if (kcmp(lo, hi) <= 0) db_wl(lo, hi); else db_wl(hi, lo); return r; }
+static i64 dbn_nth_from(i64 d, i64 p, i64 i) {
+    i64 r = db_nth(d, (i64)((u64)db_rank(d, p) + (u64)i), 0);
+    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */
+    return r ? r : dbn_empty();
+}
+static i64 dbn_nth_before(i64 d, i64 q, i64 i) {
+    i64 r = db_nth(d, (i64)((u64)db_rank(d, q) - 1 - (u64)i), 0);
+    if (i >= 0) db_wl(r, q); else db_wl(q, r);
+    return r ? r : dbn_empty();
+}
+static void *dbn_fn[3] = { dbn_count_in, dbn_nth_from, dbn_nth_before };
+static int dbn_ok(Def *d, int i) { return d && d->kind == D_FN && !d->native && d->np == 3 && d->pty[0] == T_DB && d->pty[1] == T_BYTES && d->pty[2] == (i ? T_INT : T_BYTES) && d->rty == (i ? T_BYTES : T_INT); }
 static void db_serve_logged(void) { /* pure serve: production code logs what each handler reads and writes */
+    for (int i = 0; i < 3; i++) { int y = intern(dbn_name[i], strlen(dbn_name[i])); if (dbn_ok(defs[y], i)) slots[0][y] = (u64)dbn_fn[i]; }
     void *w[DB_NPRIM] = { [DB_EMPTY] = dbl_empty, [DB_PUT] = dbl_put, [DB_DEL] = dbl_del, [DB_PUTI] = dbl_put, [DB_DELI] = dbl_del, [DB_GET] = dbl_get, [DB_HAS] = dbl_has, [DB_SEEK] = dbl_seek, [DB_COUNT] = dbl_count,
                           [DB_NEXT] = dbl_next, [DB_PREV] = dbl_prev, [DB_RANK] = dbl_rank, [DB_NTH] = dbl_nth };
     for (int p = 0; p < DB_NPRIM; p++) if (w[p]) slots[0][db_sym[p]] = (u64)w[p];

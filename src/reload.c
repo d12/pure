@@ -224,6 +224,7 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     for (int i = 0; i < rl_nrm; i++) def_file[rl_rm[i]] = 0;
     for (int i = 0; i < rl_nmarks; i++) def_file[rl_marks[i]] = rl_own[rl_marks[i]];
     memo_reset(); /* a cached function's results were F's before the edit */
+    if (hst_dbon) db_serve_logged(); /* a rebuilt table.count-in (or nth-from, nth-before) got its compiled code back in its slot */
     Def **fs[] = { &hst_h, &hst_t, &hst_f, &tk_h, &hst_p }; for (size_t i = 0; i < sizeof fs / sizeof *fs; i++) if (*fs[i]) *fs[i] = defs[(*fs[i])->sym];
     ok = 1; *nchanged = nc; *nremoved = rl_nrm; attached = 1;
 done:

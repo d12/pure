@@ -78,12 +78,14 @@ Only a call on the request's own snapshot is cached: a handler that wrote first 
 | `--cache-mb 0` | 10,057 req/s, p50 1.50 ms | 10,795 | 9,936 | 8,481 |
 | fragments cached | 31,907, p50 0.50 ms | 29,823 | 32,430 | 25,482 |
 | pages as views | 56,372–59,949, p50 0.23–0.25 ms | 45,012–55,802 | 43,425–64,167 | 52,039–61,073 |
+| views, precise scans | 73,938, p50 0.20 ms | 66,687 | 61,587 | 48,678 |
 
 Pure Draw (`apps/excalidraw`): a room's catch-up frame after a cursor (`xv.framed`, the elements since and their JSON frame) is a view, so every subscriber of a room at the same cursor shares one frame per worker. `bench/live/draw.py 100 40 50`: 100 subscribers, 40 puts of 50 elements, server CPU 0.37 s uncached, 0.05 s cached (wall 0.33 → 0.19 s). 300 clients joining the 2000-element room took the same time either way (about 1.2 s of server CPU): there the cost is sending 256 KB frames, not building them.
 
 **Limits.**
 
-- A view's precision is its read log's. The generated table scans (`T.IX.before`, `T.after`, ...) find a page by `db-rank`, and a rank depends on every key before it, so a view over them is invalidated by any write to a key that sorts before its range (in the feed, any new post row or user). Exact, but coarse: in the measurements above every post invalidated every page (`cache-carried 0`). Scans by `db-seek`/`db-prev` would log only their range.
+- A view's precision is its read log's. A bare `db-rank` depends on every key before its argument, so code that uses one is invalidated by any write that sorts before it. The generated table scans (`T.before`, `T.after`, `T.nth`, `T.IX.before`/`after`/`nth`, `T.F.before`/`after`/`nth`, rollup `range`/`top`/`place`, `table.span`) therefore go through three helpers in `lib/table.pure`: `table.count-in d lo hi` (keys in `[lo, hi)`), `table.nth-from d p i` (the i-th key from `p` up) and `table.nth-before d q i` (the i-th key below `q`). Their Pure definitions are the same rank and nth arithmetic, so tests, proofs and the Wasm database see what they saw before. Under `pure serve` their production slots hold native copies (`src/db.c`, `dbn_*`) that compute the same values with the same `db_rank`/`db_nth` and log only the range the value depends on: a count is a difference of two ranks, so a key outside `[lo, hi)` moves both or neither; the i-th key from `p` depends on `[p, that key]`. They are never inlined, so every production call reaches the slot. A full page of 20 newest posts then depends on those 20 index entries and the cursor, nothing else. With them, someone else's posts keep ada's page valid (`bench/views.py`: `cache-stale 514 cache-carried 530`, the stale ones from ada's own posts; it was `cache-carried 0`). `tests/views.py` with the native copies and the cache against the Pure definitions without either: 0 differences in 600 steps.
+- Hand-written `db-rank` in app code still logs everything below its key; use the helpers for ranges.
 - Per worker, like plain cached functions: N workers compute a page N times per change.
 - The health port adds `cache-stale` (entries a commit invalidated) and `cache-carried` (entries checked against newer commits and kept).
 
@@ -100,6 +102,6 @@ The body is still computed (a `304` saves the bytes on the wire and the client's
 ## Next steps
 
 - **Views done (above).** Whole handlers are not cached by their input: a request carries `now`, `entropy` and the peer, so two requests never share an input. A view names exactly the part that is a function of the database and a few arguments.
-- **Precise scans:** table pages by seek/prev instead of rank, so a view depends on its range only (needs the table claims re-timed: `db-rank`/`db-nth` are what keeps pages in the solver's fragment).
+- **Precise scans: done** (the helpers above). The traced code still logs a rank as everything below it, so test selection over table pages is as coarse as before; the same copies in the traced slots would tighten it.
 - **A shared cache** across workers in the shared heap.
 - **HTTP cache headers** (`cache-control`, `vary`) as framework helpers next to `http.fresh`.
