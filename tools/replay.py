@@ -198,6 +198,19 @@ def trace_text(trace, a):
     return text
 
 
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def fresh(body, tables, known):
+    """body and rows with each UUID not in known named by its first appearance (body first, then tables by name)"""
+    names = {}
+    def sub(m):
+        u = m.group(0)
+        return u if u in known else names.setdefault(u, f"uuid-{len(names) + 1}")
+    body = UUID.sub(sub, body)
+    return body, {t: [UUID.sub(sub, l) for l in tables[t]] for t in sorted(tables)}
+
+
 def run(trace, a, cols, files, keys, worker=None):
     text = trace_text(trace, a)
     res0 = {"thash": h(text.encode())}
@@ -249,7 +262,12 @@ def run(trace, a, cols, files, keys, worker=None):
     headers = bytes.fromhex(hx).decode("utf-8", "replace")
     body = bytes.fromhex(bx).decode("utf-8", "replace")
     diffs = []
-    rs = tr["response"]
+    rs = dict(tr["response"])
+    pure_post, rails_dump = tables_of(rest), rails_post
+    if a.fresh_uuids:
+        known = set(UUID.findall(json.dumps(tr["pre"]) + json.dumps(q)))
+        rs["body"], rails_post = fresh(rs["body"], rails_post, known)
+        body, pure_post = fresh(body, pure_post, known)
     if int(status) != rs["status"]:
         diffs.append(f"status: Rails {rs['status']}, Pure {status}")
     ploc = next((l.split(":", 1)[1].strip() for l in headers.split("\r\n") if l.lower().startswith("location:")), None)
@@ -262,10 +280,10 @@ def run(trace, a, cols, files, keys, worker=None):
     except ValueError:
         if rs["body"].strip() != body.strip():
             diffs.append(f"body: Rails {rs['body'][:80]!r}, Pure {body[:80]!r}")
-    diffs += rowdiff(cols, rails_post, tables_of(rest), set(a.ignore_col), ("Rails", "Pure"))
+    diffs += rowdiff(cols, rails_post, pure_post, set(a.ignore_col), ("Rails", "Pure"))
     diffs += [f"{t} (no table in the port): Rails writes it" for t in missing]
     raw = {t: [l for l in v.split("\n") if l] for t, v in tr["post"].items()}
-    res["fidelity"] = rowdiff(cols, raw, rails_post, set(), ("Postgres", "load+dump"))
+    res["fidelity"] = rowdiff(cols, raw, rails_dump, set(), ("Postgres", "load+dump"))
     res["diffs"] = diffs
     # why it differs, for the summary: the port does not answer the route, or it answers it differently
     res["kind"] = ("same" if not diffs else "not ported" if int(status) == 404 and rs["status"] != 404 and body.strip() in ('{"errors":["Not found"]}', '')
@@ -281,6 +299,7 @@ def main():
     ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at; ROUTE_REGEX@PATH only on matching routes")
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
+    ap.add_argument("--fresh-uuids", action="store_true", help="a UUID neither the request nor the rows before it hold (a random one both apps make) is compared by where it first appears, not by value")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
     ap.add_argument("--session-cookie", default="_crux_app_session", help="the old app's session cookie, not passed on")
     ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
@@ -325,7 +344,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, a.session_cookie, a.one_process]).encode())
+                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
