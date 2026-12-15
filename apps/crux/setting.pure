@@ -128,7 +128,7 @@
     (if (== (. climbs id c) 0) (no-climb x)
     (team-archived d c uid now) (fail d 403 (api-error x "climbs.team_archived"))
     (not (manages d c uid)) (fail d 400 (api-error x msg))
-      (let c1 (if (bytes.eq field "active") (with climbs c (active on) (unset_at (if on (. climbs unset_at c) now))) (with climbs c (draft on)))
+      (let c1 (if (bytes.eq field "active") (with climbs c (active on)) (with climbs c (draft on)))
         (let d1 (climbs-ok (climbs.save d (with climbs c1 (updated_at now))) d)
           (let d2 (if (and (bytes.eq field "active") (and (not on) (. climbs active c))) (drop-climb-items d1 (. climbs id c)) (published d1 c c1 now))
             (ok-json d2 (climb-json d2 (climbs.get d2 (. climbs id c)) uid (imgs x)))))))))))))
