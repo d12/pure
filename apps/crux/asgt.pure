@@ -253,6 +253,7 @@
   (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
     (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/read") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/hide")
+            (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/report")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs/everyone") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/destroy_many")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/by_key/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/update") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/destroy")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel/destroy"))
@@ -272,6 +273,7 @@
                       (if (== (. team_assignment_notes id r) 0) (fail d 404 (not-found x "record" ""))
                         (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/update") (note-update w r)
                         (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/destroy") (note-destroy w r)
+                        (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/notes/:note_id/report") (note-report w r "error_code")
                         (note-hide w r))))))
               (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/items/:item_id/logs") (other-user w)) (fail d 409 (tt w "training.other_user"))
               (and (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (other-user w)) (fail d 409 (tt w "training.other_user"))
