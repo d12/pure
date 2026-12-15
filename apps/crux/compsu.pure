@@ -255,7 +255,7 @@
                                     (if (> (len (. dvr err dv)) 0) (fail d 422 (. dvr err dv))
                                       (if (body-bool (. cx q x) "dry_run") (ok-json d (impact-json (snap-all d c) (snap-all (. dvr db dv) c3)))
                                         (let d4 (if (or (!= sa (. competitions starts_at c)) (!= ea (. competitions ends_at c))) (cn-schedule (. dvr db dv) c3 0 now) (. dvr db dv))
-                                          (ca-render2 x c3 d4)))))))))))))))))))))))))))))
+                                          (ca-render2 x c3 (if (and (team-comp c3) (or (!= sa (. competitions starts_at c)) (!= ea (. competitions ends_at c)) (not (bytes.eq (. competitions name c3) (. competitions name c))))) (cl-follow d4 c3 now) d4))))))))))))))))))))))))))))))
 ;; ---- create (POST /api/gyms/:gym/competitions)
 (def slug-base ((nm bytes)) bytes ; assign_slug's base: ASCII letters and digits of the name, lowercased, joined by hyphens, at most 80
   (let a (bytes.to-lower (nfkd-ascii nm))

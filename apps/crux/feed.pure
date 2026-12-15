@@ -133,9 +133,86 @@
       (if (not (and (team_events.has d id) (let v (team_events.get d id) (and (== (. team_events team_id v) tid) (ev-vis e v)))))
         (fail d 404 (not-found x "record" ""))
         (fd-ics d (fd-cal x (arr 1 i (new fdp (team_events.get d id) (. mq t (ec-c e)) (. ec zn e))) (now-of x) (lang-of x) "") "no-store"))))))
+; ---- attendance (Teams::Attendance): practices and competitions a coach took attendance at, not cancelled
+(def at-kind ((v team_events)) (in-csv "practice,competition" (. team_events kind_ v)))
+(def at-counts ((d db) tid mid from to) (arr int) ; present, late, absent, excused over events starting in [from, to)
+  (for i 0 (min (team_event_attendances.by-athlete.count d mid) 20000) c (arr 4 j 0)
+    (lets a (team_event_attendances.by-athlete.nth d mid i) eid (. team_event_attendances team_event_id a)
+      (if (not (team_events.has d eid)) c
+        (lets v (team_events.get d eid) st (. team_events starts_at v)
+          k (if (bytes.eq (. team_event_attendances status a) "present") 0 (bytes.eq (. team_event_attendances status a) "late") 1
+              (bytes.eq (. team_event_attendances status a) "absent") 2 (bytes.eq (. team_event_attendances status a) "excused") 3 -1)
+          (if (and (>= k 0) (== (. team_events team_id v) tid) (not (ev-off v)) (at-kind v) (>= st from) (< st to)) (set c k (+ (get c k 0) 1)) c))))))
+(def at-json (mid (c (arr int))) json ; TeamAttendanceSummaryBlueprint internal
+  (lets p (get c 0 0) l (get c 1 0) a (get c 2 0) n (+ (+ p l) a)
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "absent" (json.int a)) (json.f "athlete_membership_id" (json.int mid))) (json.f+ (json.f "excused" (json.int (get c 3 0))) (json.f "late" (json.int l))))
+      (json.f+ (json.f "present" (json.int p)) (json.f "rate" (if (== n 0) (json.null) (json.num (f->bytes (up-round (f/ (int->f (+ p l)) (int->f n)) 1000.0))))))))))
+(def at-summary ((x cx)) http.tx ; Api::Teams::EventsController#attendance_summary
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (lets e (ec-of x tid) d (ec-d e) q (. cx q x) fs (params.str q "from") ts (params.str q "to")
+      fd (if (> (len fs) 0) (iso-day fs) 0) td (if (> (len ts) 0) (iso-day ts) 0)
+      (if (or (== fd (pg.none)) (== td (pg.none))) (fail d 422 (team-error x "events.invalid_date"))
+        (lets from (if (> (len fs) 0) (ev-day-start e fd) (pg.none)) to (if (> (len ts) 0) (ev-day-start e (+ td 1)) (neg (+ (pg.none) 1)))
+          ids (if (ec-coach e) (. ec aths e) (ints-sorted (. ec ans e)))
+          (ok-json d (json.obj (json.f "summaries" (json.list (arr (len ids) i (at-json (get ids i 0) (at-counts d tid (get ids i 0) from to)))))))))))))
+(def at-athlete ((x cx)) http.tx ; Api::Teams::EventsController#athlete_attendance
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (lets e (ec-of x tid) d (ec-d e) mid (params.to-i (route.seg (. cx q x) 7)) m (ec-m e)
+      (if (not (in-ints (. ec aths e) mid)) (fail d 404 (not-found x "record" ""))
+        (if (not (or (ec-coach e) (== (. team_memberships id m) mid) (and (mrole m "guardian") (in-ints (ev-linked d (. team_memberships id m)) mid))))
+          (fail d 404 (team-error x "common.not_found"))
+          (lets n (min (team_event_attendances.by-athlete.count d mid) 20000) as (arr n i (team_event_attendances.by-athlete.nth d mid i))
+            k (search.compact (arr n i i) (arr n i (let eid (. team_event_attendances team_event_id (get as i (zero team_event_attendances)))
+                (and (team_events.has d eid) (let v (team_events.get d eid) (and (== (. team_events team_id v) tid) (at-kind v) (not (ev-off v))))))))
+            o (sort.order-ints (arr (len k) i (neg (. team_events starts_at (team_events.get d (. team_event_attendances team_event_id (get as (get k i 0) (zero team_event_attendances))))))))
+            (ok-json d (json.obj (json.f+ (json.f+ (json.f "athlete" (roster-member d (team_memberships.get d mid) (imgs x) 0 0 (arr 0 i 0) 0))
+                                                   (json.f "summary" (at-json mid (at-counts d tid mid (pg.none) (neg (+ (pg.none) 1))))))
+              (json.f "records" (json.list (arr (min (len o) 200) i (let a (get as (get k (get o i 0) 0) (zero team_event_attendances))
+                (json.obj (json.f+ (json.f "status" (json.str (. team_event_attendances status a))) (json.f "event" (ev-json e (team_events.get d (. team_event_attendances team_event_id a)) 0))))))))))))))))))
+; ---- a mock comp's event on the team calendar (Teams::MockComps::CalendarLink)
+(def cl-team ((d db) (c competitions)) teams (comp-team d c))
+(def cl-min (z t) (tz.utc z (let w (tz.local z t) (- w (time.fmod w 60000))))) ; strftime("%H:%M") and back: the minute
+(def cl-times ((d db) (c competitions)) evt ; times: the comp's start and end (start + 3 hours without one) in the gym's zone
+  (lets z (tz.zone (gym-zone (gyms.get d (. teams gym_id (cl-team d c))))) s (. competitions starts_at c) en (. competitions ends_at c)
+    (new evt (cl-min z s) (cl-min z (if (== en (pg.none)) (+ s 10800000) en)) 0 "")))
+(def cl-event ((d db) (c competitions)) team_events ; event: id 0 for none
+  (let id (team-event-of d (. competitions id c)) (if (and (> id 0) (team_events.has d id)) (team_events.get d id) (zero team_events))))
+(def cl-add ((d db) (c competitions) uid now) db ; add!: once, for a team's comp with a start
+  (if (or (== (. teams id (cl-team d c)) 0) (== (. competitions starts_at c) (pg.none)) (> (. team_events id (cl-event d c)) 0)) d
+    (let t (cl-times d c)
+      (ev-put d (with team_events (team_events.blank) (id (team_events.next-id d)) (team_id (. competitions team_id c)) (kind_ "competition") (title (truncate (. competitions name c) 120))
+                  (competition_id (. competitions id c)) (rsvp_from "athletes") (ask_everyone 0) (created_by_id uid) (created_at now) (updated_at now)
+                  (starts_at (. evt st t)) (ends_at (. evt en t)) (all_day 0))))))
+(def cl-follow ((d db) (c competitions) now) db ; follow!: the event takes the comp's name and times, quietly
+  (let v (cl-event d c) (if (or (== (. team_events id v) 0) (== (. competitions starts_at c) (pg.none))) d
+    (lets t (cl-times d c) v2 (with team_events v (title (truncate (. competitions name c) 120)) (starts_at (. evt st t)) (ends_at (. evt en t)) (all_day 0))
+      v3 (if (ev-moved v v2) (with team_events v2 (rescheduled_at now)) v2)
+      (if (ev-same v v3) d (ev-put d (with team_events v3 (updated_at now))))))))
+(def cl-remove ((d db) (c competitions)) db (let v (cl-event d c) (if (== (. team_events id v) 0) d (ev-del d v)))) ; remove!
+(def cl-deleted ((d db) (c competitions) now) db ; comp_deleted!: cancelled unless over or cancelled, and no longer pointing at the comp
+  (let v (cl-event d c) (if (== (. team_events id v) 0) d
+    (let v2 (if (or (< (ev-end v) now) (ev-off v)) v (with team_events v (cancelled_at now) (cancel_reason "")))
+      (ev-put d (with team_events v2 (competition_id 0) (updated_at now)))))))
+(def cl-sync ((d db) (c competitions) uid now) db ; sync_calendar_status after a status change
+  (if (or (not (team-comp c)) (cs-test c)) d (bytes.eq (. competitions status c) "published") (cl-add d c uid now) (cl-remove d c)))
+(def cl-route ((x cx)) http.tx ; Api::Teams::CompsController#add_to_calendar
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (lets q (dq-of x tid) d (dq-d q) t (teams.get d tid) slug (route.seg (. cx q x) 7)
+      c (if (competitions.has-by-gym_id-slug d (. teams gym_id t) slug) (competitions.by-gym_id-slug d (. teams gym_id t) slug) (zero competitions))
+      (if (not (. dq coach q)) (fail d 403 (team-error x "common.coaches_only"))
+        (!= (. teams archived_at t) (pg.none)) (fail d 422 (team-error x "common.team_archived"))
+        (or (== (. competitions id c) 0) (!= (. competitions team_id c) tid) (not (team-comp c))) (fail d 404 (not-found x "record" ""))
+        (comp-draft c) (fail d 422 (team-error x "comps.calendar_draft"))
+        (cs-finished c) (fail d 422 (team-error x "comps.calendar_finished"))
+        (lets d2 (cl-add d c (. cx uid x) (now-of x)) v (cl-event d2 c)
+          (ok-json d2 (json.obj (json.f+ (json.f "event_id" (if (> (. team_events id v) 0) (json.int (. team_events id v)) (json.null)))
+                                         (json.f "competition" (comp-json (cq-of-db x c d2) c)))))))))))
 (def feed-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym/teams/:team/calendar_feed") (fd-api x 0)
       (route.post q "/api/gyms/:gym/teams/:team/calendar_feed/reset") (fd-api x 1)
       (route.get q "/api/gyms/:gym/teams/:team/events/:id/ics") (fd-api-ics x)
+      (route.get q "/api/gyms/:gym/teams/:team/attendance") (at-summary x)
+      (route.post q "/api/gyms/:gym/teams/:team/comps/:competition/calendar") (cl-route x)
+      (route.get q "/api/gyms/:gym/teams/:team/attendance/:membership_id") (at-athlete x)
       (profile-calls x))))
