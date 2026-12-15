@@ -4,7 +4,7 @@ Instructions for AI agents developing Pure. Agents write essentially all of the 
 
 ## Start here (planning a change)
 
-1. Read `docs/language.md` (13 KB): syntax, semantics that bite, tables, tests/claims/summaries, commands. Every snippet is checked in `examples/language.pure`.
+1. Read `docs/language.md` (19 KB): syntax, semantics that bite, tests/claims/summaries, the library card, commands; for servers and tables also `docs/lang-server.md` (8 KB). Every snippet is checked in `examples/language.pure`.
 2. Plan with `build/pure map` instead of reading whole files (apps are 90-130 KB):
    ```
    build/pure map APP.pure                  # one line per definition: file:line, signature, users, header comment

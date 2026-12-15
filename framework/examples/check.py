@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The template for checking a server end to end (docs/language.md, section 8): copy it next to your program, replace
+# The template for checking a server end to end (docs/lang-server.md): copy it next to your program, replace
 # the cases at the bottom with one per spec example and rule, and run `python3 check.py`. It prints only failures.
 #   - starts YOUR server (SERVER below; PORT and DATA_DIR in its environment) on a free port with a fresh DATA_DIR
 #   - waits until the port answers, and fails with the server's own output if it exits first (a load error shows here)

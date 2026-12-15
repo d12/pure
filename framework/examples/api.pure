@@ -1,5 +1,5 @@
 ; load: lib/bytes.pure lib/sys.pure lib/sort.pure lib/text.pure lib/utf8.pure lib/time.pure lib/table.pure lib/json.pure framework/http.pure
-; The template for a JSON API with durable storage (docs/language.md, section 8): copy it and grow it.
+; The template for a JSON API with durable storage (docs/lang-server.md): copy it and grow it.
 ;   pure serve framework/examples/api.pure main --frame frame --trap http.trap --db DIR --config-env --port 8080
 ; (`; load:` brings in the libraries.)  ADMIN_TOKEN in the environment fills the config field admin-token.
 ; Each request is one database transaction: the host commits (fsync) before the reply goes out, and requests run

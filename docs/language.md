@@ -1,15 +1,15 @@
 # Pure for agents: the one-page reference
 
-Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure` (section 7's in `examples/tally.pure`), so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
+Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure` (section 6's in `examples/tally.pure`), so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
 
 ## 0. How to work: fewest tool calls
 
 Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls:
 
-1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
-2. **Do not map whole libraries.** The library cards are the API you need: section 7 for a command-line program, section 7 and 8 for a server. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
+1. **Learn in one call.** Read this page (19 KB) and the template you will copy: `examples/tally.pure` for a command-line program; for a JSON server also `docs/lang-server.md` and `framework/examples/api.pure`. Read each file whole with your file-reading tool, not several in one shell command (long output is cut).
+2. **Do not map whole libraries.** The library cards are the API you need: section 6 here, plus the server card in `docs/lang-server.md` for a server. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
 3. **Write the whole program in one write.** Do not grow it piece by piece.
-4. **Check with one script.** For a server, copy `framework/examples/check.py` (section 8). Otherwise write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
+4. **Check with one script.** For a server, copy `framework/examples/check.py` (`docs/lang-server.md`). Otherwise write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
 5. **On a paren error** run `build/pure fmt --fix-parens FILE`; never count parens by hand.
 6. **Finish in one call:** delivery files, notes and the commit together.
 
@@ -29,14 +29,7 @@ build/pure map FILE.pure '"WORD'        # every string literal holding WORD in t
 
 An app's `NOTES.md` (beside its files; `pure map` prints the path) says how it is wired and the recipe for each common change: read it before planning.
 
-- The index covers only the files you name. The files their `; load:` lines pull in are loaded but not listed.
-- Forms that expand to many definitions, such as tables and migrations, are listed on one line with the names they generate.
-- For a record, `pure map` shows its `(new R ...)` sites. `new` is positional, so adding a field means editing every one of those sites.
-- For a sum, it shows its `case` and `make` sites.
-- "Reaches" is static: it means every transitive caller. So the tests listed are every test whose result an edit could change.
-- To find data inside strings, such as key names in `"ctrl+z undo|..."` tables, use the `'"WORD'` form.
-
-Library names: `build/pure map lib/bytes.pure bytes.` lists the byte-string API, and `json.`, `html.` and `http.` work the same way. These calls are used most in the apps: `bytes.eq` `bytes.concat` `bytes.cat3` `bytes.format-int` `bytes.parse-int` `bytes.slice` `bytes.find` `bytes.contains` `bytes.split-nth` `bytes.split-count` `bytes.join` `bytes.starts-with` `bytes.trim`; `json.obj` `json.f` `json.f+` `json.str` `json.int` `json.bytes` `json.get-str` `json.get-int`; `html.el` `html.text` `html.attr` `html.attrs+` `html.cat` `html.join` `html.empty` `html.bytes`.
+The index lists only the files you name (not what their `; load:` lines pull in); `new` is positional, so adding a record field means editing every `(new R ...)` site `pure map` shows. More: `docs/tooling.md`.
 
 ## 2. Files, loading, names
 
@@ -103,31 +96,7 @@ Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >=
 - **Loops update in place only when every step ends in `(new R ...)` or `set`.** `(with R acc ...)` on a loop's own accumulator binds the whole record and turns in-place updates off, so a stack or buffer in it is copied every step (`lib/rx.pure` went from out of memory to 10 ns a step by spelling its steps as `new`).
 - **Errors name the fix.** Load errors give `file:line` and the likely repair: a near name, the missing `case` arm, the field list of a `new` with the wrong count, the recursion that is not allowed. Read the error before you look anything up.
 
-## 5. Tables (`lib/table.pure`, `docs/tables.md`)
-
-```
-(table lang.note "N" (id int) (owner int) (text bytes) (key id) (index by-owner owner) (check text-length (len text 1 140)))
-(def lang.add-note ((d db) owner (text bytes)) db
-  (case lang.note.saved (lang.note.save d (new lang.note (lang.note.next-id d) owner text)) (ok (d2) d2) (taken (x) d) (invalid (w) d)))
-```
-
-A table generates its record `T` and these functions:
-
-| Generated | Meaning |
-|---|---|
-| `(T.get d id)`, `(T.has d id)` | read a row (the zero row if absent), presence |
-| `(T.save d r)` | insert or replace a row; returns sum `T.saved`: `ok d2`, `taken index`, and `invalid rule` (only if the table has checks). A save must be `case`d |
-| `(T.del d id)` | delete a row and its index entries |
-| `T.count`, `T.nth`, `T.before`/`T.after d id limit` | counts and pages (newest first / oldest first); `nth`, `before`, `after` return rows, not ids |
-| `T.next-id` | 1 + the highest id ever saved |
-| `T.IX.count/.nth/.before/.after` | non-unique index `IX` |
-| `T.IX`, `T.has-IX` | unique index `IX` |
-| `T.valid` | the table's invariant over the whole database |
-| claims `T.save-has`, `T.save-checks`, `T.del-removes`, ... | proved automatically |
-
-Changing a table's fields, key or indexes changes its stored layout and needs a `(migration ...)`. Adding a check does not.
-
-## 6. Tests, claims, summaries
+## 5. Tests, claims, summaries
 
 - **Tests.** `(test NAME expr)` must be closed: no inputs, no I/O. A failing test prints the false subexpression and its operands' values.
   - Test a handler by calling it on a literal input. Each app has helpers for this: the feed app's `call`/`world`, Pure Draw's `xt.run "MSG\nMSG"`.
@@ -139,7 +108,10 @@ Changing a table's fields, key or indexes changes its stored layout and needs a 
   - do not give a status summary to a handler you want to prove claims about its writes for (`delete-post` has none, for that reason);
   - if you add a handler under a router that has a summary, add the handler's summary too, or the router's summary will read its whole body.
 
-## 7. A command-line program, and the library it needs
+## 6. A command-line program, and the library
+
+For a JSON server with storage, read `docs/lang-server.md` next (tables, the server entry, the server card); this section's library card applies there too.
+
 
 A program never does I/O: it returns the effects it wants and the runtime calls it again with the results (`docs/programs.md` lists every field; you rarely need more than below). Copy `examples/tally.pure`: it reads the file named on the command line, sets exit codes, and is the whole pattern.
 
@@ -215,68 +187,7 @@ sys.flatten (arr of arrays) -> (arr bytes); bytes.scan-sum (a) s[i] = a[0]+..+a[
 
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix, naming the line inside the form where the run is short or long (`hint: add 1 ) at the end of this line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
-## 8. A JSON server with storage
-
-Copy `framework/examples/api.pure` (a notes API: tables, routing on method and path segments, JSON in and out, ETag/If-Match, JSON error bodies, an admin token, tests on literal requests). Its header has the run line:
-
-```
-pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --port PORT
-```
-
-- **Entry.** `(def main ((d db) (x http.in) (c cfg)) http.dbout ...)`: `http.parse x` gives `http.request` (method, path, query, headers, body); `(http.header r "if-match")` reads a header (case-insensitive, trimmed); `http.render` writes the response.
-- **One request is one transaction.** The host commits and fsyncs before the reply, so a 2xx survives SIGKILL. Requests run one at a time per worker (`--workers 1`, the default), so concurrent requests already behave as if serial. Tables: section 5.
-- **Settings from the environment.** A last parameter `(c cfg)` is a record of `bytes`/`int` fields; `--config-env` fills each field from the environment variable of its name upper-cased with `-` as `_` (`admin-token` from `ADMIN_TOKEN`, exact bytes), and `--config FILE` from `name = value` lines (`docs/jobs.md`).
-- **Framer errors.** `http.framer` answers a malformed request or an oversized head itself, as text; wrap it as `frame` does to answer in JSON.
-- **Clock.** `(. http.request now r)` is wall-clock ms. There is no `env` per request; a header the spec defines (a test clock) is read with `http.header`.
-- **Files.** The database lives in `--db DIR`; compiled code is cached in `.pure-cache` in the working directory (`PURE_CACHE=DIR` moves it). The server listens on every interface at `--port`.
-- **Query strings.** `(http.query r "limit")` is the decoded value, `""` both when absent and when empty; `(http.query-has r "limit")` tells them apart.
-- **Limits.** A request has no step limit on loops; it is bounded by the arena (memory) only. `--max-steps` applies to effect flows.
-- **Trimming.** `bytes.trim` drops ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`; a spec that names a narrower set needs its own trim.
-- **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
-
-**Checking the running server.** Copy `framework/examples/check.py` next to your program and set `SERVER = ["./run"]`: it starts your server on a free port with a fresh `DATA_DIR`, shows the server's output if it fails to start, stops only the process it started (never `pkill`: other servers on the machine are not yours), and `restart(kill=True)` tests durability. Write one `check(...)` per spec example and rule (`req` returns status, headers, parsed JSON; a dict in `want` matches any object holding those members) and rerun `python3 check.py` after each fix: it prints only failures.
-
-The server card: the calls a JSON API needs beyond the section 7 card, with parameters, result and edge cases, so you need not map `framework/http.pure` or `lib/json.pure`. Tables: section 5 (`T.next-id` is 1 + the highest id ever saved, so ids are never reused). The template loads `lib/sys.pure`, `lib/sort.pure`, `lib/text.pure`, `lib/utf8.pure` and `lib/time.pure` too, so every card name works in a copy. For a name not here, `build/pure map FILE NAME`.
-
-```
-; request (framework/http.pure); r = (http.parse x)
-(. http.request method r) path query headers body now   ; path without the query; now = wall-clock ms
-http.header (r "if-match") -> bytes       ; case-insensitive name, value trimmed, "" if absent
-http.query (r "limit") -> bytes           ; first occurrence, %XY and + decoded; "" when absent or empty
-http.query-has (r "limit") -> int         ; present, even with an empty value
-; repeated parameters (tag=a&tag=b): walk (sys.split (. http.request query r) 38), split each at "=", http.pct-decode the value
-http.body-size (r) -> int                 ; declared body length
-; body limits: answer your own limit (413) in the handler on http.body-size, as the template does, never in frame
-;   (closing before the body is read resets the client); a body over 1 MiB is spooled (body "", in blob), over 16 MiB the framer answers 413
-bytes.split-nth (s 47 k) -> bytes         ; path segment k by "/" ("/notes/12": k 1 = "notes", 2 = "12")
-; response
-(new http.response status headers body "")   ; headers: "name: value\r\n" lines, e.g. "etag: \"3\"\r\nlocation: /notes/1\r\n"
-http.json (status body) -> http.response  ; with content-type: application/json
-http.with-header (resp name value) -> http.response   ; an empty value is left out
-http.render (resp 0) -> bytes             ; the wire bytes: put in (new http.dbout d (http.render ...) "")
-; JSON in (lib/json.pure): positions into the body bytes b; the document starts at 0
-json.valid (b) -> int                     ; strict RFC 8259, UTF-8 checked
-json.kind (b at) -> int                   ; 0 nothing, 1 null, 2 bool, 3 number, 4 string, 5 array, 6 object
-json.field (b at "name") -> int           ; position of member name of the object at at, or -1
-json.entries (b at) -> (arr int)          ; [key0 value0 key1 value1 ...] positions; json.str-at a key for its name
-json.elements (b at) -> (arr int)         ; position of each array element; json.length (b at)
-json.str-at (b at) -> bytes               ; decoded string, "" if not a string
-json.int-at (b at dflt) -> int            ; an integer with no fraction/exponent that fits 64 bits, else dflt
-json.bool-at (b at dflt) -> int           ; 1 true, 0 false, else dflt
-json.num-at (b at) -> bytes               ; a number as written ("12.50"), "" if none
-json.get-str (b "name") json.get-int (b "name" dflt)   ; members of the top-level object
-json.canonical (b) -> bytes               ; one byte form per value (compare two bodies for equality)
-; JSON out
-json.quote (s) -> bytes                   ; "s" with escapes; build objects with bytes.cat3/join, or:
-json.bytes (json.obj (json.f+ (json.f "id" (json.int 1)) (json.f "tags" (json.strs tags))))
-json.null () json.bool (b) json.int (n) json.str (s) json.strs (arr) json.ints (arr) json.list (arr of json)
-; dates (lib/time.pure); t = ms since the epoch, z = day number
-time.valid-date (y m d) -> int; time.days-from-civil (y m d) -> z; time.civil (z) -> time.date (y m d); time.weekday (z): 0 = Sunday
-time.at (y mo d h mi s) -> t; time.parts-of (t) -> time.parts; time.iso (t) -> "YYYY-MM-DDTHH:MM:SS.mmmZ"; time.iso-date (z) -> "YYYY-MM-DD"
-time.day () = 86400000 (ms); time.pad (n w) -> zero-padded digits
-```
-
-## 9. Commands (from the repository root; `make` builds `build/pure`)
+## 7. Commands (from the repository root; `make` builds `build/pure`)
 
 ```
 build/pure map FILE [NAME...]                              # plan (section 1)
@@ -286,7 +197,7 @@ build/pure debug FILE '(expr)'                             # evaluate an express
 build/pure debug FILE --test NAME                          # replay one test
 build/pure run FILE FN ARGS...                             # run a function, or a program entry (docs/programs.md)
 build/pure fmt --check FILE                                # canonical layout; --parens finds misplaced parens
-build/pure fmt --fix-parens FILE                           # repair miscounted close parens (section 7)
+build/pure fmt --fix-parens FILE                           # repair miscounted close parens (section 6)
 make app-feed | make app-draw                              # an app's whole suite, as CI runs it
 ```
 
@@ -297,10 +208,11 @@ make app-feed | make app-draw                              # an app's whole suit
   - A CLI program is `(def P.main ((x P.in)) P.out)` (`docs/programs.md`).
   - A browser front end is a step function compiled by `pure wasm --step` (`docs/frontend-wasm.md`).
 
-## 10. Where to read more
+## 8. Where to read more
 
 | Subject | File |
 |---|---|
+| A JSON server with storage: tables, the server entry, the server card | `docs/lang-server.md` |
 | Full language reference, guarantees, measurements | `docs/design.md` |
 | Tables, migrations | `docs/tables.md` |
 | Database primitives | `docs/db.md` |
