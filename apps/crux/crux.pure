@@ -731,11 +731,14 @@
             (let s (record-send d c uid day (if (> (len sc) 0) sc first ac "") a (. http.request now q) (client-time x))
               (let d2 (. sent db s) (ok-json d2 (json.obj (json.f+ (S.SerializedClimb.fields (climb-shape d2 (climbs.get d2 (. climbs id c)) uid (imgs x)))
                 (json.f "created_send_id" (json.int (. sent send s))))))))))))))))))))
+(def unlink-attempts ((d db) sid) db ; Send has_many climb_attempts, dependent: :nullify
+  (let n (climb_attempts.by-send_id.count d sid) (let ts (arr n i (climb_attempts.by-send_id.nth d sid i))
+    (for i 0 n e d (attempts-ok (climb_attempts.save e (with climb_attempts (get ts i (zero climb_attempts)) (send_id 0))) e)))))
 (def api-unsend ((x cx)) http.tx ; POST /api/destroy_send/:id: the viewer's own send
   (let d (. cx db x) (let s (sends.get d (route.id (. cx q x) 3)) (let uid (. cx uid x)
     (if (not (and (sends.has d (. sends id s)) (== (. sends user_id s) uid))) (fail d 404 (not-found x "send" (route.seg (. cx q x) 3)))
       (let c (climbs.get d (. sends climb_id s))
-        (let d1 (ag-refresh (case climbs.saved (climbs.save (drop-send-items (sends.del d (. sends id s)) (. sends id s) (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d)) (. climbs id c) (. sends angle s) "" 1 (. http.request now (. cx q x)))
+        (let d1 (ag-refresh (case climbs.saved (climbs.save (drop-send-items (sends.del (unlink-attempts d (. sends id s)) (. sends id s)) (. sends id s) (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d)) (. climbs id c) (. sends angle s) "" 1 (. http.request now (. cx q x)))
           (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x))))))))))
 (def api-latest-climb ((x cx)) http.tx ; GET /api/gyms/:gym_slug/latest_custom_climb: the newest active custom climb the viewer can see
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
@@ -1144,12 +1147,12 @@
       (if (not (stored-ok st)) (tx (idempotency_keys.del (. http.tx db t) (. idempotency_keys id k)) r)
         (let json (bytes.contains (http.header-in (. http.response headers r) "content-type") "application/json")
           (let keep (or (== (len body) 0) (and json (<= (len body) 131072)))
-            (tx (idem-keys-ok (idempotency_keys.save (. http.tx db t) (with idempotency_keys k (response_status st) (response_body (if keep body (identity-payload (if json body ""))))
+            (tx (idem-keys-ok (idempotency_keys.save (. http.tx db t) (with idempotency_keys k (response_status st) (response_body (make option<bytes> some (if keep body (identity-payload (if json body "")))))
                     (body_omitted (not keep)) (locked_at (pg.none)) (updated_at now))) (. http.tx db t)) r)))))))))))
 (def replay-stored ((d db) (k idempotency_keys)) http.tx ; render_stored_idempotent_response
-  (let st (. idempotency_keys response_status k) (let b (. idempotency_keys response_body k)
-    (let r (if (== (len b) 0) (http.respond st "") (http.json st b))
-      (tx d (http.with-header (if (and (== st 409) (bytes.contains b "idempotency_outcome_unknown")) (http.with-header r "idempotent-outcome" "unknown") r) "idempotent-replayed" "true"))))))
+  (let st (. idempotency_keys response_status k) (let ob (. idempotency_keys response_body k) (let b (option.get<bytes> ob "")
+    (let r (if (not (option.is-some<bytes> ob)) (http.json st "{\"idempotent_replay\":true,\"body_omitted\":true}") (== (len b) 0) (http.respond st "") (http.json st b)) ; NULL: stored before identity payloads
+      (tx d (http.with-header (if (and (== st 409) (bytes.contains b "idempotency_outcome_unknown")) (http.with-header r "idempotent-outcome" "unknown") r) "idempotent-replayed" "true")))))))
 (def outbox ((x cx)) http.tx ; IdempotentRequests#make_idempotent
   (let d (. cx db x) (let q (. cx q x) (let key (http.header q "idempotency-key") (let uid (. cx uid x) (let now (. http.request now q)
     (if (not (key-ok key)) (idem-error d 400 "idempotency_key_invalid" "Invalid Idempotency-Key")
@@ -1185,13 +1188,40 @@
       (climb-extras x)))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
-    (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms/")))))))
+    (abs-url x (if (== (. cx uid x) (guest-id)) "/login" (let gid (page-gym x) (if (> gid 0) (bytes.concat "/app/gyms/" (. gyms url_slug (gyms.get d gid))) "/app/gyms"))))))))
+(def abs-url ((x cx) (path bytes)) bytes ; redirect_to a path: the full URL on the request's host
+  (let q (. cx q x) (let h (http.header q "host") (if (== (len h) 0) path
+    (bytes.concat (if (bytes.eq (http.header q "x-forwarded-proto") "https") "https://" "http://") (bytes.concat h path))))))
+(def accept-lang ((h bytes)) bytes ; AppLanguage.from_accept_language: the offered code of highest quality, first among equals, else "en"
+  (let n (bytes.split-count h 44)
+    (let best (for i 0 n b -1 (let part (bytes.trim (bytes.split-nth h 44 i)) (let tag (bytes.trim (bytes.split-nth part 59 0)) (let code (bytes.to-lower (bytes.split-nth tag 45 0))
+                (let qp (for j 1 (bytes.split-count part 59) v "" (let p (bytes.trim (bytes.split-nth part 59 j)) (if (and (== (len v) 0) (bytes.starts-with p "q=")) (bytes.slice p 2 (len p)) v)))
+                (let qf (if (== (len qp) 0) 1.0 (bytes->f qp 0.0))
+                  (if (or (== (len tag) 0) (not (f< 0.0 qf)) (not (has-lang code))) b
+                    (or (< b 0) (f< (bytes->f (lang-q h b) 0.0) qf)) i b)))))))
+      (if (< best 0) "en" (bytes.to-lower (bytes.split-nth (bytes.trim (bytes.split-nth (bytes.trim (bytes.split-nth h 44 best)) 59 0)) 45 0))))))
+(def lang-q ((h bytes) i) bytes ; the q of the i-th Accept-Language entry as written ("1.0" when none)
+  (let part (bytes.trim (bytes.split-nth h 44 i))
+    (for j 1 (bytes.split-count part 59) v "1.0" (let p (bytes.trim (bytes.split-nth part 59 j)) (if (and (bytes.eq v "1.0") (bytes.starts-with p "q=")) (bytes.slice p 2 (len p)) v)))))
+(def app-lang ((x cx) entry) bytes ; the preferred_app_language cookie after set_language_cookie_from_query_param and (entry: root, login) default_language_from_device!
+  (let q (. cx q x) (let c (if (params.has q "lang") (http.query q "lang") (cookie.get q "preferred_app_language"))
+    (if (and entry (not (has-lang c))) (accept-lang (http.header q "accept-language")) c))))
+(def app-prelude ((x cx) (lc bytes)) db ; AppController's make_mentionable! and remember_user_locale
+  (let d (. cx db x) (let uid (. cx uid x) (let u (user-row d uid)
+    (if (or (== uid (guest-id)) (not (users.has d uid))) d
+      (let d1 (if (. users mentionable u) d (users-ok (users.save d (with users u (mentionable 1) (updated_at (now-of x)))) d))
+        (if (or (not (has-lang lc)) (bytes.eq (. users locale (user-row d1 uid)) lc)) d1
+          (users-ok (users.save d1 (with users (user-row d1 uid) (locale lc))) d1))))))))
+(def app-page ((x cx) entry) http.tx ; an AppController page: its before_actions, then the page (a changed language cookie is set)
+  (let q (. cx q x) (let lc (app-lang x entry) (let x2 (with cx x (db (app-prelude x lc)))
+    (let t (if (route.get q "/app") (app-root x2) (route.get q "/login") (tx (. cx db x2) (login-page x2)) (tx (. cx db x2) (shell x2 "Crux")))
+      (if (bytes.eq lc (cookie.get q "preferred_app_language")) t (new http.tx (. http.tx db t) (cookie.set (. http.tx res t) "preferred_app_language" lc 630720000))))))))
 (def pages ((x cx)) http.tx
   (let q (. cx q x) (let d (. cx db x)
-    (if (route.get q "/app") (app-root x)
-    (route.get q "/login") (tx d (login-page x))
+    (if (route.get q "/app") (app-page x 1)
+    (route.get q "/login") (app-page x 1)
     (or (route.get q "/logout") (route.is q "DELETE" "/logout")) (tx d (cookie.clear (http.with-header (http.respond 302 "") "location" "/login?logged_out=true") (cookie-name)))
-    (route.get q "/app/*") (tx d (shell x "Crux"))
+    (route.get q "/app/*") (app-page x 0)
     (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/sign_in/:id")) (tx d (dev-sign-in x))
     (and (== (. config dev-sign-in (. cx c x)) 1) (route.post q "/dev/uploads/:id")) (dev-upload x) ; development: uploads kept as blobs (setting.pure)
     (and (== (. config dev-sign-in (. cx c x)) 1) (route.get q "/dev/images/*")) (dev-image x)
