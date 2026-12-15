@@ -135,7 +135,7 @@ def rowdiff(cols, want, got, ignore, label):
     return out
 
 
-# --one-process: every trace through one long-lived `pure query` console per worker.  A process start (loading and
+# the default (--per-trace is the old way): every trace through one long-lived `pure query` console per worker.  A process start (loading and
 # compiling the port) is ~90 ms and four of them were nearly all of a trace's cost; a form is ~2 ms.  The rows load into
 # a database value (db-empty, the port's load.T row functions, as `pure load` calls them) instead of a directory.
 def helpers(cols):
@@ -276,11 +276,13 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
-    ap.add_argument("--one-process", action="store_true", help="every trace through one long-lived pure query per job, rows in a database value (much faster; no pure load table validation pass)")
+    ap.add_argument("--per-trace", action="store_true", help="the old way: two pure load and two pure query processes per trace, rows in database directories (about 20x slower; adds pure load's table validation pass)")
+    ap.add_argument("--one-process", action="store_true", help="the default (kept so scripts that pass it still work)")
     ap.add_argument("--all", action="store_true", help="replay every trace, not only those a change can affect")
     ap.add_argument("--by-route", action="store_true", help="a table of routes instead of one line per trace: traces, same, "
                     "and the most common differences with indexes and ids folded")
     a = ap.parse_args()
+    a.one_process = not a.per_trace
     if subprocess.run(["make", "-q", "build/pure"], cwd=ROOT, capture_output=True).returncode == 1:  # a stale compiler (after a pull) replays another program
         print("build/pure is older than its sources: make", file=sys.stderr, flush=True)
         subprocess.run(["make", "all"], cwd=ROOT, stdout=sys.stderr, check=True)
