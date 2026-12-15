@@ -107,7 +107,7 @@ A table generates its record `T` and these functions:
 | `(T.get d id)`, `(T.has d id)` | read a row (the zero row if absent), presence |
 | `(T.save d r)` | insert or replace a row; returns sum `T.saved`: `ok d2`, `taken index`, and `invalid rule` (only if the table has checks). A save must be `case`d |
 | `(T.del d id)` | delete a row and its index entries |
-| `T.count`, `T.nth`, `T.before`/`T.after d id limit` | counts and pages (newest first / oldest first) |
+| `T.count`, `T.nth`, `T.before`/`T.after d id limit` | counts and pages (newest first / oldest first); `nth`, `before`, `after` return rows, not ids |
 | `T.next-id` | 1 + the highest id ever saved |
 | `T.IX.count/.nth/.before/.after` | non-unique index `IX` |
 | `T.IX`, `T.has-IX` | unique index `IX` |
@@ -188,6 +188,9 @@ pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --
 - **Framer errors.** `http.framer` answers a malformed request or an oversized head itself, as text; wrap it as `frame` does to answer in JSON.
 - **Clock.** `(. http.request now r)` is wall-clock ms. There is no `env` per request; a header the spec defines (a test clock) is read with `http.header`.
 - **Files.** The database lives in `--db DIR`; compiled code is cached in `.pure-cache` in the working directory (`PURE_CACHE=DIR` moves it). The server listens on every interface at `--port`.
+- **Query strings.** `(http.query r "limit")` is the decoded value, `""` both when absent and when empty; `(http.query-has r "limit")` tells them apart.
+- **Limits.** A request has no step limit on loops; it is bounded by the arena (memory) only. `--max-steps` applies to effect flows.
+- **Trimming.** `bytes.trim` drops ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`; a spec that names a narrower set needs its own trim.
 - **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
 
 ## 9. Commands (from the repository root; `make` builds `build/pure`)
