@@ -153,7 +153,7 @@ The library functions a text-processing program needs (`build/pure map lib/text.
 | trim, case, find | `bytes.trim`, `text.trim-left`, `text.trim-right`, `bytes.find s p`, `text.find-from`, `bytes.starts-with`, `bytes.ends-with`, `text.replace`, `bytes.to-lower` |
 | numbers | `bytes.is-int`, `bytes.parse-int`, `bytes.format-int`, `text.group-digits n ","` (1,234,567), `text.pad-left s w 32`, `text.pad-right`, `text.repeat` |
 | join | `bytes.join parts`, `text.join parts sep`, `bytes.cat3`/`cat4`, `sys.unlines` (each line + `\n`) |
-| arguments | `sys.option args "--n" "default"`, `sys.option-int`, `sys.flag`, `sys.positional args (arr 1 i "--n")` (options with values named) |
+| arguments | `sys.option args "--n" "default"` (first occurrence; walk `args` yourself when the last must win), `sys.option-int`, `sys.flag`, `sys.positional args (arr 1 i "--n")` (options with values named) |
 | sorting (stable) | `sort.bytes a`, `sort.ints a`, `sort.order-bytes a` / `sort.order-ints a` (the permutation), then `sort.then-bytes`; `sort.unique-bytes`, `sort.group-bytes` |
 | UTF-8 | `utf8.count`, `utf8.slice`, `utf8.truncate` (`lib/utf8.pure`) |
 | maps, sets | sorted arrays + `sort.lower-bytes` (binary search), or `lib/map.pure` |
@@ -170,6 +170,7 @@ The library functions a text-processing program needs (`build/pure map lib/text.
 | sort by several keys | sort by the last key first, then `sort.then-*` reorders stably: `(sort.then-bytes (sort.order-ints-desc vals) names)` is by name, then by value descending; apply with `sort.permute-bytes` |
 | binary search | `(sort.lower-bytes sorted x)`: the first index whose element is `>= x` (`len` if none); `sort.lower-int` |
 | running totals | `(bytes.scan-sum a)`: `s[i] = a[0] + ... + a[i]` |
+| totals over a tree of names (`a:b:c`) | map `:` to `\x00` so a bytewise sort puts each subtree right after its node; sort once, `bytes.scan-sum` the amounts, and a node's total is the sum over `[lower(name), lower(name ++ "\x01"))` by two `sort.lower-bytes` |
 | build a list | compute its length, then `(arr n i ...)`; or make an `(arr n i PIECES)` of arrays and `sys.flatten` it. Appending in a `for` copies the array on each step (O(n²)) |
 
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix (`hint: add 2 ) at the end of the line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
