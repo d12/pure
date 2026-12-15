@@ -92,7 +92,10 @@ consecutive code lines, a deeper start further right, an equal depth at the same
 mean. Measured with the same kind of slips (one `)` dropped or added at a random line end of Pure Draw, `framework/http.pure`,
 the feed app, `lib/json.pure` and the Crux port, 250 per seed, `--fix-parens` output compared with the original):
 exact repairs 211-212 -> 222-233 of 250 over four seeds (85% -> 91%). The rest are ties the column-0 repair settles,
-right about half the time. Using indentation before arity was worse (193-212).
+right about half the time. Using indentation before arity was worse (193-212). When the tie is between 2-3 lines and
+none is the form's last line, the column-0 repair would certainly be at a line the slip is not, so that form is left
+unrepaired and the lines are listed (`not repaired: pick the line its indentation means`): code that reads but is wrong
+costs more than one edit. Wrong repairs 28/21/19 -> 22/13/11 of 250 on three seeds, exact repairs unchanged.
 
 ## `pure lsp`: the language server
 
