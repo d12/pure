@@ -68,3 +68,10 @@
 - **Reading the result.** `(st r)` is the status, `(bd r)` the body, `(has r "text")` a substring check, and `(after r)` the database after the call.
 - **Live.** `(main d (live.input BYTES "" now))` runs raw HTTP. `(pushed d st topics now)` runs a push, and `tok` gives a session's bearer token.
 - **Reach.** Almost every test goes through `world` and therefore `handle`, so `pure map` reports ~85 of 90 tests reaching any handler. Use names (`PURE_TEST_ONLY=app-live,app-delete`) to narrow a run, and `make app-feed` for the final check.
+
+## The home page island (`examples/app/client.pure`, `docs/one-codebase.md`)
+- **What it is.** The post form and timeline of `GET /` are a Wasm module (`fc.main`). It holds the viewer's slice of the database (`home-slice`) and renders it with the server's own `timeline`. The server renders its first view in `signed-in` (`fc.island`).
+- **Build and serve.** `build/pure wasm examples/app/client.pure -o DIR/feed.wasm --step fc.main --gzip`. Copy `framework/{ui,ui-x,ui-y,ui-net,ui-dev,wasm-host}.min.js` to `DIR/NAME.js`, then add `--files ui=DIR` to `pure serve`. `main` serves those files before routing. `node tests/feed-browser.cjs` does all of this.
+- **Adding a write the island can make.** Add a variant to `act` and arms to `act-bytes`, `act-of` and `run-act`, all calling the same write function the JSON API uses (like `add-post`). The island sends it with `(sync.send box (act-bytes (make act ...)))`. `POST /sync` runs it, so it needs no route. If the island must show the write's effects, `home-slice` must include the rows the view then reads. Extend it, and extend `fc-slice-renders-like-the-server`.
+- **Bundle.** `python3 tools/bundle.py` (bundle `feed`, from the `; bundle:` line) must not grow without a reason in the PR. A function the island reaches must not reach server-only code (password, session, mail, storage, `mac`/`blake3`). `pure wasm` prints any such reach as "has no WebAssembly version".
+- **Time zones.** `view.zone` is one zone's record (`zone.of NAME`, lib/zone.pure), not a tz index, so the module carries no tz database.
