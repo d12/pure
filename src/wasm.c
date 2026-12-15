@@ -233,21 +233,24 @@ static const char *w_fm_name(int p) {
     case DB_FEXP: return "fm.exp"; case DB_FLOG: return "fm.log"; case DB_FATAN2: return "fm.atan2"; case DB_FPOW: return "fm.pow";
     case DB_FTOS: return "fm.fmt"; case DB_STOF: return "fm.parse";
     case DB_INFL: return "zl.inflate"; case DB_DEFL: return "zl.deflate"; case DB_CRC32: return "zl.crc32";
-    case DB_GRPI: return "grp.ints"; case DB_GRPB: return "grp.bytes"; }
+    case DB_GRPI: return "grp.ints"; case DB_GRPB: return "grp.bytes";
+    case DB_EMPTY: return "wdb.empty"; case DB_PUT: case DB_PUTI: return "wdb.put"; case DB_DEL: case DB_DELI: return "wdb.del";
+    case DB_GET: return "wdb.get"; case DB_HAS: return "wdb.has"; case DB_SEEK: return "wdb.seek"; case DB_COUNT: return "wdb.count";
+    case DB_NEXT: return "wdb.next"; case DB_PREV: return "wdb.prev"; case DB_RANK: return "wdb.rank"; case DB_NTH: return "wdb.nth"; case DB_DCOPY: return "wdb.copy"; }
     return NULL;
 }
-static int w_fm_file(int p) { return p == DB_INFL || p == DB_DEFL || p == DB_CRC32 ? 1 : p == DB_GRPI || p == DB_GRPB ? 2 : 0; } /* fm.pure, zl.pure, grp.pure */
+static int w_fm_file(int p) { return p == DB_INFL || p == DB_DEFL || p == DB_CRC32 ? 1 : p == DB_GRPI || p == DB_GRPB ? 2 : p >= DB_EMPTY && p <= DB_NTH || p == DB_PUTI || p == DB_DELI || p == DB_DCOPY ? 3 : 0; } /* fm.pure, zl.pure, grp.pure, wdb.pure */
 static int w_fm_sym(int p) { const char *n = w_fm_name(p); return n ? intern(n, strlen(n)) : -1; }
-static int w_need_fm; static char *w_fm_paths[3]; static int w_nfm, w_trace; /* loaded here, for trace_note */
+static int w_need_fm; static char *w_fm_paths[4]; static int w_nfm, w_trace; /* loaded here, for trace_note */
 static void trace_note(int *syms, int n, char **extra, int nextra); /* src/drivers.c */
 static void w_load_fm(int f) { /* lib/fm.pure, lib/zl.pure or lib/grp.pure beside the binary's build/ directory, or under $PURE_LIB */
-    const char *nm = f == 2 ? "grp.pure" : f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
-    const char *mk = f == 2 ? "grp.ids" : f ? "zl.crc32" : "fm.fmt"; if (defs[intern(mk, strlen(mk))]) return; /* the program loaded it itself (lib/float.pure needs lib/fm.pure) */
+    const char *nm = f == 3 ? "wdb.pure" : f == 2 ? "grp.pure" : f ? "zl.pure" : "fm.pure"; char path[4200], exe[4096]; const char *lib = getenv("PURE_LIB");
+    const char *mk = f == 3 ? "wdb.lt" : f == 2 ? "grp.ids" : f ? "zl.crc32" : "fm.fmt"; if (defs[intern(mk, strlen(mk))]) return; /* the program loaded it itself (lib/float.pure needs lib/fm.pure) */
     if (lib) snprintf(path, sizeof path, "%s/%s", lib, nm);
     else { if (os_self_exe(exe, sizeof exe)) die("wasm: cannot find lib/%s (set PURE_LIB)", nm); char *sl = strrchr(exe, '/'); if (sl) *sl = 0;
         snprintf(path, sizeof path, "%s/../lib/%s", exe, nm); }
     if (access(path, R_OK)) die("wasm: these primitives need %s (set PURE_LIB to the directory holding %s)", path, nm);
-    size_t n; char *src = read_file(path, &n); load_text(src, n); if (w_nfm < 3) w_fm_paths[w_nfm++] = strdup(path);
+    size_t n; char *src = read_file(path, &n); load_text(src, n); if (w_nfm < 4) w_fm_paths[w_nfm++] = strdup(path);
 }
 
 /* ---- definitions */
@@ -418,9 +421,10 @@ static void w_expr(Node *e) {
  * allocated, with its pointers already relocated to the arena's base, then moved down there in one
  * memory.copy (which allows the overlap), and the next step's allocations start after it. */
 static int w_ntypes, w_types[256], w_copy0, w_step_ty; /* block types the state reaches, each with a copy function */
-static int w_type_ix(int t) { for (int i = 0; i < w_ntypes; i++) if (w_types[i] == t) return i; return -1; }
+static int w_tdb(int t) { return tkind[t] == 4 ? arr_of(T_BYTES) : t; } /* in Wasm a db is lib/wdb.pure's array */
+static int w_type_ix(int t) { t = w_tdb(t); for (int i = 0; i < w_ntypes; i++) if (w_types[i] == t) return i; return -1; }
 static void w_collect(int t) {
-    if (tkind[t] == 0 || w_type_ix(t) >= 0) return; if (tkind[t] == 4) die("wasm --step: a db cannot be part of the state");
+    t = w_tdb(t); if (tkind[t] == 0 || w_type_ix(t) >= 0) return;
     if (w_ntypes == 256) die("wasm --step: the state's type is too large"); w_types[w_ntypes++] = t;
     if (tkind[t] == 2) w_collect(telem[t]);
     if (tkind[t] == 3) { Def *r = defs[telem[t]]; if (r->nv) { for (int v = 0; v < r->nv; v++) for (int i = 0; i < r->vnf[v]; i++) w_collect(r->vfty[v][i]); } else for (int i = 0; i < r->nf; i++) w_collect(r->fty[i]); }
@@ -449,7 +453,7 @@ static void w_copy_body(int t) { /* param 0: the block; returns the copy's addre
     wget(d); wo(W_GGET); wuleb(&wb, 4); wo(W_SUB);
 }
 static void w_zero(int t, int depth) { /* the zero value of t on the stack, as (zero T) builds it */
-    if (depth > 32) die("wasm --step: the state's type nests too deeply");
+    if (depth > 32) die("wasm --step: the state's type nests too deeply"); t = w_tdb(t);
     if (tkind[t] == 0) { wc(0); return; }
     if (tkind[t] == 1) { Node e = { .k = K_STR, .v = 0, .str = (u8 *)"" }; wc(w_str(&e)); return; }
     int nf, d = wtmp(); Def *r = tkind[t] == 3 ? defs[telem[t]] : NULL; int vals[256];
@@ -535,7 +539,7 @@ static Buf w_module(int *roots, int nroots, const char **names, WStat *st, int q
         n = 0; memset(seen, 0, MAXSYM); w_need_fm = 0; w_reach(roots, nroots, step);
         for (int i = 0; i < nroots; i++) n = w_closure(roots[i], order, n, seen);
         if (step) { w_step_check(step); n = w_closure(step->sym, order, n, seen); }
-        if (!w_need_fm) break; for (int f = 0; f < 3; f++) if (w_need_fm >> f & 1) w_load_fm(f);
+        if (!w_need_fm) break; for (int f = 0; f < 4; f++) if (w_need_fm >> f & 1) w_load_fm(f);
     }
     w_ntypes = 0; if (step) { w_collect(T_BYTES); w_collect(w_step_ty); }
     int nx = step ? w_ntypes + 2 : 0; w_copy0 = WH_N + n; /* copies, then pure_step and pure_in */
