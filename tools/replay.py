@@ -248,6 +248,10 @@ def run(trace, a, cols, files, keys, worker=None):
     hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie") + (f"cookie: {cookies}\r\n" if cookies else "")
     # --spec-header: a header naming a stub the recording's example had (the adapter reads it), for traces whose spec matches
     hdr += "".join(f"{x.partition('=')[2]}\r\n" for x in a.spec_header if re.search(x.partition("=")[0], tr.get("spec") or ""))
+    # the outside calls the recording's spec stubbed (tools/railsrecord.rb "calls"), as JSON in base64 for the adapter to
+    # answer the port's own contract calls from
+    if tr.get("calls"):
+        hdr += "x-replay-calls: " + base64.b64encode(json.dumps(tr["calls"], separators=(",", ":")).encode()).decode() + "\r\n"
     body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
     form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
             f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
