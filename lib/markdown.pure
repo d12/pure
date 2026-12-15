@@ -1,0 +1,688 @@
+; load: lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure lib/ucatdata.pure lib/entdata.pure
+; Pure standard library: Markdown to HTML, CommonMark 0.31.2 (all 652 spec examples), the HTML commonmark.js renders.
+;   (md.html src)  the HTML of a document;  (md.safe src) the same with raw HTML replaced by "<!-- raw HTML omitted -->"
+;   and javascript:, vbscript:, file: and data: links (other than data:image/png|gif|jpeg|webp) left without a target.
+; Input is read as UTF-8 (invalid sequences become U+FFFD, as does NUL).  Every phase is linear in the input apart from
+; container nesting: lines are matched against the open containers (as in every CommonMark parser).
+;
+; Phases (each a loop, no recursion):
+;   md.blocks  the block structure: a step machine over one int array (registers, then records in creation order, which
+;              is document order: node records of 12 slots, and after each leaf the 4-slot records of its lines);
+;   md.refs    the link reference definitions at the starts of paragraphs, into a db (first definition wins);
+;   md.inl     per paragraph or heading, the inlines: a step machine over one int array (registers, the code-span
+;              failure flags, then 14-slot nodes in a linked list; emphasis and link tags are nodes of their own,
+;              inserted as commonmark.js wraps them, so the list renders in order with no tree);
+;   rendering  walks the records and the lists into pieces, joined once.
+; The step machines keep all their state in the array they own, so every step's writes happen in place; their helpers
+; get scalars and the source, never the array (a call would copy it each step).
+
+; ---------------------------------------------------------------- characters
+(def md.sp (c) (or (== c 32) (== c 9)))
+(def md.ws (c) (or (== c 32) (and (>= c 9) (<= c 13))))
+(def md.digit (c) (and (>= c 48) (<= c 57)))
+(def md.alpha (c) (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))
+(def md.alnum (c) (or (md.digit c) (md.alpha c)))
+(def md.hexd (c) (>= (bytes.hex-val c) 0))
+(def md.lower (c) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+(def md.apunct (c) (or (or (and (>= c 33) (<= c 47)) (and (>= c 58) (<= c 64))) (or (and (>= c 91) (<= c 96)) (and (>= c 123) (<= c 126)))))
+(def md.idx ((w bytes) c) (bytes.index-of-byte w c))
+(def md.u24 ((t bytes) o) (bor (shl (bget t o 0) 16) (bor (shl (bget t (+ o 1) 0) 8) (bget t (+ o 2) 0))))
+(def md.u32 ((t bytes) o) (bor (shl (bget t o 0) 24) (md.u24 t (+ o 1))))
+(def md.ucat (cp) ; general category (tools/ucatgen.py numbering: 12-18 P*, 19-22 S*, 23 Zs)
+  (if (< cp 256) (bget (ucatdata.low) (* 2 cp) 0)
+    (let t (ucatdata.props) (let n (bor (shl (md.u24 t 0) 8) (bget t 3 0))
+      (let k (for q 0 13 k 0 (let w (shl 1 (- 12 q)) (if (and (< (+ k w) n) (<= (md.u24 t (+ 4 (* 5 (+ k w)))) cp)) (+ k w) k)))
+        (bget t (+ (+ 4 (* 5 k)) 3) 0))))))
+(def md.uspace (cp) (or (or (== cp 9) (== cp 10)) (or (or (== cp 12) (== cp 13)) (== (md.ucat cp) 23))))
+(def md.upunct (cp) (if (< cp 128) (md.apunct cp) (let c (md.ucat cp) (and (>= c 12) (<= c 22)))))
+(def md.cp-at ((s bytes) i) (let w (utf8.width-at s i) (if (== w 0) 65533 (utf8.cp-at s i w))))
+(def md.cp-before ((s bytes) i) (md.cp-at s (while k 0 4 j (- i 1) (and (> j 0) (== (band (bget s j 0) 192) 128)) (- j 1))))
+(def md.spaces (k) bytes (bytes k i 32))
+
+; ---------------------------------------------------------------- output text
+(def md.ew (c) (if (== c 38) 5 (if (or (== c 60) (== c 62)) 4 (if (== c 34) 6 1))))
+(def md.eb (c k) (if (== c 38) (bget "&amp;" k 0) (if (== c 60) (bget "&lt;" k 0) (if (== c 62) (bget "&gt;" k 0) (if (== c 34) (bget "&quot;" k 0) c)))))
+(def md.esc ((s bytes)) bytes ; & < > " as references
+  (let m (for i 0 (len s) m 0 (+ m (md.ew (bget s i 0))))
+    (if (== m (len s)) s
+      (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes m k 0) 0)
+        (let c (bget s i 0) (let w (md.ew c) (let o (. bytes.out o st)
+          (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (md.eb c k))) (+ o w))))))))))
+(def md.nl2sp ((s bytes)) bytes (if (< (md.idx s 10) 0) s (bytes (len s) i (let c (bget s i 0) (if (== c 10) 32 c)))))
+(def md.prep ((src bytes)) bytes ; valid UTF-8, NUL as U+FFFD
+  (let s (utf8.sanitize src) (let z (bytes.count-byte s 0)
+    (if (== z 0) s
+      (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes (+ (len s) (* 2 z)) k 0) 0)
+        (let c (bget s i 0) (let o (. bytes.out o st)
+          (if (== c 0) (new bytes.out (for k 0 3 b (. bytes.out b st) (bset b (+ o k) (bget "\xef\xbf\xbd" k 0))) (+ o 3))
+            (new bytes.out (bset (. bytes.out b st) o c) (+ o 1)))))))))))
+(def md.ukeep (c) (or (md.alnum c) (>= (md.idx ";/?:@&=+$,-_.!~*'()#" c) 0)))
+(def md.uw ((s bytes) i) (let c (bget s i 0) (if (or (md.ukeep c) (and (== c 37) (and (md.hexd (bget s (+ i 1) -1)) (md.hexd (bget s (+ i 2) -1))))) 1 3)))
+(def md.normurl ((s bytes)) bytes ; percent-encode what a URL may not hold (mdurl's encode: existing %XX kept)
+  (let m (for i 0 (len s) m 0 (+ m (md.uw s i)))
+    (if (== m (len s)) s
+      (. bytes.out b (for i 0 (len s) st (new bytes.out (bytes m k 0) 0)
+        (let c (bget s i 0) (let w (md.uw s i) (let o (. bytes.out o st)
+          (new bytes.out (for k 0 w b (. bytes.out b st) (bset b (+ o k) (if (== w 1) c (if (== k 0) 37 (bget "0123456789ABCDEF" (if (== k 1) (shr c 4) (band c 15)) 0))))) (+ o w))))))))))
+(def md.unsafe ((u bytes)) ; a link target the safe renderer drops
+  (let l (bytes.to-lower (bytes.slice u 0 16))
+    (if (or (bytes.starts-with l "javascript:") (or (bytes.starts-with l "vbscript:") (bytes.starts-with l "file:"))) 1
+      (and (bytes.starts-with l "data:") (not (or (or (bytes.starts-with l "data:image/png") (bytes.starts-with l "data:image/gif"))
+        (or (bytes.starts-with l "data:image/jpeg") (bytes.starts-with l "data:image/webp"))))))))
+
+; ---------------------------------------------------------------- entities
+(def md.ent-cmp ((s bytes) a b (pool bytes) o) ; s[a:b] against the name at pool offset o: <0, 0, >0
+  (let nl (bget pool o 0) (let m (- b a)
+    (let d (while i 0 (min nl m) d 0 (== d 0) (- (bget s (+ a i) 0) (bget pool (+ (+ o 2) i) 0))) (if (!= d 0) d (- m nl))))))
+(def md.ent-find ((s bytes) a b) ; pool offset of the entity named s[a:b], or -1
+  (let ix (entdata.index) (let pool (entdata.pool) (let n (entdata.count)
+    (let k (for t 0 12 k 0 (let w (shl 1 (- 11 t)) (if (and (<= (+ k w) n) (> (md.ent-cmp s a b pool (md.u32 ix (* 4 (- (+ k w) 1)))) 0)) (+ k w) k)))
+      (let o (md.u32 ix (* 4 k)) (if (and (< k n) (== (md.ent-cmp s a b pool o) 0)) o -1)))))))
+(def md.ent-end ((s bytes) i n) ; end of a valid reference at s[i] = '&' (inside n), or -1
+  (if (== (bget s (+ i 1) -1) 35)
+    (let x (or (== (bget s (+ i 2) 0) 120) (== (bget s (+ i 2) 0) 88)) (let j (+ (+ i 2) x)
+      (let k (while t 0 8 k j (and (and (< k n) (< (- k j) (if x 6 7))) (if x (md.hexd (bget s k 0)) (md.digit (bget s k 0)))) (+ k 1))
+        (if (and (> k j) (and (< k n) (== (bget s k 0) 59))) (+ k 1) -1))))
+    (if (not (and (< (+ i 1) n) (md.alpha (bget s (+ i 1) 0)))) -1
+      (let j (+ i 1) (let k (while t 0 33 k (+ j 1) (and (and (< k n) (< (- k j) 32)) (md.alnum (bget s k 0))) (+ k 1))
+        (if (and (and (< k n) (== (bget s k 0) 59)) (>= (md.ent-find s j k) 0)) (+ k 1) -1))))))
+(def md.ent-bytes ((s bytes) i e) bytes ; what the reference s[i:e] stands for
+  (if (== (bget s (+ i 1) 0) 35)
+    (let x (or (== (bget s (+ i 2) 0) 120) (== (bget s (+ i 2) 0) 88)) (let j (+ (+ i 2) x)
+      (let v (for k j (- e 1) v 0 (if (> v 1114111) v (+ (* v (if x 16 10)) (bytes.hex-val (bget s k 0)))))
+        (utf8.char (if (or (or (== v 0) (> v 1114111)) (and (>= v 55296) (<= v 57343))) 65533 v)))))
+    (let o (md.ent-find s (+ i 1) (- e 1)) (let p (entdata.pool) (let at (+ (+ o 2) (bget p o 0)) (bytes.slice p at (+ at (bget p (+ o 1) 0))))))))
+(rec md.uo (b bytes) (o int) (i int))
+(def md.unesc ((s bytes) a b back) bytes ; s[a:b] with backslash escapes (if back) and references replaced
+  (if (== 0 (for i a b h 0 (bor h (or (and back (== (bget s i 0) 92)) (== (bget s i 0) 38))))) (bytes.slice s a b)
+    (let r (while t 0 (+ (- b a) 1) st (new md.uo (bytes (* 2 (- b a)) k 0) 0 a) (< (. md.uo i st) b)
+      (let i (. md.uo i st) (let o (. md.uo o st) (let c (bget s i 0)
+        (if (and (and back (== c 92)) (and (< (+ i 1) b) (md.apunct (bget s (+ i 1) 0))))
+          (new md.uo (bset (. md.uo b st) o (bget s (+ i 1) 0)) (+ o 1) (+ i 2))
+          (let e (if (== c 38) (md.ent-end s i b) -1)
+            (if (< e 0) (new md.uo (bset (. md.uo b st) o c) (+ o 1) (+ i 1))
+              (let v (md.ent-bytes s i e)
+                (new md.uo (for k 0 (len v) bb (. md.uo b st) (bset bb (+ o k) (bget v k 0))) (+ o (len v)) e)))))))))
+      (bytes.slice (. md.uo b r) 0 (. md.uo o r)))))
+
+; ---------------------------------------------------------------- scanners on lines
+(def md.pk (off col pct x) (bor (bor off (shl col 32)) (bor (shl x 57) (shl pct 62)))) ; a position: offset, column, partly used tab, extra
+(def md.po (p) (band p 4294967295))
+(def md.pc (p) (band (shr p 32) 33554431))
+(def md.pp (p) (band (shr p 62) 1))
+(def md.px (p) (band (shr p 57) 31))
+(rec md.av (off int) (col int) (pct int) (n int))
+(def md.adv ((s bytes) le off col pct count cols) ; advance count characters (cols: count columns, splitting tabs)
+  (let r (while t 0 (+ count 1) st (new md.av off col pct count) (and (> (. md.av n st) 0) (< (. md.av off st) le))
+    (let o (. md.av off st) (let c (. md.av col st) (let n (. md.av n st)
+      (if (== (bget s o 0) 9)
+        (let ct (- 4 (% c 4))
+          (if cols (let part (> ct n) (let ad (if part n ct) (new md.av (if part o (+ o 1)) (+ c ad) part (- n ad))))
+            (new md.av (+ o 1) (+ c ct) 0 (- n 1))))
+        (new md.av (+ o 1) (+ c 1) 0 (- n 1)))))))
+    (md.pk (. md.av off r) (. md.av col r) (. md.av pct r) 0)))
+(rec md.nv (i int) (c int))
+(def md.nn ((s bytes) le off col) ; the next non-space: offset and column
+  (let r (while t 0 (+ (- le off) 1) st (new md.nv off col) (and (< (. md.nv i st) le) (md.sp (bget s (. md.nv i st) 0)))
+    (let i (. md.nv i st) (let c (. md.nv c st) (if (== (bget s i 0) 32) (new md.nv (+ i 1) (+ c 1)) (new md.nv (+ i 1) (+ c (- 4 (% c 4))))))))
+    (md.pk (. md.nv i r) (. md.nv c r) 0 0)))
+(def md.bq-adv ((s bytes) le nns nnc) (md.adv s le (+ nns 1) (+ nnc 1) 0 (md.sp (bget s (+ nns 1) 0)) 1)) ; past '>' and one space
+(rec md.fs (off int) (col int) (pct int) (i int))
+(def md.fskip ((s bytes) le off col pct k) ; up to k columns of a fenced block's indent
+  (let r (while t 0 (+ k 1) st (new md.fs off col pct k) (and (> (. md.fs i st) 0) (and (< (. md.fs off st) le) (md.sp (bget s (. md.fs off st) 0))))
+    (let p (md.adv s le (. md.fs off st) (. md.fs col st) (. md.fs pct st) 1 1) (new md.fs (md.po p) (md.pc p) (md.pp p) (- (. md.fs i st) 1))))
+    (md.pk (. md.fs off r) (. md.fs col r) (. md.fs pct r) 0)))
+(def md.run ((s bytes) i n c) (while t 0 (+ (- n i) 1) k i (and (< k n) (== (bget s k 0) c)) (+ k 1))) ; end of the run of c from i
+(def md.spt ((s bytes) i n) (while t 0 (+ (- n i) 1) k i (and (< k n) (md.sp (bget s k 0))) (+ k 1)))
+(def md.wsend ((s bytes) i n) (while t 0 (+ (- n i) 1) k i (and (< k n) (md.ws (bget s k 0))) (+ k 1)))
+(def md.blank-range ((s bytes) a b) (== (md.spt s a b) b))
+(def md.eol ((s bytes) i n) (while t 0 (+ (- n i) 1) k i (and (< k n) (let c (bget s k 0) (and (!= c 10) (!= c 13)))) (+ k 1)))
+(def md.nextl ((s bytes) le n) (if (>= le n) n (if (and (== (bget s le 0) 13) (== (bget s (+ le 1) 0) 10)) (+ le 2) (+ le 1))))
+(def md.special (c) (or (md.digit c) (>= (md.idx "#`~*+_=<>-" c) 0)))
+(def md.atx-level ((s bytes) i le) (let j (md.run s i le 35) (let h (- j i) (if (and (<= h 6) (or (== j le) (md.sp (bget s j 0)))) h 0))))
+(def md.atx-start ((s bytes) i le) (md.spt s (md.run s i le 35) le))
+(def md.atx-end ((s bytes) a le) ; end of an ATX heading's text: trailing #s (after a space, or all of it) and spaces cut
+  (let b (while t 0 (+ (- le a) 1) b le (and (> b a) (md.sp (bget s (- b 1) 0))) (- b 1))
+    (let e (while t 0 (+ (- b a) 1) e b (and (> e a) (== (bget s (- e 1) 0) 35)) (- e 1))
+      (if (== e b) b (if (== e a) a (if (md.sp (bget s (- e 1) 0)) (while t 0 (+ (- e a) 1) x e (and (> x a) (md.sp (bget s (- x 1) 0))) (- x 1)) b))))))
+(def md.fence ((s bytes) i le) ; length of an opening code fence at i, or 0
+  (let c (bget s i 0) (let j (md.run s i le c) (let fl (- j i)
+    (if (and (>= fl 3) (or (== c 126) (< (md.find-byte s 96 j le) 0))) fl 0)))))
+(def md.cfence ((s bytes) i le c) (let j (md.run s i le c) (if (== (md.spt s j le) le) (- j i) 0))) ; a closing fence's length, or 0
+(def md.setext ((s bytes) i le) (let c (bget s i 0) (and (or (== c 61) (== c 45)) (== (md.spt s (md.run s i le c) le) le))))
+(def md.hr ((s bytes) i le)
+  (let c (bget s i 0) (and (or (or (== c 42) (== c 95)) (== c 45))
+    (let r (for k i le r 0 (if (< r 0) r (let x (bget s k 0) (if (== x c) (+ r 1) (if (md.sp x) r -1))))) (>= r 3)))))
+(def md.find-byte ((s bytes) c a b) (let r (while t 0 (+ (- b a) 1) r a (and (< r b) (!= (bget s r 0) c)) (+ r 1)) (if (< r b) r -1))) ; first c in [a, b), or -1
+(def md.lm-end ((s bytes) i le) ; end of a list marker's bullet or number and delimiter at i, or i
+  (let c (bget s i 0) (if (or (or (== c 42) (== c 43)) (== c 45)) (+ i 1)
+    (let j (while t 0 10 j i (and (and (< j le) (< (- j i) 9)) (md.digit (bget s j 0))) (+ j 1))
+      (if (and (and (> j i) (< j le)) (let d (bget s j 0) (or (== d 46) (== d 41)))) (+ j 1) i)))))
+(def md.lm-typ ((s bytes) le i para ind) ; a list marker at i: 42/43/45 bullets, 256 + 46/41 ordered, 0 none
+  (let j (md.lm-end s i le) (let c (bget s i 0)
+    (if (or (>= ind 4) (== j i)) 0
+      (if (not (or (== j le) (md.sp (bget s j 0)))) 0
+        (if (and para (== (md.spt s j le) le)) 0
+          (if (md.digit c) (if (and para (not (and (== (- j i) 2) (== c 49)))) 0 (+ 256 (bget s (- j 1) 0))) c)))))))
+(def md.lm-num ((s bytes) i j) (for k i (- j 1) v 0 (+ (* v 10) (- (bget s k 0) 48))))
+(def md.lm-pad ((s bytes) le nns nnc j) ; past a list marker ending at j: position after the spaces it owns, padding in x
+  (let p0 (md.adv s le nns nnc 0 (- j nns) 1) (let sso (md.po p0) (let ssc (md.pc p0)
+    (let p (while t 0 8 p (md.adv s le sso ssc (md.pp p0) 1 1) (and (< (- (md.pc p) ssc) 5) (and (< (md.po p) le) (md.sp (bget s (md.po p) 0))))
+             (md.adv s le (md.po p) (md.pc p) (md.pp p) 1 1))
+      (let spa (- (md.pc p) ssc)
+        (if (or (or (>= spa 5) (< spa 1)) (>= (md.po p) le))
+          (let q (if (and (< sso le) (md.sp (bget s sso 0))) (md.adv s le sso ssc (md.pp p) 1 1) (md.pk sso ssc (md.pp p) 0))
+            (md.pk (md.po q) (md.pc q) (md.pp q) (+ (- j nns) 1)))
+          (md.pk (md.po p) (md.pc p) (md.pp p) (+ (- j nns) spa)))))))))
+
+; ---------------------------------------------------------------- HTML
+(def md.word-ci ((s bytes) i (w bytes)) (for k 0 (len w) ok 1 (and ok (== (md.lower (bget s (+ i k) 0)) (bget w k 0)))))
+(def md.t1 ((s bytes) i le (w bytes)) (and (md.word-ci s (+ i 1) w) (let e (+ (+ i 1) (len w)) (or (>= e le) (let c (bget s e 0) (or (md.sp c) (== c 62)))))))
+(def md.b6 () bytes " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param section search summary table tbody td tfoot th thead title tr track ul ")
+(def md.t6 ((s bytes) i le)
+  (let j (if (== (bget s (+ i 1) 0) 47) (+ i 2) (+ i 1))
+    (let k (while t 0 (+ (- le j) 1) k j (and (< k le) (md.alnum (bget s k 0))) (+ k 1))
+      (and (and (> k j) (<= (- k j) 10))
+        (and (>= (bytes.find (md.b6) (bytes.cat3 " " (bytes (- k j) q (md.lower (bget s (+ j q) 0))) " ")) 0)
+          (or (>= k le) (let c (bget s k 0) (or (or (md.sp c) (== c 62)) (and (== c 47) (and (< (+ k 1) le) (== (bget s (+ k 1) 0) 62)))))))))))
+(def md.tname-end ((s bytes) j n) (while t 0 (+ (- n j) 1) k j (and (< k n) (or (md.alnum (bget s k 0)) (== (bget s k 0) 45))) (+ k 1)))
+(def md.unq (c) (and (> c 32) (< (md.idx "\"'=<>`" c) 0)))
+(def md.attr-step ((s bytes) j n lq) ; one attribute after j: its end, -1 if none starts there, -2 if it is malformed
+  (let k (md.wsend s j n)
+    (if (not (and (and (> k j) (< k n)) (let c (bget s k 0) (or (md.alpha c) (or (== c 95) (== c 58)))))) -1
+      (let m (while t 0 (+ (- n k) 1) m (+ k 1) (and (< m n) (let c (bget s m 0) (or (md.alnum c) (>= (md.idx "_:.-" c) 0)))) (+ m 1))
+        (let m2 (md.wsend s m n)
+          (if (not (and (< m2 n) (== (bget s m2 0) 61))) m
+            (let m3 (md.wsend s (+ m2 1) n) (let q (bget s m3 0)
+              (if (>= m3 n) -2
+                (if (or (== q 34) (== q 39))
+                  (if (and (>= lq 0) (< (- (if (== q 34) (band lq 4294967295) (shr lq 32)) 1) (+ m3 1))) -2 ; no closing quote anywhere after
+                    (let e (md.find-byte s q (+ m3 1) n) (if (< e 0) -2 (+ e 1))))
+                  (let e (while t 0 (+ (- n m3) 1) e m3 (and (< e n) (md.unq (bget s e 0))) (+ e 1)) (if (== e m3) -2 e))))))))))))
+(def md.tag-end ((s bytes) i n lq) ; end of an open or closing tag at s[i] = '<' (inside n), or -1; lq: last quotes + 1
+  (if (== (bget s (+ i 1) -1) 47)
+    (if (not (and (< (+ i 2) n) (md.alpha (bget s (+ i 2) 0)))) -1
+      (let k (md.wsend s (md.tname-end s (+ i 3) n) n) (if (and (< k n) (== (bget s k 0) 62)) (+ k 1) -1)))
+    (if (not (and (< (+ i 1) n) (md.alpha (bget s (+ i 1) 0)))) -1
+      (let j (while t 0 (+ (- n i) 2) j (md.tname-end s (+ i 2) n) (>= j 0) (let r (md.attr-step s j n lq) (if (== r -1) (- -10 j) (if (== r -2) -1 r))))
+        (if (> j -10) -1
+          (let p (md.wsend s (- -10 j) n) (let p2 (if (and (< p n) (== (bget s p 0) 47)) (+ p 1) p)
+            (if (and (< p2 n) (== (bget s p2 0) 62)) (+ p2 1) -1))))))))
+(def md.at-str ((s bytes) i n (w bytes)) (and (<= (+ i (len w)) n) (bytes.match-at s w i)))
+(def md.find ((s bytes) (w bytes) a n) ; first i >= a with w at i, inside n, or -1
+  (let c (bget w 0 0) (let e (- n (len w))
+    (let r (while t 0 (+ (- e a) 2) r a (and (<= r e) (not (and (== (bget s r 0) c) (bytes.match-at s w r)))) (+ r 1)) (if (<= r e) r -1)))))
+(def md.html-type ((s bytes) i le) ; the kind (1-7) of HTML block a line starting with '<' at i opens, or 0
+  (if (or (or (md.t1 s i le "script") (md.t1 s i le "pre")) (or (md.t1 s i le "textarea") (md.t1 s i le "style"))) 1
+  (if (md.at-str s (+ i 1) le "!--") 2
+  (if (== (bget s (+ i 1) -1) 63) 3
+  (if (and (== (bget s (+ i 1) -1) 33) (and (< (+ i 2) le) (md.alpha (bget s (+ i 2) 0)))) 4
+  (if (md.at-str s (+ i 1) le "![CDATA[") 5
+  (if (md.t6 s i le) 6
+  (let e (md.tag-end s i le -1) (if (and (> e 0) (== (md.spt s e le) le)) 7 0)))))))))
+(def md.html-close ((s bytes) a le t) ; does the line s[a:le] end an HTML block of kind t (1-5)?
+  (if (== t 1) (let l (bytes.to-lower (bytes.slice s a le))
+                 (or (or (>= (bytes.find l "</script>") 0) (>= (bytes.find l "</pre>") 0)) (or (>= (bytes.find l "</textarea>") 0) (>= (bytes.find l "</style>") 0))))
+  (if (== t 2) (>= (md.find s "-->" a le) 0) (if (== t 3) (>= (md.find s "?>" a le) 0) (if (== t 4) (>= (md.find-byte s 62 a le) 0) (>= (md.find s "]]>" a le) 0))))))
+(def md.last ((s bytes) (w bytes)) ; 1 + the last index holding w, or 0
+  (let e (- (len s) (len w)) (+ 1 (while t 0 (+ e 2) r e (and (>= r 0) (not (bytes.match-at s w r))) (- r 1)))))
+(def md.html-end ((s bytes) i n l1 l2 lq) ; end of inline raw HTML at s[i] = '<', or -1; l1, l2, lq: where closers last occur
+  (let r (md.tag-end s i n lq) (if (> r 0) r
+    (if (md.at-str s (+ i 1) n "!-->") (+ i 5) (if (md.at-str s (+ i 1) n "!--->") (+ i 6)
+    (if (md.at-str s (+ i 1) n "!--") (if (< (- (band l1 4294967295) 1) (+ i 4)) -1 (+ (md.find s "-->" (+ i 4) n) 3))
+    (if (and (< (+ i 1) n) (== (bget s (+ i 1) 0) 63)) (if (< (- (shr l1 32) 1) (+ i 2)) -1 (+ (md.find s "?>" (+ i 2) n) 2))
+    (if (md.at-str s (+ i 1) n "![CDATA[") (if (< (- (band l2 4294967295) 1) (+ i 9)) -1 (+ (md.find s "]]>" (+ i 9) n) 3))
+    (if (and (and (< (+ i 2) n) (== (bget s (+ i 1) 0) 33)) (md.alpha (bget s (+ i 2) 0)))
+      (if (< (- (shr l2 32) 1) (+ i 2)) -1 (+ (md.find-byte s 62 (+ i 2) n) 1)) -1)))))))))
+(def md.eloc (c) (or (md.alnum c) (>= (md.idx ".!#$%&'*+/=?^_`{|}~-" c) 0)))
+(def md.auto-end ((s bytes) i n) ; end of an autolink at s[i] = '<', or -1
+  (let k (while t 0 (+ (- n i) 1) k (+ i 1) (and (< k n) (md.eloc (bget s k 0))) (+ k 1))
+    (let em (if (and (> k (+ i 1)) (and (< k n) (== (bget s k 0) 64)))
+              (let m (while t 0 (+ (- n k) 2) m (+ k 1) (>= m 0)
+                       (let r (while t 0 (+ (- n m) 1) r m (and (< r n) (let c (bget s r 0) (or (md.alnum c) (== c 45)))) (+ r 1))
+                         (if (not (and (and (> r m) (<= (- r m) 63)) (and (md.alnum (bget s m 0)) (md.alnum (bget s (- r 1) 0))))) -2
+                           (let c (bget s r -1) (if (>= r n) -2 (if (== c 62) (- -10 (+ r 1)) (if (== c 46) (+ r 1) -2)))))))
+                (if (<= m -10) (- -10 m) -1)) -1)
+      (if (> em 0) em
+        (if (not (and (< (+ i 1) n) (md.alpha (bget s (+ i 1) 0)))) -1
+          (let k2 (while t 0 (+ (- n i) 1) k (+ i 2) (and (< k n) (let c (bget s k 0) (or (md.alnum c) (>= (md.idx ".+-" c) 0)))) (+ k 1))
+            (if (not (and (and (>= (- k2 (+ i 1)) 2) (<= (- k2 (+ i 1)) 32)) (and (< k2 n) (== (bget s k2 0) 58)))) -1
+              (let m (while t 0 (+ (- n k2) 1) m (+ k2 1) (and (< m n) (let c (bget s m 0) (and (> c 32) (and (!= c 60) (!= c 62))))) (+ m 1))
+                (if (and (< m n) (== (bget s m 0) 62)) (+ m 1) -1)))))))))
+
+; ---------------------------------------------------------------- links
+(def md.label-end ((s bytes) i n) ; end of a link label at s[i] = '[', or -1
+  (let j (while t 0 (+ (- n i) 2) j (+ i 1) (>= j 0)
+           (if (or (>= j n) (> (- j i) 1000)) -1 (let c (bget s j 0)
+             (if (== c 93) (- -10 (+ j 1)) (if (== c 91) -1 (if (and (== c 92) (< (+ j 1) n)) (+ j 2) (+ j 1)))))))
+    (if (<= j -10) (let e (- -10 j) (if (<= (- e i) 1001) e -1)) -1)))
+(def md.spnl ((s bytes) i n) (let a (md.spt s i n) (if (and (< a n) (== (bget s a 0) 10)) (md.spt s (+ a 1) n) a)))
+(rec md.r3 (a int) (b int) (e int))
+(rec md.dv (j int) (d int) (stop int))
+(def md.dest ((s bytes) i n) md.r3 ; a link destination at i: its text [a, b) and end e (-1: none); parentheses nested past 32 fail, as in cmark and markdown-it (keeps repeated "[a](" linear)
+  (if (and (< i n) (== (bget s i 0) 60))
+    (let j (while t 0 (+ (- n i) 1) j (+ i 1) (and (>= j 0) (and (< j n) (!= (bget s j 0) 62)))
+             (let c (bget s j 0) (if (or (== c 60) (== c 10)) -1 (if (and (== c 92) (and (< (+ j 1) n) (!= (bget s (+ j 1) 0) 10))) (+ j 2) (+ j 1)))))
+      (if (and (>= j 0) (< j n)) (new md.r3 (+ i 1) j (+ j 1)) (new md.r3 0 0 -1)))
+    (let r (while t 0 (+ (- n i) 1) st (new md.dv i 0 0) (and (not (. md.dv stop st)) (< (. md.dv j st) n))
+             (let j (. md.dv j st) (let d (. md.dv d st) (let c (bget s j 0)
+               (if (and (== c 92) (and (< (+ j 1) n) (md.apunct (bget s (+ j 1) 0)))) (new md.dv (+ j 2) d 0)
+                 (if (== c 40) (if (>= d 32) (new md.dv j 1 1) (new md.dv (+ j 1) (+ d 1) 0))
+                   (if (== c 41) (if (< d 1) (new md.dv j d 1) (new md.dv (+ j 1) (- d 1) 0))
+                     (if (or (<= c 32) (== c 127)) (new md.dv j d 1) (new md.dv (+ j 1) d 0)))))))))
+      (let j (. md.dv j r)
+        (if (or (and (== j i) (!= (bget s j -1) 41)) (!= (. md.dv d r) 0)) (new md.r3 0 0 -1) (new md.r3 i j j))))))
+(def md.title ((s bytes) i n) md.r3 ; a link title at i: its text [a, b) inside the quotes and end e (-1: none)
+  (let q (bget s i -1) (if (or (>= i n) (not (or (or (== q 34) (== q 39)) (== q 40)))) (new md.r3 0 0 -1)
+    (let cl (if (== q 40) 41 q)
+      (let j (while t 0 (+ (- n i) 1) j (+ i 1) (and (>= j 0) (and (< j n) (!= (bget s j 0) cl)))
+               (let c (bget s j 0) (if (and (== c 92) (< (+ j 1) n)) (+ j 2) (if (and (== q 40) (== c 40)) -1 (+ j 1)))))
+        (if (and (>= j 0) (< j n)) (new md.r3 (+ i 1) j (+ j 1)) (new md.r3 0 0 -1)))))))
+(def md.label-ok ((s bytes) a b) (< (md.wsend s a b) b)) ; a label with something besides whitespace
+(rec md.rf (e int) (la int) (lb int) (da int) (db int) (ta int) (tb int))
+(def md.eol-sp ((s bytes) p n) (let q (md.spt s p n) (if (>= q n) n (if (== (bget s q 0) 10) (+ q 1) -1)))) ; past spaces and the line end, or -1
+(def md.ref-at ((s bytes) i n) md.rf ; a link reference definition at i (e -1: none)
+  (let e (md.label-end s i n) (let no (new md.rf -1 0 0 0 0 -1 -1)
+    (if (or (< e 0) (!= (bget s e -1) 58)) no
+      (let d (md.dest s (md.spnl s (+ e 1) n) n)
+        (if (< (. md.r3 e d) 0) no
+          (let bt (. md.r3 e d) (let k (md.spnl s bt n)
+            (let t (if (!= k bt) (md.title s k n) (new md.r3 0 0 -1))
+              (let e1 (if (>= (. md.r3 e t) 0) (md.eol-sp s (. md.r3 e t) n) -1)
+                (let end (if (>= e1 0) e1 (md.eol-sp s bt n))
+                  (if (or (< end 0) (not (md.label-ok s (+ i 1) (- e 1)))) no
+                    (new md.rf end (+ i 1) (- e 1) (. md.r3 a d) (. md.r3 b d) (if (>= e1 0) (. md.r3 a t) -1) (if (>= e1 0) (. md.r3 b t) -1))))))))))))))
+(def md.refs-len ((s bytes)) ; how much of a paragraph's start is link reference definitions
+  (while t 0 (+ (len s) 1) i 0 (and (== (bget s i -1) 91) (>= (. md.rf e (md.ref-at s i (len s))) 0)) (. md.rf e (md.ref-at s i (len s)))))
+(def md.norm ((s bytes) a b) bytes ; a reference label's key: whitespace runs as one space, trimmed, case folded
+  (let a2 (md.wsend s a b) (let b2 (while t 0 (+ (- b a2) 1) e b (and (> e a2) (md.ws (bget s (- e 1) 0))) (- e 1))
+    (let m (for i a2 b2 m 0 (+ m (or (not (md.ws (bget s i 0))) (not (md.ws (bget s (- i 1) 0))))))
+      (case.fold (. bytes.out b (for i a2 b2 st (new bytes.out (bytes m k 0) 0)
+        (let c (bget s i 0) (if (not (md.ws c)) (new bytes.out (bset (. bytes.out b st) (. bytes.out o st) c) (+ (. bytes.out o st) 1))
+          (if (md.ws (bget s (- i 1) 0)) st (new bytes.out (bset (. bytes.out b st) (. bytes.out o st) 32) (+ (. bytes.out o st) 1))))))))))))
+(def md.be32 (v) bytes (bytes 4 i (band (shr v (* 8 (- 3 i))) 255)))
+(rec md.ra (i int) (d db))
+(def md.refs-add ((d db) (s bytes)) db ; the definitions at the start of paragraph text s (first one of a label wins)
+  (. md.ra d (while t 0 (+ (len s) 1) st (new md.ra 0 d) (and (== (bget s (. md.ra i st) -1) 91) (>= (. md.rf e (md.ref-at s (. md.ra i st) (len s))) 0))
+    (let r (md.ref-at s (. md.ra i st) (len s)) (let k (md.norm s (. md.rf la r) (. md.rf lb r))
+      (if (db-has (. md.ra d st) k) (new md.ra (. md.rf e r) (. md.ra d st))
+        (let u (md.normurl (md.unesc s (. md.rf da r) (. md.rf db r) 1))
+          (let tt (if (>= (. md.rf ta r) 0) (md.unesc s (. md.rf ta r) (. md.rf tb r) 1) "")
+            (new md.ra (. md.rf e r) (db-put (. md.ra d st) k (bytes.cat3 (md.be32 (len u)) u tt)))))))))))
+
+; ---------------------------------------------------------------- blocks
+; The block array: registers 0-39, the document node at 40, then records in creation (= document) order.  A node record
+; (12 slots): kind, parent, last child, start line, end line, first line record (ATX: text start), end of its line
+; records (ATX: text end), d1, d2, d3, open.  Kinds: 0 document, 1 block quote, 2 list, 3 item, 4 paragraph, 5 ATX
+; heading, 6 setext heading, 7 thematic break, 8 indented code, 9 fenced code, 10 HTML.  d1: list/item marker
+; (42/43/45, or 256 + 46/41), heading level, fence byte, HTML kind (1-7); d2: list start, item content column (marker
+; offset + padding), fence length; d3: list loose, fence indent.  A line record (4 slots): -1, spaces for a split tab,
+; start and end in the source.  Only the tip leaf takes lines and no node is made while it does, so a leaf's line
+; records follow it directly.  Node 0 means none.
+; Registers: 0 mode, 1 tip, 2 line number, 3 next line's start, 4 line end, 6 offset, 7 column, 8 partly used tab,
+; 9 next non-space, 10 its column, 11 indent, 12 blank, 13 container, 14 old tip, 15 last matched container, 16 all
+; closed, 17 matched a leaf, 18 mode after closing, 19 mode after adding, 20-25 node to add (kind d1 d2 d3 a b), 26-28
+; a second one (kind d1 d2), 29 an empty last line after a final CR, 30 first line, 31 end of the records, 32 setext
+; refused, 33-35 list item (marker, start, content column), 36-38 node to finalize (node, line, mode after), 39 scratch.
+; Modes: 0 next line, 1 match an open container, 2 matched, 3 block starts, 4 close unmatched, 5 finish the line,
+; 6 add a node, 7 a new paragraph's line, 8 the line's leaf, 9 end of input, 10 done, 11 finalize, 12 list or item.
+(def md.binit ((s bytes)) (arr int)
+  (let n (len s) (arr (+ 4096 (/ n 4)) i
+    (if (== i 1) 40 (if (== i 30) 1 (if (== i 31) 52 (if (== i 29) (and (> n 0) (== (bget s (- n 1) 0) 13)) (if (== i 43) 1 (if (== i 50) 1 0)))))))))
+(def md.brun ((s bytes) (a0 (arr int))) (arr int) ; steps until done or the array is nearly full
+  (let n (len s)
+  (while k 0 (* 64 (+ n 64)) a a0 (and (!= (get a 0 0) 10) (< (+ (get a 31 0) 64) (len a)))
+    (lets mode (get a 0 0) tip (get a 1 0) lno (get a 2 0) ls (get a 3 0) le (get a 4 0) off (get a 6 0) col (get a 7 0) pct (get a 8 0)
+          nns (get a 9 0) blank (get a 12 0) cont (get a 13 0) end (get a 31 0)
+    (if (== mode 0)
+      (lets first (get a 30 0) extra (get a 29 0)
+        (if (not (or (or (< ls n) first) (and extra (== ls n)))) (set a 0 9)
+          (let le2 (md.eol s ls n)
+            (set (set (set (set (set (set (set (set (set (set (set (set (set a 0 1) 3 (md.nextl s le2 n)) 4 le2) 2 (+ lno 1)) 6 ls) 7 0) 8 0) 12 0) 13 40) 14 tip) 30 0) 29 (if (== ls n) 0 extra)) 32 0))))
+    (if (== mode 1)
+      (let lc (get a (+ cont 2) 0)
+        (if (or (== lc 0) (== (get a (+ lc 10) 0) 0)) (set a 0 2)
+          (lets k (get a lc 0) d1 (get a (+ lc 7) 0) d2 (get a (+ lc 8) 0) d3 (get a (+ lc 9) 0) hc (!= (get a (+ lc 2) 0) 0)
+                q (md.nn s le off col) ns (md.po q) nc (md.pc q) ind (- nc col) bl (== ns le) c0 (if bl -1 (bget s ns 0))
+                r (if (== k 1) (if (and (< ind 4) (== c0 62)) 0 1)
+                  (if (== k 3) (if (>= ind d2) 0 (if (and bl hc) 0 1))
+                  (if (== k 9) (if (and (<= ind 3) (and (== c0 d1) (>= (md.cfence s ns le d1) (max 3 d2)))) 2 0)
+                  (if (== k 8) (if (or (>= ind 4) bl) 0 1)
+                  (if (== k 10) (if (and bl (or (== d1 6) (== d1 7))) 1 0)
+                  (if (== k 4) bl (if (or (== k 2) (== k 0)) 0 1)))))))
+            (if (== r 0)
+              (let p (if (== k 1) (md.bq-adv s le ns nc)
+                       (if (== k 3) (if (>= ind d2) (md.adv s le off col pct d2 1) (md.pk ns nc 0 0))
+                       (if (== k 9) (md.fskip s le off col pct d3)
+                       (if (== k 8) (if (>= ind 4) (md.adv s le off col pct 4 1) (md.pk ns nc 0 0)) (md.pk off col pct 0)))))
+                (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 13 lc) 6 (md.po p)) 7 (md.pc p)) 8 (md.pp p)))
+              (if (== r 1) (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 0 2)
+                (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 36 lc) 37 lno) 38 0) 0 11))))))
+    (if (== mode 2)
+      (lets k (get a cont 0) ot (get a 14 0)
+        (set (set (set (set (set a 16 (== cont ot)) 15 cont) 17 (or (== k 8) (or (== k 9) (== k 10)))) 32 0) 0 3))
+    (if (== mode 3)
+      (if (get a 17 0) (set a 0 5)
+        (lets q (md.nn s le off col) ns (md.po q) nc (md.pc q) ind (- nc col) bl (== ns le) c (if bl -1 (bget s ns 0)) i4 (>= ind 4)
+          (if (and (not i4) (not (md.special c)))
+            (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 ns) 7 nc) 8 0) 0 5)
+            (lets ck (get a cont 0) tk (get a tip 0) allc (get a 16 0) skip (get a 32 0)
+                  ty (if (and (not i4) (== c 60)) (md.html-type s ns le) 0)
+                  id (if (and (not i4) (== c 62)) 1
+                     (if (and (not i4) (and (== c 35) (> (md.atx-level s ns le) 0))) 2
+                     (if (and (not i4) (and (or (== c 96) (== c 126)) (> (md.fence s ns le) 0))) 3
+                     (if (and (> ty 0) (or (< ty 7) (not (or (== ck 4) (and (and (not allc) (not bl)) (== tk 4)))))) 4
+                     (if (and (and (not i4) (== ck 4)) (and (not skip) (md.setext s ns le))) 5
+                     (if (and (not i4) (md.hr s ns le)) 6
+                     (if (and (or (not i4) (== ck 2)) (> (md.lm-typ s le ns (== ck 4) ind) 0)) 7
+                     (if (and i4 (and (!= tk 4) (not bl))) 8 0))))))))
+              (if (== id 0) (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 ns) 7 nc) 8 0) 0 5)
+              (if (== id 1)
+                (let p (md.bq-adv s le ns nc)
+                  (set (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 (md.po p)) 7 (md.pc p)) 8 (md.pp p)) 20 1) 21 0) 22 0) 23 0) 18 6) 19 3) 0 4))
+              (if (== id 2)
+                (lets h (md.atx-level s ns le) j (md.atx-start s ns le) e (md.atx-end s j le)
+                  (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 le) 8 0) 20 5) 21 h) 22 0) 23 0) 24 j) 25 e) 17 1) 18 6) 19 3) 0 4) 7 col))
+              (if (== id 3)
+                (let fl (md.fence s ns le)
+                  (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 (+ ns fl)) 7 (+ nc fl)) 8 0) 20 9) 21 c) 22 fl) 23 ind) 17 1) 18 6) 19 3) 0 4) 39 0))
+              (if (== id 4)
+                (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 20 10) 21 ty) 22 0) 23 0) 17 1) 18 6) 19 3) 0 4)
+              (if (== id 5)
+                (lets fa (get a (+ cont 5) 0)
+                      txt (flat (/ (- end fa) 4) i (let o (+ fa (* 4 i)) (bytes.cat3 (md.spaces (get a (+ o 1) 0)) (bytes.slice s (get a (+ o 2) 0) (get a (+ o 3) 0)) "\n")))
+                  (if (> (len txt) (md.refs-len txt))
+                    (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) cont 6) (+ cont 7) (if (== c 61) 1 2)) 6 le) 17 1)
+                    (set a 32 1)))
+              (if (== id 6)
+                (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 le) 20 7) 21 0) 22 0) 23 0) 17 1) 18 6) 19 3) 0 4)
+              (if (== id 7)
+                (lets typ (md.lm-typ s le ns (== ck 4) ind) j (md.lm-end s ns le) p (md.lm-pad s le ns nc j)
+                  (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 (md.po p)) 7 (md.pc p)) 8 (md.pp p)) 33 typ) 34 (md.lm-num s ns j)) 35 (+ ind (md.px p))) 18 12) 19 3) 0 4))
+                (let p (md.adv s le off col pct 4 1)
+                  (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a 9 ns) 10 nc) 11 ind) 12 bl) 6 (md.po p)) 7 (md.pc p)) 8 (md.pp p)) 20 8) 21 0) 22 0) 23 0) 17 1) 18 6) 19 3) 0 4) 39 0))))))))))))))
+    (if (== mode 4)
+      (lets ot (get a 14 0) allc (get a 16 0) lm (get a 15 0) r (get a 18 0) up (get a (+ ot 1) 0)
+        (if (or allc (== ot lm)) (set (set a 16 1) 0 r)
+          (set (set (set (set (set a 14 up) 36 ot) 37 (- lno 1)) 38 4) 0 11)))
+    (if (== mode 11)
+      (lets x (get a 36 0) fln (get a 37 0) fr (get a 38 0) fk (get a x 0) lc (get a (+ x 2) 0) sl (get a (+ x 3) 0) fa (get a (+ x 5) 0) fb (get a (+ x 6) 0)
+            bt (if (== fk 8) (while t 0 (+ end 1) e end (and (> e fa) (md.blank-range s (get a (- e 2) 0) (get a (- e 1) 0))) (- e 4)) 0)
+            el (if (== fk 2) (get a (+ lc 4) 0) (if (== fk 3) (if (!= lc 0) (get a (+ lc 4) 0) sl) (if (== fk 8) (+ sl (- (/ (- bt fa) 4) 1)) fln)))
+            bv (if (== fk 8) bt (if (or (or (== fk 4) (== fk 6)) (or (== fk 9) (== fk 10))) end fb))
+            px (get a (+ x 1) 0)
+        (set (set (set (set (set a (+ x 10) 0) (+ x 4) el) (+ x 6) bv) 1 px) 0 fr))
+    (if (== mode 6)
+      (lets pk (get a 20 0) tk (get a tip 0)
+            can (if (or (or (== tk 0) (== tk 1)) (== tk 3)) (!= pk 3) (and (== tk 2) (== pk 3)))
+        (if (not can) (set (set (set (set a 36 tip) 37 (- lno 1)) 38 6) 0 11)
+          (lets id end prev (get a (+ tip 2) 0) gap (and (!= prev 0) (!= (get a (+ prev 4) 0) (- lno 1)))
+                ptip (get a (+ tip 1) 0) d1 (get a 21 0) d2 (get a 22 0) d3 (get a 23 0) pa (get a 24 0) pb (get a 25 0)
+                pk2 (get a 26 0) d1b (get a 27 0) d2b (get a 28 0) r2 (get a 19 0)
+                gi (if (and gap (== tk 2)) (+ tip 9) (if (and gap (== tk 3)) (+ ptip 9) 39))
+            (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a
+              id pk) (+ id 1) tip) (+ id 2) 0) (+ id 3) lno) (+ id 4) 0) (+ id 5) (if (== pk 5) pa (+ id 12))) (+ id 6) (if (== pk 5) pb 0))
+              (+ id 7) d1) (+ id 8) d2) (+ id 9) d3) (+ id 10) 1) (+ id 11) 0) (+ tip 2) id) gi 1) 1 id) 13 id) 31 (+ id 12))
+              20 (if (!= pk2 0) pk2 pk)) 21 (if (!= pk2 0) d1b d1)) 22 (if (!= pk2 0) d2b d2)) 23 0) 26 0) 0 (if (!= pk2 0) 6 r2)))))
+    (if (== mode 12)
+      (lets typ (get a 33 0) num (get a 34 0) lp (get a 35 0) tk (get a tip 0) td (get a (+ tip 7) 0)
+        (if (and (== tk 2) (== td typ))
+          (set (set (set (set (set (set (set a 20 3) 21 typ) 22 lp) 23 0) 26 0) 19 3) 0 6)
+          (set (set (set (set (set (set (set (set (set a 20 2) 21 typ) 22 num) 23 0) 26 3) 27 typ) 28 lp) 19 3) 0 6)))
+    (if (== mode 5)
+      (lets allc (get a 16 0) tk (get a tip 0)
+        (if (and (and (not allc) (not blank)) (== tk 4))
+          (set (set (set (set (set (set a end -1) (+ end 1) (if pct (- 4 (% col 4)) 0)) (+ end 2) (+ off pct)) (+ end 3) le) 31 (+ end 4)) 0 0)
+          (set (set a 18 8) 0 4)))
+    (if (== mode 8)
+      (lets k (get a cont 0) d1 (get a (+ cont 7) 0)
+        (if (or (== k 4) (or (== k 8) (or (== k 9) (== k 10))))
+          (let cl (and (== k 10) (and (<= d1 5) (md.html-close s (+ off pct) le d1)))
+            (set (set (set (set (set (set (set (set (set a end -1) (+ end 1) (if pct (- 4 (% col 4)) 0)) (+ end 2) (+ off pct)) (+ end 3) le) 31 (+ end 4)) 36 cont) 37 lno) 38 0) 0 (if cl 11 0)))
+          (if (and (< off le) (not blank)) (set (set (set (set (set (set (set a 20 4) 21 0) 22 0) 23 0) 26 0) 19 7) 0 6) (set a 0 0))))
+    (if (== mode 7)
+      (set (set (set (set (set (set a end -1) (+ end 1) 0) (+ end 2) nns) (+ end 3) le) 31 (+ end 4)) 0 0)
+    (if (!= tip 0) (set (set (set (set a 36 tip) 37 lno) 38 9) 0 11) (set a 0 10)))))))))))))))))
+(def md.blocks ((s bytes)) (arr int) ; the block array (layout above), done
+  (while t 0 48 a (md.brun s (md.binit s)) (!= (get a 0 0) 10) (md.brun s (arr (* 2 (len a)) i (get a i 0)))))
+(def md.content ((s bytes) (b (arr int)) fa fb) bytes ; the text of the line records [fa, fb), each line ended by \n
+  (flat (/ (- fb fa) 4) i (let o (+ fa (* 4 i)) (bytes.cat3 (md.spaces (get b (+ o 1) 0)) (bytes.slice s (get b (+ o 2) 0) (get b (+ o 3) 0)) "\n"))))
+(rec md.rw (x int) (d db))
+(def md.refs ((s bytes) (b (arr int))) db ; label key -> be32 length of the destination, destination, title
+  (let e (get b 31 0)
+    (. md.rw d (while t 0 (+ e 1) st (new md.rw 52 (db-empty)) (< (. md.rw x st) e)
+      (let x (. md.rw x st) (let k (get b x 0)
+        (if (< k 0) (new md.rw (+ x 4) (. md.rw d st))
+          (if (and (or (== k 4) (== k 6)) (let l (get b (+ x 5) 0) (and (== (get b (+ l 1) 0) 0) (== (bget s (get b (+ l 2) 0) 0) 91))))
+            (let full (md.content s b (get b (+ x 5) 0) (get b (+ x 6) 0))
+              (new md.rw (+ x 12) (if (== (bget full 0 0) 91) (md.refs-add (. md.rw d st) full) (. md.rw d st))))
+            (new md.rw (+ x 12) (. md.rw d st))))))))))
+
+; ---------------------------------------------------------------- inlines
+; The inline array: registers 0-31, the failed code span flags (32 + backtick run length), then 14-slot nodes from F =
+; 33 + the number of backticks, the list head at F; a node's id is its offset, 0 means none.  Node slots: 0 kind, 1-2 a b
+; (source range, link destination, closer: its opener), 3 next, 4 previous, 5-6 title range (-1: none), 7 reference
+; link; delimiter runs: 8 byte, 9 count, 10 original count, 11 can open (1) / close (2), 12-13 delimiter stack down / up;
+; brackets: 8 bracket below, 9 delimiter top when it opened, 10 its '[' offset, 11 image, 12 a bracket opened after it.
+; Kinds: 1 text, 2 delimiter run, 3 soft break, 4 hard break, 5 code, 6 raw HTML, 7 reference, 8-9 <em> </em>, 10-11
+; <strong> </strong>, 12-13 link open/close, 14-15 image open/close, 16 autolink, 17 head.
+; Registers: 0 mode (0 tokens, 1 emphasis start, 2 emphasis step, 5 done), 1 position, 2 tail, 3 delimiter top, 4
+; bracket top, 5 links-inactive threshold, 6 end, 7 mode after emphasis, 8 emphasis bottom, 9 closer, 10-23 openers
+; bottom per kind, 25 F, 26-28 last closers of comments / processing instructions, CDATA / declarations, quotes, 29
+; scratch.
+(def md.tstop (c) (or (or (or (== c 10) (== c 96)) (or (== c 91) (== c 93))) (or (or (== c 92) (== c 33)) (or (or (== c 60) (== c 38)) (or (== c 42) (== c 95))))))
+(def md.text-end ((s bytes) i n) (while t 0 (+ (- n i) 1) k i (and (< k n) (not (md.tstop (bget s k 0)))) (+ k 1)))
+(def md.tick-close ((s bytes) j n tl) ; start of the next run of exactly tl backticks from j, or -1
+  (let r (while t 0 (+ (- n j) 1) k j (and (>= k 0) (< k n))
+           (if (!= (bget s k 0) 96) (+ k 1) (let m (md.run s k n 96) (if (== (- m k) tl) (- -10 k) m))))
+    (if (<= r -10) (- -10 r) -1)))
+(def md.spnl-only ((s bytes) a b) (for i a b ok 1 (and ok (let c (bget s i 0) (or (== c 32) (== c 10))))))
+(rec md.tk (k int) (a int) (b int) (np int))
+(def md.tok ((s bytes) n pos found h) md.tk ; the simple token at pos (found: a code span's closing run, or -1; h: raw HTML's end)
+  (let c (bget s pos 0)
+    (if (== c 92) (let x (bget s (+ pos 1) -1)
+                    (if (== x 10) (new md.tk 4 0 0 (+ pos 2)) (if (md.apunct x) (new md.tk 1 (+ pos 1) (+ pos 2) (+ pos 2)) (new md.tk 1 pos (+ pos 1) (+ pos 1)))))
+    (if (== c 96) (let j (md.run s pos n 96)
+                    (if (< found 0) (new md.tk 1 pos j j)
+                      (let tr (and (and (>= (- found j) 2) (not (md.spnl-only s j found)))
+                                   (and (or (== (bget s j 0) 32) (== (bget s j 0) 10)) (or (== (bget s (- found 1) 0) 32) (== (bget s (- found 1) 0) 10))))
+                        (new md.tk 5 (+ j tr) (- found tr) (+ found (- j pos))))))
+    (if (== c 60) (let e (md.auto-end s pos n) (if (> e 0) (new md.tk 16 (+ pos 1) (- e 1) e)
+                    (if (> h 0) (new md.tk 6 pos h h) (new md.tk 1 pos (+ pos 1) (+ pos 1)))))
+    (if (== c 38) (let e (md.ent-end s pos n) (if (> e 0) (new md.tk 7 pos e e) (new md.tk 1 pos (+ pos 1) (+ pos 1))))
+      (let j (md.text-end s (+ pos 1) n) (new md.tk 1 pos j j))))))))
+(def md.flank ((s bytes) n pos j c) ; a delimiter run [pos, j) of c: can open (1) | can close (2)
+  (lets bf (if (> pos 0) (md.cp-before s pos) 10) af (if (< j n) (md.cp-at s j) 10)
+        aw (md.uspace af) ap (md.upunct af) bw (md.uspace bf) bp (md.upunct bf)
+        lf (and (not aw) (or (not ap) (or bw bp))) rf (and (not bw) (or (not bp) (or aw ap)))
+    (if (== c 95) (bor (and lf (or (not rf) bp)) (shl (and rf (or (not lf) ap)) 1)) (bor lf (shl rf 1)))))
+(def md.isop (occ ofl oor cc copen cor) ; can the delimiter (occ ofl oor) open for this closer?
+  (and (and (== occ cc) (band ofl 1)) (not (and (or copen (shr (band ofl 2) 1)) (and (!= (% cor 3) 0) (== (% (+ oor cor) 3) 0))))))
+(rec md.lk (ok int) (kind int) (da int) (db int) (ta int) (tb int) (e int))
+(def md.ilink ((s bytes) n sp0 bix baf (refs db)) md.lk ; after ']' at sp0 - 1: an inline link (kind 0) or a reference (kind 1)
+  (let il (if (!= (bget s sp0 -1) 40) (new md.lk 0 0 0 0 0 0 0)
+            (let d (md.dest s (md.spnl s (+ sp0 1) n) n)
+              (if (< (. md.r3 e d) 0) (new md.lk 0 0 0 0 0 0 0)
+                (lets de (. md.r3 e d) j (md.spnl s de n)
+                      t (if (and (> j de) (md.ws (bget s (- j 1) 0))) (md.title s j n) (new md.r3 0 0 -1))
+                      ht (>= (. md.r3 e t) 0) j2 (if ht (md.spnl s (. md.r3 e t) n) j)
+                  (if (== (bget s j2 -1) 41) (new md.lk 1 0 (. md.r3 a d) (. md.r3 b d) (if ht (. md.r3 a t) -1) (if ht (. md.r3 b t) -1) (+ j2 1))
+                    (new md.lk 0 0 0 0 0 0 0))))))
+    (if (. md.lk ok il) il
+      (lets e (if (== (bget s sp0 -1) 91) (md.label-end s sp0 n) -1) big (and (> e 0) (> (- e sp0) 2))
+            la (if big (+ sp0 1) (if (not baf) (+ bix 1) -1)) lb (if big (- e 1) (- sp0 1))
+        (if (and (>= la 0) (db-has refs (md.norm s la lb))) (new md.lk 1 1 la lb -1 -1 (if (< e 0) sp0 e)) (new md.lk 0 0 0 0 0 0 sp0))))))
+(def md.iinit ((s bytes)) (arr int)
+  (lets n (len s) sp (for i 0 n c 0 (+ c (md.tstop (bget s i 0)))) f (+ 33 (bytes.count-byte s 96)) l1 (bor (md.last s "-->") (shl (md.last s "?>") 32)) l2 (bor (md.last s "]]>") (shl (md.last s ">") 32))
+        lq (bor (md.last s "\"") (shl (md.last s "'") 32))
+    (arr (+ (+ f 32) (* 14 (+ (+ 2 (* 2 sp)) (+ (bytes.count-byte s 42) (bytes.count-byte s 95))))) i ; 2 sp + 1 tokens at most, and a pair of tags per delimiter character
+      (if (== i 2) f (if (== i 6) (+ f 14) (if (== i 25) f (if (== i 26) l1 (if (== i 27) l2 (if (== i 28) lq (if (== i f) 17 0))))))))))
+(def md.irun ((s bytes) (a0 (arr int)) (refs db)) (arr int) ; steps until done or the array is nearly full
+  (let n (len s)
+  (while q 0 (* 64 (+ n 64)) a a0 (and (!= (get a 0 0) 5) (< (+ (get a 6 0) 28) (len a)))
+    (lets mode (get a 0 0) pos (get a 1 0) tl (get a 2 0) dt (get a 3 0) bt (get a 4 0) th (get a 5 0) e (get a 6 0)
+    (if (== mode 0)
+      (if (>= pos n) (set (set (set a 0 1) 8 0) 7 5)
+        (let c (bget s pos 0)
+          (if (== c 10)
+            (lets k (get a tl 0) ta (get a (+ tl 1) 0) tb (get a (+ tl 2) 0)
+                  tr (and (and (== k 1) (> tb ta)) (== (bget s (- tb 1) 0) 32))
+                  hard (and tr (and (>= (- tb 2) ta) (== (bget s (- tb 2) 0) 32)))
+                  bb (while u 0 (+ (- tb ta) 1) bb tb (and (> bb ta) (== (bget s (- bb 1) 0) 32)) (- bb 1))
+              (set (set (set (set (set (set (set a (if tr (+ tl 2) 29) bb) e (if hard 4 3)) (+ e 4) tl) (+ tl 3) e) 2 e) 6 (+ e 14)) 1 (md.run s (+ pos 1) n 32)))
+          (if (or (== c 42) (== c 95))
+            (lets j (md.run s pos n c) fl (md.flank s n pos j c) push (> fl 0)
+              (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a e 2) (+ e 1) pos) (+ e 2) j) (+ e 4) tl) (+ tl 3) e)
+                (+ e 8) c) (+ e 9) (- j pos)) (+ e 10) (- j pos)) (+ e 11) fl) (+ e 12) dt) (if (and push (!= dt 0)) (+ dt 13) 29) e) 3 (if push e dt)) 2 e) 6 (+ e 14)) 1 j))
+          (if (or (== c 91) (and (== c 33) (== (bget s (+ pos 1) 0) 91)))
+            (lets img (== c 33) w (+ 1 img)
+              (set (set (set (set (set (set (set (set (set (set (set (set (set (set a e 1) (+ e 1) pos) (+ e 2) (+ pos w)) (+ e 4) tl) (+ tl 3) e)
+                (if (!= bt 0) (+ bt 12) 29) 1) (+ e 8) bt) (+ e 9) dt) (+ e 10) (- (+ pos w) 1)) (+ e 11) img) 4 e) 2 e) 6 (+ e 14)) 1 (+ pos w)))
+          (if (== c 93)
+            (lets sp0 (+ pos 1) img (get a (+ bt 11) 0) bp (get a (+ bt 8) 0) bpd (get a (+ bt 9) 0)
+                  live (and (!= bt 0) (or img (> bt th)))
+                  r (if live (md.ilink s n sp0 (get a (+ bt 10) 0) (get a (+ bt 12) 0) refs) (new md.lk 0 0 0 0 0 0 sp0))
+              (if (. md.lk ok r)
+                (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a bt (if img 14 12)) (+ bt 1) (. md.lk da r)) (+ bt 2) (. md.lk db r))
+                  (+ bt 5) (. md.lk ta r)) (+ bt 6) (. md.lk tb r)) (+ bt 7) (. md.lk kind r))
+                  e (if img 15 13)) (+ e 1) bt) (+ e 4) tl) (+ tl 3) e) 2 e) 6 (+ e 14))
+                  4 bp) 5 (if img th (max th bp))) 1 (. md.lk e r)) 0 1) 8 bpd) 7 0) 29 0)
+                (set (set (set (set (set (set (set (set (set a e 1) (+ e 1) pos) (+ e 2) sp0) (+ e 4) tl) (+ tl 3) e) 2 e) 6 (+ e 14)) 4 (if (!= bt 0) bp bt)) 1 sp0)))
+            (lets t (if (== c 96) (- (md.run s pos n 96) pos) 0) failed (get a (+ 32 t) 0)
+                  found (if (and (== c 96) (not failed)) (md.tick-close s (+ pos t) n t) -1)
+                  h (if (== c 60) (md.html-end s pos n (get a 26 0) (get a 27 0) (get a 28 0)) -1)
+                  r (md.tok s n pos found h)
+              (set (set (set (set (set (set (set (set (set a e (. md.tk k r)) (+ e 1) (. md.tk a r)) (+ e 2) (. md.tk b r)) (+ e 4) tl) (+ tl 3) e) 2 e) 6 (+ e 14)) 1 (. md.tk np r))
+                (if (and (== c 96) (< found 0)) (+ 32 t) 29) 1))))))))
+    (if (== mode 1)
+      (lets bot (get a 8 0) c0 (while u 0 e k dt (and (!= k 0) (!= (get a (+ k 12) 0) bot)) (get a (+ k 12) 0))
+        (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a 10 bot) 11 bot) 12 bot) 13 bot) 14 bot) 15 bot) 16 bot) 17 bot) 18 bot) 19 bot) 20 bot) 21 bot) 22 bot) 23 bot) 9 c0) 0 2))
+    (if (== mode 2)
+      (lets cl (get a 9 0) bot (get a 8 0) ret (get a 7 0)
+        (if (== cl 0)
+          (let r (while u 0 e k dt (and (!= k 0) (!= k bot)) (get a (+ k 12) 0))
+            (set (set (set a (if (and (!= r 0) (!= r dt)) (+ r 13) 29) 0) 3 r) 0 ret))
+          (lets fl (get a (+ cl 11) 0) dn (get a (+ cl 13) 0) dp (get a (+ cl 12) 0)
+            (if (== (band fl 2) 0) (set a 9 dn)
+              (lets cc (get a (+ cl 8) 0) cor (get a (+ cl 10) 0) copen (band fl 1) bi (+ (+ (if (== cc 95) 2 8) (* 3 copen)) (% cor 3)) obi (get a (+ 10 bi) 0)
+                    o (while u 0 e o dp (and (and (!= o 0) (!= o bot)) (and (!= o obi) (not (md.isop (get a (+ o 8) 0) (get a (+ o 11) 0) (get a (+ o 10) 0) cc copen cor)))) (get a (+ o 12) 0))
+                    found (and (and (!= o 0) (!= o bot)) (!= o obi))
+                (if (not found)
+                  (set (set (set (set (set a (+ 10 bi) dp) (if (and (not copen) (!= dp 0)) (+ dp 13) 29) dn) (if (and (not copen) (!= dn 0)) (+ dn 12) 29) dp)
+                    3 (if (and (not copen) (== dn 0)) dp dt)) 9 dn)
+                  (lets no0 (get a (+ o 9) 0) nc0 (get a (+ cl 9) 0) use (if (and (>= nc0 2) (>= no0 2)) 2 1) no (- no0 use) nc (- nc0 use)
+                        nxo (get a (+ o 3) 0) x e y (+ e 14) pc (if (== nxo cl) x (get a (+ cl 4) 0)) p (get a (+ o 12) 0) p2 (if (== no 0) p o)
+                    (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set (set a x (if (== use 1) 8 10)) (+ x 3) nxo) (+ x 4) o) (+ o 3) x) (+ nxo 4) x)
+                      y (if (== use 1) 9 11)) (+ y 3) cl) (+ y 4) pc) (+ pc 3) y) (+ cl 4) y)
+                      (+ o 9) no) (+ cl 9) nc) (+ o 13) cl) (+ cl 12) o)
+                      (if (and (== no 0) (!= p 0)) (+ p 13) 29) cl) (if (== no 0) (+ cl 12) 29) p)
+                      (if (and (== nc 0) (!= p2 0)) (+ p2 13) 29) dn) (if (and (== nc 0) (!= dn 0)) (+ dn 12) 29) p2)
+                      3 (if (and (== nc 0) (== dn 0)) p2 dt)) 9 (if (== nc 0) dn cl)) 6 (+ e 28)))))))))
+      (set a 0 5))))))))
+(def md.inl ((s bytes) (refs db)) (arr int) ; the inline array of a paragraph's or heading's text, done
+  (while t 0 48 a (md.irun s (md.iinit s) refs) (!= (get a 0 0) 5) (md.irun s (arr (* 2 (len a)) i (get a i 0)) refs)))
+
+; ---------------------------------------------------------------- rendering
+; Output follows commonmark.js: a line break is added before and after block tags unless the last piece written was
+; exactly "\n" (nl), so every piece reports the nl it leaves.
+(rec md.cl (h bytes) (nl int))
+(def md.c-cr ((c md.cl)) md.cl (if (. md.cl nl c) c (new md.cl (bytes.concat (. md.cl h c) "\n") 1)))
+(def md.c-tag ((c md.cl) (t bytes)) md.cl (new md.cl (bytes.concat (. md.cl h c) t) 0))
+(def md.c-lit ((c md.cl) (t bytes)) md.cl (new md.cl (bytes.concat (. md.cl h c) t) (bytes.eq t "\n")))
+(def md.trim ((t bytes) a b) bytes
+  (let a2 (while u 0 (+ (- b a) 1) k a (and (< k b) (md.ws4 (bget t k 0))) (+ k 1))
+    (bytes.slice t a2 (while u 0 (+ (- b a2) 1) k b (and (> k a2) (md.ws4 (bget t (- k 1) 0))) (- k 1)))))
+(def md.ws4 (c) (or (or (== c 32) (== c 9)) (or (== c 10) (== c 13))))
+(def md.word ((t bytes)) bytes (let a (md.wsend t 0 (len t)) (bytes.slice t a (while u 0 (+ (len t) 1) k a (and (< k (len t)) (not (md.ws (bget t k 0)))) (+ k 1)))))
+(rec md.ip (h bytes) (nl int) (dis int))
+(def md.lit ((b bytes) dis) md.ip (new md.ip b (bytes.eq b "\n") dis))
+(rec md.lt (d bytes) (t bytes))
+(def md.lval ((s bytes) (a (arr int)) x (refs db)) md.lt ; a link's destination and title
+  (if (== (get a (+ x 7) 0) 1)
+    (let v (db-get refs (md.norm s (get a (+ x 1) 0) (get a (+ x 2) 0)) "") (let m (md.u32 v 0)
+      (new md.lt (bytes.slice v 4 (+ 4 m)) (bytes.slice v (+ 4 m) (len v)))))
+    (new md.lt (md.normurl (md.unesc s (get a (+ x 1) 0) (get a (+ x 2) 0) 1)) (if (>= (get a (+ x 5) 0) 0) (md.unesc s (get a (+ x 5) 0) (get a (+ x 6) 0) 1) ""))))
+(def md.atag ((d bytes) (t bytes) safe) bytes
+  (bytes.cat3 "<a" (bytes.concat (if (and safe (md.unsafe d)) "" (bytes.cat3 " href=\"" (md.esc d) "\"")) (if (> (len t) 0) (bytes.cat3 " title=\"" (md.esc t) "\"") "")) ">"))
+(def md.ipiece ((s bytes) (a (arr int)) (refs db) x fl) md.ip ; fl: safe | nl << 1 | images open << 2
+  (lets k (get a x 0) safe (band fl 1) nl (band (shr fl 1) 1) dis (shr fl 2) aa (get a (+ x 1) 0) bb (get a (+ x 2) 0) noop (new md.ip "" nl dis)
+    (if (== k 1) (md.lit (md.esc (bytes.slice s aa bb)) dis)
+    (if (== k 2) (md.lit (bytes (get a (+ x 9) 0) i (get a (+ x 8) 0)) dis)
+    (if (== k 3) (md.lit "\n" dis)
+    (if (== k 4) (if dis (new md.ip (if nl "" "\n") 1 dis) (new md.ip "<br />\n" 1 dis))
+    (if (== k 5) (let t (md.esc (md.nl2sp (bytes.slice s aa bb))) (if dis (md.lit t dis) (new md.ip (bytes.cat3 "<code>" t "</code>") 0 dis)))
+    (if (== k 6) (if dis noop (md.lit (if safe "<!-- raw HTML omitted -->" (bytes.slice s aa bb)) dis))
+    (if (== k 7) (md.lit (md.esc (md.ent-bytes s aa bb)) dis)
+    (if (and (>= k 8) (<= k 11)) (if dis noop (new md.ip (if (== k 8) "<em>" (if (== k 9) "</em>" (if (== k 10) "<strong>" "</strong>"))) 0 dis))
+    (if (== k 13) (if dis noop (new md.ip "</a>" 0 dis))
+    (if (== k 16)
+      (lets raw (md.unesc s aa bb 0) em (and (>= (md.idx raw 64) 0) (< (md.idx raw 58) 0)) d (md.normurl (if em (bytes.concat "mailto:" raw) raw)) t (md.esc raw)
+        (if dis (md.lit t dis) (new md.ip (bytes.cat3 (md.atag d "" safe) t "</a>") 0 dis)))
+    (if (and (== k 12) dis) noop
+    (if (and (== k 14) dis) (new md.ip "" nl (+ dis 1))
+    (if (and (== k 15) (> dis 1)) (new md.ip "" nl (- dis 1))
+      (let v (md.lval s a (if (== k 15) aa x) refs)
+        (if (== k 12) (new md.ip (md.atag (. md.lt d v) (. md.lt t v) safe) 0 dis)
+        (if (== k 14) (new md.ip (bytes.cat3 "<img src=\"" (if (and safe (md.unsafe (. md.lt d v))) "" (md.esc (. md.lt d v))) "\" alt=\"") 0 1)
+          (new md.ip (bytes.concat (if (> (len (. md.lt t v)) 0) (bytes.concat "\" title=\"" (md.esc (. md.lt t v))) "") "\" />") 0 0)))))))))))))))))))
+(rec md.io (p (arr bytes)) (k int) (x int) (dis int) (nl int))
+(def md.irender ((s bytes) (a (arr int)) (refs db) fl (pre bytes) (post bytes)) md.cl ; pre ++ the HTML of an inline array ++ post (fl: safe | nl << 1)
+  (let f (get a 25 0) (let m (+ (/ (- (get a 6 0) f) 14) 2)
+    (let r (while t 0 (+ m 1) st (new md.io (arr m i (if (== i 0) pre "")) 1 (get a (+ f 3) 0) 0 (shr fl 1)) (!= (. md.io x st) 0)
+             (lets x (. md.io x st) k (. md.io k st) q (md.ipiece s a refs x (bor (band fl 1) (bor (shl (. md.io nl st) 1) (shl (. md.io dis st) 2))))
+               (new md.io (set (. md.io p st) k (. md.ip h q)) (+ k 1) (get a (+ x 3) 0) (. md.ip dis q) (. md.ip nl q))))
+      (new md.cl (let k (. md.io k r) (flat (+ k 1) i (if (== i k) post (get (. md.io p r) i "")))) (if (> (len post) 0) 1 (. md.io nl r)))))))
+(def md.bclose (k d1 nl) md.cl
+  (let c0 (new md.cl "" nl)
+    (if (== k 1) (md.c-cr (md.c-tag (md.c-cr c0) "</blockquote>"))
+    (if (== k 2) (md.c-cr (md.c-tag (md.c-cr c0) (if (> d1 255) "</ol>" "</ul>")))
+    (if (== k 3) (md.c-cr (md.c-tag c0 "</li>")) c0)))))
+(def md.codepiece ((s bytes) (b (arr int)) x (c0 md.cl)) md.cl
+  (lets k (get b x 0) fa (get b (+ x 5) 0) fb (get b (+ x 6) 0)
+        info (if (== k 9) (let l (md.content s b fa (+ fa 4)) (let u (md.unesc l 0 (- (len l) 1) 1) (md.trim u 0 (len u)))) "")
+        w (md.word info) a2 (if (== k 9) (+ fa 4) fa)
+        cls (if (== (len w) 0) "" (bytes.cat3 " class=\"" (bytes.concat (if (bytes.starts-with w "language-") "" "language-") (md.esc w)) "\""))
+    (md.c-cr (md.c-tag (md.c-tag (md.c-lit (md.c-tag (md.c-tag (md.c-cr c0) "<pre>") (bytes.cat3 "<code" cls ">")) (md.esc (if (> fb a2) (md.content s b a2 fb) ""))) "</code>") "</pre>"))))
+(def md.textpiece ((s bytes) (b (arr int)) (refs db) fl x) md.cl ; a paragraph or heading
+  (lets k (get b x 0) c0 (new md.cl "" (shr fl 1))
+        full (if (== k 5) "" (md.content s b (get b (+ x 5) 0) (get b (+ x 6) 0)))
+        used (if (== k 5) 0 (md.refs-len full))
+        txt (if (== k 5) (md.trim s (get b (+ x 5) 0) (get b (+ x 6) 0)) (md.trim full used (len full)))
+    (if (and (== k 4) (and (> used 0) (== (len txt) 0))) c0
+      (lets gp (get b (+ (get b (+ x 1) 0) 1) 0)
+            tight (and (== k 4) (and (!= gp 0) (and (== (get b gp 0) 2) (== (get b (+ gp 9) 0) 0))))
+            tg (if (== k 4) "p" (bytes.concat "h" (bytes.format-int (get b (+ x 7) 0))))
+            c1 (if tight c0 (md.c-tag (md.c-cr c0) (bytes.cat3 "<" tg ">")))
+        (md.irender txt (md.inl txt refs) refs (bor (band fl 1) (shl (. md.cl nl c1) 1)) (. md.cl h c1) (if tight "" (bytes.cat3 "</" tg ">\n")))))))
+(def md.bpiece ((s bytes) (b (arr int)) (refs db) fl x) md.cl ; the opening of the node at x
+  (lets k (get b x 0) safe (band fl 1) c0 (new md.cl "" (shr fl 1)) d1 (get b (+ x 7) 0) d2 (get b (+ x 8) 0)
+    (if (== k 1) (md.c-cr (md.c-tag (md.c-cr c0) "<blockquote>"))
+    (if (== k 2) (md.c-cr (md.c-tag (md.c-cr c0) (if (> d1 255) (if (== d2 1) "<ol>" (bytes.cat3 "<ol start=\"" (bytes.format-int d2) "\">")) "<ul>")))
+    (if (== k 3) (md.c-tag c0 "<li>")
+    (if (== k 7) (md.c-cr (md.c-tag (md.c-cr c0) "<hr />"))
+    (if (or (== k 8) (== k 9)) (md.codepiece s b x c0)
+    (if (== k 10)
+      (let t (md.content s b (get b (+ x 5) 0) (get b (+ x 6) 0))
+        (md.c-cr (md.c-lit (md.c-cr c0) (if safe "<!-- raw HTML omitted -->" (if (== (bget t (- (len t) 1) 0) 10) (bytes.slice t 0 (- (len t) 1)) t)))))
+      (md.textpiece s b refs fl x)))))))))
+(rec md.bo (p (arr bytes)) (k int) (x int) (cur int) (nl int))
+(def md.render ((s bytes) (b (arr int)) (refs db) safe) bytes ; nodes in order; containers closed by walking up parents
+  (let e (get b 31 0)
+    (let r (while t 0 (+ e 8) st (new md.bo (arr (+ (/ e 2) 16) i "") 0 52 40 1) (or (< (. md.bo x st) e) (!= (. md.bo cur st) 40))
+             (lets x (. md.bo x st) cur (. md.bo cur st) k (. md.bo k st) nl (. md.bo nl st)
+               (if (and (< x e) (< (get b x 0) 0)) (new md.bo (. md.bo p st) k (+ x 4) cur nl)
+                 (if (or (>= x e) (!= cur (get b (+ x 1) 0)))
+                   (let q (md.bclose (get b cur 0) (get b (+ cur 7) 0) nl) (new md.bo (set (. md.bo p st) k (. md.cl h q)) (+ k 1) x (get b (+ cur 1) 0) (. md.cl nl q)))
+                   (let q (md.bpiece s b refs (bor safe (shl nl 1)) x) (new md.bo (set (. md.bo p st) k (. md.cl h q)) (+ k 1) (+ x 12) x (. md.cl nl q)))))))
+      (flat (. md.bo k r) i (get (. md.bo p r) i "")))))
+(def md.convert ((src bytes) safe) bytes (let s (md.prep src) (let b (md.blocks s) (md.render s b (md.refs s b) safe))))
+(def md.html ((src bytes)) bytes (md.convert src 0))
+(def md.safe ((src bytes)) bytes (md.convert src 1))
+(test md-blocks (bytes.eq (md.html "# T\n\n> q\n\n1. a\n2. b\n\n---\n    code\n") "<h1>T</h1>\n<blockquote>\n<p>q</p>\n</blockquote>\n<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n<hr />\n<pre><code>code\n</code></pre>\n"))
+(test md-loose (bytes.eq (md.html "- a\n\n- b\n") "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n"))
+(test md-emphasis (bytes.eq (md.html "*a **b** c* _d_ ***e***\n") "<p><em>a <strong>b</strong> c</em> <em>d</em> <em><strong>e</strong></em></p>\n"))
+(test md-links (bytes.eq (md.html "[a](/u \"t\") [b][r] ![i](/p.png) <http://x.y>\n\n[r]: /v\n") "<p><a href=\"/u\" title=\"t\">a</a> <a href=\"/v\">b</a> <img src=\"/p.png\" alt=\"i\" /> <a href=\"http://x.y\">http://x.y</a></p>\n"))
+(test md-fence (bytes.eq (md.html "```ruby x\na < b\n```\n") "<pre><code class=\"language-ruby\">a &lt; b\n</code></pre>\n"))
+(test md-entities (bytes.eq (md.html "&copy; &#35; &nope; `&amp;`\n") "<p>© # &amp;nope; <code>&amp;amp;</code></p>\n"))
+(test md-safe (bytes.eq (md.safe "<div>x</div>\n\n[a](javascript:x) <b>\n") "<!-- raw HTML omitted -->\n<p><a>a</a> <!-- raw HTML omitted --></p>\n"))
+(test md-tabs (bytes.eq (md.html ">\t\tfoo\n") "<blockquote>\n<pre><code>  foo\n</code></pre>\n</blockquote>\n"))
