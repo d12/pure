@@ -19,6 +19,7 @@ static void fmt_push(FN *l, FN *c) { if (!(l->nk & (l->nk - 1)) || !l->kid) l->k
 static int fmt_ws(int *blank) { int nl = 0; while (fmt_p < fmt_e && (*fmt_p == ' ' || *fmt_p == '\t' || *fmt_p == '\r' || *fmt_p == '\n')) { if (*fmt_p == '\n') { nl++; fmt_line++; } fmt_p++; } if (blank) *blank = nl >= 2; return nl; }
 static FN *fmt_item(int depth); static FN *fmt_parse(const char *s, size_t n);
 static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, const char *verb);
+static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, const char *verb); static void fmt_free(struct FN *n); static int fmt_is(struct FN *a, const char *s);
 static void fmt_seq(FN *l, int depth) { /* items up to ) or the end; depth 0: the top level */
     int first = 1;
     for (;;) { int blank, nl = fmt_ws(&blank); if (fmt_p >= fmt_e) { if (depth) { fmt_eline = l->line; snprintf(fmt_err, sizeof fmt_err, "unclosed ( (this one has no matching ))"); } return; }
@@ -107,9 +108,10 @@ static int fmt_paren_hint(const char *s, size_t n, int *in_line, char *head, siz
 }
 static void fmt_die_hint(const char *path) { /* added to any load error: the error may surface far from the slip */
     FILE *f = fopen(path, "rb"); if (!f) return; Buf b = { 0 }; char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, f)) > 0) bput(&b, t, k); fclose(f); if (!b.p) return;
-    if (fmt_fix_parens(b.p, b.n, path, 0, "")) { fmt_fix_parens(b.p, b.n, path, stderr, "hint: add"); free(fo.p);
-        fprintf(stderr, "%s: hint: `pure fmt --fix-parens %s` makes exactly these edits\n", path, path); free(b.p); return; }
-    free(fo.p);
+    int le = fmt_locate(b.p, b.n, path, stderr, "hint"); Buf L = fo;
+    if (fmt_fix_parens(L.p, L.n, path, 0, "")) { free(fo.p); fmt_fix_parens(L.p, L.n, path, stderr, "hint: add"); le = 1; }
+    free(fo.p); free(L.p);
+    if (le) { fprintf(stderr, "%s: hint: `pure fmt --fix-parens %s` makes exactly these edits\n", path, path); free(b.p); return; }
     char head[48]; int in, l = fmt_paren_hint(b.p, b.n, &in, head, sizeof head);
     if (l) fprintf(stderr, "%s:%d: hint: this line is indented as if it were outside the (%s form opened at line %d, but the parens put it inside: is a paren misplaced? (pure fmt shows the nesting)\n", path, l, head, in);
 }
@@ -136,6 +138,68 @@ static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, 
     if (depth) { if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of the line: the (%.*s form opened at line %d is not closed at the end of the file\n", path, cl, verb, depth, topn, tops, top);
         Buf t = { 0 }; bput(&t, fo.p + code, fo.n - code); fo.n = code; for (int k = 0; k < depth; k++) bput(&fo, ")", 1); bput(&fo, t.p, t.n); free(t.p); edits++; }
     return edits;
+}
+/* Argument counts the reader enforces, for telling a right repair from a wrong one: closing a run of ))) one line early
+ * or late still reads, but leaves some if with 2 or 4 parts.  (arr and bytes are left out: they are also type names.) */
+static int fmt_arity_bad(FN *l) {
+    if (!l || l->k != 1) return 0; int bad = 0, m = 0; FN *h = 0;
+    for (int i = 0; i < l->nk; i++) { if (l->kid[i]->k == 2) continue; if (!m) h = l->kid[i]; m++; bad += fmt_arity_bad(l->kid[i]); }
+    if (!h || h->k != 0) return bad;
+    static const struct { const char *s; int n; } tb[] = { { "if", 3 }, { "and", 2 }, { "or", 2 }, { "not", 1 }, { "let", 3 }, { "len", 1 }, { "get", 3 }, { "bget", 3 },
+        { "flat", 3 }, { "for", 6 }, { "while", 7 }, { "set", 3 }, { "bset", 3 }, { ".", 3 }, { "+", 2 }, { "*", 2 }, { "==", 2 }, { "!=", 2 }, { "<", 2 }, { "<=", 2 }, { ">", 2 }, { ">=", 2 } };
+    for (size_t i = 0; i < sizeof tb / sizeof *tb; i++) if (fmt_is(h, tb[i].s)) return bad + (m - 1 != tb[i].n);
+    if (fmt_is(h, "lets")) return bad + (m < 4 || m % 2);
+    return bad;
+}
+/* Where in a top-level form a miscounted run of ) is.  Agents edit by replacing text, so the slip is a run of ) at the
+ * end of some line inside the form, not at its end where the column-0 rule (fmt_fix_parens) puts the repair.  For each
+ * form whose count is off by 1 or 2, try the edit at the end of every line of it: keep the edits after which the form
+ * reads as one form and the fewest fixed-arity forms (if, let, and, or, ...) have the wrong number of parts.  One such
+ * line: apply it (into fo) and report it; several: report up to three and apply nothing.  Returns the edits applied. */
+static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, const char *verb) {
+    Buf r = { 0 }; bput(&r, "", 0); int edits = 0; size_t i = 0, done = 0;
+    while (i < n) {
+        size_t a = i; int bal = 0, line0 = 1; for (size_t k = 0; k < a; k++) line0 += s[k] == '\n';
+        size_t j = a; int first = 1;   /* the form: from a ( in column 0 to the next one */
+        for (; j < n; j++) { char c = s[j];
+            if (c == '(' && (j == 0 || s[j - 1] == '\n') && !first) break;
+            if (c == '(' && (j == 0 || s[j - 1] == '\n')) first = 0;
+            if (c == ';') { while (j < n && s[j] != '\n') j++; continue; }
+            if (c == '"') { for (j++; j < n && s[j] != '"'; j++) if (s[j] == '\\') j++; continue; }
+            if (c == '(') bal++; else if (c == ')') bal--; }
+        i = j;
+        if (first || !bal || bal > 2 || bal < -2) continue;
+        /* the end of the code on each line of the form */
+        size_t ends[4096]; int lines[4096], ne = 0, ln = line0; size_t ce = 0; int has = 0;
+        for (size_t k = a; k < j && ne < 4096; k++) { char c = s[k];
+            if (c == '\n') { if (has) { ends[ne] = ce; lines[ne++] = ln; } has = 0; ln++; continue; }
+            if (c == ';') { while (k + 1 < j && s[k + 1] != '\n') k++; continue; }
+            if (c == '"') { for (k++; k < j && s[k] != '"'; k++) if (s[k] == '\\') k++; }
+            else if (c == ' ' || c == '\t' || c == '\r') continue;
+            ce = k + 1; has = 1; }
+        if (has && ne < 4096) { ends[ne] = ce; lines[ne++] = ln; }
+        int best = 1 << 30, nb = 0, bl[3] = { 0 }; size_t bo[3] = { 0 };
+        Buf t = { 0 };
+        for (int e = 0; e < ne; e++) { size_t at = ends[e];
+            if (bal < 0) { int run = 0; while (run < -bal && at - run > a && s[at - run - 1] == ')') run++; if (run < -bal) continue; }
+            t.n = 0; bput(&t, s + a, at - a - (bal < 0 ? -bal : 0)); if (bal > 0) for (int q = 0; q < bal; q++) bput(&t, ")", 1); bput(&t, s + at, j - at);
+            FN *top = fmt_parse(t.p, t.n); int lists = 0; for (int q = 0; q < top->nk; q++) lists += top->kid[q]->k == 1;
+            if (*fmt_err || lists != 1) { fmt_free(top); continue; }
+            int v = 0; for (int q = 0; q < top->nk; q++) v += fmt_arity_bad(top->kid[q]); fmt_free(top);
+            if (v < best) { best = v; nb = 0; }
+            if (v == best) { if (nb < 3) { bl[nb] = lines[e]; bo[nb] = at; } nb++; } }
+        free(t.p); *fmt_err = 0;
+        if (!nb || nb > 3) continue;
+        FN *h0 = 0; const char *hs = s + a + 1; int hn = 0; while (a + 1 + hn < j && hn < 40 && !strchr(" \n\t\r()", hs[hn])) hn++; (void)h0;
+        int hl = hn; const char *nm = hs + hn; while (nm < s + j && *nm == ' ') nm++; int nn = 0; while (nm + nn < s + j && nn < 40 && !strchr(" \n\t\r()", nm[nn])) nn++;
+        if (nb == 1) {
+            bput(&r, s + done, bo[0] - (bal < 0 ? -bal : 0) - done); if (bal > 0) for (int q = 0; q < bal; q++) bput(&r, ")", 1); done = bo[0]; edits++;
+            if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of this line: in the (%.*s %.*s form (line %d), the only line where that leaves every if, let, and, or with its number of parts\n",
+                path, bl[0], bal > 0 ? (strcmp(verb, "added") ? "hint: add" : "added") : (strcmp(verb, "added") ? "hint: remove" : "removed"), bal > 0 ? bal : -bal, hl, hs, nn, nm, line0); }
+        else if (rep) { fprintf(rep, "%s:%d: hint: the (%.*s %.*s form is %d ) %s; the run of ) to %s is at the end of line", path, bl[0], hl, hs, nn, nm, bal > 0 ? bal : -bal, bal > 0 ? "short" : "over", bal > 0 ? "lengthen" : "shorten", line0);
+            for (int q = 0; q < nb; q++) fprintf(rep, "%s %d", q ? (q == nb - 1 ? " or" : ",") : "", bl[q]); fprintf(rep, "\n"); }
+    }
+    bput(&r, s + done, n - done); fo = r; return edits;
 }
 /* the tokens that matter (parens, atoms, strings, comments' text), for the check that formatting changed nothing else */
 static void fmt_toks(FN *n, Buf *b) { if (n->k == 1) { bput(b, "(", 1); for (int i = 0; i < n->nk; i++) { fmt_toks(n->kid[i], b); bput(b, "\x01", 1); } bput(b, ")", 1); } else bput(b, n->t, n->n); }
@@ -166,7 +230,8 @@ static int fmt_main(int argc, char **argv) {
         nfiles++; const char *path = argv[i]; size_t n; char *s;
         if (!strcmp(path, "-")) { Buf b = { 0 }; char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, stdin)) > 0) bput(&b, t, k); s = b.p ? b.p : strdup(""); n = b.n; path = "<stdin>"; }
         else s = read_file(path, &n);
-        if (parens == 2) { int e = fmt_fix_parens(s, n, path, strcmp(path, "<stdin>") ? stdout : stderr, "added");
+        if (parens == 2) { FILE *rp = strcmp(path, "<stdin>") ? stdout : stderr; int e = fmt_locate(s, n, path, rp, "added"); Buf L = fo; free(s); s = L.p; n = L.n;
+            e += fmt_fix_parens(s, n, path, rp, "added");
             if (e && strcmp(path, "<stdin>")) { char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.fmt%d", path, (int)getpid()); FILE *f = fopen(tmp, "wb");
                 if (!f || fwrite(fo.p, 1, fo.n, f) != fo.n || fclose(f)) die("cannot write %s", tmp); struct stat st; if (!stat(path, &st)) chmod(tmp, st.st_mode & 07777); if (rename(tmp, path)) die("cannot replace %s", path); }
             else if (!strcmp(path, "<stdin>")) fwrite(fo.p, 1, fo.n, stdout);

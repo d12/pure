@@ -184,7 +184,7 @@ The library functions a text-processing program needs (`build/pure map lib/text.
 | totals over a tree of names (`a:b:c`) | map `:` to `\x00` so a bytewise sort puts each subtree right after its node; sort once, `bytes.scan-sum` the amounts, and a node's total is the sum over `[lower(name), lower(name ++ "\x01"))` by two `sort.lower-bytes` |
 | build a list | compute its length, then `(arr n i ...)`; or make an `(arr n i PIECES)` of arrays and `sys.flatten` it. Appending in a `for` copies the array on each step (O(n²)) |
 
-**Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix (`hint: add 2 ) at the end of the line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
+**Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix, naming the line inside the form where the run is short or long (`hint: add 1 ) at the end of this line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
 ## 8. A JSON server with storage
 
