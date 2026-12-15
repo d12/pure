@@ -555,6 +555,7 @@
         (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (conv-create x tid)))
       (route.post q "/api/gyms/:gym/teams/:team/former_member/notes/:note_id/report") (former-note-route x)
       (route.get q "/api/gyms/:gym/teams/:team/former_member") (former-show x)
+      (or (route.get q "/api/gyms/:gym/teams/:team/former_members") (route.post q "/api/gyms/:gym/teams/:team/former_members/:id/revoke")) (fm-route x)
       (or (route.post q "/api/gyms/:gym/teams/:team/messages/:id/report") (route.get q "/api/gyms/:gym/teams/:team/messages/:id/report_recipients"))
         (let tid (conv-team x) (if (<= tid 0) (team-gate x tid) (msg-report-route x tid)))
       (route.post q "/api/gyms/:gym/teams/:team/conversations/:id/messages")
