@@ -111,6 +111,49 @@
                                             c1)))))))))
                 (new dwr (for j 0 (len rs) e d2 (team_charge_payments.del e (. team_charge_payments id (get rs j (zero team_charge_payments))))) "" ref)))))))))))))))
 
+;; ---- reminders
+(def overdue-of ((c mq) a td) (arr team_charges) ; TeamCharge.overdue_on(today) for one athlete
+  (let cs (team-charges (. mq d c) (. teams id (. mq t c)))
+    (keep-ch cs (search.compact (arr (len cs) i i) (arr (len cs) i (let ch (get cs i (zero team_charges))
+      (and (== (. team_charges athlete_membership_id ch) a) (c-st ch "open") (< (. team_charges due_on ch) td) (> (- (. team_charges amount_cents ch) (. team_charges paid_cents ch)) 0))))))))
+(def remind-text ((c mq) (m team_memberships) (ov (arr team_charges)) (lg bytes) own) bytes ; DuesNotifications.description
+  (let d (. mq d c) (let nm (if (users.has d (. team_memberships user_id m)) (. users name (users.get d (. team_memberships user_id m))) "")
+    (let first (if (or (== (len nm) 0) (bytes.eq nm "Unknown")) nm (first-word nm))
+      (let k (bytes.concat (if (> (len ov) 1) "tdn.reminder_several" "tdn.reminder") (if own "_own" ""))
+        (bytes.cat3 (. teams name (. mq t c)) ": "
+          (ae.fill (ae.fill (ae.fill (ae.text lg k) "name" first) "amount" (money (for i 0 (len ov) s 0 (+ s (c-owed (get ov i (zero team_charges))))) (. team_charges currency (get ov 0 (zero team_charges)))))
+            "count" (bytes.format-int (len ov)))))))))
+(rec rmd (d db) (sent int) (skip int) (none int)) ; remind!'s db and counts
+(def du-remind-one ((q dq) (r rmd) a) rmd ; DuesNotifications.remind! for athlete a
+  (let c (. dq c q) (let d (. rmd d r) (let m (team_memberships.get d a)
+    (let us (let ps (sort.ints (uniq-ints (payer-users c (arr 1 i a))))
+              (search.compact ps (arr (len ps) i (let u (get ps i 0) (and (> u 0) (!= u (. mq uid c)) (users.has d u) (. users notification_settings_teams (users.get d u)) (gated-user c u))))))
+      (let ov (overdue-of c a (. dq td q))
+        (if (or (== (len us) 0) (== (len ov) 0)) (new rmd d (. rmd sent r) (. rmd skip r) (+ (. rmd none r) 1))
+          (new rmd (for i 0 (len us) dd d (let u (get us i 0) (let usr (users.get dd u) (let lg (if (has-lang (. users locale usr)) (. users locale usr) "en")
+                     (case notifications.saved (notifications.save dd (with notifications (notifications.blank) (id (notifications.next-id dd)) (type "Notification::TeamDuesReminder") (user_id u)
+                         (post_type "TeamMembership") (post_id a) (created_at (. mq now c)) (updated_at (. mq now c))
+                         (generic_description (trunc255 (remind-text c m ov lg (== (. team_memberships user_id m) u))))))
+                       (ok (d2) d2) (taken (z) dd))))))
+            (+ (. rmd sent r) 1) (. rmd skip r) (. rmd none r)))))))))
+(def remind-all ((x cx) (q dq)) rmd ; Teams::Dues.remind!
+  (let c (. dq c q) (let d (dq-d q) (let rq (. cx q x)
+    (let b (. http.request body rq) (let only (and (params.json-body rq) (>= (json.field b 0 "athlete_ids") 0)) (let want (body-ints rq "athlete_ids")
+      (let cs (team-charges d (dq-tid q))
+        (let ids (sort.ints (uniq-ints (arr (len cs) i (let ch (get cs i (zero team_charges)) (let a (. team_charges athlete_membership_id ch)
+                   (if (and (c-st ch "open") (< (. team_charges due_on ch) (. dq td q)) (> (- (. team_charges amount_cents ch) (. team_charges paid_cents ch)) 0)
+                            (team_memberships.has d a) (bytes.eq (. team_memberships status (team_memberships.get d a)) "active") (or (not only) (in-ints want a))) a 0))))))
+          (for i 0 (len ids) r (new rmd d 0 0 0) (let a (get ids i 0)
+            (if (<= a 0) r
+              (or (!= (manual-at q a) (pg.none)) (!= (auto-at q a) (pg.none))) (new rmd (. rmd d r) (. rmd sent r) (+ (. rmd skip r) 1) (. rmd none r))
+              (du-remind-one (new dq (with mq c (d (. rmd d r))) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q)) r a)))))))))))))
+(def remind-write ((x cx) (q dq)) http.tx
+  (let r (remind-all x q) (let d (. rmd d r)
+    (let j (json.bytes (dues-json x (new dq (with mq (. dq c q) (d d)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))
+      (tx d (http.json 200 (bytes.concat (bytes.slice j 0 (- (len j) 1))
+        (bytes.cat3 (bytes.concat ",\"reminded_count\":" (bytes.format-int (. rmd sent r))) (bytes.concat ",\"skipped_count\":" (bytes.format-int (. rmd skip r)))
+          (bytes.cat3 ",\"no_contact_count\":" (bytes.format-int (. rmd none r)) "}")))))))))
+
 ;; ---- routes
 (def dues-write ((x cx) (q dq) (r dwr) code) http.tx
   (let d (. dwr d r)
@@ -125,13 +168,14 @@
             (ok-json d j)))))))
 (def duesw-calls ((x cx)) http.tx
   (let q (. cx q x)
-    (if (or (route.post q "/api/gyms/:gym/teams/:team/dues/payments") (route.post q "/api/gyms/:gym/teams/:team/dues/payments/:reference/undo"))
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/dues/payments") (route.post q "/api/gyms/:gym/teams/:team/dues/payments/:reference/undo") (route.post q "/api/gyms/:gym/teams/:team/dues/remind"))
         (let tid (team-at x)
           (if (<= tid 0) (team-gate x tid)
             (let dq0 (dq-of x tid) (let d (dq-d dq0)
               (if (not (or (. dq coach dq0) (payer dq0))) (fail d 404 (team-error x "common.not_found"))
                 (not (. dq coach dq0)) (fail d 403 (team-error x "common.coaches_only"))
                 (!= (. teams archived_at (. mq t (. dq c dq0))) (pg.none)) (fail d 422 (team-error x "common.team_archived"))
+                (route.post q "/api/gyms/:gym/teams/:team/dues/remind") (remind-write x dq0)
                 (route.post q "/api/gyms/:gym/teams/:team/dues/payments") (dues-write x dq0 (record-payment x dq0) 201)
                 (dues-write x dq0 (undo-payment x dq0 (route.seg q 8)) 200))))))
       (profile-calls x))))
