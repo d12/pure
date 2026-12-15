@@ -136,3 +136,5 @@
 (prove cookie-value-safe ((s bytes) i) (or (< i 0) (>= i (len s)) (cookie.octet (bget (cookie.clean-value s) i 0))))
 (prove cookie-name-safe ((s bytes) i) (or (< i 0) (>= i (len (cookie.clean-name s))) (cookie.token-char (bget (cookie.clean-name s) i 0))))
 (prove wrong-csrf-cross-site-with-token ((f session.found) ok) (case session.auth (session.verdict f 0 1 ok) (anon () 0) (user (s) 1) (forbidden () 0)))
+(test mac-sha1-held-key ; HMAC-SHA1 under the held key: 20 bytes, depends on the key name and the message
+  (and (== (len (mac-sha1 "session" "abc")) 20) (not (bytes.eq (mac-sha1 "session" "abc") (mac-sha1 "other" "abc"))) (not (bytes.eq (mac-sha1 "session" "abc") (mac-sha1 "session" "abd")))))
