@@ -1,0 +1,108 @@
+; load: lib/list.pure examples/app/feed.pure
+; bundle: feed fc.main
+; The feed's home page in the browser: a Wasm island (docs/frontend-wasm.md, "One codebase") over the post form and
+; the timeline.  It is the same code as the server's: the island holds the viewer's slice of the database
+; (home-slice: a db, lib/wdb.pure in Wasm) and renders it with the server's own `timeline`, so the server renders
+; the island's first view and the module resumes it without a change.  Posting runs the server's own write
+; (run-act -> add-post: the post table's checks, the timeline rows) on the slice at once, so the post shows before
+; the server answers and while offline; the call waits in the outbox (framework/sync.pure), and POST /sync runs the
+; same call on the real database and answers with the fresh slice, which replaces the island's.  New posts by
+; people the viewer follows arrive on the feed channel (/cable) and the island fetches its slice again (GET /sync).
+; There is no hand-written API: only a call's arguments cross, and the server decides as the session's user.
+;   pure wasm examples/app/client.pure -o DIR/feed.wasm --step fc.main --gzip   (tools/bundle.py: bundle "feed")
+(rec fc.model (me int) (v view) (base db) (box outbox.state) (draft bytes) (problem int) (now int) (tok bytes))
+(def fc.boot ((flags bytes)) fc.model ; flags: {"me","loc","zone" (hex record),"slice" (sync.pack),"device","csrf"}
+  (new fc.model (json.get-int flags "me" -1) (new view (json.get-int flags "loc" (i18n.en)) (zone.read (json.get-str flags "zone")))
+    (sync.unpack (json.get-str flags "slice")) (outbox.new (json.get-str flags "device")) "" 0 0 (json.get-str flags "csrf")))
+(def fc.flags ((d db) uid (tok bytes) (v view) (device bytes)) bytes ; the server's side of fc.boot
+  (json.bytes (json.obj (jf+ (jf+ (jf+ (jf "me" (json.int uid)) (jf "loc" (json.int (. view loc v)))) (jf+ (jf "zone" (json.str (bytes.hex (. view zone v)))) (jf "slice" (json.str (sync.pack (home-slice d uid))))))
+    (jf+ (jf "device" (json.str device)) (jf "csrf" (json.str tok)))))))
+; what the page shows: the slice from the last answer with the calls still queued run over it, in order
+(def fc.shown ((m fc.model)) db
+  (let cs (sync.calls (. fc.model box m)) (for i 0 (min (len cs) 1000) d (. fc.model base m) (run-db d (. fc.model me m) (act-of (get cs i "")) (. fc.model now m)))))
+
+(sum fc.event (none) (input (v bytes)) (add) (box (e outbox.event)) (slice (status int) (body bytes)) (live (s ui.sock)))
+(def fc.decode ((e ui.ev)) fc.event
+  (if (ui.is e "fc.input") (make fc.event input (. ui.ev value e)) (ui.is e "fc.add") (make fc.event add)
+    (ui.is e "fc.slice") (make fc.event slice (ui.arg e) (. ui.ev value e)) (ui.is e "fc.live") (make fc.event live (ui.sock-of "fc.live" e))
+      (make fc.event box (outbox.decode "fc" e))))
+(rec fc.step (model fc.model) (box outbox.step) (fx (arr ui.fx)))
+; problem: 0 none, 1 or 2 the post table's rule (post.rule-index + 1) the island found before sending, 3 the server refused
+(def fc.answered ((m fc.model) (s outbox.step)) fc.step ; a call answered: the server's slice replaces the island's
+  (let st (. outbox.step status s) (let fresh (and (. outbox.step done s) (> (len (. outbox.step body s)) 0))
+    (new fc.step (with fc.model m (box (. outbox.step state s)) (base (if fresh (sync.unpack (. outbox.step body s)) (. fc.model base m)))
+        (problem (if (and (. outbox.step done s) (>= st 400)) 3 (. fc.model problem m)))) s (ui.none)))))
+(def fc.rule ((m fc.model) (body bytes)) ; the post table's checks, on the post this call would save: 0 if it passes
+  (let p (new post 0 (. fc.model me m) (. fc.model now m) body) (let d (. fc.model base m)
+    (if (post.ok d p) 0 (+ 1 (if (post.ok.body-length d p) 1 0))))))
+(def fc.update ((m fc.model) (e fc.event)) fc.step
+  (case fc.event e
+    (none () (fc.answered m (outbox.update (. fc.model box m) (make outbox.event none))))
+    (input (v) (new fc.step (with fc.model m (draft v)) (outbox.stay (. fc.model box m)) (ui.none)))
+    (add () (let w (fc.rule m (. fc.model draft m)) (if (> w 0) (new fc.step (with fc.model m (problem w)) (outbox.stay (. fc.model box m)) (ui.none))
+      (fc.answered (with fc.model m (draft "") (problem 0)) (outbox.update (sync.send (. fc.model box m) (act-bytes (make act post (. fc.model draft m)))) (make outbox.event none))))))
+    (box (b) (fc.answered m (outbox.update (. fc.model box m) b)))
+    (slice (st body) (new fc.step (if (== st 200) (with fc.model m (base (sync.unpack body))) m) (outbox.stay (. fc.model box m)) (ui.none)))
+    (live (s) (new fc.step m (outbox.stay (. fc.model box m)) (case ui.sock s
+      (open () (ui.one (make ui.fx say "fc.live" (bytes.cat3 "{\"command\":\"subscribe\",\"channel\":\"feed\",\"after\":" (bytes.format-int (- (post.next-id (. fc.model base m)) 1)) "}"))))
+      (message (t) (ui.one (make ui.fx fetch "fc.slice" "GET" "/sync" "" ""))) (none () (ui.none)) (closed (c) (ui.none)))))))
+
+(def fc.words (loc k) bytes ; the island's own words (the rest are the page's catalog, t)
+  (bytes.split-nth (if (== loc (i18n.fr)) "Publier|1 à 280 octets|pas seulement des espaces|refusé par le serveur|Hors ligne : en attente|Envoi…"
+    "Post|1-280 bytes|not only spaces|refused by the server|Offline: waiting|Sending…") 124 k))
+(def fc.status ((m fc.model)) bytes
+  (let b (. fc.model box m) (let n (outbox.count b) (let loc (. view loc (. fc.model v m))
+    (if (> (. fc.model problem m) 0) (fc.words loc (. fc.model problem m))
+      (== n 0) "" (not (. outbox.state online b)) (bytes.cat3 (fc.words loc 4) " " (bytes.format-int n)) (fc.words loc 5))))))
+(def fc.view ((m fc.model)) html
+  (let loc (. view loc (. fc.model v m))
+    (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "csrf-token") (html.attr "content" (. fc.model tok m))))
+      (html.el "form" (html.attrs3 (html.attr "method" "post") (html.attr "action" "/new") (ui.on "fc.add"))
+        (html.cat4 (html.hidden "authenticity_token" (. fc.model tok m))
+          (html.el "textarea" (html.attrs3 (html.attr "name" "body") (html.attr "maxlength" "280") (ui.on "fc.input")) (html.text (. fc.model draft m)))
+          (html.button (fc.words loc 0))
+          (html.el "p" (html.attrs+ (html.attr "role" "status") (html.attr "class" "sync")) (html.text (fc.status m)))))
+      (timeline (fc.shown m) (. fc.model me m) (. fc.model v m)))))
+
+(rec fc.in (state fc.model) (in bytes) (now int))
+(rec fc.out (state fc.model) (out bytes))
+(def fc.main ((x fc.in)) fc.out
+  (let m (with fc.model (. fc.in state x) (now (. fc.in now x))) (let e (ui.event (. fc.in in x))
+    (if (ui.is e "init") (let b (with fc.model (fc.boot (. ui.ev value e)) (now (. fc.in now x)))
+        (new fc.out b (ui.out (fc.view b) (arr 2 i (if (== i 0) (outbox.restore "fc") (make ui.fx socket "fc.live" "/cable"))))))
+      (let s (fc.update m (fc.decode e)) (let n (. fc.step model s)
+        (new fc.out n (ui.out (fc.view n) (list.concat<ui.fx> (outbox.fx "fc" (. fc.model box m) (. fc.step box s)) (. fc.step fx s))))))))))
+; the server's side: the island inside the signed-in page, its first view rendered here (the module's first step)
+(def fc.island ((d db) uid (tok bytes) (v view) (device bytes)) html
+  (let flags (fc.flags d uid tok v device) (ui.mount "/feed.wasm" flags 0 (fc.view (fc.boot flags)))))
+
+; ---- tests: the island driven by messages, against the feed's own fixtures (world: ada session 1, bob 2 follows ada)
+(def fc.t-boot (uid) fc.model (fc.boot (fc.flags (world) uid "tok" (new view (i18n.en) (zone.utc)) "dev")))
+(def fc.t-step ((m fc.model) (msg bytes)) fc.model (. fc.out state (fc.main (new fc.in m msg 9000))))
+(def fc.t-page ((m fc.model)) bytes (html.bytes (fc.view m)))
+(def fc.t-post ((m fc.model) (t bytes)) fc.model (fc.t-step (fc.t-step m (ui.msg "fc.input" "" t)) (ui.msg "fc.add" "" "")))
+(def fc.t-line ((m fc.model)) bytes (html.bytes (timeline (fc.shown m) (. fc.model me m) (. fc.model v m)))) ; the timeline as the page shows it
+(test fc-slice-renders-like-the-server ; the island's timeline from its slice is the server's from the whole database
+  (and (bytes.eq (html.bytes (timeline (home-slice (world) 2) 2 (new view (i18n.en) (zone.utc)))) (html.bytes (timeline (world) 2 (new view (i18n.en) (zone.utc)))))
+    (bytes.eq (html.bytes (timeline (home-slice (world) 1) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))) (html.bytes (timeline (world) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))))))
+(test fc-slice-keeps-secrets (let s (home-slice (world) 2) ; no password hash, no session, no email, no one else's timeline
+  (and (bytes.eq (. user pw (user.get s 1)) "") (and (== (token.count s) 0) (and (== (email.count s) 0) (== (inbox.user.count s 3) 0))))))
+(test fc-post-shows-at-once (let m (fc.t-post (fc.t-boot 2) "fresh <b>news</b>")
+  (and (bytes.contains (fc.t-page m) "bob</a>: fresh &lt;b&gt;news&lt;/b&gt;") (and (== (outbox.count (. fc.model box m)) 1) (bytes.contains (fc.t-page m) "3 posts")))))
+(test fc-server-answer-replaces-the-slice ; the answer is the server's slice after the same call: the timeline shown is unchanged
+  (let m (fc.t-post (fc.t-boot 1) "third") (let o (sync-post (world) 1 (new req "POST" "/sync" "" (. outbox.item body (outbox.head (. fc.model box m))) "" 9000 "" "" "" "" "" "" "" 0))
+    (let m2 (fc.t-step m (ui.msg "fc.sent" (bytes.format-int (http.status (. res http o))) (http.body (. res http o))))
+      (and (== (outbox.count (. fc.model box m2)) 0) (and (bytes.eq (fc.t-line m2) (fc.t-line m)) (bytes.eq (html.bytes (timeline (. res db o) 1 (. fc.model v m2))) (html.bytes (timeline (fc.shown m2) 1 (. fc.model v m2))))))))))
+(test fc-refuses-what-the-table-refuses (let m (fc.t-post (fc.t-boot 2) "   ")
+  (and (== (outbox.count (. fc.model box m)) 0) (and (== (. fc.model problem m) 2) (bytes.contains (fc.t-page m) "not only spaces")))))
+(test fc-offline-waits (let m (fc.t-post (fc.t-step (fc.t-boot 2) (ui.msg "net" "0" "")) "later")
+  (and (bytes.contains (fc.t-page m) "Offline: waiting 1") (bytes.contains (fc.t-page m) "bob</a>: later"))))
+(test fc-server-view-is-the-first-step (let flags (fc.flags (world) 2 "tok" (new view (i18n.en) (zone.utc)) "dev")
+  (bytes.eq (ui.view-of (. fc.out out (fc.main (new fc.in (fc.boot "") (ui.init flags) 0)))) (html.bytes (fc.view (fc.boot flags))))))
+; the island sends only posts the post table accepts (the server runs the same table checks again on its own copy)
+(prove fc-queues-only-valid-posts ((m fc.model))
+  (let s (fc.update m (make fc.event add)) (let b (. fc.model box m)
+    (or (<= (outbox.count (. fc.model box (. fc.step model s))) (outbox.count b))
+      (post.ok (. fc.model base m) (new post 0 (. fc.model me m) (. fc.model now m) (. fc.model draft m)))))))
+(prove wrong-fc-queues-anything ((m fc.model))
+  (<= (outbox.count (. fc.model box (. fc.step model (fc.update m (make fc.event add))))) (outbox.count (. fc.model box m))))
