@@ -1,0 +1,77 @@
+; A team's head coach settings outside the edit form (Api::Teams::TeamsController): the gym's time zone, archiving and
+; unarchiving the team. The archive's emails (former access granted, the managers' alert) and pushes are not sent.
+(def ta-zone-ok ((z bytes)) ; Teams::Calendar.zone_choices includes z: an IANA city zone in one of the areas
+  (and (> (tz.find z) -1) (> (bytes.index-of-byte z 47) 0)
+    (in-csv "Africa,America,Antarctica,Arctic,Asia,Atlantic,Australia,Europe,Indian,Pacific" (bytes.split-nth z 47 0))))
+(def ta-shift (t (fz bytes) (tz bytes)) ; Teams::Calendar.rezone!'s SQL: the same wall clock time in the new zone
+  (if (== t (pg.none)) t
+    (let w (+ t (* 1000 (tz.offset (tz.zone fz) t))) (let o1 (tz.offset (tz.zone tz) w) (let n (- w (* 1000 o1))
+      (- w (* 1000 (tz.offset (tz.zone tz) n))))))))
+(def ta-time-zone ((x cx) (q dq)) http.tx ; POST .../time_zone { time_zone }
+  (let c (. dq c q) (let d (. mq d c) (let z (body-str (. cx q x) "time_zone") (let g (. mq g c) (let now (. mq now c)
+    (if (not (ta-zone-ok z)) (fail d 422 (team-error x "teams.unknown_time_zone"))
+      (let from (gym-zone g)
+        (let d1 (if (bytes.eq (. gyms time_zone g) z) d (case gyms.saved (gyms.save d (with gyms g (time_zone z) (updated_at now))) (ok (d2) d2) (taken (k) d)))
+          (let d3 (if (bytes.eq from z) d1
+                    (let nt (min (teams.by-gym.count d1 (. gyms id g)) 1000)
+                      (for i 0 nt dd d1 (let tid (. teams id (teams.by-gym.nth dd (. gyms id g) i))
+                        (let ne (min (team_events.by-team.count dd tid) 20000) (let es (arr ne j (team_events.by-team.nth dd tid j))
+                          (for j 0 ne de dd (let e (get es j (zero team_events))
+                            (case team_events.saved (team_events.save de (with team_events e (starts_at (ta-shift (. team_events starts_at e) from z)) (ends_at (ta-shift (. team_events ends_at e) from z))))
+                              (ok (d4) d4) (taken (k) de))))))))))
+            (let t (teams.get d3 (. teams id (. mq t c))) (ok-json d3 (team-shape d3 t (. mq uid c) (imgs x) now)))))))))))))
+(def ta-jarr ((a (arr int))) bytes (bytes.cat3 "[" (bytes.join (arr (len a) i (bytes.concat (if (> i 0) ", " "") (bytes.format-int (get a i 0))))) "]")) ; a jsonb array as Postgres prints it
+(def ta-archived-event ((c mq) (d db)) db ; Teams::Messages.team_archived!'s log row: conversations with messages, reports, who is involved
+  (let tid (. teams id (. mq t c)) (let nc (min (team_conversations.by-team_id.count d tid) 5000)
+    (let cs (arr nc i (team_conversations.by-team_id.nth d tid i))
+      (let live (search.compact (arr nc i i) (arr nc i (!= (. team_conversations last_message_at (get cs i (zero team_conversations))) (pg.none))))
+        (let coaches (arr (len live) i (. team_memberships user_id (mem c (. team_conversations coach_membership_id (get cs (get live i 0) (zero team_conversations))))))
+          (let rep (arr nc i (let cid (. team_conversations id (get cs i (zero team_conversations)))
+                     (let nm (min (team_messages.by-conv.count d cid) 20000)
+                       (arr nm j (let mg (team_messages.by-conv.nth d cid j) (let pid (. team_messages id mg)
+                         (for r 0 (min (notifications.by-post.count d "TeamMessage" pid) 100) k 0 (let nt (notifications.by-post.nth d "TeamMessage" pid r)
+                           (if (and (bytes.eq (. notifications type nt) "Notification::TeamMessageReported") (let s (. notifications generic_description nt)
+                                 (== (. notifications user_id nt) (let at (json.field s 0 "reporter_id") (if (== (json.kind s at) 4) (params.to-i (json.str-at s at)) (json.int-at s at -1)))))) (+ k 1) k)))))))))
+            (let rcount (for i 0 nc n 0 (+ n (let a (get rep i (arr 0 j 0)) (for j 0 (len a) m 0 (+ m (get a j 0))))))
+              (let senders (flat-ints (arr nc i (let cid (. team_conversations id (get cs i (zero team_conversations))) (let a (get rep i (arr 0 j 0))
+                             (let k (search.compact (arr (len a) j j) (arr (len a) j (> (get a j 0) 0)))
+                               (arr (len k) j (. team_messages sender_id (team_messages.by-conv.nth d cid (get k j 0)))))))))
+                (let nr (min (team_message_reports.by-team_id.count d tid) 20000)
+                  (let chat (search.compact (arr nr i i) (arr nr i (> (. team_message_reports team_chat_message_id (team_message_reports.by-team_id.nth d tid i)) 0)))
+                    (let cr (arr (len chat) i (. team_message_reports sender_id (team_message_reports.by-team_id.nth d tid (get chat i 0))))
+                      (let inv (let all (ints-plus (ints-plus coaches senders) cr) (search.compact (arr (len all) i (get all i 0))
+                                 (arr (len all) i (and (> (get all i 0) 0) (for j 0 i f 1 (and f (!= (get all j 0) (get all i 0))))))))
+                        (chat-event-on c "archived" (zero team_memberships) (arr 3 i (if (== i 0) "conversations" (== i 1) "reports" "involved_user_ids"))
+                          (arr 3 i (if (== i 0) (bytes.format-int (len live)) (== i 1) (bytes.format-int (+ rcount (len chat))) (ta-jarr inv))) d))))))))))))))
+(def ta-archive ((x cx) (q dq) on) http.tx ; POST .../archive and .../unarchive
+  (let c (. dq c q) (let d (. mq d c) (let t (. mq t c) (let tid (. teams id t) (let now (. mq now c) (let was (!= (. teams archived_at t) (pg.none))
+    (let d1 (if (== on was) d (case teams.saved (teams.save d (with teams t (archived_at (if on now (pg.none))) (updated_at now))) (ok (d2) d2) (taken (k) d)))
+      (let c1 (with mq c (d d1) (t (teams.get d1 tid)))
+        (let ms (an-ms d1 tid)
+          (let d5 (if on
+                      (if was d1
+                        (let d2 (for i 0 (len ms) dd d1 (let m (get ms i (zero team_memberships)) (if (mrole m "guardian") (grant-former c1 (. team_memberships id m) "archive" dd) dd)))
+                          (let d3 (ta-archived-event c1 d2)
+                            (let k (search.compact (arr (len ms) i i) (arr (len ms) i (let m (get ms i (zero team_memberships)) (and (!= (. team_memberships user_id m) (. mq uid c)) (hears-any c1 (. team_memberships user_id m))))))
+                              (for i 0 (len k) dd d3 (let m (get ms (get k i 0) (zero team_memberships)) (let u (. team_memberships user_id m) (let lg (iv-ulang dd u)
+                                (iv-tmn c1 u "archived" "Notification::TeamArchived" (. team_memberships id m)
+                                  (ae.fill (ae.fill (ae.text lg "tmn.archived") "name" (rs-name c1 u)) "team" (. teams name t)) dd)))))))))
+                    (if (not was) d1
+                      (let d2 (chat-event-on c1 "unarchived" (zero team_memberships) (arr 0 i "") (arr 0 i "") d1)
+                        (let n (min (team_memberships.by-team.count d2 tid) 20000) (let all (arr n i (team_memberships.by-team.nth d2 tid i))
+                          (for i 0 n dd d2 (let m (get all i (zero team_memberships))
+                            (if (and (mrole m "guardian") (bytes.eq (. team_memberships former_access_reason m) "archive"))
+                              (tm-put (with team_memberships m (former_access_until (pg.none)) (former_access_reason "") (updated_at now)) dd) dd))))))))
+            (ok-json d5 (team-shape d5 (teams.get d5 tid) (. mq uid c) (imgs x) now)))))))))))))
+(def ta-route ((x cx)) http.tx
+  (let q (. cx q x) (let tid (team-at x)
+    (if (<= tid 0) (team-gate x tid)
+      (let dq0 (dq-of x tid) (let d (dq-d dq0) (let act (route.seg q 6)
+        (if (not (. dq head dq0)) (fail d 403 (team-error x "common.head_coaches_only"))
+          (and (bytes.eq act "time_zone") (!= (. teams archived_at (. mq t (. dq c dq0))) (pg.none))) (fail d 422 (team-error x "common.team_archived"))
+          (bytes.eq act "time_zone") (ta-time-zone x dq0)
+          (ta-archive x dq0 (bytes.eq act "archive"))))))))))
+(def tadm-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/time_zone") (route.post q "/api/gyms/:gym/teams/:team/archive") (route.post q "/api/gyms/:gym/teams/:team/unarchive")) (ta-route x)
+      (profile-calls x))))
