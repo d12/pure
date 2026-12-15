@@ -1,0 +1,98 @@
+; Short-lived signed links to a team's CSV exports, for the apps (their web views open downloads outside the session):
+; .../dues/export_link and /team_dues_exports/:token (Teams::DuesExport), .../assignments/export_link and
+; /team_training_exports/:token (Teams::TrainingExport). Each is a MessageVerifier token (JSON payload, 10 minutes) under the
+; key held with the salt's name; the token routes answer in handle (no session), an empty 404 for a bad or stale link.
+(def xl-tok ((q http.request)) bytes (let s (route.seg q 2) (if (bytes.ends-with s ".csv") (bytes.slice s 0 (- (len s) 4)) s))) ; params[:token] (format dropped)
+(def xl-sign ((x cx) (salt bytes) (payload bytes)) bytes (rm.sign-until salt payload salt (+ (now-of x) 600000)))
+(def xl-payload (tid uid (scope bytes)) bytes ; { team_id, user_id[, scope] } as Ruby's JSON writes it
+  (bytes.cat3 (bytes.cat3 "{\"team_id\":" (bytes.format-int tid) ",\"user_id\":") (bytes.format-int uid) (if (> (len scope) 0) (bytes.cat3 ",\"scope\":" scope "}") "}")))
+(def xl-read ((x cx) (salt bytes)) bytes ; the verified payload of the path's token, "" when invalid or expired
+  (let s (rm.verified-at salt (xl-tok (. cx q x)) salt (now-of x)) (if (and (> (len s) 0) (json.valid s) (== (json.kind s 0) 6)) s "")))
+(def xl-int ((s bytes) (k bytes)) (let at (json.field s 0 k) (if (< at 0) 0 (json.int-at s at 0))))
+(def xl-none ((d db)) http.tx (tx d (http.respond 404 ""))) ; head :not_found
+(def xl-url ((x cx) (path bytes) (tok bytes)) http.tx (ok-json (. cx db x) (json.obj (json.f "url" (json.str (bytes.cat3 (fd-abs x path) tok ".csv"))))))
+;; ---- dues
+(def xl-dues-link ((x cx)) http.tx ; GET .../dues/export_link (coaches)
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (let q0 (dq-of x tid) (let d (dq-d q0)
+      (if (not (or (. dq coach q0) (payer q0))) (fail d 404 (team-error x "common.not_found"))
+        (not (. dq coach q0)) (fail d 403 (team-error x "common.coaches_only"))
+        (xl-url x "/team_dues_exports/" (xl-sign x "team_dues_export" (xl-payload tid (. cx uid x) "")))))))))
+(def xl-team ((x cx) (s bytes)) int ; Teams::*Export.team_for: the team when its user is still let in by the gate, else 0
+  (let d (. cx db x) (let tid (xl-int s "team_id") (let uid (xl-int s "user_id")
+    (if (not (and (> (len s) 0) (teams.has d tid) (> uid 0) (users.has d uid) (teams-on d uid (gyms.get d (. teams gym_id (teams.get d tid)))))) 0 tid)))))
+(def xl-dues ((x cx)) http.tx ; GET /team_dues_exports/:token
+  (let s (xl-read x "team_dues_export") (let tid (xl-team x s) (let x2 (with cx x (uid (xl-int s "user_id")))
+    (if (== tid 0) (xl-none (. cx db x))
+      (let q0 (dq-of x2 tid) (if (not (. dq coach q0)) (xl-none (. cx db x)) (dues-export x2 q0))))))))
+;; ---- training
+(def xl-scope ((q http.request)) bytes ; export_scope as JSON
+  (if (pres (params.str q "athlete_id"))
+      (bytes.cat3 (bytes.cat3 "{\"athlete_id\":" (bytes.format-int (params.to-i (params.str q "athlete_id"))) ",\"from\":") (json.quote (params.str q "from"))
+        (bytes.cat3 ",\"to\":" (json.quote (params.str q "to")) "}"))
+    (bytes.cat3 (bytes.cat3 "{\"assignment_id\":" (bytes.format-int (params.to-i (params.str q "assignment_id"))) ",\"series\":") (if (bool-param (params.str q "series")) "true" "false") "}")))
+(def xl-query ((s bytes)) bytes ; the scope back as the export's query
+  (let at (json.field s 0 "scope") (if (< at 0) ""
+    (let ai (json.field s at "athlete_id")
+      (if (>= ai 0) (bytes.cat3 (bytes.cat3 "athlete_id=" (bytes.format-int (json.int-at s ai 0)) "&from=") (http.pct-encode (json.str-at s (json.field s at "from"))) (bytes.concat "&to=" (http.pct-encode (json.str-at s (json.field s at "to")))))
+        (let se (json.field s at "series")
+          (bytes.cat3 "assignment_id=" (bytes.format-int (json.int-at s (json.field s at "assignment_id") 0)) (if (and (>= se 0) (json.bool-at s se 0)) "&series=true" ""))))))))
+(def xl-train-link ((x cx)) http.tx ; GET .../assignments/export_link (the team's real staff)
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (let c (mq-of x tid) (if (not (staff-on c)) (fail (. cx db x) 403 (team-error x "common.coaches_only"))
+      (xl-url x "/team_training_exports/" (xl-sign x "team_training_export" (xl-payload tid (. cx uid x) (xl-scope (. cx q x))))))))))
+(def xl-train ((x cx)) http.tx ; GET /team_training_exports/:token: the export as its user, recorded in the safeguarding log
+  (let s (xl-read x "team_training_export") (let tid (xl-team x s)
+    (if (== tid 0) (xl-none (. cx db x))
+      (let x2 (with cx x (uid (xl-int s "user_id")) (q (with http.request (. cx q x) (query (xl-query s)))))
+        (let c (mq-of x2 tid) (if (not (staff-on c)) (xl-none (. cx db x))
+          (let r (tex-go (new ac c (av-of c (tm-of (. cx db x) tid (. cx uid x2))) (sheet-athletes c)) x2)
+            (if (== (http.status (. http.tx res r)) 200) r (xl-none (. cx db x)))))))))))
+;; ---- roster (Teams::RosterExport): active athletes by name with groups and parents, then the coaches, head coaches first
+(def ro-groups ((d db) a) bytes ; the athlete's groups by position, names joined
+  (let n (min (team_group_memberships.by-team_membership_id.count d a) 200) (let gs (arr n i (. team_group_memberships team_group_id (team_group_memberships.by-team_membership_id.nth d a i)))
+    (let k (search.compact (arr n i i) (arr n i (team_groups.has d (get gs i 0)))) (let o (sort.order-ints (arr (len k) i (. team_groups position (team_groups.get d (get gs (get k i 0) 0)))))
+      (text.join (arr (len k) i (. team_groups name (team_groups.get d (get gs (get k (get o i 0) 0) 0)))) ", "))))))
+(def ro-parents ((d db) a) (arr int) ; linked parents with access, by name: user ids
+  (let n (min (team_guardianships.by-athlete_membership_id.count d a) 200) (let gm (arr n i (. team_guardianships guardian_membership_id (team_guardianships.by-athlete_membership_id.nth d a i)))
+    (let k (search.compact (arr n i i) (arr n i (let g (get gm i 0) (and (team_memberships.has d g) (tm-ok d (team_memberships.get d g)) (users.has d (. team_memberships user_id (team_memberships.get d g)))))))
+      (let us (arr (len k) i (. team_memberships user_id (team_memberships.get d (get gm (get k i 0) 0)))) (let o (sort.order-bytes (arr (len us) i (de-name d (get us i 0))))
+        (arr (len us) i (get us (get o i 0) 0))))))))
+(def ro-email ((d db) uid) bytes (if (users.has d uid) (. users email (users.get d uid)) ""))
+(def ro-athlete ((d db) (m team_memberships)) bytes
+  (let a (. team_memberships id m) (let u (. team_memberships user_id m) (let ps (ro-parents d a) (let np (len ps)
+    (bytes.cat3 (bytes.cat3 "Athlete," (de-safe (de-name d u)) (bytes.cat3 "," (de-safe (ro-email d u)) ","))
+      (bytes.cat3 (csv-n (. team_memberships birth_year m)) "," (de-opt (ro-groups d a)))
+      (bytes.concat (bytes.join (arr 4 i (bytes.concat "," (let p (get ps (/ i 2) 0) (if (>= (/ i 2) np) "" (de-safe (if (== (% i 2) 0) (de-name d p) (ro-email d p))))))))
+        (bytes.concat "," (de-opt (text.join (arr (max 0 (- np 2)) i (let p (get ps (+ i 2) 0) (let e (ro-email d p) (if (users.has d p) (bytes.cat3 (de-name d p) " <" (bytes.concat e ">")) (de-name d p))))) "; "))))))))))
+(def ro-csv ((d db) tid) bytes ; RosterExport#to_csv
+  (let n (min (team_memberships.by-team.count d tid) 20000) (let ms (arr n i (team_memberships.by-team.nth d tid i))
+    (let ka (search.compact (arr n i i) (arr n i (let m (get ms i (zero team_memberships)) (and (tm-ok d m) (mrole m "athlete")))))
+      (let kc (search.compact (arr n i i) (arr n i (let m (get ms i (zero team_memberships)) (and (tm-ok d m) (mrole m "head_coach,coach")))))
+        (let oa (sort.order-bytes (arr (len ka) i (case.lower (de-name d (. team_memberships user_id (get ms (get ka i 0) (zero team_memberships)))))))
+          (let oc (sort.order-bytes (arr (len kc) i (let m (get ms (get kc i 0) (zero team_memberships)) (bytes.concat (if (mrole m "head_coach") "0" "1") (case.lower (de-name d (. team_memberships user_id m)))))))
+            (bytes.cat3 "Role,Name,Email,Birth year,Groups,Parent 1 name,Parent 1 email,Parent 2 name,Parent 2 email,Other parents\n"
+              (bytes.join (arr (len ka) i (bytes.concat (ro-athlete d (get ms (get ka (get oa i 0) 0) (zero team_memberships))) "\n")))
+              (bytes.join (arr (len kc) i (let m (get ms (get kc (get oc i 0) 0) (zero team_memberships)) (let u (. team_memberships user_id m)
+                (bytes.cat3 (if (mrole m "head_coach") "Head coach," "Coach,") (bytes.cat3 (de-safe (de-name d u)) "," (de-safe (ro-email d u))) ",,,,,,,\n")))))))))))))
+(def ro-send ((d db) (c mq)) http.tx ; send_data with the export's filename
+  (let fname (bytes.cat3 (. teams slug (. mq t c)) "-roster-" (bytes.concat (time.iso-date (today c)) ".csv"))
+    (tx d (http.with-header (http.with-header (http.respond 200 (ro-csv d (. teams id (. mq t c)))) "content-type" "text/csv; charset=utf-8")
+      "content-disposition" (bytes.cat3 "attachment; filename=\"" fname (bytes.cat3 "\"; filename*=UTF-8''" fname ""))))))
+(def ro-api ((x cx) link) http.tx ; GET .../roster/export and .../roster/export_link (coaches)
+  (let tid (team-at x) (if (<= tid 0) (team-gate x tid)
+    (let q0 (dq-of x tid) (let d (dq-d q0)
+      (if (not (. dq coach q0)) (fail d 403 (team-error x "common.coaches_only"))
+        link (xl-url x "/team_roster_exports/" (xl-sign x "team_roster_export" (xl-payload tid (. cx uid x) "")))
+        (ro-send d (. dq c q0))))))))
+(def xl-roster ((x cx)) http.tx ; GET /team_roster_exports/:token
+  (let s (xl-read x "team_roster_export") (let tid (xl-team x s) (let x2 (with cx x (uid (xl-int s "user_id")))
+    (if (== tid 0) (xl-none (. cx db x))
+      (let q0 (dq-of x2 tid) (if (not (. dq coach q0)) (xl-none (. cx db x)) (ro-send (. cx db x) (. dq c q0)))))))))
+(def exportl-calls ((x cx)) http.tx
+  (let q (. cx q x)
+    (if (route.get q "/api/gyms/:gym/teams/:team/dues/export_link") (xl-dues-link x)
+      (route.get q "/api/gyms/:gym/teams/:team/assignments/export_link") (xl-train-link x)
+      (route.get q "/api/gyms/:gym/teams/:team/roster/export") (ro-api x 0)
+      (route.get q "/api/gyms/:gym/teams/:team/roster/export_link") (ro-api x 1)
+      (profile-calls x))))

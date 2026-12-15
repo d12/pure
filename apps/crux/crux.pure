@@ -1708,6 +1708,9 @@
   (route.get q "/gym-art/:style/:gym/:version/:kind") (gym-art d q)
   (route.get q "/team_calendar/:token") (fd-show (new cx d q -1 c)) ; feed.pure: TeamCalendarFeedsController, no session
   (route.get q "/team_calendar/:token/events/:id") (fd-one (new cx d q -1 c))
+  (route.get q "/team_dues_exports/:token") (xl-dues (new cx d q -1 c)) ; exportl.pure: signed export links, no session
+  (route.get q "/team_training_exports/:token") (xl-train (new cx d q -1 c))
+  (route.get q "/team_roster_exports/:token") (xl-roster (new cx d q -1 c))
   (route.get q "/manifest.json") (tx d (http.with-header (http.respond 301 "") "location" "/site.webmanifest"))
   (case assets.hit (assets.try q (. config files c))
     (hit (r) (tx d r))
