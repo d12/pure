@@ -195,6 +195,7 @@ def main():
     ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
+    ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
     ap.add_argument("--by-route", action="store_true", help="a table of routes instead of one line per trace: traces, same, "
                     "and the most common differences with indexes and ids folded")
     a = ap.parse_args()
@@ -204,7 +205,7 @@ def main():
     keys = []
     for name in ("fields", "lockbox", "session"):
         p = os.path.join(kd, name)
-        open(p, "w").write(secrets.token_hex(32))
+        open(p, "w").write(a.lockbox if name == "lockbox" and a.lockbox else secrets.token_hex(32))
         keys += ["--key", f"{name}={p}"]
     traces = sorted(t for x in a.traces for t in (glob.glob(os.path.join(x, "**", "*.json"), recursive=True) if os.path.isdir(x) else [x]))
     if a.route:

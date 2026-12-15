@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/ints.pure lib/list.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure lib/text.pure apps/crux/apierrors.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure apps/crux/demo.pure
+; load: lib/bytes.pure lib/ints.pure lib/list.pure lib/codec.pure lib/time.pure lib/table.pure lib/pgcopy.pure lib/lockbox.pure lib/search.pure lib/folddata.pure lib/json.pure lib/sort.pure lib/jwt.pure framework/http.pure lib/blob.pure framework/multipart.pure framework/html.pure framework/session.pure framework/assets.pure framework/oidc.pure framework/route.pure lib/text.pure lib/utf8.pure lib/normdata.pure lib/norm.pure lib/casedata.pure lib/case.pure lib/ucatdata.pure lib/rx.pure apps/crux/apierrors.pure apps/crux/schema.pure apps/crux/shapes.pure apps/crux/crux.pure apps/crux/social.pure apps/crux/notices.pure apps/crux/lists.pure apps/crux/leaders.pure apps/crux/setting.pure apps/crux/walls.pure apps/crux/staff.pure apps/crux/account.pure apps/crux/demo.pure
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
@@ -14,7 +14,7 @@
 
 (test crux-up (bytes.contains (body-of (get-as (world) "/up" "" 0)) "\"status\":\"ok\""))
 (test crux-search-gyms (let r (get-as (world) "/api/search_gym_by_name" "query=granite" 0)
-  (and (json-ok r) (and (has r "\"totalCount\":1") (has r "\"url_slug\":\"granite-hall\",\"icon_url\":\"/gym-icons/default.png\",\"gym_type\":\"partnered\",\"partnered_gym\":true")))))
+  (and (json-ok r) (and (has r "\"totalCount\":1") (has r "\"url_slug\":\"granite-hall\",\"icon_url\":\"/gym-art/topo/1/2-982e7d23b8/avatar.svg\",\"gym_type\":\"partnered\",\"partnered_gym\":true")))))
 (test crux-search-accents (has (get-as (world) "/api/search_gym_by_name" "query=elan" 0) "\"name\":\"Élan Boulders\""))
 (test crux-search-hides-private (and (has (get-as (world) "/api/search_gym_by_name" "query=" 0) "\"totalCount\":2") (has (get-as (world) "/api/search_gym_by_name" "query=hidden" 0) "\"totalCount\":0")))
 (test crux-gym-by-slug (let r (get-as (world) "/api/gym_by_slug/granite-hall" "" 7)
@@ -252,3 +252,4 @@
     (and (bytes.starts-with key "crux_v1_") (== (len key) 72) (and (bytes.eq (. api_keys key_digest k) (bytes.hex (sha256 key)))
       (and (has (get-as (. http.tx db t) "/api/users/7/api_key" "" 7) "\"has_key\":true") (== (http.status (get-as (world) "/api/users/8/api_key" "" 7)) 404)))))))))
 (test crux-supporters-name (and (== (len (name-error "Ada Lovelace")) 0) (and (> (len (name-error "see ada.com")) 0) (and (> (len (name-error "x")) 0) (== (len (name-error "J.R. Smith")) 0)))))
+(test crux-gym-initials (and (and (bytes.eq (initials "Granite Hall") "GH") (bytes.eq (initials "The Climbing Gym") "TC")) (and (bytes.eq (initials "Lezecké centrum SmíchOFF") "LC") (and (bytes.eq (initials "東京ボルダリング") "東") (bytes.eq (initials "  ") "?")))))
