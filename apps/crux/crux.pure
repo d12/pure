@@ -49,21 +49,21 @@
 (def or-default ((s bytes) (dflt bytes)) bytes (if (== (len s) 0) dflt s))
 (def admin-slugs ((d db) uid) (arr bytes) ; the gyms the user is an admin of
   (arr (gym_admins.by-user_id.count d uid) i (. gyms url_slug (gyms.get d (. gym_admins gym_id (gym_admins.by-user_id.nth d uid i))))))
-(def user-shape ((u users) (im bytes) me) S.SerializedUser ; a user as the viewer `me` sees them (UserBlueprint internal)
+(def user-shape ((d db) (u users) (im bytes) me now) S.SerializedUser ; a user as the viewer `me` sees them (UserBlueprint internal)
   (let self (and (== (. users id u) me) (!= me (guest-id)))
   (with S.SerializedUser (S.SerializedUser.default)
     (id (. users id u)) (admin (. users admin u)) (cm_climbed (nz (. users cm_climbed u))) (created_at (iso (. users created_at u)))
     (free_tier_gym_1_week_trial_start_date (iso (. users free_tier_gym_1_week_trial_start_date u))) (guest (== (. users id u) (guest-id)))
     (hidden_from_community_leaderboards (. users hidden_from_community_leaderboards u)) (name (display-name u)) (patreon (perks u))
-    (posts_hidden_from_social_feed (. users posts_hidden_from_social_feed u)) (profile_hidden (. users profile_hidden u))
+    (posts_hidden_from_social_feed (. users posts_hidden_from_social_feed u)) (profile_hidden (and (. users profile_hidden u) (not (and (and (> me 0) (!= me (. users id u))) (== (standing d (. users id u) me now) 2)))))
     (profile_image_url (profile-image u im)) (showPatreonBadge (and (. users display_patreon_badge u) (perks u)))
     (have_declined_onboarding (if self (. users have_declined_onboarding u) (json.none))) (swipe_animations_enabled (if self (. users swipe_animations_enabled u) (json.none)))
     (send_animations_enabled (if self (. users send_animations_enabled u) (json.none))) (compact_mode (if self (. users compact_mode u) (json.none)))
     (last_pestered_about_patreon_at (if self (iso (. users last_pestered_about_patreon_at u)) ""))
     (notified_about_sticker_giveaway_at (if self (iso (. users notified_about_sticker_giveaway_at u)) "")))))
 ; the user's JSON: SELF_ONLY fields only on the viewer's own user, where a null one is still there
-(def user-obj ((u users) (im bytes) me) json
-  (let r (user-shape u im me) (json.obj (json.f+ (S.SerializedUser.fields r)
+(def user-obj ((d db) (u users) (im bytes) me now) json
+  (let r (user-shape d u im me now) (json.obj (json.f+ (S.SerializedUser.fields r)
     (if (or (!= (. users id u) me) (== me (guest-id))) (json.nofields)
       (json.f+ (if (== (len (. S.SerializedUser last_pestered_about_patreon_at r)) 0) (json.f "last_pestered_about_patreon_at" (json.null)) (json.nofields))
         (if (== (len (. S.SerializedUser notified_about_sticker_giveaway_at r)) 0) (json.f "notified_about_sticker_giveaway_at" (json.null)) (json.nofields))))))))
@@ -222,7 +222,65 @@
 ; ---- climbs
 (def is-official ((c climbs)) (bytes.eq (. climbs climb_type c) "official"))
 (def is-custom ((c climbs)) (bytes.eq (. climbs climb_type c) "custom"))
-(def visible ((c climbs) uid) (or (not (. climbs draft c)) (== (. climbs poster_id c) uid))) ; others' drafts are hidden
+;; ---- teams (Teams::Access, TeamMembership.with_access, Teams::Messages.adult_role_block): who sees a team's climbs
+(def tm-ok ((d db) (m team_memberships)) ; with_access: active, and a guardian only while linked to an active athlete
+  (and (bytes.eq (. team_memberships status m) "active")
+    (or (not (bytes.eq (. team_memberships role m) "guardian"))
+      (let id (. team_memberships id m) (for i 0 (team_guardianships.by-guardian.count d id) h 0
+        (or h (let a (. team_guardianships athlete_membership_id (team_guardianships.by-guardian.nth d id i))
+          (and (team_memberships.has d a) (bytes.eq (. team_memberships status (team_memberships.get d a)) "active")))))))))
+(def year-of (now) (. time.date y (time.civil (time.days now)))) ; the year at instant now (UTC: a gym's own zone moves it only around New Year)
+(def history-row ((m team_memberships)) ; athlete_history_rows
+  (or (not (bytes.eq (. team_memberships status m) "removed")) (or (bytes.eq (. team_memberships approved_role m) "athlete") (!= (. team_memberships former_athlete_at m) (pg.none)))))
+(def blocked-row ((d db) (m team_memberships) cutoff) ; one row that makes adult_role_block answer (strict)
+  (let t (teams.get d (. team_memberships team_id m)) (let by (. team_memberships birth_year m) (let fy (. team_memberships former_athlete_birth_year m)
+    (or (or (and (!= by (pg.none)) (> by cutoff)) (and (!= fy (pg.none)) (> fy cutoff)))
+      (or (or (and (bytes.eq (. team_memberships role m) "athlete") (== by (pg.none))) (and (!= (. team_memberships former_athlete_at m) (pg.none)) (== fy (pg.none))))
+        (and (bytes.eq (. team_memberships role m) "athlete")
+          (let id (. team_memberships id m) (for i 0 (team_safeguarding_events.by-subject.count d id) h 0
+            (or h (let e (team_safeguarding_events.by-subject.nth d id i)
+              (and (bytes.eq (. team_safeguarding_events kind_ e) "birth_year_changed")
+                (let b (. team_safeguarding_events data e) (let at (json.field b 0 "from") (let k (json.kind b at)
+                  (if (or (< at 0) (== k 1)) (not (. teams adult t))
+                    (> (if (== k 4) (params.to-i (json.str-at b at)) (json.int-at b at 0)) cutoff)))))))))))))))))
+(def adult-block ((d db) uid (g gyms) now) ; Teams::Messages.adult_role_block (strict): athlete history at the gym that keeps them from adult roles
+  (let cutoff (- (year-of now) 18) (for i 0 (team_memberships.by-user_id.count d uid) h 0
+    (or h (let m (team_memberships.by-user_id.nth d uid i)
+      (and (and (teams.has d (. team_memberships team_id m)) (== (. teams gym_id (teams.get d (. team_memberships team_id m))) (. gyms id g)))
+        (and (history-row m) (blocked-row d m cutoff))))))))
+(def manages-teams-at ((d db) uid (g gyms) now) ; Teams::Access.managed_gym_ids for one gym: an admin there (not a free community gym) with no adult block
+  (and (bytes.eq (staff-role d uid g) "admin") (not (adult-block d uid g now))))
+(def sees-team ((d db) uid tid now) ; Teams::Access.climb_team_ids includes tid
+  (and (and (> uid 0) (teams.has d tid)) (let t (teams.get d tid) (let g (gyms.get d (. teams gym_id t))
+    (and (and (not (bytes.eq (. gyms gym_type g) "homewall")) (or (. gyms teams_preview g) (site-admin d uid)))
+      (or (site-admin d uid)
+        (or (and (team_memberships.has-by-team_id-user_id d tid uid) (let m (team_memberships.by-team_id-user_id d tid uid)
+              (and (tm-ok d m) (or (== (. teams archived_at t) (pg.none)) (in-csv "head_coach,coach" (. team_memberships role m))))))
+          (manages-teams-at d uid g now))))))))
+;; ---- minors on teams (Teams::MinorPrivacy): hidden from everyone outside their teams
+(def minor-row ((d db) (m team_memberships) now) ; minor?: an active athlete under 18 (no birth year: unless the team is an adult one), or a child profile
+  (and (and (bytes.eq (. team_memberships status m) "active") (bytes.eq (. team_memberships role m) "athlete"))
+    (or (child-profile d (. team_memberships user_id m))
+      (let by (. team_memberships birth_year m) (if (== by (pg.none)) (not (. teams adult (teams.get d (. team_memberships team_id m)))) (> by (- (year-of now) 18)))))))
+(def locked ((d db) uid now) ; locked?
+  (and (> uid 0) (or (child-profile d uid)
+    (for i 0 (team_memberships.by-user_id.count d uid) h 0 (or h (minor-row d (team_memberships.by-user_id.nth d uid i) now))))))
+(def lock-reason ((d db) uid now) bytes ; lock_reason: "child_profile", "birth_year", "no_birth_year" or ""
+  (if (<= uid 0) "" (if (child-profile d uid) "child_profile"
+    (let n (team_memberships.by-user_id.count d uid)
+      (let minors (for i 0 n k 0 (if (minor-row d (team_memberships.by-user_id.nth d uid i) now) (+ k 1) k))
+        (if (== minors 0) "" (if (for i 0 n h 0 (or h (let m (team_memberships.by-user_id.nth d uid i) (and (minor-row d m now) (!= (. team_memberships birth_year m) (pg.none)))))) "birth_year" "no_birth_year")))))))
+(def standing ((d db) uid viewer now) ; 0: not a hidden minor to the viewer (or themselves), 1 hidden, 2 seen by their team
+  (if (or (or (<= uid 0) (== viewer uid)) (not (locked d uid now))) 0
+    (if (<= viewer 0) 1
+      (if (for i 0 (team_memberships.by-user_id.count d uid) h 0 (or h (let m (team_memberships.by-user_id.nth d uid i)
+            (and (and (bytes.eq (. team_memberships status m) "active") (bytes.eq (. team_memberships role m) "athlete")) (sees-team d viewer (. team_memberships team_id m) now))))) 2 1))))
+(def hidden-from ((d db) uid viewer now) (== (standing d uid viewer now) 1))
+(def sees-climb ((d db) (c climbs) uid now) ; Climb#visible_to?: a team's climbs to the team; drafts to their poster (competitions are not ported)
+  (and (or (<= (. climbs team_id c) 0) (sees-team d uid (. climbs team_id c) now)) (or (not (. climbs draft c)) (== (. climbs poster_id c) uid))))
+(def now-of ((x cx)) (. http.request now (. cx q x)))
+(def visible ((x cx) (c climbs) uid) (sees-climb (. cx db x) c uid (. http.request now (. cx q x))))
+
 (def tag-shape ((t climb_tags)) S.SerializedClimbTag
   (with S.SerializedClimbTag (S.SerializedClimbTag.default) (id (. climb_tags id t)) (color (. climb_tags color t)) (global (== (. climb_tags gym_id t) 0)) (name (. climb_tags name t))))
 (def tags-json ((d db) cid) json
@@ -339,7 +397,7 @@
       (ok-json d (walls-json d (gyms.get d gid) (bytes.eq (http.query (. cx q x) "with_photo") "true") (imgs x)))))))
 (def api-climb ((x cx)) http.tx ; GET /api/climbs/:id
   (let d (. cx db x) (let c (climbs.get d (route.id (. cx q x) 3))
-    (if (and (climbs.has d (. climbs id c)) (visible c (. cx uid x))) (ok-json d (climb-json d c (. cx uid x) (imgs x)))
+    (if (and (climbs.has d (. climbs id c)) (visible x c (. cx uid x))) (ok-json d (climb-json d c (. cx uid x) (imgs x)))
       (fail d 404 (not-found x "climb" (route.seg (. cx q x) 3)))))))
 (def page-limit ((s bytes)) (let n (if (bytes.is-int s) (bytes.parse-int s) 0) (if (<= n 0) 15 (min n 500))))
 (def cursor-id ((s bytes)) (let at (bytes.index-of-byte s 124) (if (< at 0) 9223372036854775807 (bytes.parse-int (bytes.slice s (+ at 1) (len s))))))
@@ -384,7 +442,7 @@
 (def filters-of ((q http.request)) cf (new cf (http.query q "user_sent") (http.query q "area") (http.query q "grade") (http.query q "tags") (search.fold (http.query q "name")) (bytes.eq (http.query q "only_circuits") "true") (graded-angles (http.query q "graded_angles")) (legacy-angle (http.query q "angle")) (wall-angle-pairs (http.query q "wall_angles"))))
 (def passes ((d db) (c climbs) uid (f cf)) ; Climb.gym_public, the viewer's drafts, and every filter given
   (let n (sends.by-user-climb.count d uid (. climbs id c))
-    (and (and (<= (. climbs team_id c) 0) (visible c uid))
+    (and (and (<= (. climbs team_id c) 0) (sees-climb d c uid 0))
       (and (and (if (bytes.eq (. cf sent f) "Sent") (> n 0) (if (bytes.eq (. cf sent f) "Unsent") (== n 0) 1)) (or (not (. cf circuits f)) (. climbs has_circuit c)))
         (and (and (or (== (len (. cf area f)) 0) (in-csv (. cf area f) (wall-name d c))) (or (== (len (. cf grade f)) 0) (in-csv (. cf grade f) (view-grade d c f))))
           (and (and (or (== (len (. cf tags f)) 0) (has-tag d (. climbs id c) (. cf tags f))) (or (== (len (. cf angles f)) 0) (graded-at d c (. cf angles f))))
@@ -497,7 +555,7 @@
   (let t (time.parse-utc s (time.parse-date-string s (pg.none))) (if (== t (pg.none)) (pg.none) (time.days t))))
 (def api-send ((x cx)) http.tx ; POST /api/send_climb/:id {send_date, send_attempts_count, attempts_count, angle}
   (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x)
-    (if (not (and (climbs.has d (. climbs id c)) (visible c uid))) (fail d 404 (not-found x "climb" (route.seg q 3)))
+    (if (not (and (climbs.has d (. climbs id c)) (visible x c uid))) (fail d 404 (not-found x "climb" (route.seg q 3)))
       (let day (day-of (body-str q "send_date")) (let a (angle-param d c (body-str q "angle"))
         (if (== day (pg.none)) (fail d 400 "send_date must be valid date")
           (if (> day (+ (time.days (. http.request now q)) 1)) (fail d 400 "send_date cannot be in the future")
@@ -515,24 +573,24 @@
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
     (if (== gid 0) (fail d 404 (not-found x "gym" ""))
       (let rows (climbs.by-list.before d gid 1 "custom" 9223372036854775807 50)
-        (let keep (search.compact (arr (len rows) i i) (arr (len rows) i (visible (get rows i (zero climbs)) (. cx uid x))))
+        (let keep (search.compact (arr (len rows) i i) (arr (len rows) i (visible x (get rows i (zero climbs)) (. cx uid x))))
           (ok-json d (json.obj (json.f "id" (if (> (len keep) 0) (json.int (. climbs id (get rows (get keep 0 0) (zero climbs)))) (json.null)))))))))))
 ; ---- the climb page's other calls (comments and fist bumps are in social.pure).  Climb lists and badges are not ported
 ; yet: they answer as Crux does for a climb that has none, so the page loads whole.
 (def seen-climb ((x cx)) climbs ; the climb in the path when the viewer may see it, else a row with id 0
-  (let c (climbs.get (. cx db x) (route.id (. cx q x) 3)) (if (and (climbs.has (. cx db x) (. climbs id c)) (visible c (. cx uid x))) c (zero climbs))))
+  (let c (climbs.get (. cx db x) (route.id (. cx q x) 3)) (if (and (climbs.has (. cx db x) (. climbs id c)) (visible x c (. cx uid x))) c (zero climbs))))
 (def no-climb ((x cx)) http.tx (fail (. cx db x) 404 (not-found x "climb" (route.seg (. cx q x) 3))))
 (def on-climb ((x cx) (v json)) http.tx (if (> (. climbs id (seen-climb x)) 0) (ok-json (. cx db x) v) (no-climb x)))
-(def send-shape ((d db) (s sends) (im bytes) me wu) S.SerializedSend ; SendBlueprint internal, with_user
+(def send-shape ((d db) (s sends) (im bytes) me wu now) S.SerializedSend ; SendBlueprint internal, with_user
   (with S.SerializedSend (S.SerializedSend.default) (id (. sends id s)) (type "Send") (angle (. sends angle s)) (climb_id (. sends climb_id s))
     (comment_replies_count (nz (. sends comment_replies_count s))) (created_at (iso (. sends created_at s)))
     (number_of_fistbumps (nz (. sends fist_bumps_count s))) (repeat (pg.yes (. sends repeat s)))
     (send_date (time.iso-date (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s)))))
-    (user (if wu (user-obj (user-row d (. sends user_id s)) im me) (json.null)))))
+    (user (if wu (user-obj d (user-row d (. sends user_id s)) im me now) (json.null)))))
 (def api-climb-sends ((x cx)) http.tx ; GET /api/climbs/:id/sends: everyone's sends of it, oldest first
   (let d (. cx db x) (let c (seen-climb x) (if (== (. climbs id c) 0) (no-climb x)
     (let n (min (sends.by-climb_id.count d (. climbs id c)) 1000)
-      (ok-json d (json.list (arr n i (S.SerializedSend.json (send-shape d (sends.by-climb_id.nth d (. climbs id c) i) (imgs x) (. cx uid x) 1))))))))))
+      (ok-json d (json.list (arr n i (S.SerializedSend.json (send-shape d (sends.by-climb_id.nth d (. climbs id c) i) (imgs x) (. cx uid x) 1 (now-of x)))))))))))
 (def api-grade-suggestions ((x cx)) http.tx ; GET /api/climbs/:id/grade_suggestions_by_user: the setter's grade unless they proposed one, then every proposal
   (let d (. cx db x) (let c (seen-climb x) (let g (. climbs author_proposed_grade c) (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
@@ -643,13 +701,16 @@
 ; ---- the Profile tab.  Teams and user blocks are not ported yet: they answer as for a climber with none.
 (def api-user-outline ((x cx)) http.tx ; GET /api/user_outline/:id
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
-    (if (users.has d id) (ok-json d (user-obj (users.get d id) (imgs x) (. cx uid x))) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))))))
-(def profile-open ((d db) (u users) uid) (or (== (. users id u) uid) (not (. users profile_hidden u)))) ; User#profile_visible_to? (teams not ported)
-(def private-profile ((d db)) http.tx (fail d 403 "This profile is private"))
+    (if (and (users.has d id) (not (hidden-from d id (. cx uid x) (now-of x)))) (ok-json d (user-obj d (users.get d id) (imgs x) (. cx uid x) (now-of x))) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))))))
+(def profile-open ((d db) (u users) uid now) ; User#profile_visible_to?
+  (or (== (. users id u) uid) (let st (standing d (. users id u) uid now) (if (== st 1) 0 (if (== st 2) 1 (not (. users profile_hidden u)))))))
+(def profile-refusal ((x cx) id) bytes ; raise_if_private_profile!: "" when the viewer may see the profile, else why not ("missing" or "private")
+  (let d (. cx db x) (if (or (not (users.has d id)) (hidden-from d id (. cx uid x) (now-of x))) "missing" (if (profile-open d (users.get d id) (. cx uid x) (now-of x)) "" "private"))))
+(def refuse-profile ((x cx) (why bytes)) http.tx
+  (if (bytes.eq why "missing") (fail (. cx db x) 404 (not-found x "user" (route.seg (. cx q x) 3))) (fail (. cx db x) 403 (api-error x "private_profile"))))
 (def api-user-gyms ((x cx)) http.tx ; GET /api/users/:user_id/gyms: where they climbed most recently first, then most often
   (let d (. cx db x) (let id (route.id (. cx q x) 3)
-    (if (not (users.has d id)) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))
-    (if (not (profile-open d (users.get d id) (. cx uid x))) (private-profile d)
+    (if (> (len (profile-refusal x id)) 0) (refuse-profile x (profile-refusal x id))
       (let n (min (climb_sessions.by-user.count d id) 20000) (let ss (arr n i (climb_sessions.by-user.nth d id i))
         (let gs (sort.unique-ints (arr n i (. climb_sessions gym_id (get ss i (zero climb_sessions)))))
           (let keys (arr (len gs) k (let g (get gs k 0) (+
@@ -657,7 +718,7 @@
               (min (for i 0 n c 0 (if (== (. climb_sessions gym_id (get ss i (zero climb_sessions))) g) (+ c 1) c)) 1048575))))
             (let order (sort.order-ints-desc keys)
               (let keep (search.compact order (arr (len order) i (gyms.has d (get gs (get order i 0) 0))))
-                (ok-json d (json.list (arr (len keep) i (S.SerializedGym.json (gym-shape d (gyms.get d (get gs (get keep i 0) 0)) (. cx uid x)))))))))))))))))
+                (ok-json d (json.list (arr (len keep) i (S.SerializedGym.json (gym-shape d (gyms.get d (get gs (get keep i 0) 0)) (. cx uid x))))))))))))))))
 ; ---- the Sessions tab (SessionHistory): a page of the viewer's sessions, newest first, with what they sent
 (def graded ((d db) gid) (arr gym_grades) ; the gym's grades without Ungraded, easiest first
   (let g (grades d gid) (let k (search.compact (arr (len g) i i) (arr (len g) i (not (bytes.eq (. gym_grades name (get g i (zero gym_grades))) "Ungraded"))))
@@ -706,11 +767,11 @@
             (json.f "nextBefore" (if more (json.str (time.iso-date (. climb_sessions date (get at (get page (- (len page) 1) 0) (zero climb_sessions))))) (json.null))))))))))))))))))))))))))
 (def api-set-climbs ((x cx)) http.tx ; GET /api/users/:id/set_climbs: their custom climbs, newest first (others see public gyms only)
   (let d (. cx db x) (let id (route.id (. cx q x) 3) (let uid (. cx uid x)
-    (if (or (not (users.has d id)) (not (profile-open d (users.get d id) uid))) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))
+    (if (or (not (users.has d id)) (not (profile-open d (users.get d id) uid (now-of x)))) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))
       (let n (min (climbs.by-poster.count d id "custom") 5000) (let cs (arr n i (climbs.by-poster.nth d id "custom" i))
         (let o (sort.order-ints-desc (arr n i (. climbs created_at (get cs i (zero climbs)))))
           (let keep (search.compact o (arr n i (let c (get cs (get o i 0) (zero climbs))
-              (and (visible c uid) (or (== id uid) (. gyms public (gyms.get d (. climbs gym_id c))))))))
+              (and (visible x c uid) (or (== id uid) (. gyms public (gyms.get d (. climbs gym_id c))))))))
             (ok-json d (json.list (arr (len keep) i (climb-json d (get cs (get keep i 0) (zero climbs)) uid (imgs x))))))))))))))
 (def profile-calls ((x cx)) http.tx
   (let q (. cx q x) (let d (. cx db x)
@@ -719,7 +780,7 @@
     (if (route.get q "/api/users/:user_id/gyms") (api-user-gyms x)
     (if (route.get q "/api/session_history") (api-session-history x)
     (if (route.get q "/api/users/:id/set_climbs") (api-set-climbs x)
-    (if (route.get q "/api/users/:id/comments_with_attachment") (if (users.has d (route.id q 3)) (ok-json d (json.empty-arr)) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))) ; comments not ported
+    (if (route.get q "/api/users/:id/comments_with_attachment") (let why (profile-refusal x (route.id q 3)) (if (> (len why) 0) (refuse-profile x why) (ok-json d (json.empty-arr)))) ; comments not ported
     (if (route.get q "/api/users/private_comments_with_attachment") (if (== (. cx uid x) (guest-id)) (fail d 403 "Sign in to see your gallery") (ok-json d (json.empty-arr)))
     (if (route.get q "/api/my_teams") (ok-json d (json.obj (json.f+ (json.f+ (json.f "teams" (json.empty-arr)) (json.f "waiting_teams" (json.empty-arr)))
         (json.f+ (json.f "former_teams" (json.empty-arr)) (json.f "child_profiles" (json.empty-arr))))))
