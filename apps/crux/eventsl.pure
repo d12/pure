@@ -290,4 +290,4 @@
       (route.post q "/api/gyms/:gym/teams/:team/events/:event_id/slots/:id/destroy") (sl-route x "destroy")
       (route.post q "/api/gyms/:gym/teams/:team/events/:event_id/slots/:id/signup") (sl-route x "signup")
       (route.post q "/api/gyms/:gym/teams/:team/events/:event_id/slots/:id/withdraw") (sl-route x "withdraw")
-      (profile-calls x))))
+      (feed-calls x))))
