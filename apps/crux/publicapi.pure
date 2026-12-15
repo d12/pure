@@ -54,7 +54,8 @@
       (route.get q "/api/:version/gyms/:gym_slug")
         (let gid (find-gym d (route.seg q 4)) (if (== gid 0) (pa-404 d) (ok-json d (pa-gym d gid))))
       (route.get q "/api/:version/climbs/:id")
-        (let id (route.id q 4) (if (pa-climb-ok d id) (ok-json d (pa-climb-full d (climbs.get d id) im now)) (pa-404 d)))
+        (let id (pa-find d (route.id q 4) me 0) (if (pa-climb-ok d id) (ok-json d (pa-climb-full d (climbs.get d id) im now)) (pa-404 d)))
+      (route.post q "/api/:version/climbs/:id/sends") (pa-send-create d q c me now)
       (pa-err d 404 "Not Found")))))
 (def public-api ((d db) (q http.request) (c config)) http.tx ; before_actions in order: the caller, the version, the gym the path names
   (let me (pa-user d q)
@@ -116,7 +117,7 @@
 (def pa-access-gym ((d db) (q http.request)) ; gym_for_access_check: the gym the path names, by its slug or by one of its climbs, walls or photos; 0 for none
   (let kind (route.seg q 3) (let id (route.id q 4)
     (if (bytes.eq kind "gyms") (find-gym d (route.seg q 4))
-      (and (bytes.eq kind "climbs") (climbs.has d id)) (. climbs gym_id (climbs.get d id))
+      (and (bytes.eq kind "climbs") (> (pa-find d id 0 0) 0)) (. climbs gym_id (climbs.get d (pa-find d id 0 0)))
       (and (bytes.eq kind "gym_walls") (gym_walls.has d id)) (. gym_walls gym_id (gym_walls.get d id))
       (and (bytes.eq kind "wall_photos") (wall_photos.has d id)) (. wall_photos gym_id (wall_photos.get d id))
       0))))
@@ -148,3 +149,40 @@
                   (json.f "circuit_numbers" (let cm (json.field s h "circuitMarkers") (if (or (< cm 0) (== (json.kind s cm) 1)) (json.list (arr 0 j (json.null))) (pa-raw s cm)))))))))))))))))))))
 (def pa-hidden-sends ((d db) cid now) ; hidden_send_counts: sends by team minors hidden from a guest, left out of number_of_sends
   (for i 0 (min (sends.by-climb_id.count d cid) 5000) k 0 (if (hidden-from d (. sends user_id (sends.by-climb_id.nth d cid i)) -1 0) (+ k 1) k)))
+; ---- logging a send (PublicApi::SendsController#create)
+(def pa-climb-default ((d db) (c climbs) (im bytes) now) json (json.obj (pa-climb-fields d c im now)))
+(def pa-send-full ((d db) (s sends) (im bytes) now) json ; SendBlueprint full: the default view and the climb
+  (let n (climb_attempts.by-send_id.count d (. sends id s))
+    (json.obj (json.f+ (json.f+ (json.f "id" (json.int (. sends id s))) (json.f+ (json.f "angle" (json.nint (. sends angle s))) (json.f "attempts" (if (> n 0) (json.int n) (json.null)))))
+      (json.f+ (json.f+ (json.f "climb" (pa-climb-default d (climbs.get d (. sends climb_id s)) im now)) (json.f+ (json.f "created_at" (pa-time (. sends created_at s))) (json.f "repeat" (json.bool (pg.yes (. sends repeat s))))))
+        (json.f+ (json.f "send_date" (if (climb_sessions.has d (. sends climb_session_id s)) (up-day (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s)))) (json.null)))
+          (json.f "user" (pa-user-min d (. sends user_id s) im))))))))
+(def pa-visible ((d db) (c climbs) uid) ; Climb.visible_to_user: not a draft, or the caller's own
+  (or (not (. climbs draft c)) (== (. climbs poster_id c) uid)))
+(def pa-angle ((d db) (c climbs) (raw bytes) merged) ; parse_angle: nil (pg.none) off adjustable walls; when none is given a merged climb's angle, else the set angle; -2 when not one of the climb's angles
+  (if (not (angled-c d c)) (pg.none) (== (len raw) 0) (if (!= merged (pg.none)) merged (. climbs angle c))
+    (let neg (== (bget raw 0 0) 45) (let t (if neg (bytes.slice raw 1 (len raw)) raw)
+      (if (not (and (> (len t) 0) (bytes.is-int t))) -2 (let v (bytes.parse-int t) (if (up-has (supported-angles d c) v) v -2)))))))
+(def pa-angles-text ((d db) (c climbs)) bytes (let as (sort.unique-ints (supported-angles d c)) (bytes.join (arr (len as) i (bytes.concat (if (== i 0) "" ", ") (bytes.format-int (get as i 0)))))))
+(def pa-send-create ((d db) (q http.request) (c config) me now) http.tx ; POST /api/v1/climbs/:id/sends {send_date, attempts, angle}
+  (let id (pa-find d (route.id q 4) me 1) (let c0 (climbs.get d id)
+    (if (not (pa-climb-ok d id)) (pa-404 d)
+      (bytes.eq (. climbs climb_type c0) "competition") (pa-err d 422 "This climb is part of a competition. Score it on the competition's scorecard.")
+      (let sd (params.str q "send_date") (let day (iso-day sd) (let at (params.str q "attempts") (let a (pa-angle d c0 (params.str q "angle") (if (== id (route.id q 4)) (pg.none) (pa-merged-angle d (route.id q 4))))
+        (if (== (len sd) 0) (pa-err d 400 "param is missing or the value is empty or invalid: send_date")
+          (== day (pg.none)) (pa-err d 422 "send_date must be a date (YYYY-MM-DD)")
+          (> day (time.days now)) (pa-err d 422 "send_date can't be in the future")
+          (and (> (len at) 0) (not (and (bytes.is-int at) (>= (bytes.parse-int at) 1) (<= (bytes.parse-int at) 100)))) (pa-err d 422 "attempts must be a whole number from 1 to 100")
+          (== a -2) (pa-err d 422 (bytes.concat "angle must be one of the wall's angles: " (pa-angles-text d c0)))
+          (let s (record-send d c0 me day at a now now) (let d2 (. sent db s)
+            (tx d2 (http.json 201 (json.bytes (pa-send-full d2 (sends.get d2 (. sent send s)) (. config images-url c) now)))))))))))))))
+; ---- merged climbs (ClimbMerge.resolve): an id merged into another climb (a copy made to climb it at another angle) names the kept climb
+(def pa-next ((d db) id) (if (climb_merges.has-by-merged_climb_id d id) (. climb_merges kept_climb_id (climb_merges.by-merged_climb_id d id)) 0))
+(def pa-walk ((d db) id k) (for i 0 k cur id (let n (pa-next d cur) (if (> n 0) n cur))))
+(def pa-merged-angle ((d db) id) ; the first merge's angle along the chain that has one, pg.none if none
+  (for i 0 20 a (pg.none) (let cur (pa-walk d id i)
+    (if (and (== a (pg.none)) (climb_merges.has-by-merged_climb_id d cur)) (. climb_merges angle (climb_merges.by-merged_climb_id d cur)) a))))
+(def pa-find ((d db) id me scoped) ; find_climb: the climb, or the climb it was merged into; 0 for none.  scoped: Climb.visible_to_user(me)
+  (if (and (climbs.has d id) (or (not scoped) (pa-visible d (climbs.get d id) me))) id
+    (== (pa-next d id) 0) 0
+    (let k (pa-walk d id 20) (if (and (climbs.has d k) (or (not scoped) (pa-visible d (climbs.get d k) me))) k 0))))
