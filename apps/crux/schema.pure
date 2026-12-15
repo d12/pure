@@ -461,7 +461,8 @@
 (table wall_photos "wall_photos" (id int) (gym_id int) (gym_wall_id int) (cloudflare_image_id bytes) (width int) (height int) (created_at int) (updated_at int) (predicted_holds_json bytes) (predicted_holds_width int) (predicted_holds_height int) (pinned int) (removed_from_recent int) (hold_id_scheme bytes) (hd_cloudflare_image_id bytes) (hd_width int) (hd_height int)
   (key id)
   (unique by-gym_id-cloudflare_image_id gym_id cloudflare_image_id)
-  (index by-gym_wall_id gym_wall_id))
+  (index by-gym_wall_id gym_wall_id)
+  (index by-gym gym_id))
 (def wall_photos.blank () wall_photos (new wall_photos 0 0 0 "" 0 0 0 0 "" (pg.none) (pg.none) 0 0 "v1" "" (pg.none) (pg.none)))
 (def load.wall_photos ((d db) (l bytes)) pg.row
   (case wall_photos.saved (wall_photos.save d (new wall_photos (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.text l 3) (pg.int l 4) (pg.int l 5) (pg.time l 6) (pg.time l 7) (pg.text l 8) (pg.int l 9) (pg.int l 10) (pg.bool l 11) (pg.bool l 12) (pg.text l 13) (pg.text l 14) (pg.int l 15) (pg.int l 16))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "wall_photos: a unique index is taken"))))
