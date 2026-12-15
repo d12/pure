@@ -54,6 +54,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "team_membership_id", "already_hidden", "created_at" FROM "minor_profile_defaults" ORDER BY "id") TO 'minor_profile_defaults.copy'
 \copy (SELECT "id", "type", "user_id", "read_at", "climb_comment_id", "fist_bumper_id", "created_at", "updated_at", "dismissed_at", "generic_description", "generic_notification_url", "post_id", "post_type" FROM "notifications" ORDER BY "id") TO 'notifications.copy'
 \copy (SELECT "id", "user_id", "body", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "subject_type", "subject_id", "created_at", "updated_at" FROM "private_comments" ORDER BY "id") TO 'private_comments.copy'
+\copy (SELECT "id", "date", "platform", "app_version", "state", "count", "created_at", "updated_at" FROM "push_permission_reports" ORDER BY "id") TO 'push_permission_reports.copy'
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
 \copy (SELECT "id", "team_announcement_id", "user_id", "read_at", "created_at", "updated_at", "acknowledged_at" FROM "team_announcement_reads" ORDER BY "id") TO 'team_announcement_reads.copy'
@@ -168,6 +169,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.minor_profile_defaults=minor_profile_defaults.copy \
   --rows load.notifications=notifications.copy \
   --rows load.private_comments=private_comments.copy \
+  --rows load.push_permission_reports=push_permission_reports.copy \
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
   --rows load.team_announcement_reads=team_announcement_reads.copy \
