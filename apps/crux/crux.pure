@@ -1346,8 +1346,7 @@
     (route.get q "/api/users/:id/set_climbs") (api-set-climbs x)
     (route.get q "/api/users/:id/comments_with_attachment") (let why (profile-refusal x (route.id q 3)) (if (> (len why) 0) (refuse-profile x why) (ok-json d (json.empty-arr)))) ; comments not ported
     (route.get q "/api/users/private_comments_with_attachment") (if (== (. cx uid x) (guest-id)) (fail d 403 "Sign in to see your gallery") (ok-json d (json.empty-arr)))
-    (route.get q "/api/my_teams") (ok-json d (json.obj (json.f+ (json.f+ (json.f "teams" (json.empty-arr)) (json.f "waiting_teams" (json.empty-arr)))
-        (json.f+ (json.f "former_teams" (json.empty-arr)) (json.f "child_profiles" (json.empty-arr))))))
+    (route.get q "/api/my_teams") (my-teams x)
       (fail d 404 "Not found")))))
 
 ; ---- pages: the React app's HTML shell, with the boot props app#show gives it (ApplicationRootWrapper)
