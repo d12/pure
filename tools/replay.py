@@ -25,6 +25,26 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PURE = os.path.join(ROOT, "build", "pure")
 
 
+
+def doubles_resolved(calls):
+    """A recorded double ({"double", "ref"}) becomes the object its stubbed methods answered ({method: result}, from the
+    calls made on it, "to": "double:REF"), so a port reading a Stripe-shaped JSON object sees what the Ruby code saw."""
+    answers = {}
+    for c in calls:
+        to = c.get("to", "")
+        if to.startswith("double:") and "result" in c:
+            answers.setdefault(to[7:], {}).setdefault(c.get("method", ""), c["result"])
+
+    def res(v, seen):
+        if isinstance(v, dict):
+            if "double" in v and "ref" in v and str(v["ref"]) not in seen:
+                return {k: res(x, seen | {str(v["ref"])}) for k, x in answers.get(str(v["ref"]), {}).items()}
+            return {k: res(x, seen) for k, x in v.items()}
+        if isinstance(v, list):
+            return [res(x, seen) for x in v]
+        return v
+    return [dict(c, **({"result": res(c["result"], frozenset())} if "result" in c else {})) for c in calls]
+
 def columns(sql):
     """table -> column names, from the \\copy lines tools/railsschema.py writes"""
     out = {}
@@ -251,7 +271,7 @@ def run(trace, a, cols, files, keys, worker=None):
     # the outside calls the recording's spec stubbed (tools/railsrecord.rb "calls"), as JSON in base64 for the adapter to
     # answer the port's own contract calls from
     if tr.get("calls"):
-        hdr += "x-replay-calls: " + base64.b64encode(json.dumps(tr["calls"], separators=(",", ":")).encode()).decode() + "\r\n"
+        hdr += "x-replay-calls: " + base64.b64encode(json.dumps(doubles_resolved(tr["calls"]), separators=(",", ":")).encode()).decode() + "\r\n"
     body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
     form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
             f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
