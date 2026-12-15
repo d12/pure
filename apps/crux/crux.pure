@@ -1216,6 +1216,65 @@
       (let gid (find-gym d (route.seg (. cx q x) 5))
         (if (== gid 0) (fail d 404 (not-found x "gym" (route.seg (. cx q x) 5)))
           (ok-json d (up-report d id gid (. cx uid x) (now-of x)))))))))
+;; ---- the Stats tab's charts (User#user_stats): sends by day and grade for two months, first sends and their attempts, flashes, tags
+(def st-count ((ks (arr bytes)) (ws (arr int)) drop0) json ; group_by(key) summing ws, keys in first-seen order; drop0 leaves out zero sums
+  (let n (len ks) (json.obj (for i 0 n f (json.nofields)
+    (let k (get ks i "") (if (for j 0 i seen 0 (or seen (bytes.eq (get ks j "") k))) f
+      (let t (for j i n a 0 (if (bytes.eq (get ks j "") k) (+ a (get ws j 0)) a))
+        (if (and drop0 (== t 0)) f (json.f+ f (json.f k (json.int t)))))))))))
+(def st-ones (n) (arr int) (arr n i 1))
+(def st-first ((d db) sid) (and (sends.has d sid) (== (. sends repeat (sends.get d sid)) 0))) ; where(repeat: false): NULL is not false
+(def st-by-grade ((rs (arr up-row)) (k (arr int))) json (st-count (arr (len k) i (. up-row grade (get rs (get k i 0) (zero up-row)))) (st-ones (len k)) 0))
+(def st-att-grade ((d db) uid (rs (arr up-row)) (k (arr int))) json
+  (st-count (arr (len k) i (. up-row grade (get rs (get k i 0) (zero up-row))))
+    (arr (len k) i (let r (get rs (get k i 0) (zero up-row)) (up-attempts d uid (. up-row cid r) (. up-row angle r)))) 1))
+(def st-dates ((rs (arr up-row)) (k (arr int))) json ; {date => {grade => sends}}
+  (let ds (arr (len k) i (time.iso-date (. up-row date (get rs (get k i 0) (zero up-row)))))
+    (json.obj (for i 0 (len k) f (json.nofields)
+      (if (for j 0 i seen 0 (or seen (bytes.eq (get ds j "") (get ds i "")))) f
+        (let m (search.compact k (arr (len k) j (bytes.eq (get ds j "") (get ds i ""))))
+          (json.f+ f (json.f (get ds i "") (st-by-grade rs m)))))))))
+(def st-all-time ((d db) uid (gs (arr sends))) json ; all_time_stats: each tick's first send (by created_at, id), flashed when its attempts are 1
+  (let k0 (search.compact (arr (len gs) i i) (arr (len gs) i (== (. sends repeat (get gs i (zero sends))) 0)))
+  (let o (sort.order-ints (arr (len k0) i (let s (get gs (get k0 i 0) (zero sends)) (+ (* (. sends created_at s) 1048576) (band (. sends id s) 1048575)))))
+  (let fs (arr (len o) i (get gs (get k0 (get o i 0) 0) (zero sends)))
+  (let u (search.compact (arr (len fs) i i) (arr (len fs) i (let s (get fs i (zero sends))
+            (for j 0 i ok 1 (and ok (not (and (== (. sends climb_id (get fs j (zero sends))) (. sends climb_id s)) (== (. sends angle (get fs j (zero sends))) (. sends angle s)))))))))
+  (let gr (arr (len u) i (let s (get fs (get u i 0) (zero sends)) (up-grade d s (climbs.get d (. sends climb_id s)))))
+  (let fl (arr (len u) i (let s (get fs (get u i 0) (zero sends)) (if (== (up-attempts d uid (. sends climb_id s) (. sends angle s)) 1) 1 0)))
+    (json.obj (json.f+ (json.f "flashes_by_grade" (st-count gr fl 1)) (json.f "non_flashes_by_grade" (st-count gr (arr (len fl) i (- 1 (get fl i 0))) 1)))))))))))
+(def st-tags ((d db) (gs (arr sends))) json ; climb_tag_stats: {tag id => sends of climbs with that tag}
+  (let n (len gs) (let per (arr n i (min (climb_tags_climbs.climb_id.count d (. sends climb_id (get gs i (zero sends)))) 1000))
+    (let kk (for i 0 n m 0 (max m (get per i 0)))
+      (let flat (arr (* n kk) p (let i (/ p kk) (let j (% p kk)
+                  (if (< j (get per i 0)) (. climb_tags_climbs climb_tag_id (climb_tags_climbs.climb_id.nth d (. sends climb_id (get gs i (zero sends))) j)) -1))))
+        (let k (search.compact flat (arr (len flat) p (and (>= (get flat p 0) 0) (climb_tags.has d (get flat p 0)))))
+          (st-count (arr (len k) i (bytes.format-int (get k i 0))) (st-ones (len k)) 0)))))))
+(def st-report ((d db) uid gid viewer now) json
+  (let vs (up-sends d uid (== uid viewer) viewer now)
+  (let gk (search.compact (arr (len vs) i i) (arr (len vs) i (let c (. sends climb_id (get vs i (zero sends))) (and (climbs.has d c) (== (. climbs gym_id (climbs.get d c)) gid)))))
+  (let gs (arr (len gk) i (get vs (get gk i 0) (zero sends)))
+  (let rs (up-rows d vs gid) (let m0 (up-month (eastern-day now)) (let p0 (up-months-back m0 1)
+  ; Rails compares the dates with midnight Eastern as a UTC time, so the 1st of each month falls in the month before
+  (let zs (arr (len rs) i (. up-row date (get rs i (zero up-row))))
+  (let recent (search.compact (arr (len rs) i i) (arr (len rs) i (> (get zs i 0) p0)))
+  (let fr (search.compact (arr (len rs) i i) (arr (len rs) i (st-first d (. up-row sid (get rs i (zero up-row))))))
+  (let tm (search.compact fr (arr (len fr) i (> (get zs (get fr i 0) 0) m0)))
+  (let lm (search.compact fr (arr (len fr) i (let z (get zs (get fr i 0) 0) (and (> z p0) (<= z m0)))))
+  (let g (grades d gid)
+  (let names (let k (search.compact (arr (len g) i i) (arr (len g) i (not (bytes.eq (. gym_grades name (get g i (zero gym_grades))) "Ungraded")))) (arr (len k) i (. gym_grades name (get g (get k i 0) (zero gym_grades)))))
+    (json.obj (json.f+ (json.f "number_of_sends" (json.int (len gs)))
+      (json.f+ (json.f "send_stats" (json.obj
+          (json.f+ (json.f+ (json.f "dates" (st-dates rs recent)) (json.f+ (json.f "grades" (json.strs names)) (json.f "gymGrades" (json.list (arr (len g) i (S.SerializedGymGrade.json (grade-shape (get g i (zero gym_grades)))))))))
+            (json.f+ (json.f+ (json.f "first_ascents_last_month" (st-by-grade rs lm)) (json.f "first_ascents_this_month" (st-by-grade rs tm)))
+              (json.f+ (json.f+ (json.f "attempts_for_first_ascents_last_month" (st-att-grade d uid rs lm)) (json.f "attempts_for_first_ascents_this_month" (st-att-grade d uid rs tm)))
+                (json.f "all_time_stats" (st-all-time d uid gs)))))))
+        (json.f "tag_stats" (st-tags d gs)))))))))))))))))))
+(def api-user-stats ((x cx)) http.tx ; GET /api/users/:user_id/stats/:gym_slug: a profile the viewer can't see is missing
+  (let d (. cx db x) (let id (route.id (. cx q x) 3)
+    (if (> (len (profile-refusal x id)) 0) (fail d 404 (not-found x "user" (route.seg (. cx q x) 3)))
+      (let gid (find-gym d (route.seg (. cx q x) 5))
+        (if (== gid 0) (fail d 404 (not-found x "gym" "")) (ok-json d (st-report d id gid (. cx uid x) (now-of x)))))))))
 ; ---- a climber's sessions (ClimbSessionBlueprint internal): each with its gym and the sends the viewer may see, each with its climb
 (def session-send-ok ((d db) (s sends) uid now) ; a team climb's sends show to the climber themself and to those who see the team
   (or (not (climbs.has d (. sends climb_id s))) (<= (nz (. climbs team_id (climbs.get d (. sends climb_id s)))) 0) (== (. sends user_id s) uid)
@@ -1340,6 +1399,7 @@
     (route.get q "/api/user_blocks") (ok-json d (json.empty-arr))
     (route.get q "/api/users/:user_id/gyms") (api-user-gyms x)
     (route.get q "/api/users/:user_id/progress/:gym_slug") (api-user-progress x)
+    (route.get q "/api/users/:user_id/stats/:gym_slug") (api-user-stats x)
     (route.get q "/api/users/:id/climb_sessions") (api-user-sessions x)
     (route.get q "/api/sessions/:gym/:date") (api-session-show x)
     (route.get q "/api/session_history") (api-session-history x)
