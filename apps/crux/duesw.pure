@@ -1,6 +1,6 @@
 ; Team dues, part 2: payments a coach records (POST .../dues/payments, Teams::Dues.record_payment! with part payments,
 ; the payment key and the expected total) and takes back (POST .../dues/payments/:reference/undo, undo_payment!).
-; Loaded after dues.pure; dues-calls falls through to duesw-calls, which falls through to profile-calls.
+; Loaded after dues.pure; dues-calls falls through to duesw-calls, which falls through to duesc-calls.
 ; Receipt and "Payment reversed" emails (TeamDuesReceiptJob) are not sent.
 
 (rec dwr (d db) (err bytes) (ref bytes)) ; a write's outcome: the db, a 422's message ("" when done), the payment's reference
@@ -178,4 +178,4 @@
                 (route.post q "/api/gyms/:gym/teams/:team/dues/remind") (remind-write x dq0)
                 (route.post q "/api/gyms/:gym/teams/:team/dues/payments") (dues-write x dq0 (record-payment x dq0) 201)
                 (dues-write x dq0 (undo-payment x dq0 (route.seg q 8)) 200))))))
-      (profile-calls x))))
+      (duesc-calls x))))
