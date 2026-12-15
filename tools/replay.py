@@ -33,6 +33,14 @@ def columns(sql):
     return out
 
 
+def project(text, have, want):
+    """COPY rows recorded with columns `have`, cut to `want` (a subset, by name)"""
+    if not text or not have or have == want:
+        return text
+    ix = [have.index(c) for c in want]
+    return "".join("\t".join(f[i] for i in ix) + "\n" for f in (l.split("\t") for l in text.split("\n") if l))
+
+
 def files_of(app):
     first = open(app).readline()
     libs = first[len("; load:"):].split() if first.startswith("; load:") else []
@@ -199,6 +207,8 @@ def run(trace, a, cols, files, keys, worker=None):
     missing = sorted(t for t in tr["pre"] if t not in cols and tr["pre"][t] != tr["post"].get(t, ""))
     tr["pre"] = {t: v for t, v in tr["pre"].items() if t in cols}
     tr["post"] = {t: v for t, v in tr["post"].items() if t in cols}
+    for side in ("pre", "post"):  # recorded with more columns than the port keeps (--drop): keep the port's, by name
+        tr[side] = {t: project(v, a.trace_cols.get(t), cols[t]) for t, v in tr[side].items()}
     tmp = None if worker else tempfile.mkdtemp(prefix="replay-", dir=a.keep)
     res = {"dir": tmp, "trace": trace, "spec": tr.get("spec"), "request": f"{tr['request']['method']} {tr['request']['path']}",
            "route": tr.get("route") or f"{tr['request']['method']} ?", "action": tr.get("action", ""), **res0}
@@ -275,6 +285,7 @@ def main():
     ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
+    ap.add_argument("--trace-sql", help="the export the traces were recorded with (RECORD_SQL), when --sql leaves columns out (railsschema.py --drop)")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
     ap.add_argument("--per-trace", action="store_true", help="the old way: two pure load and two pure query processes per trace, rows in database directories (about 20x slower; adds pure load's table validation pass)")
     ap.add_argument("--one-process", action="store_true", help="the default (kept so scripts that pass it still work)")
@@ -287,6 +298,7 @@ def main():
         print("build/pure is older than its sources: make", file=sys.stderr, flush=True)
         subprocess.run(["make", "all"], cwd=ROOT, stdout=sys.stderr, check=True)
     cols = columns(a.sql)
+    a.trace_cols = columns(a.trace_sql) if a.trace_sql else {}
     files = files_of(a.app)
     kd = tempfile.mkdtemp(prefix="replay-keys-")
     keys = []
@@ -311,7 +323,7 @@ def main():
     sh = [l.split(" ", 2) for l in subprocess.run([PURE, "shallow", *files], capture_output=True, text=True, check=True).stdout.split("\n") if l]
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
-                        h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), a.ignore_json, a.ignore_col, a.alias,
+                        h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
                         a.lockbox, a.session_cookie, a.one_process]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
