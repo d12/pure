@@ -74,4 +74,4 @@
 (def tadm-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (or (route.post q "/api/gyms/:gym/teams/:team/time_zone") (route.post q "/api/gyms/:gym/teams/:team/archive") (route.post q "/api/gyms/:gym/teams/:team/unarchive")) (ta-route x)
-      (profile-calls x))))
+      (tcl-calls x))))
