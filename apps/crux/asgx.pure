@@ -234,7 +234,7 @@
           (route.get q "/api/gyms/:gym/teams/:team/assignments/athletes/:membership_id")
           (route.get q "/api/gyms/:gym/teams/:team/assignments/export") (route.get q "/api/gyms/:gym/teams/:team/assignments/export.csv")
           (route.get q "/api/gyms/:gym/teams/:team/assignments/climb_options")) (asgv-route x)
-      (profile-calls x))))
+      (roster-calls x))))
 (def asgx-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (team-gate x tid)
