@@ -63,7 +63,8 @@ Avoid dependencies. Code is cheap, so implement things in-tree (hashing, solver,
 ## Commands
 
 ```bash
-make                       # build/pure (first build fetches AWS-LC: needs cmake)
+make warm                  # a fresh container: compiler, AWS-LC and main's test/proof results from CI, then make (seconds, not minutes)
+make                       # build/pure (first build fetches AWS-LC: needs cmake); verify.py and replay.py rebuild a stale one
 python3 tools/verify.py    # after an edit: only the tests, claims and browser checks it can affect; JSON summary
 build/pure map FILE [NAME...] ; build/pure fmt --parens FILE
 PURE_TEST_ONLY=a-,b build/pure test FILE ; PURE_PROVE_ONLY=... build/pure prove FILE   # name prefixes

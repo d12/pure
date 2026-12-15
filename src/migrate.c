@@ -108,6 +108,7 @@ static int load_main(int argc, char **argv) {
     Def *fn[256]; for (int r = 0; r < nrows; r++) { const char *eq = strchr(rows[r], '='); if (!eq || eq == rows[r]) die("--rows FN=PATH");
         Def *d = defs[intern(rows[r], eq - rows[r])]; if (!d || d->kind != D_FN || d->np != 2 || d->pty[0] != T_DB || d->pty[1] != T_BYTES || d->rty != rec_of(rs))
             die("pure load: %.*s must be ((d db) (line bytes)) pg.row", (int)(eq - rows[r]), rows[r]); fn[r] = d; }
+    if (getenv("PURE_EXEC_TRACE")) for (int r = 0; r < nrows; r++) { int n = closure(fn[r]->sym); exec_note(tc_out, n); } /* what a row can reach (src/tests.c) */
     double tc; compile_all(0, &tc); mac_serving = 1; dbstore_open(dbdir, 0, 1, 0, 0);
     if (tables_commit(0, 1, 1) < 0) return 1;
     long long bad_all = 0; char *line = NULL; size_t cap = 0;
