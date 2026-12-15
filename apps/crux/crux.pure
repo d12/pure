@@ -355,7 +355,9 @@
 (def sees-climb ((d db) (c climbs) uid now) ; Climb#visible_to?: a team's climbs to the team; drafts to their poster (competitions are not ported)
   (and (or (<= (. climbs team_id c) 0) (sees-team d uid (. climbs team_id c) now)) (or (not (. climbs draft c)) (== (. climbs poster_id c) uid))))
 (def now-of ((x cx)) (. http.request now (. cx q x)))
-(def visible ((x cx) (c climbs) uid) (sees-climb (. cx db x) c uid (. http.request now (. cx q x))))
+(def visible ((x cx) (c climbs) uid) ; climb_visible_to_current_user?: the team rule always; drafts also to site admins and the gym's staff
+  (let d (. cx db x) (let now (. http.request now (. cx q x))
+    (and (sees-team-climb d c uid now) (or (sees-climb d c uid now) (. users admin (user-row d uid)) (gym_admins.has-by-gym_id-user_id d (. climbs gym_id c) uid))))))
 
 (def tag-shape ((t climb_tags)) S.SerializedClimbTag
   (with S.SerializedClimbTag (S.SerializedClimbTag.default) (id (. climb_tags id t)) (color (. climb_tags color t)) (global (== (. climb_tags gym_id t) 0)) (name (. climb_tags name t))))
@@ -623,7 +625,7 @@
   (let s0 (session-of d uid (. climbs gym_id c) day now) (let sid (if (> (. climb_sessions id s0) 0) (. climb_sessions id s0) (climb_sessions.next-id d))
   (let d1 (if (> (. climb_sessions id s0) 0) d (sessions-ok (climb_sessions.save d (with climb_sessions s0 (id sid))) d))
   (let id (sends.next-id d1) (let repeat (> (sends-at d1 c uid a) 0)
-  (let row (with sends (sends.blank) (id id) (user_id uid) (climb_id (. climbs id c)) (created_at at) (updated_at at) (climb_session_id sid) (repeat repeat) (angle a))
+  (let row (with sends (sends.blank) (id id) (user_id uid) (climb_id (. climbs id c)) (created_at at) (updated_at now) (climb_session_id sid) (repeat repeat) (angle a))
   (let d2 (claim-pending (case sends.saved (sends.save d1 row) (ok (x) x) (taken (i) d1)) c uid a id now)
   (let d3 (if (or (bytes.eq (. climbs climb_type c) "competition") (> (. climbs team_id c) 0) (child-profile d2 uid)) d2 ; Send#hidden_from_gym?
             (add-points d2 uid (. climbs gym_id c) "send" now))
