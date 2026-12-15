@@ -1,7 +1,7 @@
 ; Team dues, part 1 (Api::Teams::DuesController, Teams::Dues): the coaches' Dues section (GET .../dues), a family's dues
 ; (GET .../dues/family) and a payment's receipt (GET .../dues/receipts/:reference), with the totals, each fee's current prices,
 ; lock reasons, late joiners, stale prices and rejoined athletes as Teams::Dues works them out.
-; Loaded after compse.pure; compse-calls falls through to dues-calls, which falls through to profile-calls.
+; Loaded after compse.pure; compse-calls falls through to dues-calls, which falls through to duesw-calls.
 ; Online payments: the stub gateway is what Crux's specs run (any env but production), so it counts only when the config's
 ; spec-stubs has bit 4; otherwise online dues are "coming_soon" (Stripe is not ported).
 
@@ -550,4 +550,4 @@
                 (route.get q "/api/gyms/:gym/teams/:team/dues") (if (. dq coach dq0) (ok-json d (dues-json x dq0)) (fail d 403 (team-error x "common.coaches_only")))
                 (route.get q "/api/gyms/:gym/teams/:team/dues/family") (if (payer dq0) (ok-json d (family-json x dq0)) (fail d 403 (team-error x "common.guardians_only")))
                 (dues-receipt x dq0 (route.seg q 8)))))))
-      (profile-calls x))))
+      (duesw-calls x))))
