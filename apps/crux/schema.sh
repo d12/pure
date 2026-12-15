@@ -42,6 +42,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "gym_id", "enabled", "content", "created_at", "updated_at", "content_updated_at" FROM "gym_info_pages" ORDER BY "id") TO 'gym_info_pages.copy'
 \copy (SELECT "id", "gym_id", "user_id", "terms_version", "language", "accepted_at", "accepted_by_name", "accepted_by_email", "ip_address", "created_at", "updated_at" FROM "gym_payments_terms_acceptances" ORDER BY "id") TO 'gym_payments_terms_acceptances.copy'
 \copy (SELECT "id", "gym_id", "provider", "external_account_id", "status", "data", "created_at", "updated_at", "country", "default_currency", "charges_enabled", "payouts_enabled", "details_submitted", "requirements", "synced_at", "disconnected_at" FROM "gym_payout_accounts" ORDER BY "id") TO 'gym_payout_accounts.copy'
+\copy (SELECT "id", "user_id", "requester_role", "intent", "gym_name", "city", "country_code", "website", "notes", "lat", "lng", "locale", "status", "gym_id", "duplicate_of_id", "reason", "decided_by", "decided_at", "notified_at", "candidates", "created_at", "updated_at" FROM "gym_requests" ORDER BY "id") TO 'gym_requests.copy'
 \copy (SELECT "id", "old_slug", "gym_id", "created_at", "updated_at" FROM "gym_slug_redirects" ORDER BY "id") TO 'gym_slug_redirects.copy'
 \copy (SELECT "id", "gym_id", "responsible_user_id", "plan_name", "stripe_subscription_id", "active", "created_at", "updated_at", "free_climbs_remaining", "trial_ends_at", "exempt_from_qty_validation", "trial_extended_at", "trial_started_on", "trial_source" FROM "gym_subscriptions" ORDER BY "id") TO 'gym_subscriptions.copy'
 \copy (SELECT "id", "gym_id", "gym_wall_id", "user_id", "action", "details", "undone_at", "created_at" FROM "gym_wall_changes" ORDER BY "id") TO 'gym_wall_changes.copy'
@@ -157,6 +158,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.gym_info_pages=gym_info_pages.copy \
   --rows load.gym_payments_terms_acceptances=gym_payments_terms_acceptances.copy \
   --rows load.gym_payout_accounts=gym_payout_accounts.copy \
+  --rows load.gym_requests=gym_requests.copy \
   --rows load.gym_slug_redirects=gym_slug_redirects.copy \
   --rows load.gym_subscriptions=gym_subscriptions.copy \
   --rows load.gym_wall_changes=gym_wall_changes.copy \
