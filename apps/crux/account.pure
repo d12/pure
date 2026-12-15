@@ -5,10 +5,10 @@
 
 (def blocks ((d db) blocker blocked) ; UserBlock.blocking?: blocker hid blocked (guests block nobody)
   (and (> blocker 0) (and (!= blocker blocked) (user_blocks.has-by-blocker_id-blocked_id d blocker blocked))))
-(def me-json ((x cx) (d db)) http.tx (ok-json d (S.SerializedCurrentUser.json (current-user d (user-row d (. cx uid x)) (imgs x)))))
+(def me-json ((x cx) (d db)) http.tx (ok-json d (S.SerializedCurrentUser.json (current-user d (user-row d (. cx uid x)) (imgs x) (now-of x)))))
 (def save-me ((x cx) (u users)) http.tx (me-json x (users-ok (users.save (. cx db x) (with users u (updated_at (. http.request now (. cx q x))))) (. cx db x))))
 (def me ((x cx)) users (user-row (. cx db x) (. cx uid x)))
-(def has-key ((q http.request) (name bytes)) (let b (. http.request body q) (if (> (len b) 0) (>= (json.field b 0 name) 0) (> (len (http.query q name)) 0))))
+(def has-key ((q http.request) (name bytes)) (params.has q name)) ; params.key?
 (def flag ((q http.request) (name bytes) old) (if (body-null q name) old (cast-bool q name))) ; params[:x] unless nil
 (def themes-ok ((u users)) (and (perks u) (>= (perks-tier u) 2)))
 (def theme-refused ((x cx)) ; theme_allowed?: no theme, the default, or a supporter on Granite or higher
@@ -17,12 +17,14 @@
 
 ; ---- privacy, other and display settings
 (def api-privacy ((x cx)) http.tx ; POST /api/update_privacy_settings
-  (let q (. cx q x) (let u (me x) (let now (. http.request now q)
+  (let q (. cx q x) (let u (me x) (let now (. http.request now q) (let lk (locked (. cx db x) (. users id u) now) ; a team minor can't go public or share on Instagram
+    (if (and lk (not (body-null q "profile_hidden")) (not (cast-bool q "profile_hidden"))) (fail (. cx db x) 422 (api-error x "minor_profile_locked"))
+    (and lk (cast-bool q "instagram_share_always_allowed")) (fail (. cx db x) 422 (api-error x "minor_instagram_locked"))
     (save-me x (with users u (profile_hidden (flag q "profile_hidden" (. users profile_hidden u)))
       (posts_hidden_from_social_feed (flag q "posts_hidden_from_social_feed" (. users posts_hidden_from_social_feed u)))
       (hidden_from_community_leaderboards (flag q "hidden_from_community_leaderboards" (. users hidden_from_community_leaderboards u)))
       (instagram_share_always_allowed_at (if (body-null q "instagram_share_always_allowed") (. users instagram_share_always_allowed_at u)
-        (cast-bool q "instagram_share_always_allowed") (if (== (. users instagram_share_always_allowed_at u) (pg.none)) now (. users instagram_share_always_allowed_at u)) (pg.none))))))))) ; allow_instagram_sharing_always! keeps the first consent
+        (cast-bool q "instagram_share_always_allowed") (if (== (. users instagram_share_always_allowed_at u) (pg.none)) now (. users instagram_share_always_allowed_at u)) (pg.none))))))))))) ; allow_instagram_sharing_always! keeps the first consent
 (def api-other ((x cx)) http.tx ; POST /api/update_other_settings
   (let q (. cx q x) (let u (me x)
     (save-me x (with users u (swipe_animations_enabled (flag q "swipe_animations_enabled" (. users swipe_animations_enabled u)))
@@ -140,6 +142,8 @@
     (or (bytes.contains t "://") (bytes.contains t "@") (or (bytes.contains t "http:") (bytes.contains t "https:") (or (bytes.contains t "www.") (for i 0 (len t) h 0 (or h (tld-at t i))))))
       "can't include links, email addresses or @handles"
     (for i 0 (len s) h 0 (or h (bytes.contains "<>{}[]\\|`" (bytes.slice s i (+ i 1))))) "can't include the characters < > { } [ ] \\ | `" "")))
+(def name-code ((s bytes)) bytes ; the error_code of name-error
+  (let e (name-error s) (if (bytes.starts-with e "must be 40") "too_long" (bytes.starts-with e "must have") "too_short" (bytes.starts-with e "can't include links") "link" "invalid")))
 (def api-patreon ((x cx)) http.tx ; POST /api/update_patreon_settings {display_patreon_badge, dark_mode, theme, supporters_page_name}
   (let q (. cx q x) (let d (. cx db x) (let u (me x) (let named (has-key q "supporters_page_name") (let nm (squish (body-str q "supporters_page_name"))
     (let only-removing (and named (and (== (len nm) 0) (and (body-null q "display_patreon_badge") (and (body-null q "dark_mode") (== (len (body-str q "theme")) 0)))))
@@ -148,7 +152,7 @@
     (and named (and (> (len nm) 0) (not (and (. users patreon u) (>= (. users patreon_tier u) 1)))))
       (tx d (http.json 403 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i "The Supporters page is for Patreon supporters"))) (json.f "error_code" (json.str "not_eligible")))))))
     (and named (and (> (len nm) 0) (and (not (bytes.eq nm (. users supporters_page_name u))) (> (len (name-error nm)) 0))))
-      (tx d (http.json 400 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i (bytes.concat "Supporters page name " (name-error nm))))) (json.f "error_code" (json.str "invalid")))))))
+      (tx d (http.json 400 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i (bytes.concat "Supporters page name " (name-error nm))))) (json.f "error_code" (json.str (name-code nm))))))))
     (and (> (len (body-str q "theme")) 0) (not (theme-ok (body-str q "theme")))) (invalid d "Theme is not included in the list")
       (save-me x (with users u (display_patreon_badge (flag q "display_patreon_badge" (. users display_patreon_badge u))) (dark_mode (flag q "dark_mode" (. users dark_mode u)))
         (theme (if (> (len (body-str q "theme")) 0) (body-str q "theme") (. users theme u)))

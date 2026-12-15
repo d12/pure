@@ -64,7 +64,7 @@
 ; the user's JSON: SELF_ONLY fields only on the viewer's own user, where a null one is still there
 (def user-obj ((d db) (u users) (im bytes) me now) json
   (json.obj (S.SerializedUser.fields (user-shape d u im me now))))
-(def current-user ((d db) (u users) (im bytes)) S.SerializedCurrentUser ; the viewer, as they see themselves (CurrentUserBlueprint)
+(def current-user ((d db) (u users) (im bytes) now) S.SerializedCurrentUser ; the viewer, as they see themselves (CurrentUserBlueprint)
   (let theme (if (and (perks u) (>= (perks-tier u) 2)) (or-default (. users theme u) "classic") "classic")
   (with S.SerializedCurrentUser (S.SerializedCurrentUser.default)
     (id (. users id u)) (admin (. users admin u)) (cm_climbed (nz (. users cm_climbed u))) (compact_mode (. users compact_mode u))
@@ -77,18 +77,26 @@
     (profile_image_url (profile-image u im)) (send_animations_enabled (. users send_animations_enabled u))
     (showPatreonBadge (and (. users display_patreon_badge u) (perks u))) (swipe_animations_enabled (. users swipe_animations_enabled u))
     (accountDeletionScheduledFor (deletion-at d (. users id u))) (administratedGyms (admin-slugs d (. users id u))) (climb_appearance (json.raw-ok (. users climb_appearance u)))
-    (climbs_at_official_climbs_gym 0)
+    (climbs_at_official_climbs_gym (climbs-official d (. users id u) now)) (viewAs (if (. users admin u) "site_admin" ""))
     (custom_climbs_layout (or-default (. users custom_climbs_layout u) (if (. users compact_mode u) "compact" "standard")))
     (darkMode (and (perks u) (. users dark_mode u))) (denied_notifications_permissions_popup (. users denied_notifications_permissions_popup u))
-    (instagramShareAlwaysAllowed (!= (. users instagram_share_always_allowed_at u) (pg.none)))
+    (instagramShareAlwaysAllowed (and (!= (. users instagram_share_always_allowed_at u) (pg.none)) (not (locked d (. users id u) now))))
     (instagramSharePromptOptedOut (!= (. users instagram_share_prompt_opted_out_at u) (pg.none)))
     (instagram_handle (. users instagram_handle u))
     (marketingEmailsSubscribed (and (!= (. users id u) (guest-id)) (not (. users unsubscribed_from_email u))))
     (official_climbs_layout (or-default (. users official_climbs_layout u) "gallery"))
     (patreon_grace_ends_at (iso (. users patreon_grace_ends_at u))) (patreon_linked (> (len (. users patreon_user_id u)) 0))
-    (patreon_tier (perks-tier u)) (profileHiddenLocked 0) (show_supporters_page_announcement 0)
+    (patreon_tier (perks-tier u)) (profileHiddenLocked (locked d (. users id u) now)) (profileHiddenLockReason (lock-reason d (. users id u) now)) (show_supporters_page_announcement (and (. users patreon u) (> (. users patreon_tier u) 0) (== (len (. users supporters_page_name u)) 0) (== (. users supporters_page_announced_at u) (pg.none))))
     (supporters_page_eligible (and (. users patreon u) (> (. users patreon_tier u) 0))) (supporters_page_name (. users supporters_page_name u))
     (theme theme))))
+
+(def official-gym ((d db) gid) (and (gyms.has d gid) (let g (gyms.get d gid) (and (bytes.eq (. gyms gym_type g) "partnered") (. gyms official_climbs_enabled g)))))
+(def climbs-official ((d db) uid now) ; User#climbs_at_official_climbs_gym?: follows, administers or climbed in the last 90 days at a partnered gym with official climbs
+  (and (> uid 0) (!= uid (guest-id))
+    (or (for i 0 (min (gym_follows.by-user_id.count d uid) 2000) h 0 (or h (official-gym d (. gym_follows gym_id (gym_follows.by-user_id.nth d uid i)))))
+        (for i 0 (min (gym_admins.by-user_id.count d uid) 2000) h 0 (or h (official-gym d (. gym_admins gym_id (gym_admins.by-user_id.nth d uid i)))))
+        (for i 0 (min (climb_sessions.by-user.count d uid) 5000) h 0 (or h (let s (climb_sessions.by-user.nth d uid i)
+          (and (!= (. climb_sessions date s) (pg.none)) (>= (time.days (. climb_sessions date s)) (- (time.days now) 90)) (official-gym d (. climb_sessions gym_id s)))))))))
 
 ; ---- gyms: by slug now, by an old slug (a rename), then along merges (at most 5, as Gym#merge_target)
 (def gym-id-of ((d db) (slug bytes))
@@ -881,7 +889,7 @@
   (let d (. cx db x) (let q (. cx q x) (find-gym d (if (route.get q "/app/gyms/:gym/*") (route.seg q 3) (route.get q "/app/gyms/:gym") (route.seg q 3) (cookie.get q (gym-cookie)))))))
 (def boot ((x cx)) bytes
   (let d (. cx db x) (let uid (. cx uid x) (let gid (page-gym x)
-    (json.bytes (json.obj (json.f+ (json.f+ (json.f+ (json.f "authedUser" (S.SerializedCurrentUser.json (current-user d (user-row d uid) (imgs x))))
+    (json.bytes (json.obj (json.f+ (json.f+ (json.f+ (json.f "authedUser" (S.SerializedCurrentUser.json (current-user d (user-row d uid) (imgs x) (now-of x))))
           (json.f "gym" (if (> gid 0) (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) uid (now-of x))) (json.null))))
         (json.f+ (json.f "unreadNotifications" (json.bool (any-unread d uid))) (json.f "navigationState" (json.null))))
       (json.f+ (json.f+ (json.f "climbTags" (gym-tags d gid)) (json.f "configurations" (configurations d)))
