@@ -388,4 +388,4 @@
           (route.post q "/api/gyms/:gym/teams/:team/resources/:id/publish") (route.post q "/api/gyms/:gym/teams/:team/resources/:id/unpublish")
           (route.post q "/api/gyms/:gym/teams/:team/resources/:id/destroy") (route.post q "/api/gyms/:gym/teams/:team/resources/:id/remind")
           (route.get q "/api/gyms/:gym/teams/:team/resources/:id/file")) (rz-route x)
-      (profile-calls x))))
+      (tadm-calls x))))
