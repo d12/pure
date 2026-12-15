@@ -29,7 +29,8 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climbs=(index by-team team_id)' \
   --clause 'team_memberships=(index by-team team_id)' \
   --clause 'team_guardianships=(index by-guardian guardian_membership_id)' \
-  --clause 'team_safeguarding_events=(index by-subject subject_membership_id)'
+  --clause 'team_safeguarding_events=(index by-subject subject_membership_id)' \
+  --clause 'gym_wall_changes=(index by-gym gym_id)'
 python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure --num SerializedClimb.rating --num SerializedClimb.image_focus_point_x --num SerializedClimb.image_focus_point_y \
   --plain-id SerializedGymGrade --opt SerializedClimb.description --opt SerializedUser.last_pestered_about_patreon_at --opt SerializedUser.notified_about_sticker_giveaway_at --optional SerializedClimbComment.user_id --optional SerializedCommentReply.user_id --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
   SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry SerializedPrivateComment SerializedClimbComment SerializedCommentReply SerializedActivityFeedItem SerializedClimbList SerializedBadgedClimb
