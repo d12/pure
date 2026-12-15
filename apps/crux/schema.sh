@@ -64,6 +64,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_id", "name", "measure", "load", "hangboard", "default_key", "archived_at", "created_at", "updated_at" FROM "team_exercises" ORDER BY "id") TO 'team_exercises.copy'
 \copy (SELECT "id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_group_memberships" ORDER BY "id") TO 'team_group_memberships.copy'
 \copy (SELECT "id", "team_id", "name", "color", "position", "created_at", "updated_at" FROM "team_groups" ORDER BY "id") TO 'team_groups.copy'
+\copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "reason", "ended_at", "created_at", "updated_at" FROM "team_guardianship_endings" ORDER BY "id") TO 'team_guardianship_endings.copy'
 \copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "relationship", "created_at", "updated_at" FROM "team_guardianships" ORDER BY "id") TO 'team_guardianships.copy'
 \copy (SELECT "id", "team_id", "email", "role", "invited_by_id", "token_digest", "athlete_membership_id", "group_ids", "message", "expires_at", "last_sent_at", "accepted_at", "accepted_by_id", "revoked_at", "created_at", "updated_at", "parent_emails", "birth_year", "child_name", "child_birth_year" FROM "team_invitations" ORDER BY "id") TO 'team_invitations.copy'
 \copy (SELECT "id", "team_id", "athlete_membership_id", "actor_id", "actor_role", "action", "data", "created_at", "actor_name" FROM "team_medical_events" ORDER BY "id") TO 'team_medical_events.copy'
@@ -149,6 +150,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_exercises=team_exercises.copy \
   --rows load.team_group_memberships=team_group_memberships.copy \
   --rows load.team_groups=team_groups.copy \
+  --rows load.team_guardianship_endings=team_guardianship_endings.copy \
   --rows load.team_guardianships=team_guardianships.copy \
   --rows load.team_invitations=team_invitations.copy \
   --rows load.team_medical_events=team_medical_events.copy \
