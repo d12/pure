@@ -23,7 +23,7 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'climb_attempts=(index by-climb climb_id)' \
   --clause 'climbs=(index by-gym gym_id)' \
   --clause 'climbs=(index by-poster poster_id climb_type)' \
-  --clause 'climbs=(index by-poster-all poster_id)' --clause 'climb_comments=(index by-user-all user_id)' --clause 'private_comments=(index by-user-all user_id)' --clause 'climb_attempts=(index by-user-all user_id)' --clause 'data_exports=(index by-gym gym_id) (index by-user user_id)' \
+  --clause 'climbs=(index by-poster-all poster_id)' --clause 'climb_comments=(index by-user-all user_id)' --clause 'private_comments=(index by-user-all user_id)' --clause 'climb_attempts=(index by-user-all user_id)' --clause 'data_exports=(index by-gym gym_id) (index by-user user_id)' --clause 'active_climb_activations=(index by-gym gym_id)' \
   --clause 'notifications=(index by-post post_type post_id)' \
   --clause 'private_comments=(index by-subject-user subject_type subject_id user_id)' \
   --clause 'private_comments=(index by-user-attachment user_id cloudflare_attachment_type)' \

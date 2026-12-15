@@ -526,6 +526,8 @@
         (json.f "most_recent_send_id" (if (> (. mine sends m) 0) (json.int (. sends id (. mine latest m))) (json.null))))))))
 (def session-date ((d db) (s sends)) bytes (let z (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s))) (if (== z (pg.none)) "" (time.iso-date z))))
 (def crop (a b full) (if (or (== a (pg.none)) (== b (pg.none))) full (- b a))) ; ClimbBlueprint image_width/height: the crop, else the whole photo
+(def lit-on-wall ((d db) (c climbs)) ; climb.gym_wall&.active_climb_id == climb.id (a deleted wall is no wall)
+  (let wid (. climbs gym_wall_id c) (and (gym_walls.has d wid) (== (. gym_walls deleted_at (gym_walls.get d wid)) (pg.none)) (== (. gym_walls active_climb_id (gym_walls.get d wid)) (. climbs id c)))))
 (def climb-shape ((d db) (c climbs) uid (im bytes)) S.SerializedClimb
   (let g (gyms.get d (. climbs gym_id c)) (let cid (. climbs id c) (let m (mine-of d c uid) (let poster (user-row d (. climbs poster_id c))
   (let wall (if (gym_walls.has d (. climbs gym_wall_id c)) (S.SerializedGymWall.json (wall-shape d (gym_walls.get d (. climbs gym_wall_id c)) g 0 im)) (json.null))
@@ -540,7 +542,7 @@
     (image_focus_point_y (. climbs image_focus_point_y c))
     (image_height (crop (. climbs original_image_crop_y1 c) (. climbs original_image_crop_y2 c) (. climbs original_image_height c)))
     (image_width (crop (. climbs original_image_crop_x1 c) (. climbs original_image_crop_x2 c) (. climbs original_image_width c)))
-    (is_led_active 0) (led_active_angle (json.none)) (most_recent_send_id (if (> (. mine sends m) 0) (. sends id (. mine latest m)) (json.none)))
+    (is_led_active (lit-on-wall d c)) (led_active_angle (if (lit-on-wall d c) (let a (. gym_walls active_climb_angle (gym_walls.get d (. climbs gym_wall_id c))) (if (== a (pg.none)) (json.none) a)) (json.none))) (most_recent_send_id (if (> (. mine sends m) 0) (. sends id (. mine latest m)) (json.none)))
     (name (. climbs name c)) (newer_wall_photo 0) (no_matching (. climbs no_matching c)) (number (. climbs number c))
     (number_of_comments (nz (. climbs climb_comments_count c))) (number_of_likes (nz (. climbs likes_count c))) (number_of_sends (nz (. climbs sends_count c)))
     (original_image_cloudflare_id photo) (preview_image_url (if (== (len img) 0) "" (bytes.cat3 im img "/gallerytile")))
@@ -1366,7 +1368,7 @@
           (json.f "gym" (if (> gid 0) (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) uid (now-of x))) (json.null))))
         (json.f+ (json.f "unreadNotifications" (json.bool (any-unread d uid))) (json.f "navigationState" (json.null))))
       (json.f+ (json.f+ (json.f "climbTags" (gym-tags d gid)) (json.f "configurations" (configurations d)))
-        (json.f+ (json.f+ (json.f "offlineMode" (json.str "off")) (json.f "sessionUserId" (json.int uid)))
+        (json.f+ (json.f+ (json.f "offlineMode" (json.str (offline-mode d uid))) (json.f "sessionUserId" (json.int uid)))
           (json.f "webPushVapidPublicKey" (json.nstr (. config vapid-public-key (. cx c x)))))))))))))
 (def shell ((x cx) (title bytes)) http.response
   (let doc (assets.manifest (. config files (. cx c x)) (manifest))

@@ -13,7 +13,8 @@
 
 (table active_climb_activations "active_climb_activations" (id int) (gym_id int) (gym_wall_id int) (climb_id int) (angle int) (activated_at int) (created_at int) (updated_at int)
   (key id)
-  (index by-gym_id-activated_at gym_id activated_at))
+  (index by-gym_id-activated_at gym_id activated_at)
+  (index by-gym gym_id))
 (def active_climb_activations.blank () active_climb_activations (new active_climb_activations 0 0 0 0 (pg.none) 0 0 0))
 (def load.active_climb_activations ((d db) (l bytes)) pg.row
   (case active_climb_activations.saved (active_climb_activations.save d (new active_climb_activations (pg.id l 0) (pg.id l 1) (pg.id l 2) (pg.id l 3) (pg.int l 4) (pg.time l 5) (pg.time l 6) (pg.time l 7))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "active_climb_activations: a unique index is taken"))))

@@ -166,9 +166,17 @@
                     (case push_permission_reports.saved (push_permission_reports.save d (with push_permission_reports (push_permission_reports.blank) (id (push_permission_reports.next-id d)) (date day) (platform pl) (app_version av) (state st) (count 1) (created_at now) (updated_at now)))
                       (ok (z) z) (taken (k) d)))
             (ok-json d2 (json.empty-obj))))))))))))
+(def site-switch ((d db) (name bytes)) ; a site configuration's value: 1 on, 0 off, -1 missing
+  (if (site_configurations.has-by-name d name) (if (pg.yes (. site_configurations enabled (site_configurations.by-name d name))) 1 0) -1))
+(def offline-mode ((d db) uid) bytes ; OfflineMode.state_for: off by the kill switch; on for site admins, or everyone once rolled out; signed-out visitors get the offline page then
+  (let all (== (site-switch d "offline_mode_everyone") 1)
+    (if (== (site-switch d "offline_mode") 0) "off" (<= uid 0) (if all "page" "off") (or all (site-admin d uid)) "on" "off")))
+(def api-bundle-version ((x cx)) http.tx ; GET /api/min_bundle_version: Api::BundleVersionController::MINIMUM_VERSION and this device's offline state
+  (ok-json (. cx db x) (json.obj (json.f+ (json.f "minimum_version" (json.int 19)) (json.f "offline_mode" (json.str (offline-mode (. cx db x) (. cx uid x))))))))
 (def notice-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/notifications") (api-notices x)
+    (route.get q "/api/min_bundle_version") (api-bundle-version x)
     (route.post q "/api/push_permission_reports") (api-push-report x)
     (route.post q "/api/notifications/mark_as_read/:id") (api-notice-mark x 1)
     (route.post q "/api/notifications/mark_as_dismissed/:id") (api-notice-mark x 0)
