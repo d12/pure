@@ -165,7 +165,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b ...) | (or a
       (zero T)          the zero value of T: 0, "", [], a record of zeros, a sum's first variant
       (case S e (variant (x ...) body) ...)  exactly one arm per variant; binds its fields by position
       (prim args) | (f args)
-keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key);
+keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key); (mac-sha1 name msg) HMAC-SHA1 under the same key, for tokens a peer fixed on SHA-1 (Rails' message_verifier);
   (encrypt name ctx plain), (decrypt name ctx c) AES-256-GCM under a runtime-held key, deterministic, bound to ctx, rotation (docs/encryption.md);
   (decrypt-hkdf384 name salt info c) Lockbox's column encryption, for imports (docs/import.md);
   (sign name msg) ES256 (P-256, r || s, 64 bytes; RFC 6979 deterministic outside pure serve, hedged under it) under the runtime-held EC key name (--key NAME=PEM);
