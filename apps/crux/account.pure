@@ -240,9 +240,26 @@
 
 ; ---- one-time prompts
 (def stamp ((x cx) (u users)) http.tx (tx (users-ok (users.save (. cx db x) u) (. cx db x)) (http.json 200 "{}")))
+(def va-person ((d db) uid) ; User.view_as_people includes uid: a "demo" user active on a live team at a demo gym
+  (and (users.has d uid) (bytes.eq (. users provider (users.get d uid)) "demo")
+    (for i 0 (min (team_memberships.by-user_id.count d uid) 1000) f 0 (or f (let m (team_memberships.by-user_id.nth d uid i)
+      (and (bytes.eq (. team_memberships status m) "active") (teams.has d (. team_memberships team_id m)) (let t (teams.get d (. team_memberships team_id m))
+        (and (== (. teams archived_at t) (pg.none)) (gyms.has d (. teams gym_id t)) (> (len (. gyms demo_state (gyms.get d (. teams gym_id t)))) 0)))))))))
+(def va-err ((d db) st (msg bytes)) http.tx (tx d (http.json st (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i msg))))))))
+(def api-view-as ((x cx)) http.tx ; POST /api/view_as { role } or { userId }: site admins only (the session's view-as is not kept by the port)
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x)
+    (if (not (site-admin d uid)) (va-err d 403 "Only site admins can change who they view the app as")
+      (> (len (params.str q "userId")) 0)
+        (let pid (params.to-i (params.str q "userId"))
+          (if (not (va-person d pid)) (va-err d 422 "That person can't be viewed as")
+            (ok-json d (json.obj (json.f+ (json.f "viewAs" (json.str "person")) (json.f "userId" (json.int pid)))))))
+      (let role (params.str q "role")
+        (if (not (in-csv "site_admin,gym_admin,climber" role)) (va-err d 422 (bytes.concat "Unknown role: " role))
+          (ok-json d (json.obj (json.f "viewAs" (json.str role)))))))))))
 (def account-calls ((x cx)) http.tx
   (let q (. cx q x) (let u (me x) (let now (. http.request now q)
     (if (route.get q "/api/user_blocks") (api-blocks x)
+    (route.post q "/api/view_as") (api-view-as x)
     (route.get q "/api/climb_appearance/sample_climb") (api-sample-climb x)
     (route.get q "/api/notifications_settings") (api-notif-settings x)
     (route.get q "/api/users/:id/api_key") (api-key x)
