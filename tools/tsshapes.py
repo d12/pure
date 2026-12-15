@@ -86,12 +86,14 @@ def main():
     ap.add_argument('--options', action='store_true', help='nullable/optional scalars as option<int>/option<bytes> (load lib/list.pure)')
     ap.add_argument('--plain-id', action='append', default=[], help='IFACE: its id is an ordinary field (sorted by name), not a Blueprinter identifier')
     ap.add_argument('--opt', action='append', default=[], help='IFACE.FIELD: this nullable scalar only, as with --options (null and "" differ); an optional string: none is left out, (some "") is null')
+    ap.add_argument('--null', action='append', default=[], help='IFACE.FIELD: a field the type declares non-null that the app can still send as null (e.g. a dup\'s cleared timestamp)')
     ap.add_argument('--present', action='append', default=[], help='IFACE.FIELD: an optional field this interface always has (null when empty), e.g. one a parent marks optional')
     ap.add_argument('--optional', action='append', default=[], help='IFACE.FIELD: a field the type declares as always sent that some endpoints leave out (left out when null)')
     a = ap.parse_args()
-    nums, decs = set(a.num), set(a.dec)
+    nums, decs, nulls = set(a.num), set(a.dec), set(a.null)
     def kind(n, f, t):
         c = classify(t, ifs)
+        if f'{n}.{f}' in nulls: c = (c[0], c[1], True)
         return ('num', None, c[2]) if f'{n}.{f}' in nums else ('dec', None, c[2]) if f'{n}.{f}' in decs else c
     ifs = parse(open(a.types).read())
     for n in a.names:
