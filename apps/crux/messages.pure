@@ -3,7 +3,7 @@
 ; a conversation and how (find_readable!): "member" (theirs, or a head coach's oversight), "paused" (the athlete rule's
 ; backstop), "former" (30 days after leaving; a parent's child's athlete conversation frozen when they lost it) or
 ; "report" (gym managers, Crux staff and the safeguarding contact read reported ones).
-; Ported so far: GET .../conversations/:id.  Not ported: the rest of the module, role-conflict logging, and the parts of
+; Ported so far: GET .../conversations (the inbox, without the team chat's summary) and .../conversations/:id.  Not ported: the rest of the module, role-conflict logging, and the parts of
 ; involved_conversation_ids about a departed member's athlete conversations.
 
 (rec mq (d db) (t teams) (g gyms) (now int) (uid int) (lang bytes) (im bytes)) ; the request's team context
@@ -26,6 +26,47 @@
                 (and (!= (. team_memberships former_athlete_at r) (pg.none)) (== fy (pg.none)))))))))))))))))))
 (def role-conflict ((c mq) (m team_memberships)) ; Teams::Messages.role_conflict? (not logged here)
   (and (mrole m "head_coach,coach,guardian") (users.has (. mq d c) (. team_memberships user_id m)) (adult-block-at (. mq d c) (. team_memberships user_id m) (. mq g c) (. mq now c) 0)))
+(rec bd (reason bytes) (tid int)) ; adult_role_block_detail: minor or athlete, and the team it comes from ("" for none)
+(def gym-rows ((c mq) uid) (arr team_memberships) ; the user's rows at the gym that carry athlete history, by id
+  (let d (. mq d c) (let n (min (team_memberships.by-user_id.count d uid) 1000) (let rs (arr n i (team_memberships.by-user_id.nth d uid i))
+    (let k (search.compact (arr n i i) (arr n i (let r (get rs i (zero team_memberships))
+      (and (teams.has d (. team_memberships team_id r)) (== (. teams gym_id (teams.get d (. team_memberships team_id r))) (. gyms id (. mq g c))) (history-row r)))))
+      (arr (len k) i (get rs (get k i 0) (zero team_memberships))))))))
+(def block-detail ((c mq) uid strict) bd ; Teams::Messages.adult_role_block_detail
+  (let d (. mq d c) (let cut (cutoff-of c) (let rs (gym-rows c uid) (let none (new bd "" 0)
+    (let mi (for i 0 (len rs) f -1 (if (>= f 0) f (let r (get rs i (zero team_memberships))
+              (if (or (> (. team_memberships birth_year r) cut) (> (. team_memberships former_athlete_birth_year r) cut)) i f))))
+      (if (>= mi 0) (new bd "minor" (. team_memberships team_id (get rs mi (zero team_memberships))))
+        (let ui (for i 0 (len rs) f -1 (if (>= f 0) f (let r (get rs i (zero team_memberships))
+                  (if (and (or strict (not (. teams adult (teams.get d (. team_memberships team_id r)))))
+                        (or (and (bytes.eq (. team_memberships role r) "athlete") (== (. team_memberships birth_year r) (pg.none)))
+                          (and (!= (. team_memberships former_athlete_at r) (pg.none)) (== (. team_memberships former_athlete_birth_year r) (pg.none))))) i f))))
+          (if (>= ui 0) (new bd "athlete" (. team_memberships team_id (get rs ui (zero team_memberships))))
+            (for i 0 (len rs) b none (if (> (len (. bd reason b)) 0) b (let r (get rs i (zero team_memberships))
+              (if (not (bytes.eq (. team_memberships role r) "athlete")) b
+                (let id (. team_memberships id r) (let adult (. teams adult (teams.get d (. team_memberships team_id r)))
+                  (for j 0 (min (team_safeguarding_events.by-subject.count d id) 1000) e b (if (> (len (. bd reason e)) 0) e (let ev (team_safeguarding_events.by-subject.nth d id j)
+                    (if (not (bytes.eq (. team_safeguarding_events kind_ ev) "birth_year_changed")) e
+                      (let s (. team_safeguarding_events data ev) (let at (json.field s 0 "from") (let k (json.kind s at)
+                        (if (or (< at 0) (== k 1)) (if adult e (new bd "athlete" (. team_memberships team_id r)))
+                          (if (> (if (== k 4) (params.to-i (json.str-at s at)) (json.int-at s at 0)) cut) (new bd "minor" (. team_memberships team_id r)) e))))))))))))))))))))))))
+(def flag-conflict ((c mq) (m team_memberships) (d db)) db ; Teams::Messages.flag_role_conflict!: the safeguarding log's row, once a day per membership (alerts are not sent)
+  (let id (. team_memberships id m) (let b (block-detail c (. team_memberships user_id m) 0)
+    (if (or (not (role-conflict c m)) (== (len (. bd reason b)) 0)
+          (for i 0 (min (team_safeguarding_events.by-subject.count d id) 1000) f 0 (or f (let e (team_safeguarding_events.by-subject.nth d id i)
+            (and (== (. team_safeguarding_events team_id e) (. team_memberships team_id m)) (bytes.eq (. team_safeguarding_events kind_ e) "role_conflict")
+              (> (. team_safeguarding_events created_at e) (- (. mq now c) 86400000)))))))
+      d
+      (let u (users.get d (. team_memberships user_id m)) (let hu (users.has d (. team_memberships user_id m))
+        (let nm (if (and hu (> (len (. users name u)) 0)) (. users name u) (. team_memberships departed_name m))
+        (let em (if (and hu (> (len (. users email u)) 0)) (. users email u) (. team_memberships departed_email m))
+          (let data (bytes.join (arr 5 i (if (== i 0) (bytes.cat3 "{\"role\": " (json.quote (. team_memberships role m)) ", \"reason\": ")
+                                           (== i 1) (bytes.cat3 (json.quote (. bd reason b)) ", \"source_team\": " (json.quote (. teams name (teams.get d (. bd tid b)))))
+                                           (== i 2) (if (> (len nm) 0) (bytes.concat ", \"subject_name\": " (json.quote nm)) "")
+                                           (== i 3) (if (> (len em) 0) (bytes.concat ", \"subject_email\": " (json.quote em)) "") "}")))
+            (case team_safeguarding_events.saved (team_safeguarding_events.save d (with team_safeguarding_events (team_safeguarding_events.blank) (id (team_safeguarding_events.next-id d))
+                (team_id (. team_memberships team_id m)) (kind_ "role_conflict") (subject_membership_id id) (data data) (created_at (. mq now c))))
+              (ok (d2) d2) (taken (x) d)))))))))))
 (def has-access ((c mq) (m team_memberships)) (and (> (. team_memberships id m) 0) (tm-ok (. mq d c) m) (not (conflicted c m)))) ; access_ids includes m
 (def ev-doubtful ((c mq) (e team_safeguarding_events) cut) ; a birth_year_changed event that keeps an adult athlete's conversations with parents
   (and (bytes.eq (. team_safeguarding_events kind_ e) "birth_year_changed") (let b (. team_safeguarding_events data e) (let at (json.field b 0 "from") (let k (json.kind b at)
@@ -264,7 +305,7 @@
           (let opts (new mopt (. mq uid c) (and (bytes.eq (. acc kind a) "member") (can-send c v m))
                       (and (receives-reports c) (== (len side) 0))
                       (if (bytes.eq side "parent") (bytes.eq (. acc kind a) "member") (> (len side) 0) 0 (or (bytes.eq (. acc kind a) "report") (and (bytes.eq (. acc kind a) "member") (oversees c rm)))) 1)
-            (ok-json d (json.obj (json.f+ (json.f+ (json.f "conversation" (conv-json c v rm (or (bytes.eq (. acc kind a) "report") (and (report-reader c) (rr-has c v))) fz (arr 0 i 0)))
+            (ok-json (flag-conflict c m d) (json.obj (json.f+ (json.f+ (json.f "conversation" (conv-json c v rm (or (bytes.eq (. acc kind a) "report") (and (report-reader c) (rr-has c v))) fz (arr 0 i 0)))
               (json.f "messages" (json.list (arr shown i (msg-json c (as-of c (get ms (get k (get o (- (- shown 1) i) 0) 0) (zero team_messages)) fz) opts)))))
               (json.f+ (json.f+ (json.f "has_more" (json.bool (> (len k) 50))) (json.f "access" (json.str (. acc kind a))))
                 (json.f+ (json.f "paused_message" (if (bytes.eq (. acc kind a) "paused") (json.str (ae.fill (ae.fill (team-error x "messages.paused_self") "team" (. teams name (. mq t c))) "gym" (. gyms name (. mq g c)))) (json.null)))
@@ -278,8 +319,36 @@
           (and (bytes.eq (. gym_admins role a) "admin") (not (bytes.eq (. gyms gym_type g) "partnered_free")) (users.has d (. gym_admins user_id a))
             (not (adult-block d (. gym_admins user_id a) g (. mq now c))) (not (kid-user c (. gym_admins user_id a)))
             (or (. gyms teams_preview g) (. users admin (users.get d (. gym_admins user_id a))))))))))))))))
+(def conv-list ((c mq) (keep (arr int))) (arr team_conversations) ; the team's conversations whose flag is set, latest message first, then newest (at most INBOX_LIMIT)
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let n (min (team_conversations.by-team_id.count d tid) 20000)
+    (let vs (arr n i (team_conversations.by-team_id.nth d tid (- (- n 1) i)))
+      (let k (search.compact (arr n i i) (arr n i (get keep (- (- n 1) i) 0)))
+        (let o (sort.order-ints-desc (arr (len k) i (. team_conversations last_message_at (get vs (get k i 0) (zero team_conversations)))))
+          (arr (min (len k) 200) i (get vs (get k (get o i 0) 0) (zero team_conversations))))))))))
+(def paused-text ((x cx) (c mq)) bytes (ae.fill (ae.fill (team-error x "messages.paused_self") "team" (. teams name (. mq t c))) "gym" (. gyms name (. mq g c))))
+(def conv-index ((x cx) tid) http.tx ; GET .../conversations: the inbox (the team chat's summary is not ported: null)
+  (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let mid (. team_memberships id m)
+  (let msg (messaging c m) (let ps (and (not msg) (paused c m)) (let ov (oversees c m) (let rr (report-reader c)
+  (let n (min (team_conversations.by-team_id.count d tid) 20000) (let all (arr n i (team_conversations.by-team_id.nth d tid i))
+  (let has (arr n i (!= (. team_conversations last_message_at (get all i (zero team_conversations))) (pg.none)))
+  (let mine (conv-list c (arr n i (and (or msg ps) (get has i 0) (own-has c m (get all i (zero team_conversations))))))
+  (let others (if ov (conv-list c (arr n i (let v (get all i (zero team_conversations)) (and (get has i 0) (!= (. team_conversations coach_membership_id v) mid) (!= (. team_conversations guardian_membership_id v) mid)))))
+                (arr 0 i (zero team_conversations)))
+  (let reads (if (and rr (not ov)) (conv-list c (arr n i (rr-has c (get all i (zero team_conversations))))) (arr 0 i (zero team_conversations)))
+  (let marks (if (receives-reports c) (let ks (search.compact (arr n i i) (arr n i (conv-reported c (. team_conversations id (get all i (zero team_conversations))))))
+                (arr (len ks) i (. team_conversations id (get all (get ks i 0) (zero team_conversations))))) (arr 0 i 0))
+  (let unread (if msg (arr (len mine) i (unread-of c (get mine i (zero team_conversations)) m)) (arr 0 i 0))
+    (ok-json (flag-conflict c m d) (json.obj (json.f+ (json.f+ (json.f+ (json.f "version" (json.str (bytes.slice (bytes.hex (sha256 (bytes.concat (bytes.format-int (. mq uid c)) (bytes.format-int (. mq now c))))) 0 16)))
+        (json.f "chat" (json.null))) (json.f+ (json.f "paused" (json.bool ps)) (json.f "paused_message" (if ps (json.str (paused-text x c)) (json.null)))))
+      (json.f+ (json.f+ (json.f "conversations" (json.list (arr (len mine) i (let v (get mine i (zero team_conversations)) (conv-json c v m (and rr (rr-has c v)) (pg.none) (arr 0 i 0))))))
+          (json.f "team_conversations" (if ov (json.list (arr (len others) i (let v (get others i (zero team_conversations)) (conv-json c v m (and rr (rr-has c v)) (pg.none) marks)))) (json.null))))
+        (json.f+ (json.f+ (json.f "unread_count" (json.int (for i 0 (len unread) k 0 (if (> (get unread i 0) 0) (+ k 1) k)))) (json.f "unread_message_count" (json.int (for i 0 (len unread) k 0 (+ k (get unread i 0))))))
+          (json.f+ (json.f+ (json.f "can_message" (json.bool (and msg (== (. teams archived_at (. mq t c)) (pg.none))))) (json.f "on_team" (json.bool (or msg ps))))
+            (json.f "reported_conversations" (json.list (arr (len reads) i (conv-json c (get reads i (zero team_conversations)) m 1 (pg.none) (arr 0 i 0))))))))))))))))))))))))))))
 (def msg-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym/teams/:team/conversations/:id")
         (let tid (conv-team x) (if (<= tid 0) (team-gate x tid) (conv-show x tid)))
+      (route.get q "/api/gyms/:gym/teams/:team/conversations")
+        (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (conv-index x tid)))
       (profile-calls x))))
