@@ -21,6 +21,7 @@ So an instance is a monomorphic definition like any other:
 - **Codegen** sees nothing new; an instance of `list.reverse` over `bytes` and one over `int` compile to the same machine code, since codegen never sees types, but each is its own definition with its own slot.
 - **Proofs** work on instances unchanged: `list-reverse-twice` and `list-insert-at` in `lib/list.pure` are proved about `list.reverse<int>` and `list.insert<int>`.
 - **Hashing, traces and selection** are per instance. An instance's name fixes its text, so two files naming `list.reverse<bytes>` get one definition, and its Merkle hash, code key and proof key are the same wherever it is used.
+- **A call to the template itself** (`(list.reverse xs)`) is refused with the template's type parameters and the instance to write (`call to list.reverse, a generic template (T): call an instance ... (list.reverse<T> ...)`), not as an undefined function.
 - **Errors** in an instance report the line of the form that named it: `g4.pure:2: f<bytes>: argument 1 of + (primitives take ints): expected int, got bytes`.
 
 Templates are not definitions: they are not type-checked until instantiated (like C++ templates, unlike Rust), and only the instances any loaded form names exist.
