@@ -459,7 +459,7 @@
 (def asg-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (or (route.get q "/api/gyms/:gym/teams/:team/assignments") (route.get q "/api/gyms/:gym/teams/:team/assignments/:id")) (asg-route x)
-      (profile-calls x))))
+      (asgw-calls x))))
 (def asg-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (team-gate x tid)
