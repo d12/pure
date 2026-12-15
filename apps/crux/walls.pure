@@ -33,7 +33,7 @@
   (if (wall-name-taken d w) (tx d (http.json 422 (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i "Name must be unique"))) (json.f "code" (json.str "name.must_be_unique")))))))
     (let id (. gym_walls id w) (let isnew (not (gym_walls.has d id)) (let o (if isnew (gym_walls.blank) (gym_walls.get d id))
     (let d1 (walls-ok (gym_walls.save d (with gym_walls (settle-angles d w (. gym_walls angles o) isnew) (updated_at now))) d)
-    (let d2 (attach-hd (wall-photo d1 (gym_walls.get d1 id) o now) (gym_walls.get d1 id) q now) (let w2 (gym_walls.get d2 id)
+    (let d2 (attach-hd (wall-photo d1 (gym_walls.get d1 id) o now (new hsx "" (body-str q "hold_edits") uid)) (gym_walls.get d1 id) q now) (let w2 (gym_walls.get d2 id)
     (let d3 (if isnew (wall-change d2 w2 "created" "{}" uid now)
               (if (== (len (undo-obj w2 o)) 2) d2 (wall-change d2 w2 "updated" (bytes.cat4 "{\"after\": " (undo-obj w2 o) ", \"before\": " (bytes.concat (undo-obj o w2) "}")) uid now)))
       (ok-json d3 (S.SerializedGymWall.json (wall-shape d3 w2 g 1 im))))))))))))
@@ -60,7 +60,7 @@
   (sort.unique-ints (list.flatten<int> (arr 2 s (let on (- 1 s) (list.flatten<int> (arr (climbs.by-wall-active.count d wid on) i
     (climb-angle-data d (. climbs id (climbs.by-wall-active.nth d wid on i))))))))))
 ; ---- wall photos (WallPhoto: one row per gym and image, the wall's current_photo) and changes (GymWallChange); hold
-; scan edits, HD copies and hold mappings are not ported
+; scan edits in scans.pure (scan-record); the hold mapping job is not ported
 (def photos-ok ((s wall_photos.saved) (d db)) db (case wall_photos.saved s (ok (d2) d2) (taken (i) d)))
 (def usable-image ((s bytes)) (and (> (len s) 0) (not (bytes.contains s "/")))) ; WallPhoto.usable_image_id?
 (def usable-scan ((s bytes)) (let t (bytes.trim s) (and (> (len t) 0) (not (bytes.eq t "[]")) (not (bytes.eq t "null")))))
@@ -74,7 +74,7 @@
       (if (not (or grow own)) d
         (photos-ok (wall_photos.save d (with wall_photos p (gym_wall_id (if own wid (. wall_photos gym_wall_id p))) (width (if grow w (. wall_photos width p)))
           (height (if grow h (. wall_photos height p))) (updated_at now))) d)))))))
-(def wall-photo ((d db) (w gym_walls) (o gym_walls) now) db ; GymWall#record_current_photo, after a save that changed the photo, its size or its holds
+(def wall-photo ((d db) (w gym_walls) (o gym_walls) now (c hsx)) db ; GymWall#record_current_photo, after a save that changed the photo, its size or its holds
   (let img (. gym_walls cloudflare_image_id w) (let iw (. gym_walls image_width w) (let ih (. gym_walls image_height w) (let gid (. gym_walls gym_id w) (let wid (. gym_walls id w)
     (if (and (bytes.eq img (. gym_walls cloudflare_image_id o)) (== iw (. gym_walls image_width o)) (== ih (. gym_walls image_height o))
              (bytes.eq (. gym_walls predicted_holds_json w) (. gym_walls predicted_holds_json o))) d
@@ -85,8 +85,8 @@
       (let pid (if has (. wall_photos id p) 0)
       (let d3 (if (!= (. gym_walls current_photo_id w) pid) (walls-ok (gym_walls.save d2 (with gym_walls w (current_photo_id pid))) d2) d2)
         (if (and has (usable-scan (. gym_walls predicted_holds_json w)) (> iw 0) (> ih 0)) ; record_hold_scan!: the wall's scan is the photo's
-          (photos-ok (wall_photos.save d3 (with wall_photos (wall_photos.get d3 pid) (predicted_holds_json (. gym_walls predicted_holds_json w))
-            (predicted_holds_width iw) (predicted_holds_height ih) (updated_at now))) d3)
+          (scan-record (photos-ok (wall_photos.save d3 (with wall_photos (wall_photos.get d3 pid) (predicted_holds_json (. gym_walls predicted_holds_json w))
+            (predicted_holds_width iw) (predicted_holds_height ih) (updated_at now))) d3) (wall_photos.get d3 pid) iw ih (with hsx c (scan (. gym_walls predicted_holds_json w))) wid 0)
           d3))))))))))))))
 (def hd-fits ((p wall_photos) hw hh) ; WallPhoto#hd_fits?: at most 4096 * 1.25, at least 1.2 times the photo, the same shape within 1%
   (let w (. wall_photos width p) (let h (. wall_photos height p) (let m (max hw hh)
