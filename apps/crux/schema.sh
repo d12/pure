@@ -56,6 +56,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_id", "name", "color", "position", "created_at", "updated_at" FROM "team_groups" ORDER BY "id") TO 'team_groups.copy'
 \copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "relationship", "created_at", "updated_at" FROM "team_guardianships" ORDER BY "id") TO 'team_guardianships.copy'
 \copy (SELECT "id", "team_id", "email", "role", "invited_by_id", "token_digest", "athlete_membership_id", "group_ids", "message", "expires_at", "last_sent_at", "accepted_at", "accepted_by_id", "revoked_at", "created_at", "updated_at", "parent_emails", "birth_year", "child_name", "child_birth_year" FROM "team_invitations" ORDER BY "id") TO 'team_invitations.copy'
+\copy (SELECT "id", "team_id", "athlete_membership_id", "actor_id", "actor_role", "action", "data", "created_at", "actor_name" FROM "team_medical_events" ORDER BY "id") TO 'team_medical_events.copy'
 \copy (SELECT "id", "team_id", "athlete_membership_id", "emergency_contacts_ciphertext", "allergies_ciphertext", "carries_epinephrine_ciphertext", "conditions_ciphertext", "medications_ciphertext", "notes_ciphertext", "updated_by_id", "updated_by_role", "confirmed_at", "confirmed_by_id", "purge_after", "created_at", "updated_at", "payload_ciphertext", "review_reason" FROM "team_medical_infos" ORDER BY "id") TO 'team_medical_infos.copy'
 \copy (SELECT "id", "team_id", "user_id", "role", "status", "birth_year", "removed_at", "created_at", "updated_at", "former_access_until", "former_access_reason", "former_access_revoked_at", "former_access_revoked_by_id", "report_access_until", "departed_name", "departed_email", "former_athlete_at", "former_athlete_birth_year", "former_guardian_relationships", "approved_role" FROM "team_memberships" ORDER BY "id") TO 'team_memberships.copy'
 \copy (SELECT "id", "team_message_id", "team_conversation_id", "uploader_id", "cloudflare_image_id", "width", "height", "byte_size", "state", "removed_at", "removed_by_id", "purged_at", "created_at", "updated_at", "thumb_cloudflare_image_id" FROM "team_message_images" ORDER BY "id") TO 'team_message_images.copy'
@@ -128,6 +129,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_groups=team_groups.copy \
   --rows load.team_guardianships=team_guardianships.copy \
   --rows load.team_invitations=team_invitations.copy \
+  --rows load.team_medical_events=team_medical_events.copy \
   --rows load.team_medical_infos=team_medical_infos.copy \
   --rows load.team_memberships=team_memberships.copy \
   --rows load.team_message_images=team_message_images.copy \

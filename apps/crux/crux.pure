@@ -1714,7 +1714,7 @@
       (pa-path q) (public-api d q c) ; publicapi.pure: ActionController::API, no session, CSRF or cross-site check
         (let x (new cx d q (viewer q) c)
           (if (and (unsafe q) (cross-site q c)) (fail d 403 "Cross-site request refused")
-            (route.get q "/api/*") (api (visit x)) (route.is q "POST" "/api/*") (api (visit x)) (pages x))))))))
+            (route.get q "/api/*") (api (visit x)) (route.is q "POST" "/api/*") (api (visit x)) (route.is q "DELETE" "/api/*") (api (visit x)) (pages x))))))))
 (def main ((d db) (x http.in) (c config)) http.dbout (http.send-tx (handle d (http.parse x) c)))
 
 ; ---- background work: keep Google's and Apple's signing keys fresh
