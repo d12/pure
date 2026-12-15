@@ -25,8 +25,12 @@ Two things outside the binaries move the counts, and the guard pins or separates
   `OPENSSL_ia32cap=0:0`, so both use plain x86-64 code. Two CI runs on different runners agree to 0.1%.
 - **glibc's version.** Load, compile and prove counts go through malloc, qsort and ld.so. The sandbox (Ubuntu 24.04,
   glibc 2.39) and CI's runner (pinned `ubuntu-26.04`, glibc 2.43) differ by up to 6% there; generated code agrees to
-  0.1%. So `bench/perf-baseline.json` keeps one section per `machine glibc` (`HOST` in `tools/perf.py`). A machine
-  with no section of its own is compared with another's, and says so.
+  0.1%. So `bench/perf-baseline.json` keeps one section per `machine glibc compiler` (`HOST` in `tools/perf.py`). A
+  machine with no section of its own is compared with another's, and says so.
+- **The compiler that built `build/pure`.** Read from `build/pure-rt-lite`'s `.comment`. On the same commit and
+  glibc, the sandbox's gcc 13.3 build counts 7.8% more instructions proving `app-home-status` than CI's gcc 15.2 build,
+  and its runtime is 7% smaller. `make warm` installs CI's gcc 15.2 binaries and any local rebuild uses gcc 13.3, so
+  the sandbox keeps a section for each.
 
 ## Metrics
 

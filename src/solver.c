@@ -386,6 +386,16 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
     int n = sv_arity(op);
     if (n && TC(a) && (n < 2 || TC(b)) && (n < 3 || TC(c)))
         return sv_tconst(w, sv_ev(op, w, op == O_CONCAT ? sv_tm[a].w : sv_targw(op, a), sv_tm[a].v, n > 1 ? sv_tm[b].v : 0, n > 2 ? sv_tm[c].v : 0, v));
+    /* bit wiring over ite(c, x, K) with a constant arm is pushed inside, where it folds: table.be64 of a length
+     * ite(c, 1 + len x, 0) (an option field's) is bytes ite(c, byte k of 1 + len x, 0), and table.at64 reading them back
+     * then rewires to ite(c, 1 + len x, 0) again, the term the offsets past that field are built from (wiring alone
+     * cannot rebuild it: each byte is its own ite).  Other operands must be constants or ites on the same condition. */
+    if ((op == O_EXTRACT || op == O_ZEXT || op == O_SEXT || op == O_CONCAT || op == O_BAND || op == O_BOR || op == O_BXOR || op == O_SHL || op == O_LSHR || op == O_ASHR) && n <= 2) {
+        int ka = sv_tm[a].op == O_ITE && sv_tm[a].w && (TC(sv_tm[a].a[1]) || TC(sv_tm[a].a[2])), kb = n > 1 && sv_tm[b].op == O_ITE && sv_tm[b].w && (TC(sv_tm[b].a[1]) || TC(sv_tm[b].a[2]));
+        int cd = ka ? sv_tm[a].a[0] : kb ? sv_tm[b].a[0] : -1;
+        if (cd >= 0 && (ka || TC(a)) && (n < 2 || kb || TC(b)) && (!ka || !kb || sv_tm[b].a[0] == cd)) {
+            int r[2]; for (int k = 0; k < 2; k++) r[k] = sv_tmk(op, w, ka ? sv_tm[a].a[1 + k] : a, n > 1 ? (kb ? sv_tm[b].a[1 + k] : b) : b, c, v);
+            return sv_tite(cd, r[0], r[1]); } }
     u64 m = sv_mask(w);
     if (op == O_MUL && TC(a)) { int t = a; a = b; b = t; }
     if (op == O_ADD || op == O_SUB || op == O_NEG || (op == O_MUL && TC(b))) {
@@ -529,6 +539,7 @@ static int *sv_svars, sv_nsvars, sv_capvars;                  /* var id -> term 
 static int sv_let_sym[1 << 14], sv_let_t[1 << 14], sv_nlet;
 static int sv_fn_par_sym[64], sv_fn_npar, sv_fn_parw[64];
 static jmp_buf sv_jb; static const char *sv_err;
+static int sv_deflim; /* set by smt.c for the next define-fun: the most terms it may build (0 no limit) */
 static void sv_fail(const char *m) { sv_err = m; longjmp(sv_jb, 1); }
 static void sv_bind(int sym, int v) {
     if (sym >= sv_sbindcap) { int nc = 2 * sym + 1024; sv_sbind = realloc(sv_sbind, nc * sizeof(int)); memset(sv_sbind + sv_sbindcap, 0, (nc - sv_sbindcap) * sizeof(int)); sv_sbindcap = nc; }
@@ -1123,9 +1134,14 @@ static void sv_cmd(SV *x, Buf *o) {
         static SvSFun f; memset(&f, 0, sizeof f); f.np = x->n == 5 && x->kid[2]->n > 0 ? x->kid[2]->n : 0; f.pw = xmalloc(64 * sizeof(int));
         if (x->n != 5 || x->kid[2]->n < 0 || x->kid[2]->n > 64) f.bad = 1;
         else if (!setjmp(sv_jb)) {
+            /* a function's body that expands past smt.c's limit (PURE_SMT_MAX_TERMS) is left uninterpreted for its callers
+             * anyway, so expanding stops there: ae.squish, eight text.replace passes, spent 8 minutes building terms
+             * inside a session's 20 ms equivalence proof (1M terms: 3 s) */
+            if (sv_deflim) sv_tmlim = sv_ntm + sv_deflim;
             sv_fn_npar = 0; sv_nlet = 0;
             for (int i = 0; i < f.np; i++) { SV *p = x->kid[2]->kid[i]; if (p->n != 2) sv_fail("bad parameter"); sv_fn_par_sym[i] = p->kid[0]->sym; f.pw[i] = sv_fn_parw[i] = sv_sort(p->kid[1]); sv_fn_npar++; }
             f.w = sv_sort(x->kid[3]); f.body = sv_term(x->kid[4]); if (sv_tsort(f.body) != f.w) sv_fail("sort mismatch");
+            sv_tmlim = 0x7fffffff;
         } else { f.bad = 1; if (sv_stats) fprintf(stderr, "own solver: define-fun %s outside the fragment: %s\n", sv_name[x->kid[1]->sym], sv_err); } /* outside the fragment: any query that uses it answers unknown */
         sv_fn_npar = 0; sv_nlet = 0;
         sv_sfun = realloc(sv_sfun, (sv_nsfun + 1) * sizeof(SvSFun)); sv_sfun[sv_nsfun] = f; sv_bind(x->kid[1]->sym, -(++sv_nsfun)); return;
