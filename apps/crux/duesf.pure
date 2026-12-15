@@ -1,0 +1,191 @@
+; Team dues, part 4: fees (head coaches): creating one with its charges, closing, reopening, deleting, applying it to athletes who
+; joined later and "Don't charge" (exclude), as Teams::Dues does them, and the head coach gate for every fee route.
+; Loaded after duesc.pure; duesc-calls falls through to duesf-calls, which falls through to profile-calls.
+
+(def df-ids-jsonb ((a (arr int))) bytes ; an int array as jsonb prints it: [1, 2]
+  (bytes.cat3 "[" (text.join (arr (len a) i (bytes.format-int (get a i 0))) ", ") "]"))
+(def df-plan ((d db) (f team_fees)) (arr int) (cplan d f)) ; current_plans(fee): each payment's price (index k-1)
+(def df-why ((x cx) (q dq) (f team_fees)) bytes ; lock_why
+  (let r (json.bytes (fee-lock-reason (dq-d q) f)) (let k (if (or (bytes.eq r "null") (bytes.eq r "\"paid\"")) "paid" (bytes.slice r 1 (- (len r) 1)))
+    (if (bytes.eq k "paid") (team-error x (if (team-adult-only q) "dues.lock_why.paid_adult" "dues.lock_why.paid")) (team-error x (bytes.concat "dues.lock_why." k))))))
+(def team-adult-only ((q dq)) ; Team#adult_only?: an adult team with no guardian with access
+  (let d (dq-d q) (let tid (dq-tid q)
+    (and (. teams adult (. mq t (. dq c q)))
+      (not (for i 0 (min (team_memberships.by-team.count d tid) 20000) b 0 (or b (let m (team_memberships.by-team.nth d tid i) (and (mrole m "guardian") (tm-ok d m))))))))))
+(def df-charge ((d db) (f team_fees) a k amt due now) db ; create_charges!: one payment
+  (case team_charges.saved (team_charges.save d (with team_charges (team_charges.blank) (id (team_charges.next-id d)) (team_id (. team_fees team_id f)) (team_fee_id (. team_fees id f))
+      (athlete_membership_id a) (amount_cents amt) (base_amount_cents amt) (currency (. team_fees currency f)) (due_on due) (installment_number k) (created_at now) (updated_at now)))
+    (ok (d2) d2) (taken (z) d)))
+(def df-plan-for ((d db) (f team_fees) a td) (arr int) ; plan_for's payment numbers
+  (if (and (not (f-locked f)) (let ja (joined-at d a) (and (!= ja (pg.none)) (<= ja (. team_fees created_at f))))) (arr (f-count f) i (+ i 1)) (fee-remaining f td)))
+(def df-due ((f team_fees) k td) (if (f-one f) (max (f-due f k) td) (f-due f k))) ; remaining_plan moves a one-time fee's past due date to today
+
+;; ---- validations (TeamFee)
+(def df-ve ((x cx) (attr bytes) (key bytes) n) bytes (ve-full x attr (ae.fill (api-error x (bytes.concat "ve.messages." key)) "count" (bytes.format-int n))))
+(def df-num ((x cx) (attr bytes) v lo hi) bytes ; numericality: only_integer, greater_than(_or_equal_to) lo, at most hi
+  (if (== v (pg.none)) (df-ve x attr "not_a_number" 0) (< v lo) (if (== lo 1) (df-ve x attr "greater_than" 0) (df-ve x attr "greater_than_or_equal_to" lo)) (> v hi) (df-ve x attr "less_than_or_equal_to" hi) ""))
+(def df-errors ((x cx) (q dq) (f team_fees) creating) (arr bytes) ; TeamFee's validations, in its order
+  (let d (dq-d q) (let nm (. team_fees name f) (let sc (. team_fees schedule f) (let n (. team_fees installments_count f) (let gid (. team_fees team_group_id f)
+    (let es (arr 10 k (if (== k 0) (if (== (len nm) 0) (df-ve x "Name" "blank" 0) "")
+                         (== k 1) (if (> (utf8.count nm) 80) (df-ve x "Name" "too_long.other" 80) "")
+                         (== k 2) (if (> (utf8.count (. team_fees description f)) 2000) (df-ve x "Description" "too_long.other" 2000) "")
+                         (== k 3) (if (not (in-csv "one_time,monthly,installments" sc)) (df-ve x "Schedule" "inclusion" 0) "")
+                         (== k 4) (df-num x "Amount cents" (. team_fees amount_cents f) 1 10000000)
+                         (== k 5) (if (== (. team_fees first_due_on f) (pg.none)) (df-ve x "First due on" "blank" 0) "")
+                         (== k 6) (if (bytes.eq sc "one_time") "" (df-num x "Installments count" n 2 24))
+                         (== k 7) (if (or (== gid (pg.none)) (<= gid 0)) "" (and (team_groups.has d gid) (== (. team_groups team_id (team_groups.get d gid)) (. team_fees team_id f))) ""
+                                    (ve-full x "Team group" (api-error x "ve.messages.not_teams_group")))
+                         (== k 8) (if (and (bytes.eq sc "installments") (!= n (pg.none)) (>= n 2) (!= (. team_fees amount_cents f) (pg.none)) (< (. team_fees amount_cents f) (* n 100)))
+                                    (ve-full x "Amount cents" (ae.fill (api-error x "ve.models.team_fee.messages.too_small_to_split") "installments" (bytes.format-int n))) "")
+                         (if (and creating (>= (team_fees.by-team_id.count d (. team_fees team_id f)) 50)) (ae.fill (api-error x "ve.models.team_fee.messages.too_many") "max" "50") "")))
+      (texts-where es (arr 10 k (> (len (get es k "")) 0))))))))))
+(def df-attr-int ((q http.request) (k bytes)) ; a permitted attribute as Rails casts it to an integer column: "" or null is nil, "12abc" is 12
+  (let t (bytes.trim (params.str q k)) (if (== (len t) 0) (pg.none) (dc-int t))))
+(def df-attrs ((q http.request) (f team_fees)) team_fees ; fee_attributes assigned, normalize_fields run
+  (let f1 (if (params.has q "name") (with team_fees f (name (ae.squish (params.str q "name")))) f)
+    (let f2 (if (params.has q "description") (with team_fees f1 (description (bytes.trim (text.replace (text.replace (params.str q "description") "\r\n" "\n") "\r" "\n")))) f1)
+      (let f3 (if (params.has q "amount_cents") (with team_fees f2 (amount_cents (df-attr-int q "amount_cents"))) f2)
+        (let f4 (if (params.has q "schedule") (with team_fees f3 (schedule (params.str q "schedule"))) f3)
+          (let f5 (if (params.has q "installments_count") (with team_fees f4 (installments_count (df-attr-int q "installments_count"))) f4)
+            (let f6 (if (params.has q "first_due_on") (with team_fees f5 (first_due_on (iso-day (params.str q "first_due_on")))) f5)
+              (let f7 (if (params.has q "team_group_id") (with team_fees f6 (team_group_id (let g (df-attr-int q "team_group_id") (if (== g (pg.none)) 0 g)))) f6)
+                (if (bytes.eq (. team_fees schedule f7) "one_time") (with team_fees f7 (installments_count (pg.none))) f7)))))))))
+
+;; ---- actions
+(def df-create ((x cx) (q dq)) http.tx ; create_fee: Teams::Dues.create_fee!
+  (let c (. dq c q) (let d (dq-d q) (let tid (dq-tid q) (let now (. mq now c)
+    (let f (df-attrs (. cx q x) (with team_fees (team_fees.blank) (team_id tid) (created_by_id (. mq uid c)) (currency (dues-currency (. mq g c))) (amount_cents (pg.none)) (schedule "") (excluded_membership_ids "[]")
+             (created_at now) (updated_at now)))
+      (let es (df-errors x q f 1)
+        (if (> (len es) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs es))))))
+          (let fid (team_fees.next-id d) (let f1 (with team_fees f (id fid))
+            (let d1 (case team_fees.saved (team_fees.save d f1) (ok (d2) d2) (taken (z) d))
+              (let as (fee-audience d1 f1 0)
+                (let d2 (for i 0 (len as) dd d1 (for k 1 (+ (f-count f1) 1) e dd (df-charge e f1 (get as i 0) k (f-split f1 k) (f-due f1 k) now)))
+                  (let j (json.bytes (dues-json x (new dq (with mq c (d d2)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))
+                    (tx d2 (http.json 201 (bytes.concat (bytes.slice j 0 (- (len j) 1)) (bytes.cat3 ",\"fee_id\":" (bytes.format-int fid) "}"))))))))))))))))))
+(def df-fee-put ((d db) (f team_fees)) db (case team_fees.saved (team_fees.save d f) (ok (d2) d2) (taken (z) d)))
+(def df-close ((q dq) (f team_fees)) dwr (new dwr (df-fee-put (dq-d q) (with team_fees f (archived_at (. mq now (. dq c q))) (updated_at (. mq now (. dq c q))))) "" ""))
+(def df-reopen ((x cx) (q dq) (f team_fees)) dwr ; reopen_fee!
+  (let d (dq-d q) (let rq (. cx q x) (let now (. mq now (. dq c q))
+    (let set (params.has rq "team_group_id") (let g (let v (df-attr-int rq "team_group_id") (if (== v (pg.none)) 0 v)) (let dg (. team_fees deleted_group_name f)
+      (let cur (if (or (== (. team_fees team_group_id f) (pg.none)) (<= (. team_fees team_group_id f) 0)) 0 (. team_fees team_group_id f))
+        (if (and (> (len dg) 0) (not set)) (dw-fail d (ae.fill (team-error x "dues.reopen_choose_group") "group" dg))
+          (and set (> g 0) (not (and (team_groups.has d g) (== (. team_groups team_id (team_groups.get d g)) (. team_fees team_id f))))) (dw-fail d (ae.fill (team-error x "dues.reopen_choose_group") "group" dg))
+          (and set (== (len dg) 0) (!= g cur) (f-locked f)) (dw-fail d (ae.fill (team-error x "dues.group_locked") "why" (df-why x q f)))
+          (new dwr (df-fee-put d (if (and set (> (len dg) 0)) (with team_fees f (archived_at (pg.none)) (team_group_id g) (deleted_group_name "") (updated_at now))
+                                   (with team_fees f (archived_at (pg.none)) (updated_at (if (f-open f) (. team_fees updated_at f) now))))) "" ""))))))))))
+(def df-destroy ((x cx) (q dq) (f team_fees)) dwr ; destroy_fee!
+  (let d (dq-d q) (let cs (fee-charges d (. team_fees id f))
+    (if (for i 0 (len cs) b 0 (or b (let ch (get cs i (zero team_charges)) (or (c-st ch "paid") (> (. team_charges paid_cents ch) 0))))) (dw-fail d (team-error x "dues.partly_paid_close_instead"))
+      (f-locked f) (dw-fail d (ae.fill (team-error x "dues.locked_close_instead") "why" (df-why x q f)))
+      (new dwr (team_fees.del (for i 0 (len cs) e d (team_charges.del e (. team_charges id (get cs i (zero team_charges))))) (. team_fees id f)) "" "")))))
+(rec sdisc (kind bytes) (cents int) (note bytes) (pct int)) ; shared_discount: kind "" for none; cents or pct pg.none
+(def df-kind-of ((ch team_charges)) sdisc ; one charge's discount tuple
+  (let pct (. team_charges discount_percent ch) (let cents (if (!= pct (pg.none)) (pg.none) (if (!= (. team_charges discount_cents ch) (pg.none)) (. team_charges discount_cents ch) (disc-of ch)))
+    (if (and (== pct (pg.none)) (c-disc ch) (>= (if (== cents (pg.none)) 0 cents) (c-orig ch))) (new sdisc (. team_charges adjustment_kind ch) (pg.none) (. team_charges adjustment_note ch) 10000)
+      (new sdisc (. team_charges adjustment_kind ch) cents (. team_charges adjustment_note ch) pct)))))
+(def df-same-kind ((a sdisc) (b sdisc)) (and (bytes.eq (. sdisc kind a) (. sdisc kind b)) (== (. sdisc cents a) (. sdisc cents b)) (bytes.eq (. sdisc note a) (. sdisc note b)) (== (. sdisc pct a) (. sdisc pct b))))
+(def df-shared ((cs (arr team_charges))) sdisc ; shared_discount
+  (let ks (search.compact (arr (len cs) i i) (arr (len cs) i (let ch (get cs i (zero team_charges)) (not (and (c-st ch "void") (not (. team_charges not_needed ch)))))))
+    (if (== (len ks) 0) (new sdisc "" 0 "" 0)
+      (let k0 (df-kind-of (get cs (get ks 0 0) (zero team_charges)))
+        (if (and (for i 1 (len ks) b 1 (and b (df-same-kind k0 (df-kind-of (get cs (get ks i 0) (zero team_charges))))))
+                 (in-csv "discount,sibling_discount" (. sdisc kind k0)) (or (> (if (== (. sdisc cents k0) (pg.none)) 0 (. sdisc cents k0)) 0) (!= (. sdisc pct k0) (pg.none))))
+            k0 (new sdisc "" 0 "" 0))))))
+(def df-disc-added ((d db) (ch team_charges) (s sdisc) now) db ; discount_added!
+  (let base (. team_charges amount_cents ch) (let cents (if (!= (. sdisc pct s) (pg.none)) (pct-of base (. sdisc pct s)) (. sdisc cents s))
+    (let c1 (with team_charges ch (adjustment_kind (. sdisc kind s)) (discount_cents cents) (discount_percent (. sdisc pct s)) (adjustment_note (. sdisc note s)) (updated_at now))
+      (ch-put d (if (< cents base) (with team_charges c1 (amount_cents (- base cents))) (with team_charges c1 (status "void") (not_needed 1))))))))
+(def df-give ((x cx) (q dq) (d db) (f team_fees) (ids (arr int))) dwr ; give_missing!: ref counts the charges made or restored
+  (let td (. dq td q) (let now (. mq now (. dq c q))
+    (for i 0 (len ids) r (new dwr d "" "") (let a (get ids i 0) (let dd (. dwr d r)
+      (let cs (keep-ch (fee-charges dd (. team_fees id f)) (let all (fee-charges dd (. team_fees id f)) (search.compact (arr (len all) j j) (arr (len all) j (== (. team_charges athlete_membership_id (get all j (zero team_charges))) a)))))
+        (let back (keep-ch cs (search.compact (arr (len cs) j j) (arr (len cs) j (c-outside (get cs j (zero team_charges))))))
+          (let d1 (for j 0 (len back) e dd (dc-restore-one e (team_charges.get e (. team_charges id (get back j (zero team_charges)))) now))
+            (let have (arr (len cs) j (. team_charges installment_number (get cs j (zero team_charges))))
+              (let sd (df-shared (keep-ch cs (search.compact (arr (len cs) j j) (arr (len cs) j (not (c-outside (get cs j (zero team_charges))))))))
+                (let nums (let p (df-plan-for d1 f a td) (let k (search.compact (arr (len p) j j) (arr (len p) j (not (in-ints have (get p j 0))))) (arr (len k) j (get p (get k j 0) 0))))
+                  (let ps (df-plan d1 f)
+                    (let d2 (for j 0 (len nums) e d1 (let k (get nums j 0) (let id (team_charges.next-id e)
+                              (let e2 (df-charge e f a k (get ps (- k 1) 0) (df-due f k td) now)
+                                (if (> (len (. sdisc kind sd)) 0) (df-disc-added e2 (team_charges.get e2 id) sd now) e2)))))
+                      (new dwr d2 "" (for z 0 (+ (len back) (len nums)) s (. dwr ref r) (bytes.concat s "x")))))))))))))))))
+(def df-apply-ids ((q dq) (f team_fees) (want (arr int))) (arr int) ; audience(fee).where(id: ids).order(:id)
+  (ints-sorted (let as (fee-audience (dq-d q) f 0) (let k (search.compact (arr (len as) i i) (arr (len as) i (in-ints want (get as i 0)))) (arr (len k) i (get as (get k i 0) 0))))))
+(def df-made-total ((d1 db) (d2 db) fid (ids (arr int))) ; what apply_fee! made or restored: new charges, and ones cancelled while out that are open again
+  (let all (fee-charges d2 fid) (for i 0 (len all) s 0 (+ s (let ch (get all i (zero team_charges))
+    (if (and (in-ints ids (. team_charges athlete_membership_id ch))
+             (or (>= (. team_charges id ch) (team_charges.next-id d1)) (and (team_charges.has d1 (. team_charges id ch)) (c-outside (team_charges.get d1 (. team_charges id ch))) (not (c-outside ch)))))
+      (. team_charges amount_cents ch) 0))))))
+(def df-apply ((x cx) (q dq) (f team_fees)) http.tx ; apply_fee (and its preview)
+  (let d (dq-d q) (let rq (. cx q x) (let ids (body-ints rq "athlete_ids") (let now (. mq now (. dq c q))
+    (if (not (f-open f)) (fail d 422 (team-error x "dues.fee_closed"))
+      (let ex (jsonb-ints (. team_fees excluded_membership_ids f))
+        (let f1 (if (for i 0 (len ex) b 0 (or b (in-ints ids (get ex i 0)))) (with team_fees f (excluded_membership_ids (df-ids-jsonb (du-ints-minus ex ids))) (updated_at now)) f)
+          (let d1 (df-fee-put d f1)
+            (let r (df-give x q d1 f1 (df-apply-ids q f1 ids))
+              (if (let p (bytes.trim (params.str rq "preview")) (and (> (len p) 0) (not (params.false-word p))))
+                  (ok-json d (json.obj (json.f+ (json.f+ (json.f "count" (json.int (len (. dwr ref r)))) (json.f "total_cents" (json.int (df-made-total d1 (. dwr d r) (. team_fees id f) ids))))
+                    (json.f "currency" (json.str (. team_fees currency f))))))
+                (let d2 (. dwr d r)
+                  (let j (json.bytes (dues-json x (new dq (with mq (. dq c q) (d d2)) (. dq m q) (. dq mgr q) (. dq coach q) (. dq head q) (. dq td q))))
+                    (tx d2 (http.json 200 (bytes.concat (bytes.slice j 0 (- (len j) 1)) (bytes.cat3 ",\"created_count\":" (bytes.format-int (len (. dwr ref r))) "}")))))))))))))))))
+(def df-exclude ((x cx) (q dq) (f team_fees)) dwr ; exclude_athletes!
+  (let d (dq-d q) (let rq (. cx q x) (let tid (dq-tid q) (let now (. mq now (. dq c q)) (let uid (. mq uid (. dq c q)) (let td (. dq td q)
+    (let want (body-ints rq "athlete_ids")
+      (let ids (let as (team-athletes d tid) (let k (search.compact (arr (len as) i i) (arr (len as) i (in-ints want (. team_memberships id (get as i (zero team_memberships)))))) (arr (len k) i (. team_memberships id (get as (get k i 0) (zero team_memberships))))))
+        (let cs (fee-charges d (. team_fees id f))
+          (let holders (ints-sorted (uniq-ints (let k (search.compact (arr (len cs) i i) (arr (len cs) i (in-ints ids (. team_charges athlete_membership_id (get cs i (zero team_charges)))))) (arr (len k) i (. team_charges athlete_membership_id (get cs (get k i 0) (zero team_charges)))))))
+            (let ex (ints-sorted (uniq-ints (ints-plus (jsonb-ints (. team_fees excluded_membership_ids f)) (du-ints-minus ids holders))))
+              (let d1 (df-fee-put d (with team_fees f (excluded_membership_ids (df-ids-jsonb ex)) (updated_at (if (bytes.eq (df-ids-jsonb ex) (. team_fees excluded_membership_ids f)) (. team_fees updated_at f) now))))
+                (let d2 (for i 0 (len cs) e d1 (let ch (get cs i (zero team_charges))
+                          (if (and (in-ints holders (. team_charges athlete_membership_id ch)) (c-st ch "void") (. team_charges not_needed ch) (in-csv "Out of the fee's group,Left the team" (. team_charges note ch)))
+                            (ch-put e (with team_charges (team_charges.get e (. team_charges id ch)) (not_needed 0) (note "Not charged") (recorded_by_id uid) (updated_at now))) e)))
+                  (new dwr (for i 0 (len holders) e d2 (let a (get holders i 0)
+                             (let have (for j 0 (len cs) acc (arr 0 k 0) (if (== (. team_charges athlete_membership_id (get cs j (zero team_charges))) a) (ints-plus acc (arr 1 k (. team_charges installment_number (get cs j (zero team_charges))))) acc))
+                               (let gaps (let p (df-plan-for e f a td) (let k (search.compact (arr (len p) j j) (arr (len p) j (not (in-ints have (get p j 0))))) (arr (len k) j (get p (get k j 0) 0))))
+                                 (let ps (df-plan e f)
+                                   (for j 0 (len gaps) e2 e (let k (get gaps j 0) (let id (team_charges.next-id e2)
+                                     (let e3 (df-charge e2 f a k (get ps (- k 1) 0) (df-due f k td) now)
+                                       (ch-put e3 (with team_charges (team_charges.get e3 id) (status "void") (note "Not charged") (recorded_by_id uid)))))))))))) "" "")))))))))))))))
+
+;; ---- routes
+(def df-route ((q http.request)) bytes ; which fee action, "" for none
+  (if (route.post q "/api/gyms/:gym/teams/:team/dues/fees") "create"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/update") "update"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/preview") "preview"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/change_unpaid") "change_unpaid"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/change_unpaid/preview") "change_unpaid_preview"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/update_prices") "update_prices"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/update_prices/preview") "update_prices_preview"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/extend") "extend"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/extend/preview") "extend_preview"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/close") "close"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/reopen") "reopen"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/destroy") "destroy"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/apply") "apply"
+    (route.post q "/api/gyms/:gym/teams/:team/dues/fees/:id/exclude") "exclude" ""))
+(def df-act ((x cx) (q dq) (f team_fees) (act bytes)) http.tx
+  (if (bytes.eq act "close") (dc-result x q (df-close q f))
+    (bytes.eq act "reopen") (dc-result x q (df-reopen x q f))
+    (bytes.eq act "destroy") (dc-result x q (df-destroy x q f))
+    (bytes.eq act "apply") (df-apply x q f)
+    (bytes.eq act "exclude") (dc-result x q (df-exclude x q f))
+    (duesf2-calls x q f act)))
+(def duesf-calls ((x cx)) http.tx
+  (let q (. cx q x) (let act (df-route q)
+    (if (> (len act) 0)
+        (let tid (team-at x)
+          (if (<= tid 0) (team-gate x tid)
+            (let dq0 (dq-of x tid) (let d (dq-d dq0)
+              (if (not (or (. dq coach dq0) (payer dq0))) (fail d 404 (team-error x "common.not_found"))
+                (not (. dq coach dq0)) (fail d 403 (team-error x "common.coaches_only"))
+                (not (. dq head dq0)) (fail d 403 (team-error x "common.head_coaches_only"))
+                (!= (. teams archived_at (. mq t (. dq c dq0))) (pg.none)) (fail d 422 (team-error x "common.team_archived"))
+                (bytes.eq act "create") (df-create x dq0)
+                (let id (params.to-i (route.seg q 8))
+                  (if (not (and (team_fees.has d id) (== (. team_fees team_id (team_fees.get d id)) tid))) (fail d 404 (api-error x "not_found.record"))
+                    (df-act x dq0 (team_fees.get d id) act))))))))
+      (profile-calls x)))))
+(def duesf2-calls ((x cx) (q dq) (f team_fees) (act bytes)) http.tx (fail (dq-d q) 404 (api-error x "not_found.record"))) ; edits that re-price charges: not ported yet

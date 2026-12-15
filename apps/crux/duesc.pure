@@ -1,6 +1,6 @@
 ; Team dues, part 3: one charge's edits (head coaches: add a one-off charge, adjust, waive, cancel, reopen, cancel for good) and the
 ; athletes who left (cancel_departed, restore_athlete's "back on the team"), as Teams::Dues does them.
-; Loaded after duesw.pure; duesw-calls falls through to duesc-calls, which falls through to profile-calls.
+; Loaded after duesw.pure; duesw-calls falls through to duesc-calls, which falls through to duesf-calls.
 
 (def dc-text ((q http.request) (k bytes)) bytes (bytes.trim (params.str q k))) ; a param's text, "" when missing or null
 (def dc-int ((t bytes)) ; Integer(text, 10): pg.none unless [+-]?digits
@@ -150,4 +150,4 @@
                   (if (not (and (team_charges.has d id) (== (. team_charges team_id (team_charges.get d id)) tid))) (fail d 404 (api-error x "not_found.record"))
                     (bytes.eq act "adjust") (dc-result x dq0 (dc-adjust x dq0 (team_charges.get d id)))
                     (dc-result x dq0 (dc-one x dq0 (team_charges.get d id) act)))))))))
-      (profile-calls x)))))
+      (duesf-calls x)))))
