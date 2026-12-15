@@ -971,12 +971,12 @@ static i64 dbn_empty(void) { i64 *b = db_alloc(8); b[0] = 0; return (i64)b; }
 static i64 dbn_count_in(i64 d, i64 lo, i64 hi) { i64 r = (i64)((u64)db_rank(d, hi) - (u64)db_rank(d, lo)); if (kcmp(lo, hi) <= 0) db_wl(lo, hi); else db_wl(hi, lo); return r; }
 static i64 dbn_nth_from(i64 d, i64 p, i64 i) {
     i64 r = db_nth(d, (i64)((u64)db_rank(d, p) + (u64)i), 0);
-    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */
+    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */ if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static i64 dbn_nth_before(i64 d, i64 q, i64 i) {
     i64 r = db_nth(d, (i64)((u64)db_rank(d, q) - 1 - (u64)i), 0);
-    if (i >= 0) db_wl(r, q); else db_wl(q, r);
+    if (i >= 0) db_wl(r, q); else db_wl(q, r); if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static void *dbn_fn[3] = { dbn_count_in, dbn_nth_from, dbn_nth_before };
