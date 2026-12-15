@@ -54,16 +54,16 @@
 (def sort.floats ((a (arr float))) (arr float) (let p (sort.order-floats a) (arr (len p) i (get a (get p i 0) 0.0))))
 
 ; Applying a permutation, and the common cases.
-(def sort.permute-ints ((a (arr int)) (p (arr int))) (arr int) (arr (len p) i (get a (get p i 0) 0)))
-(def sort.permute-bytes ((a (arr bytes)) (p (arr int))) (arr bytes) (arr (len p) i (get a (get p i 0) "")))
-(def sort.ints ((a (arr int))) (arr int) (sort.permute-ints a (sort.order-ints a)))
-(def sort.bytes ((a (arr bytes))) (arr bytes) (sort.permute-bytes a (sort.order-bytes a)))
+(def sort.permute-ints ((a (arr int)) (p (arr int))) (arr int) (arr (len p) i (get a (get p i 0) 0))) ; a[p[0]], a[p[1]], ...: apply an order from sort.order-*
+(def sort.permute-bytes ((a (arr bytes)) (p (arr int))) (arr bytes) (arr (len p) i (get a (get p i 0) ""))) ; a[p[0]], a[p[1]], ...: apply an order from sort.order-*
+(def sort.ints ((a (arr int))) (arr int) (sort.permute-ints a (sort.order-ints a))) ; a sorted ascending (stable)
+(def sort.bytes ((a (arr bytes))) (arr bytes) (sort.permute-bytes a (sort.order-bytes a))) ; a sorted bytewise ascending (stable; ":" sorts after " ": map a separator to \x00 to sort paths by segment)
 (def sort.is-sorted-bytes ((a (arr bytes))) (== 0 (while i 1 (len a) bad 0 (== bad 0) (> (bytes.compare (get a (- i 1) "") (get a i "")) 0))))
 
 ; Sorted arrays: binary search (the first index whose element is >= x, len a if none) and runs of equal elements.
-(def sort.lower-int ((a (arr int)) x)
+(def sort.lower-int ((a (arr int)) x) ; first index whose element is >= x in sorted a, len a if none
   (let n (len a) (for t 0 33 lo 0 (let st (shl 1 (- 32 t)) (if (and (<= (+ lo st) n) (< (get a (- (+ lo st) 1) 0) x)) (+ lo st) lo)))))
-(def sort.lower-bytes ((a (arr bytes)) (x bytes))
+(def sort.lower-bytes ((a (arr bytes)) (x bytes)) ; first index whose element is >= x (bytewise) in sorted a, len a if none
   (let n (len a) (for t 0 33 lo 0 (let st (shl 1 (- 32 t)) (if (and (<= (+ lo st) n) (< (bytes.compare (get a (- (+ lo st) 1) "") x) 0)) (+ lo st) lo)))))
 (def sort.has-bytes ((a (arr bytes)) (x bytes)) (let i (sort.lower-bytes a x) (and (< i (len a)) (bytes.eq (get a i "") x))))
 ; Starts of runs of equal elements in a sorted array (the first index of each distinct value), so
@@ -71,17 +71,17 @@
 (def sort.starts ((m (arr int))) (arr int) ; the indexes whose entry is nonzero: running counts, then each written once, O(n)
   (let n (len m) (let pre (for i 0 n p (arr n j 0) (set p i (+ (get p (- i 1) 0) (!= (get m i 0) 0))))
     (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get m i 0) 0) (set o (- (get pre i 0) 1) i) o)))))
-(def sort.runs-ints ((a (arr int))) (arr int) (sort.starts (arr (len a) i (or (== i 0) (!= (get a i 0) (get a (- i 1) 0))))))
-(def sort.runs-bytes ((a (arr bytes))) (arr int) (sort.starts (arr (len a) i (or (== i 0) (not (bytes.eq (get a i "") (get a (- i 1) "")))))))
-(def sort.unique-ints ((a (arr int))) (arr int) (let s (sort.ints a) (sort.permute-ints s (sort.runs-ints s))))
-(def sort.unique-bytes ((a (arr bytes))) (arr bytes) (let s (sort.bytes a) (sort.permute-bytes s (sort.runs-bytes s))))
+(def sort.runs-ints ((a (arr int))) (arr int) (sort.starts (arr (len a) i (or (== i 0) (!= (get a i 0) (get a (- i 1) 0)))))) ; in sorted a: the index where each run of equal elements starts
+(def sort.runs-bytes ((a (arr bytes))) (arr int) (sort.starts (arr (len a) i (or (== i 0) (not (bytes.eq (get a i "") (get a (- i 1) ""))))))) ; in sorted a: the index where each run of equal elements starts
+(def sort.unique-ints ((a (arr int))) (arr int) (let s (sort.ints a) (sort.permute-ints s (sort.runs-ints s)))) ; the distinct elements, sorted
+(def sort.unique-bytes ((a (arr bytes))) (arr bytes) (let s (sort.bytes a) (sort.permute-bytes s (sort.runs-bytes s)))) ; the distinct elements, sorted
 
 ; Grouping equal keys without sorting: (sort.group-bytes keys)[i] is the id of keys[i]'s group, ids counting from 0 in
 ; order of first appearance (a hash table in C, O(n); the -ref versions are the specification).  Then sort.tally counts
 ; each group, sort.firsts finds where each group first appears (so (sort.permute-bytes a (sort.firsts g)) is a without
 ; repeats, in its own order), all in one pass over the ids.
-(def sort.group-ints ((keys (arr int))) (arr int) (group-ints keys))
-(def sort.group-bytes ((keys (arr bytes))) (arr int) (group-bytes keys))
+(def sort.group-ints ((keys (arr int))) (arr int) (group-ints keys)) ; group id of each key, numbered 0.. in order of first appearance (O(n), no sort)
+(def sort.group-bytes ((keys (arr bytes))) (arr int) (group-bytes keys)) ; group id of each key, numbered 0.. in order of first appearance (O(n), no sort)
 (rec sort.grouping (ids (arr int)) (k int)) ; ids so far, and how many groups
 (def sort.group-ints-ref ((keys (arr int))) (arr int)
   (. sort.grouping ids (for i 0 (len keys) g (new sort.grouping (arr (len keys) j 0) 0)

@@ -3,7 +3,7 @@
 ; Every function is total: out-of-range indices are clamped, missing results are -1 or "".
 ; Bytes are unsigned (0..255); comparisons are by unsigned byte value, then by length.
 
-(def bytes.eq ((a bytes) (b bytes))
+(def bytes.eq ((a bytes) (b bytes)) ; byte-for-byte equality (never use == on bytes)
   (and (== (len a) (len b)) (== 0 (while i 0 (len a) d 0 (== d 0) (!= (bget a i 0) (bget b i 0))))))
 (def bytes.compare ((a bytes) (b bytes)) ; -1, 0 or 1, lexicographic
   (let r (while i 0 (min (len a) (len b)) d 0 (== d 0) (- (bget a i 0) (bget b i 0)))
@@ -17,15 +17,15 @@
   (if (== (len p) 0) 0 (let c (bget p 0 0) ; the first byte filters positions before the call
     (while i 0 (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (== (bget s i 0) c) (if (bytes.match-at s p i) i -1) -1)))))
 (def bytes.contains ((s bytes) (p bytes)) (>= (bytes.find s p) 0))
-(def bytes.index-of-byte ((s bytes) c) (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i -1)))
+(def bytes.index-of-byte ((s bytes) c) (while i 0 (len s) r -1 (< r 0) (if (== (bget s i 0) c) i -1))) ; first index of byte c in s, or -1
 (def bytes.count-byte ((s bytes) c) (for i 0 (len s) n 0 (+ n (== (bget s i 0) c))))
 (def bytes.slice ((s bytes) from to) bytes ; bytes [from, to), both clamped to [0, len s]
   (let lo (max 0 (min from (len s))) (let hi (max lo (min to (len s))) (bytes (- hi lo) i (bget s (+ lo i) 0)))))
-(def bytes.concat ((a bytes) (b bytes)) bytes
+(def bytes.concat ((a bytes) (b bytes)) bytes ; a ++ b
   (bytes (+ (len a) (len b)) i (if (< i (len a)) (bget a i 0) (bget b (- i (len a)) 0))))
 
 ; Splitting on a separator byte c: fields are numbered from 0; "" has one (empty) field.
-(def bytes.split-count ((s bytes) c) (+ 1 (bytes.count-byte s c)))
+(def bytes.split-count ((s bytes) c) (+ 1 (bytes.count-byte s c))) ; how many fields splitting on byte c gives: 1 + occurrences
 (def bytes.nth-byte-pos ((s bytes) c k) ; index of the k-th (from 1) occurrence of c, or len s if there are fewer
   (let r (while i 0 (len s) n 0 (>= n 0) (if (== (bget s i 0) c) (if (== n (- k 1)) (- -1 i) (+ n 1)) n))
     (if (< r 0) (- -1 r) (len s))))
@@ -34,7 +34,7 @@
     (bytes.slice s (if (== n 0) 0 (+ 1 (bytes.nth-byte-pos s c n))) (bytes.nth-byte-pos s c (+ n 1)))))
 
 (def bytes.is-space (c) (bor (== c 32) (band (>= c 9) (<= c 13)))) ; space \t \n \v \f \r (bor/band: no branches in byte loops)
-(def bytes.trim ((s bytes)) bytes
+(def bytes.trim ((s bytes)) bytes ; drops leading/trailing ASCII space, \t \n \v \f \r (bytes.is-space)
   (let lo (while i 0 (len s) r (len s) (== r (len s)) (if (bytes.is-space (bget s i 0)) (len s) i))
     (let hi (while i 0 (len s) r 0 (== r 0) (if (bytes.is-space (bget s (- (- (len s) 1) i) 0)) 0 (- (len s) i)))
       (bytes.slice s lo hi))))
@@ -46,10 +46,10 @@
 ; Decimal integers.  parse-int accepts [+-]?[0-9]+ and wraps like the hardware on overflow
 ; (so "-9223372036854775808" parses exactly); anything else gives 0, so check with is-int.
 (def bytes.sign-len ((s bytes)) (let c (bget s 0 0) (or (== c 43) (== c 45))))
-(def bytes.is-int ((s bytes))
+(def bytes.is-int ((s bytes)) ; [+-]?[0-9]+ (a leading + is accepted; no spaces)
   (let st (bytes.sign-len s)
     (and (> (len s) st) (== 0 (while i st (len s) bad 0 (== bad 0) (let c (bget s i 0) (or (< c 48) (> c 57))))))))
-(def bytes.parse-int ((s bytes))
+(def bytes.parse-int ((s bytes)) ; the value if bytes.is-int, else 0; wraps on overflow
   (if (bytes.is-int s)
     (let ng (== (bget s 0 0) 45) (for i (bytes.sign-len s) (len s) v 0 (let d (- (bget s i 0) 48) (if ng (- (* v 10) d) (+ (* v 10) d)))))
     0))
@@ -84,7 +84,7 @@
           (- -1 (while t lo (min n (+ lo 16)) r (- j (get bp (- b 1) 0)) (>= r 0)
                   (if (!= (get f t 0) 0) (if (== r 0) (- -1 t) (- r 1)) r)))))))))))
 (def bytes.join ((parts (arr bytes))) bytes (flat (len parts) i (get parts i ""))) ; all parts in order, each copied once (flat)
-(def bytes.cat3 ((a bytes) (b bytes) (c bytes)) bytes
+(def bytes.cat3 ((a bytes) (b bytes) (c bytes)) bytes ; a ++ b ++ c in one copy (cat4: four)
   (let x (len a) (let y (+ x (len b))
     (bytes (+ y (len c)) i (if (< i x) (bget a i 0) (if (< i y) (bget b (- i x) 0) (bget c (- i y) 0)))))))
 (def bytes.cat4 ((a bytes) (b bytes) (c bytes) (d bytes)) bytes
