@@ -1,5 +1,5 @@
 ; load: lib/bytes.pure lib/sys.pure lib/text.pure lib/sort.pure
-; The template for a command-line program that reads a file (docs/language.md, section 7): `tally FILE [--min N]`
+; The template for a command-line program that reads a file (docs/language.md, section 6): `tally FILE [--min N]`
 ; prints each distinct line of FILE with its count, sorted bytewise.  Step 0 checks the arguments and asks the
 ; runtime to read FILE (read + again); step 1 gets it back in files.  Exit 64 on bad usage, 1 if FILE is unreadable.
 ;   pure build examples/tally.pure ta.main -o tally && ./tally FILE
@@ -28,7 +28,7 @@
   "     2  b\n"))
 (test ta-unreadable (== (. ta.out code (ta.run (arr 1 i "f") 1 (arr 1 i (new sys.file "f" 0 "")))) 1))
 
-; Collections without recursion (docs/language.md, section 7): the idioms the table there names, checked here.
+; Collections without recursion (docs/language.md, section 6): the idioms the table there names, checked here.
 (def ta.names () (arr bytes) (arr 5 i (if (== i 0) "cy" (if (== i 1) "ann" (if (== i 2) "bo" (if (== i 3) "ann" "cy"))))))
 (def ta.vals () (arr int) (arr 5 i (* 10 (+ i 1))))
 (def ta.sum-by ((keys (arr bytes)) (vals (arr int))) (arr int) ; per distinct key, in order of first appearance
