@@ -1,0 +1,10 @@
+; load: lib/bytes.pure lib/utf8.pure lib/casedata.pure lib/case.pure lib/ucatdata.pure lib/entdata.pure lib/markdown.pure
+; Markdown to HTML as a command: `pure run ... examples/markdown.pure mdx.main [--safe] < FILE` prints the CommonMark HTML
+; of the document; --safe replaces raw HTML and drops script-like link targets (for text from users).
+(rec mdx.in (args (arr bytes)) (stdin bytes))
+(rec mdx.out (out bytes) (code int))
+(def mdx.main ((x mdx.in)) mdx.out
+  (new mdx.out (md.convert (. mdx.in stdin x) (bytes.eq (get (. mdx.in args x) 0 "") "--safe")) 0))
+(def mdx.t-run ((s bytes) (q bytes)) bytes (. mdx.out out (mdx.main (new mdx.in (arr 1 i q) s))))
+(test mdx-basic (bytes.eq (mdx.t-run "# Hi *there*\n\n- a\n- b\n" "") "<h1>Hi <em>there</em></h1>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"))
+(test mdx-safe (bytes.eq (mdx.t-run "<script>x</script>\n\n[a](javascript:x)\n" "--safe") "<!-- raw HTML omitted -->\n<p><a>a</a></p>\n"))
