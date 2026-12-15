@@ -23,6 +23,14 @@ Sandbox Xeon, Crux's Rails app on Ruby 3.3.6 (Crux pins 3.4.12; the only change 
 
 **Recording.** Three request spec files (gyms, offline logging, climbs) give 200 examples and 299 traces, 4.0 MB of JSON. The run takes 22.1 s with the recorder and 18.9 s without, so the recorder adds about 11 ms per request: two snapshots of 27 tables through the spec's own transaction.
 
+**Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in build/replay/cache.json with
+the definitions its run executed (`pure query` under `PURE_EXEC_TRACE` runs the form as traced code and lists every
+definition it entered with its shallow hash; `pure load` lists what its row functions can reach). A rerun reuses the
+result while the trace, the compiler, every record and contract (`pure shallow`), the schema export, the options and
+each of those definitions are unchanged: the rule `pure test` selects by. An edit to one handler replays only the
+traces that entered it (on four synthetic traces, changing `api-climb`'s 404 replayed 1 and reused 3; a comment edit
+replayed none). `--all` replays everything.
+
 **Replay.** 299 traces take 51 s, 0.17 s each. Each trace costs two `pure load` runs and two `pure query` runs, every one of them loading the port from scratch. Result:
 
 | Outcome | Traces |

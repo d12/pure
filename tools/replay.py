@@ -12,9 +12,13 @@ For each trace:
   4. compared: the status, Location, the body (as JSON when both are JSON: key order is not compared), and every row of
      every table, by column.  Separately, the rows Rails left are compared with their own dump: a difference there is
      the row mapping losing something (fidelity), not behaviour.
+A trace is replayed only when its result could have changed (on by default; --all replays everything): each run records
+the definitions its queries executed and its row loaders can reach (PURE_EXEC_TRACE), and a rerun reuses the result while
+the trace, the compiler, every record and contract, the options, and every one of those definitions' shallow hashes
+are the same (the rule `pure test` selects by).  Results are kept in build/replay/cache.json.
 Exit status 0 when every trace matches.  docs/porting-equivalence.md has the method.
 """
-import argparse, base64, glob, json, os, re, secrets, shutil, subprocess, sys, tempfile
+import argparse, base64, glob, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +39,10 @@ def files_of(app):
     return [os.path.join(ROOT, f) for f in libs] + [app]
 
 
+def h(b):
+    return hashlib.blake2b(b, digest_size=16).hexdigest()
+
+
 def load(files, db, tables, keys, tmp, tag):
     rows = []
     for t, text in tables.items():
@@ -47,14 +55,18 @@ def load(files, db, tables, keys, tmp, tag):
         p = os.path.join(tmp, f"{tag}.empty")
         open(p, "w").close()
         rows = ["--rows", f"load.{next(iter(tables))}={p}"]
-    r = subprocess.run([PURE, "load", *files, "--db", db, *keys, *rows], capture_output=True, text=True)
+    r = subprocess.run([PURE, "load", *files, "--db", db, *keys, *rows], capture_output=True, text=True, env=xenv(tmp))
     if r.returncode != 0:
         return (r.stdout + r.stderr).strip()
     return None
 
 
-def query(files, db, keys, form):
-    r = subprocess.run([PURE, "query", *files, "--db", db, *keys, form], capture_output=True, text=True)
+def xenv(tmp):
+    return dict(os.environ, PURE_EXEC_TRACE=os.path.join(tmp, "exec"))
+
+
+def query(files, db, keys, form, tmp):
+    r = subprocess.run([PURE, "query", *files, "--db", db, *keys, form], capture_output=True, text=True, env=xenv(tmp))
     out = r.stdout.strip()
     if r.returncode != 0 or not out.startswith('"'):
         raise RuntimeError((r.stdout + r.stderr).strip()[-2000:])
@@ -128,6 +140,7 @@ def run(trace, a, cols, files, keys):
     for al in a.alias:
         old, _, new = al.partition("=")
         text = text.replace(old, new)
+    res0 = {"thash": h(text.encode())}
     tr = json.loads(text)
     # a trace may hold every table of the old app (RECORD_SQL of the whole schema); the port loads the ones it has, and a
     # write to one it lacks is reported, since it is behaviour the port cannot show yet
@@ -136,7 +149,7 @@ def run(trace, a, cols, files, keys):
     tr["post"] = {t: v for t, v in tr["post"].items() if t in cols}
     tmp = tempfile.mkdtemp(prefix="replay-", dir=a.keep)
     res = {"dir": tmp, "trace": trace, "spec": tr.get("spec"), "request": f"{tr['request']['method']} {tr['request']['path']}",
-           "route": tr.get("route") or f"{tr['request']['method']} ?", "action": tr.get("action", "")}
+           "route": tr.get("route") or f"{tr['request']['method']} ?", "action": tr.get("action", ""), **res0}
     err = load(files, os.path.join(tmp, "pre"), tr["pre"], keys, tmp, "pre") or load(files, os.path.join(tmp, "post"), tr["post"], keys, tmp, "post")
     if err:
         res["error"] = "load: " + err[-600:]
@@ -150,8 +163,8 @@ def run(trace, a, cols, files, keys):
     form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
             f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
     try:
-        out = query(files, os.path.join(tmp, "pre"), keys, form)
-        rails_post = tables_of(query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))"))
+        out = query(files, os.path.join(tmp, "pre"), keys, form, tmp)
+        rails_post = tables_of(query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))", tmp))
     except RuntimeError as e:
         res["error"] = "query: " + str(e)
         return res
@@ -196,9 +209,13 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
+    ap.add_argument("--all", action="store_true", help="replay every trace, not only those a change can affect")
     ap.add_argument("--by-route", action="store_true", help="a table of routes instead of one line per trace: traces, same, "
                     "and the most common differences with indexes and ids folded")
     a = ap.parse_args()
+    if subprocess.run(["make", "-q", "build/pure"], cwd=ROOT, capture_output=True).returncode == 1:  # a stale compiler (after a pull) replays another program
+        print("build/pure is older than its sources: make", file=sys.stderr, flush=True)
+        subprocess.run(["make", "all"], cwd=ROOT, stdout=sys.stderr, check=True)
     cols = columns(a.sql)
     files = files_of(a.app)
     kd = tempfile.mkdtemp(prefix="replay-keys-")
@@ -212,11 +229,40 @@ def main():
         rx = re.compile(a.route)
         traces = [t for t in traces if rx.search(json.load(open(t, encoding="utf-8")).get("route", ""))]
 
+    # what a recorded result depends on besides its own definitions: the compiler, every record and contract (the
+    # traced definitions are compared by shallow hash, which names types without their layout), this tool, the
+    # schema export and the options that change a comparison
+    sh = [l.split(" ", 2) for l in subprocess.run([PURE, "shallow", *files], capture_output=True, text=True, check=True).stdout.split("\n") if l]
+    cur = {x[2]: x[0] for x in sh}
+    ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
+                        h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), a.ignore_json, a.ignore_col, a.alias,
+                        a.lockbox, a.session_cookie]).encode())
+    cpath = os.path.join(ROOT, "build", "replay", "cache.json")
+    try:
+        cache = json.load(open(cpath)) if not a.all else {}
+    except (OSError, ValueError):
+        cache = {}
+    cache = {k: v for k, v in cache.items() if v.get("ctx") == ctx}
+    reused = [0]
+
     def one(t):
         try:
+            th = h(open(t, "rb").read())
+            c = cache.get(th)
+            if c and all(cur.get(n) == x for n, x in c["x"].items()):
+                reused[0] += 1
+                return dict(c["res"], trace=t)
             r = run(t, a, cols, files, keys)
         except Exception as e:  # a malformed trace is reported, not fatal
             r = {"trace": t, "request": "?", "route": "?", "spec": "", "error": f"replay: {e}", "dir": None}
+        # a result is kept when every process it ran recorded what it executed: a query that failed may have stopped
+        # before writing its line, so only a load error (each load writes first) is kept beside a clean run
+        if r.get("dir") and (not r.get("error") or r["error"].startswith("load:")):
+            try:
+                x = {l[2:].rstrip("\n").split(" ", 1)[1]: l[2:].split(" ", 1)[0] for l in open(os.path.join(r["dir"], "exec")) if l.startswith("X ")}
+                cache[r["thash"]] = {"ctx": ctx, "x": x, "res": {k: v for k, v in r.items() if k not in ("dir", "trace")}}
+            except OSError:
+                pass
         if not a.keep and r.get("dir"):
             shutil.rmtree(r["dir"], ignore_errors=True)
         r.pop("dir", None)
@@ -224,6 +270,11 @@ def main():
     with ThreadPoolExecutor(max(1, a.jobs)) as ex:
         results = list(ex.map(one, traces))
     shutil.rmtree(kd, ignore_errors=True)
+    os.makedirs(os.path.dirname(cpath), exist_ok=True)
+    with open(cpath + ".tmp", "w") as f:
+        json.dump(cache, f)
+    os.replace(cpath + ".tmp", cpath)
+    print(f"replay: {len(results) - reused[0]} traces replayed, {reused[0]} reused (nothing they ran changed)", file=sys.stderr)
     ok = [r for r in results if not r.get("error") and not r["diffs"]]
     if a.json:
         print(json.dumps({"traces": len(results), "match": len(ok), "results": results}, indent=1))

@@ -26,6 +26,10 @@ static Def *q_compile(const char *s, size_t n, int *ty) { /* (def %qN ((d db)) F
 }
 static int q_eval(const char *s, size_t n) { /* in a child: prints the value or why there is none */
     int t; Def *d = q_compile(s, n, &t); if (!d) return 0;
+    if (getenv("PURE_EXEC_TRACE")) { /* traced code (never inlined) marks what ran: tools/replay.py reruns a trace only when that changed */
+        compile_all(1, 0); compile_def(d, 1); volatile u8 *tr = (u8 *)TRACE; int nc = closure(d->sym); for (int i = 0; i < nc; i++) tr[tc_out[i]] = 0;
+        i64 v = ((i64(*)(i64))d->code[1])(q_root); int h = 0; for (int i = 0; i < nc; i++) if (tr[tc_out[i]] && tc_out[i] != d->sym) tc_hit[h++] = tc_out[i];
+        exec_note(tc_hit, h); print_val(stdout, v, t); fputc('\n', stdout); return 1; }
     i64 v = ((i64(*)(i64))d->code[0])(q_root); print_val(stdout, v, t); fputc('\n', stdout); return 1;
 }
 static void q_form(const char *s, size_t n) {

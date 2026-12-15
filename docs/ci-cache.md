@@ -96,6 +96,18 @@ claim is proved. A change to `src/` rebuilds only the compiler (about 40 s; AWS-
 reruns only the tests and claims it reaches. Warm, the runner's time is checkout and cache transfers: each cache is
 restored in 0.4-2 s and the results entry saved in about 0.5 s; the compiler and the AWS-LC it links are one entry, so a warm job downloads two (compiler, results). Whole jobs, queueing and reporting included, took 6-8 s (apps) and 10-19 s (core) warm and 79-91 s cold.
 
+## Agent containers start warm
+
+Every agent thread starts in a fresh container: without help it spends about 50 s on `make` (AWS-LC fetched and
+built) and re-proves whatever it verifies (apps/crux's 745 claims: 4 min 53 s on the sandbox Xeon). CI's `warm` job
+runs on each push to main (one at a time, off every pull request's path): `tools/verify.py --no-browser` over every
+example, then `tools/warm.py pack` uploads the compiler, its runtimes, AWS-LC, the three result logs and verify's
+record as the artifact `pure-warm-BUILD_ID` (`make build-id`, the checksum the compiler embeds; kept 7 days).
+`make warm` in a new container downloads the newest one main uploaded: with the same compiler sources it installs
+the binaries (touched, so make has nothing to do) and verify's record, so `tools/verify.py` reruns only what differs
+from main; otherwise AWS-LC and the results only, and make builds the compiler (about 10 s). Result logs are appended
+(a union), which is always sound: a key names the code and the compiler. Only artifacts of main's pushes are taken.
+
 ## Other CI providers
 
 `ci/pure-cache.py` (Python 3, standard library) does the same against any store that can get and put one object,
