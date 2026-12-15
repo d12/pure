@@ -210,4 +210,4 @@
           (route.is q "PUT" "/api/gyms/:gym/competitions/:competition/climbs/:climb/result") (cs-score x c 1)
           (route.post q "/api/gyms/:gym/competitions/:competition/climbs/:climb/result/attempt") (cs-score x c 0)
           (climb-results x c)))
-      (profile-calls x)))))
+      (compsa-calls x)))))

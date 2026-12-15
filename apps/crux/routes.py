@@ -86,7 +86,7 @@ def norm(p):
     p = re.sub(r'\*\w+', '*', p)
     return p.rstrip("/") or "/"
 
-APP_FILES = ["crux.pure", "social.pure", "notices.pure", "lists.pure", "leaders.pure", "setting.pure", "walls.pure", "staff.pure", "account.pure", "teams.pure", "messages.pure", "chat.pure", "medical.pure", "assign.pure", "asgw.pure", "asgt.pure", "asgx.pure", "asgs.pure", "asgk.pure", "asgv.pure", "reports.pure", "scans.pure", "roster.pure", "comps.pure", "compsc.pure", "publicapi.pure"]  # the app's files (schema, shapes, demo and tests match no routes)
+APP_FILES = ["crux.pure", "social.pure", "notices.pure", "lists.pure", "leaders.pure", "setting.pure", "walls.pure", "staff.pure", "account.pure", "teams.pure", "messages.pure", "chat.pure", "medical.pure", "assign.pure", "asgw.pure", "asgt.pure", "asgx.pure", "asgs.pure", "asgk.pure", "asgv.pure", "reports.pure", "scans.pure", "roster.pure", "comps.pure", "compsc.pure", "compsa.pure", "publicapi.pure"]  # the app's files (schema, shapes, demo and tests match no routes)
 
 def ported():
     src = "".join(open(os.path.join(HERE, f)).read() for f in APP_FILES)
