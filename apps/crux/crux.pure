@@ -214,8 +214,8 @@
   (let g (gyms.get d (. climbs gym_id c))
     (if (not (bytes.eq (. climbs climb_type c) "official")) (allowed d uid g "manage_climbs")
       (or (site-admin d uid) (and (entitled d g "official_climbs") (allowed d uid g "official_climbs"))))))
-(def sees-gym ((d db) uid (g gyms)) ; public, or the viewer's (admins, site admins; allowlists are not ported yet)
-  (and (not (retired g)) (or (. gyms public g) (is-admin d uid (. gyms id g)))))
+(def sees-gym ((d db) uid (g gyms)) ; Gym#findable_by?: not retired; public, or the viewer's (admins, site admins, the user's private_gym_allowlist)
+  (and (not (retired g)) (or (. gyms public g) (is-admin d uid (. gyms id g)) (in-ints (pg-ints (. users private_gym_allowlist (user-row d uid))) (. gyms id g)))))
 ; GymDefaultArt ("topo", VERSION 2): a gym without its own avatar shows /gym-art/topo/ID/VERSION/avatar.svg, VERSION
 ; "2-" and the first 10 hex digits of sha256("2|topo|INITIALS").  The drawing itself is not ported.
 (def custom-icon ((g gyms)) (let u (. gyms icon_url g) (and (> (len u) 0) (not (bytes.eq u "/gym-icons/default.png")))))
