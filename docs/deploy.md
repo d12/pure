@@ -169,6 +169,26 @@ eviction after that) and then stays level; the committed database heap is shared
 free lists at each checkpoint (`docs/db.md`). The database file grows with the rows written. Resident memory also counts
 the database file's pages in the page cache, which the kernel reclaims under pressure.
 
+Rerun 2026-12-15 for 30 minutes with 8 clients (`python3 tests/soak.py 30 8`): 12.2 million requests, 2.9 million
+commits, the database file from 144 MB to 2.1 GB. Anonymous memory 205.2 MB (both workers, cache full) from minute 5 to
+minute 30, +0.00 MB per 10 minutes over the second half; the malloc heap (`pure_heap_bytes`) 230.5 MB throughout the
+second half; descriptors 32 to 37; no failed request; p50 128 µs, p99 1 ms.
+
+**Pure Draw: `tests/soak-draw.py`.** The drawing app's real server (`--db`, `--push`, the built front end) with rooms of
+4 editors, each on a WebSocket putting 1 to 3 changed elements every 50 to 200 ms and reading the others' changes
+(pushed), rejoining its room from scratch now and then, plus page loads and file downloads. It samples the malloc heap
+less what the function cache holds (`pure_heap_bytes - pure_cache_bytes`), which is what a leak would move. The first
+run found the heap creeping up by about 100 bytes per put after the cache was full, and not at all with
+`--cache-mb 0`: the cache counted the bytes of its entries but not their malloc headers, and Draw fills it with
+many small entries (a room's delta after each editor's cursor), so a full cache held more than its budget. The cache
+now counts whole blocks (`memo_blk`, `src/memo.c`). After the fix, 15 minutes, 16 editors in 4 rooms: 115,000 puts, 1,201 rejoins, 35,000 pages and files. The heap less
+the cache stayed between 64.5 and 65.0 MB (both workers) from minute 2 to minute 15 (+0.18 MB per worker over the
+second half); anonymous memory rose while the cache filled to its 64 MB per worker and was level from minute 12.5
+(174.5 to 175.1 MB); descriptors 44 throughout; no failed request.
+
+The metrics file (`--metrics`) has `pure_heap_bytes`, `pure_cache_bytes`, `pure_code_bytes` and `pure_swaps_total`,
+summed over the workers, so the same check can run against a production node.
+
 ## A node: `deploy/`
 
 ```

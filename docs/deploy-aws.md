@@ -69,7 +69,7 @@ reason it became standard practice is weighed against Pure below.
 | Immutable servers with no configuration drift | The version is a content hash, reported by every server and on every response. Drift is a version mismatch that a monitor can see exactly. The binary, OS and AMI do change by replacing instances. | Keep immutability for the machine image, not for the release |
 | Schema changes | Blue/green never solved these: both colours share one database, so expand-and-contract was always needed. Pure keeps that rule. In addition, a server on an old program stops itself rather than write rows in an old layout (`docs/db-server.md`). | Unchanged |
 | Long-lived connections (WebSockets) | A swap keeps every connection, its live state and its topics. Blue/green and takeover both drain them. | Pure is better |
-| Fear of the deploy mechanism itself (a long-running process that patches itself) | A real risk, and the reason for three guards. A swap is the same all-or-nothing path as `pure session` and `pure watch`: on any error the store and code stay as they were. The server restarts (takeover) after `PURE_SWAPS_PER_RESTART` swaps (default 100), because the code region only grows. `activate.sh` falls back to a takeover, and then to the previous release. | Keep the guards |
+| Fear of the deploy mechanism itself (a long-running process that patches itself) | A real risk, and the reason for three guards. A swap is the same all-or-nothing path as `pure session` and `pure watch`: on any error the store and code stay as they were. The server restarts (takeover) after `PURE_SWAPS_PER_RESTART` swaps (default 100), because the code region only grows (by about 10 KB per worker for an ordinary release: "Memory per swap" below). `activate.sh` falls back to a takeover, and then to the previous release. | Keep the guards |
 
 **Decision:** do not build blue/green for application releases. Releases go out as swap, then takeover, then rollback
 on each node, with a canary across nodes. Runtime and AMI upgrades (a new `pure` binary at fleet scale) go out as an
@@ -197,6 +197,31 @@ server moved on and reload at a safe moment. The framework hook for that (in `fr
 Until it is, API changes between the client and the server must stay compatible for one release, as on any web stack.
 The bundle size is unaffected: no deploy machinery ships to the browser.
 
+## Memory per swap
+
+A swap compiles only what changed and appends that code to the worker's code region (1 GB of address space); the old
+code stays, because a rollback reuses it and nothing frees code. Everything else a swap allocates is freed or reused.
+`python3 tests/swapmem.py [N] [const|lib|both|none]` serves the feed app with 2 workers under a light steady load and
+swaps in N releases, reading each worker's memory after every swap (sandbox Xeon, 2026-12-15):
+
+| Release | Code per swap, per worker | Heap per swap, per worker | Signal to `swap ok` |
+|---|---|---|---|
+| one constant in the app changed (`ttl`, 1 definition, its inlining callers rebuilt) | 8.9 KB | 0 | 2 ms |
+| one library function many definitions inline changed (`json.skip-ws`, 14 callers rebuilt) | 13.1 KB | 0 | 2 to 3 ms |
+| everything changed (the bound: the whole app compiled again) | 1.8 MB | | |
+
+Over 100 swaps the heap grew 3.1 MB (both workers), the same as 100 steps of the same load with no swap (3.3 MB: the
+caches and the database under load), so a swap leaves nothing behind but its code. 100 ordinary swaps cost about
+1.1 MB of code per worker; the 1 GB region holds about 90,000 of them. `PURE_SWAPS_PER_RESTART` (100) is therefore far
+from any memory limit: it bounds the worst case (100 releases that each rewrite the whole app, 180 MB per worker), and
+the takeover it triggers costs about 60 ms. `--metrics` now reports `pure_code_bytes`, `pure_heap_bytes`,
+`pure_cache_bytes` and `pure_swaps_total`, so a node's growth can be watched rather than guessed.
+
+Until December 15, 2026, every swap kept the previous text of each file it changed (the comment said definitions pointed
+into it; they keep their own copies): about 90 KB per worker per swap of the feed app (`feed.pure` is 99 KB), 12.8 MB
+over 60 swaps against 2.0 MB without swaps. A text read but refused (a rejected release) was also kept when the next
+release replaced it. Both are freed now.
+
 ## Checked here
 
 - `python3 tests/swap.py`: 3 workers with `--db` under 8 keep-alive clients. A swap to B was confirmed by the health
@@ -217,4 +242,3 @@ The bundle size is unaffected: no deploy machinery ships to the browser.
    security group and keys, and the instance role with read access to the release store.
 3. **The client reload hook** on a `pure-version` change (above), and a measurement of the bundle size it adds.
 4. **Two versions in one server** for a canary inside one process (above).
-5. Measure how much code memory each swap adds, to replace the guessed default of 100 swaps per restart.
