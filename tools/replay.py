@@ -201,14 +201,14 @@ def trace_text(trace, a):
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def fresh(body, tables, known):
-    """body and rows with each UUID not in known named by its first appearance (body first, then tables by name)"""
+def fresh(body, tables, known, rx=UUID):
+    """body and rows with each UUID (or rx match) not in known named by its first appearance (body first, then tables by name)"""
     names = {}
     def sub(m):
         u = m.group(0)
         return u if u in known else names.setdefault(u, f"uuid-{len(names) + 1}")
-    body = UUID.sub(sub, body)
-    return body, {t: [UUID.sub(sub, l) for l in tables[t]] for t in sorted(tables)}
+    body = rx.sub(sub, body)
+    return body, {t: [rx.sub(sub, l) for l in tables[t]] for t in sorted(tables)}
 
 
 def run(trace, a, cols, files, keys, worker=None):
@@ -266,10 +266,11 @@ def run(trace, a, cols, files, keys, worker=None):
     diffs = []
     rs = dict(tr["response"])
     pure_post, rails_dump = tables_of(rest), rails_post
-    if a.fresh_uuids:
-        known = set(UUID.findall(json.dumps(tr["pre"]) + json.dumps(q)))
-        rs["body"], rails_post = fresh(rs["body"], rails_post, known)
-        body, pure_post = fresh(body, pure_post, known)
+    if a.fresh_uuids or a.fresh_re:
+        rx = re.compile("|".join(([UUID.pattern] if a.fresh_uuids else []) + a.fresh_re))
+        known = set(m.group(0) for m in rx.finditer(json.dumps(tr["pre"]) + json.dumps(q)))
+        rs["body"], rails_post = fresh(rs["body"], rails_post, known, rx)
+        body, pure_post = fresh(body, pure_post, known, rx)
     if int(status) != rs["status"]:
         diffs.append(f"status: Rails {rs['status']}, Pure {status}")
     ploc = next((l.split(":", 1)[1].strip() for l in headers.split("\r\n") if l.lower().startswith("location:")), None)
@@ -305,6 +306,7 @@ def main():
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
     ap.add_argument("--spec-header", action="append", default=[], help="SPEC_REGEX=NAME: VALUE: add that request header to traces whose spec (file:line and description) matches, for an adapter to mirror a stub that example had")
+    ap.add_argument("--fresh-re", action="append", default=[], metavar="REGEX", help="like --fresh-uuids for other random tokens both apps make (e.g. 'manual_[0-9a-f]{16}(?![0-9a-f])')")
     ap.add_argument("--fresh-uuids", action="store_true", help="a UUID neither the request nor the rows before it hold (a random one both apps make) is compared by where it first appears, not by value")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
     ap.add_argument("--session-cookie", default="_crux_app_session", help="the old app's session cookie, not passed on")
@@ -350,7 +352,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header]).encode())
+                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
