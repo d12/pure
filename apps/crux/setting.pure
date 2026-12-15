@@ -44,11 +44,12 @@
     (let d1 (add-points d (. climbs poster_id c) (. climbs gym_id c) "post_climb" now)
       (if (not (bytes.eq (. climbs climb_type c) "custom")) d1
         (items-ok (activity_feed_items.save d1 (new-item d1 (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d1)))))
-(def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan bytes) (ag agp) rg) http.tx ; rg: recalculate the grade after
+(rec hsx (scan bytes) (edits bytes) (uid int)) ; HoldScanEdit::Context: the scan being saved, the editor's hold_edits, who saves it
+(def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan hsx) (ag agp) rg) http.tx ; rg: recalculate the grade after
   (let errs (climb-errors d c0)
     (if (> (len errs) 0) (climb-invalid d errs)
       (let d4 (save-climb-db d before c0 tags settags now scan ag rg) (ok-json d4 (climb-json d4 (climbs.get d4 (. climbs id c0)) uid im))))))
-(def save-climb-db ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags now (scan bytes) (ag agp) rg) db ; a valid climb (climb-errors empty) saved with its callbacks
+(def save-climb-db ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags now (scan hsx) (ag agp) rg) db ; a valid climb (climb-errors empty) saved with its callbacks
   (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0) (let cid (. climbs id c)
     (let d1 (climbs-ok (climbs.save dp (with climbs c (updated_at now))) dp)
       (let d2 (if settags (set-tags d1 cid tags) d1)
@@ -89,13 +90,13 @@
       (and (<= (. climbs wall_photo_id c) 0) (> (len (. climbs original_image_cloudflare_id c)) 0))))
 (def photo-wall ((d db) (c climbs)) ; the wall a climb's photo is filed under: its wall unless that is the default one
   (let w (gym_walls.get d (. climbs gym_wall_id c)) (if (and (gym_walls.has d (. climbs gym_wall_id c)) (not (. gym_walls default_wall w))) (. gym_walls id w) 0)))
-(def climb-photo-db ((d db) (b climbs) (c climbs) now (scan bytes)) db ; then move_hold_scan_to_photo: the form's scan, if the photo has none
-  (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c) (let w (. climbs original_image_width c) (let h (. climbs original_image_height c)
+(def climb-photo-db ((d db) (b climbs) (c climbs) now (hx hsx)) db ; then move_hold_scan_to_photo: the form's scan, if the photo has none
+  (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c) (let w (. climbs original_image_width c) (let h (. climbs original_image_height c) (let scan (. hsx scan hx)
   (let d1 (if (not (photo-inputs-changed b c)) d (photo-upsert d gid img w h (photo-wall d c) now))
     (if (not (and (usable-scan scan) (> w 0) (> h 0) (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d1 gid img))) d1
       (let p (wall_photos.by-gym_id-cloudflare_image_id d1 gid img)
         (if (and (> (len (. wall_photos predicted_holds_json p)) 0) (> (. wall_photos predicted_holds_width p) 0) (> (. wall_photos predicted_holds_height p) 0)) d1
-          (photos-ok (wall_photos.save d1 (with wall_photos p (predicted_holds_json scan) (predicted_holds_width w) (predicted_holds_height h) (updated_at now))) d1))))))))))
+          (scan-record (photos-ok (wall_photos.save d1 (with wall_photos p (predicted_holds_json scan) (predicted_holds_width w) (predicted_holds_height h) (updated_at now))) d1) p w h hx 0 (. climbs id c))))))))))))
 (def was ((b climbs) v) (if (== (. climbs id b) 0) (pg.none) v)) ; a new climb's columns were all nil
 (def crop-changed ((b climbs) (c climbs))
   (or (!= (. climbs original_image_crop_x1 c) (was b (. climbs original_image_crop_x1 b))) (!= (. climbs original_image_crop_x2 c) (was b (. climbs original_image_crop_x2 b)))
@@ -104,17 +105,18 @@
   (and (json.valid s) (== (json.kind s 0) 5)
     (for i 0 (min (json.length s 0) 5000) f 0 (or f (let h (json.at s 0 i) (let m (json.field s h "circuitMarkers")
       (and (== (json.kind s h) 6) (bytes.eq (json.str-at s (json.field s h "type")) "holds_highlight") (>= m 0) (== (json.kind s m) 5) (> (json.length s m) 0))))))))
-(def climb-derived ((d db) (b climbs) (c0 climbs)) climbs ; before_save: has_circuit, assign_wall_photo, update_image_focus_point, refresh_render_spec
+(def climb-derived ((d db) (b climbs) (c0 climbs)) climbs ; before_save: has_circuit, assign_wall_photo, update_image_focus_point, assign_hold_ids, refresh_render_spec
   (let c (with climbs c0 (has_circuit (circuit-markers (. climbs modifications_json c0))))
   (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c)
   (let c1 (if (not (photo-inputs-changed b c)) c
             (with climbs c (wall_photo_id (if (and (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d gid img)) (. wall_photos id (wall_photos.by-gym_id-cloudflare_image_id d gid img)) 0))))
   (let c2 (if (or (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b))) (crop-changed b c))
             (with climbs c1 (image_focus_point_x (focus-at c 0)) (image_focus_point_y (focus-at c 1))) c1)
+  (let c3 (hold-ids d b c2)
     (if (or (== (. climbs id b) 0) (crop-changed b c) (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b)))
             (not (bytes.eq (cf-img c) (cf-img b))) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
             (!= (. climbs original_image_width c) (. climbs original_image_width b)) (!= (. climbs original_image_height c) (. climbs original_image_height b)))
-      (with climbs c2 (render_spec (render-spec c2 (. climbs updated_at c)))) c2)))))))
+      (with climbs c3 (render_spec (render-spec c3 (. climbs updated_at c)))) c3))))))))
 (def mark-coords ((s bytes) axis) (arr bytes) ; every draw point's and hold highlight's mask point's coordinate on axis, as written
   (let at (json.skip-ws s 0) (if (!= (json.kind s at) 5) (arr 0 i "")
     (let es (json.elements s at) (list.flatten<bytes> (arr (len es) k (let e (get es k 0) (let ty (json.str-at s (json.field s e "type"))
@@ -185,9 +187,10 @@
 (def post-climb-go ((x cx) (c climbs) (ag agp) addang aid) http.tx ; save the new climb, then the import's wall angle and the free tier allowance, in one transaction
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let now (. http.request now q) (let errs (climb-errors d c)
     (if (> (len errs) 0) (climb-invalid d errs)
-      (let d1 (save-climb-db d (zero climbs) c (body-ints q "tags") 1 now (body-str q "predicted_holds_json") ag 0)
+      (let d1 (save-climb-db d (zero climbs) c (body-ints q "tags") 1 now (climb-hsx q uid) ag 0)
         (let d2 (if (== addang (pg.none)) d1 (wall-add-angle d1 (. climbs gym_wall_id c) addang now))
           (let d3 (pa-spend d2 aid uid (. climbs gym_id c) now) (ok-json d3 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x)))))))))))))
+(def climb-hsx ((q http.request) uid) hsx (new hsx (body-str q "predicted_holds_json") (body-str q "hold_edits") uid))
 (def drawn-img ((c climbs) now) climbs ; Climb#use_drawing_when_no_image_uploaded: no image id but drawable -> ""
   (if (and (not (option.is-some<bytes> (. climbs cloudflare_image_id c))) (> (len (render-spec c now)) 0)) (with climbs c (cloudflare_image_id (make option<bytes> some ""))) c))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
@@ -227,7 +230,7 @@
             (and custom (and (spray-only d g uid) (and (or (!= (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (or photo (or (not (bytes.eq (. climbs modifications_json c1) (. climbs modifications_json c))) (> (len (body-str q "new_cloudflare_image_id")) 0))))
                 (not (spray-wall d (. gyms id g) (. climbs gym_wall_id c1))))))
             (fail d 403 (api-error x "climbs.spray_walls_only"))
-          (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json") ag (and custom (body-has q "grade"))))))))))))))))))
+          (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x) (climb-hsx q uid) ag (and custom (body-has q "grade"))))))))))))))))))
 (def api-climb-state ((x cx) (field bytes) on (msg bytes)) http.tx ; unset / mark_active (active), publish / save_as_draft (draft)
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
