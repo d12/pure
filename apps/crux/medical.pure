@@ -355,7 +355,7 @@
     (if (or (route.is q "GET" "/api/gyms/:gym/teams/:team/medical/*") (route.is q "POST" "/api/gyms/:gym/teams/:team/medical/*")
             (athlete-path q "") (athlete-path q "/*"))
         (med-route x)
-      (profile-calls x))))
+      (asg-calls x))))
 (def med-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (fail (. cx db x) 404 (team-error x "common.not_found"))

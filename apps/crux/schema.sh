@@ -44,6 +44,14 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "body", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "subject_type", "subject_id", "created_at", "updated_at" FROM "private_comments" ORDER BY "id") TO 'private_comments.copy'
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
+\copy (SELECT "id", "team_assignment_id", "athlete_membership_id", "rpe", "minutes", "tags", "logged_by_id", "created_at", "updated_at", "consent_version" FROM "team_assignment_feels" ORDER BY "id") TO 'team_assignment_feels.copy'
+\copy (SELECT "id", "team_assignment_id", "climb_id", "position", "goal", "note", "created_at", "updated_at", "kind", "target_count", "min_grade_id", "max_grade_id", "gym_wall_id", "team_exercise_id", "sets", "reps", "seconds", "rest_seconds", "load", "load_unit", "edge_mm", "per_side", "title", "series_key", "replaced_series_key" FROM "team_assignment_items" ORDER BY "id") TO 'team_assignment_items.copy'
+\copy (SELECT "id", "team_assignment_item_id", "athlete_membership_id", "logged_by_id", "updated_by_id", "date", "sets", "rpe", "grade_id", "count", "flash", "client_key", "created_at", "updated_at" FROM "team_assignment_logs" ORDER BY "id") TO 'team_assignment_logs.copy'
+\copy (SELECT "id", "user_id", "team_assignment_id", "athlete_membership_id", "read_at" FROM "team_assignment_note_reads" ORDER BY "id") TO 'team_assignment_note_reads.copy'
+\copy (SELECT "id", "team_assignment_note_id", "body", "created_at" FROM "team_assignment_note_revisions" ORDER BY "id") TO 'team_assignment_note_revisions.copy'
+\copy (SELECT "id", "team_assignment_id", "athlete_membership_id", "team_assignment_item_id", "author_id", "author_role", "body", "edited_at", "deleted_at", "deleted_by_id", "client_key", "created_at", "updated_at", "hidden_at", "hidden_by_id", "author_name", "item_title", "consent_version" FROM "team_assignment_notes" ORDER BY "id") TO 'team_assignment_notes.copy'
+\copy (SELECT "id", "team_assignment_id", "team_resource_id", "created_at", "updated_at" FROM "team_assignment_resources" ORDER BY "id") TO 'team_assignment_resources.copy'
+\copy (SELECT "id", "team_assignment_id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_assignment_targets" ORDER BY "id") TO 'team_assignment_targets.copy'
 \copy (SELECT "id", "team_id", "title", "description", "due_on", "published_at", "archived_at", "created_by_id", "created_at", "updated_at", "archived_reason", "reminded_at", "series_id", "starts_on", "skipped_at", "series_schedule" FROM "team_assignments" ORDER BY "id") TO 'team_assignments.copy'
 \copy (SELECT "id", "team_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "posting_muted_at", "posting_muted_until", "posting_muted_by_id", "created_at", "updated_at", "emailed_at" FROM "team_chat_members" ORDER BY "id") TO 'team_chat_members.copy'
 \copy (SELECT "id", "team_chat_message_id", "body", "edited_by_id", "created_at" FROM "team_chat_message_revisions" ORDER BY "id") TO 'team_chat_message_revisions.copy'
@@ -52,6 +60,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_conversation_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "emailed_at", "left_at", "created_at", "updated_at", "left_reason" FROM "team_conversation_members" ORDER BY "id") TO 'team_conversation_members.copy'
 \copy (SELECT "id", "team_id", "coach_membership_id", "guardian_membership_id", "last_message_at", "coach_last_read_at", "guardian_last_read_at", "created_at", "updated_at", "kind", "athlete_membership_id" FROM "team_conversations" ORDER BY "id") TO 'team_conversations.copy'
 \copy (SELECT "id", "team_id", "kind", "title", "description", "location", "starts_at", "ends_at", "all_day", "series_id", "competition_id", "team_group_id", "rsvp_enabled", "cancelled_at", "created_by_id", "created_at", "updated_at", "former_group_name", "cancel_reason", "rsvp_from", "ask_everyone", "rescheduled_at" FROM "team_events" ORDER BY "id") TO 'team_events.copy'
+\copy (SELECT "id", "team_id", "name", "measure", "load", "hangboard", "default_key", "archived_at", "created_at", "updated_at" FROM "team_exercises" ORDER BY "id") TO 'team_exercises.copy'
 \copy (SELECT "id", "team_group_id", "team_membership_id", "created_at", "updated_at" FROM "team_group_memberships" ORDER BY "id") TO 'team_group_memberships.copy'
 \copy (SELECT "id", "team_id", "name", "color", "position", "created_at", "updated_at" FROM "team_groups" ORDER BY "id") TO 'team_groups.copy'
 \copy (SELECT "id", "guardian_membership_id", "athlete_membership_id", "relationship", "created_at", "updated_at" FROM "team_guardianships" ORDER BY "id") TO 'team_guardianships.copy'
@@ -65,6 +74,8 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_conversation_id", "sender_id", "body", "edited_at", "deleted_at", "created_at", "updated_at", "client_key" FROM "team_messages" ORDER BY "id") TO 'team_messages.copy'
 \copy (SELECT "id", "team_registration_submission_id", "team_id", "name", "birth_year", "email", "team_group_id", "status", "decided_by_id", "decided_at", "team_invitation_id", "athlete_membership_id", "created_at", "updated_at", "kind", "link_reason", "primary_athlete_id", "link_membership_id", "link_refused_at", "place_released_at", "child_profile", "child_user_id" FROM "team_registration_athletes" ORDER BY "id") TO 'team_registration_athletes.copy'
 \copy (SELECT "id", "team_id", "token", "title", "intro", "open", "opens_on", "closes_on", "capacity", "group_mode", "group_ids", "waiver_ids", "team_fee_id", "questions", "created_by_id", "created_at", "updated_at" FROM "team_registrations" ORDER BY "id") TO 'team_registrations.copy'
+\copy (SELECT "id", "team_id", "user_id", "kind", "step", "subject_type", "subject_id", "athlete_membership_id", "push", "email", "in_app", "created_at" FROM "team_reminders" ORDER BY "id") TO 'team_reminders.copy'
+\copy (SELECT "id", "team_id", "title", "description", "kind", "url", "cloudflare_image_id", "cloudflare_stream_id", "file_key", "file_name", "file_size", "content_type", "category", "audience", "position", "published_at", "created_by_id", "created_at", "updated_at", "content_updated_at", "requires_acknowledgement" FROM "team_resources" ORDER BY "id") TO 'team_resources.copy'
 \copy (SELECT "id", "team_id", "kind", "actor_id", "subject_membership_id", "data", "created_at" FROM "team_safeguarding_events" ORDER BY "id") TO 'team_safeguarding_events.copy'
 \copy (SELECT "id", "team_id", "team_waiver_id", "team_waiver_version_id", "signer_user_id", "signer_name", "signer_account_name", "signer_email", "relationship", "athlete_membership_id", "registration_athlete_id", "athlete_name", "athlete_birth_year", "signed_at", "ip_address", "user_agent", "created_at", "adult_attested" FROM "team_waiver_signatures" ORDER BY "id") TO 'team_waiver_signatures.copy'
 \copy (SELECT "id", "team_waiver_id", "number", "title", "body", "requires_resign", "created_by_id", "created_at", "change_note" FROM "team_waiver_versions" ORDER BY "id") TO 'team_waiver_versions.copy'
@@ -117,6 +128,14 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.private_comments=private_comments.copy \
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
+  --rows load.team_assignment_feels=team_assignment_feels.copy \
+  --rows load.team_assignment_items=team_assignment_items.copy \
+  --rows load.team_assignment_logs=team_assignment_logs.copy \
+  --rows load.team_assignment_note_reads=team_assignment_note_reads.copy \
+  --rows load.team_assignment_note_revisions=team_assignment_note_revisions.copy \
+  --rows load.team_assignment_notes=team_assignment_notes.copy \
+  --rows load.team_assignment_resources=team_assignment_resources.copy \
+  --rows load.team_assignment_targets=team_assignment_targets.copy \
   --rows load.team_assignments=team_assignments.copy \
   --rows load.team_chat_members=team_chat_members.copy \
   --rows load.team_chat_message_revisions=team_chat_message_revisions.copy \
@@ -125,6 +144,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_conversation_members=team_conversation_members.copy \
   --rows load.team_conversations=team_conversations.copy \
   --rows load.team_events=team_events.copy \
+  --rows load.team_exercises=team_exercises.copy \
   --rows load.team_group_memberships=team_group_memberships.copy \
   --rows load.team_groups=team_groups.copy \
   --rows load.team_guardianships=team_guardianships.copy \
@@ -138,6 +158,8 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_messages=team_messages.copy \
   --rows load.team_registration_athletes=team_registration_athletes.copy \
   --rows load.team_registrations=team_registrations.copy \
+  --rows load.team_reminders=team_reminders.copy \
+  --rows load.team_resources=team_resources.copy \
   --rows load.team_safeguarding_events=team_safeguarding_events.copy \
   --rows load.team_waiver_signatures=team_waiver_signatures.copy \
   --rows load.team_waiver_versions=team_waiver_versions.copy \
