@@ -56,6 +56,20 @@
       (route.get q "/api/:version/climbs/:id")
         (let id (pa-find d (route.id q 4) me 0) (if (pa-climb-ok d id) (ok-json d (pa-climb-full d (climbs.get d id) im now)) (pa-404 d)))
       (route.post q "/api/:version/climbs/:id/sends") (pa-send-create d q c me now)
+      (route.get q "/api/:version/gym_walls/:id")
+        (let id (route.id q 4) (if (pa-wall-ok d id) (ok-json d (pa-wall d (gym_walls.get d id) im)) (pa-404 d)))
+      (route.get q "/api/:version/gyms/:gym_slug/gym_walls")
+        (let gid (find-gym d (route.seg q 4)) (if (== gid 0) (pa-404 d)
+          (let n (min (gym_walls.by-gym_id.count d gid) 5000) (let k (search.compact (arr n i i) (arr n i (== (. gym_walls deleted_at (gym_walls.by-gym_id.nth d gid i)) (pg.none))))
+            (ok-json d (json.list (arr (len k) i (pa-wall d (gym_walls.by-gym_id.nth d gid (get k i 0)) im))))))))
+      (route.get q "/api/:version/gym_walls/:id/holds")
+        (let id (route.id q 4) (if (not (pa-wall-ok d id)) (pa-404 d)
+          (let cp (. gym_walls current_photo_id (gym_walls.get d id))
+            (if (not (and (> cp 0) (wall_photos.has d cp))) (pa-err d 404 "This gym wall has no photo") (ok-json d (json.obj (pa-photo-fields d (wall_photos.get d cp) 1 im)))))))
+      (route.get q "/api/:version/wall_photos/:id")
+        (let id (route.id q 4) (if (pa-photo-ok d id) (ok-json d (json.obj (pa-photo-fields d (wall_photos.get d id) 0 im))) (pa-404 d)))
+      (route.get q "/api/:version/wall_photos/:id/holds")
+        (let id (route.id q 4) (if (pa-photo-ok d id) (ok-json d (json.obj (pa-photo-fields d (wall_photos.get d id) 1 im))) (pa-404 d)))
       (pa-err d 404 "Not Found")))))
 (def public-api ((d db) (q http.request) (c config)) http.tx ; before_actions in order: the caller, the version, the gym the path names
   (let me (pa-user d q)
@@ -186,3 +200,60 @@
   (if (and (climbs.has d id) (or (not scoped) (pa-visible d (climbs.get d id) me))) id
     (== (pa-next d id) 0) 0
     (let k (pa-walk d id 20) (if (and (climbs.has d k) (or (not scoped) (pa-visible d (climbs.get d k) me))) k 0))))
+; ---- walls and wall photos (GymWallBlueprint default, WallPhotoBlueprint default and with_holds, HoldIds)
+(def pa-r1 ((s bytes) p) bytes (f->bytes (up-round (bytes->f (json.num-at s p) 0.0) 10.0))) ; x.to_f.round(1).to_s
+(def pa-v1-id ((s bytes) o pid) bytes ; HoldIds.v1_id: sha1 of the photo id and the outline's points to one place, 16 hex digits
+  (bytes.slice (bytes.hex (sha1 (bytes.cat3 "v1_" (bytes.format-int pid) (bytes.concat "_"
+    (bytes.join (arr (json.length s o) i (let p (json.at s o i) (bytes.cat3 (if (== i 0) "" ";") (pa-r1 s (json.at s p 0)) (bytes.concat "," (pa-r1 s (json.at s p 1))))))))))) 0 16))
+(def pa-legacy-id (i wid) json (if (<= wid 0) (json.null) (json.str (bytes.slice (bytes.hex (sha1 (bytes.cat3 "v0_" (bytes.format-int wid) (bytes.concat "_" (bytes.format-int i))))) 0 16))))
+(def pa-scan ((s bytes)) bytes (if (and (json.valid s) (== (json.kind s 0) 5)) s "[]")) ; HoldIds.parse_scan
+(def pa-default-wall ((d db) gid) ; the gym's default wall, deleted or not (GymWall.unscoped), 0 if none
+  (for i 0 (min (gym_walls.by-gym_id.count d gid) 5000) w 0 (let x (gym_walls.by-gym_id.nth d gid i) (if (and (== w 0) (pg.yes (. gym_walls default_wall x))) (. gym_walls id x) w))))
+(def pa-photo-id ((d db) (p wall_photos) (s bytes) i) json ; HoldIds.scan_ids, one outline
+  (if (bytes.eq (. wall_photos hold_id_scheme p) "v1") (json.str (pa-v1-id s (json.at s 0 i) (. wall_photos id p)))
+    (pa-legacy-id i (if (> (. wall_photos gym_wall_id p) 0) (. wall_photos gym_wall_id p) (pa-default-wall d (. wall_photos gym_id p))))))
+(def pa-has-scan ((p wall_photos)) (and (> (len (. wall_photos predicted_holds_json p)) 0) (> (nz (. wall_photos predicted_holds_width p)) 0) (> (nz (. wall_photos predicted_holds_height p)) 0)))
+(def pa-photo-holds ((d db) (p wall_photos)) json ; HoldIds.holds_for_photo: the scan at the photo's size (hold_scan_in), with its ids
+  (let s (if (pa-has-scan p) (pa-scan (. wall_photos predicted_holds_json p)) "[]") (let n (json.length s 0)
+    (let w (nz (. wall_photos width p)) (let h (nz (. wall_photos height p)) (let pw (. wall_photos predicted_holds_width p) (let ph (. wall_photos predicted_holds_height p)
+      (if (or (== n 0) (<= w 0) (<= h 0)) (json.list (arr 0 i (json.null)))
+        (json.list (arr n i (let o (json.at s 0 i)
+          (json.obj (json.f+ (json.f "id" (pa-photo-id d p s i))
+            (json.f "mask" (if (and (== w pw) (== h ph)) (pa-raw s o) (pa-scaled s o (f/ (int->f w) (int->f pw)) (f/ (int->f h) (int->f ph))))))))))))))))))
+(def pa-link ((d db) pid prev) ; hold_mapping_links: the newest mapping onto the photo (prev) or from it, 0 if none
+  (let n (if prev (hold_mappings.by-to_photo_id.count d pid) (hold_mappings.by-from.count d pid))
+    (let ms (arr n i (if prev (hold_mappings.by-to_photo_id.nth d pid i) (hold_mappings.by-from.nth d pid i)))
+      (let o (sort.order-ints-desc (arr n i (let m (get ms i (zero hold_mappings)) (+ (* (time.fdiv (. hold_mappings computed_at m) 1000) 1048576) (band (. hold_mappings id m) 1048575)))))
+        (if (== n 0) 0 (. hold_mappings id (get ms (get o 0 0) (zero hold_mappings))))))))
+(def pa-photo-fields ((d db) (p wall_photos) holds (im bytes)) json.fields ; WallPhotoBlueprint default (holds: the with_holds view)
+  (let pid (. wall_photos id p) (let pv (pa-link d pid 1) (let nx (pa-link d pid 0) (let mr (if (> pv 0) (bytes->f (. hold_mappings match_rate (hold_mappings.get d pv)) 0.0) 0.0)
+    (let wid (. wall_photos gym_wall_id p) (let g (gyms.get d (. wall_photos gym_id p))
+      (json.f+ (json.f+ (json.f+ (json.f "id" (json.int pid)) (json.f "created_at" (pa-time (. wall_photos created_at p))))
+          (json.f+ (json.f "current" (json.bool (and (> wid 0) (gym_walls.has d wid) (== (. gym_walls current_photo_id (gym_walls.get d wid)) pid))))
+            (json.f+ (json.f "height" (json.nint (. wall_photos height p))) (if holds (json.f "holds" (pa-photo-holds d p)) (json.nofields)))))
+        (json.f+ (json.f+ (json.f "holds_carried_forward" (if (> pv 0) (json.bool (f< 0.4 mr)) (json.null)))
+            (json.f+ (json.f "image_url" (json.str (bytes.cat3 im (. wall_photos cloudflare_image_id p) (if (. gyms large_walls g) "/gigasquare" "/public"))))
+              (json.f "match_rate" (if (> pv 0) (json.num (f->bytes mr)) (json.null)))))
+          (json.f+ (json.f+ (json.f "next_photo_id" (if (> nx 0) (json.int (. hold_mappings to_photo_id (hold_mappings.get d nx))) (json.null)))
+              (json.f "previous_photo_id" (if (> pv 0) (json.int (. hold_mappings from_photo_id (hold_mappings.get d pv))) (json.null))))
+            (json.f+ (json.f "wall_id" (json.nint (if (> wid 0) wid (pg.none)))) (json.f "width" (json.nint (. wall_photos width p))))))))))))))
+(def pa-wall-holds ((d db) (w gym_walls)) json ; GymWallBlueprint's holds: the wall's own scan with HoldIds.wall_hold_ids
+  (let s (pa-scan (. gym_walls predicted_holds_json w)) (let cp (. gym_walls current_photo_id w) (let v1 (and (> cp 0) (wall_photos.has d cp) (bytes.eq (. wall_photos hold_id_scheme (wall_photos.get d cp)) "v1"))
+    (json.list (arr (json.length s 0) i (let o (json.at s 0 i)
+      (json.obj (json.f+ (json.f "id" (if v1 (json.str (pa-v1-id s o cp)) (pa-legacy-id i (. gym_walls id w)))) (json.f "mask" (pa-raw s o)))))))))))
+(def pa-wall ((d db) (w gym_walls) (im bytes)) json ; GymWallBlueprint default
+  (let g (gyms.get d (. gym_walls gym_id w)) (let cp (. gym_walls current_photo_id w) (let adj (pg.yes (. gym_walls angle_adjustable w)) (let as (if adj (pg-ints (. gym_walls angles w)) (arr 0 i 0))
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "id" (json.int (. gym_walls id w))) (json.f "angle_adjustable" (json.bool adj)))
+          (json.f+ (json.f "angles" (json.list (arr (len as) i (json.int (get as i 0))))) (json.f "created_at" (pa-time (. gym_walls created_at w)))))
+        (json.f+ (json.f+ (json.f "current_photo" (if (and (> cp 0) (wall_photos.has d cp)) (json.obj (pa-photo-fields d (wall_photos.get d cp) 0 im)) (json.null)))
+            (json.f+ (json.f "holds" (pa-wall-holds d w)) (json.f "image_height" (json.nint (. gym_walls image_height w)))))
+          (json.f+ (json.f+ (json.f "image_url" (if (== (len (. gym_walls cloudflare_image_id w)) 0) (json.null)
+                (json.str (bytes.cat3 im (. gym_walls cloudflare_image_id w) (if (. gyms large_walls g) "/gigasquare" "/public")))))
+              (json.f+ (json.f "image_width" (json.nint (. gym_walls image_width w))) (json.f "maximum_angle" (json.nint (. gym_walls maximum_angle w)))))
+            (json.f+ (json.f "minimum_angle" (json.nint (. gym_walls minimum_angle w))) (json.f+ (json.f "name" (json.str (. gym_walls name w))) (json.f "updated_at" (pa-time (. gym_walls updated_at w))))))))))))))
+(def pa-wall-ok ((d db) id) (and (gym_walls.has d id) (== (. gym_walls deleted_at (gym_walls.get d id)) (pg.none)))) ; GymWall's default scope: not deleted
+(def pa-photo-ok ((d db) id) ; find_by! + public_photo!: a photo only team climbs use, and no wall shows, is missing
+  (and (wall_photos.has d id)
+    (or (for i 0 (min (gym_walls.by-current_photo_id.count d id) 1000) h 0 (or h (== (. gym_walls deleted_at (gym_walls.by-current_photo_id.nth d id i)) (pg.none))))
+      (let n (min (climbs.by-wall_photo_id.count d id) 100000)
+        (or (== n 0) (for i 0 n h 0 (or h (<= (nz (. climbs team_id (climbs.by-wall_photo_id.nth d id i))) 0))))))))
