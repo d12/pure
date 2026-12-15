@@ -1,6 +1,6 @@
 ; Api::Teams::RosterController#update and #remove: a coach changes someone's role, groups or birth year, or takes them off
 ; the team (POST .../members/:id/update | remove), with the safeguarding rules and records Teams::Messages keeps for both.
-; Load after scans.pure.  Alert emails, Teams::Slots/Assignments/MockComps clean-up and MinorPrivacy defaults are not done.
+; Load after scans.pure (then comps.pure).  Alert emails, Teams::Slots/Assignments/MockComps clean-up and MinorPrivacy defaults are not done.
 
 (rec rout (st int) (code bytes) (msg bytes)) ; a refusal: status 0 when allowed; code "" for a plain { errors }
 (def ro (st (code bytes) (msg bytes)) rout (new rout st code msg))
@@ -384,4 +384,4 @@
 (def roster-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove")) (roster-route x)
-      (profile-calls x))))
+      (comp-calls x))))

@@ -13,6 +13,7 @@ LANGS = ["en", "fr", "nl", "es", "pt", "it", "fi", "cs", "vi", "de"]  # LOCALE_N
 CATALOGS = [("frontend/splash/api_errors_gym", "frontend.splash.api_errors_gym.", "gym."),  # GymApiErrors#gym_error
             ("frontend/app/notifications", "frontend.app.notifications.", "notif."),  # notification descriptions
             ("frontend/splash/api_errors_teams", "frontend.splash.api_errors_teams.", "teams."),  # Teams::ErrorCopy.t
+            ("frontend/splash/api_errors_competitions", "frontend.splash.api_errors_competitions.", "comp."),  # Competitions::ErrorCopy.t
             ("frontend/app/teams", "frontend.app.teams.messages.server.", "tmsg."),
             ("frontend/app/teams", "frontend.app.teams.chat.errors.", "tchat.err."), ("frontend/app/teams", "frontend.app.teams.chat.server.", "tchat."),
             ("frontend/app/teams", "frontend.app.teams.medical.notifications.", "tmed."),
