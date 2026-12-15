@@ -77,7 +77,7 @@
     (posts_hidden_from_social_feed (. users posts_hidden_from_social_feed u)) (profile_hidden (. users profile_hidden u))
     (profile_image_url (profile-image u im)) (send_animations_enabled (. users send_animations_enabled u))
     (showPatreonBadge (and (. users display_patreon_badge u) (perks u))) (swipe_animations_enabled (. users swipe_animations_enabled u))
-    (accountDeletionScheduledFor (deletion-at d (. users id u))) (administratedGyms (admin-slugs d (. users id u))) (climb_appearance (json.raw-ok (. users climb_appearance u)))
+    (accountDeletionScheduledFor (deletion-at d (. users id u))) (administratedGyms (admin-slugs d (. users id u))) (climb_appearance (let a (. users climb_appearance u) (if (json.valid a) (json.raw-ok (rv4 a (jtop a))) (json.null)))) ; jsonb read back as a Hash, to_json
     (climbs_at_official_climbs_gym (climbs-official d (. users id u) now)) (viewAs (if (. users admin u) "site_admin" ""))
     (custom_climbs_layout (or-default (. users custom_climbs_layout u) (if (. users compact_mode u) "compact" "standard")))
     (darkMode (and (perks u) (. users dark_mode u))) (denied_notifications_permissions_popup (. users denied_notifications_permissions_popup u))
@@ -586,10 +586,10 @@
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
     (if (== gid 0) (fail d 404 (not-found x "gym" ""))
       (ok-json d (walls-json d (gyms.get d gid) (bytes.eq (http.query (. cx q x) "with_photo") "true") (imgs x)))))))
-(def api-climb ((x cx)) http.tx ; GET /api/climbs/:id
-  (let d (. cx db x) (let c (climbs.get d (route.id (. cx q x) 3))
+(def api-climb ((x cx)) http.tx ; GET /api/climbs/:id: a climb merged into another shows as that one (ClimbMerge.resolve)
+  (let d (. cx db x) (let id (route.id (. cx q x) 3) (let c (climbs.get d (if (or (climbs.has d id) (== (pa-next d id) 0)) id (pa-walk d id 20)))
     (if (and (climbs.has d (. climbs id c)) (visible x c (. cx uid x))) (ok-json d (climb-json d c (. cx uid x) (imgs x)))
-      (fail d 404 (not-found x "climb" (route.seg (. cx q x) 3)))))))
+      (fail d 404 (not-found x "climb" (route.seg (. cx q x) 3))))))))
 (def page-limit ((s bytes)) (let n (if (bytes.is-int s) (bytes.parse-int s) 0) (if (<= n 0) 15 (min n 500))))
 (def cursor-id ((s bytes)) (let at (bytes.index-of-byte s 124) (if (< at 0) 9223372036854775807 (bytes.parse-int (bytes.slice s (+ at 1) (len s))))))
 (def active-of ((s bytes)) (if (bytes.eq s "Inactive") 0 1))

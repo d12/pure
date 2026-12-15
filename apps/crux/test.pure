@@ -234,7 +234,7 @@
   (and (== (http.status (. http.tx res (post-as (world) "/api/update_display_settings" "{\"dark_mode\":true}" 7))) 403)
        (== (http.status (. http.tx res (post-as (world) "/api/update_display_settings" "{\"custom_climbs_layout\":\"tiles\"}" 7))) 400))))
 (test crux-settings-appearance (let t (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":1},\"holds\":{\"finish\":{\"color\":\"#FF0505\",\"label\":\" TOP \"}}}}" 7)
-  (and (has (. http.tx res t) "\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":1.0},\"holds\":{\"finish\":{\"color\":\"#ff0505\",\"label\":\"TOP\"}}}")
+  (and (has (. http.tx res t) "\"climb_appearance\":{\"holds\":{\"finish\":{\"color\":\"#ff0505\",\"label\":\"TOP\"}},\"style\":{\"line_thickness\":1.0},\"enabled\":true}")
     (and (has (. http.tx res (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":true,\"style\":{\"line_thickness\":3}}}" 7)) "line_thickness must be between 0.25 and 2.0")
          (has (. http.tx res (post-as (world) "/api/update_climb_appearance" "{\"climb_appearance\":{\"enabled\":1}}" 7)) "enabled must be true or false")))))
 (test crux-settings-name (and (has (. http.tx res (post-as (world) "/api/update_personal_settings" "{\"name\":\"Ada L\"}" 7)) "\"name\":\"Ada L\"")
