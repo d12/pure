@@ -386,6 +386,40 @@
   (arr 2 w (for i 0 (len all) n 0 (let m (get all i (zero team_memberships))
     (if (and (!= (. team_memberships id m) skip) (bytes.eq (. team_memberships status m) "active") (mrole m (if (== w 0) "head_coach" "head_coach,coach"))) (+ n 1) n)))))
 
+;; ---- approve
+(def request-invite ((c mq) (m team_memberships)) team_invitations ; Teams::Invitations.request_invitation: the invite they accepted since the row was (re)made
+  (let d (. mq d c) (let tid (. teams id (. mq t c)) (let since (- (. team_memberships created_at m) 60000)
+    (for i 0 (min (team_invitations.by-team_id.count d tid) 20000) b (zero team_invitations) (let v (team_invitations.by-team_id.nth d tid i)
+      (if (and (== (. team_invitations accepted_by_id v) (. team_memberships user_id m)) (!= (. team_invitations accepted_at v) (pg.none)) (>= (. team_invitations accepted_at v) since)
+               (or (== (. team_invitations id b) 0) (>= (. team_invitations accepted_at v) (. team_invitations accepted_at b)))) v b)))))))
+(def guardian-added ((c mq) (g team_memberships) (a team_memberships) (d db)) db ; MemberNotifications.notify_guardian_added: the athlete's other parents
+  (if (not (and (bytes.eq (. team_memberships status g) "active") (bytes.eq (. team_memberships status a) "active"))) d
+    (let ls (links-at d (. team_memberships id a) 1)
+      (let us (ints-uniq (arr (len ls) i (let o (mem c (. team_guardianships guardian_membership_id (get ls i (zero team_guardianships))))
+                (if (and (mrole o "guardian") (tm-ok d o) (!= (. team_memberships id o) (. team_memberships id g)) (!= (. team_memberships user_id o) (. team_memberships user_id g))
+                         (gated-user c (. team_memberships user_id o))) (. team_memberships user_id o) 0))))
+        (for i 0 (len us) dd d (let u (get us i 0) (if (<= u 0) dd
+          (iv-tmn c u "guardian_added" "Notification::TeamMemberUpdate" (. team_memberships id a)
+            (ae.fill (ae.fill (ae.fill (ae.text (iv-ulang dd u) "tmn.guardian_added") "name" (rs-name c (. team_memberships user_id g))) "child" (rs-uname c (. team_memberships user_id a))) "team" (. teams name (. mq t c))) dd))))))))
+(def roster-approve ((x cx) (c mq) (r team_memberships) head mgr) http.tx ; POST .../members/:id/approve (parents named on the invite are not invited yet, nor a registration handed over)
+  (let d (. mq d c) (let id (. team_memberships id r) (let uid (. team_memberships user_id r)
+    (if (and (mrole r "head_coach,coach") (not head)) (fail d 403 (team-error x "roster.head_coaches_approve_coaches"))
+      (let f (adult-refusal x c r (. team_memberships role r))
+        (if (> (len (. rf code f)) 0) (refused d 422 (. rf code f) (. rf text f))
+          (and (mrole r "head_coach") (users.has d uid) (not mgr) (> (rhc c uid) 0)) (refused d 422 "reported_head_coach" (rhc-msg x c uid))
+          (let d1 (tm-saved c (with team_memberships r (status "active")) d)
+            (let d2 (adult-gained c (team_memberships.get d1 id) d1)
+              (let d3 (if (mrole r "head_coach") (role-event c (team_memberships.get d2 id) "pending_approval" d2) d2)
+                (let d4 (if (not (gated-user c uid)) d3 (iv-tmn c uid "approved" "Notification::TeamMemberUpdate" id
+                          (ae.fill (ae.fill (ae.text (iv-ulang d3 uid) "tmn.approved") "name" (rs-name c uid)) "team" (. teams name (. mq t c))) d3))
+                  (let d5 (if (not (mrole r "guardian")) d4
+                            (let ls (links-at d4 id 0) (let as (ints-sorted (arr (len ls) i (. team_guardianships athlete_membership_id (get ls i (zero team_guardianships)))))
+                              (for i 0 (len as) dd d4 (guardian-added c (team_memberships.get dd id) (mem (with mq c (d dd)) (get as i 0)) dd)))))
+                    (let v (request-invite c r) (let y (. team_invitations birth_year v) (let m (team_memberships.get d5 id)
+                      (let d6 (if (and (> (. team_invitations id v) 0) (!= y (pg.none)) (bytes.eq (. team_invitations role v) "athlete") (mrole m "athlete") (== (. team_memberships birth_year m) (pg.none)) (not (too-young c y)))
+                                (let d7 (tm-saved c (with team_memberships m (birth_year y)) d5) (birth-event (iv-c c (. team_invitations invited_by_id v)) (team_memberships.get d7 id) y d7)) d5)
+                        (ok-json d6 (roster-member d6 (team_memberships.get d6 id) (. mq im c) 1 0 (arr 0 i 0) -1))))))))))))))))))
+
 ;; ---- routes
 (def member-of ((x cx) (c mq) upd head) team_memberships ; RosterController#member: an active row, or for a head coach's birth-year-only update a removed athlete row; id 0 for none
   (let q (. cx q x) (let d (. mq d c) (let id (route.id q 7)
@@ -402,6 +436,9 @@
         (let head (or mgr (mrole vm "head_coach")) (let upd (bytes.eq (route.seg q 8) "update")
           (if (not (or mgr (mrole vm "head_coach,coach"))) (fail d 403 (team-error x "common.coaches_only"))
             (archived c) (fail d 422 (team-error x "common.team_archived"))
+            (bytes.eq (route.seg q 8) "approve")
+              (let id (route.id q 7) (if (and (> id 0) (team_memberships.has d id) (== (. team_memberships team_id (team_memberships.get d id)) tid) (bytes.eq (. team_memberships status (team_memberships.get d id)) "pending_approval"))
+                (roster-approve x c (team_memberships.get d id) head mgr) (fail d 404 (not-found x "team_membership" (route.seg q 7)))))
             (let r (member-of x c upd head)
               (if (== (. team_memberships id r) 0) (fail d 404 (not-found x "team_membership" (route.seg q 7)))
                 (== (. team_memberships user_id r) uid) (fail d 422 (team-error x "roster.use_leave_team"))
@@ -409,6 +446,6 @@
                 (roster-remove x c r head mgr)))))))))))))))
 (def roster-calls ((x cx)) http.tx
   (let q (. cx q x)
-    (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove")) (roster-route x)
+    (if (or (route.post q "/api/gyms/:gym/teams/:team/members/:id/update") (route.post q "/api/gyms/:gym/teams/:team/members/:id/remove") (route.post q "/api/gyms/:gym/teams/:team/members/:id/approve")) (roster-route x)
       (route.post q "/api/gyms/:gym/teams/:team/leave") (team-leave x)
       (comp-calls x))))
