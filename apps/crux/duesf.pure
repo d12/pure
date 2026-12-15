@@ -188,4 +188,3 @@
                   (if (not (and (team_fees.has d id) (== (. team_fees team_id (team_fees.get d id)) tid))) (fail d 404 (api-error x "not_found.record"))
                     (df-act x dq0 (team_fees.get d id) act))))))))
       (profile-calls x)))))
-(def duesf2-calls ((x cx) (q dq) (f team_fees) (act bytes)) http.tx (fail (dq-d q) 404 (api-error x "not_found.record"))) ; edits that re-price charges: not ported yet
