@@ -232,4 +232,4 @@
 (def athlete-calls ((x cx)) http.tx
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym/teams/:team/athletes/:membership_id/profile") (ap-show x)
-      (profile-calls x))))
+      (teamset-calls x))))
