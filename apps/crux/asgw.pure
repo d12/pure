@@ -2,12 +2,13 @@
 ; replace_items!/replace_climbs!/replace_targets!/replace_resources!, publish!, Teams::AssignmentSeries.create!).
 ; Loads after assign.pure; asg-calls falls through to asgw-calls, then profile-calls.
 
-(rec wc (x cx) (y ac)) ; a write's context: the request and the team (ac: viewer, athletes)
+(rec wc (x cx) (y ac) (sys int)) ; a write's context: the request and the team (ac: viewer, athletes); sys: an internal body (rows may carry series keys)
 (rec sr (d db) (st int) (body bytes) (id int)) ; a save's outcome: the db, 0 or an error status with its body, the row saved
 (def w-c ((w wc)) mq (. ac c (. wc y w)))
 (def w-d ((w wc)) db (. mq d (w-c w)))
 (def w-b ((w wc)) bytes (. http.request body (. cx q (. wc x w))))
-(def w-with ((w wc) (d db)) wc (new wc (. wc x w) (with ac (. wc y w) (c (with mq (w-c w) (d d))))))
+(def w-with ((w wc) (d db)) wc (new wc (. wc x w) (with ac (. wc y w) (c (with mq (w-c w) (d d)))) (. wc sys w)))
+(def w-body ((w wc) (b bytes)) wc (new wc (with cx (. wc x w) (q (with http.request (. cx q (. wc x w)) (body b)))) (. wc y w) 1)) ; w with an internal body
 (def te ((w wc) (key bytes)) bytes (team-error (. wc x w) (bytes.concat "assignments." key))) ; ErrorCopy.t("assignments.KEY")
 (def sr-ok ((d db) id) sr (new sr d 0 "" id))
 (def sr-bad ((d db) st (msg bytes)) sr (new sr d st (errors msg) 0))
@@ -97,12 +98,13 @@
       (bytes.eq k "climb") (!= (params.to-i (jf b at "climb_id")) (. team_assignment_items climb_id it)) 0)))
 (def item-logged ((c mq) id) (> (team_assignment_logs.by-item.count (. mq d c) id) 0))
 (rec plan (keep int) (skey bytes) (repl bytes)) ; one editor row: the item it keeps (0: a new one), its new series_key, the key it replaced
-(def row-plan ((w wc) (is (arr team_assignment_items)) at i) plan
+(def row-plan ((w wc) (is (arr team_assignment_items)) at i) plan ; an internal row's series_key / replaced_series_key are kept (AssignmentSeries' edits)
   (let c (w-c w) (let b (w-b w) (let rid (if (pres (jf b at "id")) (params.to-i (jf b at "id")) 0) (let f (item-by is rid)
-    (if (== (. team_assignment_items id f) 0) (new plan 0 "" "")
-      (not (bytes.eq (. team_assignment_items kind_ f) (jf b at "kind"))) (new plan 0 "" (. team_assignment_items series_key f))
-      (identity-changed c f b at) (new plan (if (item-logged c rid) 0 rid) (new-uuid w (bytes.concat "item-key-" (bytes.format-int i))) (. team_assignment_items series_key f))
-      (new plan rid "" "")))))))
+    (let sk (if (. wc sys w) (jf b at "series_key") "") (let rk (if (. wc sys w) (jf b at "replaced_series_key") "")
+      (if (== (. team_assignment_items id f) 0) (new plan 0 sk rk)
+        (not (bytes.eq (. team_assignment_items kind_ f) (jf b at "kind"))) (new plan 0 sk (. team_assignment_items series_key f))
+        (identity-changed c f b at) (new plan (if (item-logged c rid) 0 rid) (if (and (> (len sk) 0) (not (bytes.eq sk (. team_assignment_items series_key f)))) sk (new-uuid w (bytes.concat "item-key-" (bytes.format-int i)))) (. team_assignment_items series_key f))
+        (new plan rid sk rk)))))))))
 
 ;; exercises: the team's library (Teams::Exercises)
 (def ex-defaults () bytes "max_hangs:time:added:1,repeaters:time:added:1,density_hangs:time:added:1,one_arm_hangs:time:added:1,pinch_lifts:time:weight:0,pull_ups:reps:added:0,lock_offs:time:added:0,offset_pull_ups:reps:none:0,campus_ladders:reps:none:0,campus_bumps:reps:none:0,front_lever_tucks:time:none:0,front_lever_raises:reps:none:0,hanging_leg_raises:reps:none:0,toes_to_bar:reps:none:0,plank:time:none:0,side_plank:time:none:0,hollow_hold:time:none:0,push_ups:reps:added:0,dips:reps:added:0,shoulder_press:reps:weight:0,reverse_wrist_curls:reps:weight:0,deadlifts:reps:weight:0,pistol_squats:reps:none:0,hip_mobility:time:none:0,shoulder_mobility:time:none:0")
@@ -356,7 +358,7 @@
 (def asgw-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (team-gate x tid)
-      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c)))
+      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c)) 0)
         (if (not (. av coach (. ac v (. wc y w)))) (fail d 403 (team-error x "common.coaches_only"))
           (archived c) (fail d 422 (team-error x "common.team_archived"))
           (route.post q "/api/gyms/:gym/teams/:team/assignments") (asg-create w)
@@ -374,10 +376,10 @@
         (and (>= sa 0) (== (json.kind b sa) 6) (!= (bget b (json.skip-ws b (+ (json.skip-ws b sa) 1)) 0) 125)) (series-create w sa pub)
         (let r1 (asg-save w blank (asg-row w blank due) d)
           (asg-answer w (if (or (> (. sr st r1) 0) (not pub)) r1 (let r2 (asg-publish w (. sr id r1) (. sr d r1)) (if (> (. sr st r2) 0) (new sr d (. sr st r2) (. sr body r2) 0) r2))) 201)))))))))))
-(def asg-update ((w wc) (a team_assignments)) http.tx ; POST .../assignments/:id/update (scope "following" of a plan: not ported)
+(def asg-update ((w wc) (a team_assignments)) http.tx ; POST .../assignments/:id/update (scope "following" of a plan: series-update)
   (let c (w-c w) (let d (w-d w) (let b (w-b w) (let aid (. team_assignments id a)
     (let reopen (and (bytes.eq (. team_assignments archived_reason a) "audience_lost") (jhas b 0 "targets")) (let due (due-param w a)
-      (if (and (bytes.eq (jf b 0 "scope") "following") (> (len (. team_assignments series_id a)) 0)) (fail d 404 (errors "Not found"))
+      (if (and (bytes.eq (jf b 0 "scope") "following") (> (len (. team_assignments series_id a)) 0)) (series-update w a)
         (and (asg-archived a) (not reopen)) (fail d 422 (te w "archived"))
         (== due -2) (fail d 422 (te w "invalid_due_date"))
         (let before (if (asg-pub a) (unflashable w a (arr 0 i 0)) (arr 0 i 0)) (let sig (target-sig c aid)
@@ -391,7 +393,7 @@
                       (let d2 (if (and (asg-pub a1) (not (asg-archived a1)) (jhas b 0 "targets") (or reopen (not (bytes.eq sig (target-sig (w-c w2) aid)))))
                                 (asg-dismiss c aid (asg-recips (. wc y w2) a1) d1) d1)
                         (asg-answer w (sr-ok d2 aid) 200)))))))))))))))))))
-(def asg-pub-route ((w wc) (a team_assignments)) http.tx ; POST .../assignments/:id/publish (scope "following" of a plan: not ported)
+(def asg-pub-route ((w wc) (a team_assignments)) http.tx ; POST .../assignments/:id/publish (scope "following" of a plan: series-publish)
   (let d (w-d w)
-    (if (and (bytes.eq (jf (w-b w) 0 "scope") "following") (> (len (. team_assignments series_id a)) 0)) (fail d 404 (errors "Not found"))
+    (if (and (bytes.eq (jf (w-b w) 0 "scope") "following") (> (len (. team_assignments series_id a)) 0)) (series-publish w a)
       (asg-answer w (asg-publish w (. team_assignments id a) d) 200))))

@@ -232,7 +232,7 @@
 (def asgx-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (team-gate x tid)
-      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c)))
+      (let c (mq-of x tid) (let d (. mq d c) (let m (tm-of d tid (. mq uid c)) (let w (new wc x (new ac c (av-of c m) (sheet-athletes c)) 0)
         (if (not (. av coach (. ac v (. wc y w)))) (fail d 403 (team-error x "common.coaches_only"))
           (archived c) (fail d 422 (team-error x "common.team_archived"))
           (let id (route.id q 7)
