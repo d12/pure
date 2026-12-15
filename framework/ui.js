@@ -16,9 +16,9 @@ function split(b) {
   return [view, fx];
 }
 // The extra modules, each with the elements that make a page load it: ui-x.js has drawing surfaces, keys, dialogs and
-// files; ui-y.js drags, scroll reports, motion and the offline worker.  A view about to be shown that has such an
+// files; ui-y.js drags, scroll reports, motion, preloading links and the offline worker.  A view about to be shown that has such an
 // element waits for its module (motion: a node entering must start with its class).
-const MODS = [["ui-x", "[data-pointer],[data-keydown],[data-drop],dialog,input[type=file]"], ["ui-y", "[data-drag],[data-scroll],[data-enter],[data-leave]"]];
+const MODS = [["ui-x", "[data-pointer],[data-keydown],[data-drop],dialog,input[type=file]"], ["ui-y", "[data-drag],[data-scroll],[data-enter],[data-leave],[data-pre]"]];
 const FIELDS = ["INPUT", "TEXTAREA", "SELECT"];
 // What the extra modules add once loaded (each sets its own): effects by kind ("*": the rest), work after each patch,
 // enter/drop (motion: the patcher calls them), lines (files picked)
@@ -70,6 +70,7 @@ async function start(root, url, flags, now, hot) {
         .then(async r => send(a, r.status, await r.text()), () => send(a, 0, "")); break; }
       case "go": history.pushState(null, "", a); scrollTo(0, 0); here(); break; // a new screen starts at its top, as a page load would
       case "replace": history.replaceState(null, "", a); break;
+      case "load": location.assign(a); break;
       case "after": setTimeout(() => send(b, 0, ""), +a); break;
       case "focus": root.querySelector(a)?.focus(); break;
       case "title": if (a) document.title = a; break;

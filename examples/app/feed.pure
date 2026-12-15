@@ -20,7 +20,9 @@
 ;   Live updates (framework/live.pure, docs/live.md): GET /cable upgrades to a WebSocket authenticated by the session
 ;   (cookie or bearer); channels "feed" (your timeline) and "posts" (a user's posts, {"name":N}); a new post is
 ;   pushed to its author's followers as it commits.  GET /live.js is the page's client.
-;   HTML: GET / (sign-in forms, or your feed with a post form)   POST /join, /signin (set the cookie)
+;   HTML: GET / (sign-in forms, or your feed with a post form; ?before=ID its next page), GET /u/NAME (NAME's posts)
+;         POST /join, /signin (set the cookie).  GET /sync?s=URL,... answers those screens' slices, POST /sync runs a call
+;         (the home page's island, examples/app/client.pure)
 ;         POST /new, /signout (cookie session + CSRF token; every non-GET with a cookie needs the token)
 ;
 ; Auth is structural: classify sorts every route into pub or priv, and a priv handler (run-priv) is only
@@ -220,14 +222,18 @@
 ; post by the viewer on a copy that is never committed) on the real database under db-watch, and db-seen answers the
 ; rows those reads observed (a get's key, the key a seek/next/nth answered).  A change to timeline or add-post changes
 ; the slice with it.  The read rule then decides, here on the server, what of those rows the viewer's browser may hold.
-(def island-reads ((d db) uid) bytes
-  (let v (new view (i18n.en) (zone.utc))
-    (bytes.concat (html.bytes (timeline d uid v)) (html.bytes (timeline (run-db d uid (make act post "x") 0) uid v)))))
+;; A screen's reads: the island runs `screen` on its slice, and on the timeline's first page a post by the viewer (the
+; post form is there).  A screen is a URL (scr-url), so another screen is fetched by its URL: GET /sync?s=URL,URL...
+(def island-reads ((d db) uid (s scr)) bytes
+  (let v (new view (i18n.en) (zone.utc)) (let a (html.bytes (screen d uid s v))
+    (if (scr-top s) (bytes.concat a (html.bytes (screen (run-db d uid (make act post "x") 0) uid s v))) a))))
 ; the read rule: users without the password hash (names are public), posts (public) and the post sequence (so a new
 ; post's id is the one the server will most likely give), the viewer's own timeline rows and follow rows.  Every
 ; other key stays on the server: sessions, emails, files, outbox keys, indexes, other people's timelines and follows.
-(def readable ((d db) viewer (k bytes)) int
+(def ix-rows ((rows bytes)) bytes (bytes.concat (bytes.slice rows 0 (- (len rows) 1)) "\x01")) ; a table's index entries
+(def readable ((d db) viewer (k bytes)) int ; the indexes of users by name and posts by author are as public as their rows
   (if (bytes.starts-with k (user.rows)) 1 (bytes.starts-with k (post.rows)) 1 (bytes.eq k (post.seq-key)) 1
+    (bytes.starts-with k (ix-rows (user.rows))) 1 (bytes.starts-with k (ix-rows (post.rows))) 1
     (bytes.starts-with k (inbox.rows)) (== (. inbox user (inbox.at d k)) viewer)
     (bytes.starts-with k (follows.rows)) (== (. follows from (follows.at d k)) viewer) 0))
 (def shown-value ((d db) (k bytes) (v bytes)) bytes (if (bytes.starts-with k (user.rows)) (user.enc (with user (user.at d k) (pw ""))) v))
@@ -236,11 +242,20 @@
 ; agrees: the island's reads on the slice give what they gave on the database; else the page is served without the
 ; island (the same view, rendered here), so a read the slice cannot answer (a count of rows it lacks) is never shown wrong
 (rec island (slice db) (agrees int))
-(def island-of ((d db) viewer) island
-  (let w (db-watch d) (let x (island-reads w viewer) (let s (readable-slice d viewer (db-seen w x))
-    (new island s (bytes.eq (island-reads s viewer) x))))))
-(def home-slice ((d db) viewer) db (. island slice (island-of d viewer)))
-(def sync-get ((d db) uid) res (new res d (http.text 200 (sync.pack (home-slice d uid)))))
+(def island-of ((d db) viewer (sc scr)) island
+  (let w (db-watch d) (let x (island-reads w viewer sc) (let s (readable-slice d viewer (db-seen w x))
+    (new island s (bytes.eq (island-reads s viewer sc) x))))))
+(def home-slice ((d db) viewer) db (. island slice (island-of d viewer (make scr home (top)))))
+; the slices of the screens ?s= names (comma-separated URLs; none: the timeline), in one answer, so a page's
+; prefetches and every read a screen makes, however they chain (inbox -> posts -> authors), cost one round trip.
+; The answer is "N:" and the request's s, then per screen "N:URL" and "N:" and its slice (sync.pack), empty when the
+; slice cannot show the screen (the island then loads the page).  At most 16 screens, and none past 256 KB: the
+; island asks again, on a hover or click, for what was left out.
+(def sync-get ((d db) uid (r req)) res
+  (let q (http.form-raw (. req query r) "s")
+    (new res d (http.text 200 (for i 0 (min 16 (+ 1 (bytes.count-byte q 44))) o (outbox.lp q)
+      (if (> (len o) 262144) o (let sc (scr-at (bytes.split-nth q 44 i)) (let x (island-of d uid sc)
+        (bytes.cat3 o (outbox.lp (scr-url sc)) (outbox.lp (if (. island agrees x) (sync.pack (. island slice x)) "")))))))))))
 (def sync-post ((d db) uid (r req)) res ; a call from the island; a key seen before is answered as before, nothing run twice
   (let b (. req body r) (let key (sync.key b) (let seen (outbox.seen d key)
     (if (> (len seen) 0) (new res d (http.text (if (bytes.eq seen "422") 422 200) (sync.pack (home-slice d uid))))
@@ -297,13 +312,13 @@
 ; ---- HTML pages (framework/html.pure: text is always escaped; framework/session.pure: signed cookie, CSRF)
 ; Translations (framework/i18n.pure): the page's words are a sum of keys and one catalog per locale.  A key missing
 ; from a catalog does not compile, and app-catalogs-well-formed checks every template's arguments and plural forms.
-(sum t (title) (name) (email) (password) (sign-in) (sign-up) (signed-in-as) (nothing-yet) (post) (sign-out) (avatar) (upload) (posts (n int)))
+(sum t (title) (name) (email) (password) (sign-in) (sign-up) (signed-in-as) (nothing-yet) (post) (sign-out) (avatar) (upload) (posts (n int)) (older) (latest))
 (def t.en ((m t)) bytes (case t m (title () "Feed") (name () "Name") (email () "Email") (password () "Password") (sign-in () "Sign in") (sign-up () "Sign up")
   (signed-in-as () "Signed in as %1") (nothing-yet () "Nothing here yet: follow someone.") (post () "Post") (sign-out () "Sign out")
-  (avatar () "Avatar") (upload () "Upload") (posts (n) "%1 post|%1 posts")))
+  (avatar () "Avatar") (upload () "Upload") (posts (n) "%1 post|%1 posts") (older () "Older") (latest () "Latest")))
 (def t.fr ((m t)) bytes (case t m (title () "Fil") (name () "Nom") (email () "E-mail") (password () "Mot de passe") (sign-in () "Se connecter") (sign-up () "S'inscrire")
   (signed-in-as () "Connecté en tant que %1") (nothing-yet () "Rien pour l'instant : abonnez-vous à quelqu'un.") (post () "Publier") (sign-out () "Se déconnecter")
-  (avatar () "Avatar") (upload () "Envoyer") (posts (n) "%1 publication|%1 publications")))
+  (avatar () "Avatar") (upload () "Envoyer") (posts (n) "%1 publication|%1 publications") (older () "Plus anciens") (latest () "Plus récents")))
 (def locales () bytes "en fr")
 (def tpl (loc (m t)) bytes (if (== loc (i18n.fr)) (t.fr m) (t.en m)))
 (def tr (loc (m t)) bytes (i18n.fill (tpl loc m) (arr 0 i "")))  ; a message without arguments, as text
@@ -329,33 +344,62 @@
 ; language, inside <time datetime="ISO 8601"> so scripts and crawlers read the instant
 (def post-li (id (author bytes) (body bytes) at loc (zone bytes)) html
   (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int id)))
-    (html.cat4 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body)
+    (html.cat4 (nav-a (bytes.concat "/u/" author) (html.no-attrs) (html.text author)) (html.text ": ") (html.text body)
       (html.cat (html.text " ") (html.el "time" (html.attr "datetime" (time.iso at)) (html.text (zone.format (i18n.format loc 1) zone at (i18n.names loc))))))))
 (cached post-li-cached post-li)
 (def post-item ((d db) (p post) (v view)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p) (. post at p) (. view loc v) (. view zone v)))
-(def timeline ((d db) uid (v view)) html
-  (let w (feed-walk d uid 9223372036854775807 20)
-    (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text (tr (. view loc v) (make t nothing-yet))))
-      (html.cat (html.el "p" (html.attr "class" "count") (trn (. view loc v) (make t posts (. walk n w)) (. walk n w)))
-        (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i) v))))))))
+;; Screens: what the home page's island shows (examples/app/client.pure), each also a page the server renders, by URL:
+; "/" the timeline, "/?before=ID" its next page, "/u/NAME" NAME's posts, "/u/NAME?before=ID".  Links between them are
+; nav-a: the island opens them without a page load, and fetches their slices ahead, on hover and as they appear.
+(sum scr (home (before int)) (author (name bytes) (before int)))
+(def top () 9223372036854775807)
+(def scr-top ((s scr)) (case scr s (home (b) (== b (top))) (author (n b) 0)))
+(def before-q (b) bytes (if (== b (top)) "" (bytes.concat "?before=" (bytes.format-int b))))
+(def scr-url ((s scr)) bytes (case scr s (home (b) (bytes.concat "/" (before-q b))) (author (n b) (bytes.cat3 "/u/" n (before-q b)))))
+(def scr-make ((path bytes) b) scr (let b2 (if (<= b 0) (top) b)
+  (if (bytes.starts-with path "/u/") (make scr author (bytes.slice path 3 (len path)) b2) (make scr home b2))))
+(def scr-of ((path bytes) (query bytes)) scr (scr-make path (query-int query "before" (top)))) ; a request's
+(def scr-at ((url bytes)) scr (let q (bytes.index-of-byte url 63) ; a URL as scr-url writes it (the island's, and ?s= of /sync)
+  (if (< q 0) (scr-make url (top)) (scr-make (bytes.slice url 0 q) (bytes.parse-int (bytes.slice url (+ q 8) (len url)))))))
+(def nav-a ((url bytes) (more html.attrs) (h html)) html
+  (html.el "a" (html.attrs+ (html.attrs3 (html.attr "href" url) (html.attr "data-ev" "fc.go") (html.attr "data-pre" "fc.pre")) more) h))
+(def more-link ((w walk) (next scr) loc) html
+  (if (. walk full w) (nav-a (scr-url next) (html.attr "class" "older") (html.text (tr loc (make t older)))) (html.empty)))
+(def post-list ((d db) (w walk) (v view)) html (html.el "ul" (html.attr "class" "feed") (html.join (arr (. walk n w) i (post-item d (walk-post d w i) v)))))
+(def timeline ((d db) uid (v view) before) html
+  (let w (feed-walk d uid before 20) (let loc (. view loc v)
+    (html.cat3 (if (== before (top)) (html.empty) (nav-a "/" (html.attr "class" "newer") (html.text (tr loc (make t latest)))))
+      (if (== (. walk n w) 0) (html.el "p" (html.no-attrs) (html.text (tr loc (make t nothing-yet))))
+        (html.cat (html.el "p" (html.attr "class" "count") (trn loc (make t posts (. walk n w)) (. walk n w))) (post-list d w v)))
+      (more-link w (make scr home (. walk last w)) loc)))))
+(def author-posts ((d db) (name bytes) (v view) before) html
+  (let w (author-walk d (user-id d name) before 20) (let loc (. view loc v)
+    (html.cat4 (nav-a "/" (html.attr "class" "newer") (html.text (tr loc (make t title)))) (html.el "h2" (html.no-attrs) (html.text name))
+      (post-list d w v) (more-link w (make scr author name (. walk last w)) loc)))))
+(def screen ((d db) uid (s scr) (v view)) html (case scr s (home (b) (timeline d uid v b)) (author (n b) (author-posts d n v b))))
 (def avatar-img ((d db) uid) html
   (if (< (storage.attached d (owner-key uid) "avatar") 0) (html.empty)
     (html.void "img" (html.attrs3 (html.attr "src" (bytes.cat3 "/users/" (user-name d uid) "/avatar")) (html.attr "alt" "") (html.attr "width" "48")))))
 (def avatar-form ((tok bytes) loc) html
   (html.upload-form "/avatar" tok (html.cat (html.tag "label" (html.cat (html.text (bytes.concat (tr loc (make t avatar)) " ")) (html.void "input" (html.attrs3 (html.attr "type" "file") (html.attr "name" "avatar") (html.attr "accept" "image/*")))))
     (html.button (tr loc (make t upload))))))
-(def signed-in ((d db) uid (tok bytes) (msg bytes) (v view)) html
+; the island's scripts and module are named up front, so the browser fetches them together with the page instead of
+; one after another as each import is found (ui.js -> feed.wasm and ui-y.js, ui.js -> ui-x.js -> ui-net.js for the socket)
+(def preloads () html
+  (html.cat (html.join (arr 4 i (html.void "link" (html.attrs+ (html.attr "rel" "modulepreload") (html.attr "href" (bytes.split-nth "/ui.js /ui-y.js /ui-x.js /ui-net.js" 32 i))))))
+    (html.void "link" (html.attrs+ (html.attrs3 (html.attr "rel" "preload") (html.attr "href" "/feed.wasm") (html.attr "as" "fetch")) (html.attr "crossorigin" "")))))
+(def signed-in ((d db) uid (tok bytes) (msg bytes) (v view) (s scr)) html
   (let loc (. view loc v)
     (html.cat6 (html.el "p" (html.no-attrs) (html.cat3 (avatar-img d uid) (html.text " ")
         (i18n.html (tpl loc (make t signed-in-as)) (arr 1 i (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))))
-      (avatar-form tok loc)
+      (html.cat (preloads) (avatar-form tok loc))
       (notice msg)
-      (fc.island d uid tok v (bytes.hex (bytes.slice (blake3 tok) 0 8)))
+      (fc.island d uid tok v (bytes.hex (bytes.slice (blake3 tok) 0 8)) s)
       (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" "/ui.js")) (html.empty))
       (html.cat (html.form "/signout" tok (html.button (tr loc (make t sign-out)))) (html.el "script" (html.attr "src" "/tz.js") (html.empty))))))
 (def csrf-token ((r req) (a session.auth)) bytes (case session.auth a (user (s) (csrf.token s (. req entropy r))) (anon () "") (forbidden () "")))
 (def home ((d db) (r req) (a session.auth) status (msg bytes)) res
-  (let uid (auth d r a) (let v (view-of r) (page d status v (if (< uid 0) (sign-in (. view loc v) msg) (signed-in d uid (csrf-token r a) msg v))))))
+  (let uid (auth d r a) (let v (view-of r) (page d status v (if (< uid 0) (sign-in (. view loc v) msg) (signed-in d uid (csrf-token r a) msg v (scr-of (. req path r) (. req query r))))))))
 (def json-error ((o res)) bytes (json.get-str (http.body (. res http o)) "error")) ; the message of an err reply
 (def web-session ((o res) (r req)) res ; after a JSON signup or login: on success, set the cookie and go home
   (if (>= (http.status (. res http o)) 300) (home (. res db o) r (make session.auth anon) (http.status (. res http o)) (json-error o))
@@ -398,6 +442,7 @@
     (and (== n 2) (and (bytes.eq s0 "files") (>= (id-seg p 1) 0))) (priv-if m "GET" (make aroute get-file (id-seg p 1)))
     (and (== n 2) (and (bytes.eq s0 "uploads") (>= (id-seg p 1) 0))) (priv-if m "POST" (make aroute confirm-upload (id-seg p 1)))
     (and (== n 4) (bytes.eq s0 "blobs")) (pub-if m "GET" (make proute blob-link))
+    (and (== n 2) (bytes.eq s0 "u")) (pub-if m "GET" (make proute home)) ; an island screen as a page (scr-of)
     (and (== n 2) (bytes.eq s0 "users")) (pub-if m "GET" (make proute profile s1))
     (and (== n 3) (and (bytes.eq s0 "users") (bytes.eq (seg p 2) "posts"))) (pub-if m "GET" (make proute user-posts s1))
     (and (== n 3) (and (bytes.eq s0 "users") (bytes.eq (seg p 2) "avatar"))) (pub-if m "GET" (make proute avatar-of s1))
@@ -419,7 +464,7 @@
     (web-post () (web-post d uid r a)) (web-logout () (web-logout d r a))
     (set-avatar () (set-avatar d uid r)) (upload-file () (upload-file d uid r)) (get-file (id) (get-file d uid id r))
     (direct-upload () (direct-upload d uid r)) (confirm-upload (id) (confirm-upload d uid id r))
-    (sync-get () (sync-get d uid)) (sync-post () (sync-post d uid r))))
+    (sync-get () (sync-get d uid r)) (sync-post () (sync-post d uid r))))
 (def gate ((d db) (rt route) uid) int ; 0: go on; else the status to answer before any handler runs
   (case route rt (pub (x) 0) (priv (x) (if (< uid 0) 401 0)) (missing () 404) (bad-method () 405)))
 (def respond ((d db) (r req) (a session.auth)) res ; a: the session check (framework/session.pure) passed
@@ -452,8 +497,9 @@
 (def app-http ((d db) (x live.in) (r http.request)) live.out
   (let o (handle d (to-req r))
     ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body;
-    ; every answer names the app version that gave it (pure-version, docs/reload.md)
-    (live.with-notify (live.http-out (. res db o) (http.versioned (. live.in version x) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0)) 0)
+    ; every answer names the app version that gave it (pure-version, docs/reload.md); pages and slices go compressed
+    ; (brotli or gzip, as the browser accepts: a page's slice is hex, which compresses to about its binary size)
+    (live.with-notify (live.http-out (. res db o) (http.versioned (. live.in version x) (http.render (http.compress r (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o))) 0)) 0)
       (post-topics d (. res db o)))))
 
 ;
@@ -653,7 +699,7 @@
 (test app-web-login-wrong (let r (visit (world) "POST" "/signin" "name=ada&password=nope" (new browser "" "" 9 5000))
   (and (== (st r) 401) (has r "wrong name or password"))))
 (test app-web-escapes-names-and-urls (let d (post-as (web-world) 1 "a & b \"<i>\"" 7000) (let r (visit (after (visit d "POST" "/follow/ada" "" (with-token (dee) (page-token (visit d "GET" "/" "" (dee))) 7001))) "GET" "/" "" (with-token (dee) "" 7002))
-  (and (has r "a &amp; b &quot;&lt;i&gt;&quot;") (has r "<a href=\"/users/ada\">ada</a>")))))
+  (and (has r "a &amp; b &quot;&lt;i&gt;&quot;") (has r "<a href=\"/u/ada\" data-ev=\"fc.go\" data-pre=\"fc.pre\">ada</a>")))))
 
 ; background jobs: each tick is a call of `work`, outcomes are values, so a test walks a job through its life
 ;; translations, time zones and local times (framework/i18n.pure, lib/tz.pure)
@@ -676,13 +722,13 @@
     (and (has r ">01 Jan 00:00</time>") (has r "<p class=\"count\">2 posts</p>"))))))
 (def t-all (k) t (if (== k 0) (make t title) (== k 1) (make t name) (== k 2) (make t email) (== k 3) (make t password) (== k 4) (make t sign-in)
   (== k 5) (make t sign-up) (== k 6) (make t signed-in-as) (== k 7) (make t nothing-yet) (== k 8) (make t post) (== k 9) (make t sign-out)
-  (== k 10) (make t avatar) (== k 11) (make t upload) (make t posts 2)))
+  (== k 10) (make t avatar) (== k 11) (make t upload) (== k 12) (make t older) (== k 13) (make t latest) (make t posts 2)))
 (def t-args ((m t)) (case t m (title () 0) (name () 0) (email () 0) (password () 0) (sign-in () 0) (sign-up () 0) (signed-in-as () 1) (nothing-yet () 0)
-  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1)))
+  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1) (older () 0) (latest () 0)))
 (def t-counted ((m t)) (case t m (title () 0) (name () 0) (email () 0) (password () 0) (sign-in () 0) (sign-up () 0) (signed-in-as () 0) (nothing-yet () 0)
-  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1)))
+  (post () 0) (sign-out () 0) (avatar () 0) (upload () 0) (posts (n) 1) (older () 0) (latest () 0)))
 (test app-catalogs-well-formed ; every template names only its arguments and has its locale's plural forms (case already makes every key exist)
-  (== 0 (for k 0 26 bad 0 (bor bad (let loc (if (< k 13) (i18n.en) (i18n.fr)) (let m (t-all (% k 13))
+  (== 0 (for k 0 30 bad 0 (bor bad (let loc (if (< k 15) (i18n.en) (i18n.fr)) (let m (t-all (% k 15))
     (not (i18n.ok (tpl loc m) (t-args m) loc (t-counted m)))))))))
 (def cfg () config (new config "test" "https://feed.test" 1 3600000))
 (def cfg-quiet () config (new config "test" "https://feed.test" 0 3600000))
@@ -790,7 +836,8 @@
 (summary app-page-status page ((d db) status (v view) (body html)) o (== (http.status (. res http o)) status))
 (summary app-view-opaque view-of ((r req)) v 1)
 (summary app-sign-in-opaque sign-in (loc (msg bytes)) h 1)
-(summary app-signed-in-opaque signed-in ((d db) uid (tok bytes) (msg bytes) (v view)) h 1)
+(summary app-scr-of-opaque scr-of ((p bytes) (q bytes)) s 1) ; which screen a page shows is data to its status
+(summary app-signed-in-opaque signed-in ((d db) uid (tok bytes) (msg bytes) (v view) (s scr)) h 1)
 (summary app-home-status home ((d db) (r req) (a session.auth) s (m bytes)) o (or (ok-status o) (or (< s 200) (>= s 500))))
 (summary app-web-session-status web-session ((o0 res) (r req)) o (or (ok-status o) (not (ok-status o0))))
 (summary app-logout-status logout ((d db) (r req) (a session.auth)) o (ok-status o))
@@ -807,7 +854,9 @@
 (summary app-get-file-status get-file ((d db) uid id (r req)) o (ok-status o))
 ; direct-upload's 500 (storage refusing the upload it has just made) cannot happen: storage-direct-readable
 (summary app-direct-upload-status direct-upload ((d db) uid (r req)) o (ok-status o))
-(summary app-sync-get-status sync-get ((d db) uid) o (ok-status o))
+(summary app-sync-get-status sync-get ((d db) uid (r req)) o (ok-status o))
+; a slice is data to the claims about statuses: computing it (the screen's reads, twice, and the read rule) is opaque
+(summary app-home-slice-opaque home-slice ((d db) viewer) s 1)
 (summary app-sync-post-status sync-post ((d db) uid (r req)) o (ok-status o))
 (summary app-confirm-upload-status confirm-upload ((d db) uid id (r req)) o (ok-status o))
 (summary app-pub-status run-pub ((d db) (x proute) (r req) (a session.auth)) o (ok-status o))

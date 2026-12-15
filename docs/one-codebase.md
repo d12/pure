@@ -25,9 +25,43 @@ Nat asked, December 2026, for two things. First, the same pure logic should run 
   - offline posts show at once, are kept in localStorage, and are stored once each, in order, when the page is back online;
   - following someone backfills your timeline, and their next post reaches your page live, over the feed channel: the island refetches its slice.
 
+## Loading and preloading: N+1s, round trips, and how fast it feels
+
+Nat asked how the no-API pages avoid N+1 queries and poor loading, and how preloading works. The answers, built and measured on the feed (`examples/app/client.pure`, `tests/feed-speed.cjs`):
+
+- **No N+1 across the network, by construction.** The browser never issues a read. A screen's slice is computed on the server by running the screen's own render under `db-watch` (`island-of`), so every read it makes, however the reads chain (timeline rows -> posts -> authors), happens in the server's process against the database value, and the browser gets the result in one answer. A chain of dependent reads costs microseconds, not round trips. One `GET /sync` for the timeline and 8 author screens takes **2.5 ms** on the server (sandbox Xeon, unthrottled, 44 KB before compression).
+- **Screens are URLs.** The island now shows the timeline (`/`), its later pages (`/?before=ID`, an "Older" link) and each author's posts (`/u/NAME`). Each is also a page the server renders, so a direct load or a browser without the module gets the same screen. Links between screens are `nav-a`: `data-ev="fc.go"` opens them in the island, and `data-pre="fc.pre"` reports them for preloading.
+- **Preloading.** `framework/ui-y.js` reports a `data-pre` link when the pointer comes over it or it takes focus, and when links come within 200 px of the view. Links that appear together are reported in one message. The island asks for every screen it lacks in **one request**: `GET /sync?s=URL,URL...` (at most 16 screens and 256 KB; the rest are asked for again on hover or click). Each screen's slice goes into a cache of 12 screens. A click on a cached screen shows it at once. A cached screen older than 30 s is shown and fetched again behind it. Reads are pure, so preloading never changes anything on the server.
+- **Lists page.** A screen shows 20 rows and an "Older" link to the next page, which is preloaded as it scrolls near. A slice is only what one screen read.
+- **Fallbacks.** If a slice cannot show its screen (the agreement check of `island-of` fails), the answer says so and the island loads that URL as a full page (the new `load` effect). A failed request forgets what it asked for, so the next hover or click asks again.
+- **First load.** The page names the island's scripts and module up front (`modulepreload` for `ui.js`, `ui-y.js`, `ui-x.js`, `ui-net.js`; `preload` for `feed.wasm`), so they load in parallel instead of one import after another. Pages and slices are now compressed (brotli or gzip; they were sent raw). The live socket refetched the slice on its `welcome` and `confirm` messages, twice per load; it now refetches only on a message with data.
+
+Measured with `node tests/feed-speed.cjs 7` (median of 7): Chromium throttled to DevTools' Slow 4G preset (562.5 ms round trip, 1.44 Mbit/s down), 8 authors with 40 posts each, a viewer following them all, sandbox Xeon.
+
+| | Before (main) | After |
+|---|---|---|
+| First load: first contentful paint | 592 ms | 592 ms |
+| First load: island running | 1,879 ms | **1,324 ms** |
+| First load: bytes (3 s, cold cache) | 46.1 KB | **28.7 KB**, plus 2.4 KB of preloaded screens |
+
+| Click to paint | Author's posts | Timeline's next page |
+|---|---|---|
+| Full page load (no island; what main does for any other page) | 591 ms | 594 ms |
+| Island, fetched on click (no preloading) | 597 ms | 605 ms |
+| Island, pointer on the link 250 ms before the click | 319 ms | 319 ms |
+| Island, link visible for a moment (preloaded) | **8 ms** | **10 ms** |
+
+What this shows:
+
+- Without preloading, a no-API screen change costs one round trip, the same as a full page load: the slice is small, and the round trip dominates on a phone network. Preloading is what makes it instant.
+- Hover saves exactly the time the pointer rests on the link. On touch screens there is no hover, so preloading visible links is what matters there.
+- The cost of preloading visible links is bytes: 2.4 KB compressed for 9 screens on the measured page. A page with many distinct links preloads at most 16 screens per batch.
+
+Still open: a binary slice format (hex costs CPU to compress, though the wire size is close to binary), invalidating a cached screen when a live update touches it rather than after 30 s, and preloading on `touchstart` for phones (pointerover fires at touch-down, roughly 100 ms before the click).
+
 ## Bundle size
 
-`tools/bundle.py` now guards every front end's gzipped size exactly, in CI. Any growth fails until the PR updates `bench/bundle-baseline.json` and says why. The feed island is **15,898 bytes gzipped** (37 KB raw). That covers the db engine, the tables it touches, the timeline, the outbox, JSON for the flags, English and French, and time formatting for one zone. Code bytes before gzip (`tools/bundle.py --why feed`):
+`tools/bundle.py` now guards every front end's gzipped size exactly, in CI. Any growth fails until the PR updates `bench/bundle-baseline.json` and says why. The feed island is **17,904 bytes gzipped** (42 KB raw; 15,898 before screen navigation and preloading, which added 2.0 KB: about 2.4 KB of raw code for the navigation and cache, and 0.9 KB for the author screen's reads and views). That covers the db engine, the tables it touches, the timeline, the outbox, JSON for the flags, English and French, and time formatting for one zone. Code bytes before gzip (`tools/bundle.py --why feed`):
 
 | Part | Raw code |
 |---|---|
@@ -56,7 +90,7 @@ The OCC read log (`dbl_*`) was not reused: it logs intervals, and a rank logs ev
 
 What remains:
 
-- when the island asks for more (scrolling, opening a post), it asks the server to run the same read for the new parameters;
+- asking for more (another screen, the next page) through the same reads: built, with preloading ("Loading and preloading" above);
 - a claim that every shipped row satisfies the rule (the loop over the slice stays `unknown` for now; a test checks it on the fixtures).
 
 At that point an app is tables plus pure functions, and the code never mentions a request or a response.
@@ -69,4 +103,4 @@ At that point an app is tables plus pure functions, and the code never mentions 
 - **Predictions can be wrong.** The rebase fixes them, but a UI that must never show a wrong id has to show the call as waiting instead.
 - **Live updates refetch the slice** instead of patching it. That is simple and exact, and it costs one small GET per event.
 
-**Verdict.** It is feasible, and it fits Pure better than most stacks. Functions are pure and total, the database is a value, and the same compiler targets both sides, so "call the db from the front end" becomes "run the same function on a slice, and let the server rerun it". Automatic slices and the server-side read rule are built (above). Next: paging more rows on demand through the same reads, a claim that every shipped row satisfies the rule, and moving Pure Draw's rooms and the other example pages onto calls.
+**Verdict.** It is feasible, and it fits Pure better than most stacks. Functions are pure and total, the database is a value, and the same compiler targets both sides, so "call the db from the front end" becomes "run the same function on a slice, and let the server rerun it". Automatic slices and the server-side read rule are built (above). Paging and other screens through the same reads are built, with preloading (above). Next: a claim that every shipped row satisfies the rule, and moving Pure Draw's rooms and the other example pages onto calls.
