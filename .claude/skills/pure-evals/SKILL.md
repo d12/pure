@@ -12,7 +12,7 @@ into a builder's workspace or toolchain.
 
 ## 1. Scope
 
-Default: every app (`ledger`, `tasks-api`, `shopping-list`) in every language (`pure`, `rust`, `python`): 9 builders.
+Default: every app (`ledger`, `tasks-api`, `shopping-list`, `bookings`) in every language (`pure`, `rust`, `python`): 12 builders. `bookings` is the hard one (a builder takes tens of minutes); the others are small.
 If the person named apps or languages ("just the CLI", "Pure and Python"), use those. A full run takes roughly an hour
 or more and several million tokens; for a quick check, `ledger` alone is the smallest.
 
