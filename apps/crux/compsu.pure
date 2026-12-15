@@ -334,4 +334,4 @@
         (let c (ca-comp x) (if (<= (. competitions id c) 0) (ca-refuse x c) (comp-update x c)))
       (route.post (. cx q x) "/api/gyms/:gym/competitions")
         (let o (create-gate x) (if (== o -1) (fail (. cx db x) 404 (not-found x "gym" (route.seg (. cx q x) 3))) (== o 0) (ca-404 x) (comp-create x)))
-      (profile-calls x)))
+      (compsk-calls x)))
