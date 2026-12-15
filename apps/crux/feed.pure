@@ -215,4 +215,4 @@
       (route.get q "/api/gyms/:gym/teams/:team/attendance") (at-summary x)
       (route.post q "/api/gyms/:gym/teams/:team/comps/:competition/calendar") (cl-route x)
       (route.get q "/api/gyms/:gym/teams/:team/attendance/:membership_id") (at-athlete x)
-      (profile-calls x))))
+      (athlete-calls x))))
