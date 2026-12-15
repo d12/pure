@@ -9,7 +9,7 @@ Every tool call is a round trip, and most of the cost of a Pure build is calls s
 1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
 2. **Do not map whole libraries.** The library cards are the API you need: section 7 for a command-line program, section 7 and 8 for a server. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
 3. **Write the whole program in one write.** Do not grow it piece by piece.
-4. **Check with one script.** Write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
+4. **Check with one script.** For a server, copy `framework/examples/check.py` (section 8). Otherwise write `check.sh` once: it builds, then runs every worked example and every error rule in the spec and prints only mismatches (expected vs actual). Run it after each fix; do not write new ad-hoc commands.
 5. **On a paren error** run `build/pure fmt --fix-parens FILE`; never count parens by hand.
 6. **Finish in one call:** delivery files, notes and the commit together.
 
@@ -233,6 +233,8 @@ pure serve APP.pure main --frame frame --trap http.trap --db DIR --config-env --
 - **Limits.** A request has no step limit on loops; it is bounded by the arena (memory) only. `--max-steps` applies to effect flows.
 - **Trimming.** `bytes.trim` drops ASCII space, `\t`, `\n`, `\v`, `\f`, `\r`; a spec that names a narrower set needs its own trim.
 - **JSON in.** `(json.valid b)`, `(json.kind b at)` (4 string, 6 object, ...), `(json.field b 0 "name")` (position or -1), `json.str-at`, `json.int-at`, `json.entries` (every member, to reject unknown ones), `json.canonical`. **JSON out:** `json.quote` for strings, `bytes.format-int` for numbers, or the `json.obj`/`json.f` builders.
+
+**Checking the running server.** Copy `framework/examples/check.py` next to your program and set `SERVER = ["./run"]`: it starts your server on a free port with a fresh `DATA_DIR`, shows the server's output if it fails to start, stops only the process it started (never `pkill`: other servers on the machine are not yours), and `restart(kill=True)` tests durability. Write one `check(...)` per spec example and rule (`req` returns status, headers, parsed JSON; a dict in `want` matches any object holding those members) and rerun `python3 check.py` after each fix: it prints only failures.
 
 The server card: the calls a JSON API needs beyond the section 7 card, with parameters, result and edge cases, so you need not map `framework/http.pure` or `lib/json.pure`. Tables: section 5 (`T.next-id` is 1 + the highest id ever saved, so ids are never reused). The template loads `lib/sys.pure`, `lib/sort.pure`, `lib/text.pure`, `lib/utf8.pure` and `lib/time.pure` too, so every card name works in a copy. For a name not here, `build/pure map FILE NAME`.
 
