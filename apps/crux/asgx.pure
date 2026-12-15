@@ -231,7 +231,9 @@
       (asgx-route x)
       (or (route.post q "/api/gyms/:gym/teams/:team/assignments/copy_week") (route.get q "/api/gyms/:gym/teams/:team/assignments/copy_week_preview")) (asgk-route x)
       (or (route.get q "/api/gyms/:gym/teams/:team/assignments/week") (route.get q "/api/gyms/:gym/teams/:team/assignments/exercises")
-          (route.get q "/api/gyms/:gym/teams/:team/assignments/athletes/:membership_id")) (asgv-route x)
+          (route.get q "/api/gyms/:gym/teams/:team/assignments/athletes/:membership_id")
+          (route.get q "/api/gyms/:gym/teams/:team/assignments/export") (route.get q "/api/gyms/:gym/teams/:team/assignments/export.csv")
+          (route.get q "/api/gyms/:gym/teams/:team/assignments/climb_options")) (asgv-route x)
       (profile-calls x))))
 (def asgx-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
