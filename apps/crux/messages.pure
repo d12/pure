@@ -3,7 +3,8 @@
 ; a conversation and how (find_readable!): "member" (theirs, or a head coach's oversight), "paused" (the athlete rule's
 ; backstop), "former" (30 days after leaving; a parent's child's athlete conversation frozen when they lost it) or
 ; "report" (gym managers, Crux staff and the safeguarding contact read reported ones).
-; Ported so far: GET .../conversations (the inbox, without the team chat's summary) and .../conversations/:id.  Not ported: the rest of the module, role-conflict logging, and the parts of
+; Ported so far: GET .../conversations (the inbox) and .../conversations/:id, sending (POST .../conversations/:id/messages) and
+; starting conversations (POST .../conversations).  Not ported: edits, deletes, reports, images, the parts of
 ; involved_conversation_ids about a departed member's athlete conversations.
 
 (rec mq (d db) (t teams) (g gyms) (now int) (uid int) (lang bytes) (im bytes)) ; the request's team context
@@ -338,13 +339,14 @@
   (let marks (if (receives-reports c) (let ks (search.compact (arr n i i) (arr n i (conv-reported c (. team_conversations id (get all i (zero team_conversations))))))
                 (arr (len ks) i (. team_conversations id (get all (get ks i 0) (zero team_conversations))))) (arr 0 i 0))
   (let unread (if msg (arr (len mine) i (unread-of c (get mine i (zero team_conversations)) m)) (arr 0 i 0))
+  (let ca (chat-access c m) (let cu (if (c-member ca) (chat-unread c m (chat-state c m)) 0)
     (ok-json (flag-conflict c m d) (json.obj (json.f+ (json.f+ (json.f+ (json.f "version" (json.str (bytes.slice (bytes.hex (sha256 (bytes.concat (bytes.format-int (. mq uid c)) (bytes.format-int (. mq now c))))) 0 16)))
-        (json.f "chat" (json.null))) (json.f+ (json.f "paused" (json.bool ps)) (json.f "paused_message" (if ps (json.str (paused-text x c)) (json.null)))))
+        (json.f "chat" (chat-summary c ca))) (json.f+ (json.f "paused" (json.bool ps)) (json.f "paused_message" (if ps (json.str (paused-text x c)) (json.null)))))
       (json.f+ (json.f+ (json.f "conversations" (json.list (arr (len mine) i (let v (get mine i (zero team_conversations)) (conv-json c v m (and rr (rr-has c v)) (pg.none) (arr 0 i 0))))))
           (json.f "team_conversations" (if ov (json.list (arr (len others) i (let v (get others i (zero team_conversations)) (conv-json c v m (and rr (rr-has c v)) (pg.none) marks)))) (json.null))))
-        (json.f+ (json.f+ (json.f "unread_count" (json.int (for i 0 (len unread) k 0 (if (> (get unread i 0) 0) (+ k 1) k)))) (json.f "unread_message_count" (json.int (for i 0 (len unread) k 0 (+ k (get unread i 0))))))
+        (json.f+ (json.f+ (json.f "unread_count" (json.int (+ (if (> cu 0) 1 0) (for i 0 (len unread) k 0 (if (> (get unread i 0) 0) (+ k 1) k))))) (json.f "unread_message_count" (json.int (+ cu (for i 0 (len unread) k 0 (+ k (get unread i 0)))))))
           (json.f+ (json.f+ (json.f "can_message" (json.bool (and msg (== (. teams archived_at (. mq t c)) (pg.none))))) (json.f "on_team" (json.bool (or msg ps))))
-            (json.f "reported_conversations" (json.list (arr (len reads) i (conv-json c (get reads i (zero team_conversations)) m 1 (pg.none) (arr 0 i 0))))))))))))))))))))))))))))
+            (json.f "reported_conversations" (json.list (arr (len reads) i (conv-json c (get reads i (zero team_conversations)) m 1 (pg.none) (arr 0 i 0))))))))))))))))))))))))))))))
 ;; ---- sending (Teams::Messages.send!; the message images of phase 2 need Cloudflare: refused as images_unavailable)
 (def refused ((d db) status (code bytes) (msg bytes)) http.tx (tx d (http.json status (bytes.cat3 "{\"errors\":[" (json.quote msg) (bytes.cat3 "],\"code\":" (json.quote code) "}")))))
 (def mem-first ((c mq) (m team_memberships)) bytes ; user.name.to_s.split.first
@@ -503,4 +505,4 @@
         (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (conv-create x tid)))
       (route.post q "/api/gyms/:gym/teams/:team/conversations/:id/messages")
         (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (msg-send x tid)))
-      (profile-calls x))))
+      (chat-calls x))))
