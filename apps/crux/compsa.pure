@@ -58,7 +58,7 @@
       (not (or (and (bytes.eq st "draft") (bytes.eq to "published")) (and (bytes.eq st "published") (bytes.eq to "draft")))) (ca-err x 422 (bytes.concat "status_change.from_" st))
       (and (bytes.eq to "draft") (or (any-joined d c) (any-results d c))) (ca-err x 422 "climbers_joined")
       (let c2 (with competitions c (status to) (updated_at now))
-        (ca-render2 x c2 (cn-schedule (ca-save d c2) c2 (bytes.eq to "published") now)))))))))
+        (ca-render2 x c2 (cl-sync (cn-schedule (ca-save d c2) c2 (bytes.eq to "published") now) c2 (. cx uid x) now)))))))))
 (def moved-name ((c competitions) n) bytes ; Finish.moved_name
   (if (team-comp c) (bytes.cat3 (bytes.concat "#" (bytes.format-int n)) " · " (. competitions name c)) (bytes.cat3 (. competitions name c) " #" (bytes.format-int n))))
 (def first-color ((g gyms)) bytes (let cs (pg.array (. gyms hold_colors g)) (if (> (len cs) 0) (get cs 0 "") "")))
@@ -120,8 +120,8 @@
   (let d (. cx db x)
     (if (cs-test c) (ca-err x 422 "clean_up_test_instead")
       (and (not (comp-draft c)) (any-results d c)) (ca-err x 422 "has_results")
-      (let t (test-of d c) (let d1 (if (> (. competitions id t) 0) (drop-comp d t) d)
-        (ok-json (drop-comp d1 c) (json.empty-obj)))))))
+      (let t (test-of d c) (let d0 (if (team-comp c) (cl-deleted d c (now-of x)) d) (let d1 (if (> (. competitions id t) 0) (drop-comp d0 t) d0)
+        (ok-json (drop-comp d1 c) (json.empty-obj))))))))
 ;; ---- routes
 (def compsa-calls ((x cx)) http.tx
   (let q (. cx q x) (let st (route.post q "/api/gyms/:gym/competitions/:competition/manage/status") (let fin (route.post q "/api/gyms/:gym/competitions/:competition/manage/finish")
