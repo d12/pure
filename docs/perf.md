@@ -18,9 +18,15 @@ regression goes unseen. `bench/run.sh` and `bench/bytes.sh` still measure time, 
 the counts do catch is the common regressions: worse code from codegen, a slower algorithm in the compiler, prover or
 library, a lost inlining or bounds-check elimination, and broken caching.
 
-The counts do depend on the C compiler that built `pure` (for load, compile and prove metrics). The sandbox and
-GitHub's `ubuntu-latest` both use Ubuntu 24.04 with gcc 13.3, and their counts agree. If the runner image moves to
-another gcc, rerun `--update` in one PR that says so.
+Two things outside the binaries move the counts, and the guard pins or separates both:
+
+- **The CPU.** glibc picks memcpy and strlen variants, and AWS-LC its crypto code, by CPUID, and a runner may be Intel or
+  AMD. `tools/perf.py` runs everything with `GLIBC_TUNABLES` (no AVX, ERMS or SSE4 variants, fixed cache sizes) and
+  `OPENSSL_ia32cap=0:0`, so both use plain x86-64 code. Two CI runs on different runners agree to 0.1%.
+- **glibc's version.** Load, compile and prove counts go through malloc, qsort and ld.so. The sandbox (Ubuntu 24.04,
+  glibc 2.39) and CI's runner (pinned `ubuntu-26.04`, glibc 2.43) differ by up to 6% there; generated code agrees to
+  0.1%. So `bench/perf-baseline.json` keeps one section per `machine glibc` (`HOST` in `tools/perf.py`). A machine
+  with no section of its own is compared with another's, and says so.
 
 ## Metrics
 
@@ -45,7 +51,8 @@ Kernel metrics subtract the same file's run at n = 0, so they count only the ker
 ```bash
 python3 tools/perf.py                     # all metrics, about 15 s on 4 cores (valgrind runs in parallel)
 python3 tools/perf.py --only req. --only load.perf   # name prefixes
-python3 tools/perf.py --update [--only ...]          # write the baseline
+python3 tools/perf.py --update [--only ...]          # write this machine's section of the baseline
+python3 tools/perf.py --update-from-ci               # CI runner's section, from what its perf job measured for HEAD
 ```
 
 When a metric moves:
@@ -53,8 +60,9 @@ When a metric moves:
 - **It got worse and you did not mean it to:** that is the regression the guard exists for. Fix it. Use
   `PURE_PERFMAP=1` and `perf` for where the time goes (`bench/README.md`).
 - **It moved because of the change, on purpose** (a feature that costs instructions, a faster algorithm, a new library
-  loaded by the feed app): run `--update` for the metrics that moved and commit `bench/perf-baseline.json` in the same
-  PR, with the old and new numbers and why in the PR description.
+  loaded by the feed app): run `--update` for the metrics that moved, push, and once CI's perf job has run (it fails and
+  uploads what it measured as the `perf-measured` artifact) run `--update-from-ci`. Commit `bench/perf-baseline.json`
+  in the same PR, with the old and new numbers and why in the PR description.
 
 Needs valgrind (`apt-get install valgrind`; macOS has none, so run it in the Linux sandbox). CI installs it only when
 the job has something to measure: `--needed` prints `needed=false` when the binaries, the baseline and every file the
@@ -65,4 +73,4 @@ app-only pull request skips it in a few seconds.
 
 Add a kernel to `bench/kernels.pure`, `bench/bytes.pure` or `bench/perf.pure` and to `RUNS` in `tools/perf.py`, with n
 sized for 1 to 200 M instructions (about a second under valgrind). A claim goes in `PROOFS`. Then run
-`python3 tools/perf.py --update --only NAME`.
+`python3 tools/perf.py --update --only NAME` and, after CI's run, `--update-from-ci`.
