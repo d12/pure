@@ -4,7 +4,7 @@ Read this before writing Pure. It is the working subset of `docs/design.md` (the
 
 ## 0. How to work: fewest tool calls
 
-Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls (measured on the ledger eval, `evals/results.md`):
+Every tool call is a round trip, and most of the cost of a Pure build is calls spent looking things up one at a time and checking output by hand. A new program fits in about twelve calls:
 
 1. **Learn in one call.** Read this page and the template you will copy (`examples/tally.pure` for a command-line program, `framework/examples/api.pure` for a JSON server) in the same command as the task files.
 2. **Do not map whole libraries.** For a command-line program the library card in section 7 is the API you need. Look up only a name the card lacks, all such names in one command (`build/pure map lib/X.pure NAME...`).
@@ -156,7 +156,7 @@ build/pure build prog.pure ta.main -o prog     # a native executable (ms to buil
 build/pure run prog.pure ta.main ARGS...       # or run from source (compiles on each start)
 ```
 
-The library card for a text-processing program: every call below, with its parameters, result and edge cases, so you need not map the libraries. For a name not here, `build/pure map lib/X.pure NAME` (one name) or `build/pure map lib/X.pure X.` (a module's index).
+The library card for a text-processing program: every call below, with its parameters, result and edge cases, so you need not map the libraries. Module `X.` is in `lib/X.pure` (`utf8.` in `lib/utf8.pure`). For a name not here, `build/pure map lib/X.pure NAME` (one name) or `build/pure map lib/X.pure X.` (a module's index).
 
 ```
 ; lines, fields, words
@@ -168,7 +168,7 @@ sys.words (s) -> (arr bytes)              ; runs of non-space bytes
 ; trim, find, compare
 bytes.trim (s) text.trim-left (s) text.trim-right (s) -> bytes   ; ASCII space \t \n \v \f \r (bytes.is-space c)
 bytes.find (s p) -> int                   ; first index of p, or -1; text.find-from (s p from)
-bytes.index-of-byte (s c) -> int          ; -1 if absent; bytes.count-byte (s c); bytes.nth-byte-pos (s c k): k-th from 1, len s if fewer
+bytes.index-of-byte (s c) -> int          ; -1 if absent; bytes.count-byte (s c); bytes.nth-byte-pos (s c k): k-th from 1 (k = 0 gives len s), len s if fewer
 bytes.starts-with (s p) bytes.ends-with (s p) bytes.contains (s p) -> int
 bytes.eq (a b) -> int                     ; never == on bytes; bytes.compare (a b) -> -1/0/1 bytewise
 bytes.slice (s from to) -> bytes          ; [from, to), clamped; (bget s i d) is byte i or d
