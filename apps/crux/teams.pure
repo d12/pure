@@ -1,0 +1,125 @@
+; Crux on Pure: competitive teams (Api::Teams::*, docs/competitive_teams.md in Crux).  Every route 404s unless the
+; gym has teams (Teams::Access.feature_enabled?); a team is found by its slug and must be one the viewer can see.
+; Ported so far: the team page (TeamBlueprint internal).  Not ported: the rest of the module (roster, messages, chat,
+; assignments, medical, events, registration, dues, waivers), role-conflict logging, and time zones guessed from a
+; gym's country (Outreach::TimeZones): a gym without a stored zone shows America/Toronto, unknown.
+
+(def team-error ((x cx) (key bytes)) bytes (api-error x (bytes.concat "teams." key))) ; Teams::ErrorCopy.t
+(def tm-of ((d db) tid uid) team_memberships ; Teams::Access.membership: the viewer's membership with access, id 0 for none
+  (if (and (> uid 0) (team_memberships.has-by-team_id-user_id d tid uid) (tm-ok d (team_memberships.by-team_id-user_id d tid uid)))
+    (team_memberships.by-team_id-user_id d tid uid) (zero team_memberships)))
+(def tm-coach ((m team_memberships)) (and (> (. team_memberships id m) 0) (in-csv "head_coach,coach" (. team_memberships role m))))
+(def tv-real ((d db) uid (g gyms) now) ; Teams::Access.managed_gym_ids: a manager row (not at a free community gym) with no adult block
+  (and (> uid 0) (not (bytes.eq (. gyms gym_type g) "partnered_free")) (gym_admins.has-by-gym_id-user_id d (. gyms id g) uid)
+    (bytes.eq (. gym_admins role (gym_admins.by-gym_id-user_id d (. gyms id g) uid)) "admin") (not (adult-block d uid g now))))
+(def tv-manager ((d db) uid (g gyms) now) (or (site-admin d uid) (tv-real d uid g now))) ; the blueprint's manager: site admins, else managed_gym_ids
+(def tm-count ((d db) tid (status bytes) (roles bytes)) ; memberships of the team in status with one of roles
+  (for i 0 (min (team_memberships.by-team.count d tid) 20000) n 0 (let m (team_memberships.by-team.nth d tid i)
+    (if (and (bytes.eq (. team_memberships status m) status) (in-csv roles (. team_memberships role m))) (+ n 1) n))))
+(def tz-ok ((s bytes)) (or (bytes.eq s "UTC") (and (> (bytes.index-of-byte s 47) 0) (< (bytes.index-of-byte s 32) 0)))) ; ActiveSupport::TimeZone[s], roughly: an IANA name
+; Outreach::TimeZones: a gym's zone from its US state (in its location), Canadian province (region_code) or country
+; default; other countries' tzinfo zones and the city lists are not ported (no zone, so not certain)
+(def us-zone ((st bytes)) bytes
+  (if (in-csv "CT,DE,DC,FL,GA,IN,KY,ME,MD,MA,MI,NH,NJ,NY,NC,OH,PA,RI,SC,VT,VA,WV" st) "America/New_York" (in-csv "AL,AR,IL,IA,KS,LA,MN,MS,MO,NE,ND,OK,SD,TN,TX,WI" st) "America/Chicago"
+    (in-csv "CO,ID,MT,NM,UT,WY" st) "America/Denver" (bytes.eq st "AZ") "America/Phoenix" (in-csv "CA,NV,OR,WA" st) "America/Los_Angeles" (bytes.eq st "AK") "America/Anchorage" (bytes.eq st "HI") "Pacific/Honolulu" ""))
+(def us-names () bytes "ALABAMA:AL,ALASKA:AK,ARIZONA:AZ,ARKANSAS:AR,CALIFORNIA:CA,COLORADO:CO,CONNECTICUT:CT,DELAWARE:DE,FLORIDA:FL,GEORGIA:GA,HAWAII:HI,IDAHO:ID,ILLINOIS:IL,INDIANA:IN,IOWA:IA,KANSAS:KS,KENTUCKY:KY,LOUISIANA:LA,MAINE:ME,MARYLAND:MD,MASSACHUSETTS:MA,MICHIGAN:MI,MINNESOTA:MN,MISSISSIPPI:MS,MISSOURI:MO,MONTANA:MT,NEBRASKA:NE,NEVADA:NV,NEW HAMPSHIRE:NH,NEW JERSEY:NJ,NEW MEXICO:NM,NEW YORK:NY,NORTH CAROLINA:NC,NORTH DAKOTA:ND,OHIO:OH,OKLAHOMA:OK,OREGON:OR,PENNSYLVANIA:PA,RHODE ISLAND:RI,SOUTH CAROLINA:SC,SOUTH DAKOTA:SD,TENNESSEE:TN,TEXAS:TX,UTAH:UT,VERMONT:VT,VIRGINIA:VA,WASHINGTON:WA,WEST VIRGINIA:WV,WISCONSIN:WI,WYOMING:WY")
+(def us-token ((t bytes)) bytes ; a location token's state zone: a code, a state name, or a token ending in " NAME"
+  (let n (bytes.split-count (us-names) 44)
+    (for i 0 n z (us-zone t) (let e (bytes.split-nth (us-names) 44 i) (let name (bytes.split-nth e 58 0) (let code (bytes.split-nth e 58 1)
+      (if (> (len z) 0) z (or (bytes.eq t name) (bytes.ends-with t (bytes.concat " " name))) (us-zone code) z)))))))
+(def loc-tokens ((loc bytes)) (arr bytes) ; location split on , ; / | ( ), dots dropped, trimmed, upper case, blanks left out
+  (let u (bytes (len loc) i (let c (bget loc i 0) (if (in-csv ",;/|()" (bytes.slice loc i (+ i 1))) 44 c)))
+    (let k0 (search.compact (arr (len u) i i) (arr (len u) i (!= (bget u i 0) 46))) (let t (bytes.to-upper (bytes (len k0) i (bget u (get k0 i 0) 0)))
+      (let n (bytes.split-count t 44) (let parts (arr n i (bytes.trim (bytes.split-nth t 44 i)))
+        (let k (search.compact (arr n i i) (arr n i (> (len (get parts i "")) 0))) (arr (len k) i (get parts (get k i 0) "")))))))))
+(def region-zone ((g gyms)) bytes ; region_zone || province_zone, "" if none
+  (let c (bytes.to-upper (. gyms country_code g)) (let toks (loc-tokens (. gyms location g))
+    (let rz (if (bytes.eq c "US") (for i 0 (len toks) z "" (if (> (len z) 0) z (us-token (get toks (- (- (len toks) 1) i) "")))) "")
+      (if (> (len rz) 0) rz (not (bytes.eq c "CA")) ""
+        (let r (bytes.to-upper (. gyms region_code g))
+          (if (in-csv "BC,YT" r) "America/Vancouver" (in-csv "AB,NT" r) "America/Edmonton" (bytes.eq r "SK") "America/Regina" (bytes.eq r "MB") "America/Winnipeg"
+            (in-csv "ON,QC,NU" r) "America/Toronto" (in-csv "NS,NB,PE" r) "America/Halifax" (bytes.eq r "NL") "America/St_Johns" "")))))))
+(def gym-guess ((g gyms)) bytes (let z (region-zone g) (if (> (len z) 0) z (country-zone (bytes.to-upper (. gyms country_code g)))))) ; "" if none
+(def country-zone ((c bytes)) bytes
+  (let m "US:America/New_York,CA:America/Toronto,AU:Australia/Sydney,BR:America/Sao_Paulo,MX:America/Mexico_City,RU:Europe/Moscow,ID:Asia/Jakarta,ES:Europe/Madrid,PT:Europe/Lisbon,NZ:Pacific/Auckland,CL:America/Santiago,AR:America/Argentina/Buenos_Aires,DE:Europe/Berlin,KZ:Asia/Almaty,CN:Asia/Shanghai,EC:America/Guayaquil"
+    (for i 0 (bytes.split-count m 44) z "" (let e (bytes.split-nth m 44 i) (if (and (== (len z) 0) (bytes.eq (bytes.split-nth e 58 0) c)) (bytes.slice e (+ (len c) 1) (len e)) z)))))
+(def gym-zone ((g gyms)) bytes (if (tz-ok (. gyms time_zone g)) (. gyms time_zone g) (let z (gym-guess g) (if (> (len z) 0) z "America/Toronto")))) ; Gym#time_zone
+(def zone-known ((g gyms)) ; Gym#time_zone_known?: a stored zone, or Outreach::TimeZones.certain?
+  (let c (bytes.to-upper (. gyms country_code g))
+    (or (tz-ok (. gyms time_zone g)) (> (len (region-zone g)) 0) (and (not (in-csv "US,CA,AU,BR,MX,RU,ID,KZ" c)) (> (len (country-zone c)) 0)))))
+(def team-reminders ((s bytes)) json ; Teams::Reminders::Settings#to_h: the defaults with the stored choices that are valid
+  (let ok (and (json.valid s) (== (json.kind s 0) 6))
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "events" (rem-bool s ok "events" 1)) (json.f "practices" (rem-bool s ok "practices" 0)))
+        (json.f+ (json.f "event_hour" (rem-int s ok "event_hour" 17 "9,12,17,19")) (json.f "same_day" (rem-bool s ok "same_day" 0))))
+      (json.f+ (json.f+ (json.f "rsvps" (rem-bool s ok "rsvps" 1)) (json.f "dues" (rem-bool s ok "dues" 1)))
+        (json.f+ (json.f "dues_days_before" (rem-int s ok "dues_days_before" 3 "1,3,7"))
+          (json.f+ (json.f "assignments" (rem-bool s ok "assignments" 1)) (json.f "assignment_days_before" (rem-int s ok "assignment_days_before" 2 "1,2,3")))))))))
+(def rem-bool ((s bytes) ok (k bytes) dflt) json ; ActiveModel boolean cast; nil and "" keep the default
+  (let at (if ok (json.field s 0 k) -1) (let kind (if (< at 0) 0 (json.kind s at))
+    (json.bool (if (== kind 2) (bytes.eq (bytes.slice s at (+ at 4)) "true")
+                 (== kind 3) (not (bytes.eq (json.num-at s at) "0"))
+                 (and (== kind 4) (> (len (json.str-at s at)) 0)) (not (params.false-word (json.str-at s at)))
+                 dflt)))))
+(def rem-int ((s bytes) ok (k bytes) dflt (choices bytes)) json ; value.to_i when it is one of the choices
+  (let at (if ok (json.field s 0 k) -1) (let kind (if (< at 0) 0 (json.kind s at))
+    (let v (if (== kind 3) (params.to-i (json.num-at s at)) (== kind 4) (params.to-i (json.str-at s at)) -1)
+      (json.int (if (and (>= v 0) (in-csv choices (bytes.format-int v))) v dflt))))))
+(def team-groups ((d db) tid) json ; TeamGroupBlueprint internal, by position then id
+  (let n (min (team_groups.by-team_id.count d tid) 1000) (let gs (arr n i (team_groups.by-team_id.nth d tid i))
+    (let o (sort.order-ints (arr n i (. team_groups position (get gs i (zero team_groups)))))
+      (json.list (arr n i (let g (get gs (get o i 0) (zero team_groups)) (let gid (. team_groups id g)
+        (S.SerializedTeamGroup.json (with S.SerializedTeamGroup (S.SerializedTeamGroup.default) (id gid) (team_id tid) (name (. team_groups name g)) (color (. team_groups color g)) (position (. team_groups position g))
+          (athlete_count (for j 0 (min (team_group_memberships.by-group.count d gid) 20000) k 0 (let gm (team_group_memberships.by-group.nth d gid j)
+            (if (and (team_memberships.has d (. team_group_memberships team_membership_id gm)) (bytes.eq (. team_memberships status (team_memberships.get d (. team_group_memberships team_membership_id gm))) "active")) (+ k 1) k))))))))))))))
+(def viewer-athletes ((d db) (m team_memberships) (im bytes)) json ; a parent's active athletes on the team, by name
+  (if (not (and (> (. team_memberships id m) 0) (bytes.eq (. team_memberships role m) "guardian"))) (json.list (arr 0 i (json.null)))
+    (let gid (. team_memberships id m) (let n (min (team_guardianships.by-guardian.count d gid) 200) (let ls (arr n i (team_guardianships.by-guardian.nth d gid i))
+      (let k (search.compact (arr n i i) (arr n i (let a (. team_guardianships athlete_membership_id (get ls i (zero team_guardianships))) (and (team_memberships.has d a) (bytes.eq (. team_memberships status (team_memberships.get d a)) "active")))))
+        (let names (arr (len k) i (let a (team_memberships.get d (. team_guardianships athlete_membership_id (get ls (get k i 0) (zero team_guardianships)))) (if (users.has d (. team_memberships user_id a)) (. users name (users.get d (. team_memberships user_id a))) "")))
+          (let o (sort.order-bytes names)
+            (json.list (arr (len k) i (let l (get ls (get k (get o i 0) 0) (zero team_guardianships)) (let a (team_memberships.get d (. team_guardianships athlete_membership_id l)) (let hu (users.has d (. team_memberships user_id a)) (let u (users.get d (. team_memberships user_id a))
+              (S.SerializedTeamViewerAthlete.json (with S.SerializedTeamViewerAthlete (S.SerializedTeamViewerAthlete.default) (membership_id (. team_memberships id a))
+                (name (if hu (. users name u) "")) (first_name (if hu (bytes.split-nth (squish (. users name u)) 32 0) "")) (profile_image_url (if hu (profile-image u im) ""))
+                (child_profile (and hu (bytes.eq (. users provider u) "child_profile"))) (relationship (. team_guardianships relationship l))))))))))))))))))
+(def contact-is-coach ((d db) (t teams)) ; the safeguarding contact is a coach of the team (with access), by lowercased email
+  (let e (. teams safeguarding_contact_email t) (let tid (. teams id t)
+    (and (> (len e) 0) (for i 0 (min (team_memberships.by-team.count d tid) 20000) f 0 (or f (let m (team_memberships.by-team.nth d tid i)
+      (and (tm-coach m) (tm-ok d m) (users.has d (. team_memberships user_id m)) (bytes.eq (bytes.to-lower (. users email (users.get d (. team_memberships user_id m)))) e)))))))))
+(def any-row ((n int)) (> n 0))
+(def team-shape ((d db) (t teams) uid (im bytes) now) json ; TeamBlueprint internal
+  (let tid (. teams id t) (let g (gyms.get d (. teams gym_id t)) (let m (tm-of d tid uid) (let mgr (tv-manager d uid g now) (let real (tv-real d uid g now)
+  (let role (if mgr "head_coach" (. team_memberships role m)) (let rrole (if real "head_coach" (. team_memberships role m)) (let coach (in-csv "head_coach,coach" role)
+  (let mid (. team_memberships id m)
+    (S.SerializedTeam.json (with S.SerializedTeam (S.SerializedTeam.default) (id tid) (gym_id (. gyms id g)) (gym_slug (. gyms url_slug g)) (gym_name (. gyms name g))
+      (name (. teams name t)) (slug (. teams slug t)) (description (. teams description t)) (emoji (if (> (len (. teams emoji t)) 0) (. teams emoji t) "🧗"))
+      (gym_country_code (. gyms country_code g)) (accent_color (if (> (len (. teams accent_color t)) 0) (. teams accent_color t) "#2563EB")) (season_name (. teams season_name t))
+      (archived_at (iso (. teams archived_at t))) (viewer_role role) (viewer_membership_id (if (> mid 0) mid (json.none))) (viewer_membership_role (. team_memberships role m)) (viewer_is_manager mgr)
+      (athlete_count (tm-count d tid "active" "athlete")) (coach_count (tm-count d tid "active" "head_coach,coach")) (guardian_count (tm-count d tid "active" "guardian"))
+      (load_unit (if (> (len (. teams load_unit t)) 0) (. teams load_unit t) (in-csv "US,LR,MM" (bytes.to-upper (. gyms country_code g))) "lb" "kg")) (load_unit_set (> (len (. teams load_unit t)) 0))
+      (adult (. teams adult t)) (athlete_messages_ready 1) (athlete_messages (== (. teams athlete_messages_off_at t) (pg.none))) (athlete_messages_switch_on (== (. teams athlete_messages_off_at t) (pg.none)))
+      (can_switch_athlete_messages (or mgr (and (> mid 0) (bytes.eq (. team_memberships role m) "head_coach") (not (adult-block-at d uid g now 0)))))
+      (slots_visible (or mgr (tm-coach m) (and (> mid 0) (or (bytes.eq (. team_memberships role m) "guardian")
+        (and (bytes.eq (. team_memberships role m) "athlete") (. teams adult t) (not (and (!= (. team_memberships birth_year m) (pg.none)) (> (. team_memberships birth_year m) (- (year-of now) 18)))))))))
+      (safeguarding_contact_email (if (bytes.eq role "head_coach") (. teams safeguarding_contact_email t) ""))
+      (safeguarding_contact_is_coach (and mgr (contact-is-coach d t)))
+      (waiting_approval_count (if (not coach) (json.none) (for i 0 (min (team_memberships.by-team.count d tid) 20000) n 0 (let w (team_memberships.by-team.nth d tid i)
+        (if (and (bytes.eq (. team_memberships status w) "pending_approval") (or (bytes.eq role "head_coach") (not (in-csv "head_coach,coach" (. team_memberships role w))))) (+ n 1) n)))))
+      (registration_request_count (if (bytes.eq rrole "head_coach") (team_registration_athletes.by-team_id-status.count d tid "pending") (json.none)))
+      (time_zone (gym-zone g)) (time_zone_known (zone-known g))
+      (reminder_settings (if (bytes.eq role "head_coach") (team-reminders (. teams reminder_settings t)) (json.null)))
+      (has_practice_schedule (if (not coach) (json.none) (for i 0 (min (team_events.by-team.count d tid) 20000) f 0 (or f (let e (team_events.by-team.nth d tid i) (and (> (len (. team_events series_id e)) 0) (== (. team_events cancelled_at e) (pg.none))))))))
+      (has_assignment (if coach (any-row (team_assignments.by-team_id.count d tid)) (json.none)))
+      (has_registration (if (bytes.eq rrole "head_coach") (team_registrations.has-by-team_id d tid) (json.none)))
+      (has_waiver (if (bytes.eq rrole "head_coach") (for i 0 (min (team_waivers.by-team_id.count d tid) 1000) f 0 (or f (== (. team_waivers archived_at (team_waivers.by-team_id.nth d tid i)) (pg.none)))) (json.none)))
+      (viewer_athletes (viewer-athletes d m im)) (groups (team-groups d tid))))))))))))))
+; ---- routes
+(def team-at ((x cx)) ; the team in the path, if the viewer may see it: its id, 0 when the gym has no teams for them, -1 when not found
+  (let d (. cx db x) (let q (. cx q x) (let gid (find-gym d (route.seg q 3))
+    (if (or (== gid 0) (not (teams-on d (. cx uid x) (gyms.get d gid)))) 0
+      (let tid (team-of d gid (route.seg q 5)) (if (and (> tid 0) (team-view d (. cx uid x) tid (now-of x))) tid -1)))))))
+(def team-gate ((x cx) tid) http.tx (fail (. cx db x) 404 (if (== tid 0) (team-error x "common.not_found") (not-found x "team" ""))))
+(def team-calls ((x cx)) http.tx
+  (let q (. cx q x) (let d (. cx db x)
+    (if (route.get q "/api/gyms/:gym/teams/:team")
+        (let tid (team-at x) (if (<= tid 0) (team-gate x tid) (ok-json d (team-shape d (teams.get d tid) (. cx uid x) (imgs x) (now-of x)))))
+      (profile-calls x)))))
