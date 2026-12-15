@@ -65,8 +65,9 @@ async function start(root, url, flags, now, hot) {
   function effect(f) {
     const [k, a, b] = f;
     switch (k) {
-      case "fetch": fetch(f[3], b == "GET" || b == "HEAD" ? { method: b } : { method: b, body: f[4], headers: f[5] ? { "content-type": f[5] } : {} })
-        .then(async r => send(a, r.status, await r.text()), () => send(a, 0, "")); break;
+      case "fetch": { const c = document.querySelector('meta[name="csrf-token"]'); // the page's CSRF token (as Rails pages carry it) goes with every write
+        fetch(f[3], b == "GET" || b == "HEAD" ? { method: b } : { method: b, body: f[4], headers: { ...f[5] && { "content-type": f[5] }, ...c && { "x-csrf-token": c.content } } })
+        .then(async r => send(a, r.status, await r.text()), () => send(a, 0, "")); break; }
       case "go": history.pushState(null, "", a); scrollTo(0, 0); here(); break; // a new screen starts at its top, as a page load would
       case "replace": history.replaceState(null, "", a); break;
       case "after": setTimeout(() => send(b, 0, ""), +a); break;

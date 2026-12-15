@@ -72,3 +72,11 @@
 ## 2026-12-15 (Nat, on paren slips)
 
 > No, I don't want to change how schema works. I would like some sort of an eval for how often the agent slips up on parens though. We need to figure out how to improve that since that's going to be a persistent problem. Perhaps a syntax change is in order? Try a variety of experiments and see what works.
+
+## 2026-12-15 (Nat, on what pure handlers make possible; docs/one-codebase.md)
+
+> 6. Love it. Just be careful not to pull excess into a frontend bundle, we should be very sensitive to increases in bundle size.
+
+> I wonder, if the frontend is Pure, do we need to be thinking in "APIs" since it's all one codebase? I wonder if the interior between frontend and backend is something that happens for free, and you just write code that accesses the DB for example from the frontend? That might be a crazy idea and a bad idea and a impractical idea, but I'd like to at least spitball it and consider it.
+
+> Just a note, "client sees their own posts and all public ones", this cannot mean that the client needs to have downloaded all of that content. That's completely impractical for a large app and for bandwidth sensitive users.

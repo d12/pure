@@ -1,4 +1,4 @@
-; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure lib/time.pure lib/tzdata.pure lib/tz.pure lib/password.pure framework/http.pure framework/auth.pure framework/html.pure framework/i18n.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure lib/time.pure lib/tzdata.pure lib/tz.pure lib/password.pure framework/http.pure framework/auth.pure framework/html.pure framework/i18n.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure lib/zone.pure framework/ui.pure framework/view.pure framework/outbox.pure framework/sync.pure framework/assets.pure examples/app/client.pure
 ; A small social feed served by `pure serve --db DIR --key session=FILE`: signup/login with bearer sessions,
 ; posts, follows and a paginated feed, as a JSON API, plus HTML pages with a signed session cookie and CSRF
 ; tokens (framework/html.pure, framework/session.pure). Written to dogfood Pure; docs/dogfood.md lists what hurt.
@@ -188,13 +188,48 @@
 (def create-post ((d db) uid (r req)) res
   (let body (if (is-json r) (param r "body") (. req body r)) ; param: the same value here, and opaque to the status proofs
     (let pid (post.next-id d) (let now (. req now r)
-      (case post.saved (post.save d (new post pid uid now body))
+      (case post.saved (add-post d uid body now)
         (invalid (w) (err d 400 (post-error w))) (taken (x) (err d 409 ""))
-        (ok (d2) (reply (fan-out (tl-put d2 uid pid) uid pid) 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
+        (ok (d2) (reply d2 201 (json.obj (jf+ (jf "id" (json.int pid)) (jf "at" (json.int now)))))))))))
 (def delete-post ((d db) uid pid) res
   (if (not (post.has d pid)) (err d 404 "no such post")
     (!= (. post author (post.get d pid)) uid) (err d 403 "not your post")
       (none (inbox.del (post.del d pid) uid pid))))
+;
+; ---- the home page's island (examples/app/client.pure) runs these in the browser too, on its slice of the database.
+; A write is a call: a sum of the app's write functions with their arguments.  The island runs it on its slice at
+; once and queues it (framework/sync.pure); POST /sync runs the same call here as the session's user and answers with
+; the viewer's fresh slice.  There is no endpoint per write: adding one is a variant and a case arm.
+(def add-post ((d db) uid (body bytes) now) post.saved ; a new post, in the author's and every follower's timeline
+  (let pid (post.next-id d)
+    (case post.saved (post.save d (new post pid uid now body))
+      (invalid (w) (make post.saved invalid w)) (taken (x) (make post.saved taken x))
+      (ok (d2) (make post.saved ok (fan-out (tl-put d2 uid pid) uid pid))))))
+(sum act (post (body bytes)))
+(def act-bytes ((c act)) bytes (case act c (post (b) (bytes.concat "p" b))))
+(def act-of ((s bytes)) act (make act post (bytes.slice s 1 (len s)))) ; one kind so far: "p" and the body
+(def run-act ((d db) uid (c act) now) post.saved (case act c (post (b) (add-post d uid b now))))
+(def run-db ((d db) uid (c act) now) db (case post.saved (run-act d uid c now) (ok (d2) d2) (invalid (w) d) (taken (x) d)))
+; what the island reads, and only that: the viewer's 20 newest timeline rows, their posts, whether the viewer follows
+; each author, the authors' user rows without the password hash, and the post sequence (so a new post's id is the
+; one the server will most likely give).  Nothing else of the database leaves the server.
+(def slice-user ((d db) (s db) id) db (if (user.has d id) (db-put s (user.key id) (user.enc (with user (user.get d id) (pw "")))) s))
+(def slice-row ((d db) (s db) viewer (x inbox)) db
+  (let pid (. inbox post x) (let s1 (db-put s (inbox.key-of x) (inbox.enc x))
+    (if (not (post.has d pid)) s1
+      (let au (. post author (post.get d pid))
+        (slice-user d (sync.copy-key d (sync.copy-key d s1 (post.key pid)) (follows.key viewer au)) au))))))
+(def home-slice ((d db) viewer) db
+  (let a (inbox.user.before d viewer 9223372036854775807 20)
+    (for i 0 (len a) s (slice-user d (sync.copy-key d (db-empty) (post.seq-key)) viewer) (slice-row d s viewer (get a i (new inbox 0 0))))))
+(def sync-get ((d db) uid) res (new res d (http.text 200 (sync.pack (home-slice d uid)))))
+(def sync-post ((d db) uid (r req)) res ; a call from the island; a key seen before is answered as before, nothing run twice
+  (let b (. req body r) (let key (sync.key b) (let seen (outbox.seen d key)
+    (if (> (len seen) 0) (new res d (http.text (if (bytes.eq seen "422") 422 200) (sync.pack (home-slice d uid))))
+      (case post.saved (run-act d uid (act-of (sync.call b)) (. req now r))
+        (ok (d2) (let d3 (outbox.mark d2 key "201") (new res d3 (http.text 201 (sync.pack (home-slice d3 uid))))))
+        (invalid (w) (let d3 (outbox.mark d key "422") (new res d3 (http.text 422 (sync.pack (home-slice d uid))))))
+        (taken (x) (new res d (http.text 409 (sync.pack (home-slice d uid)))))))))))
 (def follow ((d db) uid (name bytes)) res
   (let t (user-id d name)
     (if (< t 0) (err d 404 "no such user") (== t uid) (err d 400 "cannot follow yourself")
@@ -257,10 +292,10 @@
 (def trn (loc (m t) n) html (i18n.html (i18n.choose loc (tpl loc m) n) (arr 1 i (html.text (i18n.number loc n))))) ; a counted one
 ; the page's locale (?locale=, a locale cookie, Accept-Language, English) and time zone (a tz cookie the page's
 ; script sets from the browser, else UTC)
-(rec view (loc int) (zone int))
+(rec view (loc int) (zone bytes)) ; zone: one zone's record (lib/zone.pure), so pages in the browser carry no tz database
 (def view-of ((r req)) view
   (new view (i18n.pick (http.form-raw (. req query r) "locale") (cookie.in (. req cookie r) "locale") (. req lang r) (locales) (i18n.en))
-    (tz.zone (http.pct-decode (cookie.in (. req cookie r) "tz")))))
+    (zone.of (http.pct-decode (cookie.in (. req cookie r) "tz")))))
 (def layout ((v view) (body html)) html
   (html.doc (tr (. view loc v) (make t title)) (html.void "meta" (html.attrs+ (html.attr "name" "viewport") (html.attr "content" "width=device-width")))
     (html.cat (html.el "h1" (html.no-attrs) (html.el "a" (html.attr "href" "/") (html.text (tr (. view loc v) (make t title))))) body)))
@@ -274,10 +309,10 @@
       (html.button (tr loc (make t sign-up)))))))
 ; a fragment of its arguments only, cached like post-obj: the time is shown on the viewer's clock and in their
 ; language, inside <time datetime="ISO 8601"> so scripts and crawlers read the instant
-(def post-li (id (author bytes) (body bytes) at loc zone) html
+(def post-li (id (author bytes) (body bytes) at loc (zone bytes)) html
   (html.el "li" (html.attr "id" (bytes.concat "post-" (bytes.format-int id)))
     (html.cat4 (html.el "a" (html.attr "href" (bytes.concat "/users/" author)) (html.text author)) (html.text ": ") (html.text body)
-      (html.cat (html.text " ") (html.el "time" (html.attr "datetime" (time.iso at)) (html.text (i18n.l loc zone at 1)))))))
+      (html.cat (html.text " ") (html.el "time" (html.attr "datetime" (time.iso at)) (html.text (zone.format (i18n.format loc 1) zone at (i18n.names loc))))))))
 (cached post-li-cached post-li)
 (def post-item ((d db) (p post) (v view)) html (post-li-cached (. post id p) (user-name d (. post author p)) (. post body p) (. post at p) (. view loc v) (. view zone v)))
 (def timeline ((d db) uid (v view)) html
@@ -297,9 +332,9 @@
         (i18n.html (tpl loc (make t signed-in-as)) (arr 1 i (html.el "strong" (html.no-attrs) (html.text (user-name d uid)))))))
       (avatar-form tok loc)
       (notice msg)
-      (html.form "/new" tok (html.cat (html.el "textarea" (html.attrs+ (html.attr "name" "body") (html.attr "maxlength" "280")) (html.empty)) (html.button (tr loc (make t post)))))
-      (timeline d uid v)
-      (html.cat (html.form "/signout" tok (html.button (tr loc (make t sign-out)))) (html.el "script" (html.attr "src" "/live.js") (html.empty))))))
+      (fc.island d uid tok v (bytes.hex (bytes.slice (blake3 tok) 0 8)))
+      (html.el "script" (html.attrs+ (html.attr "type" "module") (html.attr "src" "/ui.js")) (html.empty))
+      (html.cat (html.form "/signout" tok (html.button (tr loc (make t sign-out)))) (html.el "script" (html.attr "src" "/tz.js") (html.empty))))))
 (def csrf-token ((r req) (a session.auth)) bytes (case session.auth a (user (s) (csrf.token s (. req entropy r))) (anon () "") (forbidden () "")))
 (def home ((d db) (r req) (a session.auth) status (msg bytes)) res
   (let uid (auth d r a) (let v (view-of r) (page d status v (if (< uid 0) (sign-in (. view loc v) msg) (signed-in d uid (csrf-token r a) msg v))))))
@@ -314,9 +349,9 @@
 
 ; ---- routing
 (sum proute (signup) (login) (profile (name bytes)) (user-posts (name bytes)) (show-post (id int)) (home) (web-signup) (web-login)
-  (avatar-of (name bytes)) (blob-link) (live-js))
+  (avatar-of (name bytes)) (blob-link) (live-js) (tz-js))
 (sum aroute (logout) (me) (create-post) (delete-post (id int)) (follow (name bytes)) (unfollow (name bytes)) (feed) (web-post) (web-logout)
-  (set-avatar) (upload-file) (get-file (id int)) (direct-upload) (confirm-upload (id int)))
+  (set-avatar) (upload-file) (get-file (id int)) (direct-upload) (confirm-upload (id int)) (sync-get) (sync-post))
 (sum route (pub (p proute)) (priv (a aroute)) (missing) (bad-method))
 (def seg ((p bytes) k) bytes (bytes.split-nth p 47 (+ k 1)))
 (def nsegs ((p bytes)) (bytes.count-byte p 47))
@@ -327,6 +362,7 @@
   (let m (. req method r) (let p (. req path r) (let n (nsegs p) (let s0 (seg p 0) (let s1 (seg p 1)
     (if (bytes.eq p "/") (pub-if m "GET" (make proute home))
     (bytes.eq p "/live.js") (pub-if m "GET" (make proute live-js))
+    (bytes.eq p "/tz.js") (pub-if m "GET" (make proute tz-js))
     (bytes.eq p "/join") (pub-if m "POST" (make proute web-signup))
     (bytes.eq p "/signin") (pub-if m "POST" (make proute web-login))
     (bytes.eq p "/new") (priv-if m "POST" (make aroute web-post))
@@ -337,6 +373,7 @@
     (bytes.eq p "/me") (priv-if m "GET" (make aroute me))
     (bytes.eq p "/feed") (priv-if m "GET" (make aroute feed))
     (bytes.eq p "/posts") (priv-if m "POST" (make aroute create-post))
+    (bytes.eq p "/sync") (if (bytes.eq m "GET") (make route priv (make aroute sync-get)) (priv-if m "POST" (make aroute sync-post)))
     (and (== n 1) (bytes.eq s0 "avatar")) (priv-if m "POST" (make aroute set-avatar))
     (and (== n 1) (bytes.eq s0 "files")) (priv-if m "POST" (make aroute upload-file))
     (and (== n 1) (bytes.eq s0 "uploads")) (priv-if m "POST" (make aroute direct-upload))
@@ -356,13 +393,15 @@
     (user-posts (name) (user-posts d name r)) (show-post (id) (show-post d id))
     (home () (home d r a 200 "")) (web-signup () (web-session (signup d r) r)) (web-login () (web-session (login d r) r))
     (avatar-of (name) (avatar-of d name r)) (blob-link () (web d (storage.serve d (. req path r) (. req now r))))
-    (live-js () (web d (http.with-header (http.respond 200 (live-js)) "content-type" "text/javascript")))))
+    (live-js () (web d (http.with-header (http.respond 200 (live-js)) "content-type" "text/javascript")))
+    (tz-js () (web d (http.with-header (http.respond 200 (tz-js)) "content-type" "text/javascript")))))
 (def run-priv ((d db) (x aroute) uid (r req) (a session.auth)) res
   (case aroute x (logout () (logout d r a)) (me () (me d uid)) (create-post () (create-post d uid r)) (delete-post (id) (delete-post d uid id))
     (follow (name) (follow d uid name)) (unfollow (name) (unfollow d uid name)) (feed () (feed d uid r))
     (web-post () (web-post d uid r a)) (web-logout () (web-logout d r a))
     (set-avatar () (set-avatar d uid r)) (upload-file () (upload-file d uid r)) (get-file (id) (get-file d uid id r))
-    (direct-upload () (direct-upload d uid r)) (confirm-upload (id) (confirm-upload d uid id r))))
+    (direct-upload () (direct-upload d uid r)) (confirm-upload (id) (confirm-upload d uid id r))
+    (sync-get () (sync-get d uid)) (sync-post () (sync-post d uid r))))
 (def gate ((d db) (rt route) uid) int ; 0: go on; else the status to answer before any handler runs
   (case route rt (pub (x) 0) (priv (x) (if (< uid 0) 401 0)) (missing () 404) (bad-method () 405)))
 (def respond ((d db) (r req) (a session.auth)) res ; a: the session check (framework/session.pure) passed
@@ -389,11 +428,15 @@
   (if (live.ws x) (cable d x)
     (let r (http.parse (live.http x))
       (if (bytes.eq (. http.request path r) "/cable") (cable-open d r)
-        (let o (handle d (to-req r))
-          ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body;
-          ; every answer names the app version that gave it (pure-version, docs/reload.md)
-          (live.with-notify (live.http-out (. res db o) (http.versioned (. live.in version x) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0)) 0)
-            (post-topics d (. res db o))))))))
+        (case assets.hit (assets.try r "ui") ; the home page island's module and shim (--files ui=DIR, examples/app/NOTES.md)
+          (hit (h) (live.http-out d (bytes.concat (http.render h 0) (let b (http.out-blob h) (if (== (len b) 48) (blob.all b) ""))) 0)) ; live.out has no out-blob: the file goes in the body
+          (miss () (app-http d x r)))))))
+(def app-http ((d db) (x live.in) (r http.request)) live.out
+  (let o (handle d (to-req r))
+    ; a GET answer carries an ETag (a hash of its body), and one the client already holds is answered 304 with no body;
+    ; every answer names the app version that gave it (pure-version, docs/reload.md)
+    (live.with-notify (live.http-out (. res db o) (http.versioned (. live.in version x) (http.render (if (bytes.eq (. http.request method r) "GET") (http.fresh (http.header r "if-none-match") (. res http o)) (. res http o)) 0)) 0)
+      (post-topics d (. res db o)))))
 
 ;
 ; ---- background jobs (docs/jobs.md).  The host runs `work` on a timer and after commits, one transaction per step:
@@ -495,7 +538,7 @@
   (not (post.valid (db-put (world) (post.key 9) (post.enc (new post 9 1 0 ""))))))
 (test app-unknown-job-dead (let d (drain (jobs.enqueue (db-empty) 0 12345 "") 1000 (cfg-quiet)) (== (jobs.dead d) 1)))
 (test app-cached-is-the-function (and (bytes.eq (json.bytes (post-obj-cached 1 "ada" 2 "x")) (json.bytes (post-obj 1 "ada" 2 "x")))
-  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c" 4 (i18n.fr) (tz.zone "Asia/Tokyo"))) (html.bytes (post-li 3 "a<b" "c" 4 (i18n.fr) (tz.zone "Asia/Tokyo"))))))
+  (bytes.eq (html.bytes (post-li-cached 3 "a<b" "c" 4 (i18n.fr) (zone.of "Asia/Tokyo"))) (html.bytes (post-li 3 "a<b" "c" 4 (i18n.fr) (zone.of "Asia/Tokyo"))))))
 (test app-signup-short-password (== (st (call (db-empty) "POST" "/signup" "name=ada&email=a%40b.c&password=x" 9 5)) 400))
 (test app-login (let r (call (world) "POST" "/login" "name=bob&password=hunter222" 7 9000)
   (and (== (st r) 200) (== (st (call (after r) "GET" "/me" "" 7 9001)) 200))))
@@ -742,6 +785,8 @@
 (summary app-get-file-status get-file ((d db) uid id (r req)) o (ok-status o))
 ; direct-upload's 500 (storage refusing the upload it has just made) cannot happen: storage-direct-readable
 (summary app-direct-upload-status direct-upload ((d db) uid (r req)) o (ok-status o))
+(summary app-sync-get-status sync-get ((d db) uid) o (ok-status o))
+(summary app-sync-post-status sync-post ((d db) uid (r req)) o (ok-status o))
 (summary app-confirm-upload-status confirm-upload ((d db) uid id (r req)) o (ok-status o))
 (summary app-pub-status run-pub ((d db) (x proute) (r req) (a session.auth)) o (ok-status o))
 (summary app-priv-status run-priv ((d db) (x aroute) uid (r req) (a session.auth)) o (ok-status o))
@@ -783,6 +828,7 @@
       (let au (. post author (post.get d1 pid))
         (bytes.cat3 (tb (live.topic (ch-posts) au)) (tb (live.topic (ch-feed) au))
           (flat (follows.by-to.count d1 au) k (tb (live.topic (ch-feed) (. follows from (follows.by-to.nth d1 au k))))))))))))
+(def tz-js () bytes "document.cookie='tz='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)+';path=/;samesite=lax';\n") ; the home page's: the island has its own socket
 (def live-js () bytes "document.cookie='tz='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)+';path=/;samesite=lax';
 (function(){var ul=document.querySelector('ul.feed'),last=0;if(ul&&ul.firstElementChild)last=+ul.firstElementChild.id.slice(5);
 function go(){var ws=new WebSocket((location.protocol=='https:'?'wss://':'ws://')+location.host+'/cable');
@@ -823,7 +869,7 @@ ws.onclose=function(e){setTimeout(go,e.code==1008?60000:2000)}}go()})();
 (def post-message ((d db) (p post)) json ; the post as JSON, with its rendered list item for pages
   (json.obj (jf+ (jf+ (jf+ (jf "id" (json.int (. post id p))) (jf "author" (json.str (user-name d (. post author p)))))
                       (jf+ (jf "at" (json.int (. post at p))) (jf "body" (json.str (. post body p)))))
-                 (jf "html" (json.str (html.bytes (post-item d p (new view (i18n.en) (tz.zone "UTC")))))))))
+                 (jf "html" (json.str (html.bytes (post-item d p (new view (i18n.en) (zone.utc)))))))))
 ; a feed entry goes out only if the viewer may see it in their feed: their own post or one by someone they follow
 (def feed-message ((d db) pid) bytes (live.message "feed" (post-message d (post.get d pid))))
 (def feed-piece ((d db) viewer pid) bytes (if (keep d pid viewer 1) (feed-message d pid) ""))
