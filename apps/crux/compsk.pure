@@ -1,5 +1,5 @@
 ; Competitions, part 3d: the staff's climbs, divisions and competitors (CompetitionAdmin::ClimbsController, DivisionsController, CompetitorsController).
-; Loaded after compsu.pure; compsu-calls falls through to compsk-calls, which falls through to profile-calls.
+; Loaded after compsu.pure; compsu-calls falls through to compsk-calls, which falls through to compse-calls.
 ;; ---- shared
 (def ck-id ((x cx)) (route.id (. cx q x) 8)) ; the :id after manage/climbs|divisions|competitors
 (def rec-404 ((x cx)) http.tx (fail (. cx db x) 404 (api-error x "not_found.record")))
@@ -212,4 +212,4 @@
             (if (bytes.eq (route.seg q 8) "reorder") (dv-reorder x c) (== (len (route.seg q 8)) 0) (dv-create x c) (bytes.eq last "update") (dv-update x c) (dv-destroy x c))
           (bytes.eq (. http.request method q) "GET") (if (bytes.eq last "score_changes") (cp-changes x c) (cp-index x c))
           (bytes.eq last "update") (cp-update x c) (bytes.eq last "remove") (cp-set x c "removed") (cp-set x c "active")))))
-      (profile-calls x))))
+      (compse-calls x))))
