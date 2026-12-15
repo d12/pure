@@ -713,7 +713,7 @@ typedef struct { H k; int r; char *cex; } PV; static PV *pv; static int npv, cap
  * the encoder and the solver).  The key names the claim's whole closure and every summary it may assume, so a recorded
  * verdict is a fact about exactly this code: proved, bounded and refuted are kept.  Unknown and outside the fragment are
  * kept too: each is a failure wherever it is read, so a recorded one can never let a claim pass, and asking the solvers
- * again with the same closure spends their whole budget (20 s per claim on apps/crux's codec claims) to answer the same.
+ * again with the same closure spends their whole budget (20 s per claim on crux-app-pure's codec claims) to answer the same.
  * PURE_PROOF_RETRY=1 asks them again (after a solver change that keeps PURE_BUILD_ID, or on a faster machine).
  * record: key 16, verdict 4, model length 4, model.  PURE_PROOF_CACHE=off (any value) proves everything again. */
 static int pcx_on = -1; static u64 pcx_hits, pcx_open; /* pcx_open: unknown or outside-fragment verdicts reused */

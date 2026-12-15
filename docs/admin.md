@@ -135,7 +135,7 @@ create, delete, the refusals: no reason, a failed check, a held unique value, a 
 missing parent, a restricted delete; a composite key; option fields; the audit page; `T.valid` after admin writes; encrypted fields masked on the list, the page, the form and in entries, revealed
 only by a POST with a reason, which is logged, and kept when the form leaves them empty; search, scoped search, paging
 that keeps the filter; batch actions, batch deletes, a batch refused whole when one row fails, the refusals; the
-dashboard) and 7 of `framework/admin.pure`. On Crux's 27 generated tables (`apps/crux/schema.pure`) the generator
+dashboard) and 7 of `framework/admin.pure`. On Crux's 27 generated tables (`crux-app-pure/schema.pure`) the generator
 writes 331 KB that loads, type-checks and renders the dashboard in 0.26 s (`pure test`, sandbox Xeon).
 
 ## Limits

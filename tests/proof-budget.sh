@@ -21,37 +21,6 @@ row lib/gmail.pure gmail-5xx-maybe-sent 20                 # decided by the guar
 row lib/jobs.pure jobs-lost-lease-noop 10                  # 25-32 s, then 6 s; 19 ms once compared with bytes-same
 row framework/ui.pure bounded-ui-event-kind-has-no-tab 20  # bounded-*: no Z3 on the full attempts (20-80 s)
 row lib/math.pure math-popcount-complement 10              # unknown before the negated-bit rewrite
-# keys of one table told apart past their shared literal prefix; Z3 proved it only early in a run (own: unknown)
-row apps/crux/test.pure climb_list_climbs.save-finds 30 own
 row examples/fold.pure fold-count-at-most-all 20         # rank/count bounds as axioms; inference queries 2 s, no Z3 (31 s)
 row examples/app/feed.pure storage 10                     # 38 s: Z3 fed every definition after a fallback; lost-lease via bytes.eq
-# the Crux edit loop with proofs on: 3 edits (an error message, an equivalent rewrite, the message restored)
-f=apps/crux/test.pure; L=$(sed -n '1s/^; load: //p' $f); c=$(mktemp -d); e=$(mktemp); s=$(date +%s.%N)
-python3 - apps/crux/crux.pure $e <<'PY'
-import sys
-src = open(sys.argv[1]).read()
-def form(name):
-    i = src.index('(def ' + name + ' '); d = 0; j = i; s = False; esc = False
-    while True:
-        ch = src[j]
-        if s: esc, s = (False, s) if esc else (ch == '\\', ch != '"')
-        elif ch == '"': s = True
-        elif ch == ';':
-            while src[j] != '\n': j += 1
-        elif ch == '(': d += 1
-        elif ch == ')':
-            d -= 1
-            if d == 0: return src[i:j + 1]
-        j += 1
-a, b = form('api-send'), form('day-of')
-a2 = a.replace('"send_date must be valid date"', '"send_date must be a valid date"')
-b2 = b.replace('(if (== t (pg.none)) (pg.none) (time.days t))', '(if (!= t (pg.none)) (time.days t) (pg.none))')
-assert a2 != a and b2 != b, 'edit anchors moved: update tests/proof-budget.sh'
-open(sys.argv[2], 'w').write(a2 + '\n' + b2 + '\n' + a + '\n')
-PY
-[ $? = 0 ] || { echo "FAIL  crux edit loop: could not build the edits"; exit 1; }
-PURE_CACHE=$c timeout 60 $PURE session $L $f $e > /dev/null 2>&1; r=$?; t=$(echo "$(date +%s.%N) - $s" | bc); rm -rf $c $e
-if [ $r = 124 ]; then echo "SLOW  crux edit loop with proofs: over the 60 s budget"; bad=1
-elif [ $r != 0 ]; then echo "FAIL  crux edit loop with proofs: exit $r"; bad=1
-else printf 'ok    %-32s %6.1f s (budget 60 s)\n' "crux edit loop with proofs" $t; fi
 exit $bad
