@@ -40,6 +40,8 @@ Any entry (`main`, a flow step, `--tick FN`) may take one more parameter, last: 
 - an int field whose value is not an integer;
 - `--config` with no entry taking a config record, or two entries taking different config records.
 
+`--config-env` fills every field no file sets from the environment: the field's name upper-cased, `-` and `.` as `_` (`admin-token` from `ADMIN_TOKEN`), with the exact bytes (no trimming). It needs no file, so `pure serve APP main --config-env` is the twelve-factor form. A field neither a file nor the environment sets is refused at startup, naming the variable. A token the program must compare with a request (an API or admin token from the deployment) is a setting in this sense; a key that signs or encrypts stays a `--key`.
+
 The record is built once, before the workers fork, outside the arena and the database heap, so it is immutable and shared like a string literal: a call pays nothing for it, and a value from it can be stored in the database as a string literal can. It is an argument, so the entry stays a pure function of its inputs: a test passes a literal record (`(new config "test" "https://feed.test" 1 3600000)`), and proofs quantify over every config.
 
 **Secrets are not config.** A setting is a value: it can reach a response, a log line or the database. Anything secret stays in the runtime and never becomes a value: signing keys through `--key NAME=FILE` and `(mac name msg)` (`docs/web.md`), and credentials for outgoing calls through `--sign` (AWS keys, OAuth refresh tokens, bearer tokens from the environment; `docs/effects.md`). This is the split Rails draws between `config/environments/*.rb` and `credentials.yml.enc`, except that here a secret cannot be read by the program at all.
