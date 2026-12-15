@@ -111,11 +111,21 @@ static int sample_claim(Def *p, int n, int secs, char *cex, int cexcap, int *ran
  * `pure test examples/app/feed.pure` needs no hand-built file list.  A path is tried from the working directory,
  * then from each parent of the naming file's directory (the repository root, wherever the command runs). */
 static char **ll_out, **ll_seen; static int ll_n, ll_ns;
+/* last, the toolchain root (two levels above this executable, build/pure): a program outside the repository names
+ * `lib/text.pure` the same way, with no copies and no absolute paths */
+static int ll_root(char *out, size_t n) {
+    char e[4096], r[PATH_MAX]; if (os_self_exe(e, sizeof e) || !realpath(e, r)) return 0;
+    for (int up = 0; up < 2; up++) { char *q = strrchr(r, '/'); if (!q || q == r) return 0; *q = 0; }
+    snprintf(out, n, "%s", r); return 1;
+}
 static char *ll_find(const char *name, const char *from) {
     if (name[0] == '/' || access(name, R_OK) == 0) return strdup(name);
-    char dir[4096]; snprintf(dir, sizeof dir, "%s", from); char *sl = strrchr(dir, '/'); if (!sl) return 0; *sl = 0;
-    for (;;) { char c[8192]; snprintf(c, sizeof c, "%s/%s", dir, name); if (access(c, R_OK) == 0) return strdup(c);
-        char *q = strrchr(dir, '/'); if (!q || q == dir) return 0; *q = 0; }
+    char dir[PATH_MAX], c[8192]; if (!realpath(from, dir)) snprintf(dir, sizeof dir, "%s", from); char *sl = strrchr(dir, '/');
+    if (sl) { *sl = 0;
+        for (;;) { snprintf(c, sizeof c, "%s/%s", dir, name); if (access(c, R_OK) == 0) return strdup(c);
+            char *q = strrchr(dir, '/'); if (!q || q == dir) break; *q = 0; } }
+    if (ll_root(dir, sizeof dir)) { snprintf(c, sizeof c, "%s/%s", dir, name); if (access(c, R_OK) == 0) return strdup(c); }
+    return 0;
 }
 static void ll_add(const char *path, int depth) {
     char rp[PATH_MAX]; if (!realpath(path, rp)) die("cannot read %s", path);
@@ -125,7 +135,7 @@ static void ll_add(const char *path, int depth) {
     if (depth < 64 && !strncmp(line, "; load: ", 8)) { char *w[256]; int nw = 0;
         for (char *t = strtok(line + 8, " \t\r\n"); t && nw < 256; t = strtok(0, " \t\r\n")) w[nw++] = t;
         for (int i = 0; i < nw; i++) { char *q = ll_find(w[i], path);
-            if (!q) die("%s: ; load: %s not found (tried the working directory and each parent of the file's)", path, w[i]);
+            if (!q) die("%s: ; load: %s not found (tried the working directory, each parent of the file's, and the toolchain root)", path, w[i]);
             ll_add(q, depth + 1); free(q); } }
     ll_out = realloc(ll_out, (ll_n + 1) * sizeof *ll_out); ll_out[ll_n++] = strdup(path);
 }

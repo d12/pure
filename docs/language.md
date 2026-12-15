@@ -1,6 +1,6 @@
 # Pure for agents: the one-page reference
 
-Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure`, so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
+Read this before writing Pure. It is the working subset of `docs/design.md` (the full reference, 180 KB). Every snippet here is in `examples/language.pure` (section 7's in `examples/tally.pure`), so `build/pure test examples/language.pure` and `build/pure prove examples/language.pure` check it.
 
 ## 1. Find your way before you read files
 
@@ -29,7 +29,7 @@ Library names: `build/pure map lib/bytes.pure bytes.` lists the byte-string API,
 
 ## 2. Files, loading, names
 
-- **`; load:` lines.** A file's first line `; load: lib/bytes.pure framework/http.pure` names the files it needs. Every `pure` command loads them first, transitively and each once, so `build/pure test examples/app/feed.pure` is the whole command. Paths are tried from the working directory, then from each parent of the file's directory. `PURE_LOAD_LINES=0` turns this off.
+- **`; load:` lines.** A file's first line `; load: lib/bytes.pure framework/http.pure` names the files it needs. Every `pure` command loads them first, transitively and each once, so `build/pure test examples/app/feed.pure` is the whole command. Paths are tried from the working directory, then from each parent of the file's directory, then from the toolchain root (the directory above `build/pure`), so a program anywhere on disk writes `; load: lib/text.pure` with no copies. `PURE_LOAD_LINES=0` turns this off.
 - **One flat store.** All files load into one global namespace. Defining the same name twice is an error. This includes test and claim names, so prefix them (`app-...`, `xt-...`).
 - **Library prefixes.** Library names carry a prefix: `bytes.find`, `json.obj`. A file that starts with `(module P)` may write `.x` for `P.x` (`docs/modules.md`).
 - **No imports, no dynamic dispatch.** Calls resolve statically by name.
@@ -128,7 +128,39 @@ Changing a table's fields, key or indexes changes its stored layout and needs a 
   - do not give a status summary to a handler you want to prove claims about its writes for (`delete-post` has none, for that reason);
   - if you add a handler under a router that has a summary, add the handler's summary too, or the router's summary will read its whole body.
 
-## 7. Commands (from the repository root; `make` builds `build/pure`)
+## 7. A command-line program, and the library it needs
+
+A program never does I/O: it returns the effects it wants and the runtime calls it again with the results (`docs/programs.md` lists every field; you rarely need more than below). Copy `examples/tally.pure`: it reads the file named on the command line, sets exit codes, and is the whole pattern.
+
+```
+(rec ta.in (args (arr bytes)) (step int) (files (arr sys.file)))                  ; fields bound by name; add stdin, env, ...
+(rec ta.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)))     ; stdout, stderr, exit code
+(def ta.main ((x ta.in)) ta.out ...)
+;   step 0: check args; to read files return (new ta.out "" "" 0 1 paths)          ; again 1 + read: call me back
+;   step 1: (. ta.in files x) holds one (sys.file path ok data) per path, in order
+```
+
+```
+build/pure build prog.pure ta.main -o prog     # a native executable (ms to build): put this in `build`, then exec ./prog
+build/pure run prog.pure ta.main ARGS...       # or run from source (compiles on each start)
+```
+
+The library functions a text-processing program needs (`build/pure map lib/text.pure text.` prints any module's API with one-line docs):
+
+| Need | Call |
+|---|---|
+| lines, fields, words | `sys.lines s` (drops `\n`/`\r\n`), `sys.split s 58` (by byte), `text.split s ", "`, `text.split-once`, `sys.words s` |
+| trim, case, find | `bytes.trim`, `text.trim-left`, `text.trim-right`, `bytes.find s p`, `text.find-from`, `bytes.starts-with`, `bytes.ends-with`, `text.replace`, `bytes.to-lower` |
+| numbers | `bytes.is-int`, `bytes.parse-int`, `bytes.format-int`, `text.group-digits n ","` (1,234,567), `text.pad-left s w 32`, `text.pad-right`, `text.repeat` |
+| join | `bytes.join parts`, `text.join parts sep`, `bytes.cat3`/`cat4`, `sys.unlines` (each line + `\n`) |
+| arguments | `sys.option args "--n" "default"`, `sys.option-int`, `sys.flag`, `sys.positional args (arr 1 i "--n")` (options with values named) |
+| sorting (stable) | `sort.bytes a`, `sort.ints a`, `sort.order-bytes a` / `sort.order-ints a` (the permutation), then `sort.then-bytes`; `sort.unique-bytes`, `sort.group-bytes` |
+| UTF-8 | `utf8.count`, `utf8.slice`, `utf8.truncate` (`lib/utf8.pure`) |
+| maps, sets | sorted arrays + `sort.lower-bytes` (binary search), or `lib/map.pure` |
+
+**Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix (`hint: add 2 ) at the end of the line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
+
+## 8. Commands (from the repository root; `make` builds `build/pure`)
 
 ```
 build/pure map FILE [NAME...]                              # plan (section 1)
@@ -138,6 +170,7 @@ build/pure debug FILE '(expr)'                             # evaluate an express
 build/pure debug FILE --test NAME                          # replay one test
 build/pure run FILE FN ARGS...                             # run a function, or a program entry (docs/programs.md)
 build/pure fmt --check FILE                                # canonical layout; --parens finds misplaced parens
+build/pure fmt --fix-parens FILE                           # repair miscounted close parens (section 7)
 make app-feed | make app-draw                              # an app's whole suite, as CI runs it
 ```
 
@@ -148,7 +181,7 @@ make app-feed | make app-draw                              # an app's whole suit
   - A CLI program is `(def P.main ((x P.in)) P.out)` (`docs/programs.md`).
   - A browser front end is a step function compiled by `pure wasm --step` (`docs/frontend-wasm.md`).
 
-## 8. Where to read more
+## 9. Where to read more
 
 | Subject | File |
 |---|---|
