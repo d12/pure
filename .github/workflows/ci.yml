@@ -54,6 +54,37 @@ jobs:
       - if: steps.plan.outputs.browser == 'true' && steps.chromium.outputs.cache-hit != 'true'
         run: npx -y playwright@1.63.0 install --with-deps chromium
       - run: python3 tools/verify.py --only apps/excalidraw/ --only tests/excalidraw
+  # Performance regression guard (docs/perf.md): instructions retired under valgrind for kernels, requests, compile,
+  # the edit loop and proofs, plus exact cache and selection counts, against bench/perf-baseline.json (±3%).  Counts,
+  # not times, so a busy runner cannot flake it.  Skipped (valgrind not even installed) when the binaries and every
+  # file it measures are as they were at the last pass.
+  # Pinned image: its glibc has its own section in the baseline (tools/perf.py HOST).
+  perf:
+    name: Performance (instruction counts)
+    runs-on: ubuntu-26.04
+    env:
+      PURE_PERF_STAMP: ${{ github.workspace }}/.perf/pass
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/compiler
+      - uses: actions/cache@v4
+        with:
+          path: .perf
+          key: perf-pass-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: perf-pass-
+      - id: need
+        run: python3 tools/perf.py --needed >> "$GITHUB_OUTPUT"
+      - if: steps.need.outputs.needed == 'true'
+        run: sudo apt-get install -y -q valgrind || (sudo apt-get update -q && sudo apt-get install -y -q valgrind)
+      # what it measured is the artifact `tools/perf.py --update-from-ci` takes as the runner's baseline
+      - if: steps.need.outputs.needed == 'true'
+        run: python3 tools/perf.py --out "$RUNNER_TEMP/perf.json"
+      - if: always() && steps.need.outputs.needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-measured
+          path: ${{ runner.temp }}/perf.json
+          retention-days: 7
   # Main only: every example's tests and claims, then the compiler, AWS-LC and those results as the artifact a new agent
   # container restores (`make warm`, tools/warm.py), so it neither builds AWS-LC nor re-proves what main proved.
   # Off every pull request's path.  No concurrency group: a queued job superseded by a newer push is cancelled, which
