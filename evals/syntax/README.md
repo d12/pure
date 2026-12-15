@@ -45,7 +45,7 @@ Written code: base 34.5 KB over 4 runs, dense 32.3 KB, short 33.9 KB, rust 33.3 
 - **What moved the numbers is reading less:** the 11 KB page against the 22 KB one is -16% wall time, -12% tokens and
   -2 calls on this probe, in either notation. The cut sections (map, load paths, CLI programs, summaries, commands)
   are ones a small write task does not need but an app build does, so that lever needs checking on the app evals
-  before it changes `docs/language.md`.
+  before it changes `docs/language.md`. Checked the same day on ledger (`evals/results.md`, lean page): a 17.7 KB page against 21.6 KB gave no gain (267 s/101k against 249 s/98k, three builds each), because the 11 KB page had dropped sections an app build reads. Not shipped.
 
 ## Reproducing
 
