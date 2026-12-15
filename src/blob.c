@@ -83,6 +83,7 @@ static void fs_rescan(void) {
     for (int i = n0; i < fs_n; i++) { FsE *o = fs_by_key(fs_e[i].k, fs_e[i].kn); if (o) o->cur = 0; }
     free(fs_byk); free(fs_byh); fs_byk = fs_byh = 0; fs_index();
 }
+static void fs_rescan_now(void) { fs_last = 0; fs_rescan(); } /* pure serve --swap: a release's files move with its code */
 static FsE *fs_by_hash(const u8 *h) { if (!fs_n) return 0; u64 x; memcpy(&x, h, 8); for (u64 j = x & fs_mask; fs_byh[j] >= 0; j = (j + 1) & fs_mask) if (!memcmp(fs_e[fs_byh[j]].h, h, 32)) return &fs_e[fs_byh[j]]; return 0; }
 static i64 file_ref_prim(i64 nm, i64 path) {
     size_t a = *(i64 *)nm, b = *(i64 *)path; if (!fs_n || a + 1 + b > 8400) return blob_bytes(0, 0); char k[8400]; memcpy(k, (u8 *)nm + 8, a); k[a] = '/'; memcpy(k + a + 1, (u8 *)path + 8, b);
