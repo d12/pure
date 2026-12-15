@@ -1,0 +1,28 @@
+; load: lib/bytes.pure lib/sys.pure lib/diff.pure
+; diff and patch as one command:
+;   pure run ... examples/diff.pure dx.main OLD NEW [-U N]     a unified diff (exit 1 when the files differ, as diff -u)
+;   pure run ... examples/diff.pure dx.main --apply FILE PATCH the patched file on stdout (exit 1 naming the hunk that fails)
+; Step 0 asks to read the two files, step 1 answers from their contents.
+(rec dx.in (args (arr bytes)) (step int) (files (arr sys.file)))
+(rec dx.out (out bytes) (err bytes) (code int) (again int) (read (arr bytes)))
+(def dx.none () (arr bytes) (arr 0 i ""))
+(def dx.nf () sys.file (new sys.file "" 0 ""))
+(def dx.answer ((a (arr bytes)) (fs (arr sys.file))) dx.out
+  (lets f0 (get fs 0 (dx.nf)) f1 (get fs 1 (dx.nf)) d0 (. sys.file data f0) d1 (. sys.file data f1)
+    (if (not (. sys.file ok f0)) (new dx.out "" (bytes.cat3 "diff: cannot read " (. sys.file path f0) "\n") 2 0 (dx.none))
+    (if (not (. sys.file ok f1)) (new dx.out "" (bytes.cat3 "diff: cannot read " (. sys.file path f1) "\n") 2 0 (dx.none))
+    (if (sys.flag a "--apply")
+      (let g (diff.apply d0 d1)
+        (if (. diff.got ok g) (new dx.out (. diff.got out g) "" 0 0 (dx.none))
+          (new dx.out "" (bytes.cat3 "patch: hunk " (bytes.format-int (. diff.got hunk g)) " does not apply\n") 1 0 (dx.none))))
+      (let u (diff.unified d0 d1 (. sys.file path f0) (. sys.file path f1) (sys.option-int a "-U" 3))
+        (new dx.out u "" (> (len u) 0) 0 (dx.none))))))))
+(def dx.main ((x dx.in)) dx.out
+  (lets a (. dx.in args x) ps (sys.positional a (arr 1 i "-U"))
+    (if (!= (len ps) 2) (new dx.out "" "usage: diff OLD NEW [-U N] | --apply FILE PATCH\n" 2 0 (dx.none))
+      (if (== (. dx.in step x) 0) (new dx.out "" "" 0 1 ps) (dx.answer a (. dx.in files x))))))
+(def dx.t-run ((args bytes) (a bytes) (b bytes)) dx.out
+  (dx.main (new dx.in (sys.split args 32) 1 (arr 2 i (new sys.file (if (== i 0) "old" "new") 1 (if (== i 0) a b))))))
+(test dx-diff (let o (dx.t-run "old new" "a\nb\n" "a\nc\n") (and (== (. dx.out code o) 1) (bytes.eq (. dx.out out o) "--- old\n+++ new\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"))))
+(test dx-same (== (. dx.out code (dx.t-run "old new" "a\n" "a\n")) 0))
+(test dx-apply (bytes.eq (. dx.out out (dx.t-run "--apply old new" "a\nb\n" "@@ -2 +2 @@\n-b\n+c\n")) "a\nc\n"))
