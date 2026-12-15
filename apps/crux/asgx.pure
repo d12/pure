@@ -227,9 +227,11 @@
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/duplicate") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/copy")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/archive") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/unarchive")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/destroy")
-            (route.get q "/api/gyms/:gym/teams/:team/assignments/:id/series_preview") (route.get q "/api/gyms/:gym/teams/:team/assignments/:id/series") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/series_preview"))
+            (route.get q "/api/gyms/:gym/teams/:team/assignments/:id/series_preview") (route.get q "/api/gyms/:gym/teams/:team/assignments/:id/series") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/reschedule") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/series_preview"))
       (asgx-route x)
       (or (route.post q "/api/gyms/:gym/teams/:team/assignments/copy_week") (route.get q "/api/gyms/:gym/teams/:team/assignments/copy_week_preview")) (asgk-route x)
+      (or (route.get q "/api/gyms/:gym/teams/:team/assignments/week") (route.get q "/api/gyms/:gym/teams/:team/assignments/exercises")
+          (route.get q "/api/gyms/:gym/teams/:team/assignments/athletes/:membership_id")) (asgv-route x)
       (profile-calls x))))
 (def asgx-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
@@ -250,4 +252,5 @@
                   (bytes.eq s "unarchive") (asg-unarchive w a)
                   (bytes.eq s "series_preview") (series-preview w a)
                   (bytes.eq s "series") (series-grid w a)
+                  (bytes.eq s "reschedule") (series-reschedule w a)
                   (asg-destroy w a)))))))))))))))
