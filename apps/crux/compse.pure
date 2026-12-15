@@ -1,5 +1,5 @@
 ; Competitions, part 3e: test competitions (Competitions::TestCopy: .../manage/test and .../manage/clean_up) and the results CSV (Competitions::ResultsExport: .../manage/export).
-; Loaded after compsk.pure; compsk-calls falls through to compse-calls, which falls through to profile-calls.
+; Loaded after compsk.pure; compsk-calls falls through to compse-calls, which falls through to dues-calls.
 ;; ---- export
 (def ex-cell ((s bytes)) bytes ; a String cell: an apostrophe before =, +, -, @, tab or CR (SafeRows), then quoted as Ruby's CSV quotes
   (let c (bget s 0 0) (let v (if (or (== c 61) (== c 43) (== c 45) (== c 64) (== c 9) (== c 13)) (bytes.concat "'" s) s)
@@ -79,4 +79,4 @@
   (let q (. cx q x) (let ex (route.get q "/api/gyms/:gym/competitions/:competition/manage/export") (let ts (route.post q "/api/gyms/:gym/competitions/:competition/manage/test")
     (if (or ex ts (route.post q "/api/gyms/:gym/competitions/:competition/manage/clean_up"))
       (let c (ca-comp x) (if (<= (. competitions id c) 0) (ca-refuse x c) ex (comp-export x c) ts (test-create x c) (test-clean x c)))
-      (profile-calls x))))))
+      (dues-calls x))))))
