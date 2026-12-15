@@ -12,7 +12,7 @@
 #   - ids: each table's sequence is set to its highest id, so a new row gets max+1, as T.next-id does.
 # Outside calls the spec stubs (allow(Stripe::Event).to receive(:retrieve) ..., a stubbed Cloudflare upload) are kept in
 # order as "calls": the receiver, the method, the arguments and what the stub answered or raised, so the replay can give
-# the port's own outgoing calls the same answers.  Stripe objects are written as their hashes, a double by its name.
+# the port's own outgoing calls the same answers.  Stripe objects are written as their hashes, a double by its name and identity (ref).
 require "json"
 require "fileutils"
 require "active_support/testing/time_helpers"
@@ -29,7 +29,9 @@ module PureRecord
   class << self
     attr_accessor :n, :calls
 
-    def who(obj) = obj.is_a?(Module) ? obj.name.to_s : "#<#{obj.class.name}>"
+    def double?(v) = defined?(RSpec::Mocks::TestDouble) && v.is_a?(RSpec::Mocks::TestDouble)
+    # a double is named by its identity, so replay can put together what its stubbed methods answered (tools/replay.py)
+    def who(obj) = obj.is_a?(Module) ? obj.name.to_s : double?(obj) ? "double:#{obj.object_id}" : "#<#{obj.class.name}>"
     def skip?(obj) = obj.equal?(ENV) || obj.equal?(Time) || (obj.is_a?(Module) && obj.name.to_s.start_with?("Rails", "RSpec"))
 
     # a JSON-able value: Stripe objects as their hashes, doubles by name, anything else by its class and inspect
@@ -44,7 +46,7 @@ module PureRecord
       when Time, Date then v.iso8601
       else
         if defined?(Stripe::StripeObject) && v.is_a?(Stripe::StripeObject) then val(v.to_hash, depth + 1)
-        elsif defined?(RSpec::Mocks::TestDouble) && v.is_a?(RSpec::Mocks::TestDouble) then { "double" => v.instance_variable_get(:@name).to_s }
+        elsif double?(v) then { "double" => v.instance_variable_get(:@name).to_s, "ref" => v.object_id }
         elsif defined?(ActiveRecord::Base) && v.is_a?(ActiveRecord::Base) then { "record" => v.class.name, "id" => v.id }
         else { "object" => v.class.name, "inspect" => v.inspect.to_s[0, 200] }
         end
@@ -135,7 +137,8 @@ module PureRecord
     end
   end
 
-  # every call of a stubbed method passes through MethodDouble#proxy_method_invoked (VerifyingMethodDouble overrides it)
+  # every call of a stubbed method passes through MethodDouble#proxy_method_invoked (VerifyingMethodDouble overrides it
+  # and calls super, so prepending to MethodDouble alone records each call once)
   module StubCalls
     def proxy_method_invoked(obj, *args, &block)
       PureRecord.note_call(obj, method_name, args) { super }
@@ -147,4 +150,3 @@ end
 ActionDispatch::Integration::Session.prepend(PureRecord::Session)
 require "rspec/mocks"
 RSpec::Mocks::MethodDouble.prepend(PureRecord::StubCalls)
-RSpec::Mocks::VerifyingMethodDouble.prepend(PureRecord::StubCalls)
