@@ -734,6 +734,39 @@
 (def unlink-attempts ((d db) sid) db ; Send has_many climb_attempts, dependent: :nullify
   (let n (climb_attempts.by-send_id.count d sid) (let ts (arr n i (climb_attempts.by-send_id.nth d sid i))
     (for i 0 n e d (attempts-ok (climb_attempts.save e (with climb_attempts (get ts i (zero climb_attempts)) (send_id 0))) e)))))
+(def iso-day ((s bytes)) ; Date.iso8601 for a YYYY-MM-DD date: its day number, pg.none if it isn't one
+  (if (not (and (== (len s) 10) (== (bget s 4 0) 45) (== (bget s 7 0) 45))) (pg.none) (let t (time.parse-utc s (pg.none)) (if (== t (pg.none)) t (time.days t)))))
+(def pending-at ((d db) (c climbs) uid a) (arr int) ; ids of the user's attempts towards their next send (at angle a on an adjustable wall)
+  (let cid (. climbs id c) (let n (min (climb_attempts.by-climb_id-user_id.count d cid uid) 100000) (let ts (arr n i (climb_attempts.by-climb_id-user_id.nth d cid uid i))
+    (let k (search.compact (arr n i i) (arr n i (let t (get ts i (zero climb_attempts)) (and (<= (. climb_attempts send_id t) 0) (at-angle d c a (. climb_attempts angle t))))))
+      (arr (len k) i (. climb_attempts id (get ts (get k i 0) (zero climb_attempts)))))))))
+(def set-pending-count ((d db) (c climbs) uid day n a now at) db ; ClimbAttempt.set_pending_count!: new rows on the climber's session for the day, or drop the latest
+  (let want (max 0 (min 100 n)) (let have (pending-at d c uid a) (let cur (len have)
+    (if (> want cur)
+      (let s0 (session-of d uid (. climbs gym_id c) day now) (let sid (if (> (. climb_sessions id s0) 0) (. climb_sessions id s0) (climb_sessions.next-id d))
+      (let d1 (if (> (. climb_sessions id s0) 0) d (sessions-ok (climb_sessions.save d (with climb_sessions s0 (id sid) (local_date (time.iso-date day)))) d))
+        (for i 0 (- want cur) e d1 (attempts-ok (climb_attempts.save e (with climb_attempts (climb_attempts.blank) (id (climb_attempts.next-id e)) (climb_id (. climbs id c))
+          (user_id uid) (attempt_count 1) (created_at at) (updated_at at) (climb_session_id sid) (angle (if (angled-c d c) a (pg.none))))) e)))))
+      (let o (sort.order-ints-desc have) (for i 0 (- cur want) e d (climb_attempts.del e (get have (get o i 0) 0)))))))))
+(def first-send-at ((d db) (c climbs) uid a) sends ; the user's first (not repeat) send of the climb at angle a, id 0 if none
+  (let cid (. climbs id c) (for i 0 (min (sends.by-climb_id.count d cid) 100000) f (zero sends) (let s (sends.by-climb_id.nth d cid i)
+    (if (and (== (. sends user_id s) uid) (not (pg.yes (. sends repeat s))) (at-angle d c a (. sends angle s)) (or (== (. sends id f) 0) (< (. sends id s) (. sends id f)))) s f)))))
+(def api-attempts ((x cx)) http.tx ; POST /api/update_attempts_count {climb_id, attempts_count, angle, target, date}
+  (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let now (now-of x) (let raw (body-str q "climb_id") (let c (climbs.get d (body-int q "climb_id"))
+    (if (not (and (climbs.has d (. climbs id c)) (visible x c uid))) (fail d 404 (not-found x "climb" raw))
+      (not (can-log d c uid now)) (fail d 403 (api-error x "climbs.parents_read_only"))
+      (bad-angle d c (body-str q "angle")) (fail d 422 "angle must be one of the wall's angles")
+      (let n (params.to-i (body-str q "attempts_count")) (let a (angle-param d c (body-str q "angle")) (let fs (first-send-at d c uid a)
+        (let target (if (> (len (body-str q "target")) 0) (body-str q "target") (> (. sends id fs) 0) "first_send" "pending")
+        (if (or (< n 0) (> n 50)) (fail d 422 (api-error x "climbs.attempt_count_range"))
+          (bytes.eq target "pending")
+            (let day (if (> (len (body-str q "date")) 0) (iso-day (body-str q "date")) (eastern-day now))
+              (if (or (== day (pg.none)) (> day (+ (time.days now) 1))) (fail d 422 "date must be a date (YYYY-MM-DD), not in the future")
+                (let d1 (set-pending-count d c uid day n a now (client-time x)) (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x))))))
+          (bytes.eq target "first_send")
+            (if (== (. sends id fs) 0) (fail d 422 (api-error x "climbs.not_sent_yet"))
+              (let d1 (set-send-count d fs (max n 1) (client-time x)) (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x)))))
+          (fail d 422 "target must be pending or first_send"))))))))))))))
 (def api-unsend ((x cx)) http.tx ; POST /api/destroy_send/:id: the viewer's own send
   (let d (. cx db x) (let s (sends.get d (route.id (. cx q x) 3)) (let uid (. cx uid x)
     (if (not (and (sends.has d (. sends id s)) (== (. sends user_id s) uid))) (fail d 404 (not-found x "send" (route.seg (. cx q x) 3)))
@@ -1310,6 +1343,7 @@
     (route.post q "/api/gyms/:gym_slug/unfollow") (api-follow x 0)
     (route.post q "/api/send_climb/:id") (api-send x)
     (route.post q "/api/destroy_send/:id") (api-unsend x)
+    (route.post q "/api/update_attempts_count") (api-attempts x)
       (climb-extras x)))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
