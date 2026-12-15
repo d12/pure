@@ -59,14 +59,11 @@
     (profile_image_url (profile-image u im)) (showPatreonBadge (and (. users display_patreon_badge u) (perks u)))
     (have_declined_onboarding (if self (. users have_declined_onboarding u) (json.none))) (swipe_animations_enabled (if self (. users swipe_animations_enabled u) (json.none)))
     (send_animations_enabled (if self (. users send_animations_enabled u) (json.none))) (compact_mode (if self (. users compact_mode u) (json.none)))
-    (last_pestered_about_patreon_at (if self (iso (. users last_pestered_about_patreon_at u)) ""))
-    (notified_about_sticker_giveaway_at (if self (iso (. users notified_about_sticker_giveaway_at u)) "")))))
+    (last_pestered_about_patreon_at (if self (make option<bytes> some (iso (. users last_pestered_about_patreon_at u))) (make option<bytes> none)))
+    (notified_about_sticker_giveaway_at (if self (make option<bytes> some (iso (. users notified_about_sticker_giveaway_at u))) (make option<bytes> none))))))
 ; the user's JSON: SELF_ONLY fields only on the viewer's own user, where a null one is still there
 (def user-obj ((d db) (u users) (im bytes) me now) json
-  (let r (user-shape d u im me now) (json.obj (json.f+ (S.SerializedUser.fields r)
-    (if (or (!= (. users id u) me) (== me (guest-id))) (json.nofields)
-      (json.f+ (if (== (len (. S.SerializedUser last_pestered_about_patreon_at r)) 0) (json.f "last_pestered_about_patreon_at" (json.null)) (json.nofields))
-        (if (== (len (. S.SerializedUser notified_about_sticker_giveaway_at r)) 0) (json.f "notified_about_sticker_giveaway_at" (json.null)) (json.nofields))))))))
+  (json.obj (S.SerializedUser.fields (user-shape d u im me now))))
 (def current-user ((d db) (u users) (im bytes)) S.SerializedCurrentUser ; the viewer, as they see themselves (CurrentUserBlueprint)
   (let theme (if (and (perks u) (>= (perks-tier u) 2)) (or-default (. users theme u) "classic") "classic")
   (with S.SerializedCurrentUser (S.SerializedCurrentUser.default)
@@ -297,12 +294,17 @@
 (def team-unsent ((d db) tid cid) ; no athlete of the team (with access) has sent the climb
   (not (for i 0 (team_memberships.by-team.count d tid) h 0 (or h (let m (team_memberships.by-team.nth d tid i)
     (and (and (bytes.eq (. team_memberships role m) "athlete") (tm-ok d m)) (> (sends.by-user-climb.count d (. team_memberships user_id m) cid) 0)))))))
+(def team-read-only ((d db) tid uid now) ; Teams::Access.read_only_climb_team_ids includes tid: a parent following the team
+  (and (and (teams.has d tid) (and (team_memberships.has-by-team_id-user_id d tid uid) (let m (team_memberships.by-team_id-user_id d tid uid) (and (bytes.eq (. team_memberships role m) "guardian") (tm-ok d m)))))
+    (and (sees-team d uid tid now) (not (manages-teams d uid (gyms.get d (. teams gym_id (teams.get d tid))) now)))))
+(def can-log ((d db) (c climbs) uid now) (or (<= (. climbs team_id c) 0) (not (team-read-only d (. climbs team_id c) uid now)))) ; Teams::Access.can_log_climb?
+(def supported-angle ((d db) (c climbs) a) ; Climb#supported_angles includes a
+  (and (angled-c d c) (or (== a (. climbs angle c)) (in-ints (pg-ints (. gym_walls angles (gym_walls.get d (. climbs gym_wall_id c)))) a))))
 (def team-json ((d db) tid uid now) json ; ClimbTeamBlueprint (internal): only on team climbs
   (if (not (teams.has d tid)) (json.null) (let t (teams.get d tid)
     (S.SerializedClimbTeam.json (with S.SerializedClimbTeam (S.SerializedClimbTeam.default) (id tid) (accent_color (or-default (. teams accent_color t) "#2563EB"))
       (archived (!= (. teams archived_at t) (pg.none))) (emoji (or-default (. teams emoji t) "🧗")) (name (. teams name t)) (slug (. teams slug t))
-      (viewer_read_only (and (and (team_memberships.has-by-team_id-user_id d tid uid) (let m (team_memberships.by-team_id-user_id d tid uid) (and (bytes.eq (. team_memberships role m) "guardian") (tm-ok d m))))
-        (and (sees-team d uid tid now) (not (manages-teams d uid (gyms.get d (. teams gym_id t)) now))))))))))
+      (viewer_read_only (team-read-only d tid uid now)))))))
 ;; ---- minors on teams (Teams::MinorPrivacy): hidden from everyone outside their teams
 (def minor-row ((d db) (m team_memberships) now) ; minor?: an active athlete under 18 (no birth year: unless the team is an adult one), or a child profile
   (and (and (bytes.eq (. team_memberships status m) "active") (bytes.eq (. team_memberships role m) "athlete"))
