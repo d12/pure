@@ -708,7 +708,7 @@
   (let d1 (if (> (. climb_sessions id s0) 0) d (sessions-ok (climb_sessions.save d (with climb_sessions s0 (id sid))) d))
   (let id (sends.next-id d1) (let repeat (> (sends-at d1 c uid a) 0)
   (let row (with sends (sends.blank) (id id) (user_id uid) (climb_id (. climbs id c)) (created_at at) (updated_at now) (climb_session_id sid) (repeat repeat) (angle a))
-  (let d2 (claim-pending (case sends.saved (sends.save d1 row) (ok (x) x) (taken (i) d1)) c uid a id now)
+  (let d2 (ag-refresh (claim-pending (case sends.saved (sends.save d1 row) (ok (x) x) (taken (i) d1)) c uid a id now) (. climbs id c) a "" 1 now) ; refresh_angle_grade
   (let d3 (if (or (bytes.eq (. climbs climb_type c) "competition") (> (. climbs team_id c) 0) (child-profile d2 uid)) d2 ; Send#hidden_from_gym?
             (add-points d2 uid (. climbs gym_id c) "send" now))
   (let u (user-row d3 uid) (let d4 (users-ok (users.save d3 (with users u (cm_climbed (+ (nz (. users cm_climbed u)) 457)) (updated_at now))) d3) ; update_cm_climbed
@@ -735,7 +735,7 @@
   (let d (. cx db x) (let s (sends.get d (route.id (. cx q x) 3)) (let uid (. cx uid x)
     (if (not (and (sends.has d (. sends id s)) (== (. sends user_id s) uid))) (fail d 404 (not-found x "send" (route.seg (. cx q x) 3)))
       (let c (climbs.get d (. sends climb_id s))
-        (let d1 (case climbs.saved (climbs.save (drop-send-items (sends.del d (. sends id s)) (. sends id s) (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d))
+        (let d1 (ag-refresh (case climbs.saved (climbs.save (drop-send-items (sends.del d (. sends id s)) (. sends id s) (. climbs id c)) (with climbs c (sends_count (max 0 (- (nz (. climbs sends_count c)) 1))))) (ok (y) y) (taken (i) d)) (. climbs id c) (. sends angle s) "" 1 (. http.request now (. cx q x)))
           (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x))))))))))
 (def api-latest-climb ((x cx)) http.tx ; GET /api/gyms/:gym_slug/latest_custom_climb: the newest active custom climb the viewer can see
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
@@ -798,16 +798,61 @@
     (ok-json d (json.obj (json.f "rating" (json.int (if (climb_ratings.has-by-climb_id-user_id d cid (. cx uid x)) (. climb_ratings rating (climb_ratings.by-climb_id-user_id d cid (. cx uid x))) 0))))))))
 (def proposals-of ((d db) cid uid) (arr climb_grade_proposals) (let n (climb_grade_proposals.by-climb_id.count d cid)
   (let k (search.compact (arr n i i) (arr n i (== (. climb_grade_proposals user_id (climb_grade_proposals.by-climb_id.nth d cid i)) uid))) (arr (len k) i (climb_grade_proposals.by-climb_id.nth d cid (get k i 0))))))
-(def calculated-grade ((d db) (c climbs)) bytes ; Climb#calculated_grade
-  (let g (graded d (. climbs gym_id c)) (let cid (. climbs id c) (let n (min (climb_grade_proposals.by-climb_id.count d cid) 5000)
-    (let a (grade-at g (. climbs author_proposed_grade c))
-    (let cnt (+ (>= a 0) (for i 0 n k 0 (if (>= (grade-at g (. climb_grade_proposals grade (climb_grade_proposals.by-climb_id.nth d cid i))) 0) (+ k 1) k)))
-    (let sum (+ (max a 0) (for i 0 n k 0 (+ k (max 0 (grade-at g (. climb_grade_proposals grade (climb_grade_proposals.by-climb_id.nth d cid i)))))))
-      (if (== cnt 0) "Ungraded" (. gym_grades name (get g (/ (+ (* sum 2) cnt) (* cnt 2)) (zero gym_grades)))))))))))
-(def regrade ((d db) cid) db ; recalculate_calculated_grade (the climb_regrade feed item is not ported)
+(def avg-grade ((g (arr gym_grades)) (author bytes) (gs (arr bytes))) bytes ; Climb#average_grade of author and gs, "" for nil
+  (let ai (grade-at g author)
+  (let cnt (+ (>= ai 0) (for i 0 (len gs) k 0 (if (>= (grade-at g (get gs i "")) 0) (+ k 1) k)))
+  (let sum (+ (max ai 0) (for i 0 (len gs) k 0 (+ k (max 0 (grade-at g (get gs i ""))))))
+    (if (== cnt 0) "" (. gym_grades name (get g (/ (+ (* sum 2) cnt) (* cnt 2)) (zero gym_grades))))))))
+(def prop-grades ((d db) cid a mode) (arr bytes) ; proposals' grades; mode 0 every angle, 1 at a or none, 2 at a
+  (let n (min (climb_grade_proposals.by-climb_id.count d cid) 5000) (let ps (arr n i (climb_grade_proposals.by-climb_id.nth d cid i))
+    (let k (search.compact (arr n i i) (arr n i (let pa (. climb_grade_proposals angle (get ps i (zero climb_grade_proposals))) (or (== mode 0) (== pa a) (and (== mode 1) (== pa (pg.none)))))))
+      (arr (len k) i (. climb_grade_proposals grade (get ps (get k i 0) (zero climb_grade_proposals))))))))
+(def proposals-at ((d db) (c climbs) uid a) (arr climb_grade_proposals) ; the user's suggestions, at angle a on an adjustable wall (Climb#at_angle)
+  (let all (proposals-of d (. climbs id c) uid) (let k (search.compact (arr (len all) i i) (arr (len all) i (at-angle d c a (. climb_grade_proposals angle (get all i (zero climb_grade_proposals))))))
+    (arr (len k) i (get all (get k i 0) (zero climb_grade_proposals))))))
+(def calculated-grade ((d db) (c climbs)) bytes ; Climb#calculated_grade: on an adjustable wall, from the proposals at the set angle (or none)
+  (let r (avg-grade (graded d (. climbs gym_id c)) (. climbs author_proposed_grade c) (prop-grades d (. climbs id c) (. climbs angle c) (if (angled-c d c) 1 0)))
+    (if (== (len r) 0) "Ungraded" r)))
+(def grade-there ((d db) (c climbs) a (author bytes)) bytes ; Climb#resolve_grade_at, "" for nil
+  (if (== a (. climbs angle c)) (if (ungraded-name (. climbs grade c)) "" (. climbs grade c))
+    (let g (graded d (. climbs gym_id c))
+      (if (bytes.eq (. climbs climb_type c) "official") (if (> (len author) 0) (avg-grade g author (arr 0 i "")) (avg-grade g "" (prop-grades d (. climbs id c) a 2)))
+        (avg-grade g author (prop-grades d (. climbs id c) a 2))))))
+(def angle-sends ((d db) cid a) (for i 0 (min (sends.by-climb_id.count d cid) 100000) k 0 (if (== (. sends angle (sends.by-climb_id.nth d cid i)) a) (+ k 1) k)))
+(def cag-ok ((s climb_angle_grades.saved) (d db)) db (case climb_angle_grades.saved s (ok (d2) d2) (taken (i) d)))
+(def ag-refresh ((d db) cid a (author bytes) keep now) db ; ClimbAngleGrade.refresh! (keep: author_grade: :keep)
+  (let c (climbs.get d cid)
+    (if (or (== a (pg.none)) (not (climbs.has d cid)) (not (angled-c d c))) d
+      (let has (climb_angle_grades.has-by-climb_id-angle d cid a)
+      (let row (if has (climb_angle_grades.by-climb_id-angle d cid a) (with climb_angle_grades (climb_angle_grades.blank) (id (climb_angle_grades.next-id d)) (climb_id cid) (angle a) (created_at now)))
+      (let au (if keep (. climb_angle_grades author_grade row) (ungraded-name author) "" author)
+      (let gr (grade-there d c a au) (let sc (angle-sends d cid a)
+        (if (and (not has) (== (len gr) 0) (== (len au) 0) (== sc 0) (== (len (prop-grades d cid a 2)) 0)) d
+          (and has (bytes.eq gr (. climb_angle_grades grade row)) (bytes.eq au (. climb_angle_grades author_grade row)) (== sc (. climb_angle_grades sends_count row))) d
+          (cag-ok (climb_angle_grades.save d (with climb_angle_grades row (grade gr) (author_grade au) (sends_count sc) (updated_at now))) d))))))))))
+(def set-author ((c climbs)) bytes (if (bytes.eq (. climbs climb_type c) "official") (. climbs grade c) (. climbs author_proposed_grade c)))
+(def sync-angle ((d db) (b climbs) cid now) db ; Climb's after_save sync_set_angle_grade and drop_angle_grades_off_wall; b: the climb before (id 0 when new)
+  (let c (climbs.get d cid) (let new (== (. climbs id b) 0)
+    (if (not (angled-c d c)) d
+      (let d1 (if (or (== (. climbs angle c) (pg.none)) (not (or new (!= (. climbs angle c) (. climbs angle b)) (not (bytes.eq (. climbs grade c) (. climbs grade b)))
+                  (not (bytes.eq (. climbs author_proposed_grade c) (. climbs author_proposed_grade b))) (!= (. climbs gym_wall_id c) (. climbs gym_wall_id b))))) d
+                (let moved (and (not new) (!= (. climbs angle c) (. climbs angle b)) (not (bytes.eq (. climbs climb_type c) "official")))
+                (let e (if moved (ag-refresh (regrade-only d cid now) cid (. climbs angle b) "" 1 now) d)
+                  (ag-refresh e cid (. climbs angle c) (set-author (climbs.get e cid)) 0 now))))
+        (if (or new (== (. climbs gym_wall_id c) (. climbs gym_wall_id b))) d1
+          (let ok (supported-angles d1 (climbs.get d1 cid)) (let n (climb_angle_grades.by-climb.count d1 cid)
+            (let gone (search.compact (arr n i (. climb_angle_grades id (climb_angle_grades.by-climb.nth d1 cid i))) (arr n i (not (in-ints ok (. climb_angle_grades angle (climb_angle_grades.by-climb.nth d1 cid i))))))
+              (for i 0 (len gone) e d1 (climb_angle_grades.del e (get gone i 0))))))))))))
+(def supported-angles ((d db) (c climbs)) (arr int) ; Climb#supported_angles (unsorted)
+  (if (not (angled-c d c)) (arr 0 i 0) (let w (pg-ints (. gym_walls angles (gym_walls.get d (. climbs gym_wall_id c))))
+    (if (== (. climbs angle c) (pg.none)) w (arr (+ (len w) 1) i (if (< i (len w)) (get w i 0) (. climbs angle c)))))))
+(def regrade-only ((d db) cid now) db ; recalculate_calculated_grade without its callbacks' feed item
   (let c (climbs.get d cid) (if (bytes.eq (. climbs climb_type c) "official") d
     (let g (calculated-grade d c) (if (bytes.eq g (. climbs grade c)) d
-      (case climbs.saved (climbs.save d (with climbs c (grade g))) (ok (d2) d2) (taken (i) d)))))))
+      (case climbs.saved (climbs.save d (with climbs c (grade g) (updated_at now))) (ok (d2) d2) (taken (i) d)))))))
+(def regrade ((d db) cid now) db ; recalculate_calculated_grade (the climb_regrade feed item is not ported); saving syncs the set angle's row
+  (let c (climbs.get d cid) (let d1 (regrade-only d cid (. climbs updated_at c))
+    (if (bytes.eq (. climbs grade (climbs.get d1 cid)) (. climbs grade c)) d1 (sync-angle d1 c cid now)))))
 (def proposals-ok ((s climb_grade_proposals.saved) (d db)) db (case climb_grade_proposals.saved s (ok (d2) d2) (taken (i) d)))
 (def api-propose-grade ((x cx)) http.tx ; POST /api/climbs/:climb_id/propose_grade {grade}: a grade of the gym, or none to withdraw
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let cid (. climbs id c) (let gname (body-str (. cx q x) "grade")
@@ -815,15 +860,15 @@
       (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
       (bad-angle d c (body-str (. cx q x) "angle")) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let ok (and (> (len gname) 0) (and (not (bytes.eq gname "Ungraded")) (>= (grade-at (grades d (. climbs gym_id c)) gname) 0)))
-      (let mine (proposals-of d cid uid) (let now (. http.request now (. cx q x))
+      (let a (angle-param d c (body-str (. cx q x) "angle")) (let mine (proposals-at d c uid a) (let now (. http.request now (. cx q x))
       (let d1 (if ok (proposals-ok (climb_grade_proposals.save d (if (> (len mine) 0) (with climb_grade_proposals (get mine 0 (zero climb_grade_proposals)) (grade gname) (updated_at now))
-                       (new climb_grade_proposals (climb_grade_proposals.next-id d) gname cid uid now now (pg.none)))) d)
+                       (new climb_grade_proposals (climb_grade_proposals.next-id d) gname cid uid now now a))) d)
                 (for i 0 (len mine) e d (climb_grade_proposals.del e (. climb_grade_proposals id (get mine i (zero climb_grade_proposals))))))
       (let d2 (case climbs.saved (climbs.save d1 (with climbs (climbs.get d1 cid) (climb_grade_proposals_count (climb_grade_proposals.by-climb_id.count d1 cid)))) (ok (z) z) (taken (i) d1))
-        (ok-json (regrade d2 cid) (json.empty-obj))))))))))))))
+        (ok-json (if (or (> (len mine) 0) ok) (ag-refresh (regrade d2 cid now) cid a "" 1 now) d2) (json.empty-obj)))))))))))))))
 (def api-get-proposal ((x cx)) http.tx ; GET /api/climbs/:climb_id/get_grade_proposal
   (let c (seen-climb x) (if (== (. climbs id c) 0) (no-climb x)
-    (let mine (proposals-of (. cx db x) (. climbs id c) (. cx uid x))
+    (let mine (proposals-at (. cx db x) c (. cx uid x) (angle-param (. cx db x) c (body-str (. cx q x) "angle")))
       (ok-json (. cx db x) (json.obj (json.f "grade" (if (> (len mine) 0) (json.str (. climb_grade_proposals grade (get mine 0 (zero climb_grade_proposals)))) (json.null)))))))))
 ; private notes on a climb (PrivateComment, subject Climb): only their writer sees them
 (def note-shape ((d db) (p private_comments) (im bytes)) S.SerializedPrivateComment
