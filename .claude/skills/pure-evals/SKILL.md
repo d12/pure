@@ -12,7 +12,7 @@ into a builder's workspace or toolchain.
 
 ## 1. Scope
 
-Default: every app (`ledger`, `tasks-api`, `shopping-list`, `bookings`) in every language (`pure`, `rust`, `python`): 12 builders. `bookings` is the hard one (a builder takes tens of minutes); the others are small.
+Default: every app (`ledger`, `tasks-api`, `shopping-list`, `bookings`, `bookings-changes`) in every language (`pure`, `rust`, `python`): 15 builders. `bookings-changes` is the change task (an existing codebase, four change requests); to see whether each change was right on its own, grade each `CHG-n` commit too (`git -C WORK worktree add DIR COMMIT`, then `grade.py` on DIR). `bookings` is the hard one (a builder takes tens of minutes); the others are small.
 If the person named apps or languages ("just the CLI", "Pure and Python"), use those. A full run takes roughly an hour
 or more and several million tokens; for a quick check, `ledger` alone is the smallest.
 

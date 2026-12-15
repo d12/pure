@@ -1,0 +1,15 @@
+#!/bin/sh
+# Starts the bookings server in the foreground (SPEC.md, Delivery).
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+PURE=@TOOLCHAIN@/build/pure
+TC=@TOOLCHAIN@
+: "${PORT:?PORT is required}" "${DATA_DIR:?DATA_DIR is required}"
+DATA_DIR=$(cd "$DATA_DIR" && pwd)
+mkdir -p "$DATA_DIR/db"
+printf 'admin = %s\n' "$(printf %s "${ADMIN_TOKEN:-}" | od -An -v -tx1 | tr -d ' \n')" > "$DATA_DIR/admin.conf"
+cd "$DATA_DIR"
+export PURE_CACHE="$DATA_DIR/.pure-cache"
+exec "$PURE" serve "$TC/lib/bytes.pure" "$TC/lib/json.pure" "$TC/lib/table.pure" "$TC/lib/time.pure" "$TC/lib/utf8.pure" \
+  "$TC/lib/sort.pure" "$TC/lib/sys.pure" "$TC/framework/http.pure" "$HERE/bookings.pure" main \
+  --frame frame --trap http.trap --db "$DATA_DIR/db" --config "$DATA_DIR/admin.conf" --port "$PORT" --workers 1
