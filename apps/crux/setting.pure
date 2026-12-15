@@ -42,12 +42,56 @@
     (let d1 (add-points d (. climbs poster_id c) (. climbs gym_id c) "post_climb" now)
       (if (not (bytes.eq (. climbs climb_type c) "custom")) d1
         (items-ok (activity_feed_items.save d1 (new-item d1 (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d1)))))
-(def save-climb ((d db) (before climbs) (c climbs) (tags (arr int)) settags uid now (im bytes)) http.tx
-  (let errs (climb-errors d c)
+(def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan bytes)) http.tx
+  (let errs (climb-errors d c0)
     (if (> (len errs) 0) (climb-invalid d errs)
-      (let d1 (climbs-ok (climbs.save d (with climbs c (updated_at now))) d)
+      (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0)
+      (let d1 (climbs-ok (climbs.save dp (with climbs c (updated_at now))) dp)
         (let d2 (if settags (set-tags d1 (. climbs id c) tags) d1)
-          (let d3 (published d2 before c now) (ok-json d3 (climb-json d3 (climbs.get d3 (. climbs id c)) uid im))))))))
+          (let d3 (published d2 before c now) (ok-json d3 (climb-json d3 (climbs.get d3 (. climbs id c)) uid im))))))))))
+; Climb's before_save callbacks: assign_wall_photo (WallPhoto.for_upload for the climb's photo) and update_image_focus_point
+(def photo-inputs-changed ((b climbs) (c climbs)) ; wall_photo_inputs_changed?
+  (or (== (. climbs id b) 0) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
+      (!= (. climbs original_image_width c) (. climbs original_image_width b)) (!= (. climbs original_image_height c) (. climbs original_image_height b))
+      (and (<= (. climbs wall_photo_id c) 0) (> (len (. climbs original_image_cloudflare_id c)) 0))))
+(def photo-wall ((d db) (c climbs)) ; the wall a climb's photo is filed under: its wall unless that is the default one
+  (let w (gym_walls.get d (. climbs gym_wall_id c)) (if (and (gym_walls.has d (. climbs gym_wall_id c)) (not (. gym_walls default_wall w))) (. gym_walls id w) 0)))
+(def climb-photo-db ((d db) (b climbs) (c climbs) now (scan bytes)) db ; then move_hold_scan_to_photo: the form's scan, if the photo has none
+  (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c) (let w (. climbs original_image_width c) (let h (. climbs original_image_height c)
+  (let d1 (if (not (photo-inputs-changed b c)) d (photo-upsert d gid img w h (photo-wall d c) now))
+    (if (not (and (usable-scan scan) (> w 0) (> h 0) (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d1 gid img))) d1
+      (let p (wall_photos.by-gym_id-cloudflare_image_id d1 gid img)
+        (if (and (> (len (. wall_photos predicted_holds_json p)) 0) (> (. wall_photos predicted_holds_width p) 0) (> (. wall_photos predicted_holds_height p) 0)) d1
+          (photos-ok (wall_photos.save d1 (with wall_photos p (predicted_holds_json scan) (predicted_holds_width w) (predicted_holds_height h) (updated_at now))) d1))))))))))
+(def was ((b climbs) v) (if (== (. climbs id b) 0) (pg.none) v)) ; a new climb's columns were all nil
+(def crop-changed ((b climbs) (c climbs))
+  (or (!= (. climbs original_image_crop_x1 c) (was b (. climbs original_image_crop_x1 b))) (!= (. climbs original_image_crop_x2 c) (was b (. climbs original_image_crop_x2 b)))
+      (!= (. climbs original_image_crop_y1 c) (was b (. climbs original_image_crop_y1 b))) (!= (. climbs original_image_crop_y2 c) (was b (. climbs original_image_crop_y2 b)))))
+(def climb-derived ((d db) (b climbs) (c climbs)) climbs
+  (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c)
+  (let c1 (if (not (photo-inputs-changed b c)) c
+            (with climbs c (wall_photo_id (if (and (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d gid img)) (. wall_photos id (wall_photos.by-gym_id-cloudflare_image_id d gid img)) 0))))
+    (if (or (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b))) (crop-changed b c))
+      (with climbs c1 (image_focus_point_x (focus-at c 0)) (image_focus_point_y (focus-at c 1))) c1)))))
+(def mark-coords ((s bytes) axis) (arr bytes) ; every draw point's and hold highlight's mask point's coordinate on axis, as written
+  (let at (json.skip-ws s 0) (if (!= (json.kind s at) 5) (arr 0 i "")
+    (let es (json.elements s at) (list.flatten<bytes> (arr (len es) k (let e (get es k 0) (let ty (json.str-at s (json.field s e "type"))
+      (let pts (if (bytes.eq ty "draw") (json.field s e "points") (bytes.eq ty "holds_highlight") (json.field s e "mask") -1)
+        (if (< pts 0) (arr 0 i "") (let ps (json.elements s pts) (arr (len ps) i (json.num-at s (json.at s (get ps i 0) axis))))))))))))))
+(def is-int-text ((t bytes)) (not (or (bytes.contains t ".") (bytes.contains t "e") (bytes.contains t "E"))))
+(def focus-at ((c climbs) axis) bytes ; update_image_focus_point on one axis: the middle of the markup, as a fraction of the crop (else the photo)
+  (let vs (mark-coords (. climbs modifications_json c) axis) (let n (len vs)
+    (if (or (== n 0) (< (len (. climbs modifications_json c)) 2)) "0.5"
+      (let lo (for i 0 n k 0 (if (f< (bytes->f (get vs i "") 0.0) (bytes->f (get vs k "") 0.0)) i k))
+      (let hi (for i 0 n k 0 (if (f< (bytes->f (get vs k "") 0.0) (bytes->f (get vs i "") 0.0)) i k))
+      (let a (get vs lo "") (let z (get vs hi "")
+      (let mid (if (and (is-int-text a) (is-int-text z)) (int->f (/ (+ (bytes.parse-int a) (bytes.parse-int z)) 2)) (f/ (f+ (bytes->f a 0.0) (bytes->f z 0.0)) 2.0))
+      (let c1 (if (== axis 0) (. climbs original_image_crop_x1 c) (. climbs original_image_crop_y1 c)) (let c2 (if (== axis 0) (. climbs original_image_crop_x2 c) (. climbs original_image_crop_y2 c))
+      (let full (if (== axis 0) (. climbs original_image_width c) (. climbs original_image_height c))
+        (if (and (!= (. climbs original_image_crop_x1 c) (pg.none)) (!= (. climbs original_image_crop_x2 c) (pg.none)) (!= (. climbs original_image_crop_y1 c) (pg.none)) (!= (. climbs original_image_crop_y2 c) (pg.none)))
+          (f->bytes (f/ (f- mid (int->f c1)) (int->f (- c2 c1))))
+          (== full (pg.none)) "0.5"
+          (f->bytes (f/ mid (int->f full))))))))))))))))
 
 (def can-post ((d db) (g gyms) uid) ; Gym#user_can_post_custom_climbs?
   (or (in-csv "partnered,partnered_free" (. gyms gym_type g)) (or (and (bytes.eq (. gyms gym_type g) "homewall") (. gyms public_homewall_sets_enabled g))
@@ -85,7 +129,7 @@
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
-          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x))))))))))))))))))))))
+          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))))))))))))))))))))))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
 (def team-archived ((d db) (c climbs) uid now) ; Teams::Climbs.archived_for?: a team climb whose team is archived, to all but the gym's managers
   (and (teams.has d (. climbs team_id c)) (and (!= (. teams archived_at (teams.get d (. climbs team_id c))) (pg.none)) (not (manages-teams d uid (gyms.get d (. climbs gym_id c)) now)))))
@@ -121,7 +165,7 @@
             (and custom (and (spray-only d g uid) (and (or (!= (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (or photo (or (not (bytes.eq (. climbs modifications_json c1) (. climbs modifications_json c))) (> (len (body-str q "new_cloudflare_image_id")) 0))))
                 (not (spray-wall d (. gyms id g) (. climbs gym_wall_id c1))))))
             (fail d 403 (api-error x "climbs.spray_walls_only"))
-          (let t (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x))
+          (let t (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))
             (if (and custom (body-has q "grade")) (new http.tx (regrade (. http.tx db t) (. climbs id c)) (. http.tx res t)) t))))))))))))))))
 (def api-climb-state ((x cx) (field bytes) on (msg bytes)) http.tx ; unset / mark_active (active), publish / save_as_draft (draft)
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
