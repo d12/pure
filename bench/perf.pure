@@ -1,0 +1,9 @@
+; load: lib/bytes.pure lib/table.pure lib/json.pure lib/codec.pure lib/blob.pure lib/gmail.pure lib/s3.pure lib/jobs.pure lib/time.pure lib/tzdata.pure lib/tz.pure lib/password.pure framework/http.pure framework/auth.pure framework/html.pure framework/i18n.pure framework/session.pure framework/mailer.pure framework/multipart.pure framework/storage.pure framework/websocket.pure framework/live.pure examples/app/feed.pure
+; Request kernels for tools/perf.py: n requests through the feed app's handle on one database, each rendered to bytes as
+; pure serve would send it.  (world) and the libraries' load are the same at n = 0, so perf.py subtracts that run.
+(def pf.out ((r res)) (len (http.render (. res http r) 0)))
+(def req-feed (n) (let d (world) (for i 0 n s 0 (+ s (pf.out (call d "GET" "/feed" "" 2 5000))))))
+(def req-page (n) (let d (world) (for i 0 n s 0 (+ s (pf.out (visit d "GET" "/" "" (new browser "" "" 0 5000)))))))
+(def req-post (n) (let d (world) (for i 0 n s 0 (+ s (pf.out (call d "POST" "/posts" "body=hello+there" 1 (+ 7000 i)))))))
+(def req-json (n) (let d (world) (for i 0 n s 0 (+ s (pf.out (call d "GET" "/users/ada/posts?limit=5" "" 0 7000))))))
+(test pf-sane (and (> (req-feed 1) 0) (> (req-page 1) (req-feed 1))))
