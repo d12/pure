@@ -1678,6 +1678,7 @@
       (route.get q "/login/apple") (tx d (oidc.start (apple c) (callback-uri c "apple") (http.query q "return_to") (. http.request entropy q) (. http.request now q)))
       (route.post q "/users/auth/google_oauth2/callback") (callback d q (google c))
       (route.post q "/users/auth/apple/callback") (callback d q (apple c))
+      (pa-path q) (public-api d q c) ; publicapi.pure: ActionController::API, no session, CSRF or cross-site check
         (let x (new cx d q (viewer q) c)
           (if (and (unsafe q) (cross-site q c)) (fail d 403 "Cross-site request refused")
             (route.get q "/api/*") (api (visit x)) (route.is q "POST" "/api/*") (api (visit x)) (pages x))))))))
