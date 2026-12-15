@@ -299,4 +299,4 @@
     (if (route.get q "/api/team_invites/:token") (iv-show x)
       (route.post q "/api/team_invites/:token/accept") (iv-accept x)
       (route.post q "/api/team_invites/:token/cancel_request") (iv-cancel x)
-      (profile-calls x))))
+      (rsrc-calls x))))

@@ -103,6 +103,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_registration_id", "team_id", "user_id", "self_registration", "contact_name", "contact_email", "contact_phone", "answers", "created_at", "updated_at", "adult_declared_at" FROM "team_registration_submissions" ORDER BY "id") TO 'team_registration_submissions.copy'
 \copy (SELECT "id", "team_id", "token", "title", "intro", "open", "opens_on", "closes_on", "capacity", "group_mode", "group_ids", "waiver_ids", "team_fee_id", "questions", "created_by_id", "created_at", "updated_at" FROM "team_registrations" ORDER BY "id") TO 'team_registrations.copy'
 \copy (SELECT "id", "team_id", "user_id", "kind", "step", "subject_type", "subject_id", "athlete_membership_id", "push", "email", "in_app", "created_at" FROM "team_reminders" ORDER BY "id") TO 'team_reminders.copy'
+\copy (SELECT "id", "team_resource_id", "user_id", "first_viewed_at", "created_at", "updated_at", "acknowledged_at" FROM "team_resource_views" ORDER BY "id") TO 'team_resource_views.copy'
 \copy (SELECT "id", "team_id", "title", "description", "kind", "url", "cloudflare_image_id", "cloudflare_stream_id", "file_key", "file_name", "file_size", "content_type", "category", "audience", "position", "published_at", "created_by_id", "created_at", "updated_at", "content_updated_at", "requires_acknowledgement" FROM "team_resources" ORDER BY "id") TO 'team_resources.copy'
 \copy (SELECT "id", "team_id", "kind", "actor_id", "subject_membership_id", "data", "created_at" FROM "team_safeguarding_events" ORDER BY "id") TO 'team_safeguarding_events.copy'
 \copy (SELECT "id", "team_id", "team_waiver_id", "team_waiver_version_id", "signer_user_id", "signer_name", "signer_account_name", "signer_email", "relationship", "athlete_membership_id", "registration_athlete_id", "athlete_name", "athlete_birth_year", "signed_at", "ip_address", "user_agent", "created_at", "adult_attested" FROM "team_waiver_signatures" ORDER BY "id") TO 'team_waiver_signatures.copy'
@@ -215,6 +216,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_registration_submissions=team_registration_submissions.copy \
   --rows load.team_registrations=team_registrations.copy \
   --rows load.team_reminders=team_reminders.copy \
+  --rows load.team_resource_views=team_resource_views.copy \
   --rows load.team_resources=team_resources.copy \
   --rows load.team_safeguarding_events=team_safeguarding_events.copy \
   --rows load.team_waiver_signatures=team_waiver_signatures.copy \
