@@ -41,7 +41,7 @@
 (def params.form-body ((q http.request)) bytes (if (http.is-form q) (. http.request body q) ""))
 (def params.mp-name ((k bytes)) bytes (params.form-key k ""))
 (def params.mp-has ((q http.request) (k bytes)) (and (params.multipart q)
-  (. multipart.part ok (multipart.get (. http.request body q) (http.header q "content-type") (params.mp-name k)))))
+  (. multipart.part ok (multipart.get (http.body-ref q) (http.header q "content-type") (params.mp-name k)))))
 (def params.src ((q http.request) (k bytes))
   (if (and (params.json-body q) (>= (params.json-at (. http.request body q) k) 0)) 1
     (>= (params.form-find (params.form-body q) (params.form-key k "") 0) 0) 2
@@ -54,7 +54,7 @@
 (def params.str ((q http.request) (k bytes)) bytes (let s (params.src q k)
   (if (== s 1) (let b (. http.request body q) (params.json-text b (params.json-at b k)))
     (== s 2) (let f (params.form-body q) (params.form-val f (params.form-find f (params.form-key k "") 0)))
-    (== s 3) (multipart.text (. http.request body q) (http.header q "content-type") (params.mp-name k) 1048576)
+    (== s 3) (multipart.text (http.body-ref q) (http.header q "content-type") (params.mp-name k) 1048576)
     (== s 4) (let f (. http.request query q) (params.form-val f (params.form-find f (params.form-key k "") 0))) "")))
 
 ; Ruby's String#to_i: leading white space, a sign, digits with single underscores between them; stops at anything else
@@ -88,5 +88,7 @@
     (and (== (params.int q "climb.grade" 0) 4) (== (params.int q "limit" 0) 5) (== (get (params.ints q "ids") 1 0) 4)))))
 (test params-query-arrays (let q (params-req "" "ids%5B%5D=1&ids[]=22&climb[name]=x" "")
   (and (== (len (params.ints q "ids")) 2) (== (get (params.ints q "ids") 1 0) 22) (bytes.eq (params.str q "climb.name") "x"))))
+(test params-multipart-field (let q (params-req (multipart.t-ct) "" (multipart.t-body)) ; an in-memory body is read as a blob too
+  (and (params.has q "title") (bytes.eq (params.str q "title") "My photo") (not (params.has q "other")))))
 (test params-to-i (and (== (params.to-i "12abc") 12) (== (params.to-i "  -3") -3) (and (== (params.to-i "1_000") 1000) (== (params.to-i "1__0") 1) (and (== (params.to-i "x") 0) (== (params.to-i "+7") 7)))))
 (test params-bool-cast (and (== (params.bool-of "off" 1) 0) (== (params.bool-of "yes" 0) 1) (and (== (params.bool-of "" 7) 7) (== (params.bool-of "0" 1) 0))))
