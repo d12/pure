@@ -1,5 +1,5 @@
 ; load: lib/bytes.pure lib/list.pure lib/table.pure
-; Every snippet in docs/language.md (the agent's one-page reference) comes from this file, so the reference is
+; Every snippet in docs/language.md and docs/lang-server.md (the agent's reference) comes from this file, so the reference is
 ; checked by `make test`/`make prove` like any example.  lang.* names keep it apart from the libraries.
 
 ; ---- definitions and calls
