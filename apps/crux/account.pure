@@ -103,19 +103,19 @@
         (save-me x (with users (me x) (climb_appearance (json.bytes (look-json b at))))))))))))
 (def sample-score ((c climbs)) ; ClimbAppearanceSample.best_in, roughly: a drawn climb with holds, then active, then newest
   (+ (* (if (bytes.contains (. climbs render_spec c) "\"holds\"") 4 0) 1) (if (. climbs active c) 2 0)))
-(def sample-in ((d db) gid uid) climbs ; the best gym_public climb the viewer may see with a photo, id 0 if none
+(def sample-in ((d db) gid uid now) climbs ; the best gym_public climb the viewer may see with a photo, id 0 if none
   (let n (min (climbs.by-gym.count d gid) 2000) (let cs (arr n i (climbs.by-gym.nth d gid i))
     (for i 0 n best (zero climbs) (let c (get cs i (zero climbs))
-      (if (not (and (and (gym-climb c) (visible c uid)) (and (not (. climbs draft c)) (or (> (len (. climbs original_image_cloudflare_id c)) 0) (> (. climbs wall_photo_id c) 0))))) best
+      (if (not (and (and (gym-climb c) (sees-climb d c uid now)) (and (not (. climbs draft c)) (or (> (len (. climbs original_image_cloudflare_id c)) 0) (> (. climbs wall_photo_id c) 0))))) best
         (if (or (== (. climbs id best) 0) (or (> (sample-score c) (sample-score best)) (and (== (sample-score c) (sample-score best)) (> (. climbs created_at c) (. climbs created_at best))))) c best)))))))
 (def api-sample-climb ((x cx)) http.tx ; GET /api/climb_appearance/sample_climb[?gym=slug]: the selected gym, the climber's gyms, then any public gym
-  (let d (. cx db x) (let uid (. cx uid x) (let g (find-gym d (http.query (. cx q x) "gym"))
-    (let c1 (if (and (> g 0) (sees-gym d uid (gyms.get d g))) (sample-in d g uid) (zero climbs))
+  (let d (. cx db x) (let uid (. cx uid x) (let now (. http.request now (. cx q x)) (let g (find-gym d (http.query (. cx q x) "gym"))
+    (let c1 (if (and (> g 0) (sees-gym d uid (gyms.get d g))) (sample-in d g uid now) (zero climbs))
     (let nf (if (== uid (guest-id)) 0 (min (gym_follows.by-user_id.count d uid) 50))
-    (let c2 (if (> (. climbs id c1) 0) c1 (for i 0 nf b (zero climbs) (if (> (. climbs id b) 0) b (sample-in d (. gym_follows gym_id (gym_follows.by-user_id.nth d uid i)) uid))))
+    (let c2 (if (> (. climbs id c1) 0) c1 (for i 0 nf b (zero climbs) (if (> (. climbs id b) 0) b (sample-in d (. gym_follows gym_id (gym_follows.by-user_id.nth d uid i)) uid now))))
     (let ng (min (gyms.count d) 200)
-    (let c3 (if (> (. climbs id c2) 0) c2 (for i 0 ng b (zero climbs) (if (> (. climbs id b) 0) b (let gr (gyms.nth d i) (if (and (. gyms public gr) (not (retired gr))) (sample-in d (. gyms id gr) uid) b)))))
-      (ok-json d (json.obj (json.f "climb" (if (> (. climbs id c3) 0) (climb-json d c3 uid (imgs x)) (json.null))))))))))))))
+    (let c3 (if (> (. climbs id c2) 0) c2 (for i 0 ng b (zero climbs) (if (> (. climbs id b) 0) b (let gr (gyms.nth d i) (if (and (. gyms public gr) (not (retired gr))) (sample-in d (. gyms id gr) uid now) b)))))
+      (ok-json d (json.obj (json.f "climb" (if (> (. climbs id c3) 0) (climb-json d c3 uid (imgs x)) (json.null)))))))))))))))
 
 ; ---- personal info, Patreon, notifications
 (def api-personal ((x cx)) http.tx ; POST /api/update_personal_settings {name, avatar_attachment_id}
@@ -123,7 +123,7 @@
     (if (and (not (body-null q "name")) (or (< (chars nm) 1) (> (chars nm) 30))) (invalid d "Name must be between 1 and 30 characters long")
       (let u1 (with users u (name (if (body-null q "name") (. users name u) nm))
                 (custom_profile_picture_cloudflare_id (if (body-null q "avatar_attachment_id") (. users custom_profile_picture_cloudflare_id u) av)) (updated_at (. http.request now q)))
-        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (user-obj (users.get d1 (. users id u)) (imgs x) (. cx uid x))))))))))))
+        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (user-obj d1 (users.get d1 (. users id u)) (imgs x) (. cx uid x) (now-of x))))))))))))
 (def squish ((s bytes)) bytes ; whitespace runs to one space, none at the ends
   (let n (bytes.split-count s 32) (let ws (arr n i (bytes.split-nth s 32 i)) (let k (search.compact (arr n i i) (arr n i (> (len (get ws i "")) 0)))
     (bytes.join (arr (max 0 (- (* 2 (len k)) 1)) j (if (== (band j 1) 1) " " (get ws (get k (shr j 1) 0) "")))))))) 
@@ -204,7 +204,7 @@
   (let d (. cx db x) (let uid (. cx uid x) (if (== uid (guest-id)) (ok-json d (json.empty-arr))
     (let n (min (user_blocks.by-blocker.count d uid) 5000) (let bs (arr n i (user_blocks.by-blocker.nth d uid i))
       (let o (sort.order-ints-desc (arr n i (. user_blocks created_at (get bs i (zero user_blocks)))))
-        (ok-json d (json.list (arr n i (user-obj (user-row d (. user_blocks blocked_id (get bs (get o i 0) (zero user_blocks)))) (imgs x) (. cx uid x))))))))))))
+        (ok-json d (json.list (arr n i (user-obj d (user-row d (. user_blocks blocked_id (get bs (get o i 0) (zero user_blocks)))) (imgs x) (. cx uid x) (now-of x))))))))))))
 (def ok-message ((d db)) http.tx (tx d (http.json 200 "{\"message\":\"OK\"}")))
 (def api-block ((x cx)) http.tx ; POST /api/user_blocks {blocked_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let who (body-num q "blocked_id" 0) (let now (. http.request now q)
@@ -219,7 +219,7 @@
 ; ---- the public API key: only a SHA-256 digest and the last 4 characters are kept
 (def key-of ((d db) uid) api_keys (if (> (api_keys.by-user_id.count d uid) 0) (api_keys.by-user_id.nth d uid 0) (zero api_keys)))
 (def own-user ((x cx)) (let id (route.id (. cx q x) 3) (and (== id (. cx uid x)) (users.has (. cx db x) id))))
-(def no-user ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find user " (route.seg (. cx q x) 3))))
+(def no-user ((x cx)) http.tx (fail (. cx db x) 404 (not-found x "user" (route.seg (. cx q x) 3))))
 (def api-key ((x cx)) http.tx ; GET /api/users/:id/api_key
   (let d (. cx db x) (if (not (own-user x)) (no-user x)
     (let k (key-of d (. cx uid x)) (ok-json d (json.obj (json.f+ (json.f "key" (json.null))

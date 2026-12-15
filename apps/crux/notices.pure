@@ -33,17 +33,17 @@
   (if (not (bytes.match-at b "@[" i)) 0
     (let rest (bytes.slice b (+ i 2) (len b)) (let e (bytes.index-of-byte rest 93)
       (if (<= e 0) 0 (let f (bytes.split-nth (bytes.slice rest 0 e) 58 1) (if (bytes.is-int f) (bytes.parse-int f) 0)))))))
-(def mentions ((d db) (b bytes) (c climbs)) (arr int) ; the users mentioned who exist and may see the climb
+(def mentions ((d db) (b bytes) (c climbs) now) (arr int) ; the users mentioned who exist and may see the climb
   (let pos (search.compact (arr (len b) i i) (arr (len b) i (if (bytes.match-at b "@[" i) 1 0)))
     (let ids (sort.unique-ints (arr (min (len pos) 50) k (mention-at b (get pos k 0))))
-      (search.compact ids (arr (len ids) k (let u (get ids k 0) (if (and (> u 0) (and (users.has d u) (visible c u))) 1 0)))))))
+      (search.compact ids (arr (len ids) k (let u (get ids k 0) (if (and (> u 0) (and (users.has d u) (sees-climb d c u now))) 1 0)))))))
 (def in-ints ((a (arr int)) v) (for k 0 (len a) f 0 (or f (== (get a k 0) v))))
 (def mention-notices ((d db) (ids (arr int)) (pt bytes) pid now) db
   (for k 0 (len ids) e d (notify e (get ids k 0) "ClimbCommentMention" pt pid 0 0 now)))
 (def comment-notices ((d db) (cm climb_comments) (c climbs) now) db ; ClimbComment#send_post_notifications!
-  (let uid (. climb_comments user_id cm) (let id (. climb_comments id cm) (let ids (mentions d (. climb_comments body cm) c) (let t (. climb_comments user_in_attachment_id cm)
+  (let uid (. climb_comments user_id cm) (let id (. climb_comments id cm) (let ids (mentions d (. climb_comments body cm) c now) (let t (. climb_comments user_in_attachment_id cm)
     (let d1 (mention-notices d ids "ClimbComment" id now)
-      (let d2 (if (and (> t 0) (and (!= t uid) (visible c t))) (notify d1 t "AttachmentTag" "" 0 0 id now) d1)
+      (let d2 (if (and (> t 0) (and (!= t uid) (sees-climb d c t now))) (notify d1 t "AttachmentTag" "" 0 0 id now) d1)
         (let p (. climbs poster_id c)
           (if (and (bytes.eq (. climbs climb_type c) "custom") (and (> p 0) (and (!= p uid) (not (in-ints ids p))))) (notify d2 p "CommentOnCustomClimb" "ClimbComment" id 0 0 now) d2)))))))))
 (def reply-climb ((d db) (r comment_replies)) climbs ; the climb a reply is about (through a comment, a send or a feed item), else id 0
@@ -53,7 +53,7 @@
       (if (climbs.has d cid) (climbs.get d cid) (zero climbs))))))
 (def reply-notices ((d db) (r comment_replies) now) db ; CommentRepliesController#create mentions, CommentReply's in-app reply notice
   (let pt (. comment_replies parent_type r) (let pid (. comment_replies parent_id r)
-    (let d1 (if (bytes.eq pt "Send") d (mention-notices d (mentions d (. comment_replies body r) (reply-climb d r)) "CommentReply" (. comment_replies id r) now))
+    (let d1 (if (bytes.eq pt "Send") d (mention-notices d (mentions d (. comment_replies body r) (reply-climb d r) now) "CommentReply" (. comment_replies id r) now))
       (if (and (bytes.eq pt "ActivityFeedItem") (bytes.eq (. activity_feed_items activity_type (activity_feed_items.get d1 pid)) "manual_user_message"))
         (notify d1 (. activity_feed_items user_id (activity_feed_items.get d1 pid)) "ActivityFeedItemReply" "CommentReply" (. comment_replies id r) 0 0 now) d1)))))
 
@@ -135,7 +135,7 @@
     (if (and (notifications.has (. cx db x) (. notifications id n)) (== (. notifications user_id n) (. cx uid x))) n (zero notifications))))
 (def api-notice-mark ((x cx) read) http.tx ; POST /api/notifications/mark_as_read|mark_as_dismissed/:id
   (let d (. cx db x) (let n (my-notice x) (let now (. http.request now (. cx q x))
-    (if (== (. notifications id n) 0) (fail d 404 (bytes.concat "Could not find notification " (route.seg (. cx q x) 4)))
+    (if (== (. notifications id n) 0) (fail d 404 (not-found x "notification" (route.seg (. cx q x) 4)))
       (let d1 (notifs-ok (notifications.save d (if read (with notifications n (read_at now) (updated_at now)) (with notifications n (dismissed_at now) (updated_at now)))) d)
         (ok-json d1 (json.obj (json.f "anyUnreadNotifications" (json.bool (any-unread d1 (. cx uid x))))))))))))
 (def api-notices-dismiss ((x cx)) http.tx ; POST /api/notifications/mark_all_as_dismissed

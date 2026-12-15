@@ -6,7 +6,7 @@ set -e
 CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
-  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys \
+  --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys,community_leaderboard_point_events,idempotency_keys,gym_subscriptions,climb_angle_grades,teams,team_memberships,team_guardianships,team_safeguarding_events,minor_profile_defaults \
   ${CRUX_DROP:-} \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
@@ -23,7 +23,12 @@ python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --clause 'private_comments=(index by-user-attachment user_id cloudflare_attachment_type)' \
   --clause 'fist_bumps=(index by-subject-user subject_type subject_id user_id)' \
   --clause 'climb_comments=(index by-user-attachment user_in_attachment_id cloudflare_attachment_type)' \
-  --clause 'user_blocks=(index by-blocker blocker_id)'
+  --clause 'user_blocks=(index by-blocker blocker_id)' \
+  --clause 'climb_angle_grades=(index by-climb climb_id)' \
+  --clause 'teams=(index by-gym gym_id)' \
+  --clause 'team_memberships=(index by-team team_id)' \
+  --clause 'team_guardianships=(index by-guardian guardian_membership_id)' \
+  --clause 'team_safeguarding_events=(index by-subject subject_membership_id)'
 python3 tools/tsshapes.py "$CRUX/app/javascript/types/serializers.generated.ts" -o apps/crux/shapes.pure --num SerializedClimb.rating --num SerializedClimb.image_focus_point_x --num SerializedClimb.image_focus_point_y \
-  --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
+  --optional SerializedClimbComment.user_id --optional SerializedCommentReply.user_id --present SerializedCurrentUser.last_pestered_about_patreon_at --present SerializedCurrentUser.notified_about_sticker_giveaway_at \
   SerializedCurrentUser SerializedUser SerializedGym SerializedCurrentGym SerializedClimb SerializedSend SerializedClimbTag SerializedSiteConfiguration SerializedGymWall SerializedSessionHistoryEntry SerializedPrivateComment SerializedClimbComment SerializedCommentReply SerializedActivityFeedItem SerializedClimbList SerializedBadgedClimb

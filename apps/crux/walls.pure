@@ -18,7 +18,7 @@
           "Free gyms can have up to 2 walls. Remove one first, or ask your gym to upgrade for more.")))))
 (def pg-array ((a (arr int))) bytes (bytes.cat3 "{" (bytes.join (arr (* 2 (len a)) i (if (== (% i 2) 0) (bytes.format-int (get a (/ i 2) 0)) (if (< (+ i 1) (* 2 (len a))) "," "")))) "}"))
 (def wall-angles ((q http.request) adjustable lo hi (old bytes) ranged) bytes ; normalize_angles
-  (if (not adjustable) "{}"
+  (if (not (pg.yes adjustable)) "{}"
     (let given (body-ints q "angles") (let from (if (> (len given) 0) given
         (if (and (or (== (len (pg-ints old)) 0) ranged) (and (!= lo (pg.none)) (!= hi (pg.none))))
           (let lo2 (min (iabs lo) (iabs hi)) (let hi2 (max (iabs lo) (iabs hi)) (let n (+ (/ (- hi2 lo2) 5) 1) (arr (+ n 1) i (if (< i n) (+ lo2 (* 5 i)) hi2)))))
@@ -34,13 +34,14 @@
       (ok-json d1 (S.SerializedGymWall.json (wall-shape d1 (gym_walls.get d1 (. gym_walls id w)) g 1 im))))))
 (def adjustable-ok ((d db) (g gyms) (q http.request) uid) ; adjustable walls: partnered gyms or Patreon supporters
   (or (not (body-bool q "adjustable_wall")) (or (bytes.eq (. gyms gym_type g) "partnered") (perks (user-row d uid)))))
+(def adj-param ((q http.request)) (if (or (not (body-has q "adjustable_wall")) (body-null q "adjustable_wall")) (pg.none) (body-bool q "adjustable_wall"))) ; params[:adjustable_wall]: nil when absent
 (def api-add-wall ((x cx)) http.tx ; POST /api/gyms/:gym_slug/create_gym_wall
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let gid (on-gym x) (let g (gyms.get d gid) (let now (. http.request now q)
     (if (== gid 0) (fail d 404 (bytes.concat "Could not find gym " (route.seg q 3)))
     (if (> (len (add-refusal d g uid)) 0) (fail d 403 (add-refusal d g uid))
     (if (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to post an adjustable wall")
     (if (and (bytes.eq (body-str q "type") "spray") (== (len (body-str q "cloudflare_image_id")) 0)) (fail d 422 "Spray walls require an image.")
-      (let adj (body-bool q "adjustable_wall") (let lo (body-num q "min_angle" (pg.none)) (let hi (body-num q "max_angle" (pg.none))
+      (let adj (adj-param q) (let lo (body-num q "min_angle" (pg.none)) (let hi (body-num q "max_angle" (pg.none))
         (save-wall d (with gym_walls (gym_walls.blank) (id (gym_walls.next-id d)) (gym_id gid) (scanned_photo_wall (bytes.eq (body-str q "type") "spray"))
             (name (body-str q "name")) (cloudflare_image_id (body-str q "cloudflare_image_id")) (predicted_holds_json (body-str q "predicted_holds_json"))
             (image_width (body-num q "image_width" (pg.none))) (image_height (body-num q "image_height" (pg.none))) (angle_adjustable adj)
@@ -52,7 +53,7 @@
     (if (== (. gym_walls id w) 0) (fail d 404 (bytes.concat "Could not find gym wall " (route.seg q 3)))
     (if (not (can-edit-walls d g uid)) (fail d 403 "You do not have permission to update this wall")
     (if (not (adjustable-ok d g q uid)) (fail d 403 "You do not have permission to update this wall to be adjustable")
-      (let manager (is-admin d uid (. gyms id g)) (let adj (if manager (body-bool q "adjustable_wall") (. gym_walls angle_adjustable w))
+      (let manager (is-admin d uid (. gyms id g)) (let adj (if manager (adj-param q) (. gym_walls angle_adjustable w))
         (let lo (if manager (body-num q "min_angle" (pg.none)) (. gym_walls minimum_angle w)) (let hi (if manager (body-num q "max_angle" (pg.none)) (. gym_walls maximum_angle w))
           (save-wall d (with gym_walls w (name (or-default (body-str q "name") (. gym_walls name w)))
               (cloudflare_image_id (or-default (body-str q "cloudflare_image_id") (. gym_walls cloudflare_image_id w)))
