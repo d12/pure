@@ -282,4 +282,4 @@
           (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/update") (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/pin") (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/unpin")
           (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/destroy") (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/remind")
           (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/acknowledge") (route.post q "/api/gyms/:gym/teams/:team/announcements/:id/read")) (an-route x)
-      (profile-calls x))))
+      (invite-calls x))))
