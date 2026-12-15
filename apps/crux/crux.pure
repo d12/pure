@@ -121,7 +121,7 @@
       (bytes.join (arr 9 i (if (== i 0) "[" (== i 8) "]" (== (% i 2) 0) ", " (bytes.format-int (if (== i 1) x1 (== i 3) y1 (== i 5) x2 y2)))))))))))
 (def render-spec ((c climbs) now) bytes ; ClimbRenderSpec.build, "" for nil
   (let orig (. climbs original_image_cloudflare_id c) (let w (. climbs original_image_width c) (let h (. climbs original_image_height c) (let mods (. climbs modifications_json c)
-    (if (or (== (len orig) 0) (bytes.contains (. climbs cloudflare_image_id c) "imagedelivery") (bytes.contains orig "imagedelivery") (not (and (> w 0) (> h 0)))) ""
+    (if (or (== (len orig) 0) (bytes.contains (cf-img c) "imagedelivery") (bytes.contains orig "imagedelivery") (not (and (> w 0) (> h 0)))) ""
       (let at (json.skip-ws mods 0)
       (if (and (> (len (bytes.trim mods)) 0) (or (not (json.valid mods)) (!= (json.kind mods at) 5))) ""
         (let ms (if (== (len (bytes.trim mods)) 0) (arr 0 i "") (let es (json.elements mods at) (arr (len es) i (rs-mark mods (get es i 0)))))
@@ -135,7 +135,7 @@
   (let k (search.compact (arr (len ms) i i) (arr (len ms) i (== (bget (get ms i "") 0 0) tag)))
     (bytes.join (arr (len k) i (let m (get ms (get k i 0) "") (bytes.concat (if (> i 0) ", " "") (bytes.slice m 1 (len m))))))))
 (def photo-frame ((c climbs) w h now) bytes ; what a climb with nothing drawn shows (MARKUP_RACE_FIXED_AT is 2026-11-09)
-  (let st (. climbs cloudflare_image_id c)
+  (let st (cf-img c)
     (if (== (len st) 0) (rs-frame c w h)
       (bytes.eq st (. climbs original_image_cloudflare_id c)) (bytes.cat4 "[0, 0, " (bytes.format-int w) ", " (bytes.concat (bytes.format-int h) "]"))
       (>= (if (or (== (. climbs created_at c) 0) (== (. climbs created_at c) (pg.none))) now (. climbs created_at c)) (time.parse-utc "2026-11-09T00:00:00Z" 0)) (rs-frame c w h)
@@ -168,6 +168,7 @@
       (let parts (arr n i (let f (hold-look ap (get es (+ (* 2 i) 1) 0)) (if (== (len f) 0) "" (bytes.cat4 (json.quote (json.str-at ap (get es (* 2 i) 0))) ":{" f "}"))))
         (let z (search.compact (arr n i i) (arr n i (> (len (get parts i "")) 0)))
           (bytes.cat3 "{" (bytes.join (arr (len z) i (bytes.concat (if (> i 0) "," "") (get parts (get z i 0) "")))) "}")))))))
+(def cf-img ((c climbs)) bytes (option.get<bytes> (. climbs cloudflare_image_id c) "")) ; NULL and "" read alike
 (def official-gym ((d db) gid) (and (gyms.has d gid) (let g (gyms.get d gid) (and (bytes.eq (. gyms gym_type g) "partnered") (. gyms official_climbs_enabled g)))))
 (def climbs-official ((d db) uid now) ; User#climbs_at_official_climbs_gym?: follows, administers or climbed in the last 90 days at a partnered gym with official climbs
   (and (> uid 0) (!= uid (guest-id))
@@ -495,10 +496,10 @@
 (def climb-shape ((d db) (c climbs) uid (im bytes)) S.SerializedClimb
   (let g (gyms.get d (. climbs gym_id c)) (let cid (. climbs id c) (let m (mine-of d c uid) (let poster (user-row d (. climbs poster_id c))
   (let wall (if (gym_walls.has d (. climbs gym_wall_id c)) (S.SerializedGymWall.json (wall-shape d (gym_walls.get d (. climbs gym_wall_id c)) g 0 im)) (json.null))
-  (let img (. climbs cloudflare_image_id c) (let photo (. climbs original_image_cloudflare_id c)
+  (let img (cf-img c) (let photo (. climbs original_image_cloudflare_id c)
   (with S.SerializedClimb (S.SerializedClimb.default)
     (id cid) (active (. climbs active c)) (angle (. climbs angle c)) (beta_subscriptions_count (nz (. climbs climb_beta_subscriptions_count c)))
-    (climb_grade_proposals_count (. climbs climb_grade_proposals_count c)) (cloudflare_image_id img) (color (. climbs color c))
+    (climb_grade_proposals_count (. climbs climb_grade_proposals_count c)) (cloudflare_image_id (. climbs cloudflare_image_id c)) (color (. climbs color c))
     (created_at (iso (. climbs created_at c))) (description (. climbs description c)) (draft (. climbs draft c)) (foot_rules (. climbs foot_rules c))
     (full_image_url (let shown (if (== (len img) 0) photo img) (if (bytes.contains shown "imagedelivery") shown (image-url g shown im)))) ; drawn climbs (no image): the photo, the renderer is not ported
     (grade (. climbs grade c)) (grade_index (grade-index d (. gyms id g) (. climbs grade c))) (gym_name (. gyms name g)) (gym_slug (. gyms url_slug g))
