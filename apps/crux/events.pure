@@ -305,4 +305,4 @@
   (let q (. cx q x)
     (if (route.get q "/api/gyms/:gym/teams/:team/events") (ev-route x 0)
       (route.get q "/api/gyms/:gym/teams/:team/events/:id") (ev-route x 1)
-      (profile-calls x))))
+      (eventw-calls x))))
