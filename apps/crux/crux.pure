@@ -492,7 +492,7 @@
       (json.f+ (json.f "sent_at" (json.nstr (if (> (. mine sends m) 0) (session-date d (. mine latest m)) "")))
         (json.f "most_recent_send_id" (if (> (. mine sends m) 0) (json.int (. sends id (. mine latest m))) (json.null))))))))
 (def session-date ((d db) (s sends)) bytes (let z (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s))) (if (== z (pg.none)) "" (time.iso-date z))))
-(def crop (a b) (if (or (== a (pg.none)) (== b (pg.none))) (json.none) (- b a)))
+(def crop (a b full) (if (or (== a (pg.none)) (== b (pg.none))) full (- b a))) ; ClimbBlueprint image_width/height: the crop, else the whole photo
 (def climb-shape ((d db) (c climbs) uid (im bytes)) S.SerializedClimb
   (let g (gyms.get d (. climbs gym_id c)) (let cid (. climbs id c) (let m (mine-of d c uid) (let poster (user-row d (. climbs poster_id c))
   (let wall (if (gym_walls.has d (. climbs gym_wall_id c)) (S.SerializedGymWall.json (wall-shape d (gym_walls.get d (. climbs gym_wall_id c)) g 0 im)) (json.null))
@@ -505,8 +505,8 @@
     (grade (. climbs grade c)) (grade_index (grade-index d (. gyms id g) (. climbs grade c))) (gym_name (. gyms name g)) (gym_slug (. gyms url_slug g))
     (has_beta_videos (let cid (. climbs id c) (for i 0 (min (climb_comments.by-climb_id.count d cid) 2000) h 0 (or h (bytes.eq (. climb_comments cloudflare_attachment_type (climb_comments.by-climb_id.nth d cid i)) "stream"))))) (has_circuit (. climbs has_circuit c)) (image_focus_point_x (. climbs image_focus_point_x c)) (rating (if (bytes.eq (. climbs climb_type c) "custom") (or-default (. climbs aggregate_rating c) "null") ""))
     (image_focus_point_y (. climbs image_focus_point_y c))
-    (image_height (crop (. climbs original_image_crop_y1 c) (. climbs original_image_crop_y2 c)))
-    (image_width (crop (. climbs original_image_crop_x1 c) (. climbs original_image_crop_x2 c)))
+    (image_height (crop (. climbs original_image_crop_y1 c) (. climbs original_image_crop_y2 c) (. climbs original_image_height c)))
+    (image_width (crop (. climbs original_image_crop_x1 c) (. climbs original_image_crop_x2 c) (. climbs original_image_width c)))
     (is_led_active 0) (led_active_angle (json.none)) (most_recent_send_id (if (> (. mine sends m) 0) (. sends id (. mine latest m)) (json.none)))
     (name (. climbs name c)) (newer_wall_photo 0) (no_matching (. climbs no_matching c)) (number (. climbs number c))
     (number_of_comments (nz (. climbs climb_comments_count c))) (number_of_likes (nz (. climbs likes_count c))) (number_of_sends (nz (. climbs sends_count c)))
@@ -615,7 +615,8 @@
   (if (bytes.eq sort "sends") (nz (. climbs sends_count c)) (bytes.eq sort "angle") (nz (. climbs angle c)) (bytes.eq sort "rating") (rating-milli (. climbs aggregate_rating c))
     (bytes.eq sort "grade") (grade-key names (view-grade d c f) rev) (. climbs created_at c)))
 (def cursor-val ((d db) (c climbs) (sort bytes) (f cf)) bytes
-  (if (bytes.eq sort "wall") (wall-name d c) (bytes.eq sort "rating") (. climbs aggregate_rating c) (bytes.eq sort "sends") (bytes.format-int (nz (. climbs sends_count c)))
+  (if (bytes.eq sort "wall") (wall-name d c) (bytes.eq sort "rating") (let r (. climbs aggregate_rating c) (if (== (len r) 0) "" (f->bytes (bytes->f r 0.0)))) ; Ruby Float#to_s, nil -> ""
+    (bytes.eq sort "sends") (if (== (. climbs sends_count c) (pg.none)) "" (bytes.format-int (. climbs sends_count c)))
     (bytes.eq sort "grade") (view-grade d c f) (bytes.eq sort "angle") (if (== (. climbs angle c) (pg.none)) "" (bytes.format-int (. climbs angle c)))
     (bytes.eq sort "alphabetical") (. climbs name c) (iso (. climbs created_at c))))
 (def sorted ((d db) (cs (arr climbs)) (sort bytes) (names (arr bytes)) rev (f cf)) (arr int) ; the order of cs, as Crux's ORDER BY
@@ -636,6 +637,7 @@
       (let all (gym-list d gid (if (or (bytes.eq ty "custom") (bytes.eq ty "official")) ty "custom,official") act)
       (let f (filters-of q) (let lid (body-int q "list") (let slug (http.query q "team") (let tid (team-of d gid slug) (let now (now-of x)
       (if (and (> (len slug) 0) (not (team-view d uid tid now))) (fail d 404 (not-found x "team" slug))
+      (and (> (len (bytes.trim (http.query q "list"))) 0) (not (and (climb_lists.has d lid) (sees-list (climb_lists.get d lid) uid)))) (fail d 404 (not-found x "climb_list" (http.query q "list")))
       (let inc (and (bytes.eq (http.query q "include_teams") "true") (and (== (len slug) 0) (== (len (http.query q "list")) 0))) (let none (or (> (len (http.query q "photo")) 0) (bytes.eq (http.query q "only_with_beta_videos") "true")) ; photos, beta videos: not ported (a list the viewer may not see holds nothing)
       (let ok (if none (arr 0 i 0) (search.compact (arr (len all) i i) (arr (len all) i (and (passes d (get all i (zero climbs)) uid f tid inc (bytes.eq (http.query q "team_unsent") "true") now) (or (<= lid 0) (and (sees-list (climb_lists.get d lid) uid) (has-climb d lid (. climbs id (get all i (zero climbs))))))))))
       (let cs (arr (len ok) i (get all (get ok i 0) (zero climbs)))
