@@ -52,12 +52,18 @@
 
 (def can-post ((d db) (g gyms) uid) ; Gym#user_can_post_custom_climbs?
   (or (in-csv "partnered,partnered_free" (. gyms gym_type g)) (or (and (bytes.eq (. gyms gym_type g) "homewall") (. gyms public_homewall_sets_enabled g))
-    (and (> uid 0) (is-admin d uid (. gyms id g))))))
+    (or (bytes.eq (. gyms url_slug g) "spray_testing") (or (site-admin d uid) (and (> uid 0) (> (len (staff-role d uid g)) 0)))))))
+(def spray-only ((d db) (g gyms) uid) ; Gym#custom_climbs_limited_to_spray_walls_for?
+  (and (not (bytes.eq (. gyms gym_type g) "homewall")) (and (. gyms disabled_setting_on_photos g) (and (entitled d g "set_anywhere")
+    (not (or (site-admin d uid) (and (> uid 0) (> (len (staff-role d uid g)) 0))))))))
+(def spray-wall ((d db) gid wid) (and (gym_walls.has d wid) (let w (gym_walls.get d wid) (and (== (. gym_walls gym_id w) gid) (pg.yes (. gym_walls scanned_photo_wall w))))))
 (def api-post-climb ((x cx)) http.tx ; POST /api/post_climb
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let gid (body-num q "gym_id" 0) (let g (gyms.get d gid) (let custom (cast-bool q "custom") (let now (. http.request now q)
     (if (not (gyms.has d gid)) (fail d 404 (not-found x "gym" (body-str q "gym_id")))
-    (if (and (not custom) (not (is-admin d uid gid))) (fail d 403 (api-error x "climbs.staff_official_climbs"))
+    (if (and (not custom) (not (allowed d uid g "official_climbs"))) (fail d 403 (api-error x "climbs.staff_official_climbs"))
+    (if (and (not custom) (not (entitled d g "official_climbs"))) (fail d 403 (api-error x "climbs.plan_no_official_climbs"))
     (if (not (can-post d g uid)) (fail d 403 (api-error x "climbs.admins_post_here"))
+    (if (and custom (and (spray-only d g uid) (not (spray-wall d gid (body-num q "wallId" 0))))) (fail d 403 (api-error x "climbs.spray_walls_only"))
     (if (and (body-has q "wallId") (and (not (body-null q "wallId")) (not (gym_walls.has d (body-num q "wallId" 0))))) (fail d 422 (api-error x "climbs.wall_removed"))
       (let id (climbs.next-id d) (let ang (body-num q "angle" (pg.none))
         (let c (with climbs (climbs.blank) (id id) (gym_id gid) (poster_id uid) (color (body-str q "color")) (gym_wall_id (body-num q "wallId" 0))
@@ -70,8 +76,8 @@
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
-          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x)))))))))))))))))
-(def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (is-admin d uid (. climbs gym_id c)))) ; GymAdmin.manages_climb? or the poster
+          (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x)))))))))))))))))))
+(def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
 (def api-edit-climb ((x cx)) http.tx ; POST /api/climbs/:id/edit
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)

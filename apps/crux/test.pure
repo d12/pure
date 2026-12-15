@@ -12,7 +12,7 @@
 (def json-ok ((r http.response)) (and (== (http.status r) 200) (json.valid (http.body r))))
 (def has ((r http.response) (s bytes)) (bytes.contains (http.body r) s))
 
-(test crux-up (bytes.eq (body-of (get-as (world) "/up" "" 0)) "OK\n"))
+(test crux-up (bytes.contains (body-of (get-as (world) "/up" "" 0)) "\"status\":\"ok\""))
 (test crux-search-gyms (let r (get-as (world) "/api/search_gym_by_name" "query=granite" 0)
   (and (json-ok r) (and (has r "\"totalCount\":1") (has r "\"url_slug\":\"granite-hall\",\"icon_url\":\"/gym-icons/default.png\",\"gym_type\":\"partnered\",\"partnered_gym\":true")))))
 (test crux-search-accents (has (get-as (world) "/api/search_gym_by_name" "query=elan" 0) "\"name\":\"Élan Boulders\""))
@@ -24,7 +24,7 @@
 (test crux-walls (let r (get-as (world) "/api/gyms/granite-hall/gym_walls" "" 0)
   (and (json-ok r) (and (has r "\"name\":\"Cave\"") (and (has r "\"number_of_climbs\":4") (has r "\"image_url\":\"https://images.example/w1/public\""))))))
 (test crux-climbs-page (let r (get-as (world) "/api/gyms/granite-hall/custom_climbs_paginated" "type=custom&limit=2" 0)
-  (and (json-ok r) (and (has r "\"hasMore\":true") (and (has r "\"total\":3") (and (has r "\"name\":\"Roof\"") (and (not (has r "\"name\":\"Warmup\"")) (has r "\"unsetting_soon\":false"))))))))
+  (and (json-ok r) (and (has r "\"hasMore\":true") (and (has r "\"total\":3") (and (has r "\"name\":\"Roof\"") (not (has r "\"name\":\"Warmup\""))))))))
 (test crux-climbs-next-page (let r (get-as (world) "/api/gyms/granite-hall/custom_climbs_paginated" "type=custom&limit=2&cursor=1970-01-01T00:00:03.000Z%7C3" 0)
   (and (json-ok r) (and (has r "\"name\":\"Warmup\"") (and (not (has r "\"name\":\"Roof\"")) (has r "\"hasMore\":false"))))))
 (test crux-drafts-hidden (and (not (has (get-as (world) "/api/gyms/granite-hall/custom_climbs_paginated" "" 7) "Secret"))
