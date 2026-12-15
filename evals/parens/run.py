@@ -23,17 +23,20 @@ def toolchain(a):
     subprocess.run(["make", "-C", tc, "-j4"], check=True, capture_output=True)
     b = os.path.join(tc, "build"); os.rename(os.path.join(b, "pure"), os.path.join(b, "pure.real"))
     log = os.path.join(a.root, "logs", a.name + ".log"); open(log, "a").close()
-    open(os.path.join(b, "pure"), "w").write(open(os.path.join(HERE, "shim.sh")).read().replace("@LOG@", log)); os.chmod(os.path.join(b, "pure"), 0o755)
+    shim = "shim-pr.sh" if os.path.exists(os.path.join(tc, "tools", "prs.py")) else "shim.sh"
+    open(os.path.join(b, "pure"), "w").write(open(os.path.join(HERE, shim)).read().replace("@LOG@", log)); os.chmod(os.path.join(b, "pure"), 0o755)
     print(tc)
 
 def probe(a): d = os.path.join(HERE, a.probe); return d, json.load(open(os.path.join(d, "probe.json")))
 def prepare(a):
     tc = os.path.join(a.root, "tc-" + a.tc); jobs = []; d, pj = probe(a); f = pj["file"]
+    src = pj["variants"].get(a.tc, f); tasks = "TASKS.md"
+    if src.endswith(".pr"): f = f[:-5] + ".pr"; tasks = "TASKS.pr.md"
     brief = open(os.path.join(HERE, "brief.md")).read().replace("{FILE}", f)
     for k in range(1, a.runs + 1):
         w = os.path.join(a.root, "runs", f"{a.name}-{k}")
         if os.path.exists(w): shutil.rmtree(w)
-        os.makedirs(w); shutil.copy(os.path.join(d, pj["variants"].get(a.tc, f)), os.path.join(w, f)); shutil.copy(os.path.join(d, "TASKS.md"), w)
+        os.makedirs(w); shutil.copy(os.path.join(d, src), os.path.join(w, f)); shutil.copy(os.path.join(d, tasks), os.path.join(w, "TASKS.md"))
         sh("git", "init", "-q", "-b", "main", cwd=w); sh("git", "add", "-A", cwd=w)
         sh("git", "-c", "user.name=eval", "-c", "user.email=eval@example.com", "commit", "-qm", "base", cwd=w)
         jobs.append({"work": w, "brief": brief.replace("{WORK}", w).replace("{TC}", tc)})
@@ -42,6 +45,10 @@ def prepare(a):
 def grade_commit(w, sha, files, pure, f):
     t = os.path.join(w + ".grade"); shutil.rmtree(t, ignore_errors=True); os.makedirs(t)
     subprocess.run(f"git -C {w} archive {sha} | tar x -C {t}", shell=True, check=True)
+    pr = os.path.join(t, f[:-5] + ".pr")
+    if os.path.exists(pr):
+        x = subprocess.run(["python3", os.path.join(os.path.dirname(os.path.dirname(pure)), "tools", "prs.py"), pr, os.path.join(t, f)], capture_output=True, text=True)
+        if x.returncode: shutil.rmtree(t); return {"ok": False, "tests": 0, "failed": -1, "err": x.stderr.strip()[:160]}
     r = subprocess.run([pure, "test", f] + files, cwd=t, capture_output=True, text=True, env={**os.environ, "PURE_TEST_ONLY": "h"})
     shutil.rmtree(t); m = re.search(r"(\d+) tests, (\d+) failed", r.stdout + r.stderr)
     return {"ok": bool(m) and m.group(2) == "0" and r.returncode == 0, "tests": int(m.group(1)) if m else 0, "failed": int(m.group(2)) if m else -1,

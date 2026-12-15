@@ -1,0 +1,61 @@
+diff --git a/src/ast.c b/src/ast.c
+index 4e3d902..69155a3 100644
+--- a/src/ast.c
++++ b/src/ast.c
+@@ -359,7 +359,10 @@ static Node *conv(SX *x) {
+         Node *ln = mk(K_CALL, 2); ln->a = Sl; add_dep(Sl); ln->kid[0] = mk(K_LOC, 0); ln->kid[0]->a = a; ln->kid[1] = conv(x->kid[3]); f->kid[4] = ln; env_n = save;
+         Node *j = mk(K_CALL, 1); j->a = Sj; add_dep(Sj); j->kid[0] = f; return j; }
+     for (int p = 0; p < NPRIM; p++) if (prim_sym[p] == h) {
+-        int ar = (p == P_NEG || p == P_NOT || p >= P_CLZ) ? 1 : 2; if (x->n - 1 != ar) die("(%s ...) takes %d, given %d%s%s", prim_names[p], ar, x->n - 1, word_hint(prim_names[p]) ? ": " : "", word_hint(prim_names[p]) ? word_hint(prim_names[p]) : "");
++        int ar = (p == P_NEG || p == P_NOT || p >= P_CLZ) ? 1 : 2;
++        if (ar == 2 && x->n > 3 && (p == P_ADD || p == P_MUL || p == P_BAND || p == P_BOR || p == P_BXOR || p == P_MIN || p == P_MAX)) { /* EXPERIMENT: n-ary, left fold */
++            Node *e = conv(x->kid[1]); for (int i = 2; i < x->n; i++) { Node *q = mk(K_PRIM, 2); q->op = p; q->kid[0] = e; q->kid[1] = conv(x->kid[i]); e = q; } return e; }
++        if (x->n - 1 != ar) die("(%s ...) takes %d, given %d%s%s", prim_names[p], ar, x->n - 1, word_hint(prim_names[p]) ? ": " : "", word_hint(prim_names[p]) ? word_hint(prim_names[p]) : "");
+         Node *e = mk(K_PRIM, ar); e->op = p; for (int i = 0; i < ar; i++) e->kid[i] = conv(x->kid[i + 1]); return e;
+     }
+     if (h == S_new) { /* (new R field-values...) */
+@@ -407,6 +410,18 @@ static Node *conv(SX *x) {
+             Node *tc0 = mk(K_INT, 0); tc0->op = 1; tc0->a = S; tc0->ix = vsym; eq->kid[1] = tc0;
+             c->kid[1] = body; *hole = c; hole = &c->kid[2]; }
+         env_n = save; return let; } /* a K_LET with aux arms: the type check verifies exhaustiveness */
++    if (h == S_dot && x->n == 3 && x->kid[1]->k == 1) { /* EXPERIMENT: (. field e), R from e's type in the type check */
++        Node *e = mk(K_FIELD, 1); e->a = intern("?", 1); e->v = x->kid[1]->sym; e->kid[0] = conv(x->kid[2]); return e; }
++    { static int S_cat; if (!S_cat) S_cat = intern("cat", 3);
++      if (h == S_cat) { /* EXPERIMENT: (cat a b ...) */
++        if (x->n < 2) die("(cat a b ...) takes at least 1");
++        if (x->n == 2) return conv(x->kid[1]);
++        int k = x->n - 1 > 4 ? 4 : x->n - 1; const char *nm = k == 2 ? "bytes.concat" : k == 3 ? "bytes.cat3" : "bytes.cat4";
++        int fs = intern(nm, strlen(nm)); Node *e = mk(K_CALL, k); e->a = fs; add_dep(fs);
++        for (int i = 0; i < k - 1; i++) e->kid[i] = conv(x->kid[i + 1]);
++        if (x->n - 1 == k) e->kid[k - 1] = conv(x->kid[k]);
++        else { SX r = *x; SX *kids[64]; int m = 0; kids[m++] = x->kid[0]; for (int i = k; i < x->n && m < 64; i++) kids[m++] = x->kid[i]; r.kid = kids; r.n = m; e->kid[k - 1] = conv(&r); }
++        return e; } }
+     if (h == S_dot) { /* (. R field e): naming R keeps the field offset a function of this body and R alone */
+         if (x->n != 4 || x->kid[1]->k != 1 || x->kid[2]->k != 1) die("(. R field e): R names the record, so the field offset depends on this body and R alone"); Node *e = mk(K_FIELD, 1); e->a = x->kid[1]->sym; e->v = x->kid[2]->sym;
+         add_dep(e->a); e->kid[0] = conv(x->kid[3]); return e; }
+diff --git a/src/store.c b/src/store.c
+index 8227040..1827657 100644
+--- a/src/store.c
++++ b/src/store.c
+@@ -38,7 +38,7 @@ static int check_calls(Node *e) {
+             if (e->n == 6 && e->kid[5]->k == K_NEW && e->kid[5]->a == R) given = 5 + e->kid[5]->n;
+             if (want != given) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], want, given); err = eb; return 0; } }
+         if (c->np != e->n) { snprintf(eb, sizeof eb, "arity mismatch: %s takes %d arguments, given %d", sym_name[e->a], c->np, e->n); err = eb; return 0; } }
+-    if (e->k == K_NEW || e->k == K_FIELD) { Def *r = defs[e->a]; if (e->line) err_line = e->line;
++    if ((e->k == K_NEW || e->k == K_FIELD) && !(sym_name[e->a][0] == '?' && !sym_name[e->a][1])) { Def *r = defs[e->a]; if (e->line) err_line = e->line;
+         if (!r || r->kind != D_REC) { static char rb[256]; snprintf(rb, sizeof rb, "unknown record or sum %s", sym_name[e->a]); err = rb; return 0; }
+         if (e->k == K_NEW && !r->nv && r->nf != e->n) { static char nb[512]; int m = snprintf(nb, sizeof nb, "(new %s ...) takes %d values, one per field in order (", sym_name[e->a], r->nf);
+             for (int i = 0; i < r->nf && m < (int)sizeof nb - 80; i++) m += snprintf(nb + m, sizeof nb - m, "%s%s", i ? " " : "", sym_name[r->fname[i]]);
+diff --git a/src/types.c b/src/types.c
+index 276e391..a7eb2d7 100644
+--- a/src/types.c
++++ b/src/types.c
+@@ -103,7 +103,7 @@ static int tc_go(Node *e) {
+                 if (L > 5 && !strcmp(rn + L - 5, "%args")) snprintf(w, sizeof w, "argument %d (%s) of %.*s", i + 6, sym_name[r->fname[i]], (int)(L - 5), rn);
+                 else snprintf(w, sizeof w, "(new %s ...): field %d (%s)", rn, i + 1, sym_name[r->fname[i]]); return tc_mis(w, r->fty[i], a); } }
+         t = rec_of(e->a); break; }
+-    case K_FIELD: { Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { char w[200]; snprintf(w, sizeof w, "(. %s %s e): e", sym_name[e->a], sym_name[(int)e->v]); tc_mis(w, rec_of(e->a), a); tc_unann(e->kid[0], rec_of(e->a)); return -1; }
++    case K_FIELD: { if (sym_name[e->a][0] == '?' && !sym_name[e->a][1]) { if (SUB(0) < 0) return -1; if (tkind[a] != 3) { terr = "(. field e): e is not a record"; return -1; } e->a = telem[a]; } Def *r = defs[e->a]; if (SUB(0) < 0) return -1; if (a != rec_of(e->a)) { char w[200]; snprintf(w, sizeof w, "(. %s %s e): e", sym_name[e->a], sym_name[(int)e->v]); tc_mis(w, rec_of(e->a), a); tc_unann(e->kid[0], rec_of(e->a)); return -1; }
+         if (e->op == 1) { e->ix = 0; t = T_INT; break; } /* the tag word */
+         if (e->op == 2) { int v = -1; for (int j = 0; j < r->nv; j++) if (r->vname[j] == (int)e->v) v = j;
+             if (v < 0) { terr = "no such variant"; return -1; } if (e->aux >= r->vnf[v]) { terr = "case arm binds more fields than the variant has"; return -1; }

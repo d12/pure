@@ -1,0 +1,266 @@
+[
+ {
+  "run": "wshort-1",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 9,
+  "failed_calls": 1,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ },
+ {
+  "run": "wshort-2",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 8,
+  "failed_calls": 0,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ },
+ {
+  "run": "wshort-3",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 8,
+  "failed_calls": 0,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ },
+ {
+  "run": "wshort-4",
+  "tasks_ok": 8,
+  "final_ok": true,
+  "final": {
+   "ok": true,
+   "tests": 18,
+   "failed": 0,
+   "err": ""
+  },
+  "tasks": {
+   "T1": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T2": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   },
+   "T3": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T4": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T5": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T6": {
+    "ok": true,
+    "tests": 3,
+    "failed": 0,
+    "err": ""
+   },
+   "T7": {
+    "ok": true,
+    "tests": 1,
+    "failed": 0,
+    "err": ""
+   },
+   "T8": {
+    "ok": true,
+    "tests": 2,
+    "failed": 0,
+    "err": ""
+   }
+  },
+  "pure_calls": 8,
+  "failed_calls": 0,
+  "paren_errors": 0,
+  "fix_parens_calls": 0,
+  "paren_heads": []
+ }
+]
