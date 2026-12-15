@@ -186,9 +186,11 @@ deploy/deploy.sh APP_DIR      # every later version
   restart without refused connections. `Restart=always`, `RestartSec=200ms`, `TimeoutStopSec=60` (above
   `--drain-ms`), `LimitNOFILE=1048576`, and the existing sandboxing.
 - `deploy.sh` copies the files to `/srv/pure/releases/VERSION` (`pure version` of the files in the order the server
-  loads them), runs their tests, points `/srv/pure/app` at the release, runs `systemctl reload pure` and waits for the
-  health port to report `ok` and the new version. If it does not within 30 s, the link goes back to the previous
-  release and that is started again.
+  loads them), runs their tests and hands the release to `activate.sh`. That points `/srv/pure/app` at the release and
+  sends `SIGHUP` (`pure-serve` runs `--swap`): the server applies the changed definitions in place in milliseconds. When a
+  swap cannot do it (files added or removed, a new binary, a refused swap), it runs `systemctl reload pure` (a takeover).
+  If neither reports `ok` and the new version, the link goes back to the previous release. `rollback.sh [VERSION]` is
+  the same in reverse. Fleets, the S3 release store and the supported AWS topologies: `docs/deploy-aws.md`.
 - Backups (`pure-backup.timer`, shipping to S3) are unchanged: `docs/backup.md`.
 
 ### Checklist for a first production node

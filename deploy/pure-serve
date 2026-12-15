@@ -1,7 +1,8 @@
 #!/bin/sh
 # The one command line of the server (docs/deploy.md): pure.service starts it, and `systemctl reload pure` runs it again
 # with --takeover, which starts a new server beside the running one and returns once the new one answers.
+# --swap: SIGHUP makes the running server apply the release /srv/pure/app now points at, in place (deploy/activate.sh).
 # Settings: /etc/pure/serve.env (PURE_WORKERS, PURE_PORT, PURE_HEALTH_PORT, PURE_ARGS for anything else).
 exec /usr/local/bin/pure serve /srv/pure/app/*.pure main --frame http.framer --trap http.trap \
   --db /var/lib/pure --workers "${PURE_WORKERS:-4}" --port "${PURE_PORT:-8080}" --health-port "${PURE_HEALTH_PORT:-8081}" \
-  --metrics /run/pure/metrics.prom --drain-ms "${PURE_DRAIN_MS:-10000}" ${PURE_ARGS:-} "$@"
+  --metrics /run/pure/metrics.prom --drain-ms "${PURE_DRAIN_MS:-10000}" --swap ${PURE_ARGS:-} "$@"

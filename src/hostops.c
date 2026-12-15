@@ -26,7 +26,7 @@
 #include <sys/prctl.h>
 #include <sys/un.h>
 #endif
-typedef struct { u64 calls, traps, accepted, open, idle_closed, slow_closed, paused, answers, lat[32]; double beat; pid_t pid; int stopping; u64 pad[4]; } HstStat;
+typedef struct { u64 calls, traps, accepted, open, idle_closed, slow_closed, paused, answers, lat[32]; double beat; pid_t pid; int stopping; u64 ver, vbad, pad[2]; } HstStat; /* ver: the first 8 bytes of the live version; vbad: the files on disk were refused (--swap) */
 static HstStat *hst_stats, hst_stat1; static int hst_nw = 1;
 static HstStat *hst_me(void) { return hst_stats ? &hst_stats[dbs_w] : &hst_stat1; }
 static Conn *hst_conns; static int hst_nconns, hst_max_conns = -1, hst_idle_ms = 60000, hst_read_ms = 30000, hst_drain_ms = 10000;
@@ -102,9 +102,22 @@ static void hst_drain_turn(int ep) {
     if (hst_tnow > hst_drain_end) { int n = 0; for (Conn *c = hst_conns, *x; c; c = x) { x = c->nx; conn_free(ep, c); n++; } hst_finish(n); }
 }
 static void hst_metrics_write(void);
+/* --swap (docs/deploy-aws.md): the deploy points the files' paths at a new release and sends SIGHUP to the server; the
+ * first worker passes it on, and each worker, between two calls, applies the files exactly as a --reload save (only
+ * changed forms parsed, changed definitions installed all or none, slots patched).  No polling, no file events, and no
+ * request can make it look.  Its live version (or a rejection) goes into its shared stats, so the health port can say
+ * when every worker is at the new version.  --files directories under the release are looked at again once the code is in. */
+static void fs_rescan_now(void);
+static void rl_swap_turn(void) {
+    if (rl_on != 2 || !rl_hup) return; rl_hup = 0;
+    if (dbs_w == 0 && hst_pids) for (int w = 1; w < hst_nw; w++) if (hst_pids[w] > 0) kill(hst_pids[w], SIGHUP);
+    rl_check(1); /* worker 0 logs "reloaded VERSION" or "rejected VERSION (why)" */
+    if (!rl_bad) fs_rescan_now(); /* the release's --files (a front end) move with its code, never ahead of it; old entries stay findable by hash */
+}
 static void hst_turn(int ep) {
     HstStat *s = hst_me(); s->beat = hst_tnow; s->calls = hst_calls; s->traps = hst_traps;
     if (hst_chld) hst_reap();
+    if (!hst_draining) rl_swap_turn(); s->ver = rl_live.a; s->vbad = rl_bad;
     if (hst_stop && !hst_draining) hst_drain_begin(ep);
     if (hst_draining) { hst_drain_turn(ep); return; }
     hst_acc_resume(ep); hst_sweep(ep);
@@ -120,6 +133,10 @@ static HstStat hst_total(int *alive, int *stuck) {
     return t;
 }
 static double hst_quantile(HstStat *t, double q) { if (!t->answers) return 0; u64 k = (u64)(q * t->answers), a = 0; for (int b = 0; b < 32; b++) { a += t->lat[b]; if (a > k) return (double)(2ULL << b); } return (double)(2ULL << 31); }
+static const char *hst_swap_state(void) { int pend = 0; u64 v = rl_live.a; double tn = now(); /* --swap: whether every live worker is at this worker's version */
+    for (int w = 0; w < (hst_stats ? hst_nw : 1); w++) { HstStat *s = hst_stats ? &hst_stats[w] : &hst_stat1; if (!s->pid || (w && hst_stats && kill(s->pid, 0)) || tn - s->beat > 5) continue;
+        if (s->vbad) return "rejected"; if (s->ver != v) pend = 1; }
+    return rl_hup ? "pending" : pend ? "pending" : "ok"; }
 static int hst_health_head(char *b, int cap) { int alive, stuck; HstStat t = hst_total(&alive, &stuck);
     return snprintf(b, cap, "%s pid %d workers %d/%d stuck %d connections %llu served %llu answered %llu p50-us %.0f p99-us %.0f idle-closed %llu slow-closed %llu accept-paused %llu", alive == hst_nw && !stuck ? "ok" : "degraded", getpid(), alive, hst_nw, stuck,
         (unsigned long long)t.open, (unsigned long long)t.calls, (unsigned long long)t.answers, hst_quantile(&t, .5), hst_quantile(&t, .99), (unsigned long long)t.idle_closed, (unsigned long long)t.slow_closed, (unsigned long long)t.paused); }
