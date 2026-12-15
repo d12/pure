@@ -6,6 +6,7 @@ set -e
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
 SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_float_digits TO 1;
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "status", "scheduled_for", "cancelled_at", "completed_at", "held_reason" FROM "account_deletion_requests" ORDER BY "id") TO 'account_deletion_requests.copy'
+\copy (SELECT "id", "gym_id", "gym_wall_id", "climb_id", "angle", "activated_at", "created_at", "updated_at" FROM "active_climb_activations" ORDER BY "id") TO 'active_climb_activations.copy'
 \copy (SELECT "id", "user_id", "date", "gym_id" FROM "active_users" ORDER BY "id") TO 'active_users.copy'
 \copy (SELECT "id", "user_id", "gym_id", "climb_id", "climb_comment_id", "activity_type", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "body", "old_grade", "new_grade", "milestone_count", "cta_url", "cta_text", "created_at", "updated_at", "comment_replies_count", "comments_enabled", "visible_to_all_home_walls", "visible_to_all_partnered_gyms", "pinned_at", "visible_to_all_partnered_free_gyms", "a_send_id", "sponsor_name", "sponsor_icon_url", "angle" FROM "activity_feed_items" ORDER BY "id") TO 'activity_feed_items.copy'
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "key_digest", "key_hint" FROM "api_keys" ORDER BY "id") TO 'api_keys.copy'
@@ -53,6 +54,7 @@ SQL
 pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/lib/time.pure "$PURE_HOME"/lib/table.pure "$PURE_HOME"/lib/pgcopy.pure "$PURE_HOME"/lib/lockbox.pure schema.pure \
   --db "$PURE_DB" --key lockbox="$LOCKBOX_KEY_FILE" --key fields="$FIELDS_KEY_FILE" \
   --rows load.account_deletion_requests=account_deletion_requests.copy \
+  --rows load.active_climb_activations=active_climb_activations.copy \
   --rows load.active_users=active_users.copy \
   --rows load.activity_feed_items=activity_feed_items.copy \
   --rows load.api_keys=api_keys.copy \

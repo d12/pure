@@ -70,6 +70,14 @@
         (let id (route.id q 4) (if (pa-photo-ok d id) (ok-json d (json.obj (pa-photo-fields d (wall_photos.get d id) 0 im))) (pa-404 d)))
       (route.get q "/api/:version/wall_photos/:id/holds")
         (let id (route.id q 4) (if (pa-photo-ok d id) (ok-json d (json.obj (pa-photo-fields d (wall_photos.get d id) 1 im))) (pa-404 d)))
+      (route.post q "/api/:version/climbs/:id/activate") (pa-activate d q c me now 1)
+      (route.post q "/api/:version/climbs/:id/deactivate") (pa-activate d q c me now 0)
+      (route.get q "/api/:version/gym_walls/:id/active_climb")
+        (let id (route.id q 4) (if (not (pa-wall-ok d id)) (pa-404 d)
+          (let cid (pa-lit d id) (if (== cid 0) (pa-err d 404 "No active climb found for this gym wall") (ok-json d (pa-climb-full d (climbs.get d cid) im now))))))
+      (route.get q "/api/:version/gyms/:gym_slug/active_climb")
+        (let gid (find-gym d (route.seg q 4)) (if (== gid 0) (pa-404 d)
+          (let cid (pa-gym-lit d gid) (if (== cid 0) (pa-err d 404 "No active climb found for any wall on the specified gym") (ok-json d (pa-climb-full d (climbs.get d cid) im now))))))
       (pa-err d 404 "Not Found")))))
 (def public-api ((d db) (q http.request) (c config)) http.tx ; before_actions in order: the caller, the version, the gym the path names
   (let me (pa-user d q)
@@ -257,3 +265,43 @@
     (or (for i 0 (min (gym_walls.by-current_photo_id.count d id) 1000) h 0 (or h (== (. gym_walls deleted_at (gym_walls.by-current_photo_id.nth d id i)) (pg.none))))
       (let n (min (climbs.by-wall_photo_id.count d id) 100000)
         (or (== n 0) (for i 0 n h 0 (or h (<= (nz (. climbs team_id (climbs.by-wall_photo_id.nth d id i))) 0))))))))
+; ---- active climbs (GymWall#activate_climb!, #clear_active_climb!; the climb.activated/deactivated webhooks and ExpireActiveClimbJob are not sent yet)
+(def pa-shown ((d db) cid) (and (climbs.has d cid) (<= (nz (. climbs team_id (climbs.get d cid))) 0))) ; !climb_hidden_from_public_api? (competitions are not ported)
+(def pa-led ((d db) (c climbs)) ; active_climb_wall_for!: 0 when the climb's wall can be lit, else the error status
+  (let w (gym_walls.get d (. climbs gym_wall_id c))
+    (if (not (and (gyms.has d (. climbs gym_id c)) (pg.yes (. gyms led_features_enabled (gyms.get d (. climbs gym_id c)))))) 403
+      (or (not (gym_walls.has d (. climbs gym_wall_id c))) (!= (. gym_walls deleted_at w) (pg.none)) (!= (. gym_walls gym_id w) (. climbs gym_id c))) 422
+      0)))
+(def pa-led-err ((d db) e) http.tx (if (== e 403) (pa-err d 403 "LED features are not enabled for this climb's gym") (pa-err d 422 "Climb is not set on a wall")))
+(def pa-wall-set ((d db) (w gym_walls) cid a t now) db ; update! of the wall's active climb columns (nil when cid is pg.none)
+  (case gym_walls.saved (gym_walls.save d (with gym_walls w (active_climb_id cid) (active_climb_activated_at t) (active_climb_angle a) (updated_at now))) (ok (d2) d2) (taken (i) d)))
+(def pa-light ((d db) (c climbs) a now) db ; activate_climb!: other walls of the gym go dark (update_all: no updated_at), this one lights up, a new lighting is logged
+  (let cid (. climbs id c) (let wid (. climbs gym_wall_id c) (let w (gym_walls.get d wid) (let gid (. gym_walls gym_id w)
+    (let a2 (if (== a (pg.none)) a (up-has (supported-angles d c) a) a (. climbs angle c))
+    (let same (and (== (. gym_walls active_climb_id w) cid) (== (. gym_walls active_climb_angle w) a2))
+    (let n (min (gym_walls.by-gym_id.count d gid) 5000)
+    (let d1 (for i 0 n dd d (let x (gym_walls.by-gym_id.nth dd gid i)
+               (if (and (!= (. gym_walls id x) wid) (== (. gym_walls deleted_at x) (pg.none)) (> (. gym_walls active_climb_id x) 0))
+                   (case gym_walls.saved (gym_walls.save dd (with gym_walls x (active_climb_id 0) (active_climb_activated_at (pg.none)) (active_climb_angle (pg.none)))) (ok (d2) d2) (taken (j) dd))
+                 dd)))
+    (let d2 (pa-wall-set d1 (gym_walls.get d1 wid) cid a2 now now)
+      (if same d2
+        (case active_climb_activations.saved (active_climb_activations.save d2 (with active_climb_activations (active_climb_activations.blank) (id (active_climb_activations.next-id d2))
+            (gym_id gid) (gym_wall_id wid) (climb_id cid) (angle a2) (activated_at now) (created_at now) (updated_at now)))
+          (ok (d3) d3) (taken (j) d2)))))))))))))
+(def pa-activate ((d db) (q http.request) (c config) me now on) http.tx ; POST /api/v1/climbs/:id/activate (on) and /deactivate
+  (let id (pa-find d (route.id q 4) me 1) (let c0 (climbs.get d id)
+    (if (not (pa-climb-ok d id)) (pa-404 d)
+      (let e (pa-led d c0) (if (> e 0) (pa-led-err d e)
+        (not on) (let w (gym_walls.get d (. climbs gym_wall_id c0))
+          (tx (if (== (. gym_walls active_climb_id w) id) (pa-wall-set d w 0 (pg.none) (pg.none) now) d) (http.json 200 "{}")))
+        (let a (pa-angle d c0 (params.str q "angle") (if (== id (route.id q 4)) (pg.none) (pa-merged-angle d (route.id q 4))))
+          (if (== a -2) (pa-err d 422 (bytes.concat "angle must be one of the wall's angles: " (pa-angles-text d c0)))
+            (let d2 (pa-light d c0 a now) (ok-json d2 (pa-climb-full d2 (climbs.get d2 id) (. config images-url c) now)))))))))))
+(def pa-lit ((d db) wid) ; the wall's active climb if the public API shows it, else 0
+  (let cid (. gym_walls active_climb_id (gym_walls.get d wid)) (if (and (pa-wall-ok d wid) (> cid 0) (pa-shown d cid)) cid 0)))
+(def pa-gym-lit ((d db) gid) ; the first lit climb over the gym's walls, most recently updated first
+  (let n (min (gym_walls.by-gym_id.count d gid) 5000)
+    (let best (for i 0 n b -1 (let x (gym_walls.by-gym_id.nth d gid i)
+                (if (and (> (pa-lit d (. gym_walls id x)) 0) (or (< b 0) (> (. gym_walls updated_at x) (. gym_walls updated_at (gym_walls.by-gym_id.nth d gid b))))) i b)))
+      (if (< best 0) 0 (pa-lit d (. gym_walls id (gym_walls.by-gym_id.nth d gid best)))))))
