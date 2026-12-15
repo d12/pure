@@ -3,7 +3,16 @@
 ; items).  Loaded after crux.pure.  Not ported yet: mentions and their notifications, push, leaderboard points,
 ; video attachments' hosts, user blocks and minors' privacy (no teams yet).
 
-(def att-url ((ty bytes) (att bytes) (im bytes)) bytes (if (and (> (len att) 0) (bytes.eq ty "image")) (bytes.cat3 im att "/public") "")) ; Comment#full_image_url / preview
+; Comment#full_image_url / #preview_image_url.  Cloudflare Stream's customer host is the deployment's (STREAM_CODE stands for
+; its customer code, as ACCOUNT_HASH does for the Images account: never commit the real one; replay maps it with --alias).
+(def stream-base () bytes "https://customer-STREAM_CODE.cloudflarestream.com/")
+(def att-full ((ty bytes) (att bytes) (im bytes) on) bytes
+  (if (== (len att) 0) "" (bytes.eq ty "image") (bytes.cat3 im att "/public")
+    (and (bytes.eq ty "video") on) (bytes.concat "https://serving.climbwithcrux.com/" att)
+    (bytes.eq ty "stream") (bytes.cat3 (stream-base) att "/manifest/video.m3u8") ""))
+(def att-preview ((ty bytes) (att bytes) (im bytes)) bytes
+  (if (== (len att) 0) "" (bytes.eq ty "image") (bytes.cat3 im att "/public")
+    (bytes.eq ty "stream") (bytes.cat3 (stream-base) att "/thumbnails/thumbnail.jpg?time=0s&height=720&width=600&fit=crop") ""))
 (def bumps ((d db) (ty bytes) id) (fist_bumps.by-subject_type-subject_id.count d ty id))
 (def bumped ((d db) (ty bytes) id uid) (> (fist_bumps.by-subject-user.count d ty id uid) 0))
 (def user-json ((d db) uid (im bytes) me now) json (if (users.has d uid) (user-obj d (users.get d uid) im me now) (json.null)))
@@ -12,7 +21,7 @@
 (def comment-shape ((d db) (c climb_comments) uid (im bytes)) S.SerializedClimbComment
   (let att (. climb_comments cloudflare_attachment_id c) (let ty (. climb_comments cloudflare_attachment_type c) (let id (. climb_comments id c)
     (with S.SerializedClimbComment (S.SerializedClimbComment.default) (id id) (body (. climb_comments body c)) (cloudflare_attachment_id att)
-      (cloudflare_attachment_type ty) (created_at (iso (. climb_comments created_at c))) (full_image_url (att-url ty att im)) (preview_image_url (att-url ty att im))
+      (cloudflare_attachment_type ty) (created_at (iso (. climb_comments created_at c))) (full_image_url (att-full ty att im (pg.yes (. climb_comments processed c)))) (preview_image_url (att-preview ty att im))
       (processed (. climb_comments processed c)) (user_id (. climb_comments user_id c)) (angle (. climb_comments angle c)) (climb_id (. climb_comments climb_id c))
       (comment_replies_count (. climb_comments comment_replies_count c))
       (gym_slug (. gyms url_slug (gyms.get d (. climbs gym_id (climbs.get d (. climb_comments climb_id c))))))
@@ -26,7 +35,7 @@
 (def reply-shape ((d db) (r comment_replies) uid (im bytes)) S.SerializedCommentReply
   (let att (. comment_replies cloudflare_attachment_id r) (let ty (. comment_replies cloudflare_attachment_type r) (let id (. comment_replies id r)
     (with S.SerializedCommentReply (S.SerializedCommentReply.default) (id id) (body (. comment_replies body r)) (cloudflare_attachment_id att)
-      (cloudflare_attachment_type ty) (created_at (iso (. comment_replies created_at r))) (full_image_url (att-url ty att im)) (preview_image_url (att-url ty att im))
+      (cloudflare_attachment_type ty) (created_at (iso (. comment_replies created_at r))) (full_image_url (att-full ty att im (pg.yes (. comment_replies processed r)))) (preview_image_url (att-preview ty att im))
       (processed (. comment_replies processed r)) (user_id (. comment_replies user_id r))
       (gym_slug (if (gyms.has d (. comment_replies gym_id r)) (. gyms url_slug (gyms.get d (. comment_replies gym_id r))) ""))
       (number_of_fistbumps (bumps d "CommentReply" id)) (type "CommentReply") (user_has_fistbumped (bumped d "CommentReply" id uid))
@@ -49,7 +58,7 @@
   (let cid (. activity_feed_items climb_id a) (let bt (bump-target d a) (let bi (bump-id d a)
     (with S.SerializedActivityFeedItem (S.SerializedActivityFeedItem.default) (id (. activity_feed_items id a)) (body (. activity_feed_items body a))
       (cloudflare_attachment_id att) (cloudflare_attachment_type ty) (created_at (iso (. activity_feed_items created_at a)))
-      (full_image_url (att-url ty att im)) (preview_image_url (att-url ty att im)) (processed (. activity_feed_items processed a)) (user_id (. activity_feed_items user_id a))
+      (full_image_url (att-full ty att im (pg.yes (. activity_feed_items processed a)))) (preview_image_url (att-preview ty att im)) (processed (. activity_feed_items processed a)) (user_id (. activity_feed_items user_id a))
       (activity_feed_item_type (. activity_feed_items activity_type a)) (angle (. activity_feed_items angle a))
       (climb (if (climbs.has d cid) (climb-json d (climbs.get d cid) uid im) (json.null)))
       (climb_comment (if (climb_comments.has d (. activity_feed_items climb_comment_id a))
