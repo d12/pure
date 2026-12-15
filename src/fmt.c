@@ -125,6 +125,8 @@ static void fmt_die_hint(const char *path) { /* added to any load error: the err
  * nothing open is one too many and goes.  Strings and comments are skipped.  The result goes in fo; each edit is
  * reported (to stderr with prefix, or nowhere if rep is 0).  Returns the number of edits.  Only counts are repaired:
  * a paren misplaced inside a form is left to the indentation check (fmt_suspect), which runs on the result. */
+static int fmt_skip[256], fmt_nskip; /* top-level forms (first line) fmt_locate narrowed to 2-3 lines, none of them the form's last: the column-0 repair would put the paren where the slip is not */
+static int fmt_skipped(int line) { for (int i = 0; i < fmt_nskip; i++) if (fmt_skip[i] == line) return 1; return 0; }
 static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, const char *verb) {
     fo = (Buf){ 0 }; bput(&fo, "", 0); int depth = 0, line = 1, edits = 0, cl = 0, top = 0; size_t code = 0; /* code: fo offset after the last code byte; cl: its line */
     const char *tops = 0; int topn = 0;
@@ -133,13 +135,16 @@ static int fmt_fix_parens(const char *s, size_t n, const char *path, FILE *rep, 
         if (c == ';') { while (i < n && s[i] != '\n') bput(&fo, &s[i++], 1); i--; continue; }
         if (c == '"') { bput(&fo, &c, 1); for (i++; i < n && s[i] != '"'; i++) { if (s[i] == '\n') line++; if (s[i] == '\\' && i + 1 < n) bput(&fo, &s[i++], 1); bput(&fo, &s[i], 1); }
             if (i < n) bput(&fo, "\"", 1); code = fo.n; cl = line; continue; }
+        if (c == '(' && (i == 0 || s[i - 1] == '\n') && depth && fmt_skipped(top)) depth = 0; /* left for the agent: the lines are listed */
         if (c == '(' && (i == 0 || s[i - 1] == '\n') && depth) {
             if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of the line: the (%.*s form opened at line %d is not closed before the form at line %d\n", path, cl, verb, depth, topn, tops, top, line);
             Buf t = { 0 }; bput(&t, fo.p + code, fo.n - code); fo.n = code; for (int k = 0; k < depth; k++) bput(&fo, ")", 1); bput(&fo, t.p, t.n); free(t.p); edits++; depth = 0; }
+        if (c == ')' && !depth && fmt_skipped(top)) { bput(&fo, &c, 1); continue; }
         if (c == ')' && !depth) { if (rep) fprintf(rep, "%s:%d: %s one ) here: nothing is open (the form above is already closed)\n", path, line, strcmp(verb, "added") ? "hint: remove" : "removed"); edits++; continue; }
         if (c == '(') { if (!depth) { top = line; tops = s + i; topn = 0; int sp = 0; while (i + topn < n && topn < 40 && tops[topn] != '\n' && !(tops[topn] == ' ' && ++sp == 2)) topn++; tops++; if (topn) topn--; } depth++; }
         else if (c == ')') depth--;
         bput(&fo, &c, 1); if (c != ' ' && c != '\t' && c != '\r') { code = fo.n; cl = line; } }
+    if (depth && fmt_skipped(top)) depth = 0;
     if (depth) { if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of the line: the (%.*s form opened at line %d is not closed at the end of the file\n", path, cl, verb, depth, topn, tops, top);
         Buf t = { 0 }; bput(&t, fo.p + code, fo.n - code); fo.n = code; for (int k = 0; k < depth; k++) bput(&fo, ")", 1); bput(&fo, t.p, t.n); free(t.p); edits++; }
     return edits;
@@ -179,7 +184,7 @@ static int fmt_indent_bad(const char *s, size_t n) {
  * reads as one form and the fewest fixed-arity forms (if, let, and, or, ...) have the wrong number of parts.  One such
  * line: apply it (into fo) and report it; several: report up to three and apply nothing.  Returns the edits applied. */
 static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, const char *verb) {
-    Buf r = { 0 }; bput(&r, "", 0); int edits = 0; size_t i = 0, done = 0;
+    Buf r = { 0 }; bput(&r, "", 0); int edits = 0; size_t i = 0, done = 0; fmt_nskip = 0;
     while (i < n) {
         size_t a = i; int bal = 0, line0 = 1; for (size_t k = 0; k < a; k++) line0 += s[k] == '\n';
         size_t j = a; int first = 1;   /* the form: from a ( in column 0 to the next one */
@@ -219,8 +224,10 @@ static int fmt_locate(const char *s, size_t n, const char *path, FILE *rep, cons
             bput(&r, s + done, bo[0] - (bal < 0 ? -bal : 0) - done); if (bal > 0) for (int q = 0; q < bal; q++) bput(&r, ")", 1); done = bo[0]; edits++;
             if (rep) fprintf(rep, "%s:%d: %s %d ) at the end of this line: in the (%.*s %.*s form (line %d), the only line where that leaves every if, let, and, or with its number of parts\n",
                 path, bl[0], bal > 0 ? (strcmp(verb, "added") ? "hint: add" : "added") : (strcmp(verb, "added") ? "hint: remove" : "removed"), bal > 0 ? bal : -bal, hl, hs, nn, nm, line0); }
-        else if (rep) { fprintf(rep, "%s:%d: hint: the (%.*s %.*s form is %d ) %s; the run of ) to %s is at the end of line", path, bl[0], hl, hs, nn, nm, bal > 0 ? bal : -bal, bal > 0 ? "short" : "over", bal > 0 ? "lengthen" : "shorten", line0);
-            for (int q = 0; q < nb; q++) fprintf(rep, "%s %d", q ? (q == nb - 1 ? " or" : ",") : "", bl[q]); fprintf(rep, "\n"); }
+        else { int last = 0; for (int q = 0; q < nb; q++) last |= bl[q] == lines[ne - 1];
+            if (!last && fmt_nskip < 256) fmt_skip[fmt_nskip++] = line0; /* not at the form's end: no column-0 repair, the agent picks the line */
+            if (rep) { fprintf(rep, "%s:%d: hint: the (%.*s %.*s form is %d ) %s; the run of ) to %s is at the end of line", path, bl[0], hl, hs, nn, nm, bal > 0 ? bal : -bal, bal > 0 ? "short" : "over", bal > 0 ? "lengthen" : "shorten", line0);
+            for (int q = 0; q < nb; q++) fprintf(rep, "%s %d", q ? (q == nb - 1 ? " or" : ",") : "", bl[q]); fprintf(rep, "%s\n", last ? "" : " (not repaired: pick the line its indentation means)"); } }
     }
     bput(&r, s + done, n - done); fo = r; return edits;
 }
