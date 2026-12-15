@@ -22,8 +22,13 @@ static char **ld_paths; static int ld_n; static H *ld_fh; static struct stat *ld
 static const char *err; static int err_line; static int err_sym = -1; /* put_group: the definition whose check failed */
 static int check_calls(Node *e) {
     if (e->k == K_CALL) { Def *c = defs[e->a];
-        static char eb[256];
+        static char eb[512];
         if (e->line) err_line = e->line;
+        Generic *gt = c ? 0 : gen_find(sym_name[e->a], strlen(sym_name[e->a]));
+        if (gt) { /* a template is not a function: the call names an instance, with every type spelled (no inference) */
+            Buf p = { 0 }; for (int i = 0; i < gt->np; i++) bprintf(&p, "%s%s", i ? "," : "", sym_name[gt->par[i]]);
+            snprintf(eb, sizeof eb, "call to %s, a generic template (%s): call an instance with each type spelled, as in (%s<%s> ...) where %s is int, bytes, [X] or a record or sum (docs/generics.md)",
+                sym_name[e->a], p.p, sym_name[e->a], p.p, gt->np > 1 ? "each" : p.p); free(p.p); err = eb; return 0; }
         if (!c) { const char *w = word_hint(sym_name[e->a]); char nr[300]; int k = near_defs(sym_name[e->a], -1, nr, sizeof nr);
             snprintf(eb, sizeof eb, "call to undefined function %s%s%s%s", sym_name[e->a], k ? " (did you mean " : w ? ": " : " (is the file that defines it loaded? list it on the command line, or in an example's ; load: line)", k ? nr : w ? w : "", k ? "?)" : ""); err = eb; return 0; }
         if (c->kind != D_FN) { err = c->kind == D_REC ? "call to a record; construct with (new R ...)" : c->kind == D_CONTRACT ? "a contract is not called: return it from a flow step (docs/effects.md)" : "call to a test or proof"; return 0; }
