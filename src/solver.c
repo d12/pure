@@ -232,6 +232,32 @@ static int sv_rg_slt(int a, int b) {
         i64 el, eh; sv_rng(e, &el, &eh, 0); if (el >= 0 && el != SV_IMIN) return 1; }
     return -1;
 }
+static u32 *sv_fx_st, sv_fx_gen, sv_fx_next; static u8 *sv_fx_v; static int sv_fx_cap; /* Bool terms a root conjunct fixes */
+/* a < b with both sides in [0, 2^62] (no wrap, so unsigned and signed agree) is b - a > 0 over the integers: common
+ * atoms cancel and the rest is rebuilt as P < Q, P the atoms with negative coefficients and Q the positive ones and the
+ * constant.  i + 1 <u len x + 1 and 17 + n + i <u 17 + n + len x both become i < len x, the claim's own guard, which a
+ * root fact then folds (an option field's payload read back after other fields: seconds of SAT over 64-bit adders).
+ * The canonical form is only compared, never returned. */
+static int sv_lt_canon(int op, int a, int b) {
+    i64 al, ah, bl, bh; sv_rng(a, &al, &ah, 0); sv_rng(b, &bl, &bh, 0);
+    if (al < 0 || bl < 0 || ah > ((i64)1 << 62) || bh > ((i64)1 << 62)) return -1;
+    SvMono ms[64]; int n = 0; u64 c0 = 0; if (!sv_lin_go(b, 1, ms, &n, &c0) || !sv_lin_go(a, ~0ULL, ms, &n, &c0)) return -1;
+    qsort(ms, n, sizeof *ms, sv_cmp_mono); int P = -1, Q = -1, na = 0;
+    for (int i = 0; i < n; i++) { i64 k = (i64)ms[i].k; if (!k) continue; na++; u64 ak = k < 0 ? (u64)-k : (u64)k;
+        int e = ak == 1 ? ms[i].t : sv_traw(O_MUL, 64, ms[i].t, sv_tconst(64, ak), -1, 0);
+        if (k < 0) P = P < 0 ? e : sv_traw(O_ADD, 64, P, e, -1, 0); else Q = Q < 0 ? e : sv_traw(O_ADD, 64, Q, e, -1, 0); }
+    i64 c = (i64)c0; if (c > 0) Q = Q < 0 ? sv_tconst(64, c) : sv_traw(O_ADD, 64, Q, sv_tconst(64, c), -1, 0);
+    else if (c < 0) P = P < 0 ? sv_tconst(64, (u64)-c) : sv_traw(O_ADD, 64, P, sv_tconst(64, (u64)-c), -1, 0);
+    if (P < 0) P = sv_tconst(64, 0); if (Q < 0) Q = sv_tconst(64, 0);
+    if (!na || (op == O_SLT && P == a && Q == b)) return -1;
+    i64 pl, ph, ql, qh; sv_rng(P, &pl, &ph, 0); sv_rng(Q, &ql, &qh, 0); /* P and Q must not wrap either */
+    if (pl < 0 || ql < 0 || ph > ((i64)1 << 62) || qh > ((i64)1 << 62)) return -1;
+    /* only an answer is used: the canonical comparison is a root fact, or its operands' intervals settle it (rewriting
+     * every comparison would hide the guards v <u t that the ite contexts read) */
+    int r = sv_rg_slt(P, Q); if (r >= 0) return r ? sv_ttrue() : sv_tfalse();
+    if (!sv_fx_gen) return -1; int t = sv_traw(O_SLT, 0, P, Q, -1, 0);
+    return t < sv_fx_cap && sv_fx_st[t] == sv_fx_gen ? (sv_fx_v[t] ? sv_ttrue() : sv_tfalse()) : -1;
+}
 static int sv_rg_on(void) { static int on = -1; if (on < 0) on = !getenv("PURE_SOLVER_NORANGE"); return on; }
 /* a bound from an assertion: conjuncts (not (slt x k)), (slt k x), ... on a variable of this frame */
 static int sv_rg_tmp, *sv_rg_undo, sv_rg_nundo, sv_rg_capundo; static i64 *sv_rg_undov; /* bounds taken for one check-sat only */
@@ -241,18 +267,24 @@ static int sv_rg_assert(int t) { /* 1 if t (a conjunct) gave a bound */
     int neg = 0; if (x.op == O_NOT) { neg = 1; x = sv_tm[x.a[0]]; }
     if ((x.op != O_SLT && (x.op != O_EQ || neg)) || sv_tm[x.a[0]].w != 64) return 0;
     int a = x.a[0], b = x.a[1], v, k; i64 c; int var_left;
-    if (sv_tm[a].op == O_VAR && sv_tm[b].op == O_CONST) { v = a; c = (i64)sv_tm[b].v; var_left = 1; }
-    else if (sv_tm[b].op == O_VAR && sv_tm[a].op == O_CONST) { v = b; c = (i64)sv_tm[a].v; var_left = 0; } else return 0;
+    i64 cl, ch; /* the other side's interval: a constant, or a term whose range is known (i < len x, len x in [0, 2^32]) */
+    if (sv_tm[a].op == O_VAR && sv_tm[b].op == O_CONST) { v = a; c = (i64)sv_tm[b].v; var_left = 1; cl = ch = c; }
+    else if (sv_tm[b].op == O_VAR && sv_tm[a].op == O_CONST) { v = b; c = (i64)sv_tm[a].v; var_left = 0; cl = ch = c; }
+    else if (sv_tm[a].op == O_VAR && sv_tm[b].op != O_VAR) { v = a; var_left = 1; sv_rng(b, &cl, &ch, 0); if (cl == SV_IMIN && ch == SV_IMAX) return 0; }
+    else if (sv_tm[b].op == O_VAR && sv_tm[a].op != O_VAR) { v = b; var_left = 0; sv_rng(a, &cl, &ch, 0); if (cl == SV_IMIN && ch == SV_IMAX) return 0; }
+    else return 0;
     k = sv_svar_of(v); if (k < 0 || k >= sv_vrcap || (!sv_rg_tmp && sv_vdepth[k] != sv_nsframe)) return 0;
     if (sv_rg_tmp) { if (sv_rg_nundo == sv_rg_capundo) { sv_rg_capundo = 2 * sv_rg_capundo + 64; sv_rg_undo = realloc(sv_rg_undo, sv_rg_capundo * 2 * sizeof(int)); sv_rg_undov = realloc(sv_rg_undov, sv_rg_capundo * 2 * sizeof(i64)); }
         sv_rg_undo[2 * sv_rg_nundo] = k; sv_rg_undo[2 * sv_rg_nundo + 1] = sv_vrset[k]; sv_rg_undov[2 * sv_rg_nundo] = sv_vrlo[k]; sv_rg_undov[2 * sv_rg_nundo + 1] = sv_vrhi[k]; sv_rg_nundo++; }
     i64 lo = sv_vrset[k] ? sv_vrlo[k] : SV_IMIN, hi = sv_vrset[k] ? sv_vrhi[k] : SV_IMAX;
     /* x < c, not (x < c): x >= c, c < x, not (c < x): x <= c, x = c */
-    if (x.op == O_EQ) { if (c > lo) lo = c; if (c < hi) hi = c; }
-    else if (var_left && !neg) { if (c == SV_IMIN) return 0; if (c - 1 < hi) hi = c - 1; }
-    else if (var_left) { if (c > lo) lo = c; }
-    else if (!neg) { if (c == SV_IMAX) return 0; if (c + 1 > lo) lo = c + 1; }
-    else { if (c < hi) hi = c; }
+    /* with the other side in [cl, ch]: x < it gives x <= ch - 1, x >= it gives x >= cl, and so on */
+    if (x.op == O_EQ) { if (cl > lo) lo = cl; if (ch < hi) hi = ch; }
+    else if (var_left && !neg) { if (ch == SV_IMIN) return 0; if (ch - 1 < hi) hi = ch - 1; }
+    else if (var_left) { if (cl > lo) lo = cl; }
+    else if (!neg) { if (cl == SV_IMAX) return 0; if (cl + 1 > lo) lo = cl + 1; }
+    else { if (ch < hi) hi = ch; }
+    (void)c;
     if (lo > hi) return 0; /* contradictory: the assertions themselves answer it */
     sv_vrset[k] = 1; sv_vrlo[k] = lo; sv_vrhi[k] = hi;
     if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
@@ -304,18 +336,52 @@ static long sv_cx_work; static int sv_cx_tmp;
 static int sv_cx_lim;
 static jmp_buf sv_jb; static int *sv_cx_memo; static u32 *sv_cx_st, sv_cx_gen, sv_cx_next; static int sv_cx_cap, sv_cx_n, sv_cx_depth;
 static int sv_cx_deep; static int sv_tup_map(int t, int (*f)(int));
-static u32 *sv_fx_st, sv_fx_gen, sv_fx_next; static u8 *sv_fx_v; static int sv_fx_cap; /* Bool terms a root conjunct fixes */
+/* negated conjunctions of equalities to constants among the root's facts: not (and (= x0 c0) ...), a key's prefix test
+ * (users.save-stays-inside: k does not start with "users") */
+#define SV_NF 64
+static int sv_nf_x[SV_NF][64], sv_nf_n[SV_NF], sv_nnf; /* each fact's leaves */
+static int sv_wit_fact(int t);
+static int sv_cx_go(int t);
+/* In a root rebuild (facts on), an ite on x = K (a datatype's case: tag = 0) has each branch rebuilt knowing its answer,
+ * as a fact like a root conjunct's: the some-branch of an option claim then folds every read of the payload that the
+ * encoding guarded by the same tag.  Each branch gets a memo of its own; at most 3 nested, so the work is at most 8x. */
+static int sv_cx_bdepth;
+static int sv_cx_case(SvTm x) {
+    int c = sv_cx_go(x.a[0]);
+    if (TC(c)) return sv_cx_go(sv_tm[c].v ? x.a[1] : x.a[2]);
+    if (sv_tm[c].op != O_EQ || !(TC(sv_tm[c].a[0]) || TC(sv_tm[c].a[1]))) return -1;
+    if (c >= sv_fx_cap) { int nc = 2 * sv_ntm + 1024; sv_fx_st = realloc(sv_fx_st, nc * sizeof(u32)); sv_fx_v = realloc(sv_fx_v, nc); memset(sv_fx_st + sv_fx_cap, 0, (nc - sv_fx_cap) * sizeof(u32)); sv_fx_cap = nc; }
+    u32 os = sv_fx_st[c], og = sv_cx_gen; u8 ov = sv_fx_v[c]; int br[2]; sv_cx_bdepth++;
+    for (int k = 0; k < 2; k++) {
+        if (!++sv_cx_next) { memset(sv_cx_st, 0, sv_cx_cap * sizeof(u32)); sv_cx_next = 1; } sv_cx_gen = sv_cx_next;
+        sv_fx_st[c] = sv_fx_gen; sv_fx_v[c] = (u8)(k == 0); br[k] = sv_cx_go(x.a[1 + k]); }
+    sv_cx_bdepth--; sv_fx_st[c] = os; sv_fx_v[c] = ov; sv_cx_gen = og;
+    return sv_tite(c, br[0], br[1]);
+}
 static int sv_cx_go(int t) {
     if (sv_fx_gen && t < sv_fx_cap && sv_fx_st[t] == sv_fx_gen) return sv_fx_v[t] ? sv_ttrue() : sv_tfalse();
-    SvTm x = sv_tm[t]; if (x.op <= O_PARAM || (x.op >= O_TUP && !sv_cx_deep) || x.par || x.op == O_BOUND || x.op == O_AVAR) return t;
+    SvTm x = sv_tm[t];
+    if (x.op == O_VAR && !x.w && sv_nnf && sv_fx_gen) { int r = sv_wit_fact(t); if (r >= 0) return r; }
+    if (x.op <= O_PARAM || (x.op >= O_TUP && !sv_cx_deep) || x.par || x.op == O_BOUND || x.op == O_AVAR) return t;
     if (t < sv_cx_cap && sv_cx_st[t] == sv_cx_gen) return sv_cx_memo[t];
     if (++sv_cx_n > sv_cx_lim) sv_fail("ctx"); sv_cx_work++;
     int r;
     if (x.op == O_TUP) r = sv_tup_map(t, sv_cx_go); /* structured terms only in the root pass before the theory closure */
+    else if (x.op == O_ITE && sv_fx_gen && sv_cx_bdepth < 3 && (r = sv_cx_case(x)) >= 0) {}
     else { int n = sv_arity(x.op), k[3] = { -1, -1, -1 }; for (int i = 0; i < n; i++) k[i] = sv_cx_go(x.a[i]);
         r = sv_tmk(x.op, x.w, k[0], k[1], k[2], x.v); }
     if (t >= sv_cx_cap) { int nc = 2 * sv_ntm + 1024; sv_cx_memo = realloc(sv_cx_memo, nc * sizeof(int)); sv_cx_st = realloc(sv_cx_st, nc * sizeof(u32)); memset(sv_cx_st + sv_cx_cap, 0, (nc - sv_cx_cap) * sizeof(u32)); sv_cx_cap = nc; }
     sv_cx_st[t] = sv_cx_gen; sv_cx_memo[t] = r; return r;
+}
+/* a fixed conjunct rebuilt under the other facts: from its arguments, so its own fact does not make it true.  Facts sit
+ * in a DAG, so a fact only ever reads facts below it, and every one of them is still asserted: by induction from the
+ * lowest, the rebuilt conjunction holds exactly when the original does (when every conjunct was a fact, as in
+ * `(or (not (is-some o)) body)`, none was rebuilt and an option's tag stayed in every read of its payload) */
+static int sv_cx_fact(int t) {
+    int neg = sv_tm[t].op == O_NOT, c = neg ? sv_tm[t].a[0] : t; SvTm x = sv_tm[c];
+    if (x.op <= O_PARAM || x.op >= O_TUP || x.par || x.op == O_BOUND || x.op == O_AVAR) return t;
+    int n = sv_arity(x.op), k[3] = { -1, -1, -1 }; for (int i = 0; i < n; i++) k[i] = sv_cx_go(x.a[i]);
+    int r = sv_tmk(x.op, x.w, k[0], k[1], k[2], x.v); return neg ? sv_tmk(O_NOT, 0, r, -1, -1, 0) : r;
 }
 static int sv_cx_var, sv_cx_seen;
 static int sv_cx_size_ok(int t, int lim, u32 g) { /* at most lim distinct bit-vector terms below t */
@@ -332,22 +398,27 @@ static int sv_rg_root(int root, int deep) {
     int cap = 4096, n = 0, *cj = malloc(cap * sizeof(int)), st[64], sp = 0; st[sp++] = root;
     while (sp) { int t = st[--sp]; if (sv_tm[t].op == O_AND && sp < 62) { st[sp++] = sv_tm[t].a[1]; st[sp++] = sv_tm[t].a[0]; continue; } if (n == cap) { cap *= 2; cj = realloc(cj, cap * sizeof(int)); } cj[n++] = t; }
     u8 *bd = calloc(n, 1); int nb = 0; sv_rg_tmp = 1; sv_rg_nundo = 0;
-    for (int i = 0; i < n; i++) if (sv_rg_assert(cj[i])) { bd[i] = 1; nb++; }
+    for (int p = 0; p < 2; p++) for (int i = 0; i < n; i++) if (!bd[i] && sv_rg_assert(cj[i])) { bd[i] = 1; nb++; } /* twice: i < len x needs len x's bound, which may come later */
     sv_rg_tmp = 0; int r = root;
     /* a Bool conjunct (or a negated one) fixes that term everywhere else: not (owned d j) leaves only the branch
      * where the job lost its lease, so the other's db writes never reach the bit-blaster */
-    if (!++sv_fx_next) { memset(sv_fx_st, 0, sv_fx_cap * sizeof(u32)); sv_fx_next = 1; } sv_fx_gen = sv_fx_next;
-    for (int i = 0; i < n; i++) { if (bd[i]) continue; int c = cj[i], v = 1; if (sv_tm[c].op == O_NOT) { c = sv_tm[c].a[0]; v = 0; }
+    if (!++sv_fx_next) { memset(sv_fx_st, 0, sv_fx_cap * sizeof(u32)); sv_fx_next = 1; } sv_fx_gen = sv_fx_next; sv_nnf = 0;
+    for (int i = 0; i < n; i++) { int c = cj[i], v = 1; if (sv_tm[c].op == O_NOT) { c = sv_tm[c].a[0]; v = 0; } /* a bounding conjunct fixes its term too: not (= tag 0) also folds every ite on (= tag 0) */
+        if (!v && sv_nnf < SV_NF && sv_tm[c].op == O_AND) { /* not (and ...): its leaves, for the array equalities it decides */
+            int k = sv_nnf, m = 0, st2[64], sp2 = 0; st2[sp2++] = c;
+            while (sp2 && m < 64) { int u = st2[--sp2]; if (sv_tm[u].op == O_AND && sp2 < 62) { st2[sp2++] = sv_tm[u].a[1]; st2[sp2++] = sv_tm[u].a[0]; continue; } sv_nf_x[k][m++] = u; }
+            if (!sp2 && m) { sv_nf_n[k] = m; sv_nnf++; nb++; } }
         if (sv_tm[c].w || sv_tm[c].op == O_CONST || sv_tm[c].op == O_AND) continue;
         if (c >= sv_fx_cap) { int nc = 2 * sv_ntm + 1024; sv_fx_st = realloc(sv_fx_st, nc * sizeof(u32)); sv_fx_v = realloc(sv_fx_v, nc); memset(sv_fx_st + sv_fx_cap, 0, (nc - sv_fx_cap) * sizeof(u32)); sv_fx_cap = nc; }
         if (sv_fx_st[c] == sv_fx_gen) { if (sv_fx_v[c] != v) { nb = 0; break; } continue; } /* p and not p: the SAT core answers it */
-        sv_fx_st[c] = sv_fx_gen; sv_fx_v[c] = (u8)v; bd[i] = 2; nb++; }
+        sv_fx_st[c] = sv_fx_gen; sv_fx_v[c] = (u8)v; if (!bd[i]) { bd[i] = 2; nb++; } }
+
     if (!nb) sv_fx_gen = 0;
     if (nb) { u32 og = sv_cx_gen; int on = sv_cx_n, ol = sv_cx_lim; if (!++sv_cx_next) { memset(sv_cx_st, 0, sv_cx_cap * sizeof(u32)); sv_cx_next = 1; } sv_cx_gen = sv_cx_next; sv_cx_n = 0; sv_cx_lim = 1 << 22;
         jmp_buf save; memcpy(save, sv_jb, sizeof save); sv_cx_deep = deep; sv_cx_tmp++;
-        if (!setjmp(sv_jb)) { int q = sv_ttrue(); for (int i = 0; i < n; i++) q = sv_tand(q, bd[i] ? cj[i] : sv_cx_go(cj[i])); r = q; } else r = root;
+        if (!setjmp(sv_jb)) { int q = sv_ttrue(); for (int i = 0; i < n; i++) q = sv_tand(q, bd[i] == 2 ? sv_cx_fact(cj[i]) : bd[i] ? cj[i] : sv_cx_go(cj[i])); r = q; } else r = root;
         memcpy(sv_jb, save, sizeof save); sv_cx_tmp--; sv_cx_deep = 0; sv_cx_gen = og; sv_cx_n = on; sv_cx_lim = ol; }
-    sv_fx_gen = 0; /* facts apply to this rebuild only (gen 0: none) */
+    sv_fx_gen = 0; sv_nnf = 0; /* facts apply to this rebuild only (gen 0: none) */
     while (sv_rg_nundo) { sv_rg_nundo--; int k = sv_rg_undo[2 * sv_rg_nundo]; sv_vrset[k] = (u8)sv_rg_undo[2 * sv_rg_nundo + 1]; sv_vrlo[k] = sv_rg_undov[2 * sv_rg_nundo]; sv_vrhi[k] = sv_rg_undov[2 * sv_rg_nundo + 1]; }
     if (++sv_rgep == 0) { memset(sv_rgst, 0, sv_rgcap * sizeof(u32)); sv_rgep = 1; }
     free(cj); free(bd); return r;
@@ -411,7 +482,8 @@ static int sv_tmk(int op, int w, int a, int b, int c, u64 v) {
             if (h1 < l2 || h2 < l1) return sv_tfalse(); }
         if ((op == O_SLT || op == O_ULT) && sv_tm[a].w == 64) { int r = sv_rg_slt(a, b);
             if (r >= 0 && op == O_ULT) { i64 l1, h1, l2, h2; sv_rng(a, &l1, &h1, 0); sv_rng(b, &l2, &h2, 0); if (l1 < 0 || l2 < 0) r = -1; }
-            if (r >= 0) return r ? sv_ttrue() : sv_tfalse(); }
+            if (r >= 0) return r ? sv_ttrue() : sv_tfalse();
+            r = sv_lt_canon(op, a, b); if (r >= 0) return r; }
         if (op == O_EXTRACT || op == O_ZEXT || op == O_CONCAT || op == O_BAND || op == O_BOR || ((op == O_SHL || op == O_LSHR || op == O_ASHR) && TC(b))) {
             int r = sv_rewire(op, w, a, b, c, v); if (r >= 0) return r; }
     }
@@ -1020,6 +1092,10 @@ static const char *sv_check_sat_once(void) {
     if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
     root = sv_rg_root(root, 0); /* again over the closure's bit-vectors */
     root = sv_th_shrink(root); /* order-only values -> a few bits */
+    /* and after it, until nothing changes (at most 3 rounds): terms that differed only in width before (a datatype's tag
+     * tested as 64 and as 3 bits) are one now, and a conjunct a fact folded can bound a variable for the next round
+     * (i < (ite (is-some o) (len x) 0) becomes i < len x) */
+    for (int k = 0; k < 3; k++) { int r2 = sv_rg_root(root, 0); if (r2 == root) break; root = r2; }
     if (getenv("PURE_SOLVER_DUMP")) sv_dump(root);
     sv_model = realloc(sv_model, (sv_nsvars + 1) * sizeof(u64)); sv_nmodel = sv_nsvars; memset(sv_model, 0, (sv_nsvars + 1) * sizeof(u64));
     if (sv_uc_on < 0) sv_uc_load(); u64 uka = 0, ukb = 0; int uk = !TC(root) && sv_uc_on && sv_rkey(root, &uka, &ukb);
