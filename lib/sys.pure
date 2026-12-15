@@ -41,10 +41,10 @@
 (def sys.seps ((s bytes) c) (arr int) ; the positions of byte c in s (no array as long as s, as sys.where would need)
   (. sys.cuts at (for i 0 (len s) st (new sys.cuts (arr (bytes.count-byte s c) j 0) 0)
     (if (== (bget s i 0) c) (new sys.cuts (set (. sys.cuts at st) (. sys.cuts k st) i) (+ (. sys.cuts k st) 1)) st))))
-(def sys.pick ((a (arr bytes)) (ix (arr int))) (arr bytes) (arr (len ix) k (get a (get ix k 0) "")))
+(def sys.pick ((a (arr bytes)) (ix (arr int))) (arr bytes) (arr (len ix) k (get a (get ix k 0) ""))) ; a[ix[0]], a[ix[1]], ... (with sys.where: a filter)
 
 ; Splitting.  split: every field between separator bytes c ("" has one empty field), O(n).
-(def sys.split ((s bytes) c) (arr bytes)
+(def sys.split ((s bytes) c) (arr bytes) ; every field between bytes c, empty ones kept: "a::b" -> [a "" b], "" -> [""], "a:" -> [a ""]
   (let pos (sys.seps s c) (let m (len pos)
     (arr (+ m 1) k (bytes.slice s (if (== k 0) 0 (+ 1 (get pos (- k 1) 0))) (if (== k m) (len s) (get pos k 0)))))))
 (def sys.lines ((s bytes)) (arr bytes) ; lines without their \n (or \r\n); a final \n ends the last line, so "" has none
@@ -64,8 +64,8 @@
 ; everything after it is positional.
 (def sys.dashes ((args (arr bytes))) (let r (sys.index-of args "--") (if (< r 0) (len args) r)))
 (def sys.index-of ((a (arr bytes)) (x bytes)) (while i 0 (len a) r -1 (< r 0) (if (bytes.eq (get a i "") x) i -1)))
-(def sys.flag ((args (arr bytes)) (name bytes)) (let e (sys.dashes args) (let r (sys.index-of args name) (and (>= r 0) (< r e)))))
-(def sys.option ((args (arr bytes)) (name bytes) (d bytes)) bytes
+(def sys.flag ((args (arr bytes)) (name bytes)) (let e (sys.dashes args) (let r (sys.index-of args name) (and (>= r 0) (< r e))))) ; 1 if the bare flag name occurs before "--"
+(def sys.option ((args (arr bytes)) (name bytes) (d bytes)) bytes ; value of --name=V or --name V (the FIRST occurrence, d if absent), stops at "--"
   (let e (sys.dashes args) (let p (bytes.concat name "=")
     (let r (while i 0 e r -1 (< r 0) (let a (get args i "") (if (bytes.starts-with a p) (* 2 i) (if (and (bytes.eq a name) (< (+ i 1) e)) (+ (* 2 i) 1) -1))))
       (if (< r 0) d (let a (get args (shr r 1) "") (if (band r 1) (get args (+ (shr r 1) 1) d) (bytes.slice a (len p) (len a)))))))))
@@ -74,7 +74,7 @@
 ; Positional arguments: not an option, a flag or the value of an option named in vals, plus everything after "--".
 ; A lone "-" (stdin, by convention) is positional.
 (def sys.is-opt ((a bytes)) (and (== (bget a 0 0) 45) (> (len a) 1)))
-(def sys.positional ((args (arr bytes)) (vals (arr bytes))) (arr bytes)
+(def sys.positional ((args (arr bytes)) (vals (arr bytes))) (arr bytes) ; args that are not options/flags; vals names the options that take a value
   (let e (sys.dashes args)
     (sys.pick args (sys.where (arr (len args) i
       (if (> i e) 1 (if (== i e) 0

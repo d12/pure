@@ -4,6 +4,12 @@ One row per app and language per run, newest run first. Written by the pure-eval
 
 | Run | Commit | App | Language | Tests | Requirements | Time | Tokens | Tool calls | Lines |
 |---|---|---|---|---|---|---|---|---|---|
+| tune-i2b | lib docs | ledger | pure | 37/37 | 17/17 | 3.8 min | 105k | 20 | |
+| tune-i2a | lib docs | ledger | pure | 37/37 | 17/17 | 4.2 min | 106k | 17 | |
+| tune-v2b | quickstart | ledger | pure | 37/37 | 17/17 | 4.7 min | 112k | 22 | |
+| tune-v2a | quickstart | ledger | pure | 37/37 | 17/17 | 4.7 min | 115k | 19 | |
+| tune-v0b | `def95f8` | ledger | pure | 37/37 | 17/17 | 4.8 min | 111k | 16 | |
+| tune-v0a | `def95f8` | ledger | pure | 37/37 | 17/17 | 3.9 min | 104k | 14 | |
 | hard2 | `c89a629` | bookings | pure | 30/30 | 21/21 | 6.1 min | 143k | 30 | |
 | hard1 | `ceb06d616` | bookings | pure | 30/30 | 21/21 | 8.0 min | 186k | 32 | 545 |
 | hard1 | `ceb06d616` | bookings | rust | 30/30 | 21/21 | 6.0 min | 98k | 11 | 1057 |
@@ -19,3 +25,5 @@ Notes: smoke1 (2026-12-14) was the first run, ledger only. Every build passed ev
 
 Notes: diag1-3 (2026-12-15) were Pure-only ledger reruns that diagnosed the gap; builders in diag2, diag3 and hard1 also wrote a call-by-call trace after finishing (one extra call each). diag2's trace: 9 of 32 calls hand-counting close parens, 7 learning the CLI model and library. PR 335 (paren repair, CLI template, library table) took diag3 to 16 calls (no compile errors, 6 learning calls). hard1 (bookings, the hard app): every build passed 30/30 after two cases the spec did not support were removed (unknown members of POST /users; `room_id=0` in the list), re-graded; Pure's 32 calls were 15 learning (server entry, flags, JSON reading, how a server reads ADMIN_TOKEN), 8 writing, 1 paren error fixed by `--fix-parens`, 3 own logic slips; Rust and Python looked nothing up.
 hard2 (Pure only, after PR 337): built on `framework/examples/api.pure` in one pass; 14 of 30 calls still read library APIs (query presence, trim set, whether index nth returns rows, step limits), which the next PR documents; one paren slip fixed by `--fix-parens` in one call.
+
+Onboarding tuning (2026-12-15, Nat: tune how agents learn Pure, starting with ledger; every builder wrote a trace): v0 = the brief pointing at docs/language.md (main at def95f8); v2 = a 9 KB quickstart (syntax, semantics, library table, idioms; same text as language.md sections 3, 4, 7) as the starting doc, though BRIEF.md in the workspace still named language.md so both builders read both; i2 = v0 plus one-line docs with edge semantics on ~30 library calls and a tree-totals idiom. All 37/37. Calls by kind (LEARN/WRITE/BUILD-ERR/RUN-BUG/TEST/OTHER): v0 5/3/2/1/3/4 and 4/3/2/0/5/5; v2 7/2/1/0/5/5 and 8/5/0/0/5/5; i2 6/2/0/0/6/3 and 6/2/1/1/5/4. Reading: a shorter doc does not help (and two docs that overlap cost a read); every build is now in a 14-22 call, 104-115k token, 3.8-4.8 min band, inside run-to-run noise; what remains is about 5 learning calls (language.md, the template, `pure map` of 2-4 libraries, one source read) and testing, which Rust and Python also do.
