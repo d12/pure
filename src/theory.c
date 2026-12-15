@@ -244,6 +244,28 @@ static int sv_leaves(int t, u64 *v, int n) {
     if (sv_tm[t].op == O_ITE && sv_tm[t].w != 255) return sv_leaves(sv_tm[t].a[2], v, sv_leaves(sv_tm[t].a[1], v, n));
     return -1;
 }
+/* The witness of an array equality a = b (sv_veq) is false when a root fact says not (and (= x_i c_i)) and each x_i is
+ * a's element at some index j where b holds c_i (or the other way round): equal arrays would make every x_i = c_i.
+ * A key k that does not start with the table's prefix is so told apart from every key a save writes, without a search
+ * for the index (users.save-stays-inside: unknown after 10 s over 2M AIG nodes). */
+static int sv_wit_fact(int t) {
+    SvVI *vi = sv_vinfo(t); if (!vi || vi->aa < 0 || vi->ab < 0 || vi->read >= 0) return -1;
+    int s = sv_tsort(vi->aa); if (s <= 64 || SRT(s)->kind != 2) return -1; int ia = SRT(s)->idx; if (ia > 64) return -1;
+    for (int side = 0; side < 2; side++) { int f = side ? vi->ab : vi->aa, g = side ? vi->aa : vi->ab, imp[256], ni = 0;
+        /* what f = g says at each index where g holds a constant y: f's element is y, and if that element is
+         * ite(G, R, z) with z != y (a canonical block: zero past its length), G holds and R is y */
+        for (int j = 0; j < 64 && ni < 250; j++) { int y = sv_asel(g, sv_tconst(ia, j)); if (!TC(y)) break; int e = sv_asel(f, sv_tconst(ia, j));
+            for (int d = 0; d < 3 && ni < 250; d++) { imp[ni++] = sv_teq(e, y);
+                if (sv_tm[e].op != O_ITE || !TC(sv_tm[e].a[2]) || sv_tm[sv_tm[e].a[2]].v == sv_tm[y].v) break; imp[ni++] = sv_tm[e].a[0]; e = sv_tm[e].a[1]; } }
+        if (!ni) continue;
+        for (int k = 0; k < sv_nnf; k++) { int all = 1;
+            for (int i = 0; i < sv_nf_n[k] && all; i++) { int u = sv_nf_x[k][i]; all = 0;
+                if (sv_tm[u].op == O_EQ && sv_tm[sv_tm[u].a[0]].op == O_ZEXT && TC(sv_tm[u].a[1])) { /* (= (zext x) c), c within x's width: (= x c) */
+                    int x = sv_tm[sv_tm[u].a[0]].a[0], xw = sv_tm[x].w; u64 cv = sv_tm[sv_tm[u].a[1]].v; if (xw < 64 && !(cv >> xw)) u = sv_teq(x, sv_tconst(xw, cv)); }
+                for (int q = 0; q < ni && !all; q++) all = imp[q] == u; }
+            if (all) return sv_tfalse(); } }
+    return -1;
+}
 static int sv_veq(int a, int b) {
     if (a == b) return sv_ttrue();
     int s = sv_tsort(a); if (s <= 64) return sv_teq(a, b);
