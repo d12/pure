@@ -4,7 +4,7 @@ One row per app and language per run, newest run first. Written by the pure-eval
 
 | Run | Commit | App | Language | Tests | Requirements | Time | Tokens | Tool calls | Lines |
 |---|---|---|---|---|---|---|---|---|---|
-| hard2 | `14cd3d5b` | bookings | pure | 30/30 | 21/21 | 6.1 min | 143k | 30 | |
+| hard2 | `c89a629` | bookings | pure | 30/30 | 21/21 | 6.1 min | 143k | 30 | |
 | hard1 | `ceb06d616` | bookings | pure | 30/30 | 21/21 | 8.0 min | 186k | 32 | 545 |
 | hard1 | `ceb06d616` | bookings | rust | 30/30 | 21/21 | 6.0 min | 98k | 11 | 1057 |
 | hard1 | `ceb06d616` | bookings | python | 30/30 | 21/21 | 5.4 min | 77k | 11 | 701 |
