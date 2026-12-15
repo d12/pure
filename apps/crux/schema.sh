@@ -100,6 +100,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "team_conversation_id", "sender_id", "body", "edited_at", "deleted_at", "created_at", "updated_at", "client_key" FROM "team_messages" ORDER BY "id") TO 'team_messages.copy'
 \copy (SELECT "id", "team_id", "gym_id", "payer_id", "token", "status", "currency", "amount_cents", "application_fee_cents", "application_fee_id", "charge_amounts", "unapplied_cents", "stripe_account_id", "checkout_session_id", "checkout_url", "expires_at", "reference", "payment_method_type", "payment_method_label", "failure_message", "processing_at", "succeeded_at", "failed_at", "stripe_charge_id", "refunded_cents", "lost_dispute_cents", "fee_refunded_cents", "dispute_status", "created_at", "updated_at" FROM "team_online_payments" ORDER BY "id") TO 'team_online_payments.copy'
 \copy (SELECT "id", "team_registration_submission_id", "team_id", "name", "birth_year", "email", "team_group_id", "status", "decided_by_id", "decided_at", "team_invitation_id", "athlete_membership_id", "created_at", "updated_at", "kind", "link_reason", "primary_athlete_id", "link_membership_id", "link_refused_at", "place_released_at", "child_profile", "child_user_id" FROM "team_registration_athletes" ORDER BY "id") TO 'team_registration_athletes.copy'
+\copy (SELECT "id", "team_registration_id", "team_id", "user_id", "self_registration", "contact_name", "contact_email", "contact_phone", "answers", "created_at", "updated_at", "adult_declared_at" FROM "team_registration_submissions" ORDER BY "id") TO 'team_registration_submissions.copy'
 \copy (SELECT "id", "team_id", "token", "title", "intro", "open", "opens_on", "closes_on", "capacity", "group_mode", "group_ids", "waiver_ids", "team_fee_id", "questions", "created_by_id", "created_at", "updated_at" FROM "team_registrations" ORDER BY "id") TO 'team_registrations.copy'
 \copy (SELECT "id", "team_id", "user_id", "kind", "step", "subject_type", "subject_id", "athlete_membership_id", "push", "email", "in_app", "created_at" FROM "team_reminders" ORDER BY "id") TO 'team_reminders.copy'
 \copy (SELECT "id", "team_id", "title", "description", "kind", "url", "cloudflare_image_id", "cloudflare_stream_id", "file_key", "file_name", "file_size", "content_type", "category", "audience", "position", "published_at", "created_by_id", "created_at", "updated_at", "content_updated_at", "requires_acknowledgement" FROM "team_resources" ORDER BY "id") TO 'team_resources.copy'
@@ -211,6 +212,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.team_messages=team_messages.copy \
   --rows load.team_online_payments=team_online_payments.copy \
   --rows load.team_registration_athletes=team_registration_athletes.copy \
+  --rows load.team_registration_submissions=team_registration_submissions.copy \
   --rows load.team_registrations=team_registrations.copy \
   --rows load.team_reminders=team_reminders.copy \
   --rows load.team_resources=team_resources.copy \

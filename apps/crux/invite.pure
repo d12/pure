@@ -1,0 +1,125 @@
+; Team invites opened from their emailed link (Api::TeamInvitesController): GET /api/team_invites/:token, the
+; preview the accept screen shows (TeamInvitePreviewBlueprint). Accepting is not ported yet.
+(def iv-s ((s bytes)) bytes (if (== (len s) 0) "null" (json.quote s))) ; a nullable string
+(def iv-guest ((d db) uid) (or (<= uid 0) (not (users.has d uid))))
+(def iv-row ((d db) (tok bytes)) team_invitations ; TeamInvitation.find_by_token: by the token's SHA-256 hex digest; id 0 when none
+  (let h (bytes.hex (sha256 tok))
+    (if (and (> (len tok) 0) (team_invitations.has-by-token_digest d h)) (team_invitations.by-token_digest d h) (team_invitations.blank))))
+(def iv-state ((v team_invitations) now) bytes
+  (if (!= (. team_invitations accepted_at v) (pg.none)) "accepted" (!= (. team_invitations revoked_at v) (pg.none)) "revoked"
+    (<= (. team_invitations expires_at v) now) "expired" "pending"))
+(def iv-matches ((d db) uid (v team_invitations)) ; Teams::Invitations.email_matches?
+  (and (not (iv-guest d uid)) (bytes.eq (bytes.to-lower (bytes.trim (. users email (users.get d uid)))) (bytes.to-lower (. team_invitations email v)))))
+(def iv-member ((d db) uid tid) team_memberships ; the viewer's active or pending_approval row on the team; id 0 when none
+  (for i 0 (min (team_memberships.by-user_id.count d uid) 5000) f (zero team_memberships)
+    (let m (team_memberships.by-user_id.nth d uid i)
+      (if (and (== (. team_memberships id f) 0) (== (. team_memberships team_id m) tid) (in-csv "active,pending_approval" (. team_memberships status m))) m f))))
+(def iv-email-user ((d db) (e bytes)) ; a non-guest account has the address (LOWER(email))
+  (for i 0 (min (users.by-email.count d e) 100) f false (or f (!= (. users id (users.by-email.nth d e i)) (guest-id)))))
+(def iv-mask ((e bytes)) bytes ; TeamInvitation#masked_email: "ma•••@example.com"
+  (let i (bytes.index-of-byte e 64) (if (< i 0) e (bytes.cat3 (utf8.slice (bytes.slice e 0 i) 0 2) "•••" (bytes.slice e i (len e))))))
+(def iv-allowed ((d db) uid (v team_invitations) (g gyms)) ; the gate: signed in, Teams::Access.feature_enabled?; guests, invite_preview_allowed?
+  (if (iv-guest d uid)
+      (and (not (bytes.eq (. gyms gym_type g) "homewall"))
+        (or (. gyms teams_preview g)
+          (let e (bytes.to-lower (bytes.trim (. team_invitations email v)))
+            (for i 0 (min (users.by-email.count d e) 100) f false (or f (let u (users.by-email.nth d e i) (and (!= (. users id u) (guest-id)) (. users admin u))))))))
+    (teams-on d uid g)))
+(def iv-someone-else ((d db) uid (v team_invitations)) ; used_by_someone_else?
+  (and (or (!= (. team_invitations accepted_at v) (pg.none)) (!= (. team_invitations revoked_at v) (pg.none)))
+    (or (iv-guest d uid)
+      (and (!= (. team_invitations accepted_by_id v) uid) (not (iv-matches d uid v))
+        (== (. team_memberships id (iv-member d uid (. team_invitations team_id v))) 0)))))
+; ---- Teams::Registrations.registrants: who registered the athlete online (their parents once they join)
+(def iv-sub ((d db) (r team_registration_athletes)) team_registration_submissions
+  (let s (. team_registration_athletes team_registration_submission_id r)
+    (if (team_registration_submissions.has d s) (team_registration_submissions.get d s) (team_registration_submissions.blank))))
+(def iv-open-link ((r team_registration_athletes) tid) ; parent_links, approved, not yet joined, on the team
+  (and (bytes.eq (. team_registration_athletes kind_ r) "parent_link") (== (. team_registration_athletes team_id r) tid)
+    (bytes.eq (. team_registration_athletes status r) "approved") (== (. team_registration_athletes athlete_membership_id r) 0)))
+(def iv-registrants ((d db) (v team_invitations) now) (arr bytes)
+  (if (not (and (bytes.eq (. team_invitations role v) "athlete") (bytes.eq (iv-state v now) "pending"))) (arr 0 i "")
+    (let vid (. team_invitations id v) (let tid (. team_invitations team_id v)
+      (let na (min (team_registration_athletes.by-team_invitation_id.count d vid) 1000)
+        (let rs (arr na i (team_registration_athletes.by-team_invitation_id.nth d vid i))
+          (let prim (for i 0 na f (zero team_registration_athletes) (let r (get rs i (zero team_registration_athletes))
+                      (if (and (== (. team_registration_athletes id f) 0) (bytes.eq (. team_registration_athletes kind_ r) "athlete")
+                            (bytes.eq (. team_registration_athletes status r) "approved") (== (. team_registration_athletes athlete_membership_id r) 0)) r f)))
+            (let pid (. team_registration_athletes id prim)
+              (let np (if (> pid 0) (min (team_registration_athletes.by-primary_athlete_id.count d pid) 1000) 0)
+                (let ids (ints-uniq (ints-sorted (list.concat<int>
+                           (arr na i (let r (get rs i (zero team_registration_athletes)) (if (iv-open-link r tid) (. team_registration_athletes id r) 0)))
+                           (arr np i (let r (team_registration_athletes.by-primary_athlete_id.nth d pid i) (if (iv-open-link r tid) (. team_registration_athletes id r) 0))))))
+                  (let k (search.compact (arr (len ids) i i) (arr (len ids) i (> (get ids i 0) 0)))
+                    (let links (arr (len k) i (team_registration_athletes.get d (get ids (get k i 0) 0)))
+                      (let head (if (and (> pid 0) (not (. team_registration_submissions self_registration (iv-sub d prim)))) 1 0)
+                        (let all (arr (+ head (len links)) i (if (< i head) prim (get links (- i head) (zero team_registration_athletes))))
+                          (let kept (search.compact (arr (len all) i i) (arr (len all) i (== (. team_registration_athletes link_refused_at (get all i (zero team_registration_athletes))) (pg.none))))
+                            (let ns (arr (len kept) i (. team_registration_submissions contact_name (iv-sub d (get all (get kept i 0) (zero team_registration_athletes)))))
+                              (let u (search.compact (arr (len ns) i i) (arr (len ns) i (for j 0 i f true (and f (not (bytes.eq (get ns j "") (get ns i "")))))))
+                                (arr (len u) i (get ns (get u i 0) "")))))))))))))))))))
+; ---- Teams::ChildProfiles.reusable_at: the viewer's child profiles at the gym with the invite's child name, not on the team
+(def iv-at-gym ((d db) kid gid)
+  (or (for i 0 (min (team_child_consents.by-child_user_id.count d kid) 1000) f false
+        (or f (let c (team_child_consents.by-child_user_id.nth d kid i)
+                (and (== (. team_child_consents profile_deleted_at c) (pg.none)) (== (. teams gym_id (teams.get d (. team_child_consents team_id c))) gid)))))
+    (for i 0 (min (team_memberships.by-user_id.count d kid) 1000) f false
+      (or f (== (. teams gym_id (teams.get d (. team_memberships team_id (team_memberships.by-user_id.nth d kid i)))) gid)))))
+(def iv-on-team ((d db) kid tid)
+  (for i 0 (min (team_memberships.by-user_id.count d kid) 1000) f false
+    (or f (let m (team_memberships.by-user_id.nth d kid i) (and (== (. team_memberships team_id m) tid) (bytes.eq (. team_memberships status m) "active"))))))
+(def iv-reusable ((d db) uid (v team_invitations) gid) bytes
+  (let mg (my-managed d uid) (let nm (bytes.to-lower (. team_invitations child_name v)) (let tid (. team_invitations team_id v)
+    (let k (search.compact (arr (len mg) i i) (arr (len mg) i (let kid (get mg i 0)
+             (and (iv-at-gym d kid gid) (not (iv-on-team d kid tid)) (bytes.eq (bytes.to-lower (. users name (users.get d kid))) nm)))))
+      (let ids (arr (len k) i (get mg (get k i 0) 0))
+        (let o (sort.order-bytes (arr (len ids) i (bytes.cat3 (. users name (users.get d (get ids i 0))) "\x00" (pad12 (get ids i 0)))))
+          (bytes.cat3 "[" (bytes.join (arr (len ids) i (bytes.concat (if (> i 0) "," "") (kid-json d (get ids (get o i 0) 0) uid mg)))) "]"))))))))
+; ---- the preview
+(def iv-json ((x cx) (v team_invitations)) bytes
+  (let d (. cx db x) (let uid (. cx uid x) (let now (now-of x) (let guest (iv-guest d uid)
+    (let t (teams.get d (. team_invitations team_id v)) (let g (gyms.get d (. teams gym_id t))
+      (let vm (if guest (zero team_memberships) (iv-member d uid (. teams id t))) (let matches (iv-matches d uid v)
+        (let hidden (or guest (not matches)) (let child (and (bytes.eq (. team_invitations role v) "guardian") (> (len (. team_invitations child_name v)) 0))
+          (let ib (. team_invitations invited_by_id v) (let iname (if (users.has d ib) (. users name (users.get d ib)) "")
+            (let am (. team_invitations athlete_membership_id v)
+              (let aname (if (and (not guest) (team_memberships.has d am) (users.has d (. team_memberships user_id (team_memberships.get d am))))
+                           (. users name (users.get d (. team_memberships user_id (team_memberships.get d am)))) "")
+                (let cby (. team_invitations child_birth_year v) (let reg (if guest (arr 0 i "") (iv-registrants d v now))
+                  (bytes.join (arr 26 i (bytes.concat (if (== i 0) "{" ",")
+                    (if (== i 0) (bytes.concat "\"athlete_name\":" (iv-s aname))
+                      (== i 1) (bytes.concat "\"child_birth_year\":" (if (or hidden (== cby (pg.none))) "null" (bytes.format-int cby)))
+                      (== i 2) (bytes.concat "\"child_name\":" (if hidden "null" (iv-s (. team_invitations child_name v))))
+                      (== i 3) (bytes.concat "\"child_profile\":" (if child "true" "false"))
+                      (== i 4) (bytes.concat "\"consent_declaration\":" (if (or hidden (not child)) "null"
+                                 (json.quote (ae.fill (ae.fill (ae.fill (api-error x "frontend.app.teams.child_profiles.consent.declaration")
+                                   "child" (. team_invitations child_name v)) "team" (. teams name t)) "gym" (. gyms name g)))))
+                      (== i 5) (bytes.concat "\"consent_version\":" (if (and child (not hidden)) "\"2026-12-07\"" "null"))
+                      (== i 6) (bytes.concat "\"email\":" (if guest "null" (json.quote (iv-mask (. team_invitations email v)))))
+                      (== i 7) (bytes.concat "\"email_matches\":" (if matches "true" "false"))
+                      (== i 8) (bytes.concat "\"expires_at\":" (json.quote (iso (. team_invitations expires_at v))))
+                      (== i 9) (bytes.concat "\"gym_name\":" (json.quote (. gyms name g)))
+                      (== i 10) (bytes.concat "\"gym_slug\":" (json.quote (. gyms url_slug g)))
+                      (== i 11) (bytes.concat "\"invited_user_exists\":" (if (iv-email-user d (. team_invitations email v)) "true" "false"))
+                      (== i 12) (bytes.concat "\"inviter_name\":" (iv-s (if guest (first-word iname) iname)))
+                      (== i 13) (bytes.concat "\"message\":" (if guest "null" (iv-s (. team_invitations message v))))
+                      (== i 14) (bytes.cat3 "\"registered_by\":[" (bytes.join (arr (len reg) j (bytes.concat (if (> j 0) "," "") (json.quote (get reg j ""))))) "]")
+                      (== i 15) (bytes.concat "\"reusable_children\":" (if (or hidden (not child)) "[]" (iv-reusable d uid v (. gyms id g))))
+                      (== i 16) (bytes.concat "\"role\":" (json.quote (. team_invitations role v)))
+                      (== i 17) (bytes.concat "\"state\":" (json.quote (iv-state v now)))
+                      (== i 18) (bytes.concat "\"team_accent_color\":" (json.quote (if (> (len (. teams accent_color t)) 0) (. teams accent_color t) "#2563EB")))
+                      (== i 19) (bytes.concat "\"team_description\":" (iv-s (. teams description t)))
+                      (== i 20) (bytes.concat "\"team_emoji\":" (json.quote (if (> (len (. teams emoji t)) 0) (. teams emoji t) "🧗")))
+                      (== i 21) (bytes.concat "\"team_name\":" (json.quote (. teams name t)))
+                      (== i 22) (bytes.concat "\"team_season_name\":" (iv-s (. teams season_name t)))
+                      (== i 23) (bytes.concat "\"team_slug\":" (json.quote (. teams slug t)))
+                      (== i 24) (bytes.concat "\"viewer_role\":" (iv-s (. team_memberships role vm)))
+                      (bytes.cat3 "\"viewer_status\":" (iv-s (. team_memberships status vm)) "}"))))))))))))))))))))))
+(def iv-show ((x cx)) http.tx
+  (let d (. cx db x) (let uid (. cx uid x) (let v (iv-row d (route.seg (. cx q x) 3))
+    (if (or (== (. team_invitations id v) 0) (iv-someone-else d uid v)
+            (not (iv-allowed d uid v (gyms.get d (. teams gym_id (teams.get d (. team_invitations team_id v)))))))
+        (tx d (http.with-header (http.json 404 (errors (api-error x "not_found.generic"))) "cache-control" "no-store"))
+      (tx d (http.with-header (http.json 200 (iv-json x v)) "cache-control" "no-store")))))))
+(def invite-calls ((x cx)) http.tx
+  (if (route.get (. cx q x) "/api/team_invites/:token") (iv-show x) (profile-calls x)))
