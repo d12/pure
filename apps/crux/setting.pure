@@ -42,13 +42,43 @@
     (let d1 (add-points d (. climbs poster_id c) (. climbs gym_id c) "post_climb" now)
       (if (not (bytes.eq (. climbs climb_type c) "custom")) d1
         (items-ok (activity_feed_items.save d1 (new-item d1 (. climbs poster_id c) (. climbs gym_id c) (. climbs id c) "new_climb_posted" now)) d1)))))
-(def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan bytes)) http.tx
+(def save-climb ((d db) (before climbs) (c0 climbs) (tags (arr int)) settags uid now (im bytes) (scan bytes) (ag agp) rg) http.tx ; rg: recalculate the grade after
   (let errs (climb-errors d c0)
     (if (> (len errs) 0) (climb-invalid d errs)
-      (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0)
+      (let dp (climb-photo-db d before c0 now scan) (let c (climb-derived dp before c0) (let cid (. climbs id c)
       (let d1 (climbs-ok (climbs.save dp (with climbs c (updated_at now))) dp)
-        (let d2 (if settags (set-tags d1 (. climbs id c) tags) d1)
-          (let d3 (published d2 before c now) (ok-json d3 (climb-json d3 (climbs.get d3 (. climbs id c)) uid im))))))))))
+        (let d2 (if settags (set-tags d1 cid tags) d1)
+          (let d3 (sync-angle (published d2 before c now) before cid now)
+          (let d4 (put-angle-grades (if rg (regrade d3 cid now) d3) before cid ag now)
+            (ok-json d4 (climb-json d4 (climbs.get d4 cid) uid im))))))))))))
+; the poster's grades at an adjustable wall's other angles (angle_grades_param), checked before anything is saved
+(rec agp (err bytes) (angles (arr int)) (grades (arr bytes)))
+(def no-agp () agp (new agp "" (arr 0 i 0) (arr 0 i "")))
+(def int-angle ((t bytes)) ; Integer(t, exception: false)&.abs, or pg.none
+  (let s (bytes.trim t) (let u (if (or (bytes.starts-with s "-") (bytes.starts-with s "+")) (bytes.slice s 1 (len s)) s)
+    (if (not (and (> (len u) 0) (bytes.is-int u))) (pg.none) (let v (bytes.parse-int u) (if (< v 0) (- 0 v) v))))))
+(def angle-grades-param ((x cx) (c climbs) old) agp
+  (let d (. cx db x) (let q (. cx q x) (let b (. http.request body q) (let at (if (params.json-body q) (params.json-at b "angle_grades") -1)
+    (let k (if (< at 0) 0 (json.kind b at))
+    (if (or (not (angled-c d c)) (< at 0) (== k 1) (and (== k 5) (== (json.length b at) 0)) (and (== k 4) (== (len (bytes.trim (json.str-at b at))) 0))) (no-agp)
+      (let es (if (== k 5) (json.elements b at) (arr 1 i at))
+      (let sup (supported-angles d c) (let names (let g (grades d (. climbs gym_id c)) (arr (len g) i (. gym_grades name (get g i (zero gym_grades)))))
+      (let as (arr (len es) i (let e (get es i 0) (if (!= (json.kind b e) 6) (pg.none) (let f (json.field b e "angle") (if (< f 0) (pg.none) (int-angle (params.json-text b f)))))))
+      (let gs (arr (len es) i (let e (get es i 0) (let f (if (== (json.kind b e) 6) (json.field b e "grade") -1) (let g (if (< f 0) "" (params.json-text b f)) (if (ungraded-name g) "" g)))))
+      (let bad (for i 0 (len es) r -1 (if (>= r 0) r
+                 (let a (get as i 0) (if (or (== a (pg.none)) (== a (. climbs angle c)) (not (or (in-ints sup a) (and (!= old (pg.none)) (== a old))))) (* 2 i)
+                   (and (> (len (get gs i "")) 0) (not (in-csv-arr names (get gs i "")))) (+ (* 2 i) 1) -1))))
+        (if (< bad 0) (new agp "" as gs)
+          (== (% bad 2) 0) (new agp "angle must be one of the wall's angles" (arr 0 i 0) (arr 0 i ""))
+          (new agp (ae.fill (api-error x "climbs.grade_not_in_gym") "grade" (get gs (/ bad 2) "")) (arr 0 i 0) (arr 0 i ""))))))))))))))))
+(def in-csv-arr ((a (arr bytes)) (v bytes)) (for i 0 (len a) f 0 (or f (bytes.eq (get a i "") v))))
+(def agp-422 ((d db) (ag agp)) http.tx (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i (. agp err ag)))))))))
+(def put-angle-grades ((d db) (b climbs) cid (ag agp) now) db ; post: each graded angle; edit: every angle sent, and the old set angle keeps its grade
+  (let c (climbs.get d cid) (let as (. agp angles ag) (let gs (. agp grades ag)
+    (if (not (angled-c d c)) d
+      (let edit (> (. climbs id b) 0) (let ob (. climbs angle b)
+      (let d1 (if (and edit (== (. climbs gym_wall_id b) (. climbs gym_wall_id c)) (!= ob (pg.none)) (!= ob (. climbs angle c)) (not (in-ints as ob))) (ag-refresh d cid ob (set-author b) 0 now) d)
+        (for i 0 (len as) e d1 (if (and (not edit) (== (len (get gs i "")) 0)) e (ag-refresh e cid (get as i 0) (get gs i "") 0 now)))))))))))
 ; Climb's before_save callbacks: assign_wall_photo (WallPhoto.for_upload for the climb's photo) and update_image_focus_point
 (def photo-inputs-changed ((b climbs) (c climbs)) ; wall_photo_inputs_changed?
   (or (== (. climbs id b) 0) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
@@ -132,7 +162,8 @@
                  (original_image_crop_x1 (body-num q "original_image_crop_x1" (pg.none))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (pg.none)))
                  (original_image_crop_x2 (body-num q "original_image_crop_x2" (pg.none))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (pg.none)))
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
-          (save-climb d (zero climbs) (drawn-img c now) (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))))))))))))))))))))))
+          (let ag (angle-grades-param x c (pg.none)) (if (> (len (. agp err ag)) 0) (agp-422 d ag)
+          (save-climb d (zero climbs) (drawn-img c now) (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json") ag 0)))))))))))))))))))))))
 (def drawn-img ((c climbs) now) climbs ; Climb#use_drawing_when_no_image_uploaded: no image id but drawable -> ""
   (if (and (not (option.is-some<bytes> (. climbs cloudflare_image_id c))) (> (len (render-spec c now)) 0)) (with climbs c (cloudflare_image_id (make option<bytes> some ""))) c))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
@@ -166,12 +197,13 @@
                   (draft (if (body-has q "draft") (cast-bool q "draft") (. climbs draft c))))
           (let g (gyms.get d (. climbs gym_id c)) (let ae (set-angle-error d c c1 x)
             (let photo (and (body-has q "new_cloudflare_unedited_image_id") (not (bytes.eq (body-str q "new_cloudflare_unedited_image_id") (. climbs original_image_cloudflare_id c))))
+          (let ag (angle-grades-param x c1 (if (== (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (. climbs angle c) (pg.none)))
           (if (> (len ae) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i ae)))))))
+            (> (len (. agp err ag)) 0) (agp-422 d ag)
             (and custom (and (spray-only d g uid) (and (or (!= (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (or photo (or (not (bytes.eq (. climbs modifications_json c1) (. climbs modifications_json c))) (> (len (body-str q "new_cloudflare_image_id")) 0))))
                 (not (spray-wall d (. gyms id g) (. climbs gym_wall_id c1))))))
             (fail d 403 (api-error x "climbs.spray_walls_only"))
-          (let t (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json"))
-            (if (and custom (body-has q "grade")) (new http.tx (regrade (. http.tx db t) (. climbs id c)) (. http.tx res t)) t))))))))))))))))
+          (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x) (body-str q "predicted_holds_json") ag (and custom (body-has q "grade"))))))))))))))))))
 (def api-climb-state ((x cx) (field bytes) on (msg bytes)) http.tx ; unset / mark_active (active), publish / save_as_draft (draft)
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
