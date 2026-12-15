@@ -87,6 +87,12 @@ wrong size. One such line: the compiler names it (`hint: add 1 ) at the end of t
 the column-0 repair. Measured on 250 random slips (one `)` dropped or added at a line end in the bookings eval build,
 Pure Draw, `framework/http.pure`, the feed app and `lib/json.pure`): 204 repaired exactly at the slipped line, 33
 narrowed to 2-3 lines, 13 left to the column-0 repair, none repaired at a wrong line.
+Among lines that tie on arity, the one after which the parens agree with the indentation wins (`fmt_indent_bad`: for
+consecutive code lines, a deeper start further right, an equal depth at the same column): agents indent what they
+mean. Measured with the same kind of slips (one `)` dropped or added at a random line end of Pure Draw, `framework/http.pure`,
+the feed app, `lib/json.pure` and the Crux port, 250 per seed, `--fix-parens` output compared with the original):
+exact repairs 211-212 -> 222-233 of 250 over four seeds (85% -> 91%). The rest are ties the column-0 repair settles,
+right about half the time. Using indentation before arity was worse (193-212).
 
 ## `pure lsp`: the language server
 
