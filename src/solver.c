@@ -340,6 +340,8 @@ static int sv_cx_deep; static int sv_tup_map(int t, int (*f)(int));
  * (users.save-stays-inside: k does not start with "users") */
 #define SV_NF 64
 static int sv_nf_x[SV_NF][64], sv_nf_n[SV_NF], sv_nnf; /* each fact's leaves */
+/* witnesses sv_wit_fact made false: they leave the cone, so the model gives them no bits; false in every model of the root */
+static int *sv_wf, sv_nwf, sv_wfcap;
 static int sv_wit_fact(int t);
 static int sv_cx_go(int t);
 /* In a root rebuild (facts on), an ite on x = K (a datatype's case: tag = 0) has each branch rebuilt knowing its answer,
@@ -361,7 +363,8 @@ static int sv_cx_case(SvTm x) {
 static int sv_cx_go(int t) {
     if (sv_fx_gen && t < sv_fx_cap && sv_fx_st[t] == sv_fx_gen) return sv_fx_v[t] ? sv_ttrue() : sv_tfalse();
     SvTm x = sv_tm[t];
-    if (x.op == O_VAR && !x.w && sv_nnf && sv_fx_gen) { int r = sv_wit_fact(t); if (r >= 0) return r; }
+    if (x.op == O_VAR && !x.w && sv_nnf && sv_fx_gen) { int r = sv_wit_fact(t); if (r >= 0) {
+        if (sv_nwf == sv_wfcap) { sv_wfcap = 2 * sv_wfcap + 16; sv_wf = realloc(sv_wf, sv_wfcap * sizeof(int)); } sv_wf[sv_nwf++] = t; return r; } }
     if (x.op <= O_PARAM || (x.op >= O_TUP && !sv_cx_deep) || x.par || x.op == O_BOUND || x.op == O_AVAR) return t;
     if (t < sv_cx_cap && sv_cx_st[t] == sv_cx_gen) return sv_cx_memo[t];
     if (++sv_cx_n > sv_cx_lim) sv_fail("ctx"); sv_cx_work++;
@@ -1086,7 +1089,7 @@ static const char *sv_check_sat_once(void) {
     /* auto mode hands a query to Z3 after 1 s, but a closure retry (hidden reads, shifted instances) is a query only the
      * own solver's theory makes small: Z3 gets the same text without that and can run unbounded, so these get 10 s */
     double base = sv_mode == 3 && (sv_deep || sv_shift) && sv_budget < 10.0 ? 10.0 : sv_budget;
-    sv_retry = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < base ? sv_timeout : base; sv_late = 0;
+    sv_retry = 0; sv_nwf = 0; double t0 = now(), budget = sv_timeout > 0 && sv_timeout < base ? sv_timeout : base; sv_late = 0;
     int root = sv_ttrue(); for (int i = 0; i < sv_nsasrt; i++) { if (sv_sasrt[i] < 0) { if (sv_stats) fprintf(stderr, "own solver: an assertion is outside the fragment\n"); return "unknown"; } root = sv_tand(root, sv_sasrt[i]); }
     root = sv_rg_root(root, 1); /* facts and bounds of the root's conjuncts, before reads become constraints */
     if ((root = sv_th_close(root)) < 0) { if (sv_stats) fprintf(stderr, "own solver: theory closure failed (structured term in the cone, or term cap)\n"); return "unknown"; } /* arrays and datatypes -> pure bit-vector constraints */
@@ -1148,6 +1151,7 @@ static const char *sv_check_sat_once(void) {
     if (res == 10) { if (uk) sv_uc_put(uka, ukb); return "unsat"; }
     if (res == 0) { sv_late = budget < base || sv_cancel; if (sv_stats) fprintf(stderr, "own solver: unknown: out of time\n"); return "unknown"; }
     sv_th_model_fix();
+    for (int i = 0; i < sv_nwf; i++) { int v = sv_svar_of(sv_wf[i]); if (v >= 0 && v < sv_nmodel) sv_model[v] = 0; }
     if (!sv_holds()) sv_die("own solver: model fails its own assertions (bit-blasting bug)");
     if (!sv_th_model_ok()) { sv_retry = 1; if (uk) sv_uc_put(uka, ukb ^ 0xE77); return "unknown"; }
     if (uk && !sv_th_incomplete) sv_uc_put(uka, ukb ^ 0x5A7);
