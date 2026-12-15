@@ -123,7 +123,7 @@
     (if (and (not (body-null q "name")) (or (< (chars nm) 1) (> (chars nm) 30))) (invalid d "Name must be between 1 and 30 characters long")
       (let u1 (with users u (name (if (body-null q "name") (. users name u) nm))
                 (custom_profile_picture_cloudflare_id (if (body-null q "avatar_attachment_id") (. users custom_profile_picture_cloudflare_id u) av)) (updated_at (. http.request now q)))
-        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (S.SerializedUser.json (user-shape (users.get d1 (. users id u)) (imgs x)))))))))))))
+        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (user-obj (users.get d1 (. users id u)) (imgs x) (. cx uid x))))))))))))
 (def squish ((s bytes)) bytes ; whitespace runs to one space, none at the ends
   (let n (bytes.split-count s 32) (let ws (arr n i (bytes.split-nth s 32 i)) (let k (search.compact (arr n i i) (arr n i (> (len (get ws i "")) 0)))
     (bytes.join (arr (max 0 (- (* 2 (len k)) 1)) j (if (== (band j 1) 1) " " (get ws (get k (shr j 1) 0) "")))))))) 
@@ -204,7 +204,7 @@
   (let d (. cx db x) (let uid (. cx uid x) (if (== uid (guest-id)) (ok-json d (json.empty-arr))
     (let n (min (user_blocks.by-blocker.count d uid) 5000) (let bs (arr n i (user_blocks.by-blocker.nth d uid i))
       (let o (sort.order-ints-desc (arr n i (. user_blocks created_at (get bs i (zero user_blocks)))))
-        (ok-json d (json.list (arr n i (S.SerializedUser.json (user-shape (user-row d (. user_blocks blocked_id (get bs (get o i 0) (zero user_blocks)))) (imgs x)))))))))))))
+        (ok-json d (json.list (arr n i (user-obj (user-row d (. user_blocks blocked_id (get bs (get o i 0) (zero user_blocks)))) (imgs x) (. cx uid x))))))))))))
 (def ok-message ((d db)) http.tx (tx d (http.json 200 "{\"message\":\"OK\"}")))
 (def api-block ((x cx)) http.tx ; POST /api/user_blocks {blocked_id}
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let who (body-num q "blocked_id" 0) (let now (. http.request now q)

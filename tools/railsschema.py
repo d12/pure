@@ -9,7 +9,7 @@ Reads a Rails db/schema.rb (read-only) and writes:
 
 Mapping (the conventions are lib/pgcopy.pure's):
   bigint, integer        int   (pg.id for id and *_id: NULL is 0; otherwise pg.int: NULL is pg.none)
-  boolean                int   0 or 1 (NULL is 0)
+  boolean                int   0 or 1 (NULL is 0); nullable with no default: pg.nbool, NULL is pg.none (test with pg.yes)
   datetime, timestamp    int   milliseconds since the epoch, UTC (lib/time.pure instants); NULL is pg.none
   date                   int   day number; NULL is pg.none
   decimal with scale s   int   fixed point with s places (12.50 at scale 2 is 1250)
@@ -82,8 +82,8 @@ def kind(c):
         return "bytes", "text"
     if t in ("bigint", "integer"):
         return "int", "id" if n == "id" or n.endswith("_id") else "int"
-    if t == "boolean":
-        return "int", "bool"
+    if t == "boolean":  # nullable with no default: NULL stays apart from false (pg.nbool)
+        return "int", "nbool" if c["null"] and c.get("default") is None else "bool"
     if t in ("datetime", "timestamp", "timestamptz"):
         return "int", "time"
     if t == "date":
@@ -154,7 +154,7 @@ def gen(tables, a):
         if a.options:
             used_f = {w for x in extra.get(T, []) for w in re.findall(r"[\w.-]+", x)}
             for f in fields:
-                if f["null"] and not f["lock"] and f["rd"] not in ("id", "bool") and f["f"] not in keyf and f["f"] not in used_f:
+                if f["null"] and not f["lock"] and f["rd"] not in ("id", "bool", "nbool") and f["f"] not in keyf and f["f"] not in used_f:
                     f["opt"] = "option<int>" if f["ty"] == "int" else "option<bytes>"
                     f["ty"] = f["opt"]
         idx, names = [], set()
@@ -193,6 +193,8 @@ def gen(tables, a):
                 return "1" if dv == "true" else "0"
             if dv and re.fullmatch(r"-?\d+", dv) and f["rd"] in ("int", "id"):
                 return dv
+            if f["rd"] == "nbool":
+                return "(pg.none)"
             if f["rd"] == "bool" or f["rd"] == "id":
                 return "0"
             return "(pg.none)" if f["null"] else "0"
@@ -215,7 +217,7 @@ def gen(tables, a):
         # dump.T: the row as a COPY text line again, the inverse of load.T up to what its readers fold together
         # (lib/pgcopy.pure); dump.T.all: every row in key order.  Encrypted columns are written NULL: never compared.
         def w(f, v):
-            return {"id": f"(pg.w-id {v})", "int": f"(pg.w-int {v})", "bool": f"(pg.w-bool {v})", "time": f"(pg.w-time {v})",
+            return {"id": f"(pg.w-id {v})", "int": f"(pg.w-int {v})", "bool": f"(pg.w-bool {v})", "nbool": f"(pg.w-nbool {v})", "time": f"(pg.w-time {v})",
                     "date": f"(pg.w-date {v})", "fixed": f"(pg.w-fixed {v} {f['scale']})", "bytea": f"(pg.w-bytea {v})"}.get(f["rd"], f"(pg.w-text {v})")
         cells = []
         for f in fields:
