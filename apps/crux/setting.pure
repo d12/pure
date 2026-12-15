@@ -71,14 +71,17 @@
   (let img (. climbs original_image_cloudflare_id c) (let gid (. climbs gym_id c)
   (let c1 (if (not (photo-inputs-changed b c)) c
             (with climbs c (wall_photo_id (if (and (> gid 0) (usable-image img) (wall_photos.has-by-gym_id-cloudflare_image_id d gid img)) (. wall_photos id (wall_photos.by-gym_id-cloudflare_image_id d gid img)) 0))))
-    (if (or (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b))) (crop-changed b c))
-      (with climbs c1 (image_focus_point_x (focus-at c 0)) (image_focus_point_y (focus-at c 1))) c1)))))
+  (let c2 (if (or (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b))) (crop-changed b c))
+            (with climbs c1 (image_focus_point_x (focus-at c 0)) (image_focus_point_y (focus-at c 1))) c1)
+    (if (or (== (. climbs id b) 0) (crop-changed b c) (not (bytes.eq (. climbs modifications_json c) (. climbs modifications_json b)))
+            (not (bytes.eq (. climbs cloudflare_image_id c) (. climbs cloudflare_image_id b))) (not (bytes.eq (. climbs original_image_cloudflare_id c) (. climbs original_image_cloudflare_id b)))
+            (!= (. climbs original_image_width c) (. climbs original_image_width b)) (!= (. climbs original_image_height c) (. climbs original_image_height b)))
+      (with climbs c2 (render_spec (render-spec c2 (. climbs updated_at c)))) c2))))))
 (def mark-coords ((s bytes) axis) (arr bytes) ; every draw point's and hold highlight's mask point's coordinate on axis, as written
   (let at (json.skip-ws s 0) (if (!= (json.kind s at) 5) (arr 0 i "")
     (let es (json.elements s at) (list.flatten<bytes> (arr (len es) k (let e (get es k 0) (let ty (json.str-at s (json.field s e "type"))
       (let pts (if (bytes.eq ty "draw") (json.field s e "points") (bytes.eq ty "holds_highlight") (json.field s e "mask") -1)
         (if (< pts 0) (arr 0 i "") (let ps (json.elements s pts) (arr (len ps) i (json.num-at s (json.at s (get ps i 0) axis))))))))))))))
-(def is-int-text ((t bytes)) (not (or (bytes.contains t ".") (bytes.contains t "e") (bytes.contains t "E"))))
 (def focus-at ((c climbs) axis) bytes ; update_image_focus_point on one axis: the middle of the markup, as a fraction of the crop (else the photo)
   (let vs (mark-coords (. climbs modifications_json c) axis) (let n (len vs)
     (if (or (== n 0) (< (len (. climbs modifications_json c)) 2)) "0.5"
