@@ -135,7 +135,7 @@
     (if (and (notifications.has (. cx db x) (. notifications id n)) (== (. notifications user_id n) (. cx uid x))) n (zero notifications))))
 (def api-notice-mark ((x cx) read) http.tx ; POST /api/notifications/mark_as_read|mark_as_dismissed/:id
   (let d (. cx db x) (let n (my-notice x) (let now (. http.request now (. cx q x))
-    (if (== (. notifications id n) 0) (fail d 404 (bytes.concat "Could not find notification " (route.seg (. cx q x) 4)))
+    (if (== (. notifications id n) 0) (fail d 404 (not-found x "notification" (route.seg (. cx q x) 4)))
       (let d1 (notifs-ok (notifications.save d (if read (with notifications n (read_at now) (updated_at now)) (with notifications n (dismissed_at now) (updated_at now)))) d)
         (ok-json d1 (json.obj (json.f "anyUnreadNotifications" (json.bool (any-unread d1 (. cx uid x))))))))))))
 (def api-notices-dismiss ((x cx)) http.tx ; POST /api/notifications/mark_all_as_dismissed

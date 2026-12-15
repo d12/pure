@@ -219,7 +219,7 @@
 ; ---- the public API key: only a SHA-256 digest and the last 4 characters are kept
 (def key-of ((d db) uid) api_keys (if (> (api_keys.by-user_id.count d uid) 0) (api_keys.by-user_id.nth d uid 0) (zero api_keys)))
 (def own-user ((x cx)) (let id (route.id (. cx q x) 3) (and (== id (. cx uid x)) (users.has (. cx db x) id))))
-(def no-user ((x cx)) http.tx (fail (. cx db x) 404 (bytes.concat "Could not find user " (route.seg (. cx q x) 3))))
+(def no-user ((x cx)) http.tx (fail (. cx db x) 404 (not-found x "user" (route.seg (. cx q x) 3))))
 (def api-key ((x cx)) http.tx ; GET /api/users/:id/api_key
   (let d (. cx db x) (if (not (own-user x)) (no-user x)
     (let k (key-of d (. cx uid x)) (ok-json d (json.obj (json.f+ (json.f "key" (json.null))
