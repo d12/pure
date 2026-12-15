@@ -124,7 +124,7 @@
       (<= me 0) (pa-err d 401 "Unauthorized")
       (not (bytes.eq (route.seg q 2) "v1")) (pa-err d 400 "Invalid API version")
       (let gid (pa-access-gym d q)
-        (if (and (> gid 0) (not (. config api-gym-limits-off c)) (> (len (pa-gym-refusal d me gid)) 0)) (pa-err d 403 (pa-gym-refusal d me gid))
+        (if (and (> gid 0) (== (band (. config spec-stubs c) 1) 0) (> (len (pa-gym-refusal d me gid)) 0)) (pa-err d 403 (pa-gym-refusal d me gid))
           (pa-calls d q c me))))))
 ; ---- climbs (ClimbBlueprint default and full, SendBlueprint default)
 (def pa-foot-name ((d db) (k bytes)) json ; Climb#foot_rules_name
