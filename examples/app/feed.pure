@@ -132,6 +132,12 @@
 (def list-posts ((d db) (w walk)) json
   (json.obj (jf+ (jf "posts" (json.list (arr (. walk n w) i (post-json d (walk-post d w i)))))
                  (jf "next" (if (. walk full w) (json.int (. walk last w)) (json.null))))))
+; Pages are views ((cached ...) of a function taking the db first, docs/caching.md): `pure serve` keeps a page with the
+; keys it read and the commit it read them at, and serves it again until a commit writes one of those keys.
+(def author-page ((d db) id before limit) json (list-posts d (author-walk d id before limit)))
+(cached author-page-cached author-page)
+(def feed-page ((d db) uid before limit) json (list-posts d (feed-walk d uid before limit)))
+(cached feed-page-cached feed-page)
 (def page-before ((r req)) (let b (query-int (. req query r) "before" 9223372036854775807) (if (<= b 0) 9223372036854775807 b)))
 (def page-limit ((r req)) (query-int (. req query r) "limit" 20))
 
@@ -176,7 +182,7 @@
   (let id (user-id d name) (if (< id 0) (err d 404 "no such user") (reply d 200 (profile-json d id)))))
 (def user-posts ((d db) (name bytes) (r req)) res
   (let id (user-id d name) (if (< id 0) (err d 404 "no such user")
-    (reply d 200 (list-posts d (author-walk d id (page-before r) (page-limit r)))))))
+    (reply d 200 (author-page-cached d id (page-before r) (page-limit r))))))
 (def show-post ((d db) id) res
   (if (post.has d id) (reply d 200 (post-json d (post.get d id))) (err d 404 "no such post")))
 
@@ -236,7 +242,7 @@
       (follows.has d uid t) (none d) (none (backfill (follow-put d uid t) uid t)))))
 (def unfollow ((d db) uid (name bytes)) res
   (let t (user-id d name) (if (< t 0) (err d 404 "no such user") (none (follows.del d uid t)))))
-(def feed ((d db) uid (r req)) res (reply d 200 (list-posts d (feed-walk d uid (page-before r) (page-limit r)))))
+(def feed ((d db) uid (r req)) res (reply d 200 (feed-page-cached d uid (page-before r) (page-limit r))))
 ;
 ; ---- files (framework/storage.pure): avatars are public, files private to their owner; the bytes go to S3 by job
 (def owner-key (uid) bytes (bytes.concat "user/" (bytes.format-int uid))) ; the record storage.attach names: a user
@@ -589,6 +595,10 @@
 (test app-delete-own-post (let d (after (call (world) "DELETE" "/posts/1" "" 1 7000))
   (and (== (st (call d "GET" "/posts/1" "" 0 7001)) 404) (not (has (call d "GET" "/feed" "" 2 7001) "\"id\":1,")))))
 (test app-user-posts (let r (call (world) "GET" "/users/ada/posts?limit=5" "" 0 7000) (and (has r "\"id\":2,") (has r "\"id\":1,"))))
+; a view means its function: tests and proofs see author-page itself, and `pure serve` keeps a page only while no commit
+; writes a key it read (tests/views.py checks that against an uncached server)
+(test app-views-are-the-functions (let d (world) (and (bytes.eq (json.bytes (author-page-cached d 1 9223372036854775807 20)) (json.bytes (author-page d 1 9223372036854775807 20)))
+  (bytes.eq (json.bytes (feed-page-cached d 2 9223372036854775807 20)) (json.bytes (feed-page d 2 9223372036854775807 20))))))
 (test app-post-too-long (== (st (call (world) "POST" "/posts" (bytes 281 i 120) 1 7000)) 400))
 (test app-404-405 (and (== (st (call (world) "GET" "/nope" "" 0 7000)) 404) (== (st (call (world) "PUT" "/me" "" 1 7000)) 405)))
 (test app-pct-decode (bytes.eq (http.pct-decode "a%40b+c%2Fd") "a@b c/d"))

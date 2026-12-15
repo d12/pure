@@ -263,4 +263,4 @@
     (route.post q "/api/user_blocks") (api-block x)
     (route.post q "/api/user_blocks/:blocked_id/destroy") (api-unblock x)
     (route.post q "/api/users/:id/regenerate_api_key") (api-new-key x)
-      (profile-calls x))))))
+      (team-calls x))))))

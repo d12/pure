@@ -662,8 +662,9 @@ static void codec_expand(SX *f, Buf *o) {
     #undef ARMS
 }
 /* (cached NAME F): NAME is F, cached by `pure serve` on the bytes of its arguments (src/memo.c, docs/caching.md).
- * F takes up to 6 int and bytes parameters, never a db, so its result is a function of those bytes alone, and
- * returns int, bytes or a record of int and bytes fields. */
+ * F takes up to 6 int and bytes parameters, the first of which may instead be a db, and returns int, bytes or a
+ * record of int and bytes fields.  Without a db its result is a function of those bytes alone; with one, of those
+ * bytes and the keys it read, which the runtime records and checks against every commit since. */
 #define MEMO_MAX 64
 static int memo_n, memo_sym[MEMO_MAX]; static u8 memo_mark[MAXSYM];
 static int memo_rec_ok(int t) { if (tkind[t] != 3) return 0; Def *r = defs[telem[t]]; if (!r || r->kind != D_REC || r->nv) return 0; for (int i = 0; i < r->nf; i++) if (r->fty[i] != T_INT && r->fty[i] != T_BYTES) return 0; return 1; }
@@ -671,11 +672,11 @@ static void cached_expand(SX *f, Buf *o) {
     if (f->n != 3 || f->kid[1]->k != 1 || f->kid[2]->k != 1) die("(cached NAME F) with F defined before it");
     int ns = f->kid[1]->sym; const char *N = sym_name[ns]; Def *F = defs[f->kid[2]->sym];
     if (!F || F->kind != D_FN || F->native) die("cached %s: define %s before (cached %s %s)", N, sym_name[f->kid[2]->sym], N, sym_name[f->kid[2]->sym]);
-    for (int i = 0; i < F->np; i++) if (F->pty[i] != T_INT && F->pty[i] != T_BYTES) die("cached %s: %s's parameters must be int or bytes (no db: a cached result depends only on its arguments)", N, sym_name[F->sym]);
+    for (int i = 0; i < F->np; i++) if (F->pty[i] != T_INT && F->pty[i] != T_BYTES && !(i == 0 && F->pty[i] == T_DB)) die("cached %s: %s's parameters must be int or bytes, after an optional db first (a cached result depends only on its arguments and the keys it read)", N, sym_name[F->sym]);
     if (F->rty != T_INT && F->rty != T_BYTES && !memo_rec_ok(F->rty)) die("cached %s: %s must return int, bytes or a record of int and bytes fields", N, sym_name[F->sym]);
     if (memo_n == MEMO_MAX) die("at most %d cached functions", MEMO_MAX);
     memo_sym[memo_n++] = ns; memo_mark[ns] = 1;
-    bprintf(o, "(def %s (", N); for (int i = 0; i < F->np; i++) bprintf(o, F->pty[i] == T_INT ? "%sp%d" : "%s(p%d bytes)", i ? " " : "", i);
+    bprintf(o, "(def %s (", N); for (int i = 0; i < F->np; i++) bprintf(o, F->pty[i] == T_INT ? "%sp%d" : F->pty[i] == T_DB ? "%s(p%d db)" : "%s(p%d bytes)", i ? " " : "", i);
     bprintf(o, ") %s (%s", F->rty == T_INT ? "int" : F->rty == T_BYTES ? "bytes" : sym_name[telem[F->rty]], sym_name[F->sym]);
     for (int i = 0; i < F->np; i++) bprintf(o, " p%d", i); bprintf(o, "))\n");
 }

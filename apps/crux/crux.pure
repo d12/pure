@@ -366,10 +366,10 @@
 (def year-of (now) (. time.date y (time.civil (time.days now)))) ; the year at instant now (UTC: a gym's own zone moves it only around New Year)
 (def history-row ((m team_memberships)) ; athlete_history_rows
   (or (not (bytes.eq (. team_memberships status m) "removed")) (or (bytes.eq (. team_memberships approved_role m) "athlete") (!= (. team_memberships former_athlete_at m) (pg.none)))))
-(def blocked-row ((d db) (m team_memberships) cutoff) ; one row that makes adult_role_block answer (strict)
+(def blocked-row ((d db) (m team_memberships) cutoff strict) ; one row that makes adult_role_block answer (strict: unknown ages count on adult teams too)
   (let t (teams.get d (. team_memberships team_id m)) (let by (. team_memberships birth_year m) (let fy (. team_memberships former_athlete_birth_year m)
     (or (and (!= by (pg.none)) (> by cutoff)) (and (!= fy (pg.none)) (> fy cutoff))
-      (or (and (bytes.eq (. team_memberships role m) "athlete") (== by (pg.none))) (and (!= (. team_memberships former_athlete_at m) (pg.none)) (== fy (pg.none)))
+      (or (and (or strict (not (. teams adult t))) (or (and (bytes.eq (. team_memberships role m) "athlete") (== by (pg.none))) (and (!= (. team_memberships former_athlete_at m) (pg.none)) (== fy (pg.none)))))
         (and (bytes.eq (. team_memberships role m) "athlete")
           (let id (. team_memberships id m) (for i 0 (team_safeguarding_events.by-subject.count d id) h 0
             (or h (let e (team_safeguarding_events.by-subject.nth d id i)
@@ -377,11 +377,12 @@
                 (let b (. team_safeguarding_events data e) (let at (json.field b 0 "from") (let k (json.kind b at)
                   (if (or (< at 0) (== k 1)) (not (. teams adult t))
                     (> (if (== k 4) (params.to-i (json.str-at b at)) (json.int-at b at 0)) cutoff)))))))))))))))))
-(def adult-block ((d db) uid (g gyms) now) ; Teams::Messages.adult_role_block (strict): athlete history at the gym that keeps them from adult roles
+(def adult-block ((d db) uid (g gyms) now) (adult-block-at d uid g now 1)) ; Teams::Messages.adult_role_block (strict): athlete history at the gym that keeps them from adult roles
+(def adult-block-at ((d db) uid (g gyms) now strict)
   (let cutoff (- (year-of now) 18) (for i 0 (team_memberships.by-user_id.count d uid) h 0
     (or h (let m (team_memberships.by-user_id.nth d uid i)
       (and (teams.has d (. team_memberships team_id m)) (== (. teams gym_id (teams.get d (. team_memberships team_id m))) (. gyms id g))
-        (and (history-row m) (blocked-row d m cutoff))))))))
+        (and (history-row m) (blocked-row d m cutoff strict))))))))
 (def manages-teams-at ((d db) uid (g gyms) now) ; Teams::Access.managed_gym_ids for one gym: an admin there (not a free community gym) with no adult block
   (and (bytes.eq (staff-role d uid g) "admin") (not (adult-block d uid g now))))
 (def sees-team ((d db) uid tid now) ; Teams::Access.climb_team_ids includes tid

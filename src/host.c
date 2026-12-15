@@ -322,12 +322,12 @@ static void fl_setup(const char *hname, int dbh) {
 static int tx_db; /* the db field of the result being committed, while a transaction runs */
 static u64 hst_ran_seq; /* the database version the handler's last run read: recorded with its input (src/debug.c) */
 static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
-    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
+    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; memo_root = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     if (dn_paddr) { /* --primary: run on the local copy; a write commits on the primary or reruns on a newer copy (src/dbnet.c) */
         typedef i64 (*hfn)(i64, i64, i64); int fresh = !dn_linear; DbSnap v; i64 nd;
     dn_run: v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
-        hst_ran_seq = v.seq; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
+        hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; nd = FLD(rs, dbf);
         if (nd == v.root && !fresh) { u64 rv; if (dn_read_seq(&rv)) HST_DBFAIL(); fresh = 1; /* read only: the copy must hold the read version (src/dbnet.c) */
             if (rv > v.seq) { dbs_unpin(); if (dn_wait(rv)) HST_DBFAIL(); goto dn_run; } }
         Def *ent = dn_entry(code);
@@ -338,19 +338,19 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
             if (c && dn_linear) { if (s > dn_floor) dn_floor = s; } else if (dn_wait(s)) HST_DBFAIL();
             if (c) { if (dn_out) { rs = dn_out; FLD(rs, dbf) = dbs->root; } break; } /* read your writes: the copy holds the commit before the answer leaves; a rerun on the primary answers with its output */
             __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
-            hst_ran_seq = v.seq; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf);
+            hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; nd = FLD(rs, dbf);
             if (nd == v.root && t >= 1) dn_unlock(); }
         dbs_unpin(); return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
     typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
-    hst_ran_seq = v.seq; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; i64 nd = FLD(rs, dbf);
+    hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; i64 nd = FLD(rs, dbf);
     if (nd != v.root) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); /* outside the lock: the lock covers only checking, appending and publishing */
         dbs_lock(); hst_locked = 1;
         DbSnap cur = dbs_cur(); i64 rb;
         /* raced: keep the result if the commits since did not touch what it read or wrote (same file generation),
          * else rerun it serially on the current version */
         if (cur.tok != v.tok && cur.tok >> 48 == v.tok >> 48 && (rb = dbs_rebase(&ws, v.seq, cur.root, cur.seq)) >= 0) { dbs->rebases++; v = cur; nd = rb; }
-        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_ran_seq = v.seq; hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; nd = FLD(rs, dbf); dbs_ws(&ws, v.root, nd); }
+        else if (cur.tok != v.tok) { dbs->reruns++; v = cur; hst_ran_seq = v.seq; memo_at(v.root, v.seq, 1); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; nd = FLD(rs, dbf); dbs_ws(&ws, v.root, nd); }
         u64 c = dbs_commit_ws(v.root, nd, &ws); if (c == DBS_FULL) HST_DBFAIL(); /* disk full: nothing written, a database trap (503); reads go on */
         if (c) v.seq = c; hst_locked = 0; dbs_unlock(); }
     dbs_unpin(); if (v.seq > hst_sync) hst_sync = v.seq;
@@ -531,11 +531,12 @@ static int tk_wait_ms(void) { if (!tk_on() || tk_live >= tk_max || !fl_nfree) re
  * protocol stays the program's: `curl --http0.9 -s localhost:N` reads it.  200-equivalent: this worker's event
  * loop runs and, with a database, it can pin the current version. */
 static int hst_health = -1; static struct stat hst_st;
-static int hst_health_head(char *b, int cap);
+static int hst_health_head(char *b, int cap); static const char *hst_swap_state(void);
 static void health(Conn *c) { /* kind 2: a connection to the health port; answered once its request (any bytes, or EOF) arrives */
     char b[4096]; while (recv(c->fd, b, sizeof b, 0) > 0) {}
     int n = hst_health_head(b, 1024); n += snprintf(b + n, 256, " worker %d calls %llu version %s", dbs_w, (unsigned long long)hst_calls, rl_hex);
     if (rl_on) n += snprintf(b + n, 128, " reloads %llu rejected %llu last-reload-ms %.3f%s", (unsigned long long)rl_reloads, (unsigned long long)rl_rejects, rl_last_ms, rl_bad ? " disk-rejected" : "");
+    if (rl_on == 2) n += snprintf(b + n, 32, " swap %s", hst_swap_state()); /* ok: every worker runs this version; pending; rejected */
     if (lv_r) n += snprintf(b + n, 160, " live %llu subs %llu pushes %llu published %llu overruns %llu", (unsigned long long)lv_conns, (unsigned long long)lv_nsubs, (unsigned long long)lv_pushes, (unsigned long long)lv_pubs, (unsigned long long)lv_overruns);
     if (lm_n) n += snprintf(b + n, 64, " limited %llu", (unsigned long long)lm_refused);
     n += snprintf(b + n, 128, " traps %llu log-lines %llu log-dropped %llu", (unsigned long long)hst_traps, (unsigned long long)lg_lines, (unsigned long long)lg_dropped);
@@ -543,7 +544,7 @@ static void health(Conn *c) { /* kind 2: a connection to the health port; answer
     if (hst_dbon || tk_h) { DbSnap v = dbs_snap(); i64 r = v.root; n += snprintf(b + n, 256, " commit %llu durable %llu keys %lld reruns %llu rebases %llu", (unsigned long long)v.seq, (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE), (long long)db_count(r), (unsigned long long)dbs->reruns, (unsigned long long)dbs->rebases);
         if (dbs->full) n += snprintf(b + n, 64, " full %llu", (unsigned long long)dbs->full); /* commits refused for want of disk */ dbs_unpin();
         if (dbs_file) n += snprintf(b + n, 256, " file %llu disk %llu db-live %llu cleaned %llu punched %llu", (unsigned long long)dbs->end, (unsigned long long)(fstat(dbsf.fd, &hst_st) ? 0 : hst_st.st_blocks * 512), (unsigned long long)dbs->live, (unsigned long long)dbs->cleaned, (unsigned long long)dbs->punched); }
-    if (memo_n && memo_budget) n += snprintf(b + n, 160, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes);
+    if (memo_n && memo_budget) n += snprintf(b + n, 220, " cache-hits %llu cache-misses %llu cache-evicted %llu cache-bytes %llu cache-stale %llu cache-carried %llu", (unsigned long long)memo_hits, (unsigned long long)memo_misses, (unsigned long long)memo_evicted, (unsigned long long)memo_bytes, (unsigned long long)memo_stale, (unsigned long long)memo_moved);
     n += snprintf(b + n, 16, "\n"); if (send(c->fd, b, n, MSG_NOSIGNAL) < 0) {}
 }
 static int flush_out(Conn *c) { /* out, with each queued tail sent from its mapping at its place */
@@ -693,7 +694,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     if (dbdir && !hst_pidfile) { snprintf(hst_pidbuf, sizeof hst_pidbuf, "%s/serve.pid", dbdir); hst_pidfile = hst_pidbuf; }
     if (hst_takeover) { if (!hst_pidfile) die("serve: --takeover needs --db DIR or --pid-file FILE to find the running server"); hst_takeover_fork(); }
     signal(SIGPIPE, SIG_IGN);
-    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); } /* no SA_RESTART: the wait returns EINTR */
+    { struct sigaction st = { 0 }; st.sa_handler = hst_stop_sig; sigaction(SIGTERM, &st, 0); sigaction(SIGINT, &st, 0); if (rl_on == 2) { st.sa_handler = rl_hup_sig; sigaction(SIGHUP, &st, 0); } } /* no SA_RESTART: the wait returns EINTR */
     /* everything that can refuse the program happens before a running server is told to stop: compiling, the blob directory, endpoints */
     if (dbdir) mkdir(dbdir, 0755);
     blob_serving = 1; blob_dir_init(dbdir); fs_index(); if (fl_nend) fl_endpoints(); /* the blob directory beside the database; presign may name any endpoint */
@@ -715,7 +716,7 @@ static int serve(const char *hname, int port, int workers, const char *dbdir, co
     hst_forked(); if (dn_pids) dn_pids[dbs_w] = getpid(); /* each worker owns its arena copy and its own listening socket */
     hst_ops_forked();
     if (tk_on()) { int nw = workers < tk_nw ? workers : tk_nw; tk_last = now_ms() - tk_poll + (double)tk_poll * (dbs_w + 1) / nw; } /* spread the workers' polls over --tick-ms */
-    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on ? ", reloading on save" : "");
+    fprintf(stderr, "pure serve: %s on :%d (pid %d), %d defs compiled in %.3f ms%s%s%s, version %s%s\n", hname, port, getpid(), nall, tc * 1e3, fl_on ? ", flow over contracts" : "", tk_on() ? ", ticking " : "", tk_on() ? tick : "", rl_hex, rl_on == 1 ? ", reloading on save" : rl_on == 2 ? ", swapping on SIGHUP" : "");
     if (!dbs_w) hst_ready();
     serve_loop(hst_ls); return 0;
 }

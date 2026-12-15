@@ -40,6 +40,7 @@
 ## JSON and HTML
 - **JSON.**
   - `post-obj` builds a post's JSON, and `post-json d p` adds the author's name. `post-obj-cached` is `(cached ...)`, so it is keyed by the arguments: pass any new value as an argument.
+  - Post pages are views: `author-page-cached` and `feed-page-cached` are `(cached ...)` of functions taking the db first, so `pure serve` keeps a page until a commit writes a key it read (`docs/caching.md`). A new list endpoint can do the same; check it with `tests/views.py`.
   - `profile-fields` builds the shared part of `GET /me` (`me`) and `GET /users/NAME` (`profile`).
   - `jf` / `jf+` are the app's field builders.
 - **HTML.**

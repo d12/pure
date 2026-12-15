@@ -11,7 +11,8 @@ import json, os, subprocess, sys
 
 LANGS = ["en", "fr", "nl", "es", "pt", "it", "fi", "cs", "vi", "de"]  # LOCALE_NAME_MAP, English the default
 CATALOGS = [("frontend/splash/api_errors_gym", "frontend.splash.api_errors_gym.", "gym."),  # GymApiErrors#gym_error
-            ("frontend/app/notifications", "frontend.app.notifications.", "notif.")]  # notification descriptions  # GymApiErrors#gym_error
+            ("frontend/app/notifications", "frontend.app.notifications.", "notif."),  # notification descriptions
+            ("frontend/splash/api_errors_teams", "frontend.splash.api_errors_teams.", "teams.")]  # Teams::ErrorCopy.t  # notification descriptions  # GymApiErrors#gym_error
 EXTRA = [("frontend/app/competitions", "frontend.app.competitions.leaderboard.hidden_climber")]  # Teams::MinorPrivacy's "@Hidden climber"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
