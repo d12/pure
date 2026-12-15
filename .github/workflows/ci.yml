@@ -21,6 +21,8 @@ jobs:
       - uses: ./ci/github
       # every example's tests, skipping the files whose inputs are as main last left them (tools/verify.py)
       - run: python3 tools/verify.py --no-prove --no-browser
+      # docs/lib-index.md lists every lib/ and framework/ module (grep it by concept)
+      - run: python3 tools/libindex.py --check
   feed:
     name: Feed app (examples/app)
     runs-on: ubuntu-latest
