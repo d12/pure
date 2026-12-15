@@ -1,6 +1,6 @@
 ; Team assignments: workout notes (Api::Teams::AssignmentNotesController, Teams::AssignmentNotes) and training entries
 ; (Api::Teams::AssignmentLogsController, Teams::AssignmentTraining: logs and ratings). Loads after asgw.pure;
-; asgw-calls falls through to asgt-calls, then profile-calls.
+; asgw-calls falls through to asgt-calls, then asgx-calls, then profile-calls.
 
 (def note-refusal ((code bytes) (msg bytes)) bytes ; Refused with a code: { errors, error_code }
   (json.bytes (json.obj (json.f+ (json.f "errors" (json.strs (arr 1 i msg))) (json.f "error_code" (json.str code))))))
@@ -257,7 +257,7 @@
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/by_key/destroy") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/update") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/logs/:log_id/destroy")
             (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/feel/destroy"))
       (asgt-route x)
-      (profile-calls x)))))
+      (asgx-calls x)))))
 (def asgt-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x) (let p "/api/gyms/:gym/teams/:team/assignments/:id/"
     (if (<= tid 0) (team-gate x tid)
