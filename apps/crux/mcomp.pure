@@ -331,4 +331,4 @@
       (route.get q "/api/gyms/:gym/teams/:team/comps/:competition/athletes") (mc-athletes x)
       (route.post q "/api/gyms/:gym/teams/:team/comps/:competition/register") (mc-register x)
       (or (route.get q "/api/gyms/:gym/teams/:team/comps/standings") (route.get q "/api/gyms/:gym/teams/:team/comps/standings.csv")) (mc-standings x)
-      (profile-calls x))))
+      (annc-calls x))))
