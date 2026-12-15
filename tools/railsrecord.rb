@@ -10,6 +10,9 @@
 # its own connection.  Two things are pinned so the Pure side can reproduce them:
 #   - the clock: the request runs at a whole millisecond, frozen (unless the spec froze it already);
 #   - ids: each table's sequence is set to its highest id, so a new row gets max+1, as T.next-id does.
+# Outside calls the spec stubs (allow(Stripe::Event).to receive(:retrieve) ..., a stubbed Cloudflare upload) are kept in
+# order as "calls": the receiver, the method, the arguments and what the stub answered or raised, so the replay can give
+# the port's own outgoing calls the same answers.  Stripe objects are written as their hashes, a double by its name.
 require "json"
 require "fileutils"
 require "active_support/testing/time_helpers"
@@ -22,8 +25,45 @@ module PureRecord
                HTTP_X_CLIENT_TIME HTTP_X_CLIENT_NOW HTTP_X_CLIENT_USER_ID HTTP_REFERER HTTP_USER_AGENT HTTP_X_FORWARDED_FOR HTTP_CF_CONNECTING_IP HTTP_IF_NONE_MATCH HTTP_AUTHORIZATION HTTP_X_CRUX_RENDERER_TOKEN]
   KEEP = %w[content-type location cache-control set-cookie]
   @n = 0
+  @calls = nil
   class << self
-    attr_accessor :n
+    attr_accessor :n, :calls
+
+    def who(obj) = obj.is_a?(Module) ? obj.name.to_s : "#<#{obj.class.name}>"
+    def skip?(obj) = obj.equal?(ENV) || obj.equal?(Time) || (obj.is_a?(Module) && obj.name.to_s.start_with?("Rails", "RSpec"))
+
+    # a JSON-able value: Stripe objects as their hashes, doubles by name, anything else by its class and inspect
+    def val(v, depth = 0)
+      return "..." if depth > 12
+      case v
+      when nil, true, false, Integer, Float, String then v
+      when Symbol then v.to_s
+      when Array then v.map { |x| val(x, depth + 1) }
+      when Hash then v.to_h { |k, x| [k.to_s, val(x, depth + 1)] }
+      when Time, Date then v.iso8601
+      else
+        if defined?(Stripe::StripeObject) && v.is_a?(Stripe::StripeObject) then val(v.to_hash, depth + 1)
+        elsif defined?(RSpec::Mocks::TestDouble) && v.is_a?(RSpec::Mocks::TestDouble) then { "double" => v.instance_variable_get(:@name).to_s }
+        elsif defined?(ActiveRecord::Base) && v.is_a?(ActiveRecord::Base) then { "record" => v.class.name, "id" => v.id }
+        else { "object" => v.class.name, "inspect" => v.inspect.to_s[0, 200] }
+        end
+      end
+    end
+
+    def note_call(obj, name, args)
+      return yield unless calls && !skip?(obj)
+      entry = { "to" => who(obj), "method" => name.to_s, "args" => val(args) }
+      begin
+        r = yield
+        entry["result"] = val(r)
+        r
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        entry["raise"] = { "class" => e.class.name, "message" => e.message.to_s }
+        raise
+      ensure
+        calls << entry
+      end
+    end
     include ActiveSupport::Testing::TimeHelpers
 
     def conn = ActiveRecord::Base.connection
@@ -54,6 +94,7 @@ module PureRecord
     def record(session, spec)
       pin_sequences
       pre = snapshot
+      self.calls = []
       if stubbed?
         now_ms = (Time.now.to_r * 1000).floor
         status = yield
@@ -62,6 +103,7 @@ module PureRecord
         now_ms = (now.to_r * 1000).to_i
         status = travel_to(now, with_usec: true) { yield }
       end
+      made, self.calls = calls, nil
       req, res = session.request, session.response
       warden = req.env["warden"]
       viewer = warden&.user(scope: :user, run_callbacks: false)&.id
@@ -80,7 +122,7 @@ module PureRecord
                    body: b64 ? "" : text, body_base64: (b64 ? [body].pack("m0") : nil) }.compact,
         response: { status: res.status, headers: res.headers.to_h.select { |k, _| KEEP.include?(k.downcase) }.transform_keys(&:downcase),
                     body: res.body.to_s.dup.force_encoding("UTF-8").then { |t| t.valid_encoding? ? t : t.scrub } },
-        pre: pre, post: snapshot))
+        calls: made, pre: pre, post: snapshot))
       status
     end
   end
@@ -91,6 +133,17 @@ module PureRecord
       PureRecord.record(self, spec) { super }
     end
   end
+
+  # every call of a stubbed method passes through MethodDouble#proxy_method_invoked (VerifyingMethodDouble overrides it)
+  module StubCalls
+    def proxy_method_invoked(obj, *args, &block)
+      PureRecord.note_call(obj, method_name, args) { super }
+    end
+    ruby2_keywords :proxy_method_invoked
+  end
 end
 
 ActionDispatch::Integration::Session.prepend(PureRecord::Session)
+require "rspec/mocks"
+RSpec::Mocks::MethodDouble.prepend(PureRecord::StubCalls)
+RSpec::Mocks::VerifyingMethodDouble.prepend(PureRecord::StubCalls)

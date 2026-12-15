@@ -1,6 +1,6 @@
 # Porting a Rails and React app with evidence that it behaves the same
 
-Status: method chosen and prototyped end to end on Crux (December 2026). Built: `tools/railsrecord.rb` (Rails request specs recorded as traces), `tools/replay.py` (each trace replayed through the Pure port, responses and rows compared), `framework/replay.pure` and the port's adapter `crux-app-pure/replay.pure`, `dump.T` row writers from `tools/railsschema.py` with their column writers in `lib/pgcopy.pure`, and two options on `tools/portcheck.js` (sign in first, refuse other origins). Not built yet: side effects in traces, a recorder for live traffic, shadowing.
+Status: method chosen and prototyped end to end on Crux (December 2026). Built: `tools/railsrecord.rb` (Rails request specs recorded as traces), `tools/replay.py` (each trace replayed through the Pure port, responses and rows compared), `framework/replay.pure` and the port's adapter `crux-app-pure/replay.pure`, `dump.T` row writers from `tools/railsschema.py` with their column writers in `lib/pgcopy.pure`, and two options on `tools/portcheck.js` (sign in first, refuse other origins). Not built yet: replaying side effects (the recorder keeps the outside calls a spec stubs, as `calls`), a recorder for live traffic, shadowing.
 
 The question: Crux (`d12/crux-app`, read-only) is a Rails 8.1 API with 849 routes, 189 tables and 85 Sidekiq jobs, plus a React SPA. How do we move it to Pure and know, rather than hope, that users see the same app?
 
