@@ -593,6 +593,8 @@
 (def angled ((d db) (c climbs)) (and (gym_walls.has d (. climbs gym_wall_id c)) (pg.yes (. gym_walls angle_adjustable (gym_walls.get d (. climbs gym_wall_id c))))))
 (def angle-param ((d db) (c climbs) (raw bytes)) ; angle_param: nil off adjustable walls, the set angle when none is given
   (if (not (angled d c)) (pg.none) (== (len raw) 0) (. climbs angle c) (let v (bytes.parse-int raw) (if (< v 0) (- 0 v) v))))
+(def bad-angle ((d db) (c climbs) (raw bytes)) ; angle_param raises InvalidAngle: given, on an adjustable wall, and not one of the climb's angles
+  (and (angled d c) (and (> (len raw) 0) (or (not (bytes.is-int (if (== (bget raw 0 0) 45) (bytes.slice raw 1 (len raw)) raw))) (not (supported-angle d c (angle-param d c raw)))))))
 (def at-angle ((d db) (c climbs) a b) (or (not (angled d c)) (== a b)))
 (def sends-at ((d db) (c climbs) uid a) ; the user's sends of the climb at that angle
   (for i 0 (sends.by-user-climb.count d uid (. climbs id c)) k 0 (if (at-angle d c (. sends angle (sends.by-user-climb.nth d uid (. climbs id c) i)) a) (+ k 1) k)))
@@ -628,6 +630,8 @@
 (def api-send ((x cx)) http.tx ; POST /api/send_climb/:id {send_date, send_attempts_count, attempts_count, angle}
   (let d (. cx db x) (let q (. cx q x) (let c (climbs.get d (route.id q 3)) (let uid (. cx uid x)
     (if (not (and (climbs.has d (. climbs id c)) (visible x c uid))) (fail d 404 (not-found x "climb" (route.seg q 3)))
+      (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
+      (bad-angle d c (body-str q "angle")) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let day (day-of (body-str q "send_date")) (let a (angle-param d c (body-str q "angle"))
         (if (== day (pg.none)) (fail d 400 "send_date must be valid date")
           (> day (+ (time.days (. http.request now q)) 1)) (fail d 400 "send_date cannot be in the future")
@@ -689,6 +693,7 @@
 (def api-rate ((x cx)) http.tx ; POST /api/climbs/:climb_id/rate {rating}: 0 removes the viewer's rating
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let v (body-int (. cx q x) "rating") (let cid (. climbs id c)
     (if (== cid 0) (no-climb x)
+    (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
     (or (< v 0) (> v 5)) (fail d 422 "Rating is not included in the list")
       (let had (climb_ratings.has-by-climb_id-user_id d cid uid) (let old (if had (climb_ratings.by-climb_id-user_id d cid uid) (zero climb_ratings))
         (let now (. http.request now (. cx q x))
@@ -714,6 +719,8 @@
 (def api-propose-grade ((x cx)) http.tx ; POST /api/climbs/:climb_id/propose_grade {grade}: a grade of the gym, or none to withdraw
   (let d (. cx db x) (let c (seen-climb x) (let uid (. cx uid x) (let cid (. climbs id c) (let gname (body-str (. cx q x) "grade")
     (if (== cid 0) (no-climb x)
+      (not (can-log d c uid (now-of x))) (fail d 403 (api-error x "climbs.parents_read_only"))
+      (bad-angle d c (body-str (. cx q x) "angle")) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i "angle must be one of the wall's angles")))))))
       (let ok (and (> (len gname) 0) (and (not (bytes.eq gname "Ungraded")) (>= (grade-at (grades d (. climbs gym_id c)) gname) 0)))
       (let mine (proposals-of d cid uid) (let now (. http.request now (. cx q x))
       (let d1 (if ok (proposals-ok (climb_grade_proposals.save d (if (> (len mine) 0) (with climb_grade_proposals (get mine 0 (zero climb_grade_proposals)) (grade gname) (updated_at now))

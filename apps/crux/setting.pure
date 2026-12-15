@@ -87,10 +87,19 @@
                  (author_proposed_grade (if custom (body-str q "grade") "")) (draft (if (body-has q "draft") (cast-bool q "draft") 0)) (created_at now))
           (save-climb d (zero climbs) c (body-ints q "tags") 1 uid now (imgs x))))))))))))))))))))))
 (def manages ((d db) (c climbs) uid) (or (== (. climbs poster_id c) uid) (or (site-admin d uid) (manages-climb d uid c)))) ; GymAdmin.manages_climb? or the poster
+(def team-archived ((d db) (c climbs) uid now) ; Teams::Climbs.archived_for?: a team climb whose team is archived, to all but the gym's managers
+  (and (teams.has d (. climbs team_id c)) (and (!= (. teams archived_at (teams.get d (. climbs team_id c))) (pg.none)) (not (manages-teams d uid (gyms.get d (. climbs gym_id c)) now)))))
+(def set-angle-error ((d db) (c climbs) (c1 climbs) (x cx)) bytes ; ClimbsController#set_angle_error: "" when the new set angle is fine
+  (let was (pg-ints (. gym_walls angles (gym_walls.get d (. climbs gym_wall_id c1))))
+    (if (or (not (angled-c d c1)) (== (. climbs angle c1) (. climbs angle c))) ""
+      (== (. climbs angle c1) (pg.none)) (if (and (== (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (!= (. climbs angle c) (pg.none))) (api-error x "climbs.adjustable_wall_needs_angle") "")
+      (or (== (len was) 0) (in-ints was (. climbs angle c1))) ""
+      "angle must be one of the wall's angles")))
 (def api-edit-climb ((x cx)) http.tx ; POST /api/climbs/:id/edit
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
-    (not (manages d c uid)) (fail d 400 (api-error x "climbs.edit_permission"))
+    (team-archived d c uid now) (fail d 403 (api-error x "climbs.team_archived"))
+    (not (or (manages d c uid) (and (> (. climbs team_id c) 0) (team-post d uid (. climbs team_id c) now)))) (fail d 400 (api-error x "climbs.edit_permission"))
       (let custom (bytes.eq (. climbs climb_type c) "custom") (let ang (body-num q "angle" (pg.none))
         (let c1 (with climbs c (grade (if (and custom (body-has q "grade")) (. climbs grade c) (body-str q "grade")))
                   (author_proposed_grade (if (and custom (body-has q "grade")) (body-str q "grade") (. climbs author_proposed_grade c)))
@@ -106,11 +115,18 @@
                   (original_image_crop_x1 (body-num q "original_image_crop_x1" (. climbs original_image_crop_x1 c))) (original_image_crop_y1 (body-num q "original_image_crop_y1" (. climbs original_image_crop_y1 c)))
                   (original_image_crop_x2 (body-num q "original_image_crop_x2" (. climbs original_image_crop_x2 c))) (original_image_crop_y2 (body-num q "original_image_crop_y2" (. climbs original_image_crop_y2 c)))
                   (draft (if (body-has q "draft") (cast-bool q "draft") (. climbs draft c))))
+          (let g (gyms.get d (. climbs gym_id c)) (let ae (set-angle-error d c c1 x)
+            (let photo (and (body-has q "new_cloudflare_unedited_image_id") (not (bytes.eq (body-str q "new_cloudflare_unedited_image_id") (. climbs original_image_cloudflare_id c))))
+          (if (> (len ae) 0) (tx d (http.json 422 (json.bytes (json.obj (json.f "errors" (json.strs (arr 1 i ae)))))))
+            (and custom (and (spray-only d g uid) (and (or (!= (. climbs gym_wall_id c1) (. climbs gym_wall_id c)) (or photo (or (not (bytes.eq (. climbs modifications_json c1) (. climbs modifications_json c))) (> (len (body-str q "new_cloudflare_image_id")) 0))))
+                (not (spray-wall d (. gyms id g) (. climbs gym_wall_id c1))))))
+            (fail d 403 (api-error x "climbs.spray_walls_only"))
           (let t (save-climb d c c1 (body-ints q "tags") 1 uid now (imgs x))
-            (if (and custom (body-has q "grade")) (new http.tx (regrade (. http.tx db t) (. climbs id c)) (. http.tx res t)) t))))))))))))
+            (if (and custom (body-has q "grade")) (new http.tx (regrade (. http.tx db t) (. climbs id c)) (. http.tx res t)) t))))))))))))))))
 (def api-climb-state ((x cx) (field bytes) on (msg bytes)) http.tx ; unset / mark_active (active), publish / save_as_draft (draft)
   (let d (. cx db x) (let q (. cx q x) (let uid (. cx uid x) (let c (seen-climb x) (let now (. http.request now q)
     (if (== (. climbs id c) 0) (no-climb x)
+    (team-archived d c uid now) (fail d 403 (api-error x "climbs.team_archived"))
     (not (manages d c uid)) (fail d 400 (api-error x msg))
       (let c1 (if (bytes.eq field "active") (with climbs c (active on) (unset_at (if on (. climbs unset_at c) now))) (with climbs c (draft on)))
         (let d1 (climbs-ok (climbs.save d (with climbs c1 (updated_at now))) d)
