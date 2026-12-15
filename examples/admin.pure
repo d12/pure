@@ -14,8 +14,8 @@
 ; figures (--dashboard figures)
 (def publish ((d db) (r post)) post (with post r (rank (make option<int> some 1))))
 (def figures ((d db) (c admin.ctx)) (arr admin.stat)
-  (arr 3 i (if (== i 0) (admin.stat-of "Content" "posts" (post.count d) (admin.url c "post" "")) (if (== i 1) (admin.stat-of "Content" "authors" (author.count d) "")
-    (admin.chart-of "Content" "rows by table" (chart.bars (arr 2 k (if (== k 0) "posts" "authors")) (arr 2 k (if (== k 0) (post.count d) (author.count d))) 320 160 "#2563eb"))))))
+  (arr 3 i (if (== i 0) (admin.stat-of "Content" "posts" (post.count d) (admin.url c "post" "")) (== i 1) (admin.stat-of "Content" "authors" (author.count d) "")
+    (admin.chart-of "Content" "rows by table" (chart.bars (arr 2 k (if (== k 0) "posts" "authors")) (arr 2 k (if (== k 0) (post.count d) (author.count d))) 320 160 "#2563eb")))))
 
 ; ---- tests: the generated handler on a small database
 (def ok-a ((s author.saved)) db (case author.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
@@ -101,4 +101,4 @@
 
 ; the dashboard: the app's figures, the tables, the latest changes
 (test admin-dashboard (let t (visit (. http.tx db (post-to (shop) "/admin/author/2/edit" "name=bea&why=ticket+12")) "/admin")
-  (and (has t "<th colspan=\"2\">Content</th>") (and (and (has t "href=\"/admin/post\">1</a>") (has t "<img src=\"data:image/svg+xml,%3Csvg")) (and (has t "Recent changes") (has t "why=ticket 12"))))))
+  (and (has t "<th colspan=\"2\">Content</th>") (and (has t "href=\"/admin/post\">1</a>") (has t "<img src=\"data:image/svg+xml,%3Csvg") (and (has t "Recent changes") (has t "why=ticket 12"))))))

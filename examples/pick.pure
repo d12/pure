@@ -8,21 +8,21 @@
 (rec pick.in (args (arr bytes)) (step int) (state int) (chunk bytes) (eof int))
 (rec pick.out (out bytes) (err bytes) (code int) (again int) (state int) (pull int) (partial int) (raw int))
 (def pick.key ((k bytes)) ; -1 up, 1 down, 2 choose, 3 quit, 0 anything else
-  (if (or (bytes.eq k "\x1b[A") (bytes.eq k "k")) -1 (if (or (bytes.eq k "\x1b[B") (bytes.eq k "j")) 1
-    (if (or (bytes.eq k "\r") (bytes.eq k "\n")) 2 (if (or (bytes.eq k "q") (bytes.eq k "\x1b")) 3 0)))))
+  (if (or (bytes.eq k "\x1b[A") (bytes.eq k "k")) -1 (or (bytes.eq k "\x1b[B") (bytes.eq k "j")) 1
+    (or (bytes.eq k "\r") (bytes.eq k "\n")) 2 (or (bytes.eq k "q") (bytes.eq k "\x1b")) 3 0))
 (def pick.draw ((items (arr bytes)) at first) bytes ; the menu; after the first drawing, the cursor goes back up over it
-  (bytes.concat (if first "" (bytes.join (arr 3 i (if (== i 0) "\x1b[" (if (== i 1) (bytes.format-int (len items)) "A")))))
-    (flat (len items) i (bytes.join (arr 4 j (if (== j 0) "\r\x1b[K" (if (== j 1) (if (== i at) "\x1b[7m> " "  ")
-      (if (== j 2) (get items i "") (if (== i at) "\x1b[0m\n" "\n")))))))))
+  (bytes.concat (if first "" (bytes.join (arr 3 i (if (== i 0) "\x1b[" (== i 1) (bytes.format-int (len items)) "A"))))
+    (flat (len items) i (bytes.join (arr 4 j (if (== j 0) "\r\x1b[K" (== j 1) (if (== i at) "\x1b[7m> " "  ")
+      (== j 2) (get items i "") (== i at) "\x1b[0m\n" "\n"))))))
 (def pick.go ((x pick.in) at (err bytes)) pick.out (new pick.out "" err 0 1 at 64 1 1))
 (def pick.main ((x pick.in)) pick.out
   (let items (. pick.in args x) (let n (len items) (let at (. pick.in state x)
     (if (== n 0) (new pick.out "" "usage: pick.main CHOICE...\n" 2 0 0 0 0 0)
-      (if (== (. pick.in step x) 0) (pick.go x 0 (pick.draw items 0 1))
+      (== (. pick.in step x) 0) (pick.go x 0 (pick.draw items 0 1))
         (let k (pick.key (. pick.in chunk x))
           (if (or (== k 3) (and (. pick.in eof x) (== (len (. pick.in chunk x)) 0))) (new pick.out "" "" 1 0 at 0 0 0)
-            (if (== k 2) (new pick.out (bytes.concat (get items at "") "\n") "" 0 0 at 0 0 0)
-              (let a2 (max 0 (min (- n 1) (+ at (if (== k 0) 0 k)))) (pick.go x a2 (pick.draw items a2 0))))))))))))
+            (== k 2) (new pick.out (bytes.concat (get items at "") "\n") "" 0 0 at 0 0 0)
+              (let a2 (max 0 (min (- n 1) (+ at (if (== k 0) 0 k)))) (pick.go x a2 (pick.draw items a2 0))))))))))
 
 (def pick.run ((args (arr bytes)) (keys (arr bytes))) pick.out ; the steps for a list of keypresses, as the runtime would take them
   (for i 0 (len keys) o (pick.main (new pick.in args 0 0 "" 0))

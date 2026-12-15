@@ -11,7 +11,7 @@
 (def rxt.ranges ((p bytes)) bytes ; the code points (surrogates left out) a one-class pattern matches, as "lo-hi lo-hi ..."
   (let re (rx.compile p) (let cd (. rx.re code re) (let o (get cd 5 0) (let f (get cd 6 0) (let cl (. rx.re cls re)
     (let r (for c 0 1114113 r (new rxt.rg (arr 20000 i 0) 0 0)
-        (let in (if (and (>= c 55296) (<= c 57343)) 0 (if (< c 1114112) (rx.cls cl o c f) 0))
+        (let in (if (and (>= c 55296) (<= c 57343)) 0 (< c 1114112) (rx.cls cl o c f) 0)
           (if (== in (. rxt.rg prev r)) r
             (new rxt.rg (set (. rxt.rg out r) (. rxt.rg n r) c) (+ (. rxt.rg n r) 1) in))))
       (bytes.join (arr (/ (. rxt.rg n r) 2) k (bytes.cat3 (bytes.format-int (get (. rxt.rg out r) (* 2 k) 0)) "-"
@@ -19,7 +19,7 @@
 (def rxt.classes () bytes (let s (rxc.classes) (bytes.join (arr (- (bytes.split-count s 2) 1) i (bytes.concat (rxt.ranges (rxt.field s i 0)) "\n")))))
 (def rxt.word () bytes ; \b's word characters, as ranges
   (let r (for c 0 1114113 r (new rxt.rg (arr 20000 i 0) 0 0)
-      (let in (if (and (>= c 55296) (<= c 57343)) 0 (if (< c 1114112) (rx.wordc c) 0))
+      (let in (if (and (>= c 55296) (<= c 57343)) 0 (< c 1114112) (rx.wordc c) 0)
         (if (== in (. rxt.rg prev r)) r (new rxt.rg (set (. rxt.rg out r) (. rxt.rg n r) c) (+ (. rxt.rg n r) 1) in))))
     (bytes.join (arr (/ (. rxt.rg n r) 2) k (bytes.cat3 (bytes.format-int (get (. rxt.rg out r) (* 2 k) 0)) "-"
       (bytes.concat (bytes.format-int (- (get (. rxt.rg out r) (+ (* 2 k) 1) 0) 1)) " "))))))

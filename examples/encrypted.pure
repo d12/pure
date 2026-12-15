@@ -7,7 +7,7 @@
 (def m1 () medical (new medical 1 7 101 "{\"allergies\":\"peanuts\"}" "guardian" 0))
 (def saved ((s medical.saved)) db (case medical.saved s (ok (d) d) (taken (x) (db-empty)) (invalid (w) (db-empty))))
 (test medical-roundtrip (let d (saved (medical.save (db-empty) (m1))) (let r (medical.by-athlete d 101)
-  (and (and (bytes.eq (. medical payload r) "{\"allergies\":\"peanuts\"}") (bytes.eq (. medical role r) "guardian")) (medical.valid d)))))
+  (and (bytes.eq (. medical payload r) "{\"allergies\":\"peanuts\"}") (bytes.eq (. medical role r) "guardian") (medical.valid d)))))
 ; the stored value holds the clear fields and none of the encrypted one
 (test medical-at-rest (let v (db-get (saved (medical.save (db-empty) (m1))) (medical.key 1) "") (and (< (bytes.find v "peanuts") 0) (>= (bytes.find v "guardian") 0))))
 ; a value is bound to its table, field and row: copied to another row it does not open, and T.valid finds it
@@ -17,7 +17,7 @@
 ; the format, checked against an independent implementation (Python's cryptography): 01 kid nonce ciphertext tag
 (test encrypt-vector (bytes.eq (bytes.hex (encrypt "k" "ctx" "hello world, 32 bytes long......"))
   "0178e00fe44f8752ccc555df6fcad47be8085908393e52a6a501b28bfd2d389111f3b0b1fc67188df3dd255596b9988fbc126c256d914aa29c23917f6295e2fb34"))
-(test decrypt-refuses (let c (encrypt "k" "ctx" "hello") (and (and (bytes.eq (decrypt "k" "ctx" c) "\x01hello") (bytes.eq (decrypt "k" "ctX" c) ""))
+(test decrypt-refuses (let c (encrypt "k" "ctx" "hello") (and (bytes.eq (decrypt "k" "ctx" c) "\x01hello") (bytes.eq (decrypt "k" "ctX" c) "")
   (and (bytes.eq (decrypt "j" "ctx" c) "") (bytes.eq (decrypt "k" "ctx" (bytes.slice c 0 (- (len c) 1))) "")))))
 ; deterministic encryption: a constant ctx gives equal ciphertexts for equal values, so one can be a lookup key
 (test encrypt-deterministic (bytes.eq (encrypt "k" "email" "a@b.c") (encrypt "k" "email" "a@b.c")))
@@ -28,6 +28,6 @@
     (ok (a) (case lockbox.value (lockbox.open "lockbox" "patreon_credentials" "refresh_token_ciphertext" 0 (pg.text l 2)) (bad () (make pg.row bad "refresh token"))
       (ok (r) (case patreon.saved (patreon.save d (new patreon (pg.id l 0) a r (pg.time l 3))) (ok (d2) (make pg.row put d2)) (taken (x) (make pg.row bad "taken"))))))))
 (test load-patreon (case pg.row (load.patreon (db-empty) "4\traH/a9rZsdBLNLFEYSL4tl7TZ3M4r6BwT1YMkM7Yzs4anJI=\t\\N\t2026-12-13 23:44:01.5")
-  (put (d) (let p (patreon.get d 4) (and (and (bytes.eq (. patreon access p) "tok-123") (bytes.eq (. patreon refresh p) "")) (and (== (. patreon expires p) 1797205441500) (patreon.valid d)))))
+  (put (d) (let p (patreon.get d 4) (and (bytes.eq (. patreon access p) "tok-123") (bytes.eq (. patreon refresh p) "") (and (== (. patreon expires p) 1797205441500) (patreon.valid d)))))
   (skip () 0) (bad (w) 0)))
 (test load-refuses (case pg.row (load.patreon (db-empty) "4\tbm90IGEgdG9rZW4=\t\\N\t\\N") (bad (w) (bytes.eq w "access token")) (put (d) 0) (skip () 0)))

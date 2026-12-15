@@ -4,7 +4,7 @@
 ; DWARF) and zigzag for signed varints.  Readers are total: bytes past the end read as 0; a varint reader reports how
 ; many bytes it used, 0 if the input ends mid-varint or runs past 10 bytes.
 
-(def bin.ushr (x k) (if (<= k 0) x (if (>= k 64) 0 (band (shr x k) (- (shl 1 (- 64 k)) 1)))))
+(def bin.ushr (x k) (if (<= k 0) x (>= k 64) 0 (band (shr x k) (- (shl 1 (- 64 k)) 1))))
 (def bin.put-be (x n) bytes (bytes (max 0 (min n 8)) i (bin.ushr x (* 8 (- (- (min n 8) 1) i)))))
 (def bin.put-le (x n) bytes (bytes (max 0 (min n 8)) i (bin.ushr x (* 8 i))))
 (def bin.be ((s bytes) off n) (for i 0 (max 0 (min n 8)) v 0 (bor (shl v 8) (bget s (+ off i) 0))))      ; unsigned (n = 8: all 64 bits)
@@ -18,7 +18,7 @@
 (def bin.uvarint (x) bytes (let n (bin.uvarint-len x) (bytes n i (bor (band (bin.ushr x (* 7 i)) 127) (if (< i (- n 1)) 128 0)))))
 (rec bin.read (v int) (used int))   ; the value and the bytes it took (0: malformed or truncated)
 (def bin.uvarint-at ((s bytes) off) bin.read
-  (let e (while i 0 10 e -1 (< e 0) (if (>= (+ off i) (len s)) -2 (if (< (bget s (+ off i) 0) 128) i -1)))
+  (let e (while i 0 10 e -1 (< e 0) (if (>= (+ off i) (len s)) -2 (< (bget s (+ off i) 0) 128) i -1))
     (if (< e 0) (new bin.read 0 0)
       (new bin.read (for i 0 (+ e 1) v 0 (bor v (shl (band (bget s (+ off i) 0) 127) (* 7 i)))) (+ e 1)))))
 (def bin.zigzag (x) (bxor (shl x 1) (shr x 63)))                  ; 0, -1, 1, -2, ... -> 0, 1, 2, 3, ...
@@ -26,18 +26,18 @@
 (def bin.varint (x) bytes (bin.uvarint (bin.zigzag x)))           ; signed (protobuf sint64)
 (def bin.varint-at ((s bytes) off) bin.read (let r (bin.uvarint-at s off) (new bin.read (bin.unzigzag (. bin.read v r)) (. bin.read used r))))
 
-(test bin-fixed (and (and (bytes-same (bin.put-be 258 2) "\x01\x02") (bytes-same (bin.put-le 258 4) "\x02\x01\x00\x00"))
-  (and (and (== (bin.be "\x01\x02\x03" 1 2) 515) (== (bin.le "\x01\x02\x03" 0 3) 197121)) (and (== (bin.be "\xff\xff\xff\xff\xff\xff\xff\xff" 0 8) -1) (== (bin.be "\x01" 0 4) 16777216)))))
-(test bin-signed (and (and (== (bin.be-signed "\xff\xfe" 0 2) -2) (== (bin.le-signed "\x80" 0 1) -128)) (and (== (bin.be-signed "\x7f\xff" 0 2) 32767) (== (bin.le-signed (bin.put-le -5 3) 0 3) -5))))
-(test bin-uvarint (and (and (and (bytes-same (bin.uvarint 0) "\x00") (bytes-same (bin.uvarint 300) "\xac\x02")) (and (== (len (bin.uvarint -1)) 10) (== (bin.uvarint-len 127) 1)))
-  (and (and (== (. bin.read v (bin.uvarint-at "\xac\x02" 0)) 300) (== (. bin.read used (bin.uvarint-at "x\xac\x02" 1)) 2))
+(test bin-fixed (and (bytes-same (bin.put-be 258 2) "\x01\x02") (bytes-same (bin.put-le 258 4) "\x02\x01\x00\x00")
+  (and (== (bin.be "\x01\x02\x03" 1 2) 515) (== (bin.le "\x01\x02\x03" 0 3) 197121) (and (== (bin.be "\xff\xff\xff\xff\xff\xff\xff\xff" 0 8) -1) (== (bin.be "\x01" 0 4) 16777216)))))
+(test bin-signed (and (== (bin.be-signed "\xff\xfe" 0 2) -2) (== (bin.le-signed "\x80" 0 1) -128) (and (== (bin.be-signed "\x7f\xff" 0 2) 32767) (== (bin.le-signed (bin.put-le -5 3) 0 3) -5))))
+(test bin-uvarint (and (bytes-same (bin.uvarint 0) "\x00") (bytes-same (bin.uvarint 300) "\xac\x02") (and (== (len (bin.uvarint -1)) 10) (== (bin.uvarint-len 127) 1))
+  (and (== (. bin.read v (bin.uvarint-at "\xac\x02" 0)) 300) (== (. bin.read used (bin.uvarint-at "x\xac\x02" 1)) 2)
     (and (== (. bin.read used (bin.uvarint-at "\xac" 0)) 0) (== (. bin.read v (bin.uvarint-at (bin.uvarint -1) 0)) -1)))))
-(test bin-zigzag (and (and (and (== (bin.zigzag 0) 0) (== (bin.zigzag -1) 1)) (and (== (bin.zigzag 1) 2) (== (bin.zigzag -9223372036854775808) -1)))
+(test bin-zigzag (and (== (bin.zigzag 0) 0) (== (bin.zigzag -1) 1) (and (== (bin.zigzag 1) 2) (== (bin.zigzag -9223372036854775808) -1))
   (== 0 (for k 0 3000 bad 0 (bor bad (let x (* (- k 1500) 6148914691236517) (let r (bin.varint-at (bin.varint x) 0) (or (!= (. bin.read v r) x) (!= (. bin.read used r) (len (bin.varint x)))))))))))
 
 (prove bin-be-roundtrip (x) (== (bin.be (bin.put-be x 8) 0 8) x))
 (prove bin-le-roundtrip (x) (== (bin.le (bin.put-le x 8) 0 8) x))
-(prove bin-signed-roundtrip (x) (or (or (< x -32768) (> x 32767)) (== (bin.be-signed (bin.put-be x 2) 0 2) x)))
+(prove bin-signed-roundtrip (x) (or (< x -32768) (> x 32767) (== (bin.be-signed (bin.put-be x 2) 0 2) x)))
 (prove bin-zigzag-inverse (x) (== (bin.unzigzag (bin.zigzag x)) x))
 (prove bin-uvarint-len-range (x) (and (>= (bin.uvarint-len x) 1) (<= (bin.uvarint-len x) 10)))
 (prove wrong-bin-put-be-2 (x) (== (bin.be (bin.put-be x 2) 0 2) x))

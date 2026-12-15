@@ -21,7 +21,7 @@
 ; JSON: the value at a dotted path, or -1
 (def params.seg ((k bytes) i) bytes (bytes.split-nth k 46 i))
 (def params.json-at ((b bytes) (k bytes)) (let n (bytes.split-count k 46)
-  (for i 0 n at 0 (if (< at 0) -1 (if (!= (json.kind b at) 6) -1 (json.field b at (params.seg k i)))))))
+  (for i 0 n at 0 (if (< at 0) -1 (!= (json.kind b at) 6) -1 (json.field b at (params.seg k i))))))
 ; Forms: "climb.name" is "climb[name]"
 (def params.form-key ((k bytes) (tail bytes)) bytes (let n (bytes.split-count k 46)
   (bytes.concat (bytes.join (arr n i (if (== i 0) (params.seg k 0) (bytes.cat3 "[" (params.seg k i) "]")))) tail)))
@@ -44,18 +44,18 @@
   (. multipart.part ok (multipart.get (. http.request body q) (http.header q "content-type") (params.mp-name k)))))
 (def params.src ((q http.request) (k bytes))
   (if (and (params.json-body q) (>= (params.json-at (. http.request body q) k) 0)) 1
-    (if (>= (params.form-find (params.form-body q) (params.form-key k "") 0) 0) 2
-      (if (params.mp-has q k) 3
-        (if (>= (params.form-find (. http.request query q) (params.form-key k "") 0) 0) 4 0)))))
+    (>= (params.form-find (params.form-body q) (params.form-key k "") 0) 0) 2
+    (params.mp-has q k) 3
+    (>= (params.form-find (. http.request query q) (params.form-key k "") 0) 0) 4 0))
 (def params.has ((q http.request) (k bytes)) (> (params.src q k) 0))
 (def params.json-text ((b bytes) at) bytes (let c (json.kind b at)
-  (if (== c 4) (json.str-at b at) (if (== c 3) (json.num-at b at) (if (== c 2) (if (json.bool-at b at 0) "true" "false")
-    (if (== c 1) "" (bytes.slice b (json.skip-ws b at) (json.end b at))))))))
+  (if (== c 4) (json.str-at b at) (== c 3) (json.num-at b at) (== c 2) (if (json.bool-at b at 0) "true" "false")
+    (== c 1) "" (bytes.slice b (json.skip-ws b at) (json.end b at)))))
 (def params.str ((q http.request) (k bytes)) bytes (let s (params.src q k)
   (if (== s 1) (let b (. http.request body q) (params.json-text b (params.json-at b k)))
-    (if (== s 2) (let f (params.form-body q) (params.form-val f (params.form-find f (params.form-key k "") 0)))
-      (if (== s 3) (multipart.text (. http.request body q) (http.header q "content-type") (params.mp-name k) 1048576)
-        (if (== s 4) (let f (. http.request query q) (params.form-val f (params.form-find f (params.form-key k "") 0))) ""))))))
+    (== s 2) (let f (params.form-body q) (params.form-val f (params.form-find f (params.form-key k "") 0)))
+    (== s 3) (multipart.text (. http.request body q) (http.header q "content-type") (params.mp-name k) 1048576)
+    (== s 4) (let f (. http.request query q) (params.form-val f (params.form-find f (params.form-key k "") 0))) "")))
 
 ; Ruby's String#to_i: leading white space, a sign, digits with single underscores between them; stops at anything else
 (def params.digit (c) (and (>= c 48) (<= c 57)))
@@ -64,10 +64,10 @@
     (let neg (== (bget s i 0) 45) (let i2 (+ i (or neg (== (bget s i 0) 43)))
       (let r (for j i2 n acc 0 (if (< acc 0) acc
           (let c (bget s j 0) (if (params.digit c) (+ (* acc 10) (- c 48))
-            (if (and (and (== c 95) (> j i2)) (and (params.digit (bget s (- j 1) 0)) (params.digit (bget s (+ j 1) 0)))) acc (- -1 acc))))))
+            (and (== c 95) (> j i2) (and (params.digit (bget s (- j 1) 0)) (params.digit (bget s (+ j 1) 0)))) acc (- -1 acc)))))
         (let m (if (< r 0) (- -1 r) r) (if neg (neg m) m))))))))
-(def params.false-word ((t bytes)) (or (or (or (bytes.eq t "0") (bytes.eq t "f")) (or (bytes.eq t "F") (bytes.eq t "false")))
-  (or (or (bytes.eq t "FALSE") (bytes.eq t "off")) (bytes.eq t "OFF"))))
+(def params.false-word ((t bytes)) (or (bytes.eq t "0") (bytes.eq t "f") (or (bytes.eq t "F") (bytes.eq t "false"))
+  (or (bytes.eq t "FALSE") (bytes.eq t "off") (bytes.eq t "OFF"))))
 (def params.bool-of ((t bytes) dflt) (if (== (len t) 0) dflt (not (params.false-word t))))
 (def params.bool ((q http.request) (k bytes) dflt) (params.bool-of (params.str q k) dflt))
 (def params.int ((q http.request) (k bytes) dflt) (if (not (params.has q k)) dflt (params.to-i (params.str q k))))
@@ -76,17 +76,17 @@
   (if (>= at 0) (if (== (json.kind b at) 5) (let es (json.elements b at) (arr (len es) i (params.json-text b (get es i 0)))) (arr 1 i (params.json-text b at)))
     (let fb (params.form-all (params.form-body q) (params.form-key k "[]")) (if (> (len fb) 0) fb
       (let qa (params.form-all (. http.request query q) (params.form-key k "[]")) (if (> (len qa) 0) qa
-        (if (params.has q k) (arr 1 i (params.str q k)) (arr 0 i ""))))))))))
+        (params.has q k) (arr 1 i (params.str q k)) (arr 0 i "")))))))))
 (def params.ints ((q http.request) (k bytes)) (arr int) (let a (params.strs q k) (arr (len a) i (params.to-i (get a i "")))))
 
 (def params-req ((ctype bytes) (query bytes) (body bytes)) http.request
   (new http.request "POST" "/x" query (bytes.cat3 "content-type: " ctype "\r\n") body 0 "" ""))
 (test params-form-body (let q (params-req "application/x-www-form-urlencoded" "pinned=true" "pinned=false&name=Caf%C3%A9+Bloc")
-  (and (and (== (params.bool q "pinned" 1) 0) (bytes.eq (params.str q "name") "Café Bloc")) (not (params.has q "other")))))
+  (and (== (params.bool q "pinned" 1) 0) (bytes.eq (params.str q "name") "Café Bloc") (not (params.has q "other")))))
 (test params-json-body (let q (params-req "application/json" "limit=5" "{\"pinned\":false,\"climb\":{\"name\":\"Arête\",\"grade\":4},\"ids\":[3,\"4\"]}")
-  (and (and (== (params.bool q "pinned" 1) 0) (bytes.eq (params.str q "climb.name") "Arête"))
-    (and (and (== (params.int q "climb.grade" 0) 4) (== (params.int q "limit" 0) 5)) (== (get (params.ints q "ids") 1 0) 4)))))
+  (and (== (params.bool q "pinned" 1) 0) (bytes.eq (params.str q "climb.name") "Arête")
+    (and (== (params.int q "climb.grade" 0) 4) (== (params.int q "limit" 0) 5) (== (get (params.ints q "ids") 1 0) 4)))))
 (test params-query-arrays (let q (params-req "" "ids%5B%5D=1&ids[]=22&climb[name]=x" "")
-  (and (and (== (len (params.ints q "ids")) 2) (== (get (params.ints q "ids") 1 0) 22)) (bytes.eq (params.str q "climb.name") "x"))))
-(test params-to-i (and (and (== (params.to-i "12abc") 12) (== (params.to-i "  -3") -3)) (and (and (== (params.to-i "1_000") 1000) (== (params.to-i "1__0") 1)) (and (== (params.to-i "x") 0) (== (params.to-i "+7") 7)))))
-(test params-bool-cast (and (and (== (params.bool-of "off" 1) 0) (== (params.bool-of "yes" 0) 1)) (and (== (params.bool-of "" 7) 7) (== (params.bool-of "0" 1) 0))))
+  (and (== (len (params.ints q "ids")) 2) (== (get (params.ints q "ids") 1 0) 22) (bytes.eq (params.str q "climb.name") "x"))))
+(test params-to-i (and (== (params.to-i "12abc") 12) (== (params.to-i "  -3") -3) (and (== (params.to-i "1_000") 1000) (== (params.to-i "1__0") 1) (and (== (params.to-i "x") 0) (== (params.to-i "+7") 7)))))
+(test params-bool-cast (and (== (params.bool-of "off" 1) 0) (== (params.bool-of "yes" 0) 1) (and (== (params.bool-of "" 7) 7) (== (params.bool-of "0" 1) 0))))

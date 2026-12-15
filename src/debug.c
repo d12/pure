@@ -152,10 +152,14 @@ static void dbg_walk(WN *e, Frame *f, int ind, int depth) {
             if (!dbg_eval_in(f, ex, &v, &ty)) { char *s = dbg_src(ex); dbg_out(ind, "%.*s = %s (cannot be evaluated here)", nm->n, nm->t, s); free(s); f->pre.n = p0; f->closes = c0; return; }
             char *vs = dbg_val(v, ty); dbg_out(ind, "%.*s = %s", nm->n, nm->t, vs); free(vs); dbg_bind(f, nm, v, ty); }
         dbg_walk(e->k[e->nk - 1], f, ind, depth); f->pre.n = p0; f->closes = c0; return; }
-    if (!strcmp(h, "if") && e->nk == 4) { dbg_walk(e->k[1], f, ind, depth); if (!dbg_eval_in(f, e->k[1], &v, &ty)) return; char *s = dbg_src(e->k[1]);
-        dbg_out(ind, "if %s: %s", s, v ? "then" : "else"); free(s); dbg_walk(e->k[v ? 2 : 3], f, ind + 1, depth); return; }
-    if ((!strcmp(h, "and") || !strcmp(h, "or")) && e->nk == 3) { int a = h[0] == 'a'; dbg_walk(e->k[1], f, ind, depth); if (!dbg_eval_in(f, e->k[1], &v, &ty)) return;
-        if (a ? !v : v) { char *s = dbg_src(e->k[1]); dbg_out(ind, "%s: %s is %s, so the rest is not evaluated", h, s, v ? "true" : "false"); free(s); return; } dbg_walk(e->k[2], f, ind, depth); return; }
+    if (!strcmp(h, "if") && e->nk >= 4 && e->nk % 2 == 0) { /* (if c1 e1 c2 e2 ... else): each condition until one holds */
+        for (int i = 1; i + 2 < e->nk; i += 2) { dbg_walk(e->k[i], f, ind, depth); if (!dbg_eval_in(f, e->k[i], &v, &ty)) return; char *s = dbg_src(e->k[i]);
+            dbg_out(ind, "if %s: %s", s, v ? "then" : "else"); free(s); if (v) { dbg_walk(e->k[i + 1], f, ind + 1, depth); return; } }
+        dbg_walk(e->k[e->nk - 1], f, ind + 1, depth); return; }
+    if ((!strcmp(h, "and") || !strcmp(h, "or")) && e->nk >= 3) { int a = h[0] == 'a';
+        for (int i = 1; i < e->nk - 1; i++) { dbg_walk(e->k[i], f, ind, depth); if (!dbg_eval_in(f, e->k[i], &v, &ty)) return;
+            if (a ? !v : v) { char *s = dbg_src(e->k[i]); dbg_out(ind, "%s: %s is %s, so the rest is not evaluated", h, s, v ? "true" : "false"); free(s); return; } }
+        dbg_walk(e->k[e->nk - 1], f, ind, depth); return; }
     if (!strcmp(h, "for") || !strcmp(h, "while")) { dbg_loop(e, f, ind, depth); return; }
     if (!strcmp(h, "case")) { dbg_case(e, f, ind, depth); return; }
     if (!strcmp(h, "arr") || !strcmp(h, "bytes") || !strcmp(h, "flat")) { if (e->nk > 1) dbg_walk(e->k[1], f, ind, depth); return; } /* the element body needs its index */

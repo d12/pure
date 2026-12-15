@@ -7,8 +7,8 @@
 ; except where a byte index says so (lib/utf8.pure counts characters).  Every function is total.
 
 (def text.find-from ((s bytes) (p bytes) from) ; first index >= from (from < 0 counts as 0) where p occurs, or -1
-  (let f (max from 0) (if (> f (len s)) -1 (if (== (len p) 0) f
-    (let c (bget p 0 0) (while i f (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (and (== (bget s i 0) c) (bytes.match-at s p i)) i -1)))))))
+  (let f (max from 0) (if (> f (len s)) -1 (== (len p) 0) f
+    (let c (bget p 0 0) (while i f (+ (- (len s) (len p)) 1) r -1 (< r 0) (if (and (== (bget s i 0) c) (bytes.match-at s p i)) i -1))))))
 (def text.last-index ((s bytes) (p bytes)) ; last index where p occurs, or -1; "" is found at len s
   (let m (- (len s) (len p)) (while k 0 (+ m 1) r -1 (< r 0) (if (bytes.match-at s p (- m k)) (- m k) -1))))
 ; The starts of the non-overlapping occurrences of p, left to right (so "aa" occurs twice in "aaaa", not three times).
@@ -31,7 +31,7 @@
   (let m (text.matches s sep) (let c (len m)
     (arr (+ c 1) k (bytes.slice s (if (== k 0) 0 (+ (get m (- k 1) 0) (len sep))) (if (== k c) (len s) (get m k 0)))))))
 (def text.split-once ((s bytes) (sep bytes) side) bytes ; side 0: before the first sep, 1: after it ("" if no sep; s for side 0)
-  (let i (bytes.find s sep) (if (< i 0) (if side "" s) (if side (bytes.slice s (+ i (len sep)) (len s)) (bytes.slice s 0 i)))))
+  (let i (bytes.find s sep) (if (< i 0) (if side "" s) side (bytes.slice s (+ i (len sep)) (len s)) (bytes.slice s 0 i))))
 (def text.join ((parts (arr bytes)) (sep bytes)) bytes ; parts with sep between them; [] -> ""
   (flat (max 0 (- (* 2 (len parts)) 1)) i (if (band i 1) sep (get parts (shr i 1) ""))))
 (def text.repeat ((s bytes) n) bytes (let w (len s) (bytes (* (max n 0) w) i (bget s (% i w) 0)))) ; s n times; "" when n <= 0
@@ -67,7 +67,7 @@
   (and (== (len a) (len b)) (== 0 (while i 0 (len a) d 0 (== d 0) (!= (text.lower-byte (bget a i 0)) (text.lower-byte (bget b i 0)))))))
 (def text.compare-fold ((a bytes) (b bytes)) ; -1, 0 or 1 ignoring ASCII case
   (let r (while i 0 (min (len a) (len b)) d 0 (== d 0) (- (text.lower-byte (bget a i 0)) (text.lower-byte (bget b i 0))))
-    (if (!= r 0) (if (< r 0) -1 1) (if (< (len a) (len b)) -1 (if (> (len a) (len b)) 1 0)))))
+    (if (!= r 0) (if (< r 0) -1 1) (< (len a) (len b)) -1 (> (len a) (len b)) 1 0)))
 (def text.contains-fold ((s bytes) (p bytes)) (bytes.contains (bytes.to-lower s) (bytes.to-lower p)))
 
 ; Integers in base 2 to 36 (digits 0-9 then a-z; parsing accepts either case).  format-radix is signed, with a leading "-";
@@ -75,7 +75,7 @@
 ; wraps like the hardware on overflow, and gives 0 for anything else (check with is-radix); a base outside 2..36 counts as 10.
 (def text.base (b) (if (or (< b 2) (> b 36)) 10 b))
 (def text.digit-char (d) (if (< d 10) (+ 48 d) (+ 87 d)))
-(def text.digit-val (c) (if (text.is-digit c) (- c 48) (if (text.is-lower c) (- c 87) (if (text.is-upper c) (- c 55) 99))))
+(def text.digit-val (c) (if (text.is-digit c) (- c 48) (text.is-lower c) (- c 87) (text.is-upper c) (- c 55) 99))
 (rec text.dc (v int) (k int))
 (def text.format-radix (n base) bytes ; works on -|n| so MIN needs no negation
   (let b (text.base base) (let m (if (< n 0) n (neg n)) (let ng (< n 0)
@@ -106,8 +106,8 @@
 ; Quoting: s between double quotes, with \" \\ \n \r \t escaped and every other byte outside 32..126 as \xHH, so the
 ; result is printable ASCII that a Pure (or C, or JSON-for-ASCII) reader turns back into s.
 (def text.esc ((s bytes) i) bytes
-  (let c (bget s i 0) (if (== c 34) "\\\"" (if (== c 92) "\\\\" (if (== c 10) "\\n" (if (== c 13) "\\r" (if (== c 9) "\\t"
-    (if (text.is-print c) (bytes 1 j c) (bytes 4 j (if (== j 0) 92 (if (== j 1) 120 (bytes.hex-digit (band (shr c (* 4 (- 3 j))) 15)))))))))))))
+  (let c (bget s i 0) (if (== c 34) "\\\"" (== c 92) "\\\\" (== c 10) "\\n" (== c 13) "\\r" (== c 9) "\\t"
+    (text.is-print c) (bytes 1 j c) (bytes 4 j (if (== j 0) 92 (== j 1) 120 (bytes.hex-digit (band (shr c (* 4 (- 3 j))) 15)))))))
 (def text.quote ((s bytes)) bytes (flat (+ (len s) 2) i (if (or (== i 0) (== i (+ (len s) 1))) "\"" (text.esc s (- i 1)))))
 
 ; Levenshtein distance (insert, delete, substitute; bytes), O(len a * len b) time, one row of memory: for "did you mean".
@@ -121,41 +121,41 @@
     (if (and (<= d maxd) (or (< r 0) (< d (text.distance s (get options r ""))))) i r))) best))
 
 (def text.same ((a (arr bytes)) (b (arr bytes))) (and (== (len a) (len b)) (== 0 (for i 0 (len a) d 0 (bor d (not (bytes.eq (get a i "") (get b i ""))))))))
-(def text.abc () (arr bytes) (arr 3 i (if (== i 0) "a" (if (== i 1) "b" "c"))))
-(test text-find (and (and (and (== (text.find-from "abcabc" "bc" 2) 4) (== (text.find-from "abc" "" 3) 3)) (and (== (text.find-from "abc" "" 4) -1) (== (text.find-from "abc" "c" -5) 2)))
-  (and (and (== (text.last-index "abcabc" "bc") 4) (== (text.last-index "abc" "") 3)) (and (== (text.last-index "abc" "x") -1) (== (text.last-index "ab" "abc") -1)))))
-(test text-matches (and (and (== (len (text.matches "aaaa" "aa")) 2) (== (get (text.matches "aaaa" "aa") 1 -1) 2))
-  (and (and (== (text.count "banana" "an") 2) (== (text.count "abc" "") 4)) (== (len (text.matches "" "a")) 0))))
-(test text-replace (and (and (bytes.eq (text.replace "a-b-c" "-" "--") "a--b--c") (bytes.eq (text.replace "aaa" "aa" "b") "ba"))
-  (and (and (bytes.eq (text.replace "xyz" "q" "r") "xyz") (bytes.eq (text.replace "abc" "" "r") "abc"))
+(def text.abc () (arr bytes) (arr 3 i (if (== i 0) "a" (== i 1) "b" "c")))
+(test text-find (and (== (text.find-from "abcabc" "bc" 2) 4) (== (text.find-from "abc" "" 3) 3) (and (== (text.find-from "abc" "" 4) -1) (== (text.find-from "abc" "c" -5) 2))
+  (and (== (text.last-index "abcabc" "bc") 4) (== (text.last-index "abc" "") 3) (and (== (text.last-index "abc" "x") -1) (== (text.last-index "ab" "abc") -1)))))
+(test text-matches (and (== (len (text.matches "aaaa" "aa")) 2) (== (get (text.matches "aaaa" "aa") 1 -1) 2)
+  (and (== (text.count "banana" "an") 2) (== (text.count "abc" "") 4) (== (len (text.matches "" "a")) 0))))
+(test text-replace (and (bytes.eq (text.replace "a-b-c" "-" "--") "a--b--c") (bytes.eq (text.replace "aaa" "aa" "b") "ba")
+  (and (bytes.eq (text.replace "xyz" "q" "r") "xyz") (bytes.eq (text.replace "abc" "" "r") "abc")
     (and (bytes.eq (text.replace "{x}{x}" "{x}" "") "") (bytes.eq (text.replace-first "a.b.c" "." "/") "a/b.c")))))
-(test text-split (and (and (text.same (text.split "a, b, c" ", ") (text.abc)) (== (len (text.split "" ",")) 1))
-  (and (and (== (len (text.split ",a,," ",")) 4) (text.same (text.split "abc" "") (arr 1 i "abc")))
+(test text-split (and (text.same (text.split "a, b, c" ", ") (text.abc)) (== (len (text.split "" ",")) 1)
+  (and (== (len (text.split ",a,," ",")) 4) (text.same (text.split "abc" "") (arr 1 i "abc"))
     (and (bytes.eq (text.split-once "k=v=w" "=" 0) "k") (and (bytes.eq (text.split-once "k=v=w" "=" 1) "v=w") (bytes.eq (text.split-once "k" "=" 0) "k"))))))
-(test text-join (and (and (bytes.eq (text.join (text.abc) ", ") "a, b, c") (bytes.eq (text.join (arr 0 i "") ",") ""))
+(test text-join (and (bytes.eq (text.join (text.abc) ", ") "a, b, c") (bytes.eq (text.join (arr 0 i "") ",") "")
   (and (bytes.eq (text.join (text.split "x::y::z" "::") "::") "x::y::z") (bytes.eq (text.join (arr 1 i "q") ",") "q"))))
-(test text-repeat-reverse (and (and (bytes.eq (text.repeat "ab" 3) "ababab") (bytes.eq (text.repeat "ab" -1) "")) (and (bytes.eq (text.reverse "abc") "cba") (== (text.common-prefix "flower" "flow") 4))))
-(test text-pad (and (and (bytes.eq (text.pad-left "42" 5 48) "00042") (bytes.eq (text.pad-right "ab" 4 46) "ab.."))
-  (and (and (bytes.eq (text.center "ab" 6 42) "**ab**") (bytes.eq (text.center "ab" 5 42) "*ab**")) (bytes.eq (text.pad-left "long" 2 32) "long"))))
-(test text-strip (and (and (bytes.eq (text.strip-prefix "v1.2" "v") "1.2") (bytes.eq (text.strip-suffix "a.pure" ".pure") "a"))
-  (and (and (bytes.eq (text.strip-prefix "x" "v") "x") (bytes.eq (text.trim-left " \t a ") "a ")) (and (bytes.eq (text.trim-right " a \n") " a") (bytes.eq (text.trim-right "  ") "")))))
-(test text-classes (and (and (and (text.is-word 95) (not (text.is-word 45))) (and (text.is-punct 33) (not (text.is-punct 32))))
-  (and (and (text.all-digits "0123") (not (text.all-digits ""))) (and (not (text.all-digits "1a")) (text.all-word "snake_case1")))))
-(test text-case (and (and (bytes.eq (text.capitalize "hELLO") "Hello") (text.eq-fold "Content-Type" "content-type"))
-  (and (and (not (text.eq-fold "a" "b")) (== (text.compare-fold "ABC" "abd") -1)) (and (== (text.compare-fold "b" "A") 1) (text.contains-fold "Hello World" "WORLD")))))
-(test text-radix (and (and (and (bytes.eq (text.format-radix 255 16) "ff") (bytes.eq (text.format-radix -5 2) "-101")) (and (bytes.eq (text.format-radix 0 7) "0") (bytes.eq (text.format-radix 35 36) "z")))
-  (and (and (bytes.eq (text.format-radix -9223372036854775808 16) "-8000000000000000") (bytes.eq (text.format-unsigned -1 16) "ffffffffffffffff"))
+(test text-repeat-reverse (and (bytes.eq (text.repeat "ab" 3) "ababab") (bytes.eq (text.repeat "ab" -1) "") (and (bytes.eq (text.reverse "abc") "cba") (== (text.common-prefix "flower" "flow") 4))))
+(test text-pad (and (bytes.eq (text.pad-left "42" 5 48) "00042") (bytes.eq (text.pad-right "ab" 4 46) "ab..")
+  (and (bytes.eq (text.center "ab" 6 42) "**ab**") (bytes.eq (text.center "ab" 5 42) "*ab**") (bytes.eq (text.pad-left "long" 2 32) "long"))))
+(test text-strip (and (bytes.eq (text.strip-prefix "v1.2" "v") "1.2") (bytes.eq (text.strip-suffix "a.pure" ".pure") "a")
+  (and (bytes.eq (text.strip-prefix "x" "v") "x") (bytes.eq (text.trim-left " \t a ") "a ") (and (bytes.eq (text.trim-right " a \n") " a") (bytes.eq (text.trim-right "  ") "")))))
+(test text-classes (and (text.is-word 95) (not (text.is-word 45)) (and (text.is-punct 33) (not (text.is-punct 32)))
+  (and (text.all-digits "0123") (not (text.all-digits "")) (and (not (text.all-digits "1a")) (text.all-word "snake_case1")))))
+(test text-case (and (bytes.eq (text.capitalize "hELLO") "Hello") (text.eq-fold "Content-Type" "content-type")
+  (and (not (text.eq-fold "a" "b")) (== (text.compare-fold "ABC" "abd") -1) (and (== (text.compare-fold "b" "A") 1) (text.contains-fold "Hello World" "WORLD")))))
+(test text-radix (and (bytes.eq (text.format-radix 255 16) "ff") (bytes.eq (text.format-radix -5 2) "-101") (and (bytes.eq (text.format-radix 0 7) "0") (bytes.eq (text.format-radix 35 36) "z"))
+  (and (bytes.eq (text.format-radix -9223372036854775808 16) "-8000000000000000") (bytes.eq (text.format-unsigned -1 16) "ffffffffffffffff")
     (and (bytes.eq (text.format-unsigned -1 10) "18446744073709551615") (bytes.eq (text.hex64 255) "00000000000000ff")))))
-(test text-parse-radix (and (and (and (== (text.parse-radix "ff" 16) 255) (== (text.parse-radix "-FF" 16) -255)) (and (== (text.parse-radix "777" 8) 511) (== (text.parse-radix "12" 2) 0)))
-  (and (and (not (text.is-radix "" 16)) (not (text.is-radix "-" 10))) (== 0 (for n -300 300 bad 0 (bor bad (for b 2 37 e 0 (bor e (!= (text.parse-radix (text.format-radix (* n 7919) b) b) (* n 7919))))))))))
+(test text-parse-radix (and (== (text.parse-radix "ff" 16) 255) (== (text.parse-radix "-FF" 16) -255) (and (== (text.parse-radix "777" 8) 511) (== (text.parse-radix "12" 2) 0))
+  (and (not (text.is-radix "" 16)) (not (text.is-radix "-" 10)) (== 0 (for n -300 300 bad 0 (bor bad (for b 2 37 e 0 (bor e (!= (text.parse-radix (text.format-radix (* n 7919) b) b) (* n 7919))))))))))
 (test text-unsigned-all (== 0 (for k 0 2000 bad 0 (bor bad (let n (* k -4611686018427387 ) (for b 2 37 e 0 (bor e (!= (text.parse-radix (text.format-unsigned n b) b) n))))))))
-(test text-group (and (and (and (bytes.eq (text.group-digits 1234567 ",") "1,234,567") (bytes.eq (text.group-digits 999 ",") "999")) (and (bytes.eq (text.group-digits -1000 " ") "-1 000") (bytes.eq (text.group-digits 0 ",") "0")))
+(test text-group (and (bytes.eq (text.group-digits 1234567 ",") "1,234,567") (bytes.eq (text.group-digits 999 ",") "999") (and (bytes.eq (text.group-digits -1000 " ") "-1 000") (bytes.eq (text.group-digits 0 ",") "0"))
   (bytes.eq (text.group-digits -9223372036854775808 ",") "-9,223,372,036,854,775,808")))
-(test text-fill (and (and (bytes.eq (text.fill "{} + {} = {}" (arr 3 i (bytes.format-int (+ i 1)))) "1 + 2 = 3") (bytes.eq (text.fill "x{}" (arr 0 i "")) "x"))
+(test text-fill (and (bytes.eq (text.fill "{} + {} = {}" (arr 3 i (bytes.format-int (+ i 1)))) "1 + 2 = 3") (bytes.eq (text.fill "x{}" (arr 0 i "")) "x")
   (bytes.eq (text.fill "no holes" (text.abc)) "no holes")))
 (test text-quote (and (bytes.eq (text.quote "a\"b\\c\n\x01\xff") "\"a\\\"b\\\\c\\n\\x01\\xff\"") (bytes.eq (text.quote "") "\"\"")))
-(test text-distance (and (and (and (== (text.distance "kitten" "sitting") 3) (== (text.distance "" "abc") 3)) (and (== (text.distance "abc" "") 3) (== (text.distance "same" "same") 0)))
-  (and (== (text.closest "statsu" (arr 3 i (if (== i 0) "start" (if (== i 1) "status" "stop"))) 2) 1) (== (text.closest "zzz" (text.abc) 1) -1))))
+(test text-distance (and (== (text.distance "kitten" "sitting") 3) (== (text.distance "" "abc") 3) (and (== (text.distance "abc" "") 3) (== (text.distance "same" "same") 0))
+  (and (== (text.closest "statsu" (arr 3 i (if (== i 0) "start" (== i 1) "status" "stop")) 2) 1) (== (text.closest "zzz" (text.abc) 1) -1))))
 
 (prove text-pad-left-len ((s bytes) w c) (== (len (text.pad-left s w c)) (max w (len s))))
 (prove text-pad-right-len ((s bytes) w c) (== (len (text.pad-right s w c)) (max w (len s))))

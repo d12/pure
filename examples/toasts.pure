@@ -11,8 +11,8 @@
 (def tn.init () tn.model (new tn.model (arr 0 i (zero tn.note)) 1 0))
 (sum tn.event (none) (say (text bytes)) (dismiss (id int)) (expire))
 (def tn.decode ((e ui.ev)) tn.event
-  (if (ui.is e "tn.say") (make tn.event say (. ui.ev arg e)) (if (ui.is e "tn.dismiss") (make tn.event dismiss (ui.arg e))
-    (if (ui.is e "tn.expire") (make tn.event expire) (make tn.event none)))))
+  (if (ui.is e "tn.say") (make tn.event say (. ui.ev arg e)) (ui.is e "tn.dismiss") (make tn.event dismiss (ui.arg e))
+    (ui.is e "tn.expire") (make tn.event expire) (make tn.event none)))
 (def tn.without ((xs (arr tn.note)) id) (arr tn.note) ; the notes but the one with that id
   (let at (while k 0 (len xs) r -1 (< r 0) (if (== (. tn.note id (get xs k (zero tn.note))) id) k -1))
     (if (< at 0) xs (arr (- (len xs) 1) i (get xs (if (< i at) i (+ i 1)) (zero tn.note))))))
@@ -54,7 +54,7 @@
 (test tn-fourth-pushes-oldest (bytes.eq (tn.texts (tn.run (arr 4 i (ui.msg "tn.say" (bytes.format-int i) "")))) "123"))
 (test tn-dismiss (bytes.eq (tn.texts (tn.run (arr 3 i (if (< i 2) (ui.msg "tn.say" (bytes.format-int i) "") (ui.msg "tn.dismiss" "1" ""))))) "1"))
 ; notice 1 dismissed by hand: the first expiry names it and changes nothing, the second takes notice 2
-(test tn-expire-in-order (let m (tn.run (arr 4 i (if (< i 2) (ui.msg "tn.say" (bytes.format-int i) "") (if (== i 2) (ui.msg "tn.dismiss" "1" "") (ui.msg "tn.expire" "" "")))))
+(test tn-expire-in-order (let m (tn.run (arr 4 i (if (< i 2) (ui.msg "tn.say" (bytes.format-int i) "") (== i 2) (ui.msg "tn.dismiss" "1" "") (ui.msg "tn.expire" "" ""))))
   (and (bytes.eq (tn.texts m) "1") (bytes.eq (tn.texts (. tn.step model (tn.go m (ui.msg "tn.expire" "" "")))) ""))))
 (test tn-accessible (bytes.eq (view.a11y (tn.tree (tn.run (arr 2 i (ui.msg "tn.say" "x" ""))))) ""))
 ; never more than three notices, whatever comes

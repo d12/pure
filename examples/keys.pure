@@ -8,16 +8,16 @@
 ; tests/keys-browser.cjs runs it in Chromium.
 (rec kb.model (items (arr bytes)) (sel int) (asking int) (note bytes))
 (def kb.init () kb.model
-  (new kb.model (arr 5 i (if (== i 0) "Apples" (if (== i 1) "Bread" (if (== i 2) "Coffee" (if (== i 3) "Dates" "Eggs"))))) 0 0 ""))
+  (new kb.model (arr 5 i (if (== i 0) "Apples" (== i 1) "Bread" (== i 2) "Coffee" (== i 3) "Dates" "Eggs")) 0 0 ""))
 (def kb.clamp (i n) (max 0 (min i (- n 1))))
 (def kb.ask ((m kb.model)) kb.model (if (> (len (. kb.model items m)) 0) (with kb.model m (asking 1) (note "")) m))
 (def kb.key ((m kb.model) (k bytes)) kb.model
   (let n (len (. kb.model items m)) (let s (. kb.model sel m)
     (if (bytes.eq k "ArrowDown") (with kb.model m (sel (kb.clamp (+ s 1) n)))
-      (if (bytes.eq k "ArrowUp") (with kb.model m (sel (kb.clamp (- s 1) n)))
-        (if (bytes.eq k "Home") (with kb.model m (sel 0))
-          (if (bytes.eq k "End") (with kb.model m (sel (kb.clamp n n)))
-            (if (bytes.eq k "Delete") (kb.ask m) m))))))))
+      (bytes.eq k "ArrowUp") (with kb.model m (sel (kb.clamp (- s 1) n)))
+      (bytes.eq k "Home") (with kb.model m (sel 0))
+      (bytes.eq k "End") (with kb.model m (sel (kb.clamp n n)))
+      (bytes.eq k "Delete") (kb.ask m) m))))
 (def kb.confirm ((m kb.model)) kb.model ; delete the selected item: only once the dialog said yes
   (if (not (. kb.model asking m)) m
     (let xs (. kb.model items m) (let s (. kb.model sel m) (let n (len xs)
@@ -25,9 +25,9 @@
         (new kb.model (arr (- n 1) i (get xs (if (< i s) i (+ i 1)) "")) (kb.clamp s (- n 1)) 0 (bytes.cat3 "Deleted " (get xs s "") "."))))))))
 (sum kb.event (none) (key (k bytes)) (pick (i int)) (delete) (confirm) (cancel))
 (def kb.decode ((e ui.ev)) kb.event
-  (if (ui.is e "kb.key") (make kb.event key (. ui.ev value e)) (if (ui.is e "kb.pick") (make kb.event pick (ui.arg e))
-    (if (ui.is e "kb.delete") (make kb.event delete) (if (ui.is e "kb.confirm") (make kb.event confirm)
-      (if (ui.is e "kb.cancel") (make kb.event cancel) (make kb.event none)))))))
+  (if (ui.is e "kb.key") (make kb.event key (. ui.ev value e)) (ui.is e "kb.pick") (make kb.event pick (ui.arg e))
+    (ui.is e "kb.delete") (make kb.event delete) (ui.is e "kb.confirm") (make kb.event confirm)
+    (ui.is e "kb.cancel") (make kb.event cancel) (make kb.event none)))
 (def kb.update ((m kb.model) (e kb.event)) kb.model
   (case kb.event e
     (none () m)
@@ -68,7 +68,7 @@
 (test kb-end-and-clamp (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.key" "" "End") (ui.msg "kb.key" "" "ArrowDown")))) (== (. kb.model sel m) 4)))
 (test kb-delete-asks-first (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.key" "" "ArrowDown") (ui.msg "kb.key" "" "Delete"))))
   (and (== (len (. kb.model items m)) 5) (bytes.contains (kb.page m) "<dialog id=\"kb-ask\" data-modal=\"\" data-cancel=\"kb.cancel\" aria-labelledby=\"kb-ask-h\" aria-modal=\"true\"><h2 id=\"kb-ask-h\">Delete Bread?</h2>"))))
-(test kb-confirm-deletes (let m (kb.run (arr 3 i (if (== i 0) (ui.msg "kb.key" "" "ArrowDown") (if (== i 1) (ui.msg "kb.delete" "" "") (ui.msg "kb.confirm" "" "")))))
+(test kb-confirm-deletes (let m (kb.run (arr 3 i (if (== i 0) (ui.msg "kb.key" "" "ArrowDown") (== i 1) (ui.msg "kb.delete" "" "") (ui.msg "kb.confirm" "" ""))))
   (and (bytes.eq (bytes.join (. kb.model items m)) "ApplesCoffeeDatesEggs") (and (bytes.eq (. kb.model note m) "Deleted Bread.") (not (bytes.contains (kb.page m) "<dialog"))))))
 (test kb-cancel-keeps (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.delete" "" "") (ui.msg "kb.cancel" "" "")))) (and (== (len (. kb.model items m)) 5) (not (. kb.model asking m)))))
 (test kb-keys-wait-while-asking (let m (kb.run (arr 2 i (if (== i 0) (ui.msg "kb.delete" "" "") (ui.msg "kb.key" "" "ArrowDown")))) (== (. kb.model sel m) 0)))
@@ -79,7 +79,7 @@
 ; the selection stays on an item
 (prove kb-selection-in-range ((m kb.model) (e kb.event))
   (let n (len (. kb.model items m)) (let m2 (kb.update m e) (let s (. kb.model sel m2)
-    (or (or (< (. kb.model sel m) 0) (>= (. kb.model sel m) n)) (or (== (len (. kb.model items m2)) 0) (and (>= s 0) (< s (len (. kb.model items m2))))))))))
+    (or (< (. kb.model sel m) 0) (>= (. kb.model sel m) n) (or (== (len (. kb.model items m2)) 0) (and (>= s 0) (< s (len (. kb.model items m2))))))))))
 (prove wrong-kb-delete-key-deletes ((m kb.model) (e kb.event)) (== (len (. kb.model items (kb.update m e))) (len (. kb.model items m))))
 
 (def kb.handle ((q http.request)) http.response

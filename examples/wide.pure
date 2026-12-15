@@ -4,7 +4,7 @@
 (rec wide.box (w int) (h int))
 (def wide.layout ((title bytes) x y w h pad (box wide.box) gap (label bytes)) bytes
   (if (> (+ (+ x w) pad) (. wide.box w box)) "overflow"
-    (if (> (+ (+ y h) gap) (. wide.box h box)) "overflow" (bytes.concat title label))))
+    (> (+ (+ y h) gap) (. wide.box h box)) "overflow" (bytes.concat title label)))
 (def wide.sum8 (a b c d e f g h) int (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ g h))))
 (def wide.fits () bytes (wide.layout "card" 10 10 100 50 4 (new wide.box 200 100) 8 ":ok"))
 (test wide-fits (bytes-same (wide.fits) "card:ok"))

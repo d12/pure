@@ -32,17 +32,17 @@
 ; (slots [n, 2n)), one page a step, at most n steps, so a cycle in a damaged file only ends the walk
 (def sqlite.leaves ((d sqlite.db) root) (arr int)
   (let s (. sqlite.db s d) (let n (max 1 (. sqlite.db pages d)) (let SP (* 2 n) (let LN (+ SP 1)
-    (let a (for k 0 n a (arr (+ SP 2) j (if (== j 0) root (if (== j SP) 1 0)))
+    (let a (for k 0 n a (arr (+ SP 2) j (if (== j 0) root (== j SP) 1 0))
              (let sp (get a SP 0) (let ln (get a LN 0)
                (if (== sp 0) a
                  (let pg (get a (- sp 1) 0) (let h (sqlite.hdr d pg) (let t (bget s h 0)
                    (if (or (< pg 1) (> pg n)) (set a SP (- sp 1))
-                   (if (== t 13) (set (set (set a (+ n ln) pg) LN (+ ln 1)) SP (- sp 1))
-                   (if (!= t 5) (set a SP (- sp 1))
+                   (== t 13) (set (set (set a (+ n ln) pg) LN (+ ln 1)) SP (- sp 1))
+                   (!= t 5) (set a SP (- sp 1))
                      (let nc (bin.be s (+ h 3) 2) (let room (min (+ nc 1) (- n (- sp 1))) (let base (sqlite.at d pg) ; the right-most child first, then the cells' children last to first
                        (let a2 (for c 0 room a2 a (set a2 (+ (- sp 1) c)
                                  (if (== c 0) (bin.be s (+ h 8) 4) (bin.be s (+ base (bin.be s (+ h (+ 12 (* 2 (- nc c)))) 2)) 4))))
-                         (set a2 SP (+ (- sp 1) room))))))))))))))))
+                         (set a2 SP (+ (- sp 1) room))))))))))))))
       (arr (get a LN 0) i (get a (+ n i) 0))))))))
 
 ; one table-leaf cell's payload, with its overflow pages
@@ -53,49 +53,49 @@
 (def sqlite.spill ((d sqlite.db) h P X) bytes ; P payload bytes from h, the part past the first local ones on overflow pages
   (let s (. sqlite.db s d) (let u (. sqlite.db usable d)
     (let M (- (/ (* (- u 12) 32) 255) 23) (let K (+ M (% (- P M) (- u 4)))
-      (let loc (if (<= P X) P (if (<= K X) K M))
+      (let loc (if (<= P X) P (<= K X) K M)
         (if (or (< P 0) (> P (len s))) ""
-        (if (== loc P) (bytes.slice s h (+ h P))
+        (== loc P) (bytes.slice s h (+ h P))
           (let no (/ (+ (- P loc) (- u 5)) (- u 4)) (let ovs (for k 0 no ov (arr (+ no 1) j (if (== j no) (bin.be s (+ h loc) 4) 0)) ; overflow pages in order
                                                             (let nx (get ov no 0) (set (set ov k nx) no (bin.be s (sqlite.at d nx) 4))))
             (bytes P k (if (< k loc) (bget s (+ h k) 0)
-              (let r (- k loc) (let pg (get ovs (/ r (- u 4)) 0) (if (or (< pg 1) (> pg (. sqlite.db pages d))) 0 (bget s (+ (+ (sqlite.at d pg) 4) (% r (- u 4))) 0))))))))))))))))
+              (let r (- k loc) (let pg (get ovs (/ r (- u 4)) 0) (if (or (< pg 1) (> pg (. sqlite.db pages d))) 0 (bget s (+ (+ (sqlite.at d pg) 4) (% r (- u 4))) 0)))))))))))))))
 
 ;; index b-trees (indexes and WITHOUT ROWID tables) keep records in interior cells too, so a scan is in order over
 ; children and cells: a stack of (page, i) frames, i = 2c to descend into cell c's child, 2c + 1 to take cell c, 2n for
 ; the right-most child; at most 64 deep, and a bounded number of steps, so a damaged file only ends the walk early
 (def sqlite.walk ((d sqlite.db) root cap) (arr int) ; slots [0, cap): cells' payload positions; cap + 129: how many there are
   (let s (. sqlite.db s d) (let n (. sqlite.db pages d) (let F cap (let DP (+ cap 128) (let CN (+ cap 129)
-    (while k 0 (+ (len s) 64) a (arr (+ cap 130) j (if (== j F) root (if (== j DP) 1 0))) (> (get a DP 0) 0)
+    (while k 0 (+ (len s) 64) a (arr (+ cap 130) j (if (== j F) root (== j DP) 1 0)) (> (get a DP 0) 0)
       (let dp (get a DP 0) (let fp (+ F (* 2 (- dp 1))) (let pg (get a fp 0) (let i (get a (+ fp 1) 0) (let h (sqlite.hdr d pg) (let t (bget s h 0)
         (let nc (bin.be s (+ h 3) 2) (let base (sqlite.at d pg) (let cn (get a CN 0)
-          (if (or (or (< pg 1) (> pg n)) (and (!= t 2) (!= t 10))) (set a DP (- dp 1))
-          (if (== t 10)
+          (if (or (< pg 1) (> pg n) (and (!= t 2) (!= t 10))) (set a DP (- dp 1))
+          (== t 10)
             (set (set (for c 0 nc a2 a (let o (+ cn c) (if (< o cap) (set a2 o (+ base (bin.be s (+ h (+ 8 (* 2 c))) 2))) a2))) CN (+ cn nc)) DP (- dp 1))
-          (if (>= i (* 2 nc)) (set (set (set a fp (bin.be s (+ h 8) 4)) (+ fp 1) 0) DP dp) ; the right-most child takes this frame's place
+          (>= i (* 2 nc)) (set (set (set a fp (bin.be s (+ h 8) 4)) (+ fp 1) 0) DP dp) ; the right-most child takes this frame's place
           (let cp (+ base (bin.be s (+ h (+ 12 (* 2 (shr i 1)))) 2))
             (if (band i 1) (set (set (if (< cn cap) (set a cn (+ cp 4)) a) CN (+ cn 1)) (+ fp 1) (+ i 1))
-            (if (>= dp 64) (set a (+ fp 1) (+ i 1))
-              (set (set (set (set a (+ fp 1) (+ i 1)) (+ fp 2) (bin.be s cp 4)) (+ fp 3) 0) DP (+ dp 1))))))))))))))))))))))))
+            (>= dp 64) (set a (+ fp 1) (+ i 1))
+              (set (set (set (set a (+ fp 1) (+ i 1)) (+ fp 2) (bin.be s cp 4)) (+ fp 3) 0) DP (+ dp 1)))))))))))))))))))))
 (def sqlite.cells ((d sqlite.db) root) (arr int) ; where each record of the index b-tree at root starts, in key order
   (let n (get (sqlite.walk d root 0) 129 0) (let a (sqlite.walk d root n) (arr (min n (get a (+ n 129) 0)) i (get a i 0)))))
 (def sqlite.entries ((d sqlite.db) root) (arr (arr sqlite.v)) ; the records of an index (indexed columns, then the rowid), or a WITHOUT ROWID table's rows (key columns first), in key order
   (let cs (sqlite.cells d root) (arr (len cs) i (sqlite.record (sqlite.ipayload d (get cs i 0))))))
 
-(def sqlite.size (t) (if (< t 5) t (if (== t 5) 6 (if (< t 8) 8 (if (< t 12) 0 (shr (- t (if (band t 1) 13 12)) 1)))))) ; bytes of serial type t
+(def sqlite.size (t) (if (< t 5) t (== t 5) 6 (< t 8) 8 (< t 12) 0 (shr (- t (if (band t 1) 13 12)) 1))) ; bytes of serial type t
 (def sqlite.value ((r bytes) t p) sqlite.v ; serial type t at r[p]
   (if (== t 0) (make sqlite.v null)
-  (if (< t 7) (make sqlite.v int (bin.be-signed r p (sqlite.size t)))
-  (if (== t 7) (make sqlite.v real (bits->f (bin.be r p 8)))
-  (if (or (== t 8) (== t 9)) (make sqlite.v int (- t 8))
-  (if (< t 12) (make sqlite.v null)
-  (let n (sqlite.size t) (if (band t 1) (make sqlite.v text (bytes.slice r p (+ p n))) (make sqlite.v blob (bytes.slice r p (+ p n)))))))))))
+  (< t 7) (make sqlite.v int (bin.be-signed r p (sqlite.size t)))
+  (== t 7) (make sqlite.v real (bits->f (bin.be r p 8)))
+  (or (== t 8) (== t 9)) (make sqlite.v int (- t 8))
+  (< t 12) (make sqlite.v null)
+  (let n (sqlite.size t) (if (band t 1) (make sqlite.v text (bytes.slice r p (+ p n))) (make sqlite.v blob (bytes.slice r p (+ p n)))))))
 (def sqlite.record ((r bytes)) (arr sqlite.v) ; a record's values: the header's serial types, then the bodies in order
   (let hs (min (len r) (sqlite.var r 0)) (let h0 (sqlite.vlen r 0)
     (let nt (while k 0 (len r) st h0 (>= st 0) ; how many types: positions until the header ends (count << 32 | position, scalar)
               (let p (band st 4294967295) (if (>= p hs) (bor st -9223372036854775808) (+ (+ st (shl 1 32)) (sqlite.vlen r p)))))
       (let n (band (shr nt 32) 2147483647)
-        (let a (for i 0 n a (arr (+ (* 2 n) 2) j (if (== j (* 2 n)) h0 (if (== j (+ (* 2 n) 1)) hs 0))) ; each type and where its body starts
+        (let a (for i 0 n a (arr (+ (* 2 n) 2) j (if (== j (* 2 n)) h0 (== j (+ (* 2 n) 1)) hs 0)) ; each type and where its body starts
                  (let p (get a (* 2 n) 0) (let b (get a (+ (* 2 n) 1) 0) (let t (sqlite.var r p)
                    (set (set (set (set a (* 2 i) t) (+ (* 2 i) 1) b) (* 2 n) (+ p (sqlite.vlen r p))) (+ (* 2 n) 1) (+ b (sqlite.size t)))))))
           (arr n i (let t (get a (* 2 i) 0) (let b (get a (+ (* 2 i) 1) 0) (if (> (+ b (sqlite.size t)) (len r)) (make sqlite.v null) (sqlite.value r t b)))))))))))
@@ -139,9 +139,9 @@
         (let cuts (for i (+ o 1) e a (arr (+ (- e o) 3) j 0) ; slots: cuts..., then depth, quote byte, count
                     (let L (+ (- e o) 0) (let dp (get a L 0) (let q (get a (+ L 1) 0) (let c (get a (+ L 2) 0) (let b (bget sql i 0)
                       (if (> q 0) (if (== b q) (set a (+ L 1) 0) a)
-                      (if (or (== b 34) (or (== b 39) (== b 96))) (set a (+ L 1) b) (if (== b 91) (set a (+ L 1) 93)
-                      (if (== b 40) (set a L (+ dp 1)) (if (== b 41) (set a L (- dp 1))
-                      (if (and (== b 44) (== dp 0)) (set (set a c i) (+ L 2) (+ c 1)) a))))))))))))
+                      (or (== b 34) (or (== b 39) (== b 96))) (set a (+ L 1) b) (== b 91) (set a (+ L 1) 93)
+                      (== b 40) (set a L (+ dp 1)) (== b 41) (set a L (- dp 1))
+                      (and (== b 44) (== dp 0)) (set (set a c i) (+ L 2) (+ c 1)) a)))))))
           (let L (- e o) (let c (get cuts (+ L 2) 0)
             (arr (+ c 1) k (bytes.trim (bytes.slice sql (if (== k 0) (+ o 1) (+ (get cuts (- k 1) 0) 1)) (if (== k c) e (get cuts k 0)))))))))))))
 (def sqlite.word ((d bytes)) bytes ; the first word of a definition, unquoted
@@ -194,10 +194,10 @@
   (let t (sqlite.find d name) (let sql (. sqlite.table sql t) (let cs (sqlite.cols sql) (let root (. sqlite.table root t)
     (new sqlite.data cs
       (if (<= root 0) (arr 0 i (new sqlite.row 0 (arr 0 k (make sqlite.v null))))
-      (if (sqlite.norowid sql)
+      (sqlite.norowid sql)
         (let pk (sqlite.pk sql) (let m (len cs) (let at (arr m j (sqlite.stored-at pk m j)) (let es (sqlite.entries d root)
           (arr (len es) i (let v (get es i (arr 0 k (make sqlite.v null))) (new sqlite.row 0 (arr m j (get v (get at j 0) (make sqlite.v null))))))))))
-        (sqlite.fill (sqlite.key t) (sqlite.rows d root))))))))))
+        (sqlite.fill (sqlite.key t) (sqlite.rows d root)))))))))
 
 ; a database written by SQLite 3.53 (page size 512): pets with an INTEGER PRIMARY KEY, a 700-byte name spilling into
 ; overflow pages, a NULL, reals and blobs; and an empty table e

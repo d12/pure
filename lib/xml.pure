@@ -12,7 +12,7 @@
 (rec xml.doc (src bytes) (kind (arr int)) (at (arr int)) (end (arr int)) (close (arr int)) (parent (arr int)))
 
 (def xml.lc (c) (if (and (>= c 65) (<= c 90)) (+ c 32) c))
-(def xml.delim (c) (or (or (<= c 32) (== c 62)) (== c 47)))       ; ends a tag name: space, >, /
+(def xml.delim (c) (or (<= c 32) (== c 62) (== c 47)))       ; ends a tag name: space, >, /
 (def xml.next-byte ((s bytes) p c) (while i p (len s) r (len s) (== r (len s)) (if (== (bget s i 0) c) i (len s))))
 (def xml.next-str ((s bytes) p (t bytes)) ; first index >= p where t starts, or len s
   (while i p (len s) r (len s) (== r (len s)) (if (bytes.match-at s t i) i (len s))))
@@ -21,10 +21,10 @@
 (def xml.name-end ((s bytes) p) (while i p (len s) r (len s) (== r (len s)) (if (xml.delim (bget s i 32)) i (len s))))
 (def xml.tag-end ((s bytes) p) ; just past the > that ends the tag at p, skipping quoted attribute values; len s if none
   (let st (while i (+ p 1) (len s) st 0 (>= st 0) (let c (bget s i 0)
-            (if (== st 0) (if (== c 62) (- -2 i) (if (or (== c 34) (== c 39)) c 0)) (if (== c st) 0 st))))
+            (if (== st 0) (if (== c 62) (- -2 i) (or (== c 34) (== c 39)) c 0) (== c st) 0 st)))
     (if (< st 0) (- -1 st) (len s))))
 (def xml.void ((s bytes) p e) ; is the tag name s[p..e) an HTML void element?
-  (let n (- e p) (and (and (>= n 2) (<= n 6))
+  (let n (- e p) (and (>= n 2) (<= n 6)
     (let k (bytes.concat " " (bytes (+ n 1) i (if (== i n) 32 (xml.lc (bget s (+ p i) 0)))))
       (bytes.contains " area base br col embed hr img input link meta source track wbr " k)))))
 (def xml.raw ((s bytes) p e) (or (and (== (- e p) 6) (xml.ci-at s p "script")) (and (== (- e p) 5) (xml.ci-at s p "style"))))
@@ -35,15 +35,15 @@
 (def xml.tok-at ((s bytes) p) ; kind * 2^40 + end
   (let n (len s) (let k (shl 1 40)
     (if (!= (bget s p 0) 60) (+ (* 4 k) (xml.next-byte s p 60))
-    (if (bytes.match-at s "<!--" p) (+ (* 6 k) (min n (+ (xml.next-str s (+ p 4) "-->") 3)))
-    (if (bytes.match-at s "<![CDATA[" p) (+ (* 5 k) (min n (+ (xml.next-str s (+ p 9) "]]>") 3)))
+    (bytes.match-at s "<!--" p) (+ (* 6 k) (min n (+ (xml.next-str s (+ p 4) "-->") 3)))
+    (bytes.match-at s "<![CDATA[" p) (+ (* 5 k) (min n (+ (xml.next-str s (+ p 9) "]]>") 3)))
     (let c (bget s (+ p 1) 0)
       (if (or (== c 63) (== c 33)) (+ (* 6 k) (min n (+ (xml.next-byte s p 62) 1)))
-      (if (== c 47) (+ (* 2 k) (min n (+ (xml.next-byte s p 62) 1)))
-      (if (or (or (and (>= (xml.lc c) 97) (<= (xml.lc c) 122)) (== c 95)) (== c 58))
+      (== c 47) (+ (* 2 k) (min n (+ (xml.next-byte s p 62) 1)))
+      (or (and (>= (xml.lc c) 97) (<= (xml.lc c) 122)) (== c 95) (== c 58))
         (let e (xml.tag-end s p) (let ne (xml.name-end s (+ p 1))
           (+ (* (if (or (== (bget s (- e 2) 0) 47) (xml.void s (+ p 1) ne)) 3 1) k) e)))
-        (+ (* 4 k) (xml.next-byte s (+ p 1) 60)))))))))))) ; "a < b": text
+        (+ (* 4 k) (xml.next-byte s (+ p 1) 60)))))))) ; "a < b": text
 ; tokens in one owned int array: [p raw count] then (kind at end) per token
 (def xml.tokens ((s bytes)) (arr int)
   (let n (len s) (let m (+ 2 (* 2 (bytes.count-byte s 60)))
@@ -59,14 +59,14 @@
 ; matching: one owned int array [sp, stack m, close m, parent m]
 (def xml.match ((s bytes) (kd (arr int)) (at (arr int))) (arr int)
   (let m (len kd)
-    (for k 0 m t (arr (+ 1 (* 3 m)) i (if (== i 0) 0 (if (and (> i m) (<= i (* 2 m))) m -1)))
+    (for k 0 m t (arr (+ 1 (* 3 m)) i (if (== i 0) 0 (and (> i m) (<= i (* 2 m))) m -1))
       (let sp (get t 0 0) (let top (if (> sp 0) (get t sp -1) -1) (let x (get kd k 0)
         (if (== x 1) (set (set (set t (+ 1 (+ (* 2 m) k)) top) (+ sp 1) k) 0 (+ sp 1))
-        (if (!= x 2) (set (set t (+ 1 (+ m k)) k) (+ 1 (+ (* 2 m) k)) top)
+        (!= x 2) (set (set t (+ 1 (+ m k)) k) (+ 1 (+ (* 2 m) k)) top)
           (let j (while q 0 sp r -1 (< r 0) (let e (get t (- sp q) 0) (if (xml.same s (+ (get at e 0) 1) (+ (get at k 0) 2)) (- sp q) -1)))
             (if (< j 0) (set (set t (+ 1 (+ m k)) k) (+ 1 (+ (* 2 m) k)) top)
               (let pj (if (> j 1) (get t (- j 1) -1) -1) ; the inner loop hands the block on: elements it leaves open close here too
-                (set (set (set (for q j (+ sp 1) u t (set u (+ 1 (+ m (get u q 0))) k)) (+ 1 (+ m k)) k) (+ 1 (+ (* 2 m) k)) pj) 0 (- j 1)))))))))))))
+                (set (set (set (for q j (+ sp 1) u t (set u (+ 1 (+ m (get u q 0))) k)) (+ 1 (+ m k)) k) (+ 1 (+ (* 2 m) k)) pj) 0 (- j 1))))))))))))
 (def xml.parse ((s bytes)) xml.doc
   (let t (xml.tokens s) (let c (get t 2 0)
     (let kd (arr c i (get t (+ 3 (* 3 i)) 0)) (let at (arr c i (get t (+ 4 (* 3 i)) 0))
@@ -103,24 +103,24 @@
     (for i 0 n o (arr (get pre (- n 1) 0) j 0) (if (!= (get keep i 0) 0) (set o (- (get pre i 0) 1) (+ base i)) o)))))
 (def xml.raw-text ((d xml.doc) i) bytes ; token i's text, entities still encoded (CDATA without its markers)
   (let a (get (. xml.doc at d) i 0) (let e (get (. xml.doc end d) i 0) (let k (xml.kind d i)
-    (if (== k 4) (bytes.slice (. xml.doc src d) a e) (if (== k 5) (bytes.slice (. xml.doc src d) (+ a 9) (max (+ a 9) (- e 3))) ""))))))
+    (if (== k 4) (bytes.slice (. xml.doc src d) a e) (== k 5) (bytes.slice (. xml.doc src d) (+ a 9) (max (+ a 9) (- e 3))) "")))))
 (def xml.text ((d xml.doc) i) bytes ; all text inside element i, decoded (or token i's own text if it is text)
   (let k (xml.kind d i)
-    (if (== k 4) (xml.unescape (xml.raw-text d i)) (if (== k 5) (xml.raw-text d i)
+    (if (== k 4) (xml.unescape (xml.raw-text d i)) (== k 5) (xml.raw-text d i)
       (let c (xml.close d i)
         (bytes.join (arr (max 0 (- c (+ i 1))) j (let t (+ i (+ j 1)) (let tk (xml.kind d t)
-          (if (== tk 4) (xml.unescape (xml.raw-text d t)) (if (== tk 5) (xml.raw-text d t) "")))))))))))
+          (if (== tk 4) (xml.unescape (xml.raw-text d t)) (== tk 5) (xml.raw-text d t) "")))))))))
 (def xml.attr-step ((s bytes) p e (name bytes)) ; scan the attribute at p: the next attribute's start, e at the end, or -2 - (value start) if it is name
   (let a (while i p e r e (== r e) (if (<= (bget s i 0) 32) e i))
     (if (or (>= a e) (or (== (bget s a 0) 62) (== (bget s a 0) 47))) e
-      (let b (while i a e r e (== r e) (let c (bget s i 0) (if (or (or (<= c 32) (== c 61)) (or (== c 62) (== c 47))) i e)))
+      (let b (while i a e r e (== r e) (let c (bget s i 0) (if (or (<= c 32) (== c 61) (or (== c 62) (== c 47))) i e)))
         (let q (while i b e r e (== r e) (if (<= (bget s i 0) 32) e i))
           (let hit (and (== (- b a) (len name)) (xml.ci-at s a name))
             (if (!= (bget s q 0) 61) (if hit (- -2 b) (max q (+ a 1)))
               (let v (while i (+ q 1) e r e (== r e) (if (<= (bget s i 0) 32) e i)) (let c (bget s v 0)
                 (if hit (- -2 (if (or (== c 34) (== c 39)) (+ v 1) v))
-                  (if (or (== c 34) (== c 39)) (+ (xml.next-byte s (+ v 1) c) 1)
-                    (while i v e r e (== r e) (let x (bget s i 0) (if (or (<= x 32) (== x 62)) i e))))))))))))))
+                  (or (== c 34) (== c 39)) (+ (xml.next-byte s (+ v 1) c) 1)
+                    (while i v e r e (== r e) (let x (bget s i 0) (if (or (<= x 32) (== x 62)) i e)))))))))))))
 (def xml.attr-pos ((d xml.doc) i (name bytes)) ; where attribute name's value starts in the source, or -1
   (let s (. xml.doc src d) (let e (get (. xml.doc end d) i 0) (let p (xml.name-end s (+ (get (. xml.doc at d) i 0) 1))
     (if (not (xml.is-elem d i)) -1
@@ -130,7 +130,7 @@
   (let v (xml.attr-pos d i name) (let s (. xml.doc src d)
     (if (< v 0) "" (let q (bget s (- v 1) 0)
       (xml.unescape (bytes.slice s v (if (or (== q 34) (== q 39)) (xml.next-byte s v q)
-        (while j v (len s) r (len s) (== r (len s)) (let x (bget s j 0) (if (or (or (<= x 32) (== x 62)) (and (== x 47) (== (bget s (+ j 1) 0) 62))) j (len s))))))))))))
+        (while j v (len s) r (len s) (== r (len s)) (let x (bget s j 0) (if (or (<= x 32) (== x 62) (and (== x 47) (== (bget s (+ j 1) 0) 62))) j (len s))))))))))))
 
 ; ---- entities: the five of XML, numeric references, and the HTML names pages use most
 (def xml.entity ((n bytes)) bytes ; the text for &n; or "" if unknown
@@ -139,12 +139,12 @@
       (if (or (<= (len n) st) (> (- (len n) st) 7)) ""
         (let v (for i st (len n) v 0 (let c (xml.lc (bget n i 0))
                  (if (and (>= c 48) (<= c 57)) (+ (* v (if hex 16 10)) (- c 48))
-                 (if (and hex (and (>= c 97) (<= c 102))) (+ (* v 16) (- c 87)) -100000000))))
+                 (and hex (and (>= c 97) (<= c 102))) (+ (* v 16) (- c 87)) -100000000)))
           (if (< v 0) "" (utf8.char v))))))
-  (if (bytes.eq n "lt") "<" (if (bytes.eq n "gt") ">" (if (bytes.eq n "amp") "&" (if (bytes.eq n "quot") "\"" (if (bytes.eq n "apos") "'"
-  (if (bytes.eq n "nbsp") "\xc2\xa0" (if (bytes.eq n "copy") "\xc2\xa9" (if (bytes.eq n "reg") "\xc2\xae" (if (bytes.eq n "hellip") "\xe2\x80\xa6"
-  (if (bytes.eq n "mdash") "\xe2\x80\x94" (if (bytes.eq n "ndash") "\xe2\x80\x93" (if (bytes.eq n "rsquo") "\xe2\x80\x99" (if (bytes.eq n "lsquo") "\xe2\x80\x98"
-  (if (bytes.eq n "rdquo") "\xe2\x80\x9d" (if (bytes.eq n "ldquo") "\xe2\x80\x9c" (if (bytes.eq n "trade") "\xe2\x84\xa2" (if (bytes.eq n "euro") "\xe2\x82\xac" "")))))))))))))))))))
+  (bytes.eq n "lt") "<" (bytes.eq n "gt") ">" (bytes.eq n "amp") "&" (bytes.eq n "quot") "\"" (bytes.eq n "apos") "'"
+  (bytes.eq n "nbsp") "\xc2\xa0" (bytes.eq n "copy") "\xc2\xa9" (bytes.eq n "reg") "\xc2\xae" (bytes.eq n "hellip") "\xe2\x80\xa6"
+  (bytes.eq n "mdash") "\xe2\x80\x94" (bytes.eq n "ndash") "\xe2\x80\x93" (bytes.eq n "rsquo") "\xe2\x80\x99" (bytes.eq n "lsquo") "\xe2\x80\x98"
+  (bytes.eq n "rdquo") "\xe2\x80\x9d" (bytes.eq n "ldquo") "\xe2\x80\x9c" (bytes.eq n "trade") "\xe2\x84\xa2" (bytes.eq n "euro") "\xe2\x82\xac" ""))
 (def xml.unescape ((s bytes)) bytes ; entities decoded; an unknown or unterminated one stays as written
   (if (< (bytes.index-of-byte s 38) 0) s
     (let am (xml.where (arr (len s) i (== (bget s i 0) 38)) 0) (let k (len am)
@@ -166,17 +166,17 @@
 ; ---- tests
 (def xml.feed () bytes "<?xml version=\"1.0\"?>\n<!-- a feed -->\n<feed xmlns:dc=\"x\"><entry id='1'><dc:title>Tom &amp; Jerry</dc:title><n>4</n></entry><entry id=\"2\"><dc:title><![CDATA[a < b]]></dc:title><empty/></entry></feed>")
 (test xml-structure (let d (xml.parse (xml.feed)) (let es (xml.all d -1 "entry")
-  (and (and (== (len es) 2) (bytes.eq (xml.attr d (get es 1 0) "id") "2"))
+  (and (== (len es) 2) (bytes.eq (xml.attr d (get es 1 0) "id") "2")
     (and (bytes.eq (xml.text d (xml.first d (get es 0 0) "title")) "Tom & Jerry")
       (and (bytes.eq (xml.text d (xml.first d (get es 1 0) "title")) "a < b") (== (len (xml.children d (xml.first d -1 "feed"))) 2)))))))
 (test xml-names (let d (xml.parse (xml.feed)) (let t (xml.first d -1 "title") (and (bytes.eq (xml.name d t) "dc:title") (== (xml.parent d (xml.first d -1 "empty")) (get (xml.all d -1 "entry") 1 0))))))
 (test xml-entities (and (bytes.eq (xml.unescape "a &lt;b&gt; &#233;&#x1F600; &bogus; & x") "a <b> \xc3\xa9\xf0\x9f\x98\x80 &bogus; & x") (bytes.eq (xml.unescape "plain") "plain")))
 (def xml.page () bytes "<!DOCTYPE html><HTML><head><title> Climbing &mdash; News </title><meta property=\"og:image\" content=\"https://x.example/a.jpg?w=1&amp;h=2\"><meta name=description content=Hi><script>if (a<b && c>d) x = '</p>';</script></head><body><p>One<p>Two<br>three</body></html>")
 (test xml-html (let d (xml.parse (xml.page))
-  (and (and (bytes.eq (xml.title d) "Climbing \xe2\x80\x94 News") (bytes.eq (xml.meta d "og:image") "https://x.example/a.jpg?w=1&h=2"))
-    (and (and (bytes.eq (xml.meta d "description") "Hi") (== (len (xml.all d -1 "p")) 2))
+  (and (bytes.eq (xml.title d) "Climbing \xe2\x80\x94 News") (bytes.eq (xml.meta d "og:image") "https://x.example/a.jpg?w=1&h=2")
+    (and (bytes.eq (xml.meta d "description") "Hi") (== (len (xml.all d -1 "p")) 2)
       (and (bytes.eq (xml.text d (xml.first d -1 "body")) "OneTwothree") (bytes.contains (xml.text d (xml.first d -1 "script")) "'</p>'"))))))
 (test xml-attr-quotes (let d (xml.parse "<a title=\"x href=y\" HREF='z' checked data-x=1/>") (let a (xml.first d -1 "a")
-  (and (and (bytes.eq (xml.attr d a "href") "z") (bytes.eq (xml.attr d a "title") "x href=y")) (and (xml.has-attr d a "checked") (and (bytes.eq (xml.attr d a "data-x") "1") (not (xml.has-attr d a "nope"))))))))
+  (and (bytes.eq (xml.attr d a "href") "z") (bytes.eq (xml.attr d a "title") "x href=y") (and (xml.has-attr d a "checked") (and (bytes.eq (xml.attr d a "data-x") "1") (not (xml.has-attr d a "nope"))))))))
 (test xml-tolerant (and (== (xml.count (xml.parse "")) 0) (let d (xml.parse "<a><b>x</a></c><d") (and (== (xml.close d 1) 3) (>= (xml.count d) 4)))))
-(prove xml-lc-range (c) (or (or (< c 0) (> c 255)) (let l (xml.lc c) (and (>= l 0) (<= l 255)))))
+(prove xml-lc-range (c) (or (< c 0) (> c 255) (let l (xml.lc c) (and (>= l 0) (<= l 255)))))

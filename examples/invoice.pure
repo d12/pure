@@ -14,7 +14,7 @@
           (let tax (dec.mul sub rate 2 0)
             (sys.ok (bytes.join (arr (+ (len ls) 3) i
               (if (< i (len ls)) (inv.row (bytes.trim (bytes.split-nth (get ls i "") 44 0)) (get am i (dec.zero)))
-                (if (== i (len ls)) (inv.row "subtotal" (dec.round sub 2 0)) (if (== i (+ (len ls) 1)) (inv.row "tax" tax) (inv.row "total" (dec.add sub tax)))))))))))))))
+                (== i (len ls)) (inv.row "subtotal" (dec.round sub 2 0)) (== i (+ (len ls) 1)) (inv.row "tax" tax) (inv.row "total" (dec.add sub tax)))))))))))))
 (def inv.main ((x sys.in)) sys.out
   (let r (sys.option (. sys.in args x) "--rate" "0.13")
     (if (dec.valid r) (inv.report (. sys.in stdin x) (dec.parse r)) (sys.fail "invoice: --rate must be a decimal\n" 2))))

@@ -31,8 +31,8 @@
 (def html.bytes ((h html)) bytes (. html _b h))
 (def html.empty () html (new html ""))
 ; ---- escaping text and attribute values: & < > " ' become entities, in one linear pass
-(def html.special (c) (or (or (== c 38) (== c 60)) (or (or (== c 62) (== c 34)) (== c 39))))
-(def html.ent (c) bytes (if (== c 38) "&amp;" (if (== c 60) "&lt;" (if (== c 62) "&gt;" (if (== c 34) "&quot;" "&#39;")))))
+(def html.special (c) (or (== c 38) (== c 60) (or (== c 62) (== c 34) (== c 39))))
+(def html.ent (c) bytes (if (== c 38) "&amp;" (== c 60) "&lt;" (== c 62) "&gt;" (== c 34) "&quot;" "&#39;"))
 (def html.w (c) (if (html.special c) (len (html.ent c)) 1))
 (def html.eb (c o) (if (html.special c) (bget (html.ent c) o 0) c)) ; byte o of the escape of c
 (def html.esc ((s bytes)) bytes ; one scan finds the common case, nothing to escape
@@ -47,13 +47,13 @@
 (def html.name-byte (c) (let l (if (and (>= c 65) (<= c 90)) (+ c 32) c) (if (or (and (>= l 97) (<= l 122)) (and (>= l 48) (<= l 57))) l 45)))
 (def html.name ((s bytes)) bytes (if (== (len s) 0) "x" (bytes (len s) i (html.name-byte (bget s i 0)))))
 ; ---- URLs in attributes
-(def html.url-attr ((n bytes)) (or (or (or (bytes.eq n "href") (bytes.eq n "src")) (or (bytes.eq n "action") (bytes.eq n "formaction")))
-  (or (or (bytes.eq n "poster") (bytes.eq n "cite")) (or (or (bytes.eq n "data") (bytes.eq n "background")) (or (bytes.eq n "ping") (bytes.eq n "manifest"))))))
+(def html.url-attr ((n bytes)) (or (bytes.eq n "href") (bytes.eq n "src") (or (bytes.eq n "action") (bytes.eq n "formaction"))
+  (or (bytes.eq n "poster") (bytes.eq n "cite") (or (bytes.eq n "data") (bytes.eq n "background") (or (bytes.eq n "ping") (bytes.eq n "manifest"))))))
 (def html.url-ok ((u bytes)) ; no scheme (a path, query, fragment or relative reference), or http, https, mailto, tel
   (let c (bytes.index-of-byte u 58)
-    (let cut (while i 0 (len u) r -1 (< r 0) (let b (bget u i 0) (if (or (or (== b 47) (== b 63)) (== b 35)) i -1)))
+    (let cut (while i 0 (len u) r -1 (< r 0) (let b (bget u i 0) (if (or (== b 47) (== b 63) (== b 35)) i -1)))
       (or (< c 0) (or (and (>= cut 0) (< cut c))
-        (let sc (bytes.to-lower (bytes.slice u 0 c)) (or (or (bytes.eq sc "http") (bytes.eq sc "https")) (or (bytes.eq sc "mailto") (bytes.eq sc "tel")))))))))
+        (let sc (bytes.to-lower (bytes.slice u 0 c)) (or (bytes.eq sc "http") (bytes.eq sc "https") (or (bytes.eq sc "mailto") (bytes.eq sc "tel")))))))))
 (def html.url ((u bytes)) bytes (if (html.url-ok u) u "#"))
 (def html.attr-name ((name bytes)) bytes
   (let n (html.name name) (if (or (bytes.starts-with n "on") (bytes.eq n "srcdoc")) (bytes.concat "x-" n) n)))
@@ -62,15 +62,15 @@
 (def html.blob-ok ((n bytes) (u bytes)) (and (bytes.eq n "src") (bytes.starts-with u "blob:")))
 (def html.attr ((name bytes) (value bytes)) html.attrs
   (let n (html.attr-name name)
-    (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) n (if (== i 2) "=\"" (if (== i 3) (html.esc (if (and (html.url-attr n) (not (html.blob-ok n value))) (html.url value) value)) "\"")))))))))
+    (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (== i 1) n (== i 2) "=\"" (== i 3) (html.esc (if (and (html.url-attr n) (not (html.blob-ok n value))) (html.url value) value)) "\""))))))
 ; (html.data-image name url): an attribute holding an image's data URL, for an <img> src or an SVG <image> href: only
 ; data:image/png, jpeg, gif or webp in base64 (raster data: nothing in it runs), else "#"
-(def html.b64-byte (c) (or (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))) (or (and (>= c 48) (<= c 57)) (or (or (== c 43) (== c 47)) (== c 61)))))
+(def html.b64-byte (c) (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (or (and (>= c 48) (<= c 57)) (or (== c 43) (== c 47) (== c 61)))))
 (def html.data-image-ok ((u bytes))
-  (let c (bytes.index-of-byte u 44) (and (> c 0) (and (let h (bytes.slice u 0 c) (or (or (bytes.eq h "data:image/png;base64") (bytes.eq h "data:image/jpeg;base64")) (or (bytes.eq h "data:image/gif;base64") (bytes.eq h "data:image/webp;base64"))))
+  (let c (bytes.index-of-byte u 44) (and (> c 0) (and (let h (bytes.slice u 0 c) (or (bytes.eq h "data:image/png;base64") (bytes.eq h "data:image/jpeg;base64") (or (bytes.eq h "data:image/gif;base64") (bytes.eq h "data:image/webp;base64"))))
     (== 0 (for i (+ c 1) (len u) bad 0 (bor bad (not (html.b64-byte (bget u i 0))))))))))
 (def html.data-image ((name bytes) (u bytes)) html.attrs
-  (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (if (== i 1) (html.attr-name name) (if (== i 2) "=\"" (if (== i 3) (if (html.data-image-ok u) u "#") "\""))))))))
+  (new html.attrs (bytes.join (arr 5 i (if (== i 0) " " (== i 1) (html.attr-name name) (== i 2) "=\"" (== i 3) (if (html.data-image-ok u) u "#") "\"")))))
 (def html.flag ((name bytes)) html.attrs (new html.attrs (bytes.concat " " (html.attr-name name)))) ; a boolean attribute: disabled, required
 (def html.no-attrs () html.attrs (new html.attrs ""))
 (def html.attrs+ ((a html.attrs) (b html.attrs)) html.attrs (new html.attrs (bytes.concat (. html.attrs _b a) (. html.attrs _b b))))
@@ -78,7 +78,7 @@
 ; ---- elements
 (def html.el ((tag bytes) (a html.attrs) (body html)) html
   (let t (html.name tag)
-    (new html (bytes.join (arr 7 i (if (== i 0) "<" (if (== i 1) t (if (== i 2) (. html.attrs _b a) (if (== i 3) ">" (if (== i 4) (. html _b body) (if (== i 5) "</" (bytes.concat t ">"))))))))))))
+    (new html (bytes.join (arr 7 i (if (== i 0) "<" (== i 1) t (== i 2) (. html.attrs _b a) (== i 3) ">" (== i 4) (. html _b body) (== i 5) "</" (bytes.concat t ">")))))))
 (def html.svg-img ((doc bytes) (alt bytes)) html ; an SVG document (lib/svg.pure, lib/chart.pure) as an <img>: percent-encoded into a
   ; data: URL, so no byte of it can end the attribute, and an image's SVG runs no script
   (new html (bytes.concat (bytes.cat3 "<img src=\"data:image/svg+xml," (http.pct-encode doc) "\" alt=\"") (bytes.concat (html.esc alt) "\">"))))
@@ -86,9 +86,9 @@
 (def html.tag ((tag bytes) (body html)) html (html.el tag (html.no-attrs) body)) ; no attributes
 (def html.cat ((a html) (b html)) html (new html (bytes.concat (. html _b a) (. html _b b))))
 (def html.cat3 ((a html) (b html) (c html)) html (new html (bytes.cat3 (. html _b a) (. html _b b) (. html _b c))))
-(def html.cat4 ((a html) (b html) (c html) (d html)) html (html.join (arr 4 i (if (== i 0) a (if (== i 1) b (if (== i 2) c d))))))
-(def html.cat5 ((a html) (b html) (c html) (d html) (e html)) html (html.join (arr 5 i (if (== i 0) a (if (== i 1) b (if (== i 2) c (if (== i 3) d e)))))))
-(def html.cat6 ((a html) (b html) (c html) (d html) (e html) (f html)) html (html.join (arr 6 i (if (== i 0) a (if (== i 1) b (if (== i 2) c (if (== i 3) d (if (== i 4) e f))))))))
+(def html.cat4 ((a html) (b html) (c html) (d html)) html (html.join (arr 4 i (if (== i 0) a (== i 1) b (== i 2) c d))))
+(def html.cat5 ((a html) (b html) (c html) (d html) (e html)) html (html.join (arr 5 i (if (== i 0) a (== i 1) b (== i 2) c (== i 3) d e))))
+(def html.cat6 ((a html) (b html) (c html) (d html) (e html) (f html)) html (html.join (arr 6 i (if (== i 0) a (== i 1) b (== i 2) c (== i 3) d (== i 4) e f))))
 (def html.join ((xs (arr html))) html (new html (bytes.join (arr (len xs) i (. html _b (get xs i (new html "")))))))
 ; ---- inline code
 (def html.swap ((s bytes) c (rep bytes)) bytes ; every byte c of s written as rep, in one linear pass
@@ -101,8 +101,8 @@
 (def html.style ((css bytes)) html (new html (bytes.cat3 "<style>" (html.swap css 60 "\\3c ") "</style>")))
 (def html.json-type ((t bytes)) bytes (if (bytes.eq t "application/ld+json") t "application/json"))
 (def html.json-script ((type bytes) (s bytes)) html
-  (new html (bytes.join (arr 5 i (if (== i 0) "<script type=\"" (if (== i 1) (html.json-type type) (if (== i 2) "\">" (if (== i 3) (html.swap s 60 "\\u003c") "</script>"))))))))
-(def html.b64c (v) (if (< v 26) (+ 65 v) (if (< v 52) (+ 71 v) (if (< v 62) (- v 4) (if (== v 62) 43 47)))))
+  (new html (bytes.join (arr 5 i (if (== i 0) "<script type=\"" (== i 1) (html.json-type type) (== i 2) "\">" (== i 3) (html.swap s 60 "\\u003c") "</script>")))))
+(def html.b64c (v) (if (< v 26) (+ 65 v) (< v 52) (+ 71 v) (< v 62) (- v 4) (== v 62) 43 47))
 (def html.b64 ((s bytes)) bytes ; standard base64 with padding, as CSP hashes are written
   (let n (len s) (bytes (* 4 (/ (+ n 2) 3)) i (let g (* 3 (/ i 4)) (let k (% i 4)
     (if (>= (+ g (if (< k 2) 0 (- k 1))) n) 61
@@ -117,8 +117,8 @@
       (bytes.cat3 "throw new Error(\"html.script: " (if (html.script-ok code) (bytes.concat "pin is " real) "code holds </ or <!--, write <\\/") "\")")) "</script>"))))
 ; ---- documents, forms, responses
 (def html.doc ((title bytes) (head html) (body html)) html
-  (new html (bytes.join (arr 5 i (if (== i 0) "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" (if (== i 1) (html.esc title)
-    (if (== i 2) "</title>" (if (== i 3) (. html _b head) (bytes.cat3 "</head><body>" (. html _b body) "</body></html>\n")))))))))
+  (new html (bytes.join (arr 5 i (if (== i 0) "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>" (== i 1) (html.esc title)
+    (== i 2) "</title>" (== i 3) (. html _b head) (bytes.cat3 "</head><body>" (. html _b body) "</body></html>\n"))))))
 (def html.hidden ((name bytes) (value bytes)) html (html.void "input" (html.attrs3 (html.attr "type" "hidden") (html.attr "name" name) (html.attr "value" value))))
 (def html.input ((type bytes) (name bytes) (label bytes)) html ; a labelled input
   (html.tag "label" (html.cat (html.text label) (html.void "input" (html.attrs3 (html.attr "type" type) (html.attr "name" name) (html.flag "required"))))))
@@ -139,9 +139,9 @@
 (test html-names (and (bytes.eq (html.bytes (html.tag "script><img" (html.empty))) "<script--img></script--img>") (bytes.eq (html.bytes (html.tag "" (html.empty))) "<x></x>")))
 (test html-no-handlers (and (bytes.eq (html.bytes (html.void "img" (html.attr "OnError" "alert(1)"))) "<img x-onerror=\"alert(1)\">")
   (bytes.eq (html.bytes (html.void "iframe" (html.attr "srcdoc" "<script>"))) "<iframe x-srcdoc=\"&lt;script&gt;\">")))
-(test html-urls (and (and (and (bytes.eq (html.url "/users/ada?x=1") "/users/ada?x=1") (bytes.eq (html.url "https://e.com/a:b") "https://e.com/a:b"))
-    (and (bytes.eq (html.url "JavaScript:alert(1)") "#") (bytes.eq (html.url " javascript:x") "#")))
-  (and (and (bytes.eq (html.url "data:text/html,x") "#") (bytes.eq (html.url "a/b:c") "a/b:c")) (and (bytes.eq (html.url "mailto:a@b.c") "mailto:a@b.c") (bytes.eq (html.url "java\tscript:x") "#")))))
+(test html-urls (and (bytes.eq (html.url "/users/ada?x=1") "/users/ada?x=1") (bytes.eq (html.url "https://e.com/a:b") "https://e.com/a:b")
+    (and (bytes.eq (html.url "JavaScript:alert(1)") "#") (bytes.eq (html.url " javascript:x") "#"))
+  (and (bytes.eq (html.url "data:text/html,x") "#") (bytes.eq (html.url "a/b:c") "a/b:c") (and (bytes.eq (html.url "mailto:a@b.c") "mailto:a@b.c") (bytes.eq (html.url "java\tscript:x") "#")))))
 (test html-blob-src-only (and (bytes.eq (html.bytes (html.void "img" (html.attr "src" "blob:http://a/1"))) "<img src=\"blob:http://a/1\">")
   (bytes.eq (html.bytes (html.el "a" (html.attr "href" "blob:http://a/1") (html.text "x"))) "<a href=\"#\">x</a>")))
 (test html-data-image (and (bytes.eq (html.bytes (html.void "img" (html.data-image "src" "data:image/png;base64,iVBO+/="))) "<img src=\"data:image/png;base64,iVBO+/=\">")
@@ -156,29 +156,29 @@
 (test html-json-script (and (bytes.eq (html.bytes (html.json-script "application/ld+json" "{\"a\":\"</script><x>\"}")) "<script type=\"application/ld+json\">{\"a\":\"\\u003c/script>\\u003cx>\"}</script>")
   (bytes.starts-with (html.bytes (html.json-script "text/javascript" "1")) "<script type=\"application/json\">")))
 (test html-style-every-byte (let h (html.bytes (html.style (bytes 256 i i))) (== -1 (bytes.find (bytes.slice h 7 (- (len h) 8)) "<"))))
-(test html-b64 (and (and (bytes.eq (html.b64 "") "") (bytes.eq (html.b64 "f") "Zg==")) (and (bytes.eq (html.b64 "fo") "Zm8=") (bytes.eq (html.b64 "foobar") "Zm9vYmFy"))))
+(test html-b64 (and (bytes.eq (html.b64 "") "") (bytes.eq (html.b64 "f") "Zg==") (and (bytes.eq (html.b64 "fo") "Zm8=") (bytes.eq (html.b64 "foobar") "Zm9vYmFy"))))
 (test html-script-pinned (let c "if (a < b && c > 'd') go()" (and (bytes.eq (html.bytes (html.script c (html.pin c))) (bytes.cat3 "<script>" c "</script>"))
   (and (bytes.eq (html.pin "") "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") (bytes.contains (html.bytes (html.script c "x")) (bytes.concat "throw new Error(\"html.script: pin is " (html.pin c)))))))
 (test html-script-refuses-close (let c "s = '</script><img src=x>'" (not (bytes.contains (html.bytes (html.script c (html.pin c))) "<img"))))
 (test html-join (bytes.eq (html.bytes (html.join (arr 3 i (html.tag "li" (html.int i))))) "<li>0</li><li>1</li><li>2</li>"))
 (test html-page (let r (html.page 200 (html.text "x")) (and (== (http.status r) 200) (bytes.contains (. http.response headers r) "text/html; charset=utf-8"))))
 ; every byte, alone and between two others, escapes to text with no < > " ' and only entity-starting &
-(def html-entity-at ((e bytes) i) (or (or (bytes.match-at e "&amp;" i) (bytes.match-at e "&lt;" i)) (or (or (bytes.match-at e "&gt;" i) (bytes.match-at e "&quot;" i)) (bytes.match-at e "&#39;" i))))
-(def html-bad-at ((e bytes) i) (let c (bget e i 0) (or (or (or (== c 60) (== c 62)) (or (== c 34) (== c 39))) (and (== c 38) (not (html-entity-at e i))))))
+(def html-entity-at ((e bytes) i) (or (bytes.match-at e "&amp;" i) (bytes.match-at e "&lt;" i) (or (bytes.match-at e "&gt;" i) (bytes.match-at e "&quot;" i) (bytes.match-at e "&#39;" i))))
+(def html-bad-at ((e bytes) i) (let c (bget e i 0) (or (== c 60) (== c 62) (or (== c 34) (== c 39)) (and (== c 38) (not (html-entity-at e i))))))
 (def html-clean ((s bytes)) (let e (html.esc s) (== 0 (for i 0 (len e) bad 0 (bor bad (html-bad-at e i))))))
-(test html-escape-every-byte (== 0 (for x 0 65536 bad 0 (bor bad (not (html-clean (bytes 3 i (if (== i 0) (shr x 8) (if (== i 1) 38 (band x 255))))))))))
+(test html-escape-every-byte (== 0 (for x 0 65536 bad 0 (bor bad (not (html-clean (bytes 3 i (if (== i 0) (shr x 8) (== i 1) 38 (band x 255)))))))))
 
 ; ---- proofs
 ; The escape of every byte: no < > " ' at all, and & only as the first byte of an entity.
-(prove html-escape-no-specials (c o) (or (or (or (< c 0) (> c 255)) (or (< o 0) (>= o (html.w c))))
-  (let b (html.eb c o) (and (and (!= b 60) (!= b 62)) (and (and (!= b 34) (!= b 39)) (or (!= b 38) (and (== o 0) (html.special c))))))))
+(prove html-escape-no-specials (c o) (or (< c 0) (> c 255) (or (< o 0) (>= o (html.w c)))
+  (let b (html.eb c o) (and (!= b 60) (!= b 62) (and (!= b 34) (!= b 39) (or (!= b 38) (and (== o 0) (html.special c))))))))
 (prove html-escape-keeps-others (c) (or (html.special c) (and (== (html.w c) 1) (== (html.eb c 0) c))))
 ; Tag and attribute names: only a-z 0-9 - (so no name can close a tag, start a comment or carry a quote)
-(prove html-name-safe ((s bytes) i) (or (or (< i 0) (>= i (len (html.name s))))
-  (let c (bget (html.name s) i 0) (or (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57))) (== c 45)))))
+(prove html-name-safe ((s bytes) i) (or (< i 0) (>= i (len (html.name s)))
+  (let c (bget (html.name s) i 0) (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (== c 45)))))
 ; No attribute can be an event handler
 (prove html-no-event-attrs ((s bytes)) (not (bytes.starts-with (html.attr-name s) "on")))
 ; Inline style and JSON: no byte of what any byte becomes is <, so neither can end its element or open a comment
-(prove html-style-no-lt (x k) (or (or (< k 0) (>= k 4)) (!= 60 (html.swb x 60 "\\3c " k))))
-(prove html-json-no-lt (x k) (or (or (< k 0) (>= k 6)) (!= 60 (html.swb x 60 "\\u003c" k))))
+(prove html-style-no-lt (x k) (or (< k 0) (>= k 4) (!= 60 (html.swb x 60 "\\3c " k))))
+(prove html-json-no-lt (x k) (or (< k 0) (>= k 6) (!= 60 (html.swb x 60 "\\u003c" k))))
 (prove wrong-html-names-kept ((s bytes)) (bytes.eq (html.name s) s))

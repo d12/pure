@@ -34,7 +34,7 @@
       (if (not (bytes.starts-with k prefix)) st
         (let id (jobs.at64 k 2) (new fan (enqueue (. fan db st) now
           (if (== kind 0) (make job hook id (bytes.cat3 "{\"type\":\"event\",\"text\":" (json.bytes (json.str text)) "}"))
-            (if (== kind 1) (make job push id text) (make job app id text)))) k)))))))
+            (== kind 1) (make job push id text) (make job app id text))) k)))))))
 (def event ((d db) now (text bytes)) db (fan-out (fan-out (fan-out d "h/" now text 0) "w/" now text 1) "f/" now text 2))
 
 ; ---- HTTP
@@ -54,12 +54,12 @@
     (if (bytes.eq m "POST")
       (if (bytes.eq p "/hooks") (if (webhooks.url-ok b) (let s (webhooks.new-secret (. http.request entropy r)) (created d "h/" (bytes.cat3 b "\n" s) (bytes.concat " " s)))
           (new http.tx d (http.text 400 "a webhook URL is http(s)://host[:port]/path\n")))
-      (if (bytes.eq p "/webpush") (let s (sub-json b) (if (== (len s) 0) (new http.tx d (http.text 400 "not a push subscription\n")) (created d "w/" s "")))
-      (if (bytes.eq p "/fcm") (if (== (len b) 0) (new http.tx d (http.text 400 "no token\n")) (created d "f/" b ""))
-      (if (bytes.eq p "/events") (new http.tx (event d (. http.request now r) b) (http.text 202 "queued\n"))
-        (new http.tx d (http.text 404 "no route\n"))))))
-      (if (bytes.eq p "/vapid-key") (new http.tx d (http.text 200 (bytes.concat (webpush.app-key) "\n")))
-        (if (bytes.eq p "/deliveries") (new http.tx d (http.text 200 (listing d))) (new http.tx d (http.text 404 "no route\n")))))))))
+      (bytes.eq p "/webpush") (let s (sub-json b) (if (== (len s) 0) (new http.tx d (http.text 400 "not a push subscription\n")) (created d "w/" s "")))
+      (bytes.eq p "/fcm") (if (== (len b) 0) (new http.tx d (http.text 400 "no token\n")) (created d "f/" b ""))
+      (bytes.eq p "/events") (new http.tx (event d (. http.request now r) b) (http.text 202 "queued\n"))
+        (new http.tx d (http.text 404 "no route\n")))
+      (bytes.eq p "/vapid-key") (new http.tx d (http.text 200 (bytes.concat (webpush.app-key) "\n")))
+      (bytes.eq p "/deliveries") (new http.tx d (http.text 200 (listing d))) (new http.tx d (http.text 404 "no route\n")))))))
 (def main ((d db) (x http.in)) http.dbout (http.send-tx (handle d (http.parse x))))
 
 ; ---- the worker: one job per tick, its call, its outcome
@@ -86,8 +86,8 @@
 ; a push outcome: delivered done; gone deletes the subscription; retryable again with backoff; anything else is final
 ; v: 1 delivered, 2 gone, 3 retry, else final
 (def after-push ((d db) (j jobs.job) (key bytes) v now) db
-  (if (== v 1) (jobs.done d j) (if (== v 2) (jobs.done (db-del d (bytes.concat key (be (sub-id j)))) j) (if (== v 3) (jobs.retry d j now 5) (jobs.fail d j)))))
-(def verdict (ok gone retry) (if ok 1 (if gone 2 (if retry 3 0))))
+  (if (== v 1) (jobs.done d j) (== v 2) (jobs.done (db-del d (bytes.concat key (be (sub-id j)))) j) (== v 3) (jobs.retry d j now 5) (jobs.fail d j)))
+(def verdict (ok gone retry) (if ok 1 gone 2 retry 3 0))
 (def wp-status ((o webpush.out)) bytes
   (case webpush.out o (delivered () "delivered") (gone () "gone: subscription removed") (too-large () "too large") (rate-limited (a) "rate limited")
     (rejected (s) (bytes.concat "rejected " (bytes.format-int s))) (server-error (s) (bytes.concat "HTTP " (bytes.format-int s))) (not-sent (t) "not sent")
@@ -120,12 +120,12 @@
 (test notify-bad-hook-400 (== (. http.response status (. http.tx res (handle (db-empty) (rq "POST" "/hooks" "ftp://x")))) 400))
 (test notify-event-fans-out (== (jobs.queued (at (world) "POST" "/events" "hello")) 3))
 (test notify-hook-call (case work-next (nx (work (at (world) "POST" "/events" "hello") (tk 2000)))
-  (webhooks.post (j q) (and (and (bytes.eq (. webhooks.req origin q) "https://hooks.example.com") (bytes.eq (. webhooks.req path q) "/in"))
+  (webhooks.post (j q) (and (bytes.eq (. webhooks.req origin q) "https://hooks.example.com") (bytes.eq (. webhooks.req path q) "/in")
     (bytes.eq (. webhooks.req body q) "{\"type\":\"event\",\"text\":\"hello\"}")))
   (done () 0) (webpush.send (j q) 0) (fcm.send (j q) 0)))
 (def second () work-out (let d (wdb (work (at (world) "POST" "/events" "hello") (tk 2000))) (work d (tk 2000)))) ; the push, after the hook's call left
 (test notify-push-call (case work-next (nx (second))
-  (webpush.send (j q) (and (and (bytes.eq (. webpush.req origin q) "https://push.example.net") (bytes.eq (. webpush.req content-encoding q) "aes128gcm"))
+  (webpush.send (j q) (and (bytes.eq (. webpush.req origin q) "https://push.example.net") (bytes.eq (. webpush.req content-encoding q) "aes128gcm")
     (and (== (len (. webpush.req body q)) (+ 86 (+ 16 (+ 5 1)))) (bytes.starts-with (. webpush.req authorization q) "vapid t="))))
   (done () 0) (webhooks.post (j q) 0) (fcm.send (j q) 0)))
 (def push-job () jobs.job (case work-next (nx (second)) (webpush.send (j q) j) (done () (jobs.ran (jobs.pick (db-empty) 0 1))) (webhooks.post (j q) j) (fcm.send (j q) j)))

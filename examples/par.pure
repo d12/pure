@@ -9,10 +9,10 @@
 (def par.cmds ((a (arr bytes))) (arr bytes) ; the arguments that are not options
   (let w (sys.where (arr (len a) i (not (bytes.starts-with (get a i "") "--")))) (arr (len w) k (get a (get w k 0) ""))))
 (def par.job ((a (arr bytes)) (c bytes) k) sys.job
-  (new sys.job (arr 3 i (if (== i 0) "sh" (if (== i 1) "-c" c))) "" (arr 1 i (bytes.concat "PAR_INDEX=" (bytes.format-int k)))
+  (new sys.job (arr 3 i (if (== i 0) "sh" (== i 1) "-c" c)) "" (arr 1 i (bytes.concat "PAR_INDEX=" (bytes.format-int k)))
     (sys.option a "--dir" "") (sys.option-int a "--timeout" 0)))
 (def par.head ((c bytes) (d sys.done)) bytes
-  (bytes.join (arr 5 i (if (== i 0) "== " (if (== i 1) c (if (== i 2) (if (. sys.done timedout d) " (timed out)" (if (== (. sys.done code d) 0) "" (bytes.concat " (exit " (bytes.concat (bytes.format-int (. sys.done code d)) ")")))) (if (== i 3) "\n" "")))))))
+  (bytes.join (arr 5 i (if (== i 0) "== " (== i 1) c (== i 2) (if (. sys.done timedout d) " (timed out)" (== (. sys.done code d) 0) "" (bytes.concat " (exit " (bytes.concat (bytes.format-int (. sys.done code d)) ")"))) (== i 3) "\n" ""))))
 (def par.report ((cs (arr bytes)) (rs (arr sys.done))) bytes
   (bytes.join (arr (len rs) k (let d (get rs k (new sys.done -1 "" "" 0)) (bytes.cat3 (par.head (get cs k "") d) (. sys.done out d) (. sys.done err d))))))
 (def par.failed ((rs (arr sys.done))) (for k 0 (len rs) n 0 (+ n (!= (. sys.done code (get rs k (new sys.done 0 "" "" 0))) 0))))
@@ -25,7 +25,7 @@
 
 (def par.at ((args bytes) step (rs (arr sys.done))) par.out (par.main (new par.in (sys.split args 32) step rs)))
 (test par-starts (let o (par.at "--jobs=2 --timeout=50 true false" 0 (arr 0 i (new sys.done 0 "" "" 0)))
-  (and (and (== (. par.out jobs o) 2) (== (len (. par.out exec o)) 2))
+  (and (== (. par.out jobs o) 2) (== (len (. par.out exec o)) 2)
     (let j (get (. par.out exec o) 1 (par.job (arr 0 i "") "" 0)) (and (bytes-same (get (. sys.job argv j) 2 "") "false") (and (== (. sys.job timeout j) 50) (bytes-same (get (. sys.job env j) 0 "") "PAR_INDEX=1")))))))
 (test par-reports-in-order (let o (par.at "a b" 1 (arr 2 k (if (== k 0) (new sys.done 0 "A\n" "" 0) (new sys.done 137 "" "" 1))))
   (and (bytes-same (. par.out out o) "== a\nA\n== b (timed out)\n") (== (. par.out code o) 1))))

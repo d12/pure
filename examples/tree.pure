@@ -27,16 +27,16 @@
   (let st (. tree.in state x) (let ph (. tree.st phase st)
     (if (== ph 0) (let root (tree.root x) ; first step: list the root
         (new tree.out "" "" 0 1 (new tree.st 1 (sys.option-int (. tree.in args x) "--depth" 64) (tree.none)) (arr 1 i root) (tree.no-writes)))
-    (if (== ph 1) (let ds (. tree.in dirs x) ; a level arrived: record it, list the next one
+    (== ph 1) (let ds (. tree.in dirs x) ; a level arrived: record it, list the next one
         (let bad (sys.where (arr (len ds) i (not (. sys.dir ok (get ds i (tree.nodir))))))
           (let found (sys.flatten (arr (+ 1 (len ds)) i (if (== i 0) (. tree.st found st) (tree.kids (get ds (- i 1) (tree.nodir)) 0))))
             (let next (if (<= (. tree.st depth st) 1) (tree.none) (sys.flatten (arr (len ds) i (tree.kids (get ds i (tree.nodir)) 1))))
               (let st2 (new tree.st 1 (- (. tree.st depth st) 1) found)
                 (if (> (len bad) 0) (new tree.out "" (bytes.cat3 "tree: cannot list " (. sys.dir path (get ds (get bad 0 0) (tree.nodir))) "\n") 1 0 st2 (tree.none) (tree.no-writes))
-                (if (== (len next) 0) (tree.done x st2) (new tree.out "" "" 0 1 st2 next (tree.no-writes)))))))))
+                (== (len next) 0) (tree.done x st2) (new tree.out "" "" 0 1 st2 next (tree.no-writes))))))))
     (let ok (get (. tree.in wrote x) 0 0) ; the write's result
       (if ok (new tree.out (bytes.cat3 "wrote " (bytes.format-int (len (. tree.st found st))) " paths\n") "" 0 0 st (tree.none) (tree.no-writes))
-        (new tree.out "" "tree: cannot write the list\n" 2 0 st (tree.none) (tree.no-writes)))))))))
+        (new tree.out "" "tree: cannot write the list\n" 2 0 st (tree.none) (tree.no-writes))))))))
 
 ; tests: a fake tree, a/ {x, b/ {y}}, fed one level at a time
 (def tree.st0 () tree.st (new tree.st 0 0 (tree.none)))

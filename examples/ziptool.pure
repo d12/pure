@@ -21,40 +21,40 @@
   (case zip.got g (ok (d e) "ok") (corrupt () "corrupt data") (too-big () "an entry inflates past 1 GiB") (truncated () "truncated") (bad-check () "checksum mismatch")))
 (def zt.safe ((name bytes)) ; a relative name with no .. part and no NUL: it stays inside the target directory
   (let ps (path.parts name)
-    (and (and (not (path.is-abs name)) (> (len ps) 0))
+    (and (not (path.is-abs name)) (> (len ps) 0)
       (and (== (bytes.find name "\x00") -1) (== (for k 0 (len ps) b 0 (or b (bytes.eq (get ps k "") ".."))) 0)))))
 (def zt.list ((z bytes)) bytes
   (let es (zip.entries z)
     (bytes.join (arr (len es) k (let e (get es k (zip.cd-entry "" 0))
-      (bytes.join (arr 6 j (if (== j 0) (text.pad-left (bytes.format-int (. zip.entry size e)) 10 32) (if (== j 1) " "
-        (if (== j 2) (text.pad-left (bytes.format-int (. zip.entry csize e)) 10 32) (if (== j 3) "  " (if (== j 4) (. zip.entry name e) "\n"))))))))))))
+      (bytes.join (arr 6 j (if (== j 0) (text.pad-left (bytes.format-int (. zip.entry size e)) 10 32) (== j 1) " "
+        (== j 2) (text.pad-left (bytes.format-int (. zip.entry csize e)) 10 32) (== j 3) "  " (== j 4) (. zip.entry name e) "\n"))))))))
 (def zt.extract ((z bytes) (dir bytes)) zt.out
   (let es (zip.entries z) (let n (len es)
     (let gs (arr n k (zip.read z (get es k (zip.cd-entry "" 0)) (zt.max)))
       (let bad (while k 0 n r -1 (< r 0) (if (or (not (zt.safe (. zip.entry name (get es k (zip.cd-entry "" 0))))) (not (zip.is-ok (get gs k (make zip.got corrupt))))) k -1))
         (if (== (len z) 0) (zt.fail "empty archive")
-        (if (>= bad 0) (let nm (. zip.entry name (get es bad (zip.cd-entry "" 0)))
+        (>= bad 0) (let nm (. zip.entry name (get es bad (zip.cd-entry "" 0)))
                          (zt.fail (bytes.cat3 nm ": " (if (zt.safe nm) (zt.why (get gs bad (make zip.got corrupt))) "unsafe name, nothing extracted"))))
           (let files (sys.where (arr n k (let nm (. zip.entry name (get es k (zip.cd-entry "" 0))) (!= (bget nm (- (len nm) 1) 0) 47)))) ; names ending in / are directories
             (zt.done (bytes.cat3 "extracted " (bytes.format-int (len files)) " files\n")
               (arr (len files) i (let k (get files i 0) (new sys.write (path.join dir (. zip.entry name (get es k (zip.cd-entry "" 0)))) (zip.data (get gs k (make zip.got corrupt))) 0)))
-              (arr (+ n 1) k (if (== k n) dir (path.join dir (let nm (. zip.entry name (get es k (zip.cd-entry "" 0))) (if (== (bget nm (- (len nm) 1) 0) 47) nm (path.dir nm)))))))))))))))
+              (arr (+ n 1) k (if (== k n) dir (path.join dir (let nm (. zip.entry name (get es k (zip.cd-entry "" 0))) (if (== (bget nm (- (len nm) 1) 0) 47) nm (path.dir nm))))))))))))))
 (def zt.main ((x zt.in)) zt.out
   (let a (. zt.in args x) (let cmd (get a 0 "") (let fs (. zt.in files x) (let f0 (get fs 0 (zt.nf))
     (if (< (len a) 2) (zt.fail "usage: c OUT FILES... | t ARCHIVE | x ARCHIVE DIR | gz FILE | br FILE [Q] | gunzip FILE.gz")
-    (if (== (. zt.in step x) 0) ; read the inputs first
+    (== (. zt.in step x) 0) ; read the inputs first
       (new zt.out "" "" 0 1 (if (bytes.eq cmd "c") (arr (- (len a) 2) i (get a (+ i 2) "")) (arr 1 i (get a 1 ""))) (arr 0 i "") (zt.none))
-    (if (>= (. zt.in step x) 2) (let w (. zt.in wrote x) (if (== (for k 0 (len w) b 1 (and b (get w k 0))) 1) (zt.done "" (zt.none) (arr 0 i "")) (zt.fail "cannot write the output")))
+    (>= (. zt.in step x) 2) (let w (. zt.in wrote x) (if (== (for k 0 (len w) b 1 (and b (get w k 0))) 1) (zt.done "" (zt.none) (arr 0 i "")) (zt.fail "cannot write the output")))
     (let missing (while k 0 (len fs) r -1 (< r 0) (if (. sys.file ok (get fs k (zt.nf))) -1 k))
       (if (>= missing 0) (zt.fail (bytes.concat "cannot read " (. sys.file path (get fs missing (zt.nf)))))
-      (if (bytes.eq cmd "c") (zt.done "" (zt.one (get a 1 "") (zip.archive (arr (len fs) k (. sys.file path (get fs k (zt.nf)))) (arr (len fs) k (. sys.file data (get fs k (zt.nf)))) 6)) (arr 0 i ""))
-      (if (bytes.eq cmd "t") (if (< (zip.eocd (. sys.file data f0)) 0) (zt.fail "not a ZIP archive") (zt.done (zt.list (. sys.file data f0)) (zt.none) (arr 0 i "")))
-      (if (bytes.eq cmd "x") (zt.extract (. sys.file data f0) (get a 2 "."))
-      (if (bytes.eq cmd "gz") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".gz") (zip.gzip (. sys.file data f0) 6)) (arr 0 i ""))
-      (if (bytes.eq cmd "br") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".br") (brotli (. sys.file data f0) (if (> (len a) 2) (bytes.parse-int (get a 2 "")) 11))) (arr 0 i ""))
-      (if (bytes.eq cmd "gunzip") (let g (zip.gunzip (. sys.file data f0) (zt.max))
+      (bytes.eq cmd "c") (zt.done "" (zt.one (get a 1 "") (zip.archive (arr (len fs) k (. sys.file path (get fs k (zt.nf)))) (arr (len fs) k (. sys.file data (get fs k (zt.nf)))) 6)) (arr 0 i ""))
+      (bytes.eq cmd "t") (if (< (zip.eocd (. sys.file data f0)) 0) (zt.fail "not a ZIP archive") (zt.done (zt.list (. sys.file data f0)) (zt.none) (arr 0 i "")))
+      (bytes.eq cmd "x") (zt.extract (. sys.file data f0) (get a 2 "."))
+      (bytes.eq cmd "gz") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".gz") (zip.gzip (. sys.file data f0) 6)) (arr 0 i ""))
+      (bytes.eq cmd "br") (zt.done "" (zt.one (bytes.concat (get a 1 "") ".br") (brotli (. sys.file data f0) (if (> (len a) 2) (bytes.parse-int (get a 2 "")) 11))) (arr 0 i ""))
+      (bytes.eq cmd "gunzip") (let g (zip.gunzip (. sys.file data f0) (zt.max))
           (if (zip.is-ok g) (zt.done "" (zt.one (path.with-ext (get a 1 "") "") (zip.data g)) (arr 0 i "")) (zt.fail (zt.why g))))
-        (zt.fail (bytes.concat "unknown command " cmd))))))))))))))))))
+        (zt.fail (bytes.concat "unknown command " cmd))))))))))
 
 ; ---- tests: each run is two calls of main on literal records
 (def zt.run ((args bytes) (files (arr sys.file))) zt.out (zt.main (new zt.in (sys.split args 32) 1 files (arr 0 i 0) (arr 0 i 0))))

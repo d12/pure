@@ -3,16 +3,16 @@
 ;   pure run lib/bytes.pure lib/sys.pure lib/qr.pure examples/qrcode.pure qrc.main [-e L|M|Q|H] [--svg=FILE] TEXT
 (rec qrc.in (args (arr bytes)) (wrote (arr int)) (step int))
 (rec qrc.out (out bytes) (err bytes) (code int) (again int) (write (arr sys.write)))
-(def qrc.level ((s bytes)) (if (bytes.eq s "L") 0 (if (bytes.eq s "Q") 2 (if (bytes.eq s "H") 3 1))))
+(def qrc.level ((s bytes)) (if (bytes.eq s "L") 0 (bytes.eq s "Q") 2 (bytes.eq s "H") 3 1))
 (def qrc.none () (arr sys.write) (arr 0 i (new sys.write "" "" 0)))
 (def qrc.main ((x qrc.in)) qrc.out
   (let a (. qrc.in args x) (let pos (sys.positional a (sys.split "-e" 44)) (let svg (sys.option a "--svg" "")
     (if (!= (len pos) 1) (new qrc.out "" "usage: qrcode [-e L|M|Q|H] [--svg=FILE] TEXT\n" 2 0 (qrc.none))
       (let c (qr.encode (get pos 0 "") (qrc.level (sys.option a "-e" "M")))
         (if (== (. qr.code size c) 0) (new qrc.out "" "qrcode: too long for a QR code\n" 1 0 (qrc.none))
-          (if (== (len svg) 0) (new qrc.out (qr.text c) "" 0 0 (qrc.none))
-            (if (== (. qrc.in step x) 0) (new qrc.out "" "" 0 1 (arr 1 i (new sys.write svg (qr.svg c 4) 0)))
-              (if (get (. qrc.in wrote x) 0 0) (new qrc.out "" "" 0 0 (qrc.none)) (new qrc.out "" (bytes.cat3 "qrcode: cannot write " svg "\n") 1 0 (qrc.none))))))))))))
+          (== (len svg) 0) (new qrc.out (qr.text c) "" 0 0 (qrc.none))
+          (== (. qrc.in step x) 0) (new qrc.out "" "" 0 1 (arr 1 i (new sys.write svg (qr.svg c 4) 0)))
+          (get (. qrc.in wrote x) 0 0) (new qrc.out "" "" 0 0 (qrc.none)) (new qrc.out "" (bytes.cat3 "qrcode: cannot write " svg "\n") 1 0 (qrc.none)))))))))
 
 (def qrc.at ((args bytes) step (wrote (arr int))) qrc.out (qrc.main (new qrc.in (sys.split args 32) wrote step)))
 (test qrc-text (let o (qrc.at "hello" 0 (arr 0 i 0)) (and (== (len (. qrc.out out o)) (* 25 51)) (bytes.starts-with (bytes.slice (. qrc.out out o) 102 200) "    ##############"))))

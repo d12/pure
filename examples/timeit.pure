@@ -7,11 +7,11 @@
 (rec ti.in (args (arr bytes)) (step int) (clock int) (state ti.st) (ran (arr sys.ran)))
 (rec ti.out (out bytes) (err bytes) (code int) (again int) (state ti.st) (exec (arr sys.cmd)))
 (def ti.cmd ((a (arr bytes))) bytes (get (sys.positional a (sys.split "--runs" 44)) 0 ""))
-(def ti.run ((a (arr bytes))) (arr sys.cmd) (arr 1 i (new sys.cmd (arr 3 j (if (== j 0) "sh" (if (== j 1) "-c" (ti.cmd a)))) "")))
+(def ti.run ((a (arr bytes))) (arr sys.cmd) (arr 1 i (new sys.cmd (arr 3 j (if (== j 0) "sh" (== j 1) "-c" (ti.cmd a))) "")))
 (def ti.ms ((ns int)) bytes (float.fixed (f/ (int->f ns) 1000000.0) 3))
 (def ti.report ((ns (arr int))) bytes
-  (let xs (stats.of-ints ns) (let s (sort.floats xs) (let f (arr 4 k (if (== k 0) (get s 0 0.0) (if (== k 1) (stats.quantile-of s 0.5) (if (== k 2) (stats.mean xs) (get s (- (len s) 1) 0.0)))))
-    (bytes.join (arr 5 k (if (== k 4) " ms\n" (bytes.cat3 (if (== k 0) (bytes.cat3 (bytes.format-int (len ns)) " runs: min " "") (if (== k 1) "  median " (if (== k 2) "  mean " "  max ")))
+  (let xs (stats.of-ints ns) (let s (sort.floats xs) (let f (arr 4 k (if (== k 0) (get s 0 0.0) (== k 1) (stats.quantile-of s 0.5) (== k 2) (stats.mean xs) (get s (- (len s) 1) 0.0)))
+    (bytes.join (arr 5 k (if (== k 4) " ms\n" (bytes.cat3 (if (== k 0) (bytes.cat3 (bytes.format-int (len ns)) " runs: min " "") (== k 1) "  median " (== k 2) "  mean " "  max ")
       (float.fixed (f/ (get f k 0.0) 1000000.0) 3) ""))))))))
 (def ti.main ((x ti.in)) ti.out
   (let a (. ti.in args x) (let st (. ti.in state x) (let now (. ti.in clock x)
@@ -19,8 +19,8 @@
       (let ns (if (== (. ti.in step x) 0) (. ti.st ns st) (let p (. ti.st ns st) (arr (+ (len p) 1) i (if (< i (len p)) (get p i 0) (- now (. ti.st t0 st))))))
         (let code (. sys.ran code (get (. ti.in ran x) 0 (new sys.ran 0 "" "")))
           (if (!= code 0) (new ti.out "" (bytes.cat3 "timeit: the command exited " (bytes.format-int code) "\n") 1 0 st (arr 0 i (new sys.cmd (arr 0 j "") "")))
-            (if (>= (len ns) (max 1 (sys.option-int a "--runs" 10))) (new ti.out (ti.report ns) "" 0 0 st (arr 0 i (new sys.cmd (arr 0 j "") "")))
-              (new ti.out "" "" 0 1 (new ti.st now ns) (ti.run a)))))))))))
+            (>= (len ns) (max 1 (sys.option-int a "--runs" 10))) (new ti.out (ti.report ns) "" 0 0 st (arr 0 i (new sys.cmd (arr 0 j "") "")))
+              (new ti.out "" "" 0 1 (new ti.st now ns) (ti.run a))))))))))
 
 (test ti-report (bytes-same (ti.report (arr 4 i (* (+ i 1) 1500000))) "4 runs: min 1.500  median 3.750  mean 3.750  max 6.000 ms\n"))
 (test ti-steps (let o (ti.main (new ti.in (sys.split "--runs 2 true" 32) 1 5000000 (new ti.st 2000000 (arr 0 i 0)) (arr 1 i (new sys.ran 0 "" ""))))

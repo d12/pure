@@ -20,8 +20,8 @@
 (def ts.after ((email bytes) (o turnstile.out)) ts.next
   (let k (turnstile.kind o)
     (if (turnstile.ok o "" "") (ts.answer 201 (bytes.cat3 "welcome, " email "\n"))
-      (if (== k 2) (ts.answer 403 "challenge failed\n")
-        (if (== k 4) (ts.answer 503 "could not check the challenge, try again\n") (ts.answer 502 "challenge check misconfigured\n"))))))
+      (== k 2) (ts.answer 403 "challenge failed\n")
+      (== k 4) (ts.answer 503 "could not check the challenge, try again\n") (ts.answer 502 "challenge check misconfigured\n"))))
 (def ts.step ((ev ts.event)) ts.next
   (case ts.event ev (start (x) (ts.route (http.parse x))) (turnstile.verify (e o) (ts.after e o))))
 (sum ts.wire (reply (o http.out)) (turnstile.verify (email bytes) (call turnstile.req)))
@@ -34,6 +34,6 @@
   (turnstile.verify (e c) (and (bytes.eq e "a@example.com") (bytes.eq (. turnstile.req body c) "response=XYZ"))) (reply (r) 0)))
 (test ts-needs-a-token (== (ts.status (ts.post "email=a%40example.com")) 400))
 (test ts-outcomes (let pass (turnstile.run 0 200 "{\"success\":true,\"hostname\":\"x\"}")
-  (and (and (== (ts.status (ts.after "a" pass)) 201) (== (ts.status (ts.after "a" (turnstile.run 0 200 "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}"))) 403))
+  (and (== (ts.status (ts.after "a" pass)) 201) (== (ts.status (ts.after "a" (turnstile.run 0 200 "{\"success\":false,\"error-codes\":[\"invalid-input-response\"]}"))) 403)
        (and (== (ts.status (ts.after "a" (turnstile.run 1 0 ""))) 503) (== (ts.status (ts.after "a" (turnstile.run 0 200 "{\"success\":false,\"error-codes\":[\"invalid-input-secret\"]}"))) 502)))))
 (prove ts-only-a-pass-signs-up ((t int) (s int) (b bytes)) (or (!= (ts.status (ts.after "a" (turnstile.run t s b))) 201) (and (== t 0) (== s 200))))

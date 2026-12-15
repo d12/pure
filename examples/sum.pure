@@ -7,7 +7,7 @@
 (rec sum.out (out bytes) (err bytes) (code int) (again int) (state sum.st) (span (arr sys.span)))
 (def sum.none () (arr sys.span) (arr 0 i (new sys.span "" 0 0)))
 (def sum.ask ((st sum.st) at) (arr sys.span) (arr 1 i (new sys.span (get (. sum.st files st) (. sum.st i st) "") at (. sum.st span st))))
-(def sum.line ((h bytes) (path bytes)) bytes (bytes.join (arr 4 i (if (== i 0) (bytes.hex h) (if (== i 1) "  " (if (== i 2) path "\n"))))))
+(def sum.line ((h bytes) (path bytes)) bytes (bytes.join (arr 4 i (if (== i 0) (bytes.hex h) (== i 1) "  " (== i 2) path "\n"))))
 (def sum.next ((st sum.st) (out bytes) (err bytes) code) sum.out ; on to the next file, or stop
   (let n (+ (. sum.st i st) 1) (let s2 (new sum.st (. sum.st files st) n "" (. sum.st span st))
     (if (< n (len (. sum.st files st))) (new sum.out out err code 1 s2 (sum.ask s2 0)) (new sum.out out err code 0 s2 (sum.none))))))

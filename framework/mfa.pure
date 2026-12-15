@@ -62,8 +62,8 @@
 (def mfa.decide ((d db) uid now (p auth.policy) step recovered) mfa.verdict ; step: the TOTP step matched or -1; recovered: a recovery code matched
   (let a (mfa.lock-name uid)
     (if (>= step 0) (make mfa.verdict ok (auth.cleared (mfa.at-step d uid step) a) 0)
-      (if recovered (make mfa.verdict ok (auth.cleared d a) 1)
-        (let e (auth.failed d a now p) (make mfa.verdict wrong e (if (> (auth.locked-until e a) now) 0 (- (. auth.policy max-failures p) (auth.failures e a now p)))))))))
+      recovered (make mfa.verdict ok (auth.cleared d a) 1)
+        (let e (auth.failed d a now p) (make mfa.verdict wrong e (if (> (auth.locked-until e a) now) 0 (- (. auth.policy max-failures p) (auth.failures e a now p))))))))
 (def mfa.check ((d db) uid (given bytes) now (p auth.policy)) mfa.verdict ; a code from the app, or a recovery code (then used up)
   (let until (auth.locked-until d (mfa.lock-name uid))
     (if (> until now) (make mfa.verdict locked (- until now))
@@ -79,7 +79,7 @@
 (def mfa-db ((v mfa.verdict)) db (case mfa.verdict v (ok (d r) d) (wrong (d l) d) (locked (r) (db-empty))))
 (def mfa-kind ((v mfa.verdict)) (case mfa.verdict v (ok (d r) (+ 1 r)) (wrong (d l) 3) (locked (r) 4))) ; 1 code, 2 recovery code
 (def mfa-codes () mfa.codes (mfa.recovery-new (mfa-on) 7 "rc-ent"))
-(test mfa-pending-not-on (let d (. mfa.enrol db (mfa-e)) (and (and (db-has d (mfa.tkey 7)) (not (mfa.on d 7))) (== (len (mfa-s)) 20))))
+(test mfa-pending-not-on (let d (. mfa.enrol db (mfa-e)) (and (db-has d (mfa.tkey 7)) (not (mfa.on d 7)) (== (len (mfa-s)) 20))))
 (test mfa-secret-sealed (let v (db-get (. mfa.enrol db (mfa-e)) (mfa.tkey 7) "") (and (== (len v) 61) (not (bytes.contains v (mfa-s))))))
 (test mfa-secret-opens (bytes.eq (mfa.secret (mfa-on) 7) (mfa-s)))
 (test mfa-confirm-wrong (case mfa.confirmed (mfa.confirm (. mfa.enrol db (mfa-e)) 7 "000000" 60000) (ok (d) (bytes.eq (totp.code (mfa-s) 60000) "000000")) (wrong () 1)))
@@ -88,19 +88,19 @@
 (test mfa-code-once (and (== (mfa-kind (mfa.check (mfa-on) 7 (totp.code (mfa-s) 60000) 60000 (mfa-p))) 3) ; used to confirm
   (let v (mfa.check (mfa-on) 7 (totp.code (mfa-s) 90000) 90000 (mfa-p)) (and (== (mfa-kind v) 1) (== (mfa-kind (mfa.check (mfa-db v) 7 (totp.code (mfa-s) 90000) 90000 (mfa-p))) 3)))))
 (test mfa-recovery (let c (mfa-codes) (let d (. mfa.codes db c) (let k (get (. mfa.codes codes c) 3 "")
-  (and (and (== (mfa.recovery-left d 7) 10) (== (len k) 9))
-    (let v (mfa.check d 7 (bytes.to-lower k) 90000 (mfa-p)) (and (and (== (mfa-kind v) 2) (== (mfa.recovery-left (mfa-db v) 7) 9))
+  (and (== (mfa.recovery-left d 7) 10) (== (len k) 9)
+    (let v (mfa.check d 7 (bytes.to-lower k) 90000 (mfa-p)) (and (== (mfa-kind v) 2) (== (mfa.recovery-left (mfa-db v) 7) 9)
       (== (mfa-kind (mfa.check (mfa-db v) 7 k 90000 (mfa-p))) 3))))))))
 (test mfa-recovery-new-replaces (let d (. mfa.codes db (mfa.recovery-new (. mfa.codes db (mfa-codes)) 7 "again"))
   (and (== (mfa.recovery-left d 7) 10) (== (mfa-kind (mfa.check d 7 (get (. mfa.codes codes (mfa-codes)) 0 "") 90000 (mfa-p))) 3))))
 (test mfa-lockout (let d (for i 0 3 e (mfa-on) (mfa-db (mfa.check e 7 "000001" 90000 (mfa-p))))
   (and (== (mfa-kind (mfa.check d 7 (totp.code (mfa-s) 90000) 90000 (mfa-p))) 4) (== (mfa-kind (mfa.check d 7 (totp.code (mfa-s) 400000) 400000 (mfa-p))) 1))))
-(test mfa-off (let d (mfa.off (. mfa.codes db (mfa-codes)) 7) (and (and (not (mfa.on d 7)) (== (mfa.recovery-left d 7) 0)) (== (db-count d) 0))))
+(test mfa-off (let d (mfa.off (. mfa.codes db (mfa-codes)) 7) (and (not (mfa.on d 7)) (== (mfa.recovery-left d 7) 0) (== (db-count d) 0))))
 (test mfa-other-account-codes (== (mfa-kind (mfa.check (. mfa.codes db (mfa-codes)) 8 (get (. mfa.codes codes (mfa-codes)) 0 "") 90000 (mfa-p))) 3))
 (test mfa-pending-token (let h (password.hash-with "pw" "e" (password.cheap)) (let t (mfa.pending-token 7 h 1000)
   (and (auth.valid-for (mfa.check-pending t 2000 h) 7) (and (not (auth.valid-for (mfa.check-pending t 301000 h) 7)) (not (auth.valid-for (auth.check-reset t 2000 h) 7)))))))
 
 ; ---- proofs
 (prove mfa-ok-needs-a-factor ((d db) uid now (p auth.policy) step recovered)
-  (or (or (>= step 0) recovered) (== (mfa-kind (mfa.decide d uid now p step recovered)) 3)))
+  (or (>= step 0) recovered (== (mfa-kind (mfa.decide d uid now p step recovered)) 3)))
 (prove wrong-mfa-anything-passes ((d db) uid now (p auth.policy) step recovered) (!= (mfa-kind (mfa.decide d uid now p step recovered)) 3))

@@ -18,9 +18,9 @@
 (def archive.mold ((r archive.raw)) archive.out
   (let s (. archive.raw status r)
     (if (!= (. archive.raw transport r) 0) (make archive.out unreachable (. archive.raw transport r))
-    (if (or (== s 200) (== s 204)) (make archive.out stored)
-    (if (and (>= s 400) (< s 600)) (make archive.out refused s)
-      (make archive.out nonconforming s (. archive.raw body r)))))))
+    (or (== s 200) (== s 204)) (make archive.out stored)
+    (and (>= s 400) (< s 600)) (make archive.out refused s)
+      (make archive.out nonconforming s (. archive.raw body r)))))
 (contract archive.put archive.req archive.out archive.mold)
 
 ; ---- the flow: events in, a db and the next thing to do out
@@ -50,10 +50,10 @@
 (def orders.route ((d db) (r http.request)) orders.res
   (let p (. http.request path r) (let m (. http.request method r) (let id (bytes.split-nth p 47 2)
     (if (or (not (bytes.eq (bytes.split-nth p 47 1) "orders")) (or (== (len id) 0) (!= (bytes.split-count p 47) 3))) (orders.reply d 404 "no route\n")
-    (if (bytes.eq m "POST") (orders.place d id (. http.request body r))
-    (if (bytes.eq m "GET")
+    (bytes.eq m "POST") (orders.place d id (. http.request body r))
+    (bytes.eq m "GET")
       (if (db-has d (orders.key id)) (orders.reply d 200 (bytes.concat (orders.status d id) "\n")) (orders.reply d 404 "no such order\n"))
-      (orders.reply d 405 "GET or POST\n"))))))))
+      (orders.reply d 405 "GET or POST\n"))))))
 (def orders.main ((d db) (ev orders.ev)) orders.res
   (case orders.ev ev (start (x) (orders.route d (http.parse x))) (archive.put (id o) (orders.archived d id o))))
 

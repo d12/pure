@@ -22,7 +22,7 @@
     (message (t) (if (not (json.valid t)) (make rm.event none) ; {"channel":"room","message":{...}}; welcome and confirm say nothing to the page
       (let at (json.field t 0 "message") (let id (if (< at 0) -1 (json.int-at t (json.field t at "id") -1))
         (if (< id 1) (make rm.event none) (make rm.event got id (json.str-at t (json.field t at "text"))))))))
-    (none () (if (ui.is e "rm.input") (make rm.event input (. ui.ev value e)) (if (ui.is e "rm.send") (make rm.event send) (make rm.event none))))))
+    (none () (if (ui.is e "rm.input") (make rm.event input (. ui.ev value e)) (ui.is e "rm.send") (make rm.event send) (make rm.event none)))))
 (def rm.stay ((m rm.model)) rm.step (new rm.step m (make rm.fx none)))
 (def rm.update ((m rm.model) (e rm.event)) rm.step
   (case rm.event e
@@ -66,9 +66,9 @@
 (def rm.run ((msgs (arr bytes))) rm.model (for i 0 (len msgs) m (rm.init) (. rm.step model (rm.go m (get msgs i "")))))
 (def rm.got (id (t bytes)) bytes (ui.msg "rm.live" "message" (rm.message id t)))
 (test rm-init-connects (bytes.eq (ui.fx-of (. rm.out out (rm.main (new rm.in (rm.init) (ui.init ""))))) "[[\"socket\",\"rm.live\",\"/live\"]]"))
-(test rm-open-subscribes-with-cursor (let m (rm.run (arr 3 i (if (== i 0) (ui.msg "rm.live" "open" "") (if (== i 1) (rm.got 4 "hi") (ui.msg "rm.live" "closed" "1006")))))
+(test rm-open-subscribes-with-cursor (let m (rm.run (arr 3 i (if (== i 0) (ui.msg "rm.live" "open" "") (== i 1) (rm.got 4 "hi") (ui.msg "rm.live" "closed" "1006"))))
   (bytes.eq (ui.fx-of (. rm.out out (rm.main (new rm.in m (ui.msg "rm.live" "open" ""))))) "[[\"say\",\"rm.live\",\"{\\\"command\\\":\\\"subscribe\\\",\\\"channel\\\":\\\"room\\\",\\\"after\\\":4}\"]]")))
-(test rm-repeats-dropped (let m (rm.run (arr 4 i (if (== i 0) (ui.msg "rm.live" "open" "") (if (== i 3) (rm.got 1 "a") (rm.got i (if (== i 1) "a" "b"))))))
+(test rm-repeats-dropped (let m (rm.run (arr 4 i (if (== i 0) (ui.msg "rm.live" "open" "") (== i 3) (rm.got 1 "a") (rm.got i (if (== i 1) "a" "b")))))
   (and (== (len (. rm.model texts m)) 2) (bytes.contains (html.bytes (view.html (rm.tree m))) "<li data-key=\"1\">a</li><li data-key=\"2\">b</li></ol>"))))
 (test rm-send-says-and-clears (let m (rm.run (arr 2 i (if (== i 0) (ui.msg "rm.live" "open" "") (ui.msg "rm.input" "" " hello ")))) (let o (rm.main (new rm.in m (ui.msg "rm.send" "" "")))
   (and (bytes.eq (ui.fx-of (. rm.out out o)) "[[\"say\",\"rm.live\",\"{\\\"command\\\":\\\"say\\\",\\\"channel\\\":\\\"room\\\",\\\"text\\\":\\\"hello\\\"}\"]]") (bytes.eq (. rm.model draft (. rm.out state o)) "")))))
@@ -102,10 +102,10 @@
 (def rm.command ((d db) (st bytes) (m bytes)) live.out
   (let c (live.command m)
     (if (not (and (json.valid m) (bytes.eq (live.channel-name m) "room"))) (live.ws-out d (live.reject (live.channel-name m)) st)
-      (if (bytes.eq c "subscribe") (rm.deliver d (live.subscribe st 1 0 (max 0 (json.get-int m "after" 0))) (live.confirm "room"))
-        (if (bytes.eq c "say") (let t (bytes.trim (bytes.slice (json.get-str m "text") 0 500)) (if (== (len t) 0) (live.ws-out d "" st)
-          (let id (+ (rm.last d) 1) (live.with-notify (live.ws-out (db-put (db-put d (rm.key id) t) "rm#" (live.be64 id)) "" st) (live.be64 (rm.topic))))))
-          (live.ws-out d (live.reject "room") st))))))
+      (bytes.eq c "subscribe") (rm.deliver d (live.subscribe st 1 0 (max 0 (json.get-int m "after" 0))) (live.confirm "room"))
+      (bytes.eq c "say") (let t (bytes.trim (bytes.slice (json.get-str m "text") 0 500)) (if (== (len t) 0) (live.ws-out d "" st)
+        (let id (+ (rm.last d) 1) (live.with-notify (live.ws-out (db-put (db-put d (rm.key id) t) "rm#" (live.be64 id)) "" st) (live.be64 (rm.topic))))))
+        (live.ws-out d (live.reject "room") st))))
 (def rm.inline ((r http.response)) bytes ; live.out has no out-blob: a file from --files goes in the body (small: the module, the shim)
   (bytes.concat (http.render r 0) (let b (http.out-blob r) (if (== (len b) 48) (blob.all b) ""))))
 (def rm.live ((d db) (x live.in)) live.out

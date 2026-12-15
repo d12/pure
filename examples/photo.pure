@@ -7,7 +7,7 @@
 ;   pure wasm FILES -o photo.wasm --step ph.main;  pure serve FILES ph.serve --frame http.framer --trap http.trap --files ui=DIR
 ; tests/upload-browser.cjs runs it in Chromium.
 (def ph.spec () upload.spec
-  (upload.hint (upload.required (upload.accept (upload.file "photo" "Profile photo" 1048576) (arr 3 i (if (== i 0) "image/png" (if (== i 1) "image/jpeg" "image/webp")))))
+  (upload.hint (upload.required (upload.accept (upload.file "photo" "Profile photo" 1048576) (arr 3 i (if (== i 0) "image/png" (== i 1) "image/jpeg" "image/webp"))))
     "PNG, JPEG or WebP, up to 1 MB. You can also drop it here."))
 (rec ph.model (photo upload.state))
 (sum ph.fx (none) (send) (abort) (focus (sel bytes)))
@@ -16,8 +16,8 @@
 (def ph.update ((m ph.model) (e upload.event)) ph.step
   (let r (upload.update "ph" (ph.spec) (. ph.model photo m) e)
     (new ph.step (new ph.model (. upload.step state r))
-      (if (. upload.step send r) (make ph.fx send) (if (. upload.step abort r) (make ph.fx abort)
-        (if (> (len (. upload.step focus r)) 0) (make ph.fx focus (. upload.step focus r)) (make ph.fx none)))))))
+      (if (. upload.step send r) (make ph.fx send) (. upload.step abort r) (make ph.fx abort)
+        (> (len (. upload.step focus r)) 0) (make ph.fx focus (. upload.step focus r)) (make ph.fx none)))))
 (def ph.msgs () (arr bytes) (let en (upload.en) (arr 9 i (if (== i 8) "That file isn't really an image." (get en i "")))))
 (def ph.tree ((m ph.model)) (arr view.node)
   (let st (. ph.model photo m)
@@ -47,9 +47,9 @@
     "[[\"upload\",\"ph.sent\",\"ph.progress\",\"POST\",\"/photos\",\"f1\",\"photo\"]]")))
 (test ph-gif-refused-on-the-page (let m (ph.run (arr 2 i (if (== i 0) (ph.pick "a.gif" 5000 "image/gif") (ui.msg "ph.start" "" ""))))
   (and (bytes.contains (ph.page m) "This kind of file isn&#39;t accepted.") (not (upload.sending (. ph.model photo m))))))
-(test ph-server-says-not-an-image (let m (ph.run (arr 3 i (if (== i 0) (ph.pick "x.png" 50 "image/png") (if (== i 1) (ui.msg "ph.start" "" "") (ui.msg "ph.sent" "422" "{\"errors\":[8]}")))))
+(test ph-server-says-not-an-image (let m (ph.run (arr 3 i (if (== i 0) (ph.pick "x.png" 50 "image/png") (== i 1) (ui.msg "ph.start" "" "") (ui.msg "ph.sent" "422" "{\"errors\":[8]}"))))
   (bytes.contains (ph.page m) "That file isn&#39;t really an image.")))
-(test ph-saved (let m (ph.run (arr 3 i (if (== i 0) (ph.pick "me.png" 5000 "image/png") (if (== i 1) (ui.msg "ph.start" "" "") (ui.msg "ph.sent" "201" "{\"size\":5000,\"type\":\"image/png\"}")))))
+(test ph-saved (let m (ph.run (arr 3 i (if (== i 0) (ph.pick "me.png" 5000 "image/png") (== i 1) (ui.msg "ph.start" "" "") (ui.msg "ph.sent" "201" "{\"size\":5000,\"type\":\"image/png\"}"))))
   (bytes.contains (ph.page m) "Saved as image/png, 5 KB.")))
 (test ph-accessible (bytes.eq (view.a11y (ph.tree (ph.run (arr 2 i (if (== i 0) (ph.pick "me.png" 5000 "image/png") (ui.msg "ph.start" "" "")))))) ""))
 ; nothing that is not a PNG, JPEG or WebP of at most 1 MB is ever sent
@@ -59,8 +59,8 @@
 
 ; ---- the server: the page rendered by the first step, the module and shim as files, the upload checked again
 (def ph.sniff ((r bytes)) bytes ; the image type the bytes say, "" if none of the accepted ones
-  (if (blob.starts-with r "\x89PNG\r\n\x1a\n") "image/png" (if (blob.starts-with r "\xff\xd8\xff") "image/jpeg"
-    (if (and (blob.starts-with r "RIFF") (bytes.eq (blob-read r 8 4) "WEBP")) "image/webp" ""))))
+  (if (blob.starts-with r "\x89PNG\r\n\x1a\n") "image/png" (blob.starts-with r "\xff\xd8\xff") "image/jpeg"
+    (and (blob.starts-with r "RIFF") (bytes.eq (blob-read r 8 4) "WEBP")) "image/webp" ""))
 (def ph.receive ((q http.request)) http.response
   (let p (multipart.of q "photo")
     (if (not (. multipart.part ok p)) (upload.refuse 1)
@@ -74,12 +74,12 @@
     (miss ()
       (if (and (bytes.eq (. http.request method q) "GET") (bytes.eq (. http.request path q) "/"))
         (html.page 200 (ui.doc "Your photo" (html.empty) "/ui.js" (ui.mount "/photo.wasm" "" (. http.request now q) (view.html (ph.tree (ph.init))))))
-        (if (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/photos")) (ph.receive q)
-          (http.respond 404 "not found\n"))))))
+        (and (bytes.eq (. http.request method q) "POST") (bytes.eq (. http.request path q) "/photos")) (ph.receive q)
+          (http.respond 404 "not found\n")))))
 (def ph.serve ((x http.in)) http.out (http.send (ph.handle (http.parse x))))
 (def ph.t-post ((ctype bytes) (body bytes)) http.request
   (new http.request "POST" "/photos" "" "content-type: multipart/form-data; boundary=B\r\n"
-    (bytes.join (arr 3 i (if (== i 0) "--B\r\ncontent-disposition: form-data; name=\"photo\"; filename=\"a.png\"\r\ncontent-type: " (if (== i 1) (bytes.cat3 ctype "\r\n\r\n" body) "\r\n--B--\r\n")))) 0 "" ""))
+    (bytes.join (arr 3 i (if (== i 0) "--B\r\ncontent-disposition: form-data; name=\"photo\"; filename=\"a.png\"\r\ncontent-type: " (== i 1) (bytes.cat3 ctype "\r\n\r\n" body) "\r\n--B--\r\n"))) 0 "" ""))
 (test ph-server-takes-a-png (let r (ph.receive (ph.t-post "image/png" "\x89PNG\r\n\x1a\nIHDR"))
   (and (== (. http.response status r) 201) (bytes.eq (. http.response body r) "{\"size\":12,\"type\":\"image/png\"}"))))
 (test ph-server-refuses-what-the-page-would (bytes.eq (. http.response body (ph.receive (ph.t-post "text/html" "<script>"))) "{\"errors\":[3]}"))

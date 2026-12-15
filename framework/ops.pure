@@ -26,7 +26,7 @@
   (let n (bytes.split-count h 44)
     (while i 0 n r "" (== (len r) 0)
       (let a (ip.parse (bytes.trim (bytes.split-nth h 44 (- (- n 1) i))))
-        (if (!= (len a) 16) "" (if (and (ip.in-any a trusted) (< i (- n 1))) "" (ip.format a)))))))
+        (if (!= (len a) 16) "" (and (ip.in-any a trusted) (< i (- n 1))) "" (ip.format a))))))
 (def ops.pick (via (peer bytes) (fwd bytes)) bytes (if (and via (> (len fwd) 0)) fwd peer)) ; the header's address only through a trusted proxy
 (def ops.client-ip ((x http.in) (r http.request) (trusted (arr bytes)) (header bytes)) bytes
   (ops.pick (ops.via-proxy x trusted) (ops.peer x) (ops.forwarded (http.header r header) trusted)))
@@ -35,7 +35,7 @@
 ; --log-format formatter (log.stamp) adds the time, the peer, the duration and the bytes sent.  No query string (tokens).
 (def ops.req-id ((x http.in)) bytes (bytes.hex (bytes.slice (. http.in entropy x) 24 32))) ; correlates a log line and an error report
 (def ops.access ((x http.in) (r http.request) (ip bytes) (res http.response)) bytes
-  (bytes.join (arr 5 i (if (== i 0) (http.access-line r res) (if (== i 1) " ip=" (if (== i 2) (http.log-value ip) (if (== i 3) " req=" (ops.req-id x))))))))
+  (bytes.join (arr 5 i (if (== i 0) (http.access-line r res) (== i 1) " ip=" (== i 2) (http.log-value ip) (== i 3) " req=" (ops.req-id x)))))
 (def ops.send ((x http.in) (r http.request) (ip bytes) (res http.response)) http.lout (http.send-logged r res (ops.access x r ip res)))
 (def ops.send-tx ((x http.in) (r http.request) (ip bytes) (t http.tx)) http.dblout (http.send-tx-logged r t (ops.access x r ip (. http.tx res t))))
 
@@ -63,8 +63,8 @@
 
 ; ---- traps: --trap ops.trap answers 500 (409 for a version that cannot run, as http.trap) and logs the reason
 (def ops.trap-line ((x http.in)) bytes
-  (let r (http.parse x) (log.line (arr 6 i (if (== i 0) "level=error" (if (== i 1) (log.kv "error" (if (== (len (. http.in error x)) 0) "stale" (. http.in error x)))
-    (if (== i 2) (log.kv "method" (. http.request method r)) (if (== i 3) (log.kv "path" (. http.request path r)) (if (== i 4) (log.kv "ip" (ops.peer x)) (log.kv "req" (ops.req-id x)))))))))))
+  (let r (http.parse x) (log.line (arr 6 i (if (== i 0) "level=error" (== i 1) (log.kv "error" (if (== (len (. http.in error x)) 0) "stale" (. http.in error x)))
+    (== i 2) (log.kv "method" (. http.request method r)) (== i 3) (log.kv "path" (. http.request path r)) (== i 4) (log.kv "ip" (ops.peer x)) (log.kv "req" (ops.req-id x)))))))
 (def ops.trap ((x http.in)) http.lout (let o (http.trap x) (new http.lout (. http.out out o) (. http.out close o) "" (ops.trap-line x))))
 
 ; ---- tests

@@ -11,17 +11,17 @@
 (sum wn.msg (heading) (zone (z bytes)) (lang) (in (d bytes)) (ago (d bytes)))
 (def wn.tpl (loc (m wn.msg)) bytes
   (if (== loc (i18n.fr)) (case wn.msg m (heading () "À venir") (zone (z) "Heures de %1") (lang () "Langue") (in (d) "dans %1") (ago (d) "il y a %1"))
-  (if (== loc (i18n.de)) (case wn.msg m (heading () "Demnächst") (zone (z) "Zeiten in %1") (lang () "Sprache") (in (d) "in %1") (ago (d) "vor %1"))
-  (if (== loc (i18n.es)) (case wn.msg m (heading () "Próximamente") (zone (z) "Horas en %1") (lang () "Idioma") (in (d) "en %1") (ago (d) "hace %1"))
-  (if (== loc (i18n.pt)) (case wn.msg m (heading () "Em breve") (zone (z) "Horários em %1") (lang () "Idioma") (in (d) "em %1") (ago (d) "há %1"))
-  (if (== loc (i18n.ru)) (case wn.msg m (heading () "Скоро") (zone (z) "Время: %1") (lang () "Язык") (in (d) "через %1") (ago (d) "%1 назад"))
-  (if (== loc (i18n.ja)) (case wn.msg m (heading () "予定") (zone (z) "%1の時刻") (lang () "言語") (in (d) "%1後") (ago (d) "%1前"))
-    (case wn.msg m (heading () "Coming up") (zone (z) "Times in %1") (lang () "Language") (in (d) "in %1") (ago (d) "%1 ago")))))))))
+  (== loc (i18n.de)) (case wn.msg m (heading () "Demnächst") (zone (z) "Zeiten in %1") (lang () "Sprache") (in (d) "in %1") (ago (d) "vor %1"))
+  (== loc (i18n.es)) (case wn.msg m (heading () "Próximamente") (zone (z) "Horas en %1") (lang () "Idioma") (in (d) "en %1") (ago (d) "hace %1"))
+  (== loc (i18n.pt)) (case wn.msg m (heading () "Em breve") (zone (z) "Horários em %1") (lang () "Idioma") (in (d) "em %1") (ago (d) "há %1"))
+  (== loc (i18n.ru)) (case wn.msg m (heading () "Скоро") (zone (z) "Время: %1") (lang () "Язык") (in (d) "через %1") (ago (d) "%1 назад"))
+  (== loc (i18n.ja)) (case wn.msg m (heading () "予定") (zone (z) "%1の時刻") (lang () "言語") (in (d) "%1後") (ago (d) "%1前"))
+    (case wn.msg m (heading () "Coming up") (zone (z) "Times in %1") (lang () "Language") (in (d) "in %1") (ago (d) "%1 ago"))))
 (def wn.t (loc (m wn.msg)) bytes
   (i18n.fill (wn.tpl loc m) (arr 1 i (case wn.msg m (heading () "") (zone (z) z) (lang () "") (in (d) d) (ago (d) d)))))
 (def wn.langs () bytes "en fr de es pt ru ja")
 (def wn.lang-name (k) bytes
-  (if (== k 0) "English" (if (== k 1) "Français" (if (== k 2) "Deutsch" (if (== k 3) "Español" (if (== k 4) "Português" (if (== k 5) "Русский" "日本語")))))))
+  (if (== k 0) "English" (== k 1) "Français" (== k 2) "Deutsch" (== k 3) "Español" (== k 4) "Português" (== k 5) "Русский" "日本語"))
 
 (rec wn.item (title bytes) (at int))
 (rec wn.model (items (arr wn.item)) (loc int) (picked int) (zname bytes) (zone bytes) (now int) (asked bytes))
@@ -33,9 +33,9 @@
 (sum wn.event (none) (env (zname bytes) (loc int)) (zone (name bytes) (r bytes)) (pick (loc int)) (tick))
 (def wn.decode ((e ui.ev)) wn.event ; the parsing: languages, the zone's hex
   (if (ui.is e "env") (make wn.event env (. ui.ev arg e) (i18n.negotiate (. ui.ev value e) (wn.langs) (i18n.en)))
-    (if (ui.is e "wn.zone") (make wn.event zone (. ui.ev value e) (zone.read (. ui.ev value e)))
-      (if (ui.is e "wn.lang") (make wn.event pick (i18n.code (. ui.ev value e)))
-        (if (ui.is e "wn.tick") (make wn.event tick) (make wn.event none))))))
+    (ui.is e "wn.zone") (make wn.event zone (. ui.ev value e) (zone.read (. ui.ev value e)))
+    (ui.is e "wn.lang") (make wn.event pick (i18n.code (. ui.ev value e)))
+    (ui.is e "wn.tick") (make wn.event tick) (make wn.event none)))
 (rec wn.step (model wn.model) (fetch bytes)) ; fetch: a zone name to ask the server for
 (def wn.update ((m wn.model) (e wn.event)) wn.step
   (case wn.event e
@@ -77,7 +77,7 @@
       (let s (wn.update (with wn.model (. wn.in state x) (now now)) (wn.decode e)) (let m (. wn.step model s) (let f (. wn.step fetch s)
         (new wn.out m (ui.out (view.html (wn.tree m))
           (if (> (len f) 0) (ui.one (make ui.fx fetch "wn.zone" "GET" (bytes.concat "/zone?name=" (http.pct-encode f)) "" ""))
-            (if (ui.is e "wn.tick") (ui.one (make ui.fx after 60000 "wn.tick")) (ui.none))))))))))))
+            (ui.is e "wn.tick") (ui.one (make ui.fx after 60000 "wn.tick")) (ui.none)))))))))))
 
 ; ---- tests
 (def wn.flags () bytes "{\"lang\":\"en\",\"items\":[{\"title\":\"Team call\",\"at\":1765652400000},{\"title\":\"Launch\",\"at\":1765900800000}]}")
@@ -104,16 +104,16 @@
 
 ; ---- the server: the page in the request's language, and zone records
 (def wn.items ((now int)) bytes ; three things to come and one past, around the request's time
-  (let h 3600000 (json.bytes (json.obj (json.f "items" (json.list (arr 4 i (let t (+ now (if (== i 0) (* 3 h) (if (== i 1) (* 26 h) (if (== i 2) (* 200 h) (* -50 h)))))
-    (json.obj (json.f+ (json.f "title" (json.str (if (== i 0) "Team call" (if (== i 1) "Launch" (if (== i 2) "Offsite" "Retro"))))) (json.f "at" (json.int t))))))))))))
+  (let h 3600000 (json.bytes (json.obj (json.f "items" (json.list (arr 4 i (let t (+ now (if (== i 0) (* 3 h) (== i 1) (* 26 h) (== i 2) (* 200 h) (* -50 h)))
+    (json.obj (json.f+ (json.f "title" (json.str (if (== i 0) "Team call" (== i 1) "Launch" (== i 2) "Offsite" "Retro"))) (json.f "at" (json.int t))))))))))))
 (def wn.handle ((q http.request)) http.response
   (case assets.hit (assets.try q "ui")
     (hit (r) r)
     (miss () (let p (. http.request path q) (if (not (bytes.eq (. http.request method q) "GET")) (http.respond 405 "")
-      (if (bytes.eq p "/zone") (http.text 200 (zone.hex-of (http.query q "name")))
-        (if (bytes.eq p "/")
+      (bytes.eq p "/zone") (http.text 200 (zone.hex-of (http.query q "name")))
+        (bytes.eq p "/")
           (let loc (i18n.negotiate (http.header q "accept-language") (wn.langs) (i18n.en)) (let now (. http.request now q)
             (let flags (bytes.cat3 "{\"lang\":\"" (i18n.tag loc) (bytes.concat "\"," (bytes.slice (wn.items now) 1 1000000)))
               (html.page 200 (ui.doc "Coming up" (html.empty) "/ui.js" (ui.mount "/when.wasm" flags now (view.html (wn.tree (with wn.model (wn.boot flags) (now now))))))))))
-          (http.respond 404 "not found\n"))))))))
+          (http.respond 404 "not found\n"))))))
 (def wn.serve ((x http.in)) http.out (http.send (wn.handle (http.parse x))))

@@ -9,9 +9,9 @@
   (let w (sys.words line) (let a (get w 0 "") (let op (get w 1 "") (let b (get w 2 "")
     (if (or (!= (len w) 3) (or (not (bytes.is-int a)) (or (not (bytes.is-int b)) (!= (len op) 1)))) "? expected A OP B"
       (let x (bytes.parse-int a) (let y (bytes.parse-int b) (let c (bget op 0 0)
-        (if (== c 43) (bytes.format-int (+ x y)) (if (== c 45) (bytes.format-int (- x y)) (if (== c 42) (bytes.format-int (* x y))
-          (if (and (or (== c 47) (== c 37)) (== y 0)) "? division by zero"
-            (if (== c 47) (bytes.format-int (/ x y)) (if (== c 37) (bytes.format-int (% x y)) "? unknown operator")))))))))))))))
+        (if (== c 43) (bytes.format-int (+ x y)) (== c 45) (bytes.format-int (- x y)) (== c 42) (bytes.format-int (* x y))
+          (and (or (== c 47) (== c 37)) (== y 0)) "? division by zero"
+          (== c 47) (bytes.format-int (/ x y)) (== c 37) (bytes.format-int (% x y)) "? unknown operator"))))))))))
 (def calc.main ((x calc.in)) calc.out
   (if (== (. calc.in step x) 0) (new calc.out "" 1 "" 4096 1)
     (let text (bytes.concat (. calc.in state x) (. calc.in chunk x)) (let ls (sys.split text 10) (let n (- (len ls) 1) ; the last piece is an unfinished line
