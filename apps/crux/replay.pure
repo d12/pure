@@ -2,7 +2,7 @@
 ; The port's adapter for tools/replay.py (docs/porting-equivalence.md): a request recorded from Crux's request specs,
 ; replayed through `handle` with the settings Crux's test environment has.  The signed-in user becomes the session
 ; cookie Crux's sign-in sets, ahead of the request's other cookies; a guest sends none.
-(def rp.cfg () config (new config "http://www.example.com" "public" "test-google-client-id" "test.apple.service.id" "" 0 "https://imagedelivery.net/ACCOUNT_HASH/"))
+(def rp.cfg () config (new config "http://www.example.com" "public" "test-google-client-id" "test.apple.service.id" "" 0 "https://imagedelivery.net/ACCOUNT_HASH/" 1))
 (def rp.cookie (uid (other bytes)) bytes ; the session cookie, before the request's other cookies (a language preference)
   (let me (if (<= uid 0) "" (bytes.cat3 (cookie-name) "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999))))
     (let v (if (and (> (len me) 0) (> (len other) 0)) (bytes.cat3 me "; " other) (bytes.concat me other))

@@ -2,7 +2,7 @@
 ; Tests of the Crux port: a small gym, its grades, walls, climbs and two climbers, and requests through `handle`
 ; as the React app makes them.  Load after apps/crux/crux.pure and its libraries.
 
-(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "https://images.example/"))
+(def t-cfg () config (new config "https://crux.example" "public" "g-client" "com.example.web" "" 0 "https://images.example/" 0))
 (def cookie-for (uid) bytes (bytes.cat3 "cookie: " (cookie-name) (bytes.cat3 "=" (session.encode (cookie-name) (session.new "0123456789abcdef" (bytes.format-int uid) 99999999999999)) "\r\n")))
 (def call ((d db) (m bytes) (path bytes) (query bytes) (headers bytes) (body bytes)) http.tx
   (handle d (new http.request m path query headers body 1765000000000 "0123456789abcdef0123456789abcdef" "") (t-cfg)))

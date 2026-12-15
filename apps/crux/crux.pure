@@ -8,7 +8,7 @@
 ;     --config apps/crux/crux.conf --files public=PATH/TO/crux-app/public --key session=KEYFILE --key apple=AuthKey.p8 \
 ;     --endpoint oidc.google=https://www.googleapis.com --endpoint oidc.apple=https://appleid.apple.com
 
-(rec config (base-url bytes) (files bytes) (google-client-id bytes) (apple-service-id bytes) (vapid-public-key bytes) (dev-sign-in int) (images-url bytes))
+(rec config (base-url bytes) (files bytes) (google-client-id bytes) (apple-service-id bytes) (vapid-public-key bytes) (dev-sign-in int) (images-url bytes) (api-gym-limits-off int))
 ; one request: the database, the request, the viewer (users.id, -1 the guest) and the settings
 (rec cx (db db) (q http.request) (uid int) (c config))
 
