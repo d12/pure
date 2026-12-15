@@ -14,7 +14,7 @@ For each trace:
      the row mapping losing something (fidelity), not behaviour.
 Exit status 0 when every trace matches.  docs/porting-equivalence.md has the method.
 """
-import argparse, glob, json, os, re, secrets, shutil, subprocess, sys, tempfile
+import argparse, base64, glob, json, os, re, secrets, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -73,7 +73,9 @@ def tables_of(text):
 
 
 def pstr(s):
-    return '"' + "".join(c if c.isalnum() or c in " -_./:%=&+,;@" else "".join(f"\\x{b:02x}" for b in c.encode()) for c in s) + '"'
+    """a Pure bytes literal of str or bytes"""
+    b = s.encode() if isinstance(s, str) else s
+    return '"' + "".join(chr(c) if chr(c).isalnum() and c < 128 or chr(c) in " -_./:%=&+,;@" else f"\\x{c:02x}" for c in b) + '"'
 
 
 def jdiff(a, b, path, ignore, out):
@@ -137,9 +139,13 @@ def run(trace, a, cols, files, keys):
         res["error"] = "load: " + err[-600:]
         return res
     q = tr["request"]
-    hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie")
+    # the old app's own session cookie is left out (the adapter signs the user in its own way); other cookies (a
+    # language preference) are passed on
+    cookies = "; ".join(c.strip() for c in q["headers"].get("cookie", "").split(";") if c.strip() and not c.strip().startswith(a.session_cookie + "="))
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie") + (f"cookie: {cookies}\r\n" if cookies else "")
+    body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
     form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
-            f"{pstr(q['body'])} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
+            f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
     try:
         out = query(files, os.path.join(tmp, "pre"), keys, form)
         rails_post = tables_of(query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))"))
@@ -182,6 +188,7 @@ def main():
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
+    ap.add_argument("--session-cookie", default="_crux_app_session", help="the old app's session cookie, not passed on")
     ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
