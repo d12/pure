@@ -16,7 +16,8 @@ CATALOGS = [("frontend/splash/api_errors_gym", "frontend.splash.api_errors_gym."
             ("frontend/app/teams", "frontend.app.teams.messages.server.", "tmsg."),
             ("frontend/app/teams", "frontend.app.teams.chat.errors.", "tchat.err."), ("frontend/app/teams", "frontend.app.teams.chat.server.", "tchat."),
             ("frontend/app/teams", "frontend.app.teams.medical.notifications.", "tmed."),
-            ("frontend/app/teams", "frontend.app.teams.exercises.defaults.", "tex.")]  # Teams::Messages.t  # Teams::ErrorCopy.t  # notification descriptions  # GymApiErrors#gym_error
+            ("frontend/app/teams", "frontend.app.teams.exercises.defaults.", "tex."),
+            ("frontend/app/teams", "frontend.app.teams.assignments.notification.", "tan.")]  # Teams::Messages.t  # Teams::ErrorCopy.t  # notification descriptions  # GymApiErrors#gym_error
 EXTRA = [("frontend/app/competitions", "frontend.app.competitions.leaderboard.hidden_climber")]  # Teams::MinorPrivacy's "@Hidden climber"
 HERE = os.path.dirname(os.path.abspath(__file__))
 

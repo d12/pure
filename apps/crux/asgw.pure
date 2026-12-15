@@ -352,7 +352,7 @@
   (let q (. cx q x)
     (if (or (route.post q "/api/gyms/:gym/teams/:team/assignments") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/update") (route.post q "/api/gyms/:gym/teams/:team/assignments/:id/publish"))
       (asgw-route x)
-      (profile-calls x))))
+      (asgt-calls x))))
 (def asgw-route ((x cx)) http.tx
   (let tid (team-at x) (let q (. cx q x)
     (if (<= tid 0) (team-gate x tid)
