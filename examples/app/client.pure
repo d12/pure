@@ -10,22 +10,78 @@
 ; people the viewer follows arrive on the feed channel (/cable) and the island fetches its slice again (GET /sync).
 ; There is no hand-written API: only a call's arguments cross, and the server decides as the session's user.
 ;   pure wasm examples/app/client.pure -o DIR/feed.wasm --step fc.main --gzip   (tools/bundle.py: bundle "feed")
-(rec fc.model (me int) (v view) (base db) (box outbox.state) (draft bytes) (problem int) (now int) (tok bytes))
-(def fc.boot ((flags bytes)) fc.model ; flags: {"me","loc","zone" (hex record),"slice" (sync.pack),"device","csrf"}
-  (new fc.model (json.get-int flags "me" -1) (new view (json.get-int flags "loc" (i18n.en)) (zone.read (json.get-str flags "zone")))
-    (sync.unpack (json.get-str flags "slice")) (outbox.new (json.get-str flags "device")) "" 0 0 (json.get-str flags "csrf")))
-(def fc.flags ((s db) uid (tok bytes) (v view) (device bytes)) bytes ; the server's side of fc.boot, over the viewer's slice
+;; Screens (feed.pure, scr): the island shows the timeline, its later pages and each author's posts, by URL.  Each
+; screen renders from its own slice: the timeline's first page from `base` (with the queued calls replayed over it),
+; the one shown otherwise from `cur`, and the others wait as text (sync.pack) in the cache `pages`, filled ahead of the click: a link sends fc.pre when the pointer comes over it or
+; it scrolls into view (framework/ui-y.js, data-pre), and the island asks for every screen it lacks in one GET
+; /sync?s=URL,URL.  A click (fc.go) on a cached screen shows it at once; on another it waits for that answer.
+(rec fc.page (url bytes) (text bytes) (at int)) ; text: the slice as sent (an array of dbs is outside the proof fragment); at: when it arrived (0: with the page)
+(rec fc.model (me int) (v view) (base db) (box outbox.state) (draft bytes) (problem int) (now int) (tok bytes)
+  (url bytes) (cur db) (pages (arr fc.page)) (asked bytes) (going bytes) (push int)) ; asked: "URL," per screen asked for; going: the URL clicked, waiting
+(def fc.no-page () fc.page (new fc.page "" "" 0))
+(def fc.boot ((flags bytes)) fc.model ; flags: {"me","loc","zone" (hex record),"url","slice" (sync.pack),"device","csrf"}
+  (let u (json.get-str flags "url") (let x (json.get-str flags "slice") (let s (sync.unpack x) (let top (fc.top u)
+    (new fc.model (json.get-int flags "me" -1) (new view (json.get-int flags "loc" (i18n.en)) (zone.read (json.get-str flags "zone")))
+      (if top s (db-empty)) (outbox.new (json.get-str flags "device")) "" 0 0 (json.get-str flags "csrf")
+      u (if top (db-empty) s) (arr (if top 0 1) i (new fc.page u x 0)) "" "" 0))))))
+(def fc.flags ((s db) uid (tok bytes) (v view) (device bytes) (u bytes)) bytes ; the server's side of fc.boot, over the screen's slice
   (json.bytes (json.obj (jf+ (jf+ (jf+ (jf "me" (json.int uid)) (jf "loc" (json.int (. view loc v)))) (jf+ (jf "zone" (json.str (bytes.hex (. view zone v)))) (jf "slice" (json.str (sync.pack s)))))
-    (jf+ (jf "device" (json.str device)) (jf "csrf" (json.str tok)))))))
+    (jf+ (jf+ (jf "device" (json.str device)) (jf "csrf" (json.str tok))) (jf "url" (json.str u)))))))
 ; what the page shows: the slice from the last answer with the calls still queued run over it, in order
 (def fc.shown ((m fc.model)) db
   (let cs (sync.calls (. fc.model box m)) (for i 0 (min (len cs) 1000) d (. fc.model base m) (run-db d (. fc.model me m) (act-of (get cs i "")) (. fc.model now m)))))
+(def fc.top ((u bytes)) (bytes.eq u "/"))
+(def fc.find ((m fc.model) (u bytes)) (let ps (. fc.model pages m) (for i 0 (len ps) f -1 (if (bytes.eq (. fc.page url (get ps i (fc.no-page))) u) i f))))
+(def fc.has ((m fc.model) (u bytes)) (or (fc.top u) (>= (fc.find m u) 0)))
+(def fc.stale ((m fc.model) (u bytes)) ; a cached screen older than 30 s is shown, and fetched again
+  (let a (. fc.page at (get (. fc.model pages m) (fc.find m u) (fc.no-page))) (and (> a 0) (> (- (. fc.model now m) a) 30000))))
+(def fc.text ((m fc.model) (u bytes)) bytes (. fc.page text (get (. fc.model pages m) (fc.find m u) (fc.no-page))))
+(def fc.put ((m fc.model) (u bytes) (x bytes)) fc.model ; a screen's slice from the server; a full cache (12) starts again
+  (if (fc.top u) (with fc.model m (base (sync.unpack x))) (let ps (. fc.model pages m) (let i (fc.find m u) (let p (new fc.page u x (max 1 (. fc.model now m)))
+    (with fc.model m (pages (if (>= i 0) (set ps i p) (< (len ps) 12) (list.push<fc.page> ps p) (arr 1 j p)))
+      (cur (if (bytes.eq u (. fc.model url m)) (sync.unpack x) (. fc.model cur m)))))))))
+(def fc.in-list ((l bytes) (u bytes)) (bytes.contains (bytes.cat3 "," l ",") (bytes.cat3 "," u ","))) ; l: URLs, comma-separated
+(def fc.asked ((m fc.model) (u bytes)) (fc.in-list (. fc.model asked m) u))
+; ask for the screens in us (space-separated) that are not cached or asked for already (all of them if force), at
+; most 16, in one request
+(rec fc.ask (model fc.model) (fx (arr ui.fx)))
+(def fc.request ((m fc.model) (us bytes) force) fc.ask
+  (let want (for i 0 (min 32 (+ 1 (bytes.count-byte us 32))) w "" (let u (bytes.split-nth us 32 i)
+      (if (or (or (== (len u) 0) (>= (bytes.count-byte w 44) 15)) (or (fc.in-list w u)
+          (and (not force) (or (fc.has m u) (fc.asked m u))))) w (if (== (len w) 0) u (bytes.cat3 w "," u)))))
+    (if (== (len want) 0) (new fc.ask m (ui.none))
+      (new fc.ask (with fc.model m (asked (bytes.cat3 (. fc.model asked m) want ",")))
+        (ui.one (make ui.fx fetch "fc.got" "GET" (bytes.concat "/sync?s=" want) "" ""))))))
+; open screen u: at once if cached (fetched again behind it if stale), else when its slice arrives.  push: a click
+; (the URL is pushed) or the back button (the browser has moved already)
+(def fc.open ((m fc.model) (u bytes) push) fc.ask
+  (if (bytes.eq u (. fc.model url m)) (new fc.ask (with fc.model m (going "")) (ui.none))
+    (fc.has m u) (let a (fc.request (with fc.model m (url u) (going "") (cur (if (fc.top u) (. fc.model cur m) (sync.unpack (fc.text m u))))) u (fc.stale m u))
+      (new fc.ask (. fc.ask model a) (if push (list.concat<ui.fx> (ui.one (make ui.fx go u)) (. fc.ask fx a)) (. fc.ask fx a))))
+    (fc.request (with fc.model m (going u) (push push)) u 0)))
+;; an answer to GET /sync (feed.pure, sync-get): the request's URLs, then each screen's slice, into the cache.  The
+; screen clicked opens, or loads as a page if the island cannot show it, or is asked for again if the answer left it
+; out (its size cap).  A failed request forgets what was asked for, so a later hover or click asks again.
+(def fc.drop ((asked bytes) (q bytes)) bytes ; asked without the URLs in q
+  (for i 0 (min 64 (bytes.count-byte asked 44)) o "" (let a (bytes.split-nth asked 44 i) (if (fc.in-list q a) o (bytes.cat3 o a ",")))))
+(def fc.got ((m fc.model) st (body bytes)) fc.ask
+  (let ss (outbox.strings body) (let q (get ss 0 "") (let n (/ (- (len ss) 1) 2) (let g (. fc.model going m) (let ok (== st 200)
+    (let m2 (for i 0 n mm (with fc.model m (asked (if ok (fc.drop (. fc.model asked m) q) ""))) (let x (get ss (+ (* 2 i) 2) "")
+        (if (== (len x) 0) mm (fc.put mm (get ss (+ (* 2 i) 1) "") x))))
+      (if (or (== (len g) 0) (and ok (not (fc.in-list q g)))) (new fc.ask m2 (ui.none))
+        (fc.has m2 g) (fc.open (with fc.model m2 (going "")) g (. fc.model push m))
+        (not ok) (new fc.ask (with fc.model m2 (going "")) (ui.none))
+        (for i 0 n h 0 (or h (bytes.eq (get ss (+ (* 2 i) 1) "") g))) (new fc.ask (with fc.model m2 (going "")) (ui.one (make ui.fx load g)))
+        (fc.request m2 g 0)))))))))
 
-(sum fc.event (none) (input (v bytes)) (add) (box (e outbox.event)) (slice (status int) (body bytes)) (live (s ui.sock)))
+(sum fc.event (none) (input (v bytes)) (add) (box (e outbox.event)) (got (status int) (body bytes)) (live (s ui.sock))
+  (go (url bytes)) (pre (urls bytes)) (back (url bytes)))
 (def fc.decode ((e ui.ev)) fc.event
-  (if (ui.is e "fc.input") (make fc.event input (. ui.ev value e)) (ui.is e "fc.add") (make fc.event add)
-    (ui.is e "fc.slice") (make fc.event slice (ui.arg e) (. ui.ev value e)) (ui.is e "fc.live") (make fc.event live (ui.sock-of "fc.live" e))
-      (make fc.event box (outbox.decode "fc" e))))
+  (let x (. ui.ev value e)
+    (if (ui.is e "fc.input") (make fc.event input x) (ui.is e "fc.add") (make fc.event add)
+      (ui.is e "fc.got") (make fc.event got (ui.arg e) x) (ui.is e "fc.live") (make fc.event live (ui.sock-of "fc.live" e))
+      (ui.is e "fc.go") (make fc.event go x) (ui.is e "fc.pre") (make fc.event pre x) (ui.is e "url") (make fc.event back x)
+        (make fc.event box (outbox.decode "fc" e)))))
 (rec fc.step (model fc.model) (box outbox.step) (fx (arr ui.fx)))
 ; problem: 0 none, 1 or 2 the post table's rule (post.rule-index + 1) the island found before sending, 3 the server refused
 (def fc.answered ((m fc.model) (s outbox.step)) fc.step ; a call answered: the server's slice replaces the island's
@@ -35,6 +91,7 @@
 (def fc.rule ((m fc.model) (body bytes)) ; the post table's checks, on the post this call would save: 0 if it passes
   (let p (new post 0 (. fc.model me m) (. fc.model now m) body) (let d (. fc.model base m)
     (if (post.ok d p) 0 (+ 1 (if (post.ok.body-length d p) 1 0))))))
+(def fc.then ((m fc.model) (a fc.ask)) fc.step (new fc.step (. fc.ask model a) (outbox.stay (. fc.model box m)) (. fc.ask fx a)))
 (def fc.update ((m fc.model) (e fc.event)) fc.step
   (case fc.event e
     (none () (fc.answered m (outbox.update (. fc.model box m) (make outbox.event none))))
@@ -42,10 +99,13 @@
     (add () (let w (fc.rule m (. fc.model draft m)) (if (> w 0) (new fc.step (with fc.model m (problem w)) (outbox.stay (. fc.model box m)) (ui.none))
       (fc.answered (with fc.model m (draft "") (problem 0)) (outbox.update (sync.send (. fc.model box m) (act-bytes (make act post (. fc.model draft m)))) (make outbox.event none))))))
     (box (b) (fc.answered m (outbox.update (. fc.model box m) b)))
-    (slice (st body) (new fc.step (if (== st 200) (with fc.model m (base (sync.unpack body))) m) (outbox.stay (. fc.model box m)) (ui.none)))
-    (live (s) (new fc.step m (outbox.stay (. fc.model box m)) (case ui.sock s
-      (open () (ui.one (make ui.fx say "fc.live" (bytes.cat3 "{\"command\":\"subscribe\",\"channel\":\"feed\",\"after\":" (bytes.format-int (- (post.next-id (. fc.model base m)) 1)) "}"))))
-      (message (t) (ui.one (make ui.fx fetch "fc.slice" "GET" "/sync" "" ""))) (none () (ui.none)) (closed (c) (ui.none)))))))
+    (got (st body) (fc.then m (fc.got m st body)))
+    (go (u) (fc.then m (fc.open m u 1)))
+    (back (u) (fc.then m (fc.open m u 0)))
+    (pre (us) (fc.then m (fc.request m us 0)))
+    (live (s) (case ui.sock s ; a new post on the feed channel (not welcome or confirm): the timeline and the screen shown are fetched again
+      (open () (new fc.step m (outbox.stay (. fc.model box m)) (ui.one (make ui.fx say "fc.live" (bytes.cat3 "{\"command\":\"subscribe\",\"channel\":\"feed\",\"after\":" (bytes.format-int (- (post.next-id (. fc.model base m)) 1)) "}")))))
+      (message (t) (fc.then m (fc.request m (if (bytes.contains t "\"message\"") (bytes.cat3 "/ " (. fc.model url m) "") "") 1))) (none () (fc.then m (fc.request m "" 0))) (closed (c) (fc.then m (fc.request m "" 0)))))))
 
 (def fc.words (loc k) bytes ; the island's own words (the rest are the page's catalog, t)
   (bytes.split-nth (if (== loc (i18n.fr)) "Publier|1 à 280 octets|pas seulement des espaces|refusé par le serveur|Hors ligne : en attente|Envoi…"
@@ -54,15 +114,19 @@
   (let b (. fc.model box m) (let n (outbox.count b) (let loc (. view loc (. fc.model v m))
     (if (> (. fc.model problem m) 0) (fc.words loc (. fc.model problem m))
       (== n 0) "" (not (. outbox.state online b)) (bytes.cat3 (fc.words loc 4) " " (bytes.format-int n)) (fc.words loc 5))))))
-(def fc.view ((m fc.model)) html
+(def fc.form ((m fc.model)) html
   (let loc (. view loc (. fc.model v m))
+    (html.el "form" (html.attrs3 (html.attr "method" "post") (html.attr "action" "/new") (ui.on "fc.add"))
+      (html.cat4 (html.hidden "authenticity_token" (. fc.model tok m))
+        (html.el "textarea" (html.attrs3 (html.attr "name" "body") (html.attr "maxlength" "280") (ui.on "fc.input")) (html.text (. fc.model draft m)))
+        (html.button (fc.words loc 0))
+        (html.el "p" (html.attrs+ (html.attr "role" "status") (html.attr "class" "sync")) (html.text (fc.status m)))))))
+(def fc.page-of ((m fc.model) (d db)) html ; the screen m is on, rendered from d (the server's page without the island: the real db)
+  (let u (. fc.model url m)
     (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "csrf-token") (html.attr "content" (. fc.model tok m))))
-      (html.el "form" (html.attrs3 (html.attr "method" "post") (html.attr "action" "/new") (ui.on "fc.add"))
-        (html.cat4 (html.hidden "authenticity_token" (. fc.model tok m))
-          (html.el "textarea" (html.attrs3 (html.attr "name" "body") (html.attr "maxlength" "280") (ui.on "fc.input")) (html.text (. fc.model draft m)))
-          (html.button (fc.words loc 0))
-          (html.el "p" (html.attrs+ (html.attr "role" "status") (html.attr "class" "sync")) (html.text (fc.status m)))))
-      (timeline (fc.shown m) (. fc.model me m) (. fc.model v m)))))
+      (if (fc.top u) (fc.form m) (html.empty))
+      (html.el "div" (html.attr "aria-busy" (if (> (len (. fc.model going m)) 0) "true" "false")) (screen d (. fc.model me m) (scr-at u) (. fc.model v m))))))
+(def fc.view ((m fc.model)) html (fc.page-of m (if (fc.top (. fc.model url m)) (fc.shown m) (. fc.model cur m))))
 
 (rec fc.in (state fc.model) (in bytes) (now int))
 (rec fc.out (state fc.model) (out bytes))
@@ -73,38 +137,69 @@
       (let s (fc.update m (fc.decode e)) (let n (. fc.step model s)
         (new fc.out n (ui.out (fc.view n) (list.concat<ui.fx> (outbox.fx "fc" (. fc.model box m) (. fc.step box s)) (. fc.step fx s))))))))))
 ; the server's side: the island inside the signed-in page, its first view rendered here (the module's first step)
-(def fc.island ((d db) uid (tok bytes) (v view) (device bytes)) html
-  (let i (island-of d uid) (let flags (fc.flags (. island slice i) uid tok v device)
+(def fc.island ((d db) uid (tok bytes) (v view) (device bytes) (s scr)) html
+  (let u (scr-url s) (let i (island-of d uid s) (let flags (fc.flags (. island slice i) uid tok v device u)
     (if (. island agrees i) (ui.mount "/feed.wasm" flags 0 (fc.view (fc.boot flags)))
-      (fc.view (with fc.model (fc.boot flags) (base d)))))))
+      (fc.page-of (fc.boot flags) d))))))
 
 ; ---- tests: the island driven by messages, against the feed's own fixtures (world: ada session 1, bob 2 follows ada)
-(def fc.t-boot (uid) fc.model (fc.boot (fc.flags (home-slice (world) uid) uid "tok" (new view (i18n.en) (zone.utc)) "dev")))
+(def fc.t-boot (uid) fc.model (fc.boot (fc.flags (home-slice (world) uid) uid "tok" (new view (i18n.en) (zone.utc)) "dev" "/")))
+(def fc.t-home () scr (make scr home (top)))
 (def fc.t-step ((m fc.model) (msg bytes)) fc.model (. fc.out state (fc.main (new fc.in m msg 9000))))
 (def fc.t-page ((m fc.model)) bytes (html.bytes (fc.view m)))
 (def fc.t-post ((m fc.model) (t bytes)) fc.model (fc.t-step (fc.t-step m (ui.msg "fc.input" "" t)) (ui.msg "fc.add" "" "")))
-(def fc.t-line ((m fc.model)) bytes (html.bytes (timeline (fc.shown m) (. fc.model me m) (. fc.model v m)))) ; the timeline as the page shows it
+(def fc.t-line ((m fc.model)) bytes (html.bytes (timeline (fc.shown m) (. fc.model me m) (. fc.model v m) (top)))) ; the timeline as the page shows it
 (test fc-slice-renders-like-the-server ; the island's timeline from its slice is the server's from the whole database
-  (and (bytes.eq (html.bytes (timeline (home-slice (world) 2) 2 (new view (i18n.en) (zone.utc)))) (html.bytes (timeline (world) 2 (new view (i18n.en) (zone.utc)))))
-    (bytes.eq (html.bytes (timeline (home-slice (world) 1) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))) (html.bytes (timeline (world) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")))))))
+  (and (bytes.eq (html.bytes (timeline (home-slice (world) 2) 2 (new view (i18n.en) (zone.utc)) (top))) (html.bytes (timeline (world) 2 (new view (i18n.en) (zone.utc)) (top))))
+    (bytes.eq (html.bytes (timeline (home-slice (world) 1) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")) (top))) (html.bytes (timeline (world) 1 (new view (i18n.fr) (zone.of "Asia/Tokyo")) (top))))))
 (test fc-slice-keeps-secrets (let s (home-slice (world) 2) ; no password hash, no session, no email, no one else's timeline
   (and (bytes.eq (. user pw (user.get s 1)) "") (and (== (token.count s) 0) (and (== (email.count s) 0) (== (inbox.user.count s 3) 0))))))
 (test fc-slice-is-what-was-read ; computed from the reads: they agree on it, and the rule drops what the post's fan-out read
-  (let d (world) (let w (db-watch d) (let raw (db-seen w (island-reads w 1)) (let s (home-slice d 1)
-    (and (and (. island agrees (island-of d 1)) (. island agrees (island-of d 2)))
+  (let d (world) (let w (db-watch d) (let raw (db-seen w (island-reads w 1 (fc.t-home))) (let s (home-slice d 1)
+    (and (and (. island agrees (island-of d 1 (fc.t-home))) (. island agrees (island-of d 2 (fc.t-home))))
       (and (follows.has raw 2 1) (and (not (follows.has s 2 1)) (and (== (db-count s) 6) (post.has s 1))))))))))
 (test fc-post-shows-at-once (let m (fc.t-post (fc.t-boot 2) "fresh <b>news</b>")
   (and (bytes.contains (fc.t-page m) "bob</a>: fresh &lt;b&gt;news&lt;/b&gt;") (and (== (outbox.count (. fc.model box m)) 1) (bytes.contains (fc.t-page m) "3 posts")))))
 (test fc-server-answer-replaces-the-slice ; the answer is the server's slice after the same call: the timeline shown is unchanged
   (let m (fc.t-post (fc.t-boot 1) "third") (let o (sync-post (world) 1 (new req "POST" "/sync" "" (. outbox.item body (outbox.head (. fc.model box m))) "" 9000 "" "" "" "" "" "" "" 0))
     (let m2 (fc.t-step m (ui.msg "fc.sent" (bytes.format-int (http.status (. res http o))) (http.body (. res http o))))
-      (and (== (outbox.count (. fc.model box m2)) 0) (and (bytes.eq (fc.t-line m2) (fc.t-line m)) (bytes.eq (html.bytes (timeline (. res db o) 1 (. fc.model v m2))) (html.bytes (timeline (fc.shown m2) 1 (. fc.model v m2))))))))))
+      (and (== (outbox.count (. fc.model box m2)) 0) (and (bytes.eq (fc.t-line m2) (fc.t-line m)) (bytes.eq (html.bytes (timeline (. res db o) 1 (. fc.model v m2) (top))) (html.bytes (timeline (fc.shown m2) 1 (. fc.model v m2) (top))))))))))
 (test fc-refuses-what-the-table-refuses (let m (fc.t-post (fc.t-boot 2) "   ")
   (and (== (outbox.count (. fc.model box m)) 0) (and (== (. fc.model problem m) 2) (bytes.contains (fc.t-page m) "not only spaces")))))
 (test fc-offline-waits (let m (fc.t-post (fc.t-step (fc.t-boot 2) (ui.msg "net" "0" "")) "later")
   (and (bytes.contains (fc.t-page m) "Offline: waiting 1") (bytes.contains (fc.t-page m) "bob</a>: later"))))
-(test fc-server-view-is-the-first-step (let flags (fc.flags (home-slice (world) 2) 2 "tok" (new view (i18n.en) (zone.utc)) "dev")
+(test fc-server-view-is-the-first-step (let flags (fc.flags (home-slice (world) 2) 2 "tok" (new view (i18n.en) (zone.utc)) "dev" "/")
   (bytes.eq (ui.view-of (. fc.out out (fc.main (new fc.in (fc.boot "") (ui.init flags) 0)))) (html.bytes (fc.view (fc.boot flags))))))
+;; screens: a world where ada has 25 posts, so the timeline and her posts have a second page
+(def fc.t-many () db (for i 0 23 d (world) (post-as d 1 (bytes.concat "n" (bytes.format-int i)) (+ 6000 i))))
+(def fc.t-get ((d db) uid (q bytes)) bytes (http.body (. res http (sync-get d uid (new req "GET" "/sync" (bytes.concat "s=" q) "" "" 9000 "" "" "" "" "" "" "" 0)))))
+(def fc.t-boot-in ((d db) uid) fc.model (fc.boot (fc.flags (home-slice d uid) uid "tok" (new view (i18n.en) (zone.utc)) "dev" "/")))
+(test fc-screens-render-like-the-server ; each screen from its own slice is the server's page from the whole database
+  (let d (fc.t-many) (let v (new view (i18n.en) (zone.utc)) (for k 0 4 ok 1 (and ok (let sc (scr-at (bytes.split-nth "/u/ada /u/ada?before=6 /?before=7 /u/zed" 32 k))
+    (let i (island-of d 2 sc) (and (. island agrees i) (bytes.eq (html.bytes (screen (. island slice i) 2 sc v)) (html.bytes (screen d 2 sc v)))))))))))
+(test fc-screen-links-page-on (let d (fc.t-many) (let v (new view (i18n.en) (zone.utc)) (let h (html.bytes (screen d 2 (fc.t-home) v))
+  (and (bytes.contains h "<a href=\"/u/ada\" data-ev=\"fc.go\" data-pre=\"fc.pre\">ada</a>")
+    (and (bytes.contains h "href=\"/?before=") (not (bytes.contains (html.bytes (screen d 2 (scr-at "/u/bob") v)) "class=\"older\""))))))))
+(test fc-preload-then-open ; links seen: one request for both screens; a click on one opens it at once, with no request
+  (let d (fc.t-many) (let m (fc.t-boot-in d 2) (let m1 (fc.update m (make fc.event pre "/u/ada /u/bob /u/ada"))
+    (let m2 (fc.update (. fc.step model m1) (make fc.event pre "/u/ada")) ; asked already: no second request
+      (let m3 (fc.update (. fc.step model m2) (make fc.event got 200 (fc.t-get d 2 "/u/ada,/u/bob")))
+        (let m4 (fc.update (. fc.step model m3) (make fc.event go "/u/ada")) (let p (html.bytes (fc.view (. fc.step model m4)))
+          (and (bytes.eq (ui.fx-of (ui.out (html.empty) (. fc.step fx m1))) "[[\"fetch\",\"fc.got\",\"GET\",\"/sync?s=/u/ada,/u/bob\",\"\",\"\"]]")
+            (and (== (len (. fc.step fx m2)) 0) (and (bytes.eq (ui.fx-of (ui.out (html.empty) (. fc.step fx m4))) "[[\"go\",\"/u/ada\"]]")
+              (and (bytes.contains p "<h2>ada</h2>") (and (not (bytes.contains p "<textarea")) (bytes.eq (. fc.model asked (. fc.step model m3)) ""))))))))))))))
+(test fc-click-waits-for-its-screen ; not fetched ahead: the click asks, the page stays until the answer, then opens
+  (let d (fc.t-many) (let m1 (fc.update (fc.t-boot-in d 2) (make fc.event go "/?before=7"))
+    (let busy (html.bytes (fc.view (. fc.step model m1))) (let m2 (fc.update (. fc.step model m1) (make fc.event got 200 (fc.t-get d 2 "/?before=7")))
+      (and (bytes.contains busy "aria-busy=\"true\"") (and (bytes.contains busy "<textarea")
+        (and (bytes.eq (ui.fx-of (ui.out (html.empty) (. fc.step fx m2))) "[[\"go\",\"/?before=7\"]]")
+          (bytes.eq (html.bytes (fc.view (. fc.step model m2))) (html.bytes (fc.page-of (. fc.step model m2) d)))))))))))
+(test fc-back-and-failures (let d (fc.t-many) (let m (fc.t-boot-in d 2)
+  (let m1 (. fc.step model (fc.update (. fc.step model (fc.update m (make fc.event go "/u/ada"))) (make fc.event got 0 ""))) ; the network failed
+    (let m2 (fc.update m1 (make fc.event back "/u/ada")) ; the back button: asks again, and pushes nothing when it opens
+      (let m3 (fc.update (. fc.step model m2) (make fc.event got 200 (fc.t-get d 2 "/u/ada")))
+        (and (and (bytes.eq (. fc.model url m1) "/") (bytes.eq (. fc.model asked m1) ""))
+          (and (bytes.eq (. fc.model url (. fc.step model m3)) "/u/ada") (== (len (. fc.step fx m3)) 0)))))))))
 ; the island sends only posts the post table accepts (the server runs the same table checks again on its own copy)
 (prove fc-queues-only-valid-posts ((m fc.model))
   (let s (fc.update m (make fc.event add)) (let b (. fc.model box m)

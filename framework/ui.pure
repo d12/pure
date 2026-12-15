@@ -14,6 +14,8 @@
 ;          "env"    once after init: arg the browser's time zone ("Europe/Paris", "" if unknown), value its languages
 ;                   in order of preference, comma-separated ("fr-CH,fr,en"): i18n.negotiate reads it as Accept-Language
 ;          KIND     an element with data-scroll=KIND scrolled or resized (once per frame): value = "top height" in CSS px
+;          KIND     a link with data-pre=KIND is worth fetching ahead: value = its href, arg "1" when a pointer comes over
+;                   it or it takes focus, or "0" when links come within 200 px of the view (value: their hrefs, space-separated)
 ;          KIND     files chosen in an <input type=file> with data-ev, or dropped on an element with data-drop=KIND:
 ;                   value = one line per file, "id TAB name TAB size TAB type TAB preview" (ui.files).  The files stay
 ;                   in the page; the module only ever holds their id, and an upload effect sends one by its id.
@@ -29,6 +31,7 @@
   (fetch (tag bytes) (method bytes) (url bytes) (body bytes) (type bytes)) ; the reply comes back as event TAG
   (go (url bytes))       ; history.pushState, then event "url"
   (replace (url bytes))  ; history.replaceState, no event
+  (load (url bytes))     ; a full page load of url (a screen the module cannot show: the server renders it)
   (after (ms int) (tag bytes)) ; event TAG after ms milliseconds
   (focus (selector bytes))
   (title (text bytes))
@@ -98,6 +101,7 @@
     (fetch (t m u b ty) (arr 6 i (if (== i 0) "fetch" (== i 1) t (== i 2) m (== i 3) u (== i 4) b ty)))
     (go (u) (arr 2 i (if (== i 0) "go" u)))
     (replace (u) (arr 2 i (if (== i 0) "replace" u)))
+    (load (u) (arr 2 i (if (== i 0) "load" u)))
     (after (ms t) (arr 3 i (if (== i 0) "after" (== i 1) (bytes.format-int ms) t)))
     (focus (s) (arr 2 i (if (== i 0) "focus" s)))
     (title (s) (arr 2 i (if (== i 0) "title" s)))
