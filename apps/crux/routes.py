@@ -91,9 +91,9 @@ APP_FILES = ["crux.pure", "social.pure", "notices.pure", "lists.pure", "leaders.
 def ported():
     src = "".join(open(os.path.join(HERE, f)).read() for f in APP_FILES)
     got = set()
-    for m in re.finditer(r'\(route\.(get|post) q "([^"]+)"\)', src):
+    for m in re.finditer(r'\(route\.(get|post) (?:q|\(\. cx q x\)) "([^"]+)"\)', src):
         got.add((m.group(1).upper(), norm(m.group(2))))
-    for m in re.finditer(r'\(route\.is q "(\w+)" "([^"]+)"\)', src):
+    for m in re.finditer(r'\(route\.is (?:q|\(\. cx q x\)) "(\w+)" "([^"]+)"\)', src):
         got.add((m.group(1).upper(), norm(m.group(2))))
     return got
 
