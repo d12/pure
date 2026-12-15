@@ -1,0 +1,64 @@
+; The public REST API (/api/v1, PublicApi::PublicApiController and its controllers): the caller is the user of the
+; bearer API key (stored as its SHA-256 digest, account.pure), errors are {"error": ...}, and times are Time#to_s
+; ("2026-12-15 02:42:50 UTC") as Blueprinter's own JSON writes them.  Load after apps/crux/account.pure.
+(def pa-path ((q http.request)) ; /api/vN/...: Rails sends every such path to the public API (constraint v[0-9]+)
+  (let v (route.seg q 2) (and (bytes.eq (route.seg q 1) "api") (> (len v) 1) (== (bget v 0 0) 118) (bytes.is-int (bytes.slice v 1 (len v))))))
+(def pa-user ((d db) (q http.request)) ; find_current_user: the bearer key's user, the guest (-1) without one; never a deleted account or a child profile
+  (let h (http.header q "authorization") (let tok (if (bytes.starts-with h "Bearer ") (bytes.slice h 7 (len h)) h)
+    (if (== (len tok) 0) -1
+      (let dg (bytes.hex (sha256 tok))
+        (if (== (api_keys.by-key_digest.count d dg) 0) -1
+          (let uid (. api_keys user_id (api_keys.by-key_digest.nth d dg 0))
+            (if (and (users.has d uid) (not (in-csv "deleted,child_profile" (. users provider (users.get d uid))))) uid -1))))))))
+(def pa-err ((d db) status (msg bytes)) http.tx (tx d (http.json status (json.bytes (json.obj (json.f "error" (json.str msg)))))))
+(def pa-404 ((d db)) http.tx (pa-err d 404 "Resource not found")) ; ActiveRecord::RecordNotFound
+(def pa-time (t) json (if (== t (pg.none)) (json.null) (let s (time.iso t) (json.str (bytes.cat3 (bytes.slice s 0 10) " " (bytes.concat (bytes.slice s 11 19) " UTC"))))))
+(def pa-presence ((s bytes)) json (if (== (len (bytes.trim s)) 0) (json.null) (json.str s)))
+(def pa-gym-refusal ((d db) uid gid) bytes ; PublicApiGymAccess.refusal: "" when the key may reach the gym (the 2-gyms-a-day count lives in Redis and is not kept here)
+  (let u (users.get d uid)
+    (if (or (. users admin u) (pg.yes (. users excluded_from_api_rate_limit u)) (gym_admins.has-by-gym_id-user_id d gid uid)) ""
+      (for i 0 (min (active_users.by-user_id.count d uid) 100000) r "Your API key can only reach gyms you're an admin of or have opened in the Crux app. Open this gym in the app first."
+        (if (== (. active_users gym_id (active_users.by-user_id.nth d uid i)) gid) "" r)))))
+(def pa-climbers ((d db) gid) ; GymBlueprint's number_of_climbers: followers and those who sent one of its climbs that isn't a team's
+  (let nf (gym_follows.by-gym_id.count d gid) (let nc (climbs.by-gym.count d gid)
+    (let sends-of (list.flatten<int> (arr nc i (let c (climbs.by-gym.nth d gid i) (if (> (nz (. climbs team_id c)) 0) (arr 0 k 0)
+                    (arr (sends.by-climb_id.count d (. climbs id c)) k (. sends user_id (sends.by-climb_id.nth d (. climbs id c) k)))))))
+      (let fs (search.compact (arr nf i (. gym_follows user_id (gym_follows.by-gym_id.nth d gid i))) (arr nf i (users.has d (. gym_follows user_id (gym_follows.by-gym_id.nth d gid i)))))
+        (len (sort.unique-ints (list.concat<int> sends-of fs))))))))
+(def pa-gym ((d db) gid) json ; GymBlueprint default
+  (let g (gyms.get d gid) (let ng (gym_grades.by-gym_id.count d gid)
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "id" (json.int gid)) (json.f "banner_url" (json.nstr (. gyms banner_url g))))
+        (json.f+ (json.f "description" (pa-presence (. gyms description g))) (json.f "grades" (json.strs (arr ng i (. gym_grades name (get (grades d gid) i (zero gym_grades))))))))
+      (json.f+ (json.f+ (json.f "hold_colors" (json.strs (pg.array (. gyms hold_colors g)))) (json.f+ (json.f "icon_url" (json.nstr (. gyms icon_url g))) (json.f "location" (pa-presence (. gyms location g)))))
+        (json.f+ (json.f+ (json.f "name" (json.str (. gyms name g))) (json.f "number_of_climbers" (json.int (pa-climbers d gid))))
+          (json.f+ (json.f "number_of_sends" (json.int (public-sends d gid))) (json.f "url_slug" (json.str (. gyms url_slug g)))))))))))
+(def pa-gyms ((d db) (ids (arr int))) json (json.list (arr (len ids) i (pa-gym d (get ids i 0)))))
+(def pa-user-json ((d db) (u users) (im bytes) self) json ; UserBlueprint default, or authenticated for the caller themself
+  (let uid (. users id u)
+    (json.obj (json.f+ (json.f+ (json.f "id" (json.int uid))
+        (if self (json.f "administrated_gyms" (pa-gyms d (search.compact (arr (gym_admins.by-user_id.count d uid) i (. gym_admins gym_id (gym_admins.by-user_id.nth d uid i)))
+                                                         (arr (gym_admins.by-user_id.count d uid) i (gyms.has d (. gym_admins gym_id (gym_admins.by-user_id.nth d uid i)))))))
+          (json.nofields)))
+      (json.f+ (json.f+ (json.f "created_at" (pa-time (. users created_at u))) (json.f "name" (json.str (. users name u))))
+        (json.f+ (json.f "profile_image_url" (json.nstr (profile-image u im)))
+          (if self (json.f "viewed_gyms" (pa-gyms d (let ids (sort.unique-ints (arr (active_users.by-user_id.count d uid) i (. active_users gym_id (active_users.by-user_id.nth d uid i))))
+                                                     (search.compact ids (arr (len ids) i (gyms.has d (get ids i 0)))))))
+            (json.nofields))))))))
+(def pa-requested ((d db) (q http.request) me now) ; requested_user: "me" or an id; 0 for none, or a team minor hidden from the caller
+  (let s (route.seg q 4) (let id (if (bytes.eq s "me") me (route.id q 4))
+    (if (and (> id 0) (users.has d id) (or (== id me) (not (hidden-from d id me now)))) id 0))))
+(def pa-calls ((d db) (q http.request) (c config) me) http.tx
+  (let now (. http.request now q) (let im (. config images-url c)
+    (if (route.get q "/api/:version/users/:user_id")
+        (let id (pa-requested d q me now) (if (== id 0) (pa-404 d) (ok-json d (pa-user-json d (users.get d id) im (== id me)))))
+      (route.get q "/api/:version/gyms/:gym_slug")
+        (let gid (find-gym d (route.seg q 4)) (if (== gid 0) (pa-404 d) (ok-json d (pa-gym d gid))))
+      (pa-err d 404 "Not Found")))))
+(def public-api ((d db) (q http.request) (c config)) http.tx ; before_actions in order: the caller, the version, the gym the path names
+  (let me (pa-user d q)
+    (if (bytes.eq (. http.request method q) "OPTIONS") (tx d (http.respond 200 ""))
+      (<= me 0) (pa-err d 401 "Unauthorized")
+      (not (bytes.eq (route.seg q 2) "v1")) (pa-err d 400 "Invalid API version")
+      (let gid (if (bytes.eq (route.seg q 3) "gyms") (find-gym d (route.seg q 4)) 0)
+        (if (and (> gid 0) (> (len (pa-gym-refusal d me gid)) 0)) (pa-err d 403 (pa-gym-refusal d me gid))
+          (pa-calls d q c me))))))
