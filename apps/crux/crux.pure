@@ -146,21 +146,48 @@
 (def grade-index ((d db) gid (grade bytes)) ; the grade's position in the gym's grades in id order (gym.gym_grades.index), or json.none
   (let k (while i 0 (gym_grades.by-gym_id.count d gid) k -1 (< k 0) (if (bytes.eq (. gym_grades name (gym_grades.by-gym_id.nth d gid i)) grade) i -1))
     (if (< k 0) (json.none) k)))
+(def gym-look ((g gyms)) json (let s (bytes.trim (. gyms climb_appearance g)) (if (bytes.starts-with s "{") (json.raw-ok s) (json.raw-ok "{}")))) ; GymClimbAppearance.stored
+(def foot-rule ((key bytes) (name bytes) custom on id) json
+  (json.obj (json.f+ (json.f+ (if custom (json.f "id" (json.int id)) (json.nofields)) (json.f "key" (json.str key)))
+    (json.f+ (json.f "name" (json.nstr name)) (json.f+ (json.f "custom" (json.bool custom)) (json.f "enabled" (json.bool on)))))))
+(def foot-rules-json ((d db) (g gyms)) json ; Gym#foot_rules: the built-in rules (the gym may turn them off), then its own in id order
+  (let off (pg.array (. gyms disabled_foot_rules g)) (let gid (. gyms id g) (let n (gym_foot_rules.by-gym_id.count d gid)
+    (json.list (arr (+ 5 n) i (if (< i 5)
+      (let k (if (== i 0) "feet_follow_hands" (if (== i 1) "feet_follow_hands_open_kicker" (if (== i 2) "only_marked_feet" (if (== i 3) "campus" "any_feet"))))
+        (foot-rule k "" 0 (not (for j 0 (len off) h 0 (or h (bytes.eq (get off j "") k)))) 0))
+      (let r (gym_foot_rules.by-gym_id.nth d gid (- i 5)) (foot-rule (bytes.concat "custom_" (bytes.format-int (. gym_foot_rules id r))) (. gym_foot_rules name r) 1 1 (. gym_foot_rules id r))))))))))
+(def public-sends ((d db) gid) ; sends on the gym's gym_public climbs: the rollup, less competition and team climbs
+  (let all (. climbs.sends-at sends_count (climbs.sends-at.get d gid))
+    (let comp (for a 0 2 k 0 (+ k (for i 0 (climbs.by-list.count d gid a "competition") j 0 (+ j (nz (. climbs sends_count (climbs.by-list.nth d gid a "competition" i)))))))
+      (let team (for t 0 (teams.by-gym.count d gid) k 0 (let tid (. teams id (teams.by-gym.nth d gid t))
+                  (+ k (for i 0 (climbs.by-team.count d tid) j 0 (let c (climbs.by-team.nth d tid i) (if (bytes.eq (. climbs climb_type c) "competition") j (+ j (nz (. climbs sends_count c)))))))))
+        (- all (+ comp team))))))
+(def has-plan ((d db) gid) (> (gym_subscriptions.by-gym_id.count d gid) 0))
+(def csv-list ((s bytes)) (arr bytes) (if (== (len s) 0) (arr 0 i "") (arr (bytes.split-count s 44) i (bytes.split-nth s 44 i))))
+(def teams-on ((d db) uid (g gyms)) ; Teams::Access.feature_enabled?
+  (and (and (> uid 0) (not (child-profile d uid))) (and (not (bytes.eq (. gyms gym_type g) "homewall")) (or (site-admin d uid) (. gyms teams_preview g)))))
+(def manages-teams ((d db) uid (g gyms) now) (and (> uid 0) (or (site-admin d uid) (manages-teams-at d uid g now)))) ; can_manage_teams?
+(def info-shown ((d db) gid) (and (gym_info_pages.has-by-gym_id d gid) (let p (gym_info_pages.by-gym_id d gid) (and (. gym_info_pages enabled p) (> (len (. gym_info_pages content p)) 0)))))
+(def info-unread ((d db) gid uid) ; GymInfoPage.unread_for?: no view of the page since its content last changed
+  (and (> uid 0) (or (not (gym_info_page_views.has-by-user_id-gym_id d uid gid))
+    (let v (gym_info_page_views.by-user_id-gym_id d uid gid)
+      (and (gym_info_pages.has-by-gym_id d gid) (let p (gym_info_pages.by-gym_id d gid)
+        (and (!= (. gym_info_pages content_updated_at p) (pg.none)) (> (. gym_info_pages content_updated_at p) (. gym_info_page_views updated_at v)))))))))
 (def gym-shape ((d db) (g gyms) uid) S.SerializedGym
   (with S.SerializedGym (S.SerializedGym.default)
     (id (. gyms id g)) (auto_adjust_grades (. gyms auto_adjust_grades g)) (banner_url (. gyms banner_url g))
-    (can_scan_photos 0) (climb_appearance (json.raw-ok (. gyms climb_appearance g))) (description (. gyms description g))
+    (can_scan_photos (if (has-plan d (. gyms id g)) (entitled d g "set_anywhere") (json.none))) (climb_appearance (gym-look g)) (description (. gyms description g))
     (disabled_setting_on_photos (. gyms disabled_setting_on_photos g)) (enable_unset_banners (. gyms enable_unset_banners g))
     (followed (gym_follows.has-by-user_id-gym_id d uid (. gyms id g))) (grade_scale_confirmed (. gyms grade_scale_confirmed g))
     (has_custom_icon (not (bytes.eq (gym-icon g) "/gym-icons/default.png"))) (hold_colors (json.strs (pg.array (. gyms hold_colors g))))
     (homewall_gym (bytes.eq (. gyms gym_type g) "homewall")) (icon_url (gym-icon g)) (large_walls (. gyms large_walls g))
     (led_features_enabled (. gyms led_features_enabled g)) (location (. gyms location g)) (maximum_scanned_walls (. gyms maximum_scanned_walls g))
     (name (. gyms name g)) (no_matching_by_default (. gyms no_matching_by_default g)) (numberOfClimbers 0)
-    (numberOfSends (. climbs.sends-at sends_count (climbs.sends-at.get d (. gyms id g))))
+    (numberOfSends (public-sends d (. gyms id g)))
     (official_climbs_enabled (. gyms official_climbs_enabled g)) (partnered_free_gym (bytes.eq (. gyms gym_type g) "partnered_free"))
     (partnered_gym (bytes.eq (. gyms gym_type g) "partnered")) (pending_admin_claim (> (len (. gyms pending_admin_claim_code g)) 0))
     (public_contact_email (. gyms public_contact_email g)) (public_homewall_sets_enabled (. gyms public_homewall_sets_enabled g))
-    (short_name (. gyms short_name g)) (url_slug (. gyms url_slug g)) (foot_rules (json.empty-arr)) (gymGrades (grades-json d (. gyms id g)))))
+    (short_name (. gyms short_name g)) (url_slug (. gyms url_slug g)) (foot_rules (foot-rules-json d g)) (gymGrades (grades-json d (. gyms id g)))))
 (def active-count ((d db) gid (kind bytes)) (climbs.by-list.count d gid 1 kind))
 (def permissions ((d db) gid uid) S.SerializedGymPermissions
   (let a (. users admin (user-row d uid)) (let ga (gym_admins.by-gym_id-user_id d gid uid) (let staff (gym_admins.has-by-gym_id-user_id d gid uid)
@@ -172,7 +199,7 @@
 (def wall-permissions ((d db) gid uid) S.SerializedWallPermissions
   (let m (is-admin d uid gid) (with S.SerializedWallPermissions (S.SerializedWallPermissions.default)
     (can_add m) (can_delete m) (can_edit m) (can_remove m) (community 0) (hidden_walls 0) (retired_walls 0))))
-(def current-gym ((d db) (g gyms) uid) S.SerializedCurrentGym ; the gym a page is about (CurrentGymBlueprint)
+(def current-gym ((d db) (g gyms) uid now) S.SerializedCurrentGym ; the gym a page is about (CurrentGymBlueprint)
   (let b (gym-shape d g uid) (let gid (. gyms id g) (let official (and (. gyms official_climbs_enabled g) (> (active-count d gid "official") 0))
   (with S.SerializedCurrentGym (S.SerializedCurrentGym.default)
     (id gid) (auto_adjust_grades (. S.SerializedGym auto_adjust_grades b)) (banner_url (. S.SerializedGym banner_url b))
@@ -189,12 +216,13 @@
     (pending_admin_claim (. S.SerializedGym pending_admin_claim b)) (public_contact_email (. S.SerializedGym public_contact_email b))
     (public_homewall_sets_enabled (. S.SerializedGym public_homewall_sets_enabled b)) (short_name (. S.SerializedGym short_name b))
     (url_slug (. S.SerializedGym url_slug b)) (foot_rules (. S.SerializedGym foot_rules b)) (gymGrades (. S.SerializedGym gymGrades b))
-    (assignableStaffRoles (arr 2 i (if (== i 0) "admin" "staff"))) (can_manage_teams 0)
+    (assignableStaffRoles (let m (roles-mode d g) (if (and (bytes.eq m "roles") (entitled d g "official_climbs")) (csv-list "admin,staff,setter") (if (bytes.eq m "admins_only") (csv-list "admin") (csv-list "admin,staff")))))
+    (can_manage_teams (and (teams-on d uid g) (manages-teams d uid g now)))
     (communityPage (not (or (. S.SerializedGym partnered_gym b) (. S.SerializedGym homewall_gym b))))
-    (entitlements (arr 0 i "")) (hasActiveClimbs (> (+ (active-count d gid "custom") (active-count d gid "official")) 0))
-    (infoPageShown 0) (infoPageUnread 0) (landingClimbType (if official "official" "custom"))
-    (officialClimbsSwitchedOn (. gyms official_climbs_enabled g)) (selfServeOfficialClimbs 0) (staffRolesMode "legacy") (teams_enabled 0)
-    (user_is_responsible_for_billing (. users admin (user-row d uid)))
+    (entitlements (csv-list (features d g))) (hasActiveClimbs (> (+ (active-count d gid "custom") (active-count d gid "official")) 0))
+    (infoPageShown (info-shown d gid)) (infoPageUnread (info-unread d gid uid)) (landingClimbType (if official "official" "custom"))
+    (officialClimbsSwitchedOn (. gyms official_climbs_enabled g)) (selfServeOfficialClimbs (and (bytes.eq (plan-of d gid) "pro") (and (not (bytes.eq (. gyms gym_type g) "homewall")) (entitled d g "official_climbs")))) (staffRolesMode (roles-mode d g)) (teams_enabled (teams-on d uid g))
+    (user_is_responsible_for_billing (or (and (has-plan d gid) (== (. gym_subscriptions responsible_user_id (gym_subscriptions.by-gym_id.nth d gid 0)) uid)) (site-admin d uid)))
     (claimOptions (S.SerializedGymClaimOptions.json (S.SerializedGymClaimOptions.default)))
     (userPermissions (S.SerializedGymPermissions.json (permissions d gid uid)))
     (wallPermissions (S.SerializedWallPermissions.json (wall-permissions d gid uid))))))))
@@ -375,7 +403,7 @@
       (fail d 404 (not-found x "gym" (bytes.format-int gid)))))))
 (def api-gym-by-slug ((x cx)) http.tx ; GET /api/gym_by_slug/:gym_slug
   (let d (. cx db x) (let gid (find-gym d (route.seg (. cx q x) 3))
-    (if (> gid 0) (ok-json d (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) (. cx uid x)))) (fail d 404 (not-found x "gym" ""))))))
+    (if (> gid 0) (ok-json d (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) (. cx uid x) (now-of x)))) (fail d 404 (not-found x "gym" ""))))))
 (def search-row ((g gyms)) json
   (json.obj (json.f+ (json.f+ (json.f+ (json.f "id" (json.int (. gyms id g))) (json.f "name" (json.str (. gyms name g))))
       (json.f+ (json.f "location" (json.nstr (. gyms location g))) (json.f "url_slug" (json.str (. gyms url_slug g)))))
@@ -802,7 +830,7 @@
 (def boot ((x cx)) bytes
   (let d (. cx db x) (let uid (. cx uid x) (let gid (page-gym x)
     (json.bytes (json.obj (json.f+ (json.f+ (json.f+ (json.f "authedUser" (S.SerializedCurrentUser.json (current-user d (user-row d uid) (imgs x))))
-          (json.f "gym" (if (> gid 0) (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) uid)) (json.null))))
+          (json.f "gym" (if (> gid 0) (S.SerializedCurrentGym.json (current-gym d (gyms.get d gid) uid (now-of x))) (json.null))))
         (json.f+ (json.f "unreadNotifications" (json.bool (any-unread d uid))) (json.f "navigationState" (json.null))))
       (json.f+ (json.f+ (json.f "climbTags" (gym-tags d gid)) (json.f "configurations" (configurations d)))
         (json.f+ (json.f+ (json.f "offlineMode" (json.str "off")) (json.f "sessionUserId" (json.int uid)))
