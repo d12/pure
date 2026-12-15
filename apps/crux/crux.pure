@@ -1706,6 +1706,8 @@
     (case assets.hit (assets.alias q (. config files c) (assets.rel (assets.pack (. config files c) (manifest) "serviceworker.js")) (assets.no-cache))
       (hit (r) (tx d (http.with-header r "service-worker-allowed" "/"))) (miss () (fail d 404 "Not found")))
   (route.get q "/gym-art/:style/:gym/:version/:kind") (gym-art d q)
+  (route.get q "/team_calendar/:token") (fd-show (new cx d q -1 c)) ; feed.pure: TeamCalendarFeedsController, no session
+  (route.get q "/team_calendar/:token/events/:id") (fd-one (new cx d q -1 c))
   (route.get q "/manifest.json") (tx d (http.with-header (http.respond 301 "") "location" "/site.webmanifest"))
   (case assets.hit (assets.try q (. config files c))
     (hit (r) (tx d r))
@@ -1733,3 +1735,38 @@
           (new work-out d (oidc.retry-ms) (make work-next done)))))
     (oidc.google.keys (st o x) (new work-out (oidc.after-keys d (google c) o (. tick.in now x)) 0 (make work-next done)))
     (oidc.apple.keys (st o x) (new work-out (oidc.after-keys d (apple c) o (. tick.in now x)) 0 (make work-next done)))))
+; ---- Rails' signed messages (ActiveSupport::MessageVerifier, url_safe, SHA256 digest, Rails 7.1's JSON envelope around a
+; Marshal payload): the key is held by the runtime under a name, as Rails.application.key_generator derives it for the
+; verifier's salt (tools/railskey.py), so links Rails signed keep working and the port's are the ones Rails would sign.
+(def rm.mint (n) bytes ; Marshal's Fixnum (marshal.c w_long), for values under 2^31
+  (if (== n 0) (bytes 1 i 0)
+    (and (> n 0) (< n 123)) (bytes 1 i (+ n 5))
+    (and (< n 0) (> n -124)) (bytes 1 i (- n 5))
+    (let k (if (> n 0) (if (< n 256) 1 (< n 65536) 2 (< n 16777216) 3 4) (if (>= n -256) 1 (>= n -65536) 2 (>= n -16777216) 3 4))
+      (bytes (+ k 1) i (if (== i 0) (if (> n 0) k (- 256 k)) (shr n (* 8 (- i 1))))))))
+(def rm.ints ((a (arr int))) bytes (bytes.cat3 "\x04\x08[" (rm.mint (len a)) (flat (len a) i (bytes.concat "i" (rm.mint (get a i 0)))))) ; Marshal.dump of small ints
+(def rm.unmint ((s bytes) p) (arr int) ; a Fixnum at p: [value, the position after it], the position -1 when malformed
+  (let c (bget s p -1)
+    (if (== c 0) (arr 2 i (if (== i 0) 0 (+ p 1)))
+      (and (>= c 6) (<= c 127)) (arr 2 i (if (== i 0) (- c 5) (+ p 1)))
+      (and (>= c 128) (<= c 250)) (arr 2 i (if (== i 0) (- c 251) (+ p 1)))
+      (and (>= c 1) (<= c 4) (<= (+ (+ p 1) c) (len s))) (arr 2 i (if (== i 0) (for j 0 c v 0 (bor v (shl (bget s (+ (+ p 1) j) 0) (* 8 j)))) (+ (+ p 1) c)))
+      (arr 2 i -1))))
+(def rm.unints ((s bytes)) (arr int) ; Marshal.load of an array of small ints; [] for anything else
+  (if (not (bytes.starts-with s "\x04\x08[")) (arr 0 i 0)
+    (lets h (rm.unmint s 3) n (get h 0 0) p0 (get h 1 -1)
+      (if (or (< p0 0) (< n 1) (> n 16)) (arr 0 i 0)
+        (let r (for i 0 n acc (set (arr (+ n 1) j 0) n p0)
+                 (let p (get acc n -1) (if (or (< p 0) (!= (bget s p 0) 105)) (set acc n -1)
+                   (let m (rm.unmint s (+ p 1)) (set (set acc i (get m 0 0)) n (get m 1 -1))))))
+          (if (!= (get r n -1) (len s)) (arr 0 i 0) (arr n i (get r i 0))))))))
+(def rm.sign ((key bytes) (msg bytes) (purpose bytes)) bytes ; MessageVerifier#generate(msg, purpose:), no expiry
+  (let data (codec.b64url-np (bytes.cat3 "{\"_rails\":{\"message\":\"" (codec.b64 msg) (bytes.cat3 "\",\"exp\":null,\"pur\":\"" purpose "\"}}")))
+    (bytes.cat3 data "--" (bytes.hex (mac key data)))))
+(def rm.verified ((key bytes) (tok bytes) (purpose bytes)) bytes ; MessageVerifier#verified: the payload, "" when the digest, envelope, purpose or expiry fails
+  (let i (- (len tok) 66) (if (or (< i 1) (not (bytes.eq (bytes.slice tok i (+ i 2)) "--"))) ""
+    (lets data (bytes.slice tok 0 i) dg (bytes.slice tok (+ i 2) (len tok))
+      (if (not (bytes.ct-eq dg (bytes.hex (mac key data)))) ""
+        (lets s (codec.unb64url-raw data) r (json.field s 0 "_rails") pu (json.field s r "pur") ex (json.field s r "exp") m (json.field s r "message")
+          (if (or (< r 0) (< pu 0) (< m 0) (not (bytes.eq (json.str-at s pu) purpose)) (and (>= ex 0) (!= (json.kind s ex) 1))) ""
+            (codec.unb64 (json.str-at s m)))))))))
