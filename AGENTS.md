@@ -71,6 +71,7 @@ build/pure map FILE [NAME...] ; build/pure fmt --parens FILE
 PURE_TEST_ONLY=a-,b build/pure test FILE ; PURE_PROVE_ONLY=... build/pure prove FILE   # name prefixes
 make app-feed ; make app-draw   # one app's suite (what CI runs)
 make proof-budget               # after prover or json/bytes/http changes (~20 s)
+python3 tools/bundle.py         # after front-end, framework/ui*, view or wasm.c changes: every bundle's gzipped bytes vs bench/bundle-baseline.json (exact; --update to accept growth, say why)
 python3 tools/perf.py           # after codegen, compiler, prover, cache or lib changes: instruction counts vs bench/perf-baseline.json (±3%, valgrind, ~15 s; docs/perf.md)
 ```
 
