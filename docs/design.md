@@ -139,7 +139,8 @@ The surface syntax is an interchange format for agents. The canonical program is
 (table T "P" (f T)... (key f...) (unique ix f...)... (index ix f...)... (search ix f...)... (rollup r (by f...) (sum g...) (order x))... (check name rule)... (encrypted "KEY" f...)...)  a typed table (with validations, text search (docs/search.md) and maintained aggregates): expands at load into a record, codec, get/save/del keeping indexes in step, lookups, pages, claims (docs/tables.md)
 (migration M (from A) (to B) (via F))  rewrites every row of table A as a row of B through F, refusing on a unique clash or a failed check (docs/tables.md)
 (codec S)                   a stable, versioned encoding of sum S (hashed variant ids, S.enc/S.dec/S.kind/S.args, roundtrip claims): job kinds (docs/tables.md)
-(cached NAME F)             NAME is F; pure serve caches it by the bytes of its int/bytes arguments, never invalidating (docs/caching.md)
+(cached NAME F)             NAME is F; pure serve caches it by the bytes of its int/bytes arguments, never invalidating;
+                            F taking a db first (a view): also by the keys it read, kept until a commit writes one (docs/caching.md)
 (contract C REQ OUT MOLD)   an outgoing call: request record, outcome sum (with a nonconforming variant), mold RAW -> OUT (docs/effects.md)
 T: int | float | bytes | db | (arr T) | R | S   (float: IEEE doubles, literals 1.5 / 2e-3, f+ f- f* f/ fsqrt fsin ... primitives; docs/float.md)
       (deflate s level) (inflate s off max) (crc32 crc s) (brotli s quality): compression primitives (docs/compression.md)
