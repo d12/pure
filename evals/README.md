@@ -11,6 +11,7 @@ quality are compared. Nat runs it by asking a Claude Code session in this reposi
 | `ledger` | command-line program: plain-text accounting (parsing, exact decimals, trees, column layout, errors, exit codes) | `apps/ledger/spec.md`, 17 requirements | 37 cases calling `run` |
 | `tasks-api` | HTTP + durable storage: JSON task service (validation, errors, filters, cursor paging, conditional updates, restart and SIGKILL durability, concurrency) | `apps/tasks-api/spec.md`, 15 requirements | 21 cases over HTTP |
 | `shopping-list` | full stack: a shared list in the browser (add/merge/rename/filters, persistence, live sync between pages, text safety) | `apps/shopping-list/spec.md`, 13 requirements | 11 Playwright cases (Chromium) |
+| `bookings` | the hard one: a room booking service (bearer auth and an admin, rooms with UTC offsets and opening hours, 15-minute slots, overlap conflicts, per-user quota, a waitlist promoted in order, availability, filtered cursor paging, idempotency keys, a strict error check order, restart/SIGKILL durability, concurrency) | `apps/bookings/spec.md`, 21 requirements | 30 cases over HTTP (hundreds of assertions); the server gets `ADMIN_TOKEN` too |
 
 Specs are in OpenSpec style: numbered requirements with SHALL statements and example scenarios. They are language
 neutral and fix only the observable surface: `run` (and an optional `build`) at the submission root, arguments and

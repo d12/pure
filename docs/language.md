@@ -158,6 +158,20 @@ The library functions a text-processing program needs (`build/pure map lib/text.
 | UTF-8 | `utf8.count`, `utf8.slice`, `utf8.truncate` (`lib/utf8.pure`) |
 | maps, sets | sorted arrays + `sort.lower-bytes` (binary search), or `lib/map.pure` |
 
+`text.pad-left` and `text.pad-right` count bytes; for UTF-8 text pad by `utf8.count`. Bytes may hold any byte, `\x00` included.
+
+**Collections without recursion.** There is no recursion and no mutable collection, so each step is a whole-array pass. These are tested in `examples/tally.pure`:
+
+| Need | Idiom |
+|---|---|
+| sum by key | `(lets g (sort.group-bytes keys) (for i 0 (len keys) s (arr (sort.groups g) j 0) (let d (get g i 0) (set s d (+ (get s d 0) (get vals i 0))))))`: one total per distinct key, in order of first appearance |
+| distinct keys | `(sort.permute-bytes keys (sort.firsts (sort.group-bytes keys)))` (first-appearance order); `sort.unique-bytes` (sorted) |
+| filter | `(sys.pick a (sys.where (arr (len a) i KEEP)))`: `sys.where` gives the indices whose flag is non-zero |
+| sort by several keys | sort by the last key first, then `sort.then-*` reorders stably: `(sort.then-bytes (sort.order-ints-desc vals) names)` is by name, then by value descending; apply with `sort.permute-bytes` |
+| binary search | `(sort.lower-bytes sorted x)`: the first index whose element is `>= x` (`len` if none); `sort.lower-int` |
+| running totals | `(bytes.scan-sum a)`: `s[i] = a[0] + ... + a[i]` |
+| build a list | compute its length, then `(arr n i ...)`; or make an `(arr n i PIECES)` of arrays and `sys.flatten` it. Appending in a `for` copies the array on each step (O(n²)) |
+
 **Parens.** A miscounted run of `)))))` at the end of a line is the commonest slip. On a paren error the compiler prints the exact fix (`hint: add 2 ) at the end of the line`), and `build/pure fmt --fix-parens FILE` applies it: every form still open where a `(` starts in column 0 closes at the end of the last code line before it, and a `)` with nothing open is removed. Run it instead of counting.
 
 ## 8. Commands (from the repository root; `make` builds `build/pure`)
