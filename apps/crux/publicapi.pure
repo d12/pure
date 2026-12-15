@@ -315,8 +315,9 @@
 (def pa-led-err ((d db) e) http.tx (if (== e 403) (pa-err d 403 "LED features are not enabled for this climb's gym") (pa-err d 422 "Climb is not set on a wall")))
 (def pa-wall-set ((d db) (w gym_walls) cid a t now) db ; update! of the wall's active climb columns (nil when cid is pg.none)
   (case gym_walls.saved (gym_walls.save d (with gym_walls w (active_climb_id cid) (active_climb_activated_at t) (active_climb_angle a) (updated_at now))) (ok (d2) d2) (taken (i) d)))
-(def pa-light ((d db) (c climbs) a now) db ; activate_climb!: other walls of the gym go dark (update_all: no updated_at), this one lights up, a new lighting is logged
-  (let cid (. climbs id c) (let wid (. climbs gym_wall_id c) (let w (gym_walls.get d wid) (let gid (. gym_walls gym_id w)
+(def pa-light ((d db) (c climbs) a now) db (pa-light-on d c (. climbs gym_wall_id c) a now)) ; activate_climb! on the climb's own wall
+(def pa-light-on ((d db) (c climbs) wid a now) db ; activate_climb!: other walls of the gym go dark (update_all: no updated_at), this one lights up, a new lighting is logged
+  (let cid (. climbs id c) (let w (gym_walls.get d wid) (let gid (. gym_walls gym_id w)
     (let a2 (if (== a (pg.none)) a (up-has (supported-angles d c) a) a (. climbs angle c))
     (let same (and (== (. gym_walls active_climb_id w) cid) (== (. gym_walls active_climb_angle w) a2))
     (let n (min (gym_walls.by-gym_id.count d gid) 5000)
@@ -328,7 +329,7 @@
       (if same d2
         (case active_climb_activations.saved (active_climb_activations.save d2 (with active_climb_activations (active_climb_activations.blank) (id (active_climb_activations.next-id d2))
             (gym_id gid) (gym_wall_id wid) (climb_id cid) (angle a2) (activated_at now) (created_at now) (updated_at now)))
-          (ok (d3) d3) (taken (j) d2)))))))))))))
+          (ok (d3) d3) (taken (j) d2))))))))))))
 (def pa-activate ((d db) (q http.request) (c config) me now on) http.tx ; POST /api/v1/climbs/:id/activate (on) and /deactivate
   (let id (pa-find d (route.id q 4) me 1) (let c0 (climbs.get d id)
     (if (not (pa-climb-ok d id)) (pa-404 d)
