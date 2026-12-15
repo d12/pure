@@ -2,12 +2,14 @@
 # Regenerates apps/crux/schema.pure and apps/crux/shapes.pure from a checkout of Crux (read-only), by default ../crux-app.
 # The tables are Crux's own (db/schema.rb) plus the indexes the port's queries need (--clause); the shapes are the JSON
 # the React app expects (app/javascript/types/serializers.generated.ts).
+# CRUX_ROUTES_SKIP (required, never committed: other apps' names) leaves out every column whose name matches it.
 set -e
+: "${CRUX_ROUTES_SKIP:?set CRUX_ROUTES_SKIP (a regex of names that must not be committed)}"
 CRUX=${CRUX:-../crux-app}
 cd "$(dirname "$0")/../.."
 python3 tools/railsschema.py "$CRUX/db/schema.rb" -o apps/crux/schema \
   --only users,gyms,gym_walls,climbs,sends,gym_follows,gym_admins,gym_grades,climb_tags,climb_tags_climbs,gym_slug_redirects,site_configurations,climb_attempts,climb_sessions,notifications,climb_ratings,climb_grade_proposals,private_comments,climb_comments,comment_replies,fist_bumps,activity_feed_items,climb_lists,climb_list_climbs,account_deletion_requests,user_blocks,api_keys,community_leaderboard_point_events,idempotency_keys,gym_subscriptions,climb_angle_grades,teams,team_memberships,team_guardianships,team_safeguarding_events,minor_profile_defaults,gym_foot_rules,gym_info_pages,gym_info_page_views,active_users,wall_photos,gym_wall_changes,climb_merges,hold_mappings,active_climb_activations,webhook_registrations,webhook_deliveries,free_tier_climb_allowances,team_groups,team_group_memberships,team_events,team_assignments,team_registrations,team_registration_athletes,team_waivers,team_invitations,team_medical_infos,team_conversations,team_messages,team_waiver_versions,team_waiver_signatures,team_conversation_members,team_message_reports,team_message_revisions,team_message_images \
-  ${CRUX_DROP:-} --opt climbs.description --opt climbs.cloudflare_image_id --opt idempotency_keys.response_body \
+  --drop-match "$CRUX_ROUTES_SKIP" ${CRUX_DROP:-} --opt climbs.description --opt climbs.cloudflare_image_id --opt idempotency_keys.response_body \
   --clause 'users=(index by-login provider uid)' \
   --clause 'gyms=(search by-search name location)' \
   --clause 'climbs=(index by-list gym_id active climb_type)' \

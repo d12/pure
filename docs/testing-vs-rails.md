@@ -35,7 +35,7 @@ Counts are from Crux's `spec/` (906 spec files, 8,176 examples; requests 3,445, 
 | Jobs (`perform_enqueued_jobs`, `have_enqueued_job`) | 254 | the tick function is called with constructed events (`docs/jobs.md`): a test walks a job through its life, including a lease lost mid-call |
 | Mailers (`ActionMailer::Base.deliveries`, `have_enqueued_mail`) | 326 | mail is a job carrying a contract call (`framework/mailer.pure`, `framework/email.pure`); a test reads the queued job and renders the template as a value |
 | `raise_error` | 857 | business errors are sums or statuses and are asserted as values. A trap (arena overflow, explicit trap) cannot be asserted by a test (gap 4) |
-| Recorded responses (`spec/fixtures/files/ext1/*.json`) | | mold tests on raw values; a nonconforming reply in production is logged as Pure source ready to paste into a mold test |
+| Recorded responses (`spec/fixtures/files/<imported app>/*.json`) | | mold tests on raw values; a nonconforming reply in production is logged as Pure source ready to paste into a mold test |
 | System and browser tests (Playwright, 444) | 444 | front ends in Pure (Wasm) keep their logic in `update`, tested and proved like server code (`framework/form.pure`: never sends an invalid form, proved); the DOM is exercised by `tests/*-browser.cjs` in Chromium (16 scripts, `tests/crux-wasm.cjs` for the Crux screens). These are outside selection (gap 3) |
 | Migration specs | 2 | `pure migrate --check`; tables generate claims for every layout (`T.codec-*`, `save-stays-inside`, ...) |
 | Concurrency and races | 0 | not needed for handlers: writes serialize by rerunning a pure function on the newer value |
