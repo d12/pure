@@ -314,6 +314,7 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
     ap.add_argument("--trace-sql", help="the export the traces were recorded with (RECORD_SQL), when --sql leaves columns out (railsschema.py --drop)")
+    ap.add_argument("--key", action="append", default=[], metavar="NAME=FILE", help="another key the app holds (pure --key), such as a Rails verifier key from tools/railskey.py; repeatable")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
     ap.add_argument("--per-trace", action="store_true", help="the old way: two pure load and two pure query processes per trace, rows in database directories (about 20x slower; adds pure load's table validation pass)")
     ap.add_argument("--one-process", action="store_true", help="the default (kept so scripts that pass it still work)")
@@ -334,6 +335,8 @@ def main():
         p = os.path.join(kd, name)
         open(p, "w").write(a.lockbox if name == "lockbox" and a.lockbox else secrets.token_hex(32))
         keys += ["--key", f"{name}={p}"]
+    for k in a.key:
+        keys += ["--key", k]
     traces = sorted(t for x in a.traces for t in (glob.glob(os.path.join(x, "**", "*.json"), recursive=True) if os.path.isdir(x) else [x]))
     if a.route:
         rx = re.compile(a.route)
@@ -352,7 +355,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re]).encode())
+                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
