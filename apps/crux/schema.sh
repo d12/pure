@@ -8,6 +8,7 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "status", "scheduled_for", "cancelled_at", "completed_at", "held_reason" FROM "account_deletion_requests" ORDER BY "id") TO 'account_deletion_requests.copy'
 \copy (SELECT "id", "user_id", "gym_id", "climb_id", "climb_comment_id", "activity_type", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "body", "old_grade", "new_grade", "milestone_count", "cta_url", "cta_text", "created_at", "updated_at", "comment_replies_count", "comments_enabled", "visible_to_all_home_walls", "visible_to_all_partnered_gyms", "pinned_at", "visible_to_all_partnered_free_gyms", "a_send_id", "sponsor_name", "sponsor_icon_url", "angle" FROM "activity_feed_items" ORDER BY "id") TO 'activity_feed_items.copy'
 \copy (SELECT "id", "user_id", "created_at", "updated_at", "key_digest", "key_hint" FROM "api_keys" ORDER BY "id") TO 'api_keys.copy'
+\copy (SELECT "id", "climb_id", "angle", "grade", "author_grade", "sends_count", "created_at", "updated_at" FROM "climb_angle_grades" ORDER BY "id") TO 'climb_angle_grades.copy'
 \copy (SELECT "id", "climb_id", "user_id", "attempt_count", "created_at", "updated_at", "send_id", "climb_session_id", "angle" FROM "climb_attempts" ORDER BY "id") TO 'climb_attempts.copy'
 \copy (SELECT "id", "climb_id", "user_id", "body", "created_at", "updated_at", "cached_preview_image_url", "cloudflare_attachment_id", "cloudflare_attachment_type", "processed", "fist_bumps_count", "user_in_attachment_id", "comment_replies_count", "pinned_at", "angle" FROM "climb_comments" ORDER BY "id") TO 'climb_comments.copy'
 \copy (SELECT "id", "grade", "climb_id", "user_id", "created_at", "updated_at", "angle" FROM "climb_grade_proposals" ORDER BY "id") TO 'climb_grade_proposals.copy'
@@ -41,6 +42,7 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/codec.pure "$PURE_HOME"/l
   --rows load.account_deletion_requests=account_deletion_requests.copy \
   --rows load.activity_feed_items=activity_feed_items.copy \
   --rows load.api_keys=api_keys.copy \
+  --rows load.climb_angle_grades=climb_angle_grades.copy \
   --rows load.climb_attempts=climb_attempts.copy \
   --rows load.climb_comments=climb_comments.copy \
   --rows load.climb_grade_proposals=climb_grade_proposals.copy \

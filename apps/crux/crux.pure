@@ -231,14 +231,54 @@
 (def attempts-of ((d db) cid uid send) ; attempts logged towards a send (0: those not yet towards one)
   (let n (climb_attempts.by-climb_id-user_id.count d cid uid)
     (for i 0 n s 0 (let a (climb_attempts.by-climb_id-user_id.nth d cid uid i) (if (== (. climb_attempts send_id a) send) (+ s (nz (. climb_attempts attempt_count a))) s)))))
-(def mine-of ((d db) cid uid) mine
-  (let n (sends.by-user-climb.count d uid cid)
-    (let first (if (> n 0) (sends.by-user-climb.nth d uid cid 0) (zero sends)) (let last (if (> n 0) (sends.by-user-climb.nth d uid cid (- n 1)) (zero sends))
-      (new mine n last (if (> n 0) (attempts-of d cid uid (. sends id first)) (attempts-of d cid uid 0)) (attempts-of d cid uid 0))))))
+(def angled-c ((d db) (c climbs)) (and (gym_walls.has d (. climbs gym_wall_id c)) (pg.yes (. gym_walls angle_adjustable (gym_walls.get d (. climbs gym_wall_id c))))))
+(def send-at ((d db) (c climbs) (s sends) a every) (or every (or (not (angled-c d c)) (== (. sends angle s) a)))) ; every: sends at any angle count
+(def send-date ((d db) (s sends)) (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s))))
+(def later ((d db) (s sends) (t sends)) ; s is later than t: by session date, then id (Climb.list_stats)
+  (or (== (. sends id t) 0) (or (> (send-date d s) (send-date d t)) (and (== (send-date d s) (send-date d t)) (> (. sends id s) (. sends id t))))))
+(def attempt-at ((d db) (c climbs) (t climb_attempts) a) (or (not (angled-c d c)) (== (. climb_attempts angle t) a)))
+(def first-send ((d db) sid) (and (> sid 0) (and (sends.has d sid) (not (pg.yes (. sends repeat (sends.get d sid))))))) ; for_first_sends: not a repeat
+(def mine-at ((d db) (c climbs) uid a every) mine ; the user's sends (all of them when every) and attempts at angle a (any, off adjustable walls)
+  (let cid (. climbs id c) (let n (sends.by-user-climb.count d uid cid)
+    (let cnt (for i 0 n k 0 (if (send-at d c (sends.by-user-climb.nth d uid cid i) a every) (+ k 1) k))
+    (let at-a (for i 0 n k 0 (if (send-at d c (sends.by-user-climb.nth d uid cid i) a 0) (+ k 1) k))
+    (let last (for i 0 n l (zero sends) (let s (sends.by-user-climb.nth d uid cid i) (if (and (send-at d c s a every) (later d s l)) s l)))
+    (let m (climb_attempts.by-climb_id-user_id.count d cid uid)
+      (let firsts (for i 0 m k 0 (let t (climb_attempts.by-climb_id-user_id.nth d cid uid i) (if (and (attempt-at d c t a) (first-send d (. climb_attempts send_id t))) (+ k 1) k)))
+      (let pending (for i 0 m k 0 (let t (climb_attempts.by-climb_id-user_id.nth d cid uid i) (if (and (attempt-at d c t a) (<= (. climb_attempts send_id t) 0)) (+ k 1) k)))
+        (new mine cnt last (if (> at-a 0) firsts pending) pending))))))))))
+(def mine-of ((d db) (c climbs) uid) mine (mine-at d c uid (. climbs angle c) 1)) ; ListStats: sends at every angle, attempts at the set angle
+
+; ---- a climb at each angle of its adjustable wall (ClimbBlueprint.angle_info, ClimbAngleGradeBlueprint.row)
+(def climb-angles ((d db) (c climbs)) (arr int) ; the wall's angles, the set angle and every graded angle, ascending, once each
+  (let w (pg-ints (. gym_walls angles (gym_walls.get d (. climbs gym_wall_id c)))) (let cid (. climbs id c) (let k (climb_angle_grades.by-climb.count d cid)
+    (let hs (if (== (. climbs angle c) (pg.none)) 0 1)
+    (let all (arr (+ (len w) (+ hs k)) i (if (< i (len w)) (get w i 0) (if (< i (+ (len w) hs)) (. climbs angle c) (. climb_angle_grades angle (climb_angle_grades.by-climb.nth d cid (- i (+ (len w) hs)))))))
+      (let o (sort.order-ints all) (let sorted (arr (len all) i (get all (get o i 0) 0))
+        (let keep (search.compact (arr (len sorted) i i) (arr (len sorted) i (if (or (== i 0) (!= (get sorted i 0) (get sorted (- i 1) 0))) 1 0)))
+          (arr (len keep) i (get sorted (get keep i 0) 0)))))))))))
+(def ungraded-name ((g bytes)) (bytes.eq (bytes.to-lower (bytes.trim g)) "ungraded"))
+(def angle-votes ((d db) cid a) (for i 0 (climb_grade_proposals.by-climb_id.count d cid) k 0 (if (== (. climb_grade_proposals angle (climb_grade_proposals.by-climb_id.nth d cid i)) a) (+ k 1) k)))
+(def angle-grade-json ((d db) (c climbs) a) json
+  (let cid (. climbs id c) (let has (climb_angle_grades.has-by-climb_id-angle d cid a) (let ag (if has (climb_angle_grades.by-climb_id-angle d cid a) (zero climb_angle_grades))
+    (let votes (angle-votes d cid a) (let at-set (== a (. climbs angle c)) (let official (bytes.eq (. climbs climb_type c) "official")
+    (let grade (if at-set (if (ungraded-name (. climbs grade c)) "" (. climbs grade c)) (. climb_angle_grades grade ag))
+    (let author (if at-set (or official (== votes 0)) (> (len (. climb_angle_grades author_grade ag)) 0))
+    (let ag2 (if at-set (if official (. climbs grade c) (. climbs author_proposed_grade c)) (. climb_angle_grades author_grade ag))
+      (json.obj (json.f+ (json.f+ (json.f+ (json.f "angle" (json.int a)) (json.f "grade" (json.nstr grade)))
+        (json.f+ (json.f "source" (json.nstr (if (== (len grade) 0) "" (if official (if author "author" "community") (if (> votes 0) "community" "author")))))
+          (json.f "votes" (json.int votes))))
+        (json.f+ (json.f "author_grade" (json.nstr (if (ungraded-name ag2) "" ag2))) (json.f "sends_count" (json.int (nz (. climb_angle_grades sends_count ag)))))))))))))))))
+(def angle-stats-json ((d db) (c climbs) uid a) json ; ClimbAngleUserStatsBlueprint
+  (let m (mine-at d c uid a 0)
+    (json.obj (json.f+ (json.f+ (json.f+ (json.f "angle" (json.int a)) (json.f "attempts_count" (json.int (. mine attempts m))))
+      (json.f+ (json.f "pending_attempts_count" (json.int (. mine pending m))) (json.f "send_count" (json.int (. mine sends m)))))
+      (json.f+ (json.f "sent_at" (json.nstr (if (> (. mine sends m) 0) (session-date d (. mine latest m)) "")))
+        (json.f "most_recent_send_id" (if (> (. mine sends m) 0) (json.int (. sends id (. mine latest m))) (json.null))))))))
 (def session-date ((d db) (s sends)) bytes (let z (. climb_sessions date (climb_sessions.get d (. sends climb_session_id s))) (if (== z (pg.none)) "" (time.iso-date z))))
 (def crop (a b) (if (or (== a (pg.none)) (== b (pg.none))) (json.none) (- b a)))
 (def climb-shape ((d db) (c climbs) uid (im bytes)) S.SerializedClimb
-  (let g (gyms.get d (. climbs gym_id c)) (let cid (. climbs id c) (let m (mine-of d cid uid) (let poster (user-row d (. climbs poster_id c))
+  (let g (gyms.get d (. climbs gym_id c)) (let cid (. climbs id c) (let m (mine-of d c uid) (let poster (user-row d (. climbs poster_id c))
   (let wall (if (gym_walls.has d (. climbs gym_wall_id c)) (S.SerializedGymWall.json (wall-shape d (gym_walls.get d (. climbs gym_wall_id c)) g 0 im)) (json.null))
   (let img (. climbs cloudflare_image_id c) (let photo (. climbs original_image_cloudflare_id c)
   (with S.SerializedClimb (S.SerializedClimb.default)
@@ -256,7 +296,9 @@
     (number_of_comments (nz (. climbs climb_comments_count c))) (number_of_likes (nz (. climbs likes_count c))) (number_of_sends (nz (. climbs sends_count c)))
     (original_image_cloudflare_id photo) (preview_image_url (if (== (len img) 0) "" (bytes.cat3 im img "/gallerytile")))
     (private_comments_count (nz (. climbs private_comments_count c))) (render_spec (json.raw-ok (or-default (. climbs render_spec c) "null")))
-    (set_angle (if (pg.yes (. gym_walls angle_adjustable (gym_walls.get d (. climbs gym_wall_id c)))) (. climbs angle c) (json.none)))
+    (set_angle (if (angled-c d c) (. climbs angle c) (json.none)))
+    (grades_by_angle (if (angled-c d c) (let as (climb-angles d c) (json.list (arr (len as) i (angle-grade-json d c (get as i 0))))) (json.null)))
+    (user_stats_by_angle (if (angled-c d c) (let as (climb-angles d c) (json.list (arr (len as) i (angle-stats-json d c uid (get as i 0))))) (json.null)))
     (setter_id (if (is-custom c) (. climbs poster_id c) (json.none))) (setter_name (if (is-custom c) (. users name poster) ""))
     (type (. climbs climb_type c)) (unedited_full_image_url (if (bytes.contains img "imagedelivery") photo (image-url g photo im)))
     (unedited_thumbnail_image_url (if (or (bytes.contains img "imagedelivery") (== (len photo) 0)) "" (bytes.cat3 im photo "/thumbnail")))
@@ -308,14 +350,44 @@
 (def has-tag ((d db) cid (names bytes)) (for i 0 (climb_tags_climbs.climb_id.count d cid) h 0
   (or h (in-csv names (. climb_tags name (climb_tags.get d (. climb_tags_climbs climb_tag_id (climb_tags_climbs.climb_id.nth d cid i))))))))
 (def wall-name ((d db) (c climbs)) bytes (if (gym_walls.has d (. climbs gym_wall_id c)) (. gym_walls name (gym_walls.get d (. climbs gym_wall_id c))) ""))
-(rec cf (sent bytes) (area bytes) (grade bytes) (tags bytes) (name bytes) (circuits int)) ; the list's filters
-(def filters-of ((q http.request)) cf (new cf (http.query q "user_sent") (http.query q "area") (http.query q "grade") (http.query q "tags") (search.fold (http.query q "name")) (bytes.eq (http.query q "only_circuits") "true")))
+(rec cf (sent bytes) (area bytes) (grade bytes) (tags bytes) (name bytes) (circuits int) (angles bytes) (legacy int) (walls bytes)) ; the list's filters and viewing angles
+(def is-digit (c) (and (>= c 48) (<= c 57)))
+(def legacy-angle ((s bytes)) ; params[:angle].to_s[/\d+/].to_i, when at most 90
+  (let st (for i 0 (len s) p -1 (if (and (< p 0) (is-digit (bget s i 0))) i p))
+    (if (< st 0) (pg.none) (let en (for i st (len s) e (len s) (if (and (== e (len s)) (not (is-digit (bget s i 0)))) i e))
+      (let v (bytes.parse-int (bytes.slice s st en)) (if (<= v 90) v (pg.none)))))))
+(def wall-angle-pairs ((raw bytes)) bytes ; viewing_wall_angles' "WALL:ANGLE" pairs that are valid, as "w:a,w:a"
+  (if (== (len raw) 0) "" (for i 0 (min 100 (bytes.split-count raw 44)) acc ""
+    (let p (bytes.trim (bytes.split-nth raw 44 i)) (let colon (bytes.index-of-byte p 58)
+      (let w (if (< colon 0) "" (bytes.slice p 0 colon)) (let a (if (< colon 0) "" (bytes.slice p (+ colon 1) (len p)))
+        (if (and (all-digits w) (and (all-digits a) (<= (bytes.parse-int a) 90)))
+          (let v (bytes.cat3 (bytes.format-int (bytes.parse-int w)) ":" (bytes.format-int (bytes.parse-int a))) (if (== (len acc) 0) v (bytes.cat3 acc "," v))) acc))))))))
+(def view-angle ((f cf) wid) ; the angle the list views the climb's wall at: its own pair (the last), else the legacy angle, else none
+  (let ps (. cf walls f) (let n (if (== (len ps) 0) 0 (bytes.split-count ps 44))
+    (for i 0 n a (. cf legacy f) (let p (bytes.split-nth ps 44 i) (let colon (bytes.index-of-byte p 58)
+      (if (== (bytes.parse-int (bytes.slice p 0 colon)) wid) (bytes.parse-int (bytes.slice p (+ colon 1) (len p))) a)))))))
+(def view-grade ((d db) (c climbs) (f cf)) bytes ; Climb.grade_at_wall_angles_sql: an adjustable wall's climb away from its set angle has its grade there ("Ungraded" if none)
+  (let a (view-angle f (. climbs gym_wall_id c))
+    (if (or (== a (pg.none)) (or (== (. climbs angle c) a) (not (angled-c d c)))) (. climbs grade c)
+      (let cid (. climbs id c) (let g (if (climb_angle_grades.has-by-climb_id-angle d cid a) (. climb_angle_grades grade (climb_angle_grades.by-climb_id-angle d cid a)) "")
+        (if (== (len g) 0) "Ungraded" g))))))
+(def angle-token ((t bytes)) bytes (let s (bytes.trim t) (if (bytes.ends-with s "°") (bytes.slice s 0 (- (len s) 2)) s)))
+(def all-digits ((s bytes)) (and (> (len s) 0) (for i 0 (len s) ok 1 (and ok (let c (bget s i 0) (and (>= c 48) (<= c 57)))))))
+(def graded-angles ((raw bytes)) bytes ; graded_angles_param as "40,45": digits up to 90 (an optional degree sign), invalid entries ignored
+  (if (== (len raw) 0) "" (for i 0 (min 100 (bytes.split-count raw 44)) acc ""
+    (let s (angle-token (bytes.split-nth raw 44 i)) (if (and (all-digits s) (<= (bytes.parse-int s) 90))
+      (let v (bytes.format-int (bytes.parse-int s)) (if (== (len acc) 0) v (bytes.cat3 acc "," v))) acc)))))
+(def graded-at ((d db) (c climbs) (angles bytes)) ; Climb.graded_at_angles: on an adjustable wall, set at one of them or graded at another
+  (and (angled-c d c) (or (and (!= (. climbs angle c) (pg.none)) (in-csv angles (bytes.format-int (. climbs angle c))))
+    (let cid (. climbs id c) (for i 0 (climb_angle_grades.by-climb.count d cid) h 0 (or h (let g (climb_angle_grades.by-climb.nth d cid i)
+      (and (in-csv angles (bytes.format-int (. climb_angle_grades angle g))) (and (!= (. climb_angle_grades angle g) (. climbs angle c)) (> (len (. climb_angle_grades grade g)) 0))))))))))
+(def filters-of ((q http.request)) cf (new cf (http.query q "user_sent") (http.query q "area") (http.query q "grade") (http.query q "tags") (search.fold (http.query q "name")) (bytes.eq (http.query q "only_circuits") "true") (graded-angles (http.query q "graded_angles")) (legacy-angle (http.query q "angle")) (wall-angle-pairs (http.query q "wall_angles"))))
 (def passes ((d db) (c climbs) uid (f cf)) ; Climb.gym_public, the viewer's drafts, and every filter given
   (let n (sends.by-user-climb.count d uid (. climbs id c))
     (and (and (<= (. climbs team_id c) 0) (visible c uid))
       (and (and (if (bytes.eq (. cf sent f) "Sent") (> n 0) (if (bytes.eq (. cf sent f) "Unsent") (== n 0) 1)) (or (not (. cf circuits f)) (. climbs has_circuit c)))
-        (and (and (or (== (len (. cf area f)) 0) (in-csv (. cf area f) (wall-name d c))) (or (== (len (. cf grade f)) 0) (in-csv (. cf grade f) (. climbs grade c))))
-          (and (or (== (len (. cf tags f)) 0) (has-tag d (. climbs id c) (. cf tags f)))
+        (and (and (or (== (len (. cf area f)) 0) (in-csv (. cf area f) (wall-name d c))) (or (== (len (. cf grade f)) 0) (in-csv (. cf grade f) (view-grade d c f))))
+          (and (and (or (== (len (. cf tags f)) 0) (has-tag d (. climbs id c) (. cf tags f))) (or (== (len (. cf angles f)) 0) (graded-at d c (. cf angles f))))
             (or (== (len (. cf name f)) 0) (or (bytes.contains (search.fold (. climbs name c)) (. cf name f)) (bytes.contains (search.fold (. users name (user-row d (. climbs poster_id c)))) (. cf name f))))))))))
 (def rating-milli ((s bytes)) ; "4.25" -> 4250, "" -> 0
   (let dot (bytes.index-of-byte s 46) (let w (if (< dot 0) s (bytes.slice s 0 dot)) (let fr (if (< dot 0) "" (bytes.slice s (+ dot 1) (min (len s) (+ dot 4))))
@@ -323,19 +395,19 @@
 (def rank-bytes ((keys (arr bytes))) (arr int) (let u (sort.unique-bytes keys) (arr (len keys) i (sort.lower-bytes u (get keys i ""))))) ; byte order as ints
 (def grade-key ((names (arr bytes)) (g bytes) rev) ; position in the gym's grades; Ungraded last (first reversed); unknown sorts last
   (if (bytes.eq g "Ungraded") (if rev -1 1000) (for i 0 (len names) r 1099511627776 (if (and (== r 1099511627776) (bytes.eq (get names i "") g)) i r))))
-(def sort-key ((d db) (c climbs) (sort bytes) (names (arr bytes)) rev)
+(def sort-key ((d db) (c climbs) (sort bytes) (names (arr bytes)) rev (f cf))
   (if (bytes.eq sort "sends") (nz (. climbs sends_count c)) (if (bytes.eq sort "angle") (nz (. climbs angle c)) (if (bytes.eq sort "rating") (rating-milli (. climbs aggregate_rating c))
-    (if (bytes.eq sort "grade") (grade-key names (. climbs grade c) rev) (. climbs created_at c))))))
-(def cursor-val ((d db) (c climbs) (sort bytes)) bytes
+    (if (bytes.eq sort "grade") (grade-key names (view-grade d c f) rev) (. climbs created_at c))))))
+(def cursor-val ((d db) (c climbs) (sort bytes) (f cf)) bytes
   (if (bytes.eq sort "wall") (wall-name d c) (if (bytes.eq sort "rating") (. climbs aggregate_rating c) (if (bytes.eq sort "sends") (bytes.format-int (nz (. climbs sends_count c)))
-    (if (bytes.eq sort "grade") (. climbs grade c) (if (bytes.eq sort "angle") (if (== (. climbs angle c) (pg.none)) "" (bytes.format-int (. climbs angle c)))
+    (if (bytes.eq sort "grade") (view-grade d c f) (if (bytes.eq sort "angle") (if (== (. climbs angle c) (pg.none)) "" (bytes.format-int (. climbs angle c)))
       (if (bytes.eq sort "alphabetical") (. climbs name c) (iso (. climbs created_at c)))))))))
-(def sorted ((d db) (cs (arr climbs)) (sort bytes) (names (arr bytes)) rev) (arr int) ; the order of cs, as Crux's ORDER BY
+(def sorted ((d db) (cs (arr climbs)) (sort bytes) (names (arr bytes)) rev (f cf)) (arr int) ; the order of cs, as Crux's ORDER BY
   (let n (len cs) (let iddesc (or (bytes.eq sort "grade") (not rev)) (let primary-asc (if (or (bytes.eq sort "wall") (or (bytes.eq sort "alphabetical") (bytes.eq sort "grade"))) (not rev) rev)
     (let ids (arr n i (. climbs id (get cs i (zero climbs)))) (let o1 (if iddesc (sort.order-ints-desc ids) (sort.order-ints ids))
       (let keys (if (bytes.eq sort "wall") (rank-bytes (arr n i (wall-name d (get cs (get o1 i 0) (zero climbs)))))
                   (if (bytes.eq sort "alphabetical") (rank-bytes (arr n i (search.fold (. climbs name (get cs (get o1 i 0) (zero climbs))))))
-                    (arr n i (sort-key d (get cs (get o1 i 0) (zero climbs)) sort names rev))))
+                    (arr n i (sort-key d (get cs (get o1 i 0) (zero climbs)) sort names rev f))))
         (let o2 (if primary-asc (sort.order-ints keys) (sort.order-ints-desc keys)) (arr n i (get o1 (get o2 i 0) 0))))))))))
 (def sort-name ((s bytes)) bytes (let l (search.fold s) (if (or (== (len l) 0) (bytes.eq l "set date")) "set_date" l)))
 (def api-climbs-page ((x cx)) http.tx
@@ -349,12 +421,12 @@
       (let cs (arr (len ok) i (get all (get ok i 0) (zero climbs)))
       (let sort (sort-name (http.query q "sort")) (let rev (bytes.eq (http.query q "reverse") "true")
       (let names (let g (grades d gid) (arr (len g) i (. gym_grades name (get g i (zero gym_grades)))))
-      (let o (sorted d cs sort names rev)
+      (let o (sorted d cs sort names rev f)
       (let cid (cursor-id (http.query q "cursor")) (let at (for i 0 (len o) p -1 (if (and (< p 0) (== (. climbs id (get cs (get o i 0) (zero climbs))) cid)) i p))
       (let start (+ at 1) (let take (max 0 (min limit (- (len o) start))) (let more (> (- (len o) start) limit)
       (let last (get cs (get o (- (+ start take) 1) 0) (zero climbs))
         (ok-json d (json.obj (json.f+ (json.f+ (json.f "data" (json.list (arr take i (outline-json d (get cs (get o (+ start i) 0) (zero climbs)) uid (imgs x)))))
-            (json.f "cursor" (if more (json.str (bytes.cat3 (cursor-val d last sort) "|" (bytes.format-int (. climbs id last)))) (json.null))))
+            (json.f "cursor" (if more (json.str (bytes.cat3 (cursor-val d last sort f) "|" (bytes.format-int (. climbs id last)))) (json.null))))
           (json.f+ (json.f "hasMore" (json.bool more)) (json.f "total" (json.int (len cs)))))))))))))))))))))))))))))))))))
 ; writes
 (def follow-ok ((s gym_follows.saved) (d db)) db (case gym_follows.saved s (ok (d2) d2) (taken (i) d)))
