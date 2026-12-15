@@ -33,6 +33,15 @@ lock = threading.Lock()
 verbose = False
 
 
+def fresh_build():
+    """build/pure older than src/ (a pull, a merge, an edit to the compiler) gives verdicts about another compiler: make
+    it first, its output on stderr.  A no-op make costs about 50 ms."""
+    if "PURE" not in os.environ and os.path.exists(os.path.join(ROOT, "Makefile")) and \
+            subprocess.run(["make", "-q", "build/pure"], cwd=ROOT, capture_output=True).returncode == 1:
+        print("build/pure is older than its sources: make", file=sys.stderr, flush=True)
+        subprocess.run(["make", "all"], cwd=ROOT, stdout=sys.stderr, check=True)
+
+
 def log(*a):
     if verbose:
         print(*a, file=sys.stderr, flush=True)
@@ -258,6 +267,7 @@ def main():
     a = ap.parse_args()
     verbose = a.v
     t0 = time.time()
+    fresh_build()
     if not os.path.exists(PURE):
         sys.exit("no %s: run make first" % PURE)
     try:
