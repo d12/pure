@@ -125,7 +125,7 @@
     (if (and (not (body-null q "name")) (or (< (chars nm) 1) (> (chars nm) 30))) (invalid d "Name must be between 1 and 30 characters long")
       (let u1 (with users u (name (if (body-null q "name") (. users name u) nm))
                 (custom_profile_picture_cloudflare_id (if (body-null q "avatar_attachment_id") (. users custom_profile_picture_cloudflare_id u) av)) (updated_at (. http.request now q)))
-        (let d1 (users-ok (users.save d u1) d) (ok-json d1 (user-obj d1 (users.get d1 (. users id u)) (imgs x) (. cx uid x) (now-of x))))))))))))
+        (let d1 (let d0 (users-ok (users.save d u1) d) (if (bytes.eq (. users name u1) (. users name u)) d0 (refresh-names x d0 (. users id u)))) (ok-json d1 (user-obj d1 (users.get d1 (. users id u)) (imgs x) (. cx uid x) (now-of x))))))))))))
 (def squish ((s bytes)) bytes ; whitespace runs to one space, none at the ends
   (let n (bytes.split-count s 32) (let ws (arr n i (bytes.split-nth s 32 i)) (let k (search.compact (arr n i i) (arr n i (> (len (get ws i "")) 0)))
     (bytes.join (arr (max 0 (- (* 2 (len k)) 1)) j (if (== (band j 1) 1) " " (get ws (get k (shr j 1) 0) "")))))))) 
