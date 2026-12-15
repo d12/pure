@@ -45,6 +45,10 @@ SET DateStyle TO ISO; SET TimeZone TO 'UTC'; SET bytea_output TO hex; SET extra_
 \copy (SELECT "id", "user_id", "climb_id", "created_at", "updated_at", "climb_session_id", "repeat", "fist_bumps_count", "comment_replies_count", "angle" FROM "sends" ORDER BY "id") TO 'sends.copy'
 \copy (SELECT "id", "name", "enabled", "created_at", "updated_at" FROM "site_configurations" ORDER BY "id") TO 'site_configurations.copy'
 \copy (SELECT "id", "team_id", "title", "description", "due_on", "published_at", "archived_at", "created_by_id", "created_at", "updated_at", "archived_reason", "reminded_at", "series_id", "starts_on", "skipped_at", "series_schedule" FROM "team_assignments" ORDER BY "id") TO 'team_assignments.copy'
+\copy (SELECT "id", "team_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "posting_muted_at", "posting_muted_until", "posting_muted_by_id", "created_at", "updated_at", "emailed_at" FROM "team_chat_members" ORDER BY "id") TO 'team_chat_members.copy'
+\copy (SELECT "id", "team_chat_message_id", "body", "edited_by_id", "created_at" FROM "team_chat_message_revisions" ORDER BY "id") TO 'team_chat_message_revisions.copy'
+\copy (SELECT "id", "team_id", "sender_id", "body", "edited_at", "deleted_at", "removed_at", "removed_by_id", "client_key", "created_at", "updated_at" FROM "team_chat_messages" ORDER BY "id") TO 'team_chat_messages.copy'
+\copy (SELECT "id", "team_id", "enabled_at", "enabled_by_id", "announcement_only", "created_at", "updated_at" FROM "team_chats" ORDER BY "id") TO 'team_chats.copy'
 \copy (SELECT "id", "team_conversation_id", "team_membership_id", "last_read_at", "notifications_muted", "pushed_at", "emailed_at", "left_at", "created_at", "updated_at", "left_reason" FROM "team_conversation_members" ORDER BY "id") TO 'team_conversation_members.copy'
 \copy (SELECT "id", "team_id", "coach_membership_id", "guardian_membership_id", "last_message_at", "coach_last_read_at", "guardian_last_read_at", "created_at", "updated_at", "kind", "athlete_membership_id" FROM "team_conversations" ORDER BY "id") TO 'team_conversations.copy'
 \copy (SELECT "id", "team_id", "kind", "title", "description", "location", "starts_at", "ends_at", "all_day", "series_id", "competition_id", "team_group_id", "rsvp_enabled", "cancelled_at", "created_by_id", "created_at", "updated_at", "former_group_name", "cancel_reason", "rsvp_from", "ask_everyone", "rescheduled_at" FROM "team_events" ORDER BY "id") TO 'team_events.copy'
@@ -113,6 +117,10 @@ pure load "$PURE_HOME"/lib/bytes.pure "$PURE_HOME"/lib/list.pure "$PURE_HOME"/li
   --rows load.sends=sends.copy \
   --rows load.site_configurations=site_configurations.copy \
   --rows load.team_assignments=team_assignments.copy \
+  --rows load.team_chat_members=team_chat_members.copy \
+  --rows load.team_chat_message_revisions=team_chat_message_revisions.copy \
+  --rows load.team_chat_messages=team_chat_messages.copy \
+  --rows load.team_chats=team_chats.copy \
   --rows load.team_conversation_members=team_conversation_members.copy \
   --rows load.team_conversations=team_conversations.copy \
   --rows load.team_events=team_events.copy \
