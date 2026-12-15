@@ -80,7 +80,7 @@ Types: `int` (64-bit), `float`, `bytes` (byte string), `db` (persistent ordered 
 | `(zero T)` | 0, `""`, empty array, a record of zeros, or the first variant |
 | `"..."` | bytes literal; escapes `\\ \" \n \t \r \0 \xHH` |
 
-Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >= neg not clz ctz popcount`. Byte strings: `(bytes-same a b)` or `bytes.eq` for equality, never `==`. Database: `db-empty db-put db-del db-get db-has db-count db-next db-prev db-seek db-rank db-nth db-fold` (`docs/db.md`). Crypto, compression and blob primitives: `docs/design.md`, "The language".
+Primitives (ints only): `+ - * / % band bor bxor shl shr min max == != < <= > >= neg not clz ctz popcount`. Byte strings: `(bytes-same a b)` or `bytes.eq` for equality, never `==`. Database: `db-empty db-put db-del db-get db-has db-count db-next db-prev db-seek db-rank db-nth db-fold`, and `db-watch`/`db-seen` (the rows a read observed) (`docs/db.md`). Crypto, compression and blob primitives: `docs/design.md`, "The language".
 
 ## 4. Semantics that bite
 

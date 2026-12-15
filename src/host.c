@@ -326,7 +326,7 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     if (dn_paddr) { /* --primary: run on the local copy; a write commits on the primary or reruns on a newer copy (src/dbnet.c) */
         typedef i64 (*hfn)(i64, i64, i64); int fresh = !dn_linear; DbSnap v; i64 nd;
-    dn_run: v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+    dn_run: v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0; dbw_reset();
         hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; nd = FLD(rs, dbf);
         if (nd == v.root && !fresh) { u64 rv; if (dn_read_seq(&rv)) HST_DBFAIL(); fresh = 1; /* read only: the copy must hold the read version (src/dbnet.c) */
             if (rv > v.seq) { dbs_unpin(); if (dn_wait(rv)) HST_DBFAIL(); goto dn_run; } }
@@ -337,12 +337,12 @@ static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
             dbs_unpin(); if (c == 0 && t >= 1 && dn_lock(&s)) HST_DBFAIL(); /* conflicted twice: rerun holding the commit lock */
             if (c && dn_linear) { if (s > dn_floor) dn_floor = s; } else if (dn_wait(s)) HST_DBFAIL();
             if (c) { if (dn_out) { rs = dn_out; FLD(rs, dbf) = dbs->root; } break; } /* read your writes: the copy holds the commit before the answer leaves; a rerun on the primary answers with its output */
-            __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+            __atomic_fetch_add(&dbs->reruns, 1, __ATOMIC_RELAXED); v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0; dbw_reset();
             hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; nd = FLD(rs, dbf);
             if (nd == v.root && t >= 1) dn_unlock(); }
         dbs_unpin(); return rs; }
     /* run on a pinned snapshot with no lock; a write commits if nothing committed since, else reruns serially */
-    typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0;
+    typedef i64 (*hfn)(i64, i64, i64); DbSnap v = dbs_snap(); db_wlog_n = 0; db_wlog_full = 0; db_wkn = 0; db_wk_full = 0; dbw_reset();
     hst_ran_seq = v.seq; memo_at(v.root, v.seq, 0); hst_in_handler = 1; rs = ((hfn)code)(v.root, x, hst_cfg); hst_in_handler = 0; memo_root = 0; i64 nd = FLD(rs, dbf);
     if (nd != v.root) { static DbWs ws; dbs_ws_keys(&ws, v.root, nd); /* outside the lock: the lock covers only checking, appending and publishing */
         dbs_lock(); hst_locked = 1;
