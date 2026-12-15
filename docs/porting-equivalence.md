@@ -59,13 +59,17 @@ One lesson: before portcheck refused other origins, the crashed Pure page report
 ## How to run it
 
 ```
-# Rails side, in a scratch copy of the app (bundle install, Postgres, rails db:create db:schema:load):
-RECORD_DIR=/tmp/traces RECORD_SQL=$PURE/apps/crux/schema.sh \
-  bundle exec rspec -r $PURE/tools/railsrecord.rb spec/requests/api/gyms_controller_spec.rb ...
+# Rails side, in a scratch copy of the app (bundle install, Postgres, rails parallel:create parallel:load_schema;
+# not parallel:setup, which seeds). RECORD_SQL is an export of EVERY table (railsschema.py without --only, written
+# outside the repository) so a trace also shows writes to tables the port does not have yet.
+python3 tools/railsschema.py ../crux-app/db/schema.rb -o /tmp/full/schema
+RECORD_DIR=/tmp/traces RECORD_SQL=/tmp/full/schema.sh \
+  bundle exec parallel_rspec -n 4 -o "-r $PURE/tools/railsrecord.rb" spec/requests     # /tmp/traces/p1..p4
 
-# Pure side:
-python3 tools/replay.py --sql apps/crux/schema.sh --app apps/crux/replay.pure /tmp/traces \
-  [--alias REAL_HASH=ACCOUNT_HASH] [--ignore-json '$.path'] [--ignore-col table.column] [--json] [--keep DIR]
+# Pure side (-j: traces at once; --route: only traces of matching routes; --by-route: per-route table with the
+# commonest differences folded over indexes and ids):
+python3 tools/replay.py --sql apps/crux/schema.sh --app apps/crux/replay.pure /tmp/traces --by-route \
+  [--route 'POST /api/send_climb'] [--alias REAL_HASH=ACCOUNT_HASH] [--ignore-json '$.path'] [--ignore-col table.column] [--json] [--keep DIR]
 
 # One screen, both servers on the same seeds (dev-sign-in on in the Pure config):
 PORTCHECK_LOCAL_ONLY=1 PORTCHECK_FIRST_PORT=http://127.0.0.1:8080/dev/sign_in/2 \
@@ -73,6 +77,8 @@ PORTCHECK_LOCAL_ONLY=1 PORTCHECK_FIRST_PORT=http://127.0.0.1:8080/dev/sign_in/2 
 ```
 
 Traces hold the spec's fictional factory rows, but they also carry whatever settings the old app's test environment holds (the Cloudflare account hash appears in image URLs). Keep them out of the repository. `--alias` maps such a value to the port's placeholder at run time.
+
+**Restart (2026-12-15).** All 265 request spec files recorded in 6 min with 4 processes (every table, 189): 9,059 traces over the routes the specs reach; the 3% not recorded are image uploads with binary bodies (not JSON-encodable yet) and specs that assert query counts (the recorder's snapshots add queries). Replayed in 8 min with `-j 4`. On the 106 recorded routes ROUTES.md marks as ported: 1,492 traces, 394 the same, 26 routes the same on every trace. The commonest differences: status (404 vs 200 for a missing or forbidden row), `grade_index`, `wall.adjustable_wall`, `rating` left out, error texts in the user's locale (Rails translates them; the port has English only), and writes to tables the port lacks (`community_leaderboard_point_events`, `idempotency_keys`).
 
 ## What is pinned and what is compared
 
