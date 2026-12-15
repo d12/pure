@@ -39,6 +39,8 @@ static u64 os_trap_pc(void *uc) { return (u64)((ucontext_t *)uc)->uc_mcontext->_
 #endif
 #include <sys/sysctl.h>
 static u64 os_memory(void) { u64 m = 0; size_t n = sizeof m; return sysctlbyname("hw.memsize", &m, &n, 0, 0) ? 0 : m; } /* bytes this process may use, 0 if unknown */
+#include <malloc/malloc.h>
+static u64 os_heap_bytes(void) { malloc_statistics_t st; malloc_zone_statistics(NULL, &st); return st.size_in_use; } /* malloc'd bytes in use */
 static int os_prealloc(int fd, u64 off, u64 len) { (void)fd; (void)off; (void)len; errno = EOPNOTSUPP; return -1; }
 static int os_punch(int fd, u64 off, u64 len) { fpunchhole_t p = { 0, 0, (off_t)off, (off_t)len }; return fcntl(fd, F_PUNCHHOLE, &p); }
 static void os_nosigpipe(int fd) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
@@ -75,6 +77,12 @@ static u64 os_memory(void) {
         if (k > 0) { b[k] = 0; u64 c = strtoull(b, 0, 10); if (c && c < m) m = c; } break; }
     return m;
 }
+#if defined(__GLIBC__)
+#include <malloc.h>
+static u64 os_heap_bytes(void) { struct mallinfo2 m = mallinfo2(); return m.uordblks + m.hblkhd; } /* malloc'd bytes in use */
+#else
+static u64 os_heap_bytes(void) { return 0; }
+#endif
 #include <sys/epoll.h>
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000

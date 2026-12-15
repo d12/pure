@@ -219,8 +219,12 @@ static int rl_apply(int *nchanged, int *nremoved, int *nrebuilt) {
     for (int i = 0; i < ld_n; i++) if (isch[i] && rl_dln[i]) for (int k = rl_tail[i]; k < ld_file[i].nf; k++) { int y = ld_file[i].f[k].sym; /* kept forms below an edit: their lines moved */
         if (y >= 0) { if (defs[y]) defs[y]->line += rl_dln[i]; } else if (y <= -2) { LdForm *f = &ld_forms[-2 - y]; for (int q = 0; q < f->nsyms; q++) if (defs[f->syms[q]] && !rl_chg[f->syms[q]]) defs[f->syms[q]]->line += rl_dln[i]; } }
     for (int i = 0; i < rl_nmv; i += 2) if (defs[rl_mv[i]]) defs[rl_mv[i]]->line = rl_mv[i + 1];
+    /* the text a file had is freed: a definition keeps its own copy of its source (parse_def), a template its own text,
+     * and every table, codec, migration or cached form of a changed file was seen again and now points into the new
+     * text (rl_pf above), so nothing points into the old one.  Kept, it was a file's size per swap that changed it. */
     for (int i = 0; i < ld_n; i++) if (isch[i]) { LdFile *L = &ld_file[i], *N = &rl_nix[i]; LdIx *f = L->f; int c = L->cap;
-        L->t = rl_dtxt[i]; L->n = rl_dlen[i]; L->f = N->f; L->nf = N->nf; L->cap = N->cap; N->f = f; N->cap = c; N->nf = 0; } /* the texts stay: definitions point into them */
+        if (L->t != rl_dtxt[i]) free((char *)L->t);
+        L->t = rl_dtxt[i]; L->n = rl_dlen[i]; L->f = N->f; L->nf = N->nf; L->cap = N->cap; N->f = f; N->cap = c; N->nf = 0; }
     for (int i = 0; i < rl_nrm; i++) def_file[rl_rm[i]] = 0;
     for (int i = 0; i < rl_nmarks; i++) def_file[rl_marks[i]] = rl_own[rl_marks[i]];
     memo_reset(); /* a cached function's results were F's before the edit */
@@ -245,7 +249,8 @@ static void rl_check(int force) {
         char *s = xmalloc(n + 1); if (n < 0 || fread(s, 1, n, f) != (size_t)n) { fclose(f); free(s); continue; } fclose(f); s[n] = 0;
         rl_seen[i] = st; H h = hbytes(s, n); if (heq(h, rl_dfh[i])) { free(s); continue; }
         { char *m0 = 0; size_t mn = n; s = mod_rewrite(s, &mn, &m0); n = (long)mn; if ((m0 == 0) != (ld_mod[i] == 0) || (m0 && strcmp(m0, ld_mod[i]))) { free(ld_mod[i]); ld_mod[i] = m0; } else free(m0); } /* the module form changed: every name changed too */
-        rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = s; rl_dlen[i] = n; } else free(s); /* kept while it differs: a later save of another file reloads it too (defs point into it) */
+        if (rl_dtxt[i] && rl_dtxt[i] != ld_file[i].t) free(rl_dtxt[i]); /* a text read but never applied (refused, or passed by this one) */
+        rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = s; rl_dlen[i] = n; } else { free(s); rl_dtxt[i] = 0; } /* kept while it differs: a later save of another file reloads it too */
         any = 1; }
     if (!any) return;
     H v = files_version(rl_dfh, ld_n); hex_h(v, rl_dhex);

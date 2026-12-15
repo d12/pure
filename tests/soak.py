@@ -84,15 +84,17 @@ def sample():
     size = os.path.getsize(W + "/db/data")
     m = open(W + "/metrics.prom").read() if os.path.exists(W + "/metrics.prom") else ""
     rows = int(re.search(r"^pure_db_commit (\d+)", m, re.M).group(1)) if "pure_db_commit" in m else 0
-    return anon / 1024, rss / 1024, fds, size / 1048576, rows
+    def met(n): x = re.search(r"^pure_%s (\d+)" % n, m, re.M); return int(x.group(1)) if x else 0
+    heap = met("heap_bytes") - met("cache_bytes")  # malloc'd, less what cached functions hold (bounded by --cache-mb)
+    return anon / 1024, rss / 1024, fds, size / 1048576, rows, heap / 1048576
 
 ts = [threading.Thread(target=loader, args=(k,)) for k in range(NTH)]; [t.start() for t in ts]
 t0 = time.time(); samples = []; warm = min(120, MIN * 60 / 5)
-print("minute  anon-MB  rss-MB  fds  db-MB  commits  requests", flush=True)
+print("minute  anon-MB  heap-MB  rss-MB  fds  db-MB  commits  requests", flush=True)  # heap: malloc'd bytes in use less the function cache
 while time.time() - t0 < MIN * 60:
-    time.sleep(15); a, r, f, d, c = sample(); t = (time.time() - t0) / 60; samples.append((t, a, r, f, d, c))
+    time.sleep(15); a, r, f, d, c, hp = sample(); t = (time.time() - t0) / 60; samples.append((t, a, r, f, d, c, hp))
     with lock: n = sum(v for k, v in count.items() if isinstance(k, int))
-    print("%6.1f  %7.1f  %6.1f  %3d  %5.1f  %7d  %8d" % (t, a, r, f, d, c, n), flush=True)
+    print("%6.1f  %7.1f  %7.1f  %6.1f  %3d  %5.1f  %7d  %8d" % (t, a, hp, r, f, d, c, n), flush=True)
 stop.set(); [t.join() for t in ts]
 print("answers", dict(count))
 health = subprocess.run(["sh", "-c", "echo | nc -q1 127.0.0.1 %d" % HP], capture_output=True, text=True).stdout.strip()
@@ -101,11 +103,11 @@ srv.terminate(); srv.wait(timeout=30)
 after = [s for s in samples if s[0] * 60 >= warm]
 if len(after) < 4: print("soak: too short to judge"); sys.exit(0)
 late = after[len(after) // 2:]
-(t1, a1, _, f1, d1, c1), (t2, a2, _, f2, d2, c2) = late[0], late[-1]
+(t1, a1, _, f1, d1, c1, h1), (t2, a2, _, f2, d2, c2, h2) = late[0], late[-1]
 nw = 2; total = (after[-1][1] - after[0][1]) / nw
 slope = (a2 - a1) / max(t2 - t1, 1e-9) * 10 / nw
-print("after warm-up: anonymous memory %+.1f MB per worker (second half %+.2f MB per 10 min), descriptors %+d, database %.0f bytes per commit"
-      % (total, slope, f2 - f1, (d2 - d1) * 1048576 / max(c2 - c1, 1)))
+print("after warm-up: anonymous memory %+.1f MB per worker (second half %+.2f MB per 10 min), malloc heap %+.2f MB per worker in the second half, descriptors %+d, database %.0f bytes per commit"
+      % (total, slope, (h2 - h1) / nw, f2 - f1, (d2 - d1) * 1048576 / max(c2 - c1, 1)))
 # the one buffer known to grow after warm-up is a checkpoint's node record (dbs_em, src/dbstore.c): it doubles up to twice
 # the 8 MB segment it fills, and the sizes it passed through stay in the malloc heap, so about 32 MB per worker at most
 bad = total > 32 or f2 - f1 > 4 or any(isinstance(k, str) for k in count)

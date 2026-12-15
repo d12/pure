@@ -26,11 +26,11 @@
 #include <sys/prctl.h>
 #include <sys/un.h>
 #endif
-typedef struct { u64 calls, traps, accepted, open, idle_closed, slow_closed, paused, answers, lat[32]; double beat; pid_t pid; int stopping; u64 ver, vbad, pad[2]; } HstStat; /* ver: the first 8 bytes of the live version; vbad: the files on disk were refused (--swap) */
+typedef struct { u64 calls, traps, accepted, open, idle_closed, slow_closed, paused, answers, lat[32]; double beat; pid_t pid; int stopping; u64 ver, vbad, code, heap, swaps, cache, pad[2]; } HstStat; /* ver: the first 8 bytes of the live version; vbad: the files on disk were refused (--swap); code, heap: bytes (once a second) */
 static HstStat *hst_stats, hst_stat1; static int hst_nw = 1;
 static HstStat *hst_me(void) { return hst_stats ? &hst_stats[dbs_w] : &hst_stat1; }
 static Conn *hst_conns; static int hst_nconns, hst_max_conns = -1, hst_idle_ms = 60000, hst_read_ms = 30000, hst_drain_ms = 10000;
-static int hst_draining, hst_acc_off, hst_acc_fds, hst_ls = -1; static double hst_drain_end, hst_acc_at, hst_sweep_t, hst_tnow, hst_fd_said, hst_met_t;
+static int hst_draining, hst_acc_off, hst_acc_fds, hst_ls = -1; static double hst_drain_end, hst_acc_at, hst_sweep_t, hst_tnow, hst_fd_said, hst_met_t, hst_mem_t;
 static pid_t *hst_pids; static volatile sig_atomic_t hst_chld; static const char *hst_pidfile, *hst_metrics; static char hst_pidbuf[4200]; static int hst_takeover;
 static void hst_chld_sig(int sig) { (void)sig; hst_chld = 1; }
 static void hst_link(Conn *c) { c->nx = hst_conns; c->pv = 0; if (hst_conns) hst_conns->pv = c; hst_conns = c; hst_nconns++; hst_me()->open = hst_nconns; }
@@ -117,7 +117,8 @@ static void rl_swap_turn(void) {
 static void hst_turn(int ep) {
     HstStat *s = hst_me(); s->beat = hst_tnow; s->calls = hst_calls; s->traps = hst_traps;
     if (hst_chld) hst_reap();
-    if (!hst_draining) rl_swap_turn(); s->ver = rl_live.a; s->vbad = rl_bad;
+    if (!hst_draining) rl_swap_turn(); s->ver = rl_live.a; s->vbad = rl_bad; s->swaps = rl_reloads;
+    if (hst_tnow - hst_mem_t >= 1) { hst_mem_t = hst_tnow; s->code = code_used; s->heap = os_heap_bytes(); s->cache = memo_bytes; } /* code only grows (a swap appends): the metrics show by how much */
     if (hst_stop && !hst_draining) hst_drain_begin(ep);
     if (hst_draining) { hst_drain_turn(ep); return; }
     hst_acc_resume(ep); hst_sweep(ep);
@@ -129,6 +130,7 @@ static HstStat hst_total(int *alive, int *stuck) {
     HstStat t = { 0 }; *alive = *stuck = 0; double tn = now();
     for (int w = 0; w < (hst_stats ? hst_nw : 1); w++) { HstStat *s = hst_stats ? &hst_stats[w] : &hst_stat1; if (!s->pid || (w && hst_stats && kill(s->pid, 0))) continue; (*alive)++; if (tn - s->beat > 5) (*stuck)++;
         t.calls += s->calls; t.traps += s->traps; t.accepted += s->accepted; t.open += s->open; t.idle_closed += s->idle_closed; t.slow_closed += s->slow_closed; t.paused += s->paused; t.answers += s->answers;
+        t.code += s->code; t.heap += s->heap; t.cache += s->cache; if (s->swaps > t.swaps) t.swaps = s->swaps;
         for (int b = 0; b < 32; b++) t.lat[b] += s->lat[b]; }
     return t;
 }
@@ -148,6 +150,10 @@ static void hst_metrics_write(void) {
     MET("calls_total", "counter", "Calls of the entry.", "%llu", (unsigned long long)t.calls); MET("traps_total", "counter", "Calls that trapped.", "%llu", (unsigned long long)t.traps);
     MET("closed_idle_total", "counter", "Connections closed after --idle-ms.", "%llu", (unsigned long long)t.idle_closed); MET("closed_slow_total", "counter", "Connections closed after --read-ms.", "%llu", (unsigned long long)t.slow_closed);
     MET("accept_paused_total", "counter", "Times accepting paused (--max-conns or out of descriptors).", "%llu", (unsigned long long)t.paused);
+    MET("code_bytes", "gauge", "Machine code installed, summed over the workers (only grows: each swap appends what it compiled).", "%llu", (unsigned long long)t.code);
+    MET("heap_bytes", "gauge", "malloc'd bytes in use, summed over the workers (0 where the C library cannot say).", "%llu", (unsigned long long)t.heap);
+    MET("cache_bytes", "gauge", "Bytes held by cached functions, summed over the workers (part of heap_bytes; at most --cache-mb per worker).", "%llu", (unsigned long long)t.cache);
+    MET("swaps_total", "counter", "Releases swapped in since the server started (--swap).", "%llu", (unsigned long long)t.swaps);
     MET("log_dropped_total", "counter", "Log lines dropped by --log-rate (this worker).", "%llu", (unsigned long long)lg_dropped);
     if (hst_dbon) { DbSnap v = dbs_snap(); dbs_unpin(); MET("db_commit", "gauge", "Latest commit.", "%llu", (unsigned long long)v.seq); MET("db_durable", "gauge", "Latest durable commit.", "%llu", (unsigned long long)__atomic_load_n(&dbs->durable, __ATOMIC_ACQUIRE));
         if (dbs_file) { struct stat st; MET("db_file_bytes", "gauge", "Database file length.", "%llu", (unsigned long long)dbs->end); MET("db_disk_bytes", "gauge", "Database file blocks on disk.", "%llu", (unsigned long long)(fstat(dbsf.fd, &st) ? 0 : st.st_blocks * 512)); MET("db_live_bytes", "gauge", "Live bytes in the database file.", "%llu", (unsigned long long)dbs->live); } }

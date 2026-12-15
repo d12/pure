@@ -39,6 +39,10 @@ static i64 memo_key(int i, const i64 *a, u8 **out) { /* ints: 8 bytes; bytes: 8-
     for (int k = memo_db[i]; k < memo_np[i]; k++) { if (memo_pty[i][k] == T_INT) { memcpy(p, &a[k], 8); p += 8; } else { i64 l = *(i64 *)a[k]; memcpy(p, (u8 *)a[k], 8 + l); p += 8 + l; } }
     *out = b; return n;
 }
+/* what a malloc'd block of n bytes takes from the heap (a header word, 16-byte steps, 32 at least): counted, so that
+ * --cache-mb bounds the memory the cache holds.  Counting only the bytes asked for let a full cache of small entries
+ * (Pure Draw's room deltas: one per cursor) grow its heap past the budget by the headers of every entry. */
+static size_t memo_blk(size_t n) { if (!n) return 0; n = (n + 8 + 15) & ~(size_t)15; return n < 32 ? 32 : n; }
 static void memo_free(ME *e) { free(e->key); free(e->val); free(e->iv); free(e); }
 static void memo_evict(void) {
     for (u32 spins = 0; memo_bytes > memo_budget && spins < 4 * MEMO_NB; spins++, memo_hand = (memo_hand + 1) & (MEMO_NB - 1))
@@ -105,7 +109,7 @@ static i64 memo_call(int i, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     ME *e = xcalloc(1, sizeof *e); i64 ivn = 0;
     if (v && (db_wlog_full || (ivn = memo_ivs(e, from)) < 0)) { free(e); free(k); return r; } /* reads not all logged: not kept */
     size_t sz; i64 *val = memo_store(i, r, &sz);
-    e->next = *b; e->h = h; e->fn = i; e->klen = kn; e->sz = sz + kn + sizeof *e + ivn; e->key = k; e->val = val; e->seq = memo_seq; e->ep = memo_ep;
+    e->next = *b; e->h = h; e->fn = i; e->klen = kn; e->sz = memo_blk(sz) + memo_blk(kn) + memo_blk(sizeof *e) + memo_blk(ivn); e->key = k; e->val = val; e->seq = memo_seq; e->ep = memo_ep;
     *b = e; memo_bytes += e->sz; memo_evict();
     return r;
 }

@@ -457,7 +457,8 @@ static void dn_deploy(DnC *c, const u8 *p, u32 n) {
         size_t m = *(u64 *)p; char *t = xmalloc(m + 1); memcpy(t, p + 8, m); t[m] = 0; p += 8 + ((m + 7) & ~7UL);
         raw[i] = xmalloc(m + 1); memcpy(raw[i], t, m + 1); rawn[i] = m; H h = hbytes(t, m);
         char *m0 = 0; size_t mn = m; t = mod_rewrite(t, &mn, &m0); if ((m0 == 0) != (ld_mod[i] == 0) || (m0 && strcmp(m0, ld_mod[i]))) { free(ld_mod[i]); ld_mod[i] = m0; } else free(m0);
-        rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = t; rl_dlen[i] = mn; } else free(t); }
+        if (rl_dtxt[i] && rl_dtxt[i] != ld_file[i].t) free(rl_dtxt[i]); /* a refused deploy's text */
+        rl_dfh[i] = h; if (!heq(h, ld_fh[i])) { rl_dtxt[i] = t; rl_dlen[i] = mn; } else { free(t); rl_dtxt[i] = 0; } }
     H v = files_version(rl_dfh, ld_n); char hex[33]; hex_h(v, hex); double t0 = now(); int nc = 0, nr = 0, nb = 0;
     if (heq(v, rl_live)) { dn_answer(c, DN_OK, 0, 0, &dn_fp, 16); fprintf(stderr, "pure db: deploy of %.12s: already running it\n", hex); goto out; }
     if (!rl_apply(&nc, &nr, &nb)) { char m[600]; snprintf(m, sizeof m, "rejected %.12s: %s", hex, rl_err); dn_err(c, m); fprintf(stderr, "pure db: deploy %s; still running %s\n", m, "the previous files"); goto out; }
