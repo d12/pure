@@ -767,6 +767,11 @@
             (if (== (. sends id fs) 0) (fail d 422 (api-error x "climbs.not_sent_yet"))
               (let d1 (set-send-count d fs (max n 1) (client-time x)) (ok-json d1 (climb-json d1 (climbs.get d1 (. climbs id c)) uid (imgs x)))))
           (fail d 422 "target must be pending or first_send"))))))))))))))
+(def api-send-show ((x cx)) http.tx ; GET /api/sends/:id: the send with its user and climb; 404 as if missing for a team climb or a team minor the viewer may not see
+  (let d (. cx db x) (let uid (. cx uid x) (let now (now-of x) (let id (route.id (. cx q x) 3) (let s (sends.get d id) (let c (climbs.get d (. sends climb_id s))
+    (if (or (not (sends.has d id)) (and (> (. climbs team_id c) 0) (not (sees-team d uid (. climbs team_id c) now))) (hidden-from d (. sends user_id s) uid now))
+      (fail d 404 (not-found x "send" (route.seg (. cx q x) 3)))
+      (ok-json d (S.SerializedSend.json (with S.SerializedSend (send-shape d s (imgs x) uid 1 now) (climb (climb-json d c uid (imgs x))))))))))))))
 (def api-unsend ((x cx)) http.tx ; POST /api/destroy_send/:id: the viewer's own send
   (let d (. cx db x) (let s (sends.get d (route.id (. cx q x) 3)) (let uid (. cx uid x)
     (if (not (and (sends.has d (. sends id s)) (== (. sends user_id s) uid))) (fail d 404 (not-found x "send" (route.seg (. cx q x) 3)))
@@ -1344,6 +1349,7 @@
     (route.post q "/api/send_climb/:id") (api-send x)
     (route.post q "/api/destroy_send/:id") (api-unsend x)
     (route.post q "/api/update_attempts_count") (api-attempts x)
+    (route.get q "/api/sends/:id") (api-send-show x)
       (climb-extras x)))))
 (def app-root ((x cx)) http.tx ; GET /app: guests to sign in, others to their gym
   (let d (. cx db x) (tx d (http.with-header (http.respond 302 "") "location"
