@@ -7,14 +7,13 @@
 
 (def climbs-ok ((s climbs.saved) (d db)) db (case climbs.saved s (ok (d2) d2) (taken (i) d)))
 (def body-has ((q http.request) (name bytes)) (params.has q name))
-(def body-null ((q http.request) (name bytes)) (let b (. http.request body q) (let at (json.field b 0 name) (or (< at 0) (== (bget b (json.skip-ws b at) 0) 110)))))
+(def body-null ((q http.request) (name bytes)) ; params[name].nil?: absent, or JSON null
+  (or (not (params.has q name)) (and (params.json-body q) (let b (. http.request body q) (let at (json.field b 0 name) (or (< at 0) (== (bget b (json.skip-ws b at) 0) 110)))))))
 (def body-num ((q http.request) (name bytes) dflt) ; an int sent as a number or a string ("" and null give dflt)
   (let s (params.str q name) (if (== (len s) 0) dflt (params.to-i s))))
 (def body-ints ((q http.request) (name bytes)) (arr int) ; an array of ints (numbers or strings), at most 200
   (let a (params.ints q name) (arr (min 200 (len a)) i (get a i 0))))
-(def cast-bool ((q http.request) (name bytes)) ; ActiveModel::Type::Boolean: true, "true", "1", 1
-  (let b (. http.request body q) (let at (json.field b 0 name)
-    (or (== (json.bool-at b at 0) 1) (let s (json.str-at b at) (or (bytes.eq s "true") (or (bytes.eq s "1") (== (json.int-at b at 0) 1))))))))
+(def cast-bool ((q http.request) (name bytes)) (params.bool q name 0)) ; ActiveModel::Type::Boolean.new.cast(params[name]) || false
 
 ; ---- validations (Climb's), in the order Rails adds them; the first answers 422 as save_climb_or_render_errors
 (def gym-grade ((d db) gid (g bytes)) (or (bytes.eq g "Ungraded") (let gs (grades d gid) (for i 0 (len gs) f 0 (or f (bytes.eq (. gym_grades name (get gs i (zero gym_grades))) g))))))
