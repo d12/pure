@@ -1,0 +1,20 @@
+{
+ "js.ui": 2844,
+ "js.ui-dev": 976,
+ "js.ui-net": 725,
+ "js.ui-x": 2298,
+ "js.ui-y": 1384,
+ "wasm.biglist": 5686,
+ "wasm.draw": 62353,
+ "wasm.find": 8315,
+ "wasm.jot": 9725,
+ "wasm.keys": 5383,
+ "wasm.order": 5184,
+ "wasm.photo": 9334,
+ "wasm.room": 7841,
+ "wasm.screens": 6878,
+ "wasm.signup": 9804,
+ "wasm.toasts": 5029,
+ "wasm.todo": 6607,
+ "wasm.when": 14131
+}
