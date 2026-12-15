@@ -84,7 +84,8 @@ def main():
     ap.add_argument('--num', action='append', default=[], help='IFACE.FIELD: a number with a fraction, kept as its JSON text (bytes; "" is null)')
     ap.add_argument('--dec', action='append', default=[], help='IFACE.FIELD: a number with a fraction as an exact decimal (lib/decimal.pure dec; nullable: option<dec>)')
     ap.add_argument('--options', action='store_true', help='nullable/optional scalars as option<int>/option<bytes> (load lib/list.pure)')
-    ap.add_argument('--opt', action='append', default=[], help='IFACE.FIELD: this nullable scalar only, as with --options (null and "" differ)')
+    ap.add_argument('--plain-id', action='append', default=[], help='IFACE: its id is an ordinary field (sorted by name), not a Blueprinter identifier')
+    ap.add_argument('--opt', action='append', default=[], help='IFACE.FIELD: this nullable scalar only, as with --options (null and "" differ); an optional string: none is left out, (some "") is null')
     ap.add_argument('--present', action='append', default=[], help='IFACE.FIELD: an optional field this interface always has (null when empty), e.g. one a parent marks optional')
     ap.add_argument('--optional', action='append', default=[], help='IFACE.FIELD: a field the type declares as always sent that some endpoints leave out (left out when null)')
     a = ap.parse_args()
@@ -102,7 +103,11 @@ def main():
         for p in parents:
             if p in ifs and p not in seen: out += flat(p, seen + (n,))
         names = {f[0] for f in fs}
-        return [(f, False if f'{n}.{f}' in a.present else (True if f'{n}.{f}' in a.optional else o), t) for f, o, t in [f for f in out if f[0] not in names] + fs]
+        # Blueprinter writes the identifier (a leading id), then every field and association by name (bytes)
+        allf = [f for f in out if f[0] not in names] + fs
+        lead = bool(allf) and allf[0][0] == 'id' and n not in a.plain_id
+        fs = sorted(allf, key=lambda f: (not (lead and f[0] == 'id'), f[0].encode()))
+        return [(f, False if f'{n}.{f}' in a.present else (True if f'{n}.{f}' in a.optional else o), t) for f, o, t in fs]
 
     order, state = [], {}
     def visit(n):  # dependencies first; a cycle is broken by defaulting that field to null
@@ -149,8 +154,8 @@ def main():
                    'str': f'(json.nstr {v})' if nul or opt else f'(json.str {v})',
                    'ints': f'(json.ints {v})', 'strs': f'(json.strs {v})'}.get(k, v)
             o = oty(f, opt, t)
-            if o:
-                enc = f'(case {o} {v} (none () (json.null)) (some (x) ' + {'dec': '(json.num (dec.format x))', 'num': '(json.num x)', 'int': '(json.int x)', 'bool': '(json.bool x)', 'str': '(json.str x)'}[k] + '))'
+            if o:  # an optional string under --opt: none leaves it out, (some "") is there as null
+                enc = f'(case {o} {v} (none () (json.null)) (some (x) ' + {'dec': '(json.num (dec.format x))', 'num': '(json.num x)', 'int': '(json.int x)', 'bool': '(json.bool x)', 'str': '(json.nstr x)' if opt and f'{n}.{f}' in a.opt else '(json.str x)'}[k] + '))'
             fld = f'(json.f "{f}" {enc})'
             if o and opt:
                 fld = f'(if (option.is-some<{o[7:-1]}> {v}) {fld} (json.nofields))'
