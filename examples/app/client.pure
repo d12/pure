@@ -17,13 +17,15 @@
 ; /sync?s=URL,URL.  A click (fc.go) on a cached screen shows it at once; on another it waits for that answer.
 (rec fc.page (url bytes) (text bytes) (at int)) ; text: the slice as sent (an array of dbs is outside the proof fragment); at: when it arrived (0: with the page)
 (rec fc.model (me int) (v view) (base db) (box outbox.state) (draft bytes) (problem int) (now int) (tok bytes)
-  (url bytes) (cur db) (pages (arr fc.page)) (asked bytes) (going bytes) (push int)) ; asked: "URL," per screen asked for; going: the URL clicked, waiting
+  (url bytes) (cur db) (pages (arr fc.page)) (asked bytes) (going bytes) (push int) (more bytes) (tail db))
+; asked: "URL," per screen asked for; going: the URL clicked, waiting; more: the later pages shown under the screen
+; ("URL,URL"), whose slices are merged in tail
 (def fc.no-page () fc.page (new fc.page "" "" 0))
 (def fc.boot ((flags bytes)) fc.model ; flags: {"me","loc","zone" (hex record),"url","slice" (sync.pack),"device","csrf"}
   (let u (json.get-str flags "url") (let x (json.get-str flags "slice") (let s (sync.unpack x) (let top (fc.top u)
     (new fc.model (json.get-int flags "me" -1) (new view (json.get-int flags "loc" (i18n.en)) (zone.read (json.get-str flags "zone")))
       (if top s (db-empty)) (outbox.new (json.get-str flags "device")) "" 0 0 (json.get-str flags "csrf")
-      u (if top (db-empty) s) (arr (if top 0 1) i (new fc.page u x 0)) "" "" 0))))))
+      u (if top (db-empty) s) (arr (if top 0 1) i (new fc.page u x 0)) "" "" 0 "" (db-empty)))))))
 (def fc.flags ((s db) uid (tok bytes) (v view) (device bytes) (u bytes)) bytes ; the server's side of fc.boot, over the screen's slice
   (json.bytes (json.obj (jf+ (jf+ (jf+ (jf "me" (json.int uid)) (jf "loc" (json.int (. view loc v)))) (jf+ (jf "zone" (json.str (bytes.hex (. view zone v)))) (jf "slice" (json.str (sync.pack s)))))
     (jf+ (jf+ (jf "device" (json.str device)) (jf "csrf" (json.str tok))) (jf "url" (json.str u)))))))
@@ -56,7 +58,7 @@
 ; (the URL is pushed) or the back button (the browser has moved already)
 (def fc.open ((m fc.model) (u bytes) push) fc.ask
   (if (bytes.eq u (. fc.model url m)) (new fc.ask (with fc.model m (going "")) (ui.none))
-    (fc.has m u) (let a (fc.request (with fc.model m (url u) (going "") (cur (if (fc.top u) (. fc.model cur m) (sync.unpack (fc.text m u))))) u (fc.stale m u))
+    (fc.has m u) (let a (fc.request (with fc.model m (url u) (going "") (more "") (tail (db-empty)) (cur (if (fc.top u) (. fc.model cur m) (sync.unpack (fc.text m u))))) u (fc.stale m u))
       (new fc.ask (. fc.ask model a) (if push (list.concat<ui.fx> (ui.one (make ui.fx go u)) (. fc.ask fx a)) (. fc.ask fx a))))
     (fc.request (with fc.model m (going u) (push push)) u 0)))
 ;; an answer to GET /sync (feed.pure, sync-get): the request's URLs, then each screen's slice, into the cache.  The
@@ -64,10 +66,25 @@
 ; out (its size cap).  A failed request forgets what was asked for, so a later hover or click asks again.
 (def fc.drop ((asked bytes) (q bytes)) bytes ; asked without the URLs in q
   (for i 0 (min 64 (bytes.count-byte asked 44)) o "" (let a (bytes.split-nth asked 44 i) (if (fc.in-list q a) o (bytes.cat3 o a ",")))))
+;; Infinite scroll: the link to a list's next page is a data-pre link like any other, reported as it comes within a
+; screen's height of the view (framework/ui-y.js).  When the slice of that next page arrives, the page is shown under
+; the list at once, so rows are there before the reader scrolls to them; its own link then does the same.  The pages'
+; slices are merged into tail: they are consecutive pages of one list, so each page's reads on the merged db find
+; its own rows (fc-scroll-appends-like-the-server).  Up to 10 pages; past that the link opens the next page as a screen.
+(def fc.last ((m fc.model)) bytes (let w (. fc.model more m) (bytes.split-nth w 44 (bytes.count-byte w 44))))
+(def fc.next ((m fc.model)) bytes ; the URL of the page after the last one shown, "" if there is none
+  (let a (== (len (. fc.model more m)) 0) (let u (if a (. fc.model url m) (fc.last m)) (let s (scr-at u)
+    (let w (walk-of (if a (if (fc.top u) (fc.shown m) (. fc.model cur m)) (. fc.model tail m)) (. fc.model me m) s)
+      (if (. walk full w) (scr-url (scr-next s w)) ""))))))
+(def fc.merge ((a db) (b db)) db (for i 0 (min (db-count b) 4000) d a (let k (db-nth b i "") (db-put d k (db-get b k "")))))
+(def fc.append ((m fc.model) (u bytes) (x bytes)) fc.model
+  (let w (. fc.model more m)
+    (if (or (>= (bytes.count-byte w 44) 9) (not (bytes.eq u (fc.next m)))) m
+      (with fc.model m (more (if (== (len w) 0) u (bytes.cat3 w "," u))) (tail (fc.merge (. fc.model tail m) (sync.unpack x)))))))
 (def fc.got ((m fc.model) st (body bytes)) fc.ask
   (let ss (outbox.strings body) (let q (get ss 0 "") (let n (/ (- (len ss) 1) 2) (let g (. fc.model going m) (let ok (== st 200)
     (let m2 (for i 0 n mm (with fc.model m (asked (if ok (fc.drop (. fc.model asked m) q) ""))) (let x (get ss (+ (* 2 i) 2) "")
-        (if (== (len x) 0) mm (fc.put mm (get ss (+ (* 2 i) 1) "") x))))
+        (if (== (len x) 0) mm (fc.append (fc.put mm (get ss (+ (* 2 i) 1) "") x) (get ss (+ (* 2 i) 1) "") x))))
       (if (or (== (len g) 0) (and ok (not (fc.in-list q g)))) (new fc.ask m2 (ui.none))
         (fc.has m2 g) (fc.open (with fc.model m2 (going "")) g (. fc.model push m))
         (not ok) (new fc.ask (with fc.model m2 (going "")) (ui.none))
@@ -125,7 +142,11 @@
   (let u (. fc.model url m)
     (html.cat3 (html.void "meta" (html.attrs+ (html.attr "name" "csrf-token") (html.attr "content" (. fc.model tok m))))
       (if (fc.top u) (fc.form m) (html.empty))
-      (html.el "div" (html.attr "aria-busy" (if (> (len (. fc.model going m)) 0) "true" "false")) (screen d (. fc.model me m) (scr-at u) (. fc.model v m))))))
+      (html.el "div" (html.attr "aria-busy" (if (> (len (. fc.model going m)) 0) "true" "false")) (fc.screen m d)))))
+(def fc.screen ((m fc.model) (d db)) html ; the screen, then the later pages shown under it
+  (let w (. fc.model more m) (let n (if (== (len w) 0) 0 (+ 1 (bytes.count-byte w 44))) (let v (. fc.model v m) (let me (. fc.model me m)
+    (html.cat (screen-at d me (scr-at (. fc.model url m)) v (== n 0))
+      (html.join (arr n i (rows (. fc.model tail m) me (scr-at (bytes.split-nth w 44 i)) v (== i (- n 1)))))))))))
 (def fc.view ((m fc.model)) html (fc.page-of m (if (fc.top (. fc.model url m)) (fc.shown m) (. fc.model cur m))))
 
 (rec fc.in (state fc.model) (in bytes) (now int))
@@ -194,6 +215,13 @@
       (and (bytes.contains busy "aria-busy=\"true\"") (and (bytes.contains busy "<textarea")
         (and (bytes.eq (ui.fx-of (ui.out (html.empty) (. fc.step fx m2))) "[[\"go\",\"/?before=7\"]]")
           (bytes.eq (html.bytes (fc.view (. fc.step model m2))) (html.bytes (fc.page-of (. fc.step model m2) d)))))))))))
+(def fc.t-n ((s bytes) (p bytes)) (for i 0 (len s) n 0 (+ n (bytes.match-at s p i)))) ; how many times p occurs in s
+(test fc-scroll-appends-like-the-server ; the next page's slice arrives: its rows show under the list, as the server renders them
+  (let d (fc.t-many) (let v (new view (i18n.en) (zone.utc)) (let m (fc.t-boot-in d 2) (let u (fc.next m)
+    (let m2 (. fc.step model (fc.update m (make fc.event got 200 (fc.t-get d 2 u)))) (let p (html.bytes (fc.view m2))
+      (and (bytes.eq (. fc.model more m2) u) (and (bytes.contains p (html.bytes (rows d 2 (scr-at u) v 1)))
+        (and (== (fc.t-n (html.bytes (fc.view m)) "class=\"older\"") 1) (and (== (fc.t-n p "class=\"older\"") (if (> (len (fc.next m2)) 0) 1 0))
+          (bytes.eq (. fc.model more (. fc.step model (fc.update (. fc.step model (fc.update m2 (make fc.event go "/u/ada"))) (make fc.event got 200 (fc.t-get d 2 "/u/ada"))))) ""))))))))))))
 (test fc-back-and-failures (let d (fc.t-many) (let m (fc.t-boot-in d 2)
   (let m1 (. fc.step model (fc.update (. fc.step model (fc.update m (make fc.event go "/u/ada"))) (make fc.event got 0 ""))) ; the network failed
     (let m2 (fc.update m1 (make fc.event back "/u/ada")) ; the back button: asks again, and pushes nothing when it opens

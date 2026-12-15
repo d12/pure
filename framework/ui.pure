@@ -15,7 +15,7 @@
 ;                   in order of preference, comma-separated ("fr-CH,fr,en"): i18n.negotiate reads it as Accept-Language
 ;          KIND     an element with data-scroll=KIND scrolled or resized (once per frame): value = "top height" in CSS px
 ;          KIND     a link with data-pre=KIND is worth fetching ahead: value = its href, arg "1" when a pointer comes over
-;                   it or it takes focus, or "0" when links come within 200 px of the view (value: their hrefs, space-separated)
+;                   it or it takes focus, or "0" when links come within a screen's height of the view (value: their hrefs, space-separated)
 ;          KIND     files chosen in an <input type=file> with data-ev, or dropped on an element with data-drop=KIND:
 ;                   value = one line per file, "id TAB name TAB size TAB type TAB preview" (ui.files).  The files stay
 ;                   in the page; the module only ever holds their id, and an upload effect sends one by its id.
