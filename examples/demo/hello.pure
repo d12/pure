@@ -1,0 +1,14 @@
+; load: lib/bytes.pure
+; Hello world.  A program never does I/O itself: it returns what to print, and the runtime prints it.
+;   build/pure run examples/demo/hello.pure hello.main            -> Hello, world!
+;   build/pure run examples/demo/hello.pure hello.main Nat        -> Hello, Nat!
+;   build/pure test examples/demo/hello.pure                      (the tests below; no terminal needed)
+(rec hello.in (args (arr bytes)))   ; the command-line arguments
+(rec hello.out (out bytes))         ; what to write to stdout
+(def hello.greet ((name bytes)) bytes (bytes.cat3 "Hello, " (if (== (len name) 0) "world" name) "!\n"))
+(def hello.main ((x hello.in)) hello.out (new hello.out (hello.greet (get (. hello.in args x) 0 ""))))
+
+(test hello-world (bytes.eq (hello.greet "") "Hello, world!\n"))
+(test hello-name (bytes.eq (. hello.out out (hello.main (new hello.in (arr 1 i "Nat")))) "Hello, Nat!\n"))
+; A claim holds for EVERY input, not just the ones a test picks: the greeting always starts with "Hello, ".
+(prove hello-always-hello ((name bytes)) (bytes.starts-with (hello.greet name) "Hello, "))

@@ -5,6 +5,8 @@ WebAssembly, the server is `pure serve` with the Pure database, and live rooms g
 It is a port of [Excalidraw](https://github.com/excalidraw/excalidraw) (MIT); see `NOTICE` for the licences of the
 works it reimplements. It is not affiliated with the Excalidraw project and uses none of its branding.
 
+Run it locally, server and database included: `make draw` (or `sh apps/excalidraw/run.sh [PORT]`), open http://localhost:8080/, press Share and open the room's link in more tabs to draw together. The rooms are kept in `build/draw-db`.
+
 Front end only (no server, the drawing kept in the browser, no rooms): `sh apps/excalidraw/build.sh --static DIR` writes a folder any static host serves (`static.pure`; live at https://d12.github.io/pure/draw/, checked by `node tests/excalidraw-static.cjs [URL]`).
 
 Deploying it on AWS: `make draw-aws` provisions and deploys everything in one command (`DEPLOY.md`).
@@ -50,6 +52,7 @@ Deploying it on AWS: `make draw-aws` provisions and deploys everything in one co
 | `server.pure` | `xv.` | The page (server-rendered by the app's own first step), static files, and the room service over `framework/live.pure`: `xv.main`, `xv.push`. |
 | `static/` | | `xd.css`, the Virgil font and its licence, the favicon. |
 | `build.sh` | | Builds the browser files into a directory; `--files` prints the server's load list. |
+| `run.sh` | | Builds and serves it on this machine with a database (`make draw`). |
 | `deploy/` | | `aws.pure` (the one-command AWS deploy, `make draw-aws`), `install.sh` (one EC2 instance from nothing), `release.sh`, `update.sh`, `pure-serve`, `Caddyfile`. |
 
 The framework gained only generic pieces for this (`framework/ui.js`, `ui.pure`, `view.pure`): pointer surfaces
