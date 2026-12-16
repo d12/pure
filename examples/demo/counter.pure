@@ -1,0 +1,28 @@
+; load: lib/bytes.pure framework/http.pure
+; A one-endpoint web app with a database: every GET / counts a visit, stored durably, and says which visit it was.
+;   build/pure serve examples/demo/counter.pure main --frame http.framer --trap http.trap --db /tmp/counter-db --port 8080
+;   curl localhost:8080/        -> You are visitor 1      (again: 2, 3, ...; restart the server: it keeps counting)
+;   build/pure test examples/demo/counter.pure ; build/pure prove examples/demo/counter.pure
+; Each request is one database transaction: the host commits (fsync) before the reply goes out.
+; The count is stored as 8 bytes, big-endian.
+(def be64 (n) bytes (bytes 8 i (shr n (* 8 (- 7 i)))))
+(def at64 ((s bytes)) (for i 0 8 n 0 (bor (shl n 8) (bget s i 0))))
+(def visits ((d db)) (at64 (db-get d "visits" "")))
+(def handle ((d db) (r http.request)) http.tx
+  (if (not (bytes.eq (. http.request path r) "/")) (new http.tx d (http.text 404 "not found\n"))
+    (let n (+ (visits d) 1)
+      (new http.tx (db-put d "visits" (be64 n)) (http.text 200 (bytes.cat3 "You are visitor " (bytes.format-int n) "\n"))))))
+(def main ((d db) (x http.in)) http.dbout (http.send-tx (handle d (http.parse x))))
+
+; Tests call the handler on a literal request and database: no server, no disk.
+(def get-req ((path bytes)) http.request (new http.request "GET" path "" "" "" 0 "" ""))
+(def status ((t http.tx)) (. http.response status (. http.tx res t)))
+(test counter-first-visit (bytes.eq (. http.response body (. http.tx res (handle (db-empty) (get-req "/")))) "You are visitor 1\n"))
+(test counter-counts (== (visits (. http.tx db (handle (. http.tx db (handle (db-empty) (get-req "/"))) (get-req "/")))) 2))
+
+; Claims: proved for EVERY database and EVERY request, not sampled.
+(prove counter-home-always-200 ((d db) (r http.request))       ; GET / succeeds whatever the database holds
+  (or (not (bytes.eq (. http.request path r) "/")) (== (status (handle d r)) 200)))
+(prove counter-never-5xx ((d db) (r http.request)) (< (status (handle d r)) 500))   ; no request can make it fail
+(prove counter-counts-by-one ((d db) (r http.request))                            ; GET / adds exactly one visit
+  (or (not (bytes.eq (. http.request path r) "/")) (== (visits (. http.tx db (handle d r))) (+ (visits d) 1))))

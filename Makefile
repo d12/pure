@@ -27,10 +27,10 @@ build/aws-lc/%/libcrypto.a: tools/aws-lc.sh
 	tools/aws-lc.sh $* build/aws-lc/$*
 # lib/*.pure is the standard library; each library file stands alone.  An example whose first line is
 # "; load: FILES" is loaded together with those files (one store, names global).
-EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard framework/examples/*.pure)
+EXAMPLES := $(wildcard lib/*.pure) $(wildcard framework/*.pure) $(wildcard examples/*.pure) $(wildcard examples/app/*.pure) $(wildcard examples/demo/*.pure) $(wildcard framework/examples/*.pure)
 LOADS     = $$(sed -n '1s/^; load: //p' $$f)
 
-.PHONY: all build-id warm perf draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
+.PHONY: all build-id warm perf draw draw-aws test prove app-feed app-draw check wasm-check wasm-fuzz arm64 macos blake3-check brotli-check tls-check foreign-check db-check dbfile-check backup-check dbstore-check asan fuzz verify clean
 
 all: $(PURE) build/pure-rt build/pure-rt-lite $(if $(filter Linux,$(shell uname -s)),build/deptrace.so)
 # the id tools/warm.py matches a CI build by (docs/ci-cache.md)
@@ -66,6 +66,11 @@ build/pure-rt-lite: $(SRCS)
 	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
+# Pure Draw on this machine: server, database (build/draw-db) and live rooms at http://localhost:$(PORT)/
+PORT ?= 8080
+draw: $(PURE)
+	sh apps/excalidraw/run.sh $(PORT)
+
 # Pure Draw on AWS (apps/excalidraw/DEPLOY.md): provisions what is missing, then installs or updates; safe to rerun.
 # Options: make draw-aws ARGS="--domain draw.example.com --region eu-west-1"
 draw-aws: $(PURE)
