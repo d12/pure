@@ -250,6 +250,15 @@ def root_of(body, names):
     return json.dumps(at)
 
 
+def loose(page):
+    """An HTML page without what a browser ignores: white space that breaks lines or indents beside a tag, the order of a tag's attributes, a void tag's slash."""
+    if not re.match(r"\s*<(!doctype|html)\b", page, re.I):
+        return page
+    page = re.sub(r"(?<=>)\s+|\s+(?=<)", lambda m: " " if m.group(0) == " " else "", page)
+    return re.sub(r'<([a-zA-Z][\w-]*)((?:\s+[^\s=>/"]+(?:="[^"]*")?)*)\s*/?>',
+                  lambda m: "<" + " ".join([m.group(1)] + sorted(re.findall(r'[^\s=>/"]+(?:="[^"]*")?', m.group(2)))) + ">", page)
+
+
 def fresh(body, tables, known, rx=UUID):
     """body and rows with each UUID (or rx match) not in known named by its first appearance (body first, then tables by name)"""
     names = {}
@@ -338,6 +347,8 @@ def run(trace, a, cols, files, keys, worker=None):
         diffs.append(f"status: Rails {rs['status']}, Pure {status}")
     if rloc and ploc != rloc and not (ploc and rloc.endswith(ploc)):
         diffs.append(f"location: Rails {rloc}, Pure {ploc}")
+    if a.html_loose:
+        rs["body"], body = loose(rs["body"]), loose(body)
     if a.root_attr:
         roots = [root_of(b, a.root_attr) for b in (rs["body"], body)]
         if all(roots):
@@ -373,6 +384,7 @@ def main():
     ap.add_argument("--spec-header", action="append", default=[], help="SPEC_REGEX=NAME: VALUE: add that request header to traces whose spec (file:line and description) matches, for an adapter to mirror a stub that example had")
     ap.add_argument("--fresh-re", action="append", default=[], metavar="REGEX", help="like --fresh-uuids for other random tokens both apps make (e.g. 'manual_[0-9a-f]{16}(?![0-9a-f])')")
     ap.add_argument("--fresh-uuids", action="store_true", help="a UUID neither the request nor the rows before it hold (a random one both apps make) is compared by where it first appears, not by value")
+    ap.add_argument("--html-loose", action="store_true", help="compare HTML pages without the white space, attribute order and void-tag slashes a browser ignores")
     ap.add_argument("--root-attr", action="append", default=[], metavar="ATTR", help="when both pages have an element with the last of these attributes, compare only these attributes of it, JSON values as JSON (e.g. data-react-class, data-props)")
     ap.add_argument("--keep", help="keep each trace's databases under this directory")
     ap.add_argument("--session-cookie", default="_crux_app_session", help="the old app's session cookie, not passed on")
@@ -421,7 +433,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re]).encode())
+                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
