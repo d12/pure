@@ -712,24 +712,35 @@ static i64 aappi_prim(i64 a, i64 b) {
     memcpy((i64 *)a + 1 + la, (i64 *)b + 1, 8 * lb); *(i64 *)a = n; return a;
 }
 static i64 apushi_prim(i64 a, i64 x) { i64 la = *(i64 *)a; if (la + 1 > ((i64 *)a)[-1]) a = aroom_new((i64 *)a + 1, la, 2 * la + 2); ((i64 *)a)[1 + la] = x; *(i64 *)a = la + 1; return a; }
-/* keep in place (src/codegen.c rc_keep): v's blocks that lie at m or above, moved down to m, and the arena given back
+/* keep in place (src/codegen.c rc_keep): the blocks of values made since m, moved down to m, and the arena given back
  * after them.  Copied as a tree: a value that shares blocks so much that it would take more than half of what is there,
  * or nests too deep, stays as it is. */
 static u8 *kp_b; static size_t kp_n, kp_cap, kp_max; static u64 kp_m, kp_top; static int kp_bad;
+static i64 kp_put(const void *b, size_t sz) { /* its offset, or -1 */
+    size_t at = kp_n; if (kp_bad || sz > kp_max - at) { kp_bad = 1; return -1; }
+    if (at + sz > kp_cap) { size_t c = 2 * (at + sz) + 65536; u8 *q = realloc(kp_b, c); if (!q) { kp_bad = 1; return -1; } kp_b = q; kp_cap = c; }
+    memcpy(kp_b + at, b, sz); kp_n += sz; return (i64)at; }
 static i64 kp_walk(i64 v, int t, int dep) {
     if (!tkind[t] || (u64)v < kp_m || (u64)v >= kp_top || kp_bad) return v;
-    i64 n = *(i64 *)v; size_t sz = 8 + (t == T_BYTES ? ((size_t)n + 7) & ~(size_t)7 : 8 * (size_t)n), at = kp_n;
-    if (dep > 500 || sz > kp_max - at) { kp_bad = 1; return v; }
-    if (at + sz > kp_cap) { size_t c = 2 * (at + sz) + 65536; u8 *b = realloc(kp_b, c); if (!b) { kp_bad = 1; return v; } kp_b = b; kp_cap = c; }
-    kp_n += sz; memcpy(kp_b + at, (void *)v, sz); if (t == T_BYTES) return (i64)(kp_m + at);
+    i64 n = *(i64 *)v, at = dep > 500 ? (kp_bad = 1, -1) : kp_put((void *)v, 8 + (t == T_BYTES ? ((size_t)n + 7) & ~(size_t)7 : 8 * (size_t)n)); if (at < 0) return v;
+    if (t == T_BYTES) return (i64)kp_m + at;
     const i64 *w = (i64 *)v + 1; Def *r = tkind[t] == 3 ? defs[telem[t]] : 0; const int *ft = r ? r->fty : 0; i64 i0 = 0;
-    if (r && r->nv) { ft = r->vfty[w[0]] - 1; i0 = 1; } else if (!r && !tkind[telem[t]]) return (i64)(kp_m + at);
+    if (r && r->nv) { ft = r->vfty[w[0]] - 1; i0 = 1; } else if (!r && !tkind[telem[t]]) return (i64)kp_m + at;
     for (i64 i = i0; i < n; i++) { int ct = r ? ft[i] : telem[t]; if (!tkind[ct]) continue; i64 x = kp_walk(w[i], ct, dep + 1); ((i64 *)(kp_b + at))[1 + i] = x; }
-    return (i64)(kp_m + at);
+    return (i64)kp_m + at;
 }
-static i64 keep_prim(i64 v, i64 m, i64 t) {
-    kp_m = m; kp_top = arena_ctl[0]; kp_max = (kp_top - kp_m) / 2; kp_n = 0; kp_bad = 0; i64 r = kp_walk(v, (int)t, 0); if (kp_bad) return v;
-    memcpy((void *)kp_m, kp_b, kp_n); arena_ctl[0] = kp_m + kp_n; if (kp_cap > 16 << 20) { free(kp_b); kp_b = 0; kp_cap = 0; } return r; }
+static i64 *kp_st; static size_t kp_scap;
+static void kp_room(size_t n) { if (n > kp_scap) { kp_scap = 2 * n + 64; kp_st = realloc(kp_st, kp_scap * 8); if (!kp_st) die("oom"); } }
+static void kp_done(void) { memcpy((void *)kp_m, kp_b, kp_n); arena_ctl[0] = kp_m + kp_n; if (kp_cap > 16 << 20) { free(kp_b); kp_b = 0; kp_cap = 0; } }
+static i64 keep_prim(i64 v, i64 m, i64 t, i64 p, i64 i) { /* v, a flat's chain v (t -2), or, with p, the elements [v, i] of the array p (answers i + 1) */
+    kp_m = m; kp_top = arena_ctl[0]; kp_max = (kp_top - kp_m) / 2; kp_n = 0; kp_bad = 0;
+    if (p) { size_t n = (size_t)(i - v + 1); i64 *e = (i64 *)p + 1 + v; kp_room(n); for (size_t k = 0; k < n; k++) kp_st[k] = kp_walk(e[k], (int)t, 0);
+        if (!kp_bad) { kp_done(); memcpy(e, kp_st, 8 * n); } return i + 1; }
+    i64 r = v;
+    if (t == -2) { size_t n = 0; for (; (u64)r >= kp_m && (u64)r < kp_top; r = *(i64 *)r) { kp_room(n + 1); kp_st[n++] = r; }
+        while (n && !kp_bad) { i64 *x = (i64 *)kp_st[--n], b[3] = { r, kp_walk(x[1], T_BYTES, 0), x[2] }; r = (i64)kp_m + kp_put(b, 24); } }
+    else r = kp_walk(v, (int)t, 0);
+    if (kp_bad) return v; kp_done(); return r; }
 static i64 bset_prim(i64 s, i64 i, i64 v) { return bseti_prim(bcopy_prim(s), i, v); }
 static i64 sett_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SET); return set_prim(a, i, v); }
 static i64 bsett_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSET); return bset_prim(s, i, v); }
@@ -895,7 +906,11 @@ static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_f
 static i64 dbl_empty(void) { db_wl(0, 0); db_wk_full = 1; return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
 static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); db_wk(k); return db_put(d, k, v); }
 static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); db_wk(k); return db_del(d, k); }
-static i64 dbl_get(i64 d, i64 k, i64 x) { db_wl(k, k); return db_get(d, k, x); }
+/* the key a position was just answered with (dbn_key), still in its leaf: T.nth and the index walks get its row next */
+static struct { int ep, n, ix; DN *leaf; u8 k[48]; } dbn_l; static i64 dbn_root; static int dbn_ep = 1;
+static i64 dbl_get(i64 d, i64 k, i64 x) {
+    if (d == dbn_root && dbn_l.ep == dbn_ep && *(i64 *)k == dbn_l.n && !memcmp((u8 *)k + 8, dbn_l.k, dbn_l.n)) return dv(dbn_l.leaf, dbn_l.ix); /* in the interval its position logged */
+    db_wl(k, k); return db_get(d, k, x); }
 static i64 dbl_has(i64 d, i64 k) { db_wl(k, k); return db_has(d, k); }
 static i64 dbl_seek(i64 d, i64 k, i64 x) { i64 r = db_seek(d, k, 0); db_wl(k, r); return r ? r : x; }
 static i64 dbl_count(i64 d) { db_wl(0, 0); return db_count(d); }
@@ -1010,7 +1025,7 @@ static void db_init(void) {
         [DB_AROOM] = { "copy arr room", aroom_prim, aroom_prim, 1, { T_INT }, T_INT },
         [DB_AAPPI] = { "arr append in place", aappi_prim, aappi_prim, 2, { T_INT, T_INT }, T_INT },
         [DB_APUSHI] = { "push in place", apushi_prim, apushi_prim, 2, { T_INT, T_INT }, T_INT },
-        [DB_KEEP] = { "keep in place", keep_prim, keep_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* production code only */
+        [DB_KEEP] = { "keep in place", keep_prim, keep_prim, 5, { T_INT, T_INT, T_INT, T_INT, T_INT }, T_INT }, /* production code only */
         [DB_GRPI] = { "group-ints", grpi_prim, grpit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
         [DB_GRPB] = { "group-bytes", grpb_prim, grpbt_prim, 1, { T_INT }, T_INT }, /* (arr bytes) -> (arr int) */
     };
@@ -1038,18 +1053,19 @@ static i64 dbn_empty(void) { i64 *b = db_alloc(8); b[0] = 0; return (i64)b; }
  * its intervals are the ones logged during its call. */
 #define DBN_C 16
 typedef struct { int ep, n, li, dir; i64 rank, start, cnt; DN *leaf; u8 hn, k[48], h[48]; } DbnC; /* li: its interval's log index (-1: none); h, cnt: count-in's upper bound and answer */
-static DbnC dbn_c[DBN_C]; static i64 dbn_root; static int dbn_ep = 1;
+static DbnC dbn_c[DBN_C];
 static inline void dbn_at(i64 root) { dbn_root = root; dbn_ep++; }
 static DbnC *dbn_ent(i64 d, i64 k, int dir) { /* k's entry, its rank known; 0: not a cached db or a long key */
-    i64 n = *(i64 *)k; if (d != dbn_root || !d || n < 8 || n > 48) return 0; const u8 *b = (u8 *)k + 8; u64 h; memcpy(&h, b + n - 8, 8);
+    i64 n = *(i64 *)k; if (d != dbn_root || !d || n < 1 || n > 48) return 0; const u8 *b = (u8 *)k + 8; u64 h = 0; memcpy(&h, b + (n > 8 ? n - 8 : 0), n > 8 ? 8 : n);
     DbnC *c = &dbn_c[(((h ^ (u64)n << 7 ^ (u64)b[0] << 3 ^ (u64)dir) * 0x9E3779B97F4A7C15ULL) >> 60) % DBN_C];
     if (c->ep == dbn_ep && c->n == n && c->dir == dir && !memcmp(c->k, b, n)) return c;
     c->ep = dbn_ep; c->n = (int)n; c->dir = dir; memcpy(c->k, b, n); c->rank = db_rank(d, k); c->leaf = 0; c->li = -1; c->hn = 0; return c; }
+static i64 dbn_got(DN *x, int ix) { i64 k = dk(x, ix), n = *(i64 *)k; dbn_l.ep = n && n <= 48 ? dbn_ep : 0; if (dbn_l.ep) { dbn_l.n = (int)n; memcpy(dbn_l.k, (u8 *)k + 8, n); dbn_l.leaf = x; dbn_l.ix = ix; } return k; }
 static i64 dbn_key(i64 d, DbnC *c, i64 i) { /* db_nth, from the leaf the last one was in */
-    if (c->leaf && (u64)(i - c->start) < c->leaf->n) return dk(c->leaf, (int)(i - c->start));
+    if (c->leaf && (u64)(i - c->start) < c->leaf->n) return dbn_got(c->leaf, (int)(i - c->start));
     DN *x = (DN *)d; if (i < 0 || i >= x->cnt) return 0; i64 r = i;
     while (!x->leaf) { int j = 0; for (; j < x->n - 1; j++) { i64 m = ((DN *)DV(x, j))->cnt; if (r < m) break; r -= m; } x = (DN *)DV(x, j); }
-    c->leaf = x; c->start = i - r; return dk(x, (int)r); }
+    c->leaf = x; c->start = i - r; return dbn_got(x, (int)r); }
 static void dbn_wide(DbnC *c, i64 far, int up, i64 lo, i64 hi) { /* log [lo, hi], whose end away from the entry's key is far (0: unbounded) */
     if (c->li < 0 || c->li >= db_wlog_n) { c->li = db_wlog_full ? -1 : db_wlog_n; db_wl(lo, hi); return; }
     i64 *e = &db_wlog[2 * c->li + up]; if (!*e || (far && (up ? kcmp(far, *e) <= 0 : kcmp(far, *e) >= 0))) return;

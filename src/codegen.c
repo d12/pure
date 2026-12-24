@@ -730,9 +730,9 @@ static int rc_scalar(Node *e, int *ls, int nl) {
 static int rc_mark_at(void) { int m = alloc_tmp(), A = RA(), B = RB(); ld_abs(A, ARENA + 16); ld_abs(B, ARENA); arith(P_MUL, A, RG(A), RG(B)); store_r(m, A); return m; }
 static void rc_back(int mark) { int lk = newlab(), A = opreg(VS(mark), RA()); jcc(inv(emit_cmp(C_NE, RG(A), IMM(0))), lk); st_abs(ARENA, A); place(lk); }
 static int fill_mark = -1, fill_keep = -1; /* the arr or bytes being filled reclaims each element's garbage: elements of ints, or of this type (rc_keep) */
-/* A step whose result is made of blocks (bytes, records, arrays) keeps those and gives the rest back: once the step has
- * left RC_KEEP bytes above the mark, the result's own blocks move down to it ("keep in place", src/db.c), which costs no
- * more than half of what was allocated.  Blocks below the mark cannot point above it, because blocks are immutable
+/* Steps whose results are made of blocks (bytes, records, arrays) keep those and give the rest back: once the steps since
+ * the mark have left RC_KEEP bytes above it, their results' blocks move down to it ("keep in place", src/db.c), which
+ * costs no more than half of what was allocated.  Blocks below the mark cannot point above it, because blocks are immutable
  * except an owned accumulator's: an element is made whole before it is stored, and a loop that writes in place is left
  * out.  Values holding a db are too (its nodes are not blocks of a type). */
 #ifndef RC_KEEP /* a build with it at 0 moves every step's result: how to stress this */
@@ -747,22 +747,28 @@ static int rc_keepable(int t, int dep) {
     return 1;
 }
 static int rc_calls(Node *e) { if (e->k == K_CALL) return 1; for (int i = 0; i < e->n; i++) if (e->kid[i] && rc_calls(e->kid[i])) return 1; return 0; }
-static int rc_writes(Node *e) { /* in place, anywhere in it, or a flat's chain (whose pieces are kept one by one: K_CALL) */
+static int rc_writes(Node *e) { /* in place, anywhere in it, or a flat's chain (rc_flat) */
     if (e->k == K_NEW && e->op == 9) return 1;
     if (e->k == K_CALL) { const char *s = sym_name[e->a]; size_t n = strlen(s); if ((n > 9 && !strcmp(s + n - 9, " in place")) || !strcmp(s, "flat link")) return 1; } /* a flat's accumulator is a chain, not the bytes its type says */
     for (int i = 0; i < e->n; i++) if (e->kid[i] && rc_writes(e->kid[i])) return 1; return 0; }
 static int rc_keeps(Node *body, int t) { return !traced && inl_on() && tkind[t] && rc_calls(body) && rc_keepable(t, 0); } /* the type is in code_key through ik_walk */
-static void rc_keep(int v, int m, int thr, int t) { /* thr: a loop's next limit (twice what it kept), or -1 */
-    static int S; if (!S) S = intern("keep in place", 13);
+static int rc_slot(void) { static int S; return S ? S : (S = intern("keep in place", 13)); }
+/* once more than the limit (thr, or RC_KEEP) lies above m: v or, with p >= 0, the elements [v, i] of p go down to m */
+static void rc_keep(int v, int m, int thr, int t, int p, int i) {
     int A = RA(), lk = newlab(); ld_abs(A, ARENA); arith(P_SUB, A, RG(A), VS(m)); jcc(inv(emit_cmp(C_GT, RG(A), thr < 0 ? IMM(RC_KEEP) : VS(thr))), lk);
     ld_abs(A, ARENA + 16); jcc(inv(emit_cmp(C_NE, RG(A), IMM(0))), lk);
-    Op a[3] = { VS(v), VS(m), IMM(t) }; int dr[3]; for (int i = 0; i < 3; i++) dr[i] = ARCH == X64 ? X_ARGS[i] : i;
-    par_move(3, dr, a); if (counting) { ncalls++; ev(E_CALL, 0); }
-    u64 slot = SLOTS_P + 8ULL * S; if (ARCH == X64) { e8(0xFF); e8(0x14); e8(0x25); e32((u32)slot); } else { a_movimm(16, slot); ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); }
-    store_r(v, RET);
-    if (thr >= 0) { ld_abs(A, ARENA); arith(P_SUB, A, RG(A), VS(m)); shift(P_SHL, A, RG(A), IMM(1)); arith(P_ADD, A, RG(A), IMM(RC_KEEP)); store_r(thr, A); }
+    Op a[5] = { VS(v), VS(m), IMM(t), p < 0 ? IMM(0) : VS(p), i < 0 ? IMM(0) : VS(i) }; int dr[5]; for (int k = 0; k < 5; k++) dr[k] = ARCH == X64 ? X_ARGS[k] : k;
+    par_move(5, dr, a); if (counting) { ncalls++; ev(E_CALL, 0); }
+    u64 slot = SLOTS_P + 8ULL * rc_slot(); if (ARCH == X64) { e8(0xFF); e8(0x14); e8(0x25); e32((u32)slot); } else { a_movimm(16, slot); ei(0xF9400000 | 16 << 5 | 16); ei(0xD63F0000 | 16 << 5); }
+    store_r(v, RET); ld_abs(A, ARENA);
+    if (thr < 0) store_r(m, A); /* what it kept stays: the next steps start above it */
+    else { arith(P_SUB, A, RG(A), VS(m)); shift(P_SHL, A, RG(A), IMM(1)); arith(P_ADD, A, RG(A), IMM(RC_KEEP)); store_r(thr, A); } /* a loop's next limit: twice what it kept, which it may drop */
     place(lk);
 }
+/* (flat n i PIECE): the accumulator is a chain, whose links and pieces are older than what follows them */
+#define RC_CHAIN -2
+static int rc_flat(Node *e) { static int Sn, Sl; if (!Sn) { Sn = intern("flat nil", 8); Sl = intern("flat link", 9); }
+    Node *a = e->kid[2], *b = e->kid[4]; return !traced && inl_on() && a->k == K_CALL && a->a == Sn && b->k == K_CALL && b->a == Sl && b->kid[0]->k == K_LOC && b->kid[0]->a == (int)e->v && rc_calls(b->kid[1]); }
 static void gen_to(Node *e, int D) { put(D, gen(e, D)); }
 static int simple(Node *e) { return e->k == K_INT || e->k == K_LOC; }
 static Op opnd_of(Node *e) { if (e->k == K_INT) return IMM(e->v); return VS(e->a); }
@@ -850,15 +856,14 @@ static void blkcopy(Acc *a, int byte, int p, Op lo, Op hi) {
 }
 static void eloop(Node *body, int byte, int iv, int p, Op lo, Op hi, int version) {
     int A = RA(), B = RB(), C = RC();
+    int km = -1, kj = -1; if (fill_keep >= 0) { km = alloc_tmp(); kj = alloc_tmp(); ld_abs(A, ARENA); store_r(km, A); put(kj, lo); } /* the first element not yet kept */
     int nv = version ? vplan(iv, -1, body, NULL) : 0, lslow = newlab(), lend = newlab(), nu0 = nunchk;
     if (nv) { vcheck(lo, hi, lslow); for (int k = 0; k < nv; k++) unchk[nunchk++] = accs[k].g; }
     for (int ver = 0; ver < 1 + !!nv; ver++) {
         if (ver) { nunchk = nu0; jmp(lend); place(lslow); }
         int ltop = newlab(), lbody = newlab(); put(iv, lo); jmp(ltop);
         loopdepth++; place(lbody);
-        if (fill_keep >= 0) { int t = fill_keep, m = alloc_tmp(), v = alloc_tmp(); fill_keep = -1; ld_abs(A, ARENA); store_r(m, A); gen_to(body, v); rc_keep(v, m, -1, t); fill_keep = t;
-            int rv = opreg(VS(v), A), rp = opreg(VS(p), B), ri = opreg(VS(iv), C); st_elem(rp, ri, rv, byte); }
-        else { int fm = fill_mark; fill_mark = -1; Op v = gen(body, REGD(A)); fill_mark = fm; int rv = opreg(v, A), rp = opreg(VS(p), B), ri = opreg(VS(iv), C); st_elem(rp, ri, rv, byte); if (fm >= 0) rc_back(fm); }
+        { int fk = fill_keep; fill_keep = -1; int fm = fill_mark; fill_mark = -1; Op v = gen(body, REGD(A)); fill_mark = fm; int rv = opreg(v, A), rp = opreg(VS(p), B), ri = opreg(VS(iv), C); st_elem(rp, ri, rv, byte); if (fm >= 0) rc_back(fm); if (fk >= 0) rc_keep(kj, km, -1, fk, p, iv); fill_keep = fk; }
         { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
         place(ltop); jcc(emit_cmp(C_LT, VS(iv), hi), lbody); loopdepth--;
     }
@@ -956,7 +961,8 @@ static Op gen(Node *e, int dst) {
         gen_to(e->kid[0], iv);
         Op hop; if (simple(e->kid[1])) hop = opnd_of(e->kid[1]); else { int h = alloc_tmp(); gen_to(e->kid[1], h); hop = VS(h); }
         int kt = rc_keeps(e->kid[4], e->ty) && !rc_writes(e->kid[4]) && !(e->kid[3] && rc_writes(e->kid[3])) ? e->ty : -1, km = -1, kl = -1;
-        if (kt >= 0) { km = alloc_tmp(); kl = alloc_tmp(); int A = RA(); ld_abs(A, ARENA); store_r(km, A); put(kl, IMM(RC_KEEP)); } /* before the start value: what a step keeps is all above it */
+        if (rc_flat(e)) { kt = RC_CHAIN; km = alloc_tmp(); int A = RA(); ld_abs(A, ARENA); store_r(km, A); }
+        else if (kt >= 0) { km = alloc_tmp(); kl = alloc_tmp(); int A = RA(); ld_abs(A, ARENA); store_r(km, A); put(kl, IMM(RC_KEEP)); } /* before the start value: what a step keeps is all above it */
         gen_to(e->kid[2], acc);
         int mark = -1; /* reclaim: the arena's bump pointer before the first iteration, or 0 when the runtime does not allow it */
         if (!traced && rc_allocs(e->kid[4]) | (e->kid[3] && rc_allocs(e->kid[3]))) { int ls[24] = { acc, iv }; rc_nacc = 0; int ie = rc_ielem(e->kid[2]); rc_nacc = 0; rc_acc[0] = acc; rc_iacc[0] = ie; rc_nacc = 1; if (rc_scalar(e->kid[4], ls, 2)) {
@@ -977,7 +983,7 @@ static Op gen(Node *e, int dst) {
             if (e->kid[3] || e->kid[0]->k != K_INT || hop.k != O_IMM || e->kid[0]->v >= hop.v) jmp(ltop);
             loopdepth++; place(lbody);
             gen_to(e->kid[4], acc);
-            if (mark >= 0) rc_back(mark); else if (kt >= 0) rc_keep(acc, km, kl, kt);
+            if (mark >= 0) rc_back(mark); else if (km >= 0) rc_keep(acc, km, kl, kt, -1, -1);
             { int d = dst_reg(iv); arith(P_ADD, d, VS(iv), IMM(1)); store_r(iv, d); }
             for (int g = 0; g < ng; g++) { int d = dst_reg(gt[g]); arith(P_ADD, d, VS(gt[g]), gk[g]); store_r(gt[g], d); }
             place(ltop);
@@ -989,10 +995,7 @@ static Op gen(Node *e, int dst) {
         return VS(acc);
     }
     case K_CALL: {
-        static int Sl; if (!Sl) Sl = intern("flat link", 9);
-        Op args[6]; for (int i = 0; i < e->n; i++) {
-            if (e->a == Sl && i == 1 && rc_keeps(e->kid[1], T_BYTES)) { int m = alloc_tmp(), v = alloc_tmp(), A = RA(); ld_abs(A, ARENA); store_r(m, A); gen_to(e->kid[1], v); rc_keep(v, m, -1, T_BYTES); args[i] = VS(v); continue; }
-            args[i] = gen(e->kid[i], ANY); }
+        Op args[6]; for (int i = 0; i < e->n; i++) args[i] = gen(e->kid[i], ANY);
         u64 slot = (traced ? SLOTS_T : SLOTS_P) + 8ULL * e->a;
         int dregs[6]; for (int i = 0; i < e->n; i++) dregs[i] = ARCH == X64 ? X_ARGS[i] : i;
         par_move(e->n, dregs, args);

@@ -19,9 +19,13 @@
 (def keep.text (n) bytes (flat n i (. keep.row label (keep.make i))))
 (def keep.calls (n) (arr int) (arr n i (keep.sum (keep.heavy i)))) ; ints from calls
 (def keep.shared (n) (arr (arr bytes)) (let w (bytes.format-int n) (arr n i (let s (keep.sum (keep.heavy i)) (arr 3 k (if (== k 0) w (bytes.format-int s))))))) ; part of each element is older than it
+(def keep.light (n) (arr bytes) (arr n i (bytes.format-int (keep.sum (arr 500 j (+ i j)))))) ; 4 KB a step: many steps are kept at once
+(def keep.light-text (n) bytes (flat n i (bytes.format-int (% (keep.sum (arr 500 j (+ i j))) 7)))) ; 0 + ... + 499 is 124750
 
 (test keep-rows (let rs (keep.rows 2000) (for i 0 2000 ok 1 (and ok (keep.ok (get rs i (keep.zero)) i)))))
 (test keep-loop (keep.ok (keep.best 2000) 1999))
 (test keep-flat (let t (keep.text 2000) (and (== (len t) 16000) (== (bytes.parse-int (bytes.slice t 15992 16000)) (keep.expect 1999)))))
 (test keep-ints (let a (keep.calls 2000) (for i 0 2000 ok 1 (and ok (== (get a i 0) (keep.expect i))))))
 (test keep-shared (let a (keep.shared 500) (for i 0 500 ok 1 (let e (get a i (arr 0 k "")) (and ok (and (bytes-same (get e 0 "") "500") (== (bytes.parse-int (get e 2 "")) (keep.expect i))))))))
+(test keep-light (let a (keep.light 40000) (for i 0 40000 ok 1 (and ok (== (bytes.parse-int (get a i "")) (+ (* 500 i) 124750))))))
+(test keep-light-text (let t (keep.light-text 40000) (and (== (len t) 40000) (for i 0 40000 ok 1 (and ok (== (- (bget t i 0) 48) (% (+ (* 500 i) 124750) 7)))))))
