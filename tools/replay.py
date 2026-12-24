@@ -243,6 +243,24 @@ def fresh(body, tables, known, rx=UUID):
     return body, {t: [rx.sub(sub, l) for l in tables[t]] for t in sorted(tables)}
 
 
+def request_of(tr, a):
+    """the trace's request as a Pure (new replay.req ...) form"""
+    q = tr["request"]
+    # the old app's own session cookie is left out (the adapter signs the user in its own way); other cookies (a
+    # language preference) are passed on
+    cookies = "; ".join(c.strip() for c in q["headers"].get("cookie", "").split(";") if c.strip() and not c.strip().startswith(a.session_cookie + "="))
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie") + (f"cookie: {cookies}\r\n" if cookies else "")
+    # --spec-header: a header naming a stub the recording's example had (the adapter reads it), for traces whose spec matches
+    hdr += "".join(f"{x.partition('=')[2]}\r\n" for x in a.spec_header if re.search(x.partition("=")[0], tr.get("spec") or ""))
+    # the outside calls the recording's spec stubbed (tools/railsrecord.rb "calls"), as JSON in base64 for the adapter to
+    # answer the port's own contract calls from
+    if tr.get("calls"):
+        hdr += "x-replay-calls: " + base64.b64encode(json.dumps(doubles_resolved(tr["calls"]), separators=(",", ":")).encode()).decode() + "\r\n"
+    body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
+    return (f"(new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
+            f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})")
+
+
 def run(trace, a, cols, files, keys, worker=None):
     text = trace_text(trace, a)
     res0 = {"thash": h(text.encode())}
@@ -261,23 +279,10 @@ def run(trace, a, cols, files, keys, worker=None):
     if err:
         res["error"] = "load: " + err[-600:]
         return res
-    q = tr["request"]
-    # the old app's own session cookie is left out (the adapter signs the user in its own way); other cookies (a
-    # language preference) are passed on
-    cookies = "; ".join(c.strip() for c in q["headers"].get("cookie", "").split(";") if c.strip() and not c.strip().startswith(a.session_cookie + "="))
-    hdr = "".join(f"{k}: {v}\r\n" for k, v in q["headers"].items() if v and k != "cookie") + (f"cookie: {cookies}\r\n" if cookies else "")
-    # --spec-header: a header naming a stub the recording's example had (the adapter reads it), for traces whose spec matches
-    hdr += "".join(f"{x.partition('=')[2]}\r\n" for x in a.spec_header if re.search(x.partition("=")[0], tr.get("spec") or ""))
-    # the outside calls the recording's spec stubbed (tools/railsrecord.rb "calls"), as JSON in base64 for the adapter to
-    # answer the port's own contract calls from
-    if tr.get("calls"):
-        hdr += "x-replay-calls: " + base64.b64encode(json.dumps(doubles_resolved(tr["calls"]), separators=(",", ":")).encode()).decode() + "\r\n"
-    body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
-    form = (f"(bytes.hex (replay.run d (new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
-            f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})))")
+    q, req = tr["request"], request_of(tr, a)
+    form = f"(bytes.hex (replay.run d {req}))"
     if worker:
         chain = lambda rows: functools.reduce(lambda acc, t: f"(rl.{t} {acc} {pstr(rows[t])})", [t for t in rows if rows[t]], '(new rp.st (db-empty) "")')
-        req = form[len("(bytes.hex (replay.run d "):-2]
         v, err, res["exec"] = worker.ask(f"(bytes.hex (rp.trace {chain(tr['pre'])} {chain(tr['post'])} {req}))")
         if not v or not v.startswith('"'):
             res.pop("exec")  # a form that failed may have stopped before recording what it ran
