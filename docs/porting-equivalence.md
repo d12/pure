@@ -23,6 +23,12 @@ Sandbox Xeon, Crux's Rails app on Ruby 3.3.6 (Crux pins 3.4.12; the only change 
 
 **Recording.** Three request spec files (gyms, offline logging, climbs) give 200 examples and 299 traces, 4.0 MB of JSON. The run takes 22.1 s with the recorder and 18.9 s without, so the recorder adds about 11 ms per request: two snapshots of 27 tables through the spec's own transaction.
 
+**React pages.** `--root-attr data-react-class --root-attr data-props` compares only those attributes of the page's React root (the props as
+JSON), not the document around it, whose script tags and bundle names belong to each build.
+
+**Server-rendered pages.** `--html-loose` compares HTML pages without the white space, attribute order and void-tag slashes a browser
+ignores, for pages whose Rails markup comes from a builder that indents (ActiveAdmin) rather than from a template.
+
 **Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in build/replay/cache.json with
 the definitions its run executed (`pure query` under `PURE_EXEC_TRACE` runs the form as traced code and lists every
 definition it entered with its shallow hash; `pure load` lists what its row functions can reach). A rerun reuses the
