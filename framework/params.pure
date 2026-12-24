@@ -75,8 +75,9 @@
 (def params.strs ((q http.request) (k bytes)) (arr bytes) (let b (. http.request body q) (let at (if (params.json-body q) (params.json-at b k) -1)
   (if (>= at 0) (if (== (json.kind b at) 5) (let es (json.elements b at) (arr (len es) i (params.json-text b (get es i 0)))) (arr 1 i (params.json-text b at)))
     (let fb (params.form-all (params.form-body q) (params.form-key k "[]")) (if (> (len fb) 0) fb
+      (let ma (if (params.multipart q) (multipart.texts (http.body-ref q) (http.header q "content-type") (params.form-key k "[]") 1048576) (arr 0 i "")) (if (> (len ma) 0) ma
       (let qa (params.form-all (. http.request query q) (params.form-key k "[]")) (if (> (len qa) 0) qa
-        (params.has q k) (arr 1 i (params.str q k)) (arr 0 i "")))))))))
+        (params.has q k) (arr 1 i (params.str q k)) (arr 0 i "")))))))))))
 (def params.ints ((q http.request) (k bytes)) (arr int) (let a (params.strs q k) (arr (len a) i (params.to-i (get a i "")))))
 
 (def params-req ((ctype bytes) (query bytes) (body bytes)) http.request
@@ -92,3 +93,5 @@
   (and (params.has q "title") (bytes.eq (params.str q "title") "My photo") (not (params.has q "other")))))
 (test params-to-i (and (== (params.to-i "12abc") 12) (== (params.to-i "  -3") -3) (and (== (params.to-i "1_000") 1000) (== (params.to-i "1__0") 1) (and (== (params.to-i "x") 0) (== (params.to-i "+7") 7)))))
 (test params-bool-cast (and (== (params.bool-of "off" 1) 0) (== (params.bool-of "yes" 0) 1) (and (== (params.bool-of "" 7) 7) (== (params.bool-of "0" 1) 0))))
+(test params-multipart-arrays (let q (params-req "multipart/form-data; boundary=X" "" "--X\r\nContent-Disposition: form-data; name=\"c[ids][]\"\r\n\r\n\r\n--X\r\nContent-Disposition: form-data; name=\"c[ids][]\"\r\n\r\n7\r\n--X--\r\n")
+  (and (== (len (params.strs q "c.ids")) 2) (bytes.eq (get (params.strs q "c[ids]") 1 "") "7"))))
