@@ -9,7 +9,7 @@ openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout $D/s
 printf "subjectAltName=DNS:localhost\n" > $D/ext
 openssl x509 -req -in $D/srv.csr -CA $D/ca.pem -CAkey $D/ca.key -CAcreateserial -out $D/srv.pem -days 2 -extfile $D/ext >/dev/null 2>&1
 python3 tests/fakes.py $F $D/srv.pem $D/srv.key $((P+2)) 2>$D/fakes.log & echo $! >> $D/pids
-AWS_ACCESS_KEY_ID=AKIDPURETEST AWS_SECRET_ACCESS_KEY=pure-test-secret-key OAUTH_CLIENT_ID=pure-client OAUTH_CLIENT_SECRET=pure-client-secret OAUTH_REFRESH_TOKEN=pure-refresh-token \
+AWS_ACCESS_KEY_ID=AKIDPURETEST AWS_SECRET_ACCESS_KEY=pure-test-secret-key OAUTH_CLIENT_ID=pure-client OAUTH_CLIENT_SECRET=pure-client-secret OAUTH_REFRESH_TOKEN=another-account OAUTH_REFRESH_TOKEN_GMAIL=pure-refresh-token \
   build/pure serve lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure framework/http.pure examples/receipts.pure main --frame http.framer --trap http.trap --port $P --ca $D/ca.pem --violations $D/violations \
   --endpoint s3=https://localhost:$F --sign s3=aws4:us-east-1:s3 \
   --endpoint gmail=https://localhost:$F --sign gmail=oauth2:https://localhost:$F/token 2>$D/serve.log & echo $! >> $D/pids
