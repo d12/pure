@@ -261,9 +261,10 @@ def root_of(body, names):
 
 
 def loose(page):
-    """An HTML page without what a browser ignores: white space that breaks lines or indents beside a tag, the order of a tag's attributes, a void tag's slash."""
+    """An HTML page without what a browser ignores: the doctype's case, white space that breaks lines or indents beside a tag, the order of a tag's attributes, a void tag's slash."""
     if not re.match(r"\s*<(!doctype|html)\b", page, re.I):
         return page
+    page = re.sub(r"\A(\s*)<!doctype", r"\1<!doctype", page, flags=re.I)  # the doctype's case
     page = re.sub(r"(?<=>)\s+|\s+(?=<)", lambda m: " " if m.group(0) == " " else "", page)
     return re.sub(r'<([a-zA-Z][\w-]*)((?:\s+[^\s=>/"]+(?:="[^"]*")?)*)\s*/?>',
                   lambda m: "<" + " ".join([m.group(1)] + sorted(re.findall(r'[^\s=>/"]+(?:="[^"]*")?', m.group(2)))) + ">", page)
