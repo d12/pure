@@ -86,6 +86,9 @@ class H(BaseHTTPRequestHandler):
     # ---- Google OAuth and Gmail
     def token(self, b):
         p = dict(urllib.parse.parse_qsl(b.decode()))
+        basic = self.headers.get("Authorization", "")  # oauth2-basic: the client in a Basic header and not in the form, with a user agent, as Reddit wants it
+        if basic.startswith("Basic ") and "client_id" not in p and self.headers.get("User-Agent") == "pure-test/1.0":
+            p["client_id"], _, p["client_secret"] = base64.b64decode(basic[6:]).decode().partition(":")
         if p.get("grant_type") != "refresh_token" or p.get("client_id") != CLIENT_ID or p.get("client_secret") != CLIENT_SECRET or p.get("refresh_token") != REFRESH:
             return self.send(400, b'{"error": "invalid_grant"}', [("Content-Type", "application/json")])
         state["tokens_issued"] += 1; state["token"] = "ya29.test-%d" % state["tokens_issued"]

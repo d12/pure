@@ -1,6 +1,7 @@
 #!/bin/sh
 # examples/receipts.pure live, against HTTPS stand-ins for S3, Gmail and Google OAuth (tests/fakes.py): TLS to a
-# private CA, SigV4 checked by botocore, OAuth refresh, keep-alive, chunked bodies, faults.  Run from the repo root.
+# private CA, SigV4 checked by botocore, OAuth refresh, keep-alive, chunked bodies, faults.  Run from the repo root;
+# OAUTH=oauth2-basic sends the client in a Basic header.
 set -e
 D=$(mktemp -d); P=${PORT:-19480}; F=$((P+1))
 trap 'kill $(cat $D/pids 2>/dev/null) 2>/dev/null; rm -rf $D' EXIT
@@ -9,10 +10,10 @@ openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout $D/s
 printf "subjectAltName=DNS:localhost\n" > $D/ext
 openssl x509 -req -in $D/srv.csr -CA $D/ca.pem -CAkey $D/ca.key -CAcreateserial -out $D/srv.pem -days 2 -extfile $D/ext >/dev/null 2>&1
 python3 tests/fakes.py $F $D/srv.pem $D/srv.key $((P+2)) 2>$D/fakes.log & echo $! >> $D/pids
-AWS_ACCESS_KEY_ID=AKIDPURETEST AWS_SECRET_ACCESS_KEY=pure-test-secret-key OAUTH_CLIENT_ID=pure-client OAUTH_CLIENT_SECRET=pure-client-secret OAUTH_REFRESH_TOKEN=another-account OAUTH_REFRESH_TOKEN_GMAIL=pure-refresh-token \
+AWS_ACCESS_KEY_ID=AKIDPURETEST AWS_SECRET_ACCESS_KEY=pure-test-secret-key OAUTH_CLIENT_ID=pure-client OAUTH_CLIENT_SECRET=pure-client-secret OAUTH_USER_AGENT=pure-test/1.0 OAUTH_REFRESH_TOKEN=another-account OAUTH_REFRESH_TOKEN_GMAIL=pure-refresh-token \
   build/pure serve lib/bytes.pure lib/codec.pure lib/s3.pure lib/gmail.pure framework/http.pure examples/receipts.pure main --frame http.framer --trap http.trap --port $P --ca $D/ca.pem --violations $D/violations \
   --endpoint s3=https://localhost:$F --sign s3=aws4:us-east-1:s3 \
-  --endpoint gmail=https://localhost:$F --sign gmail=oauth2:https://localhost:$F/token 2>$D/serve.log & echo $! >> $D/pids
+  --endpoint gmail=https://localhost:$F --sign gmail=${OAUTH:-oauth2}:https://localhost:$F/token 2>$D/serve.log & echo $! >> $D/pids
 sleep 1.5; fail=0
 check() { # WANT-STATUS WANT-BODY-SUBSTRING CURL-ARGS...
   want=$1; sub=$2; shift 2; out=$(curl -s -w '\n%{http_code}' "$@" 2>&1); code=$(echo "$out" | tail -1); body=$(echo "$out" | sed '$d')
