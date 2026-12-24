@@ -1,6 +1,7 @@
 /* ------------------------------------------------------------ outgoing HTTP/1.1 (and HTTPS) for contracts
  * An endpoint is deployment configuration (`--endpoint NAME=https://HOST[:PORT]`, or HOST:PORT for plain
- * HTTP), as is how it authenticates (`--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL`).
+ * HTTP), as is how it authenticates (`--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | oauth2:TOKEN_URL |
+ * oauth2-basic:TOKEN_URL`).
  * Calls are non-blocking: an Out is one connection driven by the serve loop's epoll (kqueue on macOS, src/os.c), so a flow waiting on S3
  * parks and its worker serves other requests.  Connections are kept alive and pooled per endpoint (TLS
  * handshakes are the expensive part).  Responses are framed by content-length, chunked encoding or EOF.
@@ -14,7 +15,7 @@
 typedef struct Out Out;
 typedef struct Endp {
     char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved;
-    int auth; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own), 6 tokvar=tok appended to a form body, 7 tokvar: tok added to a JSON object body */
+    int auth, basic; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own), 6 tokvar=tok appended to a form body, 7 tokvar: tok added to a JSON object body */
     Out *idle[16]; int nidle; u64 opened, reused;
     int pub, dyn, refs; double dns_exp; struct Endp *tmpl; PKey *sa; char saemail[256], sascope[256], saaud[512]; /* pub: --endpoint NAME=public; dyn: one host reached through it; sa: gcp-sa key */
 } Endp;
@@ -241,10 +242,16 @@ static const char *oauth_env(Endp *e, const char *var) { /* VAR_NAME for endpoin
 static int oauth_refresh(Endp *e) {
     const char *id = oauth_env(e, "OAUTH_CLIENT_ID"), *sec = oauth_env(e, "OAUTH_CLIENT_SECRET"), *rt = oauth_env(e, "OAUTH_REFRESH_TOKEN");
     if (!id || !sec || !rt) { fprintf(stderr, "pure serve: %s: oauth2 needs OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and OAUTH_REFRESH_TOKEN\n", e->name); return 0; }
-    Buf body = { 0 }, rq = { 0 }, raw = { 0 }; bput(&body, "grant_type=refresh_token&client_id=", 35); uri_enc(&body, (u8 *)id, strlen(id), 0);
-    bput(&body, "&client_secret=", 15); uri_enc(&body, (u8 *)sec, strlen(sec), 0); bput(&body, "&refresh_token=", 15); uri_enc(&body, (u8 *)rt, strlen(rt), 0);
-    Hdr ct = { "content-type", 12, (u8 *)"application/x-www-form-urlencoded", 33 }; Endp *te = e->tokep;
-    build_req(te, "POST", (u8 *)e->tokpath, strlen(e->tokpath), 0, 0, &ct, 1, (u8 *)body.p, body.n, &rq);
+    Buf body = { 0 }, rq = { 0 }, raw = { 0 }, ba = { 0 }; bput(&body, "grant_type=refresh_token", 24); const char *ua = oauth_env(e, "OAUTH_USER_AGENT");
+    if (!e->basic) { bput(&body, "&client_id=", 11); uri_enc(&body, (u8 *)id, strlen(id), 0); bput(&body, "&client_secret=", 15); uri_enc(&body, (u8 *)sec, strlen(sec), 0); }
+    else { Buf p = { 0 }; bprintf(&p, "%s:%s", id, sec); bput(&ba, "Basic ", 6); static const char b[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (size_t i = 0; i < p.n; i += 3) { u32 w = (u32)(u8)p.p[i] << 16 | (i + 1 < p.n ? (u32)(u8)p.p[i + 1] << 8 : 0) | (i + 2 < p.n ? (u8)p.p[i + 2] : 0);
+            char q[4] = { b[w >> 18 & 63], b[w >> 12 & 63], i + 1 < p.n ? b[w >> 6 & 63] : '=', i + 2 < p.n ? b[w & 63] : '=' }; bput(&ba, q, 4); } free(p.p); }
+    bput(&body, "&refresh_token=", 15); uri_enc(&body, (u8 *)rt, strlen(rt), 0);
+    Hdr hs[3] = { { "content-type", 12, (u8 *)"application/x-www-form-urlencoded", 33 } }; int nh = 1; Endp *te = e->tokep;
+    if (e->basic) hs[nh++] = (Hdr){ "authorization", 13, (u8 *)ba.p, ba.n };
+    if (ua && *ua) hs[nh++] = (Hdr){ "user-agent", 10, (u8 *)ua, strlen(ua) };
+    build_req(te, "POST", (u8 *)e->tokpath, strlen(e->tokpath), 0, 0, hs, nh, (u8 *)body.p, body.n, &rq); free(ba.p);
     Resp r = { 0 }; int tr = sync_call(te, "POST", &rq, 10000, &r, &raw), ok = 0;
     if (!tr && r.status == 200 && r.body.n) { bput(&r.body, "", 0); const char *a = strstr(r.body.p, "\"access_token\""), *x = strstr(r.body.p, "\"expires_in\"");
         if (a && (a = strchr(a + 14, '"')) && (a = a + 1)) { const char *z = strchr(a, '"'); if (z && (size_t)(z - a) < sizeof e->tok) { memcpy(e->tok, a, z - a); e->tok[z - a] = 0; ok = 1; } }
@@ -307,7 +314,8 @@ static void endpoint_sign(Endp *e, const char *spec) { /* aws4:REGION:SERVICE | 
         if (!v || strlen(v) >= sizeof e->tok) die("--sign %s=json:...:%s: the variable is not set", e->name, c + 1);
         memcpy(e->tokvar, spec + 5, c - spec - 5); e->tokvar[c - spec - 5] = 0; strcpy(e->tok, v); e->auth = 7; }
     else if (!strncmp(spec, "oauth2:", 7)) { e->tokep = xcalloc(1, sizeof(Endp)); snprintf(e->tokep->name, sizeof e->tokep->name, "%s-token", e->name); parse_url(spec + 7, e->tokep, e->tokpath, sizeof e->tokpath); e->auth = 3; }
-    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | header:HEADER:ENVVAR | form:FIELD:ENVVAR | json:FIELD:ENVVAR | oauth2:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
+    else if (!strncmp(spec, "oauth2-basic:", 13)) { e->basic = 1; char s[1024]; snprintf(s, sizeof s, "oauth2:%s", spec + 13); endpoint_sign(e, s); } /* client id and secret in an Authorization: Basic header (RFC 6749, 2.3.1) */
+    else die("--sign NAME=aws4:REGION:SERVICE | bearer:ENVVAR | header:HEADER:ENVVAR | form:FIELD:ENVVAR | json:FIELD:ENVVAR | oauth2:TOKEN_URL | oauth2-basic:TOKEN_URL | gcp-sa:FILE[:SCOPE]");
 }
 
 /* ---- the non-blocking client */
