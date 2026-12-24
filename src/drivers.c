@@ -199,7 +199,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load %.3f ms, compile %d defs %.3f ms (%d bytes), run %.3f ms\n", tload * 1e3, nall, tc * 1e3, bytes, tr * 1e3);
     } else if (!strcmp(argv[1], "test")) {
         double tc; compile_all(1, &tc);
-        if (getenv("PURE_TEST_PROD") && *getenv("PURE_TEST_PROD") == '1') { prod_tests = 1; compile_all(0, 0); arena_ctl[2] = rc_allowed(); }
+        if (getenv("PURE_TEST_PROD") && *getenv("PURE_TEST_PROD") == '1') { prod_tests = 1; compile_all(0, 0); arena_ctl[2] = rc_allowed(); if (getenv("PURE_ARENA_MB")) arena_cap(); }
         pack_flush(); register_tests();
         double t1 = now(); int fail = 0;
         int reads = argc > 3 && !strcmp(argv[3], "--reads"); /* each test's database read set */

@@ -1,0 +1,27 @@
+; load: lib/bytes.pure lib/list.pure
+; Steps that keep little of what they allocate: in production code each element of an arr, each piece of a flat and each
+; step of a loop whose accumulator is a value of blocks gives the rest back (docs/design.md, "Results made of blocks").
+; Each step below allocates 80 KB and keeps under 100 bytes, so 2,000 of them fit where one does:
+;   PURE_ARENA_MB=16 PURE_TEST_PROD=1 build/pure test examples/keep.pure      (without it: 160 MB, out of memory)
+(sum keep.shape (circle (r int)) (poly (name bytes) (pts (arr int))) (none))
+(rec keep.row (id int) (label bytes) (tags (arr bytes)) (shape keep.shape))
+(def keep.heavy (i) (arr int) (arr 10000 j (+ i j))) ; 80 KB of work for one step
+(def keep.sum ((xs (arr int))) (for i 0 (len xs) s 0 (+ s (get xs i 0))))
+(def keep.shape-of (i s) keep.shape (if (== (% i 3) 0) (make keep.shape circle s) (== (% i 3) 1) (make keep.shape poly (bytes.format-int s) (arr 3 k (+ s k))) (make keep.shape none)))
+(def keep.make (i) keep.row (let s (keep.sum (keep.heavy i)) (new keep.row i (bytes.format-int s) (arr 2 k (bytes.format-int (+ i k))) (keep.shape-of i s))))
+(def keep.rows (n) (arr keep.row) (arr n i (keep.make i)))
+(def keep.zero () keep.row (new keep.row 0 "" (arr 0 i "") (make keep.shape none)))
+(def keep.area ((s keep.shape)) (case keep.shape s (circle (r) r) (poly (n p) (+ (bytes.parse-int n) (get p 2 0))) (none () 0)))
+(def keep.expect (i) (+ (* 10000 i) 49995000))
+(def keep.ok ((r keep.row) i) (let s (keep.expect i) (and (== (. keep.row id r) i) (and (== (bytes.parse-int (. keep.row label r)) s)
+  (and (== (bytes.parse-int (get (. keep.row tags r) 1 "")) (+ i 1)) (== (keep.area (. keep.row shape r)) (if (== (% i 3) 0) s (== (% i 3) 1) (+ (* 2 s) 2) 0)))))))
+(def keep.best (n) keep.row (for i 0 n b (keep.zero) (let r (keep.make i) (if (> (bytes.parse-int (. keep.row label r)) (bytes.parse-int (. keep.row label b))) r b)))) ; the accumulator is a row
+(def keep.text (n) bytes (flat n i (. keep.row label (keep.make i))))
+(def keep.calls (n) (arr int) (arr n i (keep.sum (keep.heavy i)))) ; ints from calls
+(def keep.shared (n) (arr (arr bytes)) (let w (bytes.format-int n) (arr n i (let s (keep.sum (keep.heavy i)) (arr 3 k (if (== k 0) w (bytes.format-int s))))))) ; part of each element is older than it
+
+(test keep-rows (let rs (keep.rows 2000) (for i 0 2000 ok 1 (and ok (keep.ok (get rs i (keep.zero)) i)))))
+(test keep-loop (keep.ok (keep.best 2000) 1999))
+(test keep-flat (let t (keep.text 2000) (and (== (len t) 16000) (== (bytes.parse-int (bytes.slice t 15992 16000)) (keep.expect 1999)))))
+(test keep-ints (let a (keep.calls 2000) (for i 0 2000 ok 1 (and ok (== (get a i 0) (keep.expect i))))))
+(test keep-shared (let a (keep.shared 500) (for i 0 500 ok 1 (let e (get a i (arr 0 k "")) (and ok (and (bytes-same (get e 0 "") "500") (== (bytes.parse-int (get e 2 "")) (keep.expect i))))))))

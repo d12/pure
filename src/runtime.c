@@ -9,7 +9,7 @@ static u64 cache_hits, cache_misses;
 static H code_key(Def *d, int arch, int trc) {
     /* what the machine code depends on: the body with callees as slot ids, own slot id, target, mode */
     Buf b = { 0 }; bput(&b, &d->sh, 16); bput(&b, &d->sym, 4); u8 t[2] = { (u8)arch, (u8)trc }; bput(&b, t, 2); u64 bid[2] = { PURE_BUILD_ID, SLOTS_P }; bput(&b, bid, 16); /* the compiler itself, and the table addresses its code names */
-    for (int i = 0; i < d->ncallees; i++) { bput(&b, &d->callees[i], 4); Def *c = defs[d->callees[i]]; if (c && c->kind == D_REC) bput(&b, &c->sh, 16); } /* field offsets */
+    for (int i = 0; i < d->ncallees; i++) { bput(&b, &d->callees[i], 4); Def *c = defs[d->callees[i]]; if (c && c->kind == D_REC) bput(&b, &c->sh, 16); else if (!trc) rk_int(&b, c); } /* field offsets and types; which calls return ints (rc_int) */
     if (d->body && !trc) inl_key(&b, d); /* the bodies copied in by inlining */
     H h = hbytes(b.p, b.n); free(b.p); return h;
 }
@@ -68,7 +68,8 @@ static void arena_init(void) {
 }
 static void arena_reset(void) { arena_ctl[0] = (u64)arena_base; }
 /* ARENA[2]: loops whose steps leave nothing behind return the arena to where it was each step (codegen.c rc_scalar).
- * Off unless a driver turns it on: pure serve keeps pointers into the arena in its read and write logs. */
+ * Off unless a driver turns it on.  A handler's read and write logs outlive the steps they were made in, so while it
+ * is on they hold copies of keys that lie in the arena (src/db.c db_lk). */
 /* one run's arena limit: PURE_ARENA_MB, or three quarters of the memory the process may use (os_memory: a cgroup's
  * limit counts), so a program that runs out stops with the trap's message instead of being killed by the kernel */
 static void arena_cap(void) {
