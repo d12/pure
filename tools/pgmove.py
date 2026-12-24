@@ -88,6 +88,8 @@ def pure_load(a, db, rows):
     bad = [l for l in r.stderr.splitlines() if "refused" in l and " 0 refused" not in l]
     if r.returncode:
         print("\n".join(bad) or r.stderr.strip()[-2000:])
+        if r.returncode not in (0, 1):
+            die(f"pure load ended with status {r.returncode} (killed or crashed); {db}.log says how far it came")
     return r.returncode == 0, r.stderr
 
 

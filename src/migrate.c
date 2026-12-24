@@ -82,7 +82,7 @@ static int tables_commit(int apply, int commit, int quiet) {
 }
 static int migrate_main(const char *dbdir, int check) {
     if (!dbdir) die("usage: pure migrate FILES --db DIR [--check]");
-    double tc; compile_all(0, &tc); dbstore_open(dbdir, 0, 1, 0, 0); verify_all = check; mg_skip_batched = 1;
+    double tc; compile_all(0, &tc); arena_ctl[2] = rc_allowed(); /* T.valid over millions of rows in one loop: each row's garbage goes back */ dbstore_open(dbdir, 0, 1, 0, 0); verify_all = check; mg_skip_batched = 1;
     if (!check && batched_migrations(0) < 0) { fprintf(stderr, "migrate: nothing else was committed\n"); return 1; }
     int r = tables_commit(1, !check, 0);
     if (r == 0) fprintf(stderr, "migrate: every table is at its declared layout\n");
@@ -109,25 +109,26 @@ static int load_main(int argc, char **argv) {
         Def *d = defs[intern(rows[r], eq - rows[r])]; if (!d || d->kind != D_FN || d->np != 2 || d->pty[0] != T_DB || d->pty[1] != T_BYTES || d->rty != rec_of(rs))
             die("pure load: %.*s must be ((d db) (line bytes)) pg.row", (int)(eq - rows[r]), rows[r]); fn[r] = d; }
     if (getenv("PURE_EXEC_TRACE")) for (int r = 0; r < nrows; r++) { int n = closure(fn[r]->sym); exec_note(tc_out, n); } /* what a row can reach (src/tests.c) */
-    double tc; compile_all(0, &tc); mac_serving = 1; dbstore_open(dbdir, 0, 1, 0, 0);
+    double tc; compile_all(0, &tc); arena_ctl[2] = rc_allowed(); mac_serving = 1; dbstore_open(dbdir, 0, 1, 0, 0);
     if (tables_commit(0, 1, 1) < 0) return 1;
-    long long bad_all = 0; char *line = NULL; size_t cap = 0;
+    long long bad_all = 0, put_all = 0; char *line = NULL; size_t cap = 0;
     for (int r = 0; r < nrows; r++) { const char *path = strchr(rows[r], '=') + 1, *nm = sym_name[fn[r]->sym];
         FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin; if (!f) die("pure load: cannot open %s", path);
         Sha256 h; sha256_init(&h); long long n = 0, put = 0, skip = 0, bad = 0; double t0 = now(); int eof = 0;
         i64 (*F)(i64, i64) = (i64 (*)(i64, i64))fn[r]->code[0];
         while (!eof) { dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 cur = v.root;
-            for (long b = 0; b < batch; b++) { ssize_t len = getline(&line, &cap, f); if (len <= 0) { eof = 1; break; }
+            for (long b = 0, by = 0; b < batch && by < 64 << 20; b++) { ssize_t len = getline(&line, &cap, f); if (len <= 0) { eof = 1; break; }
                 sha256_up(&h, line, len); if (line[len - 1] == '\n') len--; if (len == 2 && line[0] == '\\' && line[1] == '.') { eof = 1; break; } /* psql's end-of-data marker */
-                n++; i64 *w = (i64 *)F(cur, bytes_new((u8 *)line, len));
+                by += len; n++; i64 *w = (i64 *)F(cur, bytes_new((u8 *)line, len));
                 if (w[1] == 0) { cur = w[2]; put++; } else if (w[1] == 1) skip++;
                 else { bad++; if (bad <= 20) fprintf(stderr, "load: %s: line %lld refused: %.*s\n", nm, n, (int)*(i64 *)w[2], (char *)w[2] + 8); } }
             if (cur != v.root) { u64 c = dbs_commit(v.root, cur); if (c == DBS_FULL) die("load: disk full: this batch not committed (earlier ones are)"); if (c) dbs_sync(c); }
             dbs_unlock(); }
         if (f != stdin) fclose(f); u8 d[32]; char hx[65]; sha256_fin(&h, d); for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", d[i]);
         fprintf(stderr, "load: %s: %lld lines, %lld saved, %lld skipped, %lld refused in %.1f ms; input sha256 %s\n", nm, n, put, skip, bad, (now() - t0) * 1e3, hx);
-        bad_all += bad; }
-    free(line); verify_all = 1;
+        bad_all += bad; put_all += put; }
+    free(line); if (!put_all) { fprintf(stderr, "load: nothing saved\n"); return bad_all != 0; } /* the database is what it was: its validity is what the load that wrote it found */
+    verify_all = 1;
     if (tables_commit(0, 1, 0) < 0) return 1;
     fprintf(stderr, "load: every table is valid%s\n", bad_all ? "; some lines were refused" : "");
     return bad_all != 0;
