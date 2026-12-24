@@ -47,7 +47,7 @@ For `(table post "p" (id int) (author int) (at int) (body bytes) (key id) (index
 | `(post.valid d)` | the table's invariant over the whole database (below) |
 | `post.layout`, `post.stamp`, `post.stamped`, `post.empty` | the layout hash and its stamp in the database (migrations) |
 
-Pages are arrays built with `db-rank` and `db-nth` (through `table.count-in`, `table.nth-from` and `table.nth-before`, which under `pure serve` log only the range they read: `docs/caching.md`), so no element body contains a loop, and building a page is O(limit log n).
+Pages are arrays built with `db-rank` and `db-nth` (through `table.count-in`, `table.nth-from` and `table.nth-before`, which under `pure serve` log only the range they read: `docs/caching.md`), so no element body contains a loop, and building a page is O(limit log n). On the handler's own snapshot the host keeps each bound's rank and the leaf last read (`dbn_*` in `src/db.c`, 16 entries per run), so a loop of `T.IX.nth d v i` walks to its range once instead of for every row, and logs one interval that widens instead of one per row. `make db-check` compares 600,000 of these with `db-rank` and `db-nth` and checks that the log holds every interval they depend on. Measured on the Crux port with 8.9 million rows (sandbox Xeon): routes that read thousands of rows through an index got 25-50% faster.
 
 ### Keys
 

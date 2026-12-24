@@ -27,7 +27,7 @@ static u64 memo_hits, memo_misses, memo_evicted, memo_bytes, memo_budget = 64UL 
  * handler runs: an entry used in this run keeps its intervals, which the run's read log points into, until it ends.
  * lk: the run holds the commit lock (a serial rerun), so entries are checked against no commit after their own. */
 static i64 memo_root; static u64 memo_seq, memo_ep; static int memo_lk;
-static inline void memo_at(i64 root, u64 seq, int lk) { memo_root = root; memo_seq = seq; memo_lk = lk; memo_ep++; }
+static inline void memo_at(i64 root, u64 seq, int lk) { memo_root = root; memo_seq = seq; memo_lk = lk; memo_ep++; dbn_at(root); }
 typedef struct ME { struct ME *next; u64 h; int fn; u8 ref; i64 klen; i64 nf; size_t sz; u8 *key; i64 *val; u64 seq, ep; int nr; i64 *iv; } ME; /* seq, nr, iv: a view's commit and read intervals (0: unbounded) */
 /* val: int -> [v]; bytes -> [len][data]; record -> [nfields][field words] then each bytes field's [len][data],
  * fields that are bytes holding the offset of their copy in val (in words) */
@@ -105,7 +105,7 @@ static i64 memo_call(int i, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         free(k); e->ref = 1; e->ep = memo_ep; memo_hits++;
         for (int j = 0; j < e->nr; j++) db_wl(e->iv[2 * j], e->iv[2 * j + 1]); /* the reads the call would have made, for this request's commit */
         return memo_load(i, e->val); }
-    memo_misses++; int from = db_wlog_n; i64 r = memo_orig[i](a0, a1, a2, a3, a4, a5);
+    memo_misses++; int from = db_wlog_n; dbn_ep++; /* what it reads is logged from here on, also what was read before */ i64 r = memo_orig[i](a0, a1, a2, a3, a4, a5);
     ME *e = xcalloc(1, sizeof *e); i64 ivn = 0;
     if (v && (db_wlog_full || (ivn = memo_ivs(e, from)) < 0)) { free(e); free(k); return r; } /* reads not all logged: not kept */
     size_t sz; i64 *val = memo_store(i, r, &sz);
