@@ -104,6 +104,12 @@ int main(int argc, char **argv) {
         i64 iv[3][2] = { { kcmp(lo, hi) <= 0 ? lo : hi, kcmp(lo, hi) <= 0 ? hi : lo }, { i0 >= 0 ? lo : wu, i0 >= 0 ? wu : lo }, { i0 >= 0 ? wd : lo, i0 >= 0 ? lo : wd } };
         for (int q = 0; q < 3 && !db_wlog_full; q++) { int in = 0; for (int e = 0; e < db_wlog_n && !in; e++) { i64 a = db_wlog[2 * e], b = db_wlog[2 * e + 1];
             in = (!a || (iv[q][0] && kcmp(a, iv[q][0]) <= 0)) && (!b || (iv[q][1] && kcmp(iv[q][1], b) <= 0)); } CHECK(in, "logged interval"); inlog += in; } }
+    /* a long log joined in order meets the same keys as one read through, and no other */
+    long nm = 0, hit = 0; for (int r = 0; r < 200; r++) { static i64 v[600]; int n = 1 + rnd() % 300; arena_reset();
+        for (int i = 0; i < n; i++) { int a = rnd() % N, b = rnd() % 3 ? a : (int)(a + rnd() % 40); if (b >= N) b = N - 1; v[2 * i] = rnd() % 900 ? ablock(sk[a]) : 0; v[2 * i + 1] = rnd() % 900 ? ablock(sk[b]) : 0; }
+        static i64 u[600]; memcpy(u, v, sizeof u); int m = db_iv_join(u, n); for (int i = 1; i < m; i++) CHECK(u[2 * i - 1] && kcmp(u[2 * i - 1], u[2 * i]) < 0, "joined intervals are apart");
+        for (int q = 0; q < 300; q++) { i64 k = q % 2 && v[2 * (q % n)] ? v[2 * (q % n)] : ablock(sk[rnd() % N]); int in = 0; for (int i = 0; i < n && !in; i++) in = db_wl_in(v + 2 * i, k); CHECK(db_iv_meets(u, m, k) == in, "a joined log meets the same keys"); nm++; hit += in; } }
+    printf("%ld keys checked against joined logs, %ld inside\n", nm, hit);
     arena_ctl[2] = 0; printf("%ld positions read from kept entries match rank and nth, %ld intervals in the log\n", nq, inlog);
     db_release(snap);
     printf("snapshot before the deletes intact; after releasing every root: %llu nodes kept, %llu freed\n", (unsigned long long)db_nodes_kept, (unsigned long long)db_nodes_freed);

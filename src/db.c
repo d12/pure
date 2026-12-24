@@ -886,15 +886,15 @@ static i64 decht_prim(i64 nm, i64 sa, i64 in, i64 cv) { DB_MARK(DB_DECH); return
  * keys are the handler's own blocks or keys inside pinned nodes, alive until the request's arena is reset
  * (or copied, db_lk).  Puts and deletes are logged too: a blind write to a key another commit changed is a
  * conflict, which keeps the replayed write set equal to what a rerun would write. */
-#define DB_WLOG (1 << 14)
-static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
+#define DB_WLOG (1 << 20) /* pages are touched only as a log grows, and given back by the next one */
+static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full; static int db_wlog_sorted; /* db_wl_sort's n */
 /* the keys it put or deleted, in order: the candidates for its write set (src/host.c); full also after db-empty,
  * whose result can drop keys nobody wrote */
 #define DB_WKEYS 64
 static i64 db_wkeys[DB_WKEYS]; static int db_wkn, db_wk_full;
 /* a loop's step may give back the memory a key it read lies in (ARENA[2], src/codegen.c rc_scalar), so a key in the arena
  * is logged as a copy; one inside a pinned node or a literal stays put.  Out of room counts as a full log. */
-#define DB_LKB (4 << 20)
+#define DB_LKB (64 << 20)
 static u8 db_lkb[DB_LKB] __attribute__((aligned(8))); static size_t db_lkn;
 static i64 db_lk(i64 k) {
     if (!arena_ctl[2] || (u64)k - (u64)arena_base >= arena_size) return k;
@@ -918,8 +918,27 @@ static i64 dbl_next(i64 d, i64 k, i64 x) { i64 r = db_next(d, k, 0); db_wl(k, r)
 static i64 dbl_prev(i64 d, i64 k, i64 x) { i64 r = db_prev(d, k, 0); db_wl(r, k); return r ? r : x; }
 static i64 dbl_rank(i64 d, i64 k) { db_wl(0, k); return db_rank(d, k); }
 static i64 dbl_nth(i64 d, i64 i, i64 x) { i64 r = db_nth(d, i, 0); db_wl(0, r); return r ? r : x; }
+static void db_wl_new(void) { if (db_wlog_n > 1 << 16) madvise((void *)(((u64)db_wlog + 4095) & ~4095ULL), sizeof db_wlog - 4096, MADV_DONTNEED);
+    if (db_lkn > 4 << 20) { madvise((void *)(((u64)db_lkb + 4095) & ~4095ULL), sizeof db_lkb - 4096, MADV_DONTNEED); db_lkn = 0; }
+    db_wlog_n = db_wlog_full = db_wlog_sorted = db_wkn = db_wk_full = 0; }
+/* closed intervals in order of low end, overlaps joined, so that meeting them is a binary search */
+static int db_iv_cmp(const void *a, const void *b) { i64 x = *(i64 *)a, y = *(i64 *)b; return x == y ? 0 : !x ? -1 : !y ? 1 : kcmp(x, y); }
+static int db_iv_join(i64 *v, int n) {
+    if (!n) return 0; int m = 0; qsort(v, n, 16, db_iv_cmp);
+    for (int i = 1; i < n; i++) { i64 *e = &v[2 * m], lo = v[2 * i], hi = v[2 * i + 1];
+        if (!e[1] || !lo || kcmp(lo, e[1]) <= 0) { if (e[1] && (!hi || kcmp(hi, e[1]) > 0)) e[1] = hi; } else { m++; v[2 * m] = lo; v[2 * m + 1] = hi; } }
+    return m + 1; }
+static int db_iv_meets(const i64 *v, int n, i64 k) { int a = 0, b = n; while (a < b) { int c = (a + b) / 2; i64 lo = v[2 * c]; if (!lo || kcmp(lo, k) <= 0) a = c + 1; else b = c; }
+    return a && (!v[2 * a - 1] || kcmp(k, v[2 * a - 1]) <= 0); }
+static int db_wl_why, db_wl_wn; static i64 *db_wl_w; /* PURE_RERUNS: the log in the order of reading, to name the read that a commit met */
+static void db_wl_sort(void) { /* a long log, before the commit lock is taken */
+    if (db_wlog_full) return;
+    if (db_wl_why) { free(db_wl_w); db_wl_w = xmalloc(16 * (size_t)db_wlog_n + 16); memcpy(db_wl_w, db_wlog, 16 * (size_t)db_wlog_n); db_wl_wn = db_wlog_n; }
+    db_wlog_sorted = db_wlog_n = db_iv_join(db_wlog, db_wlog_n); }
+static int db_wl_in(i64 *e, i64 k) { return (!e[0] || kcmp(e[0], k) <= 0) && (!e[1] || kcmp(k, e[1]) <= 0); }
 static int db_wlog_meets(i64 k) {
     if (db_wlog_full) return 1;
+    if (db_wlog_sorted && db_wlog_sorted == db_wlog_n) return db_iv_meets(db_wlog, db_wlog_n, k);
     for (int i = 0; i < db_wlog_n; i++) { i64 lo = db_wlog[2 * i], hi = db_wlog[2 * i + 1]; if ((!lo || kcmp(lo, k) <= 0) && (!hi || kcmp(k, hi) <= 0)) return 1; }
     return 0;
 }
