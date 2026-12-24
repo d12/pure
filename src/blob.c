@@ -174,11 +174,13 @@ static void blob_sweep(void) {
  * (path and query already percent-encoded, as on the wire); now is the signing time in ms, an input the program got
  * from the host, so the URL is a pure function of its arguments and the runtime's key.  X-Amz-Expires defaults to
  * 900 s; a program may set it (and response-content-type, response-content-disposition) in the query.  Under test
- * and run the URL names NAME.test and is signed with a fixed public key, like mac. */
+ * and run the URL names NAME.test and is signed with a fixed public key, like mac.  Lines "\nname: value" after the query
+ * are headers the request must send exactly (an upload's content-length and content-type): lower-case names that sort
+ * before "host", in order, at most 4; they are signed with host. */
 static Endp *fl_endpoint(const char *cn);
 static i64 presign_prim(i64 nm, i64 tg, i64 at) {
     char name[64]; i64 nn = *(i64 *)nm; if (nn >= 64) nn = 63; memcpy(name, (u8 *)nm + 8, nn); name[nn] = 0;
-    const char *t = (const char *)tg + 8; size_t tn = *(i64 *)tg, sp = 0; while (sp < tn && t[sp] != ' ') sp++;
+    const char *t = (const char *)tg + 8; size_t tn = *(i64 *)tg, sp = 0; const char *hl = memchr(t, '\n', tn), *he = t + tn; if (hl) tn = (size_t)(hl - t); while (sp < tn && t[sp] != ' ') sp++;
     char method[16]; snprintf(method, sizeof method, "%.*s", (int)(sp < 15 ? sp : 15), t); const char *pq = sp < tn ? t + sp + 1 : "/"; size_t pqn = sp < tn ? tn - sp - 1 : 1;
     const char *qm = memchr(pq, '?', pqn); size_t pn = qm ? (size_t)(qm - pq) : pqn; const char *uq = qm ? qm + 1 : ""; size_t uqn = qm ? pqn - pn - 1 : 0;
     char host[300], region[32], service[32], tsec[300], akid[256], tok[4096]; const char *scheme = "https";
@@ -191,10 +193,12 @@ static i64 presign_prim(i64 nm, i64 tg, i64 at) {
     Buf q = { 0 }; if (uqn) bput(&q, uq, uqn);
     int has_exp = 0; for (size_t i = 0; i + 14 <= uqn; i++) if ((i == 0 || uq[i - 1] == '&') && !memcmp(uq + i, "X-Amz-Expires=", 14)) has_exp = 1;
     bprintf(&q, "%sX-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=", q.n ? "&" : ""); Buf cr = { 0 }; bprintf(&cr, "%s/%.8s/%s/%s/aws4_request", akid, amz, region, service); uri_enc(&q, (u8 *)cr.p, cr.n, 0); free(cr.p);
-    bprintf(&q, "&X-Amz-Date=%s%s&X-Amz-SignedHeaders=host", amz, has_exp ? "" : "&X-Amz-Expires=900");
+    Hdr h[5]; int nh = 0; for (const char *p = hl; p && nh < 4;) { const char *b = p + 1, *e = memchr(b, '\n', (size_t)(he - b)), *end = e ? e : he, *c = memchr(b, ':', (size_t)(end - b)); p = e;
+        if (!c) continue; const char *v = c + 1; while (v < end && *v == ' ') v++; h[nh++] = (Hdr){ (char *)b, (size_t)(c - b), (u8 *)v, (size_t)(end - v) }; }
+    bprintf(&q, "&X-Amz-Date=%s%s&X-Amz-SignedHeaders=", amz, has_exp ? "" : "&X-Amz-Expires=900"); for (int i = 0; i < nh; i++) { uri_enc(&q, (u8 *)h[i].n, h[i].nn, 0); bput(&q, "%3B", 3); } bput(&q, "host", 4);
     if (tok[0]) { bput(&q, "&X-Amz-Security-Token=", 22); uri_enc(&q, (u8 *)tok, strlen(tok), 0); }
-    Hdr h = { "host", 4, (u8 *)host, strlen(host) }; Buf auth = { 0 };
-    aws4_sign(akid, tsec, region, service, amz, method, pn ? (u8 *)pq : (u8 *)"/", pn ? pn : 1, (u8 *)q.p, q.n, &h, 1, "UNSIGNED-PAYLOAD", &auth);
+    h[nh++] = (Hdr){ "host", 4, (u8 *)host, strlen(host) }; Buf auth = { 0 };
+    aws4_sign(akid, tsec, region, service, amz, method, pn ? (u8 *)pq : (u8 *)"/", pn ? pn : 1, (u8 *)q.p, q.n, h, nh, "UNSIGNED-PAYLOAD", &auth);
     char *sig = strstr(auth.p, "Signature="); Buf u = { 0 };
     bprintf(&u, "%s://%s", scheme, host); if (pn) bput(&u, pq, pn); else bput(&u, "/", 1); bput(&u, "?", 1); bput(&u, q.p, q.n); bprintf(&u, "&X-Amz-Signature=%.64s", sig ? sig + 10 : "");
     i64 r = blob_bytes((u8 *)u.p, u.n); free(q.p); free(auth.p); free(u.p); return r;
