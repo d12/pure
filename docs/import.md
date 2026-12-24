@@ -14,7 +14,7 @@ cd out && DATABASE_URL=... PURE_HOME=~/pure PURE_DB=/var/lib/pure.new LOCKBOX_KE
 ```
 
 1. **Export.** One `\copy (SELECT cols... FROM T ORDER BY pk) TO 'T.copy'` per table in text format, with `DateStyle ISO`, `TimeZone UTC` and hex `bytea`. Take it from a replica or with the app stopped.
-2. **Load.** `pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]` reads each file a line at a time (`-` is standard input), calls the row function, and commits every N rows (default 20000) durably. Before the first row it stamps empty tables (a pending migration refuses the load); after the last it runs `T.valid` over every table. A refused line is printed with its number and reason and skipped; any refusal makes the exit status 1. Each file's line ends with the SHA-256 of what was read, to compare with the export.
+2. **Load.** `pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]` reads each file a line at a time (`-` is standard input), calls the row function, and commits every N rows (default 20000, sooner once a batch has read 64 MB) durably. Before the first row it stamps empty tables (a pending migration refuses the load); after the last it runs `T.valid` over every table. A refused line is printed with its number and reason and skipped; any refusal makes the exit status 1. Each file's line ends with the SHA-256 of what was read, to compare with the export.
 3. **Check.** Compare each table's saved count with `SELECT count(*)` and the input hash with `sha256sum T.copy`. `pure migrate FILES --db DIR --check --key ...` reruns `T.valid` at any time.
 4. **Round trip.** Each table also gets `dump.T` (a row as a COPY line again, written by the `pg.w-*` writers in `lib/pgcopy.pure`) and `dump.all`. Dumping the loaded database and diffing it with the export names every column the mapping changes; `tools/replay.py` does this for every trace (`docs/porting-equivalence.md`).
 5. **Serve** the new directory (`pure serve --db`); keep the Postgres dump until the app has run on Pure for a while.
@@ -73,6 +73,20 @@ On Crux's schema it writes all 189 tables; the file loads, type checks and compi
 ## Measured
 
 Sandbox Xeon, Postgres 16 on the same machine, three Crux tables (`climb_tags_climbs`, `patreon_credentials` with two Lockbox columns, `team_medical_infos` with the padded payload): export and load of 1,100,007 rows in 10.1 s end to end. `climb_tags_climbs` (two ints, composite key, one index): 1,000,003 rows in 4.6 s (217k rows/s); `patreon_credentials`: 100,002 rows in 2.8 s (36k rows/s, Lockbox's key derivation per value dominates); `T.valid` over both 2.4 s. The database directory is 199 MB. The plaintexts (`access-1`, `peanuts`) appear nowhere in the database file; read back under the key, every field, timestamp and padded JSON payload matches what Rails wrote.
+
+A whole database with `tools/pgmove.py`, on the sandbox's 4-core Xeon with Postgres 16 beside it: Crux's schema filled with generated rows, 197 tables, 8,915,551 rows, 3.3 GB in Postgres.
+
+| Step | Time |
+|---|---|
+| `export -j 4` (4.6 GB of text) | 29 s |
+| `load` (every index, check and encrypted field, then `T.valid`) | 10 min 47 s, 13.8k rows/s |
+| `check -j 2` (every line, count and sequence) | 2 min 12 s |
+| a day's writes later: `export` again | 29 s |
+| `delta` (25,800 lines differ) | 10 s |
+| `apply` (nothing already loaded is loaded again) | 65 s |
+| `check -j 2` | 2 min 13 s |
+
+`load` commits in batches (`--batch`, at most 64 MB of changes each) and reclaims between them, so its own memory stays level; most of the resident size `top` shows is the mapped database file. A `load` that saved nothing leaves out the final `T.valid`.
 
 ## Limits
 
