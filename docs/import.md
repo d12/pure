@@ -74,6 +74,20 @@ On Crux's schema it writes all 189 tables; the file loads, type checks and compi
 
 Sandbox Xeon, Postgres 16 on the same machine, three Crux tables (`climb_tags_climbs`, `patreon_credentials` with two Lockbox columns, `team_medical_infos` with the padded payload): export and load of 1,100,007 rows in 10.1 s end to end. `climb_tags_climbs` (two ints, composite key, one index): 1,000,003 rows in 4.6 s (217k rows/s); `patreon_credentials`: 100,002 rows in 2.8 s (36k rows/s, Lockbox's key derivation per value dominates); `T.valid` over both 2.4 s. The database directory is 199 MB. The plaintexts (`access-1`, `peanuts`) appear nowhere in the database file; read back under the key, every field, timestamp and padded JSON payload matches what Rails wrote.
 
+A whole database with `tools/pgmove.py`, on the sandbox's 4-core Xeon with Postgres 16 beside it: Crux's schema filled with generated rows, 197 tables, 8,915,551 rows, 3.3 GB in Postgres.
+
+| Step | Time |
+|---|---|
+| `export -j 4` (4.6 GB of text) | 29 s |
+| `load` (every index, check and encrypted field, then `T.valid`) | 10 min 47 s, 13.8k rows/s |
+| `check -j 2` (every line, count and sequence) | 2 min 12 s |
+| a day's writes later: `export` again | 29 s |
+| `delta` (25,800 lines differ) | 10 s |
+| `apply` (nothing already loaded is loaded again) | 65 s |
+| `check -j 2` | 2 min 13 s |
+
+`load` commits in batches (`--batch`, at most 64 MB of changes each) and reclaims between them, so its own memory stays level; most of the resident size `top` shows is the mapped database file. A `load` that saved nothing leaves out the final `T.valid`.
+
 ## Limits
 
 - One process, one row at a time through the program's `save`. `pure backup import` (raw entries, 63M keys in 27 s) is faster but bypasses the generated maintenance of indexes, checks and encryption, so `pure load` does not use it.
