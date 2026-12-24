@@ -154,6 +154,16 @@ def jdiff(a, b, path, ignore, out):
         out.append(f"{path}: Rails {'...' * (i > 0)}{x[i:i + 80]}, Pure {'...' * (i > 0)}{y[i:i + 80]}")
 
 
+def packed(x):
+    """the value of a jsonb cell that is a string of JSON (a stored request body): its keys' order isn't part of it"""
+    if not x.startswith('"'):
+        return None
+    try:
+        return json.loads(json.loads(x.replace("\\\\", "\\")))
+    except ValueError:
+        return None
+
+
 def rowdiff(cols, want, got, ignore, label):
     out = []
     for t in sorted(set(want) | set(got)):
@@ -170,7 +180,7 @@ def rowdiff(cols, want, got, ignore, label):
                 a, b = w[k].split("\t"), g[k].split("\t")
                 for i, (x, y) in enumerate(zip(a, b)):
                     c = cs[i] if i < len(cs) else str(i)
-                    if x != y and f"{t}.{c}" not in ignore:
+                    if x != y and f"{t}.{c}" not in ignore and (packed(x) is None or packed(x) != packed(y)):
                         at = next((j for j in range(min(len(x), len(y))) if x[j] != y[j]), min(len(x), len(y)))
                         lo = max(0, at - 20)  # long cells: from just before the first difference
                         pre = "…" if lo else ""
