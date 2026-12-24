@@ -148,7 +148,10 @@ def jdiff(a, b, path, ignore, out):
         for i, (x, y) in enumerate(zip(a, b)):
             jdiff(x, y, f"{path}[{i}]", ignore, out)
     elif a != b or type(a) is not type(b):
-        out.append(f"{path}: Rails {json.dumps(a)[:80]}, Pure {json.dumps(b)[:80]}")
+        x, y = json.dumps(a), json.dumps(b)  # long texts from just before where they part
+        i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+        i = max(0, i - 30) if i > 60 else 0
+        out.append(f"{path}: Rails {'...' * (i > 0)}{x[i:i + 80]}, Pure {'...' * (i > 0)}{y[i:i + 80]}")
 
 
 def rowdiff(cols, want, got, ignore, label):
