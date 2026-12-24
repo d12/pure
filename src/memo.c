@@ -68,26 +68,25 @@ static i64 memo_load(int i, const i64 *v) { /* a fresh copy in the arena: the ca
 }
 /* does a key fall inside one of a view's read intervals */
 static int memo_meets(const ME *e, i64 k) {
-    for (int i = 0; i < e->nr; i++) { i64 lo = e->iv[2 * i], hi = e->iv[2 * i + 1]; if ((!lo || kcmp(lo, k) <= 0) && (!hi || kcmp(k, hi) <= 0)) return 1; }
-    return 0;
+    return db_iv_meets(e->iv, e->nr, k);
 }
 /* is a view's result still its result on the running snapshot: no commit in (e->seq, memo_seq] wrote inside its
  * intervals.  The TXN records are read under the commit lock (as dbs_rebase does), and only within the last 1024
  * commits of this file; anything else is a miss.  A pass moves the entry to memo_seq, so each commit is read once. */
 static int memo_valid(ME *e) {
     if (e->seq == memo_seq) return 1;
-    if (e->seq > memo_seq || memo_seq - e->seq > 1024 || !dbs_file || memo_lk) return 0;
-    int ok = 1; dbs_lock();
+    if (e->seq > memo_seq || memo_seq - e->seq > 1024 || !dbs_file) return 0;
+    int ok = 1; if (!memo_lk) dbs_lock(); /* memo_lk: a rerun holds it already */
     for (u64 j = e->seq + 1; j <= memo_seq && ok; j++) { DbRec *r = (DbRec *)(dbsf.map + dbs->roff[j & 1023]); if (r->seq != j || r->kind != REC_TXN) { ok = 0; break; }
         const u8 *p = (const u8 *)(r + 1), *q = p + r->len - r->pad;
         while (p < q) { if (memo_meets(e, (i64)p)) { ok = 0; break; } p += (8 + *(i64 *)p + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; } }
-    dbs_unlock(); if (ok) { e->seq = memo_seq; memo_moved++; } return ok;
+    if (!memo_lk) dbs_unlock(); if (ok) { e->seq = memo_seq; memo_moved++; } return ok;
 }
 /* the intervals a view's miss added to the read log, as the entry's own copies (key blocks kept 8-aligned in one buffer
  * after the 2*nr bounds); -1 if there are too many to be worth keeping */
-#define MEMO_IVMAX 4096
+#define MEMO_IVMAX (1 << 15)
 static i64 memo_ivs(ME *e, int from) {
-    int nr = db_wlog_n - from; if (nr > MEMO_IVMAX) return -1; size_t sz = 16 * (size_t)nr;
+    int nr = db_wlog_n - from; if (nr > MEMO_IVMAX) return -1; nr = db_iv_join(db_wlog + 2 * from, nr); db_wlog_n = from + nr; dbn_ep++; /* the kept positions name log entries by number */ size_t sz = 16 * (size_t)nr;
     for (int j = 2 * from; j < 2 * db_wlog_n; j++) { i64 k = db_wlog[j]; if (k && !(j & 1 && k == db_wlog[j - 1])) sz += (8 + *(i64 *)k + 7) & ~7UL; }
     i64 *iv = xmalloc(sz ? sz : 8); u8 *at = (u8 *)(iv + 2 * nr);
     for (int j = 2 * from, o = 0; j < 2 * db_wlog_n; j++, o++) { i64 k = db_wlog[j];

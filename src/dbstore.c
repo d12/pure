@@ -608,11 +608,13 @@ static int dbs_diff_ops(i64 a, i64 bb, Buf *b) { return dbs_walk(a, bb, dbs_op_v
  * (db_wlog), it would compute the same on c, so its own write set replayed onto c is exactly the rerun's result:
  * returns that, or -1 to rerun.  Under the lock, same file generation. */
 static int dbs_apply_v(void *x, i64 k, i64 v) { *(i64 *)x = v ? db_put(*(i64 *)x, k, v) : db_del(*(i64 *)x, k); return 0; }
+static i64 dbs_met; /* the written key that made the last rebase fail, 0: the log was full or too far behind */
 static i64 dbs_rebase(DbWs *w, u64 sseq, i64 c, u64 cseq) {
+    dbs_met = 0;
     if (db_wlog_full || cseq - sseq > 1024 || !dbs_file) return -1;
     for (u64 j = sseq + 1; j <= cseq; j++) { DbRec *r = (DbRec *)(dbsf.map + dbs->roff[j & 1023]); if (r->seq != j || r->kind != REC_TXN) return -1;
         const u8 *p = (const u8 *)(r + 1), *e = p + r->len - r->pad;
-        while (p < e) { i64 k = (i64)p; if (db_wlog_meets(k)) return -1; p += (8 + *(i64 *)p + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; } }
+        while (p < e) { i64 k = (i64)p; if (db_wlog_meets(k)) { dbs_met = k; return -1; } p += (8 + *(i64 *)p + 7) & ~7UL; i64 vl = *(i64 *)p; p += vl < 0 ? 8 : (8 + vl + 7) & ~7UL; } }
     /* a value the handler took from its snapshot may be a blob in the file that a checkpoint since has replaced and
      * that will be punched once the snapshot is released: the result gets its own copy */
     i64 x = c; for (int i = 0; i < w->n; i++) { i64 v = w->p[2 * i + 1];

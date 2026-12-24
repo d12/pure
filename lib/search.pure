@@ -83,7 +83,7 @@
   (let v (db-get d (bytes.concat dpre pk) "") (let g (search.grams doc)
     (and (bytes-same v (bytes.concat (table.be64 (len g)) doc)) (for i 0 (len g) ok 1 (and ok (db-has d (bytes.concat (search.gkey gpre (get g i 0)) pk))))))))
 (def search.entries ((d db) (dpre bytes) n) ; trigram entries the docs under dpre claim (n docs)
-  (let lo (db-rank d dpre) (for i 0 n s 0 (+ s (table.at64 (db-get d (db-nth d (+ lo i) "") "") 0)))))
+  (for i 0 n s 0 (+ s (table.at64 (db-get d (table.nth-from d dpre i) "") 0))))
 
 ; Queries.  The posting list of the query's rarest trigram holds every match (each match has every trigram of
 ; search.need), so the work is one rank per query trigram, then one doc read per row in that list.
@@ -96,9 +96,9 @@
 (def search.hits ((d db) (gpre bytes) (dpre bytes) (q bytes)) (arr search.hit) ; every row matching q, best first
   (let fq (search.fold q)
     (if (== (len fq) 0) (arr 0 i (new search.hit 0 0))
-      (let p (search.gkey gpre (search.rarest d gpre (search.need fq))) (let lo (db-rank d p) (let n (table.span d p 8)
-        (let ids (arr n i (table.at-key-int (db-nth d (+ lo i) "") (len p)))
-          (search.by-tier ids (arr n i (search.tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) fq)) (search.worst fq)))))))))
+      (let p (search.gkey gpre (search.rarest d gpre (search.need fq))) (let n (table.span d p 8)
+        (let ids (arr n i (table.at-key-int (table.nth-from d p i) (len p)))
+          (search.by-tier ids (arr n i (search.tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) fq)) (search.worst fq))))))))
 ; Every word anywhere (Crux's team message search: each word of the query must occur, in any order).  Candidates come
 ; from the rarest trigram any word needs; a row matches when each word matches as search.hits would match it alone,
 ; and ranks by its worst word's tier.
@@ -109,9 +109,9 @@
   (let ws (search.words (search.fold q))
     (if (== (len ws) 0) (arr 0 i (new search.hit 0 0))
       (let need (for i 0 (len ws) a (arr 0 j 0) (ints.concat a (search.need (get ws i ""))))
-        (let p (search.gkey gpre (search.rarest d gpre need)) (let lo (db-rank d p) (let n (table.span d p 8)
-          (let ids (arr n i (table.at-key-int (db-nth d (+ lo i) "") (len p)))
-            (search.by-tier ids (arr n i (search.words-tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) ws)) 4)))))))))
+        (let p (search.gkey gpre (search.rarest d gpre need)) (let n (table.span d p 8)
+          (let ids (arr n i (table.at-key-int (table.nth-from d p i) (len p)))
+            (search.by-tier ids (arr n i (search.words-tier (search.doc-of (db-get d (bytes.concat dpre (table.key-int (get ids i 0))) "")) ws)) 4))))))))
 (def search.similar ((d db) (gpre bytes) (dpre bytes) (q bytes) least limit) (arr search.hit) ; rows sharing trigrams with q, score >= least
   ; A row scoring >= least shares c >= m = ceil(least nq / 1000) of the query's nq trigrams (the score's denominator is at
   ; least nq), so it is in one of the nq - m + 1 shortest posting lists: only those are read in full; a candidate's
@@ -119,9 +119,9 @@
   (let qg (search.grams (search.doc (arr 1 i q))) (let nq (len qg) (let g24 16777215
     (let by (ints.merge-sort (arr nq i (bor (shl (table.span d (search.gkey gpre (get qg i 0)) 8) 24) (get qg i 0))))
       (let nl (min nq (+ (- nq (max 1 (/ (+ (* (max 0 least) nq) 999) 1000))) 1))
-        (let los (arr nl i (db-rank d (search.gkey gpre (band (get by i 0) g24)))) (let pre (bytes.scan-sum (arr nl i (shr (get by i 0) 24)))
+        (let ps (arr nl i (search.gkey gpre (band (get by i 0) g24))) (let pre (bytes.scan-sum (arr nl i (shr (get by i 0) 24)))
           (let total (get pre (- nl 1) 0) (let st (bytes.lg (+ nl 1)) (let kl (+ (len gpre) 3)
-            (let all (ints.merge-sort (arr total k (let j (bytes.locate pre st k) (table.at-key-int (db-nth d (+ (get los j 0) (- k (get pre (- j 1) 0))) "") kl))))
+            (let all (ints.merge-sort (arr total k (let j (bytes.locate pre st k) (table.at-key-int (table.nth-from d (get ps j "") (- k (get pre (- j 1) 0))) kl))))
               (let starts (search.compact (arr total i i) (arr total i (or (== i 0) (!= (get all i 0) (get all (- i 1) 0)))))
                 (let m (len starts)
                   (let keys (arr m j (let id (get all (get starts j 0) 0) (let pk (table.key-int id)

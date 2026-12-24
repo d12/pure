@@ -302,12 +302,14 @@ static int dn_wait(u64 s) { /* until the local copy holds commit s: the follower
     fprintf(stderr, "pure db: the local copy did not reach commit %llu in 10 s\n", (unsigned long long)s); return -1;
 }
 /* the read log and the write set as a COMMIT payload: [n] n x ([lo][hi], a bound being a key block or -1 for none), then ops */
+#define DN_WLOG (1 << 14) /* the most intervals a commit carries: a longer log is sent as a full one */
 static void dn_bound(Buf *b, i64 k) { if (!k) { i64 t = -1; bput(b, &t, 8); return; } bput(b, (void *)k, 8 + *(i64 *)k); dn_pad(b); }
 static int dn_body(Buf *b, DbWs *w, Def *ent, i64 x) { /* 2 when the commit carries what the primary needs to rerun it */
     b->n = 0; int rr = 0;
     if (ent && dn_fp_ok) { u64 z = 0; bput(b, &z, 8); bput(b, &dn_fp, 16); const char *nm = sym_name[ent->sym]; i64 l = (i64)strlen(nm); bput(b, &l, 8); bput(b, nm, l); dn_pad(b);
         if (!dn_enc(b, x, ent->pty[1], 0)) { *(u64 *)b->p = b->n - 8; rr = 2; } else b->n = 0; }
     if (!rr) { u64 z = 0; bput(b, &z, 8); }
+    if (db_wlog_n > DN_WLOG) db_wl_sort(); if (db_wlog_n > DN_WLOG) db_wlog_full = 1;
     u64 n = db_wlog_full ? 0 : (u64)db_wlog_n; bput(b, &n, 8);
     for (u64 i = 0; i < n; i++) { dn_bound(b, db_wlog[2 * i]); dn_bound(b, db_wlog[2 * i + 1]); }
     for (int i = 0; i < w->n; i++) dbs_op(b, w->p[2 * i], w->p[2 * i + 1]);
@@ -474,7 +476,7 @@ static void dn_commit_srv(DnC *c, DnHdr *h, const u8 *p) {
     const u8 *q = p, *e = p + h->len; u64 snap = h->a; if (e - q < 8) { dn_err(c, "malformed commit"); return; }
     u64 rl = *(u64 *)q; q += 8; if (rl > (u64)(e - q)) { dn_err(c, "malformed commit"); return; } const u8 *rq = q, *re = q + rl; q = re;
     if (e - q < 8) { dn_err(c, "malformed commit"); return; }
-    u64 nr = *(u64 *)q; q += 8; db_wlog_n = 0; db_wlog_full = (h->b & 1) || nr > DB_WLOG;
+    u64 nr = *(u64 *)q; q += 8; db_wlog_n = db_wlog_sorted = 0; db_wlog_full = (h->b & 1) || nr > DN_WLOG;
     for (u64 i = 0; i < nr; i++) { i64 lo, hi; if (dn_bnd(&q, e, &lo) || dn_bnd(&q, e, &hi)) { dn_err(c, "malformed commit"); return; }
         if (!db_wlog_full) { db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; } }
     if (!dn_ops_ok(q, e)) { dn_err(c, "malformed commit"); return; }
