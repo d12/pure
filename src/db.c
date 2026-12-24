@@ -804,6 +804,12 @@ static i64 gcmt_prim(i64 k, i64 iv, i64 m) { DB_MARK(DB_GCM); return gcm_prim(k,
  * sweep can re-encrypt stale values: key rotation is --key N=NEW after --key N=OLD, then a re-save of each row. */
 static i64 bytes_alloc(i64 n) { u64 *c = arena_ctl; i64 r = c[0]; c[0] += 8 + ((n + 7) & ~7); if (c[0] > c[1]) die("arena exhausted"); *(i64 *)r = n; if (n & 7) memset((u8 *)r + 8 + (n & ~7), 0, 8); return r; }
 static void fk_derive(const u8 *k, int kn, u8 *ek, u8 *nk, u8 *kid) { u8 t[32]; hmac256(k, kn, "pure encrypt key", 16, ek); hmac256(k, kn, "pure encrypt nonce", 18, nk); hmac256(k, kn, "pure encrypt id", 15, t); memcpy(kid, t, 4); }
+/* what fk_derive and the cipher's setup make of a key, kept for the last few: a row with two encrypted columns read in a
+ * loop spent more on this than on opening them.  It sits beside the keys themselves (mac_keys), in the same process. */
+typedef struct { int kn; u8 k[64], ek[32], nk[32], kid[4]; Gcm g; } Fk;
+static Fk *fk_of(const u8 *k, int kn, Fk *own) {
+    static Fk c[8]; static int at; for (int i = 0; i < 8; i++) if (c[i].kn == kn && kn <= 64 && !memcmp(c[i].k, k, kn)) return &c[i];
+    Fk *f = kn && kn <= 64 ? &c[at++ & 7] : own; f->kn = 0; fk_derive(k, kn, f->ek, f->nk, f->kid); gcm_init256(&f->g, f->ek); if (f != own) { memcpy(f->k, k, kn); f->kn = kn; } return f; }
 /* the keys held for name, oldest first; outside pure serve the one fixed public key derived from the name (as mac's) */
 static int keys_for(i64 nm, const char *who, const u8 **k, int *kn, u8 *tk) {
     i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; int c = 0;
@@ -813,20 +819,20 @@ static int keys_for(i64 nm, const char *who, const u8 **k, int *kn, u8 *tk) {
     Sha256 s; sha256_init(&s); sha256_up(&s, "pure test key ", 14); sha256_up(&s, ns, nn); sha256_fin(&s, tk); k[0] = tk; kn[0] = 32; return 1;
 }
 static i64 enc_prim(i64 nm, i64 cx, i64 m) {
-    const u8 *k[16]; int kn[16]; u8 tk[32], ek[32], nk[32], kid[4], iv[32]; int c = keys_for(nm, "encrypt", k, kn, tk); fk_derive(k[c - 1], kn[c - 1], ek, nk, kid);
-    i64 n = *(i64 *)m, cn = *(i64 *)cx; u8 *t = xmalloc(16 + cn + n); wbe64(t, (u64)cn); memcpy(t + 8, (u8 *)cx + 8, cn); memcpy(t + 8 + cn, (u8 *)m + 8, n); hmac256(nk, 32, t, 8 + cn + n, iv);
-    i64 r = bytes_alloc(33 + n); u8 *o = (u8 *)r + 8; o[0] = 1; memcpy(o + 1, kid, 4); memcpy(o + 5, iv, 12);
-    memcpy(t, o, 5); memcpy(t + 5, (u8 *)cx + 8, cn); Gcm g; gcm_init256(&g, ek); gcm_seal(&g, iv, t, 5 + cn, (u8 *)m + 8, n, o + 17);
-    u8 *back = xmalloc(n + 1); if (!gcm_open(&g, iv, t, 5 + cn, o + 17, n + 16, back) || memcmp(back, (u8 *)m + 8, n)) fx_broke("encrypt", "what it sealed does not open"); /* the decrypt law (fx_smt_call) */
-    memset(back, 0, n); free(back); free(t); memset(ek, 0, 32); memset(&g, 0, sizeof g); return r;
+    const u8 *k[16]; int kn[16]; u8 tk[32], iv[32]; int c = keys_for(nm, "encrypt", k, kn, tk); Fk own, *f = fk_of(k[c - 1], kn[c - 1], &own);
+    i64 n = *(i64 *)m, cn = *(i64 *)cx; u8 *t = xmalloc(16 + cn + n); wbe64(t, (u64)cn); memcpy(t + 8, (u8 *)cx + 8, cn); memcpy(t + 8 + cn, (u8 *)m + 8, n); hmac256(f->nk, 32, t, 8 + cn + n, iv);
+    i64 r = bytes_alloc(33 + n); u8 *o = (u8 *)r + 8; o[0] = 1; memcpy(o + 1, f->kid, 4); memcpy(o + 5, iv, 12);
+    memcpy(t, o, 5); memcpy(t + 5, (u8 *)cx + 8, cn); gcm_seal(&f->g, iv, t, 5 + cn, (u8 *)m + 8, n, o + 17);
+    u8 *back = xmalloc(n + 1); if (!gcm_open(&f->g, iv, t, 5 + cn, o + 17, n + 16, back) || memcmp(back, (u8 *)m + 8, n)) fx_broke("encrypt", "what it sealed does not open"); /* the decrypt law (fx_smt_call) */
+    memset(back, 0, n); free(back); free(t); if (f == &own) memset(&own, 0, sizeof own); return r;
 }
 static i64 dec_prim(i64 nm, i64 cx, i64 cv) {
-    const u8 *k[16]; int kn[16]; u8 tk[32], ek[32], nk[32], kid[4]; int c = keys_for(nm, "decrypt", k, kn, tk); i64 n = *(i64 *)cv, cn = *(i64 *)cx; const u8 *p = (u8 *)cv + 8;
+    const u8 *k[16]; int kn[16]; u8 tk[32]; Fk own, *f; int c = keys_for(nm, "decrypt", k, kn, tk); i64 n = *(i64 *)cv, cn = *(i64 *)cx; const u8 *p = (u8 *)cv + 8;
     if (n < 33 || p[0] != 1) return bytes_alloc(0);
     u8 *t = xmalloc(8 + cn + n); memcpy(t, p, 5); memcpy(t + 5, (u8 *)cx + 8, cn); i64 r = 0;
-    for (int i = c - 1; i >= 0 && !r; i--) { fk_derive(k[i], kn[i], ek, nk, kid); if (memcmp(kid, p + 1, 4)) continue;
-        Gcm g; gcm_init256(&g, ek); u8 *o = t + 5 + cn; if (gcm_open(&g, p + 5, t, 5 + cn, p + 17, n - 17, o + 1)) { o[0] = i == c - 1 ? 1 : 2; r = bytes_new(o, n - 32); } memset(&g, 0, sizeof g); }
-    memset(ek, 0, 32); free(t); return r ? r : bytes_alloc(0);
+    for (int i = c - 1; i >= 0 && !r; i--) { f = fk_of(k[i], kn[i], &own); if (memcmp(f->kid, p + 1, 4)) continue;
+        u8 *o = t + 5 + cn; if (gcm_open(&f->g, p + 5, t, 5 + cn, p + 17, n - 17, o + 1)) { o[0] = i == c - 1 ? 1 : 2; r = bytes_new(o, n - 32); } }
+    memset(&own, 0, sizeof own); free(t); return r ? r : bytes_alloc(0);
 }
 /* (decrypt-hkdf384 name salt info c): c = nonce(12) ciphertext tag(16), AES-256-GCM without associated data, under
  * the key HKDF-SHA384(the key held for name, salt, info, 32 bytes): 01 plain, or "".  That is Lockbox's column
@@ -881,12 +887,11 @@ static i64 db_wkeys[DB_WKEYS]; static int db_wkn, db_wk_full;
 static u8 db_lkb[DB_LKB] __attribute__((aligned(8))); static size_t db_lkn;
 static i64 db_lk(i64 k) {
     if (!arena_ctl[2] || (u64)k - (u64)arena_base >= arena_size) return k;
-    if (!db_wlog_n && !db_wkn) db_lkn = 0;
     size_t l = 8 + (size_t)*(i64 *)k, r = (l + 7) & ~(size_t)7; if (r > DB_LKB - db_lkn) { db_wlog_full = db_wk_full = 1; return 0; }
     u8 *p = db_lkb + db_lkn; memcpy(p, (void *)k, l); db_lkn += r; return (i64)p; }
 static inline void db_wk(i64 k) { if (db_wkn == DB_WKEYS) db_wk_full = 1; else { k = db_lk(k); if (!db_wk_full) db_wkeys[db_wkn++] = k; } }
 static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } if (db_wlog_full) return;
-    int one = lo == hi; lo = db_lk(lo); hi = one ? lo : db_lk(hi); if (db_wlog_full) return; db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
+    if (!db_wlog_n && !db_wkn) db_lkn = 0; /* a new log */ int one = lo == hi; lo = db_lk(lo); hi = one ? lo : db_lk(hi); if (db_wlog_full) return; db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
 static i64 dbl_empty(void) { db_wl(0, 0); db_wk_full = 1; return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
 static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); db_wk(k); return db_put(d, k, v); }
 static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); db_wk(k); return db_del(d, k); }
@@ -1026,15 +1031,43 @@ static void db_init(void) {
  * of [that key, p).  A sum past the ends is "" on both sides of any edit (rank + i cannot wrap into [0, count)).
  * Production code only (pure serve): db_init marks them never inlined, so every call reaches the slot. */
 static i64 dbn_empty(void) { i64 *b = db_alloc(8); b[0] = 0; return (i64)b; }
-static i64 dbn_count_in(i64 d, i64 lo, i64 hi) { i64 r = (i64)((u64)db_rank(d, hi) - (u64)db_rank(d, lo)); if (kcmp(lo, hi) <= 0) db_wl(lo, hi); else db_wl(hi, lo); return r; }
+/* A loop over an index asks for (table.count-in d p q) and (table.nth-from d p i) again for every i, five walks from the
+ * root per row.  On the handler's own snapshot (dbn_root: pinned, so its nodes stay put; set by memo_at at the start of a
+ * run) each bound's rank, the leaf of the last key found from it, and what of it is in the read log are kept, so the next
+ * i reads the same leaf and widens the logged interval instead of adding one.  A view's miss starts afresh (memo_call):
+ * its intervals are the ones logged during its call. */
+#define DBN_C 16
+typedef struct { int ep, n, li, dir; i64 rank, start, cnt; DN *leaf; u8 hn, k[48], h[48]; } DbnC; /* li: its interval's log index (-1: none); h, cnt: count-in's upper bound and answer */
+static DbnC dbn_c[DBN_C]; static i64 dbn_root; static int dbn_ep = 1;
+static inline void dbn_at(i64 root) { dbn_root = root; dbn_ep++; }
+static DbnC *dbn_ent(i64 d, i64 k, int dir) { /* k's entry, its rank known; 0: not a cached db or a long key */
+    i64 n = *(i64 *)k; if (d != dbn_root || !d || n < 8 || n > 48) return 0; const u8 *b = (u8 *)k + 8; u64 h; memcpy(&h, b + n - 8, 8);
+    DbnC *c = &dbn_c[(((h ^ (u64)n << 7 ^ (u64)b[0] << 3 ^ (u64)dir) * 0x9E3779B97F4A7C15ULL) >> 60) % DBN_C];
+    if (c->ep == dbn_ep && c->n == n && c->dir == dir && !memcmp(c->k, b, n)) return c;
+    c->ep = dbn_ep; c->n = (int)n; c->dir = dir; memcpy(c->k, b, n); c->rank = db_rank(d, k); c->leaf = 0; c->li = -1; c->hn = 0; return c; }
+static i64 dbn_key(i64 d, DbnC *c, i64 i) { /* db_nth, from the leaf the last one was in */
+    if (c->leaf && (u64)(i - c->start) < c->leaf->n) return dk(c->leaf, (int)(i - c->start));
+    DN *x = (DN *)d; if (i < 0 || i >= x->cnt) return 0; i64 r = i;
+    while (!x->leaf) { int j = 0; for (; j < x->n - 1; j++) { i64 m = ((DN *)DV(x, j))->cnt; if (r < m) break; r -= m; } x = (DN *)DV(x, j); }
+    c->leaf = x; c->start = i - r; return dk(x, (int)r); }
+static void dbn_wide(DbnC *c, i64 far, int up, i64 lo, i64 hi) { /* log [lo, hi], whose end away from the entry's key is far (0: unbounded) */
+    if (c->li < 0 || c->li >= db_wlog_n) { c->li = db_wlog_full ? -1 : db_wlog_n; db_wl(lo, hi); return; }
+    i64 *e = &db_wlog[2 * c->li + up]; if (!*e || (far && (up ? kcmp(far, *e) <= 0 : kcmp(far, *e) >= 0))) return;
+    if (far && (u64)*e - (u64)db_lkb < DB_LKB && (*(i64 *)far + 7) / 8 == (*(i64 *)*e + 7) / 8) { memcpy((void *)*e, (void *)far, 8 + *(i64 *)far); return; } /* the log's own copy */
+    far = db_lk(far); if (!db_wlog_full) *e = far; }
+static i64 dbn_count_in(i64 d, i64 lo, i64 hi) {
+    DbnC *c = *(i64 *)hi <= 48 ? dbn_ent(d, lo, 2) : 0; size_t hn = *(i64 *)hi;
+    if (c && c->hn == hn && hn && !memcmp(c->h, (u8 *)hi + 8, hn)) return c->cnt; /* logged when it was counted */
+    i64 r = (i64)((u64)db_rank(d, hi) - (u64)(c ? c->rank : db_rank(d, lo))); if (kcmp(lo, hi) <= 0) db_wl(lo, hi); else db_wl(hi, lo);
+    if (c) { c->hn = (u8)hn; memcpy(c->h, (u8 *)hi + 8, hn); c->cnt = r; } return r; }
 static i64 dbn_nth_from(i64 d, i64 p, i64 i) {
-    i64 r = db_nth(d, (i64)((u64)db_rank(d, p) + (u64)i), 0);
-    if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */ if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
+    DbnC *c = i >= 0 ? dbn_ent(d, p, 1) : 0; i64 r = c ? dbn_key(d, c, (i64)((u64)c->rank + (u64)i)) : db_nth(d, (i64)((u64)db_rank(d, p) + (u64)i), 0);
+    if (c) dbn_wide(c, r, 1, p, r); else if (i >= 0) db_wl(p, r); else db_wl(r, p); /* none: every key above p, or below it (0: unbounded) */ if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static i64 dbn_nth_before(i64 d, i64 q, i64 i) {
-    i64 r = db_nth(d, (i64)((u64)db_rank(d, q) - 1 - (u64)i), 0);
-    if (i >= 0) db_wl(r, q); else db_wl(q, r); if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
+    DbnC *c = i >= 0 ? dbn_ent(d, q, 0) : 0; i64 r = c ? dbn_key(d, c, (i64)((u64)c->rank - 1 - (u64)i)) : db_nth(d, (i64)((u64)db_rank(d, q) - 1 - (u64)i), 0);
+    if (c) dbn_wide(c, r, 0, r, q); else if (i >= 0) db_wl(r, q); else db_wl(q, r); if (dbw_d) dbw_add(r); /* db-watch sees the key it answered, as through db-nth */
     return r ? r : dbn_empty();
 }
 static void *dbn_fn[3] = { dbn_count_in, dbn_nth_from, dbn_nth_before };
