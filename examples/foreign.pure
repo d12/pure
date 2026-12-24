@@ -12,6 +12,8 @@
 (prove gcm-adds-a-tag ((k bytes) (m bytes)) (== (len (aes128gcm k "123456789012" m)) (if (== (len k) 16) (+ (len m) 16) 0)))
 (prove encrypt-adds-33 ((x bytes) (m bytes)) (let c (encrypt "k" x m) (and (== (len c) (+ (len m) 33)) (== (bget c 0 0) 1))))
 (prove decrypt-tags-the-key ((x bytes) (c bytes)) (let p (decrypt "k" x c) (or (== (len p) 0) (or (== (bget p 0 0) 1) (== (bget p 0 0) 2)))))
+(prove gcm-seal-adds-a-tag ((iv bytes) (m bytes)) (== (len (gcm-seal "k" iv m)) (if (== (len iv) 12) (+ (len m) 16) 0)))
+(prove gcm-open-tags ((iv bytes) (c bytes)) (let p (gcm-open "k" iv c) (or (== (len p) 0) (and (== (len p) (- (len c) 15)) (== (bget p 0 0) 1)))))
 ; nothing more is assumed: the library could return any 32 bytes
 (prove wrong-hmac-is-zero ((k bytes) (m bytes)) (== (bget (hmac-sha256 k m) 0 0) 0))
 
@@ -33,3 +35,14 @@
 (prove wrong-sha256-is-zero ((m bytes)) (== (bget (sha256 m) 0 0) 0))
 (test sha256-fips-abc (bytes.eq (bytes.hex (sha256 "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
 (test sha256-fips-two-blocks (bytes.eq (bytes.hex (sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+; gcm-seal/gcm-open: AES-256-GCM under the held key as it is.  The vector is an encrypted cookie Rails 8.1 made
+; (ActiveSupport::MessageEncryptor) under the key pure test holds for the name: base64 ciphertext, nonce and tag
+(def rails-cookie () bytes (bytes.unhex "5812fa9abd6ce6c643ac3f7b992b9b19d8596e9af13de015369ed0904eb7330ed8374c65d6f4367828cce11a02647be93e17d0f342cdf9e0b0a3e323bf5e2bd1189f35416f260c4f4c6660c2904b64675f582d7171484c23d7214ff048a9de1ff62e"))
+(def rails-nonce () bytes (bytes.unhex "4bbbc9a93534e3eff80ec284"))
+(test gcm-open-rails-cookie (bytes.eq (gcm-open "rails_cookie" (rails-nonce) (rails-cookie)) "\x01{\"_rails\":{\"message\":\"eyJzZXNzaW9uX2lkIjoiYWIifQ==\",\"exp\":null,\"pur\":\"cookie._x\"}}"))
+(test gcm-seal-rails-cookie (bytes.eq (gcm-seal "rails_cookie" (rails-nonce) (bytes.slice (gcm-open "rails_cookie" (rails-nonce) (rails-cookie)) 1 4096)) (rails-cookie)))
+(test gcm-open-refuses (and (== (len (gcm-open "other" (rails-nonce) (rails-cookie))) 0) (== (len (gcm-open "rails_cookie" "short" (rails-cookie))) 0)))
+; Ed25519, RFC 8032 section 7.1 test 2
+(def ed-key () bytes (bytes.concat "D" (bytes.unhex "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")))
+(def ed-sig () bytes (bytes.unhex "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"))
+(test ed25519-rfc8032-2 (and (== (sig-verify (ed-key) "\x72" (ed-sig)) 1) (== (sig-verify (ed-key) "\x73" (ed-sig)) 0)))

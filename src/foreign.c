@@ -30,6 +30,7 @@ typedef OwnSha256 Sha256; typedef OwnGcm Gcm;
 #define gcm_open own_gcm_open
 #define ecdsa_verify own_ecdsa_verify
 #define rsa_pkcs1_verify own_rsa_pkcs1_verify
+#define ed25519_verify own_ed25519_verify
 #define p256_pub own_p256_pub
 #define p256_ecdh own_p256_ecdh
 #define p256_scalar_ok own_p256_scalar_ok
@@ -151,6 +152,11 @@ static int rsa_pkcs1_verify(const u8 *n, size_t nn, const u8 *e, size_t en, int 
     BIGNUM *bn = BN_bin2bn(n, nn, NULL), *be = BN_bin2bn(e, en, NULL); RSA *r = nid && bn && be ? RSA_new_public_key(bn, be) : NULL;
     if (r) { ok = RSA_verify(nid, hash, hl, sig, sn, r) == 1; RSA_free(r); } BN_free(bn); BN_free(be); ERR_clear_error();
     if (m == 2 && ok != own_rsa_pkcs1_verify(n, nn, e, en, hl, hash, sig, sn)) fx_differ("RSA PKCS#1 verify"); return ok;
+}
+static int ed25519_verify(const u8 *pub, const u8 *msg, size_t mn, const u8 *sig) { /* RFC 8032: a 32-byte public key, a 64-byte signature */
+    int m = fxm(); if (m == 1) return own_ed25519_verify(pub, msg, mn, sig);
+    int ok = ED25519_verify(msg, mn, sig, pub) == 1; ERR_clear_error();
+    if (m == 2 && ok != own_ed25519_verify(pub, msg, mn, sig)) fx_differ("Ed25519 verify"); return ok;
 }
 static int p256_scalar_ok(const u8 *d) { return own_p256_scalar_ok(d); } /* 1 <= d < n: a comparison, kept in-tree */
 static EC_KEY *fx_p256_priv(const u8 *d) { /* 0 unless 1 <= d < n */

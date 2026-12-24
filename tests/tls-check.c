@@ -17,6 +17,7 @@
 #ifndef PURE_OWN_CRYPTO
 #include <openssl/aead.h>
 #include <openssl/bn.h>
+#include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/ecdh.h>
