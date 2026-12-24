@@ -13,6 +13,10 @@
 # Outside calls the spec stubs (allow(Stripe::Event).to receive(:retrieve) ..., a stubbed Cloudflare upload) are kept in
 # order as "calls": the receiver, the method, the arguments and what the stub answered or raised, so the replay can give
 # the port's own outgoing calls the same answers.  Stripe objects are written as their hashes, a double by its name and identity (ref).
+# Work that leaves the request is kept too, as "effects": the Sidekiq jobs it queued ({job, args, in: seconds from now})
+# and the mail it sent or queued ({mail: "Mailer#action", args, message}), each message rendered at that moment.  And
+# outside a request (job, mailer and service specs) the outermost Sidekiq perform and each mail become traces of their
+# own: "job": {class, args} or "mail": {mailer, action, args}, with the clock, the rows and the effects (tools/replaywork.py).
 require "json"
 require "fileutils"
 require "active_support/testing/time_helpers"
@@ -27,7 +31,7 @@ module PureRecord
   @n = 0
   @calls = nil
   class << self
-    attr_accessor :n, :calls
+    attr_accessor :n, :calls, :effects
 
     def double?(v) = defined?(RSpec::Mocks::TestDouble) && v.is_a?(RSpec::Mocks::TestDouble)
     # a double is named by its identity, so replay can put together what its stubbed methods answered (tools/replay.py)
@@ -98,7 +102,7 @@ module PureRecord
     def record(session, spec)
       pin_sequences
       pre = snapshot
-      self.calls = []
+      self.calls, self.effects = [], []
       if stubbed?
         now_ms = (Time.now.to_r * 1000).floor
         status = yield
@@ -108,6 +112,7 @@ module PureRecord
         status = travel_to(now, with_usec: true) { yield }
       end
       made, self.calls = calls, nil
+      work, self.effects = effects, nil
       req, res = session.request, session.response
       warden = req.env["warden"]
       viewer = warden&.user(scope: :user, run_callbacks: false)&.id
@@ -126,8 +131,95 @@ module PureRecord
                    body: b64 ? "" : text, body_base64: (b64 ? [body].pack("m0") : nil) }.compact,
         response: { status: res.status, headers: res.headers.to_h.select { |k, _| KEEP.include?(k.downcase) }.transform_keys(&:downcase),
                     body: res.body.to_s.dup.force_encoding("UTF-8").then { |t| t.valid_encoding? ? t : t.scrub } },
-        calls: made, pre: pre, post: snapshot))
+        calls: made, effects: work, pre: pre, post: snapshot))
       status
+    end
+
+    def spec_name = RSpec.current_example&.then { |e| "#{e.metadata[:location]} #{e.full_description}" }
+    def write(h)
+      FileUtils.mkdir_p(DIR)
+      self.n += 1
+      File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate(h))
+    end
+
+    # yields at a whole millisecond, frozen unless the spec froze the clock itself; the block gets the time in ms
+    def at_ms
+      return yield((Time.now.to_r * 1000).floor) if stubbed?
+      ms = (Time.now.to_r * 1000).floor
+      travel_to(Time.at(Rational(ms, 1000)), with_usec: true) { yield(ms) }
+    end
+
+    # the outermost perform of a Sidekiq job, called by a spec
+    def record_job(job, args)
+      return yield if effects || @quiet || RSpec.current_example.nil?
+      pin_sequences
+      pre, raised = snapshot, nil
+      self.calls, self.effects = [], []
+      at_ms do |ms|
+        begin
+          r = yield
+        rescue StandardError => e
+          raised = e
+        end
+        made, work, self.calls, self.effects = calls, effects, nil, nil
+        write(spec: spec_name, now_ms: ms, job: { class: job.class.name, args: val(args) }, locale: I18n.locale.to_s,
+              raise: raised && { class: raised.class.name, message: raised.message.to_s }, calls: made, effects: work, pre: pre, post: snapshot)
+        raise raised if raised
+        r
+      end
+    ensure
+      self.calls = self.effects = nil unless @quiet || pre.nil?
+    end
+
+    # a MessageDelivery is a Delegator: its instance variables are read past the delegation
+    def ivar(o, v) = Kernel.instance_method(:instance_variable_get).bind_call(o, v)
+    def ivar!(o, v, x) = Kernel.instance_method(:instance_variable_set).bind_call(o, v, x)
+    # what an ActionMailer::MessageDelivery renders, without disturbing it: a copy is processed
+    def render(d)
+      copy = Class.instance_method(:allocate).bind_call(Kernel.instance_method(:class).bind_call(d))
+      Kernel.instance_method(:instance_variables).bind_call(d).each { |v| ivar!(copy, v, ivar(d, v)) }
+      %i[@processed_mailer @mail_message].each { |v| ivar!(copy, v, nil) }
+      quiet = @quiet
+      @quiet = true
+      kept, self.calls = calls, nil
+      m = copy.message
+      return nil if m.nil? || m.is_a?(ActionMailer::Base::NullMail)
+      part = ->(p) { p&.decoded&.dup&.force_encoding("UTF-8")&.scrub }
+      html = m.html_part || (m.mime_type == "text/html" ? m : nil)
+      text = m.text_part || (m.mime_type == "text/plain" || m.mime_type.nil? ? m : nil)
+      { to: Array(m.to), from: m[:from]&.decoded, reply_to: Array(m.reply_to), subject: m.subject.to_s,
+        tag: (m.tag.to_s if m.respond_to?(:tag)), stream: (m.message_stream.to_s if m.respond_to?(:message_stream)), track_opens: m.header["TRACK-OPENS"]&.value,
+        metadata: (m.metadata.to_h if m.respond_to?(:metadata)), unsubscribe: m.header["List-Unsubscribe"]&.decoded,
+        delivers: m.perform_deliveries != false, attachments: m.attachments.map(&:filename), html: part.(html), text: part.(text) }
+    rescue StandardError => e
+      { error: "#{e.class}: #{e.message}"[0, 400] }
+    ensure
+      @quiet, self.calls = quiet, kept
+    end
+
+    def mail_entry(d, how, opts)
+      cls, action, args, params = %i[@mailer_class @action @args @params].map { |v| ivar(d, v) }
+      { mail: "#{cls.name}##{action}", args: val(args.to_a), params: val(params.to_h), how: how,
+        in: opts[:wait]&.to_i || (opts[:wait_until] && (opts[:wait_until].to_time - Time.current).round) || 0, locale: I18n.locale.to_s }
+    end
+
+    # a mail sent or queued: an effect of the request or job being recorded, else a trace of its own (once per delivery)
+    def note_mail(d, how, opts = {})
+      return if @quiet || RSpec.current_example.nil? || ivar(d, :@pure_recorded)
+      if effects
+        effects << mail_entry(d, how, opts).merge(message: render(d))
+      else
+        ivar!(d, :@pure_recorded, true)
+        rows = snapshot
+        at_ms { |ms| write(spec: spec_name, now_ms: ms, mail: mail_entry(d, how, opts), message: render(d), pre: rows, post: rows) }
+      end
+    rescue StandardError => e
+      warn "railsrecord: mail: #{e.class}: #{e.message}"
+    end
+
+    def note_jobs(payloads)
+      return unless effects && !@quiet
+      payloads.each { |p| effects << { job: p["class"].to_s, args: val(p["args"]), in: p["at"] ? (p["at"] - Time.now.to_f).round : 0 } }
     end
   end
 
@@ -147,6 +239,50 @@ module PureRecord
     ruby2_keywords :proxy_method_invoked
   end
 end
+
+# Sidekiq jobs: queued (every push ends in raw_push, the testing fake's too) and performed by a spec
+module PureRecord
+  module Push
+    def raw_push(payloads)
+      PureRecord.note_jobs(payloads)
+      super
+    end
+  end
+  module Perform
+    def perform(*args, **kw, &block) = PureRecord.record_job(self, kw.empty? ? args : args + [kw]) { super }
+  end
+  module JobIncluded
+    def included(base)
+      super
+      base.prepend(Perform)
+    end
+  end
+  # deliver_* of a mail, and in mailer specs the first look at its message.  The deliver methods are redefined in place,
+  # not prepended: a spec may stub them with allow_any_instance_of, which refuses a prepended method
+  module Delivery
+    def self.prepended(base)
+      %i[deliver_now deliver_now!].each { |m| was = base.instance_method(m); base.define_method(m) { |*a| PureRecord.note_mail(self, "now"); was.bind_call(self, *a) } }
+      %i[deliver_later deliver_later!].each { |m| was = base.instance_method(m); base.define_method(m) { |options = {}| PureRecord.note_mail(self, "later", options); was.bind_call(self, options) } }
+    end
+    def message
+      PureRecord.note_mail(self, "message") unless PureRecord.effects
+      super
+    end
+    def __getobj__
+      PureRecord.note_mail(self, "message") unless PureRecord.effects
+      super
+    end
+  end
+end
+begin
+  require "sidekiq"
+rescue LoadError # an app without Sidekiq
+end
+if defined?(Sidekiq::Job)
+  RSpec.configure { |c| c.before(:suite) { Sidekiq::Client.prepend(PureRecord::Push) } } # by then sidekiq/testing has prepended its own raw_push, which never calls super
+  Sidekiq::Job.singleton_class.prepend(PureRecord::JobIncluded)
+end
+ActiveSupport.on_load(:action_mailer) { ActionMailer::MessageDelivery.prepend(PureRecord::Delivery) }
 
 ActionDispatch::Integration::Session.prepend(PureRecord::Session)
 require "rspec/mocks"
