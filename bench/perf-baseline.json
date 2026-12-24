@@ -33,7 +33,7 @@
     "run.strings": 33001047,
     "size.pure-rt": 3423960,
     "size.pure-rt-lite": 318568,
-    "warm.reuse": 472,
+    "warm.reuse": 473,
     "warm.test": 216478602,
     "warm.verify": 0
   },
@@ -71,7 +71,7 @@
     "run.strings": 33000698,
     "size.pure-rt": 3690192,
     "size.pure-rt-lite": 330848,
-    "warm.reuse": 472,
+    "warm.reuse": 473,
     "warm.test": 217675801,
     "warm.verify": 0
   },
@@ -109,7 +109,7 @@
     "run.strings": 33001032,
     "size.pure-rt": 3690192,
     "size.pure-rt-lite": 330848,
-    "warm.reuse": 472,
+    "warm.reuse": 473,
     "warm.test": 216116753,
     "warm.verify": 0
   }
