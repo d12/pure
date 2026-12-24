@@ -83,6 +83,8 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 | `sig-verify` | 0 or 1 | by construction |
 | `p256-ecdh` | "" or 32 bytes, "" unless the scalar is 32 bytes | the wrapper |
 | `aes128gcm` | len m + 16 with a 16-byte key and 12-byte nonce, else "" | the wrapper (AEAD output length) |
+| `gcm-seal` | len m + 16 with a 12-byte nonce, else "" | the wrapper (AEAD output length) |
+| `gcm-open` | "" or len c − 15, first byte 01 | by construction |
 | `encrypt` | len p + 33, first byte 01; `(decrypt n x (encrypt n x p)) = 01 ++ p` | enc_prim opens everything it seals |
 | `decrypt` | "" or len c − 32, first byte 01 or 02 | by construction |
 | `decrypt-hkdf384` | "" or len c − 27, first byte 01 | by construction |

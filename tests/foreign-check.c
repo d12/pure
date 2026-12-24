@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <openssl/aead.h>
 #include <openssl/bn.h>
+#include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/ecdh.h>
@@ -35,6 +36,7 @@ static size_t hx(const char *s, u8 **o) { if (!strcmp(s, "-")) { *o = xmalloc(1)
 /* 1 if the primitive accepted the vector and produced the expected output */
 static int run(char **f, int nf) {
     const char *k = f[0];
+    if (!strcmp(k, "ed25519")) { u8 *pub, *m, *sg; size_t pn = hx(f[3], &pub), mn = hx(f[4], &m), sn = hx(f[5], &sg); int ok = pn == 32 && sn == 64 && ed25519_verify(pub, m, mn, sg); free(pub); free(m); free(sg); return ok; }
     if (!strcmp(k, "gcm")) { u8 *key, *iv, *aad, *m, *ct, *tag; size_t kn = hx(f[3], &key), ivn = hx(f[4], &iv), an = hx(f[5], &aad), mn = hx(f[6], &m), cn = hx(f[7], &ct), tn = hx(f[8], &tag);
         Gcm g; if (kn == 16) gcm_init(&g, key); else gcm_init256(&g, key); u8 *c = xmalloc(cn + tn + 1), *o = xmalloc(mn + 16), *p = xmalloc(cn + 1); memcpy(c, ct, cn); memcpy(c + cn, tag, tn);
         int ok = ivn == 12 && tn == 16 && gcm_open(&g, iv, aad, an, c, cn + 16, p) && cn == mn && !memcmp(p, m, mn);

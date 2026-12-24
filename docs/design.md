@@ -167,10 +167,11 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b ...) | (or a
       (prim args) | (f args)
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key); (mac-sha1 name msg) HMAC-SHA1 under the same key, for tokens a peer fixed on SHA-1 (Rails' message_verifier);
   (encrypt name ctx plain), (decrypt name ctx c) AES-256-GCM under a runtime-held key, deterministic, bound to ctx, rotation (docs/encryption.md);
+  (gcm-seal name nonce12 msg), (gcm-open name nonce12 c) AES-256-GCM under the held key's first 32 bytes as they are, for formats shared with the system a port replaces (Rails' encrypted cookies): c = ciphertext tag16; open answers 01 plain or "";
   (decrypt-hkdf384 name salt info c) Lockbox's column encryption, for imports (docs/import.md);
   (sign name msg) ES256 (P-256, r || s, 64 bytes; RFC 6979 deterministic outside pure serve, hedged under it) under the runtime-held EC key name (--key NAME=PEM);
   (public-key name) that key's public point (65 bytes, 04 X Y)
-  (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) or "E" 04 X Y (ES256); else 0 (lib/jwt.pure builds keys from JWKs)
+  (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) "E" 04 X Y (ES256) or "D" and 32 bytes (Ed25519); else 0 (lib/jwt.pure builds keys from JWKs)
 crypto primitives run in AWS-LC behind a contract the prover and the runtime both enforce (docs/foreign.md; PURE_CRYPTO=vetted|own|check)
 value-key crypto (pure functions; "" on a malformed key): (hmac-sha256 key msg) 32 bytes; (sha256 msg) 32 bytes; (sha256-more h msg) a running SHA-256 continued (h "" to start; 40 to 103 bytes) and (sha256-end h) its 32-byte digest, for inputs that arrive in pieces; (md5 msg), (hmac-md5 key msg) 16 bytes and (sha1 msg), (hmac-sha1 key msg) 20 bytes (legacy: only for formats and services that name them, such as Patreon's webhook signature or Content-MD5); (scrypt password salt cost) 32 bytes of RFC 7914 scrypt, cost = ln | r << 8 | p << 16, "" outside the bounded range (password hashes: `lib/password.pure`, `docs/passwords.md`); (p256-ecdh priv pub) 32-byte x or "";
   (p256-public priv) 65 bytes or ""; (aes128gcm key16 nonce12 msg) ciphertext ++ tag or "" (lib/webpush.pure, lib/webhooks.pure)
