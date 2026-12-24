@@ -21,6 +21,31 @@ cd out && DATABASE_URL=... PURE_HOME=~/pure PURE_DB=/var/lib/pure.new LOCKBOX_KE
 
 Load into a new directory: batches before a refusal are committed, so start over from an empty one after fixing a mapping.
 
+## Moving over
+
+`tools/pgmove.py` runs the steps for a whole application and proves the result: nothing in the database may be left out, every row is compared, and writes made after the first load are caught up instead of loaded again.
+
+```
+python3 tools/railsschema.py db/schema.rb -o out/app --only ... --drop T.C          # what the program uses
+python3 tools/railsschema.py db/schema.rb -o out/rest --only ... --drop T.C --rest  # the same arguments: every table and column that leaves out
+APP='lib/search.pure lib/folddata.pure out/app.pure out/app.move.pure out/rest.pure out/rest.move.pure'   # and the libraries the tables use
+DATABASE_URL=... python3 tools/pgmove.py export E1 --sql out/app.export.sql --sql out/rest.export.sql --without schema_migrations
+python3 tools/pgmove.py load  E1 --db new --app "$APP" --key lockbox=... --key fields=...
+python3 tools/pgmove.py check E1 --db new --app "$APP" --key ...
+#   later, the old application stopped: only what changed since E1
+DATABASE_URL=... python3 tools/pgmove.py export E2 ... ; python3 tools/pgmove.py delta E1 E2 D --join TABLE_WITHOUT_ID
+python3 tools/pgmove.py apply D E2 --db new ... ; python3 tools/pgmove.py check E2 --db new ...
+```
+
+- **Nothing left behind.** `export` reads the database's own catalog and refuses when a table or a column is in no export. `--rest` writes the tables the application's list leaves out, whole, and a `NAME_rest` table (the id and the columns) for columns dropped from a table that is in it, Lockbox columns decrypted under their own table's name. The program need not load those files to serve; its database keeps their rows.
+- **One moment.** All tables are read in one exported snapshot (`pg_export_snapshot`), several at a time. The application can be running.
+- **Sequences.** `T.next-id` is one past the highest id loaded, which would hand out again the id of a row deleted last. `load.sequences` moves each table's numbering to its Postgres sequence, and `check.sequences` compares them.
+- **The check.** `check.T` reads an export line and compares every column with the stored row, encrypted fields opened: text byte for byte, and a refused line names the table, id and column. With the number of rows equal in every table as well, there is no row too many. `check` exits 0 only when no line, count or sequence differs.
+- **What the mapping folds** is reported, not hidden: `folds.txt` counts, for each text, boolean or id column, the rows that are NULL and those that are `""`, `false` or 0 when a column has both (the program reads them alike), and the time columns with digits below a millisecond. Keep the export: it is the archive of those.
+- **Catching up.** `delta` merges two exports, both ordered by key, into rows to cut (as they were) and rows to put. `cut.T` refuses when the stored row is not what the older export said, so a delta can be applied only to the database it belongs to. All cuts come before all puts, so a unique value may move from one row to another. A join table without an id is named with `--join` (every column is its key).
+
+`tests/pgmove.py` runs all of it against a Postgres, with edited, deleted and swapped rows; `tools/pgfill.py` fills a scratch database of any size from a schema (escapes, NULLs, extremes, microseconds).
+
 ## Row functions
 
 A row function is the app's own mapping, in Pure: `((d db) (line bytes)) pg.row`, where `pg.row` is `(put (d db))`, `(skip)` or `(bad (why bytes))`. It reads columns by position:
@@ -53,4 +78,4 @@ Sandbox Xeon, Postgres 16 on the same machine, three Crux tables (`climb_tags_cl
 
 - One process, one row at a time through the program's `save`. `pure backup import` (raw entries, 63M keys in 27 s) is faster but bypasses the generated maintenance of indexes, checks and encryption, so `pure load` does not use it.
 - Floats are kept as text (Pure has no floats); arrays as Postgres writes them.
-- Postgres sequences: Pure's `T.next-id` is one past the highest id loaded, so new rows continue the numbering.
+- `T.next-id` alone is one past the highest id loaded; `load.sequences` (Moving over) continues the Postgres numbering exactly.

@@ -14,11 +14,11 @@
 (def lockbox.pad-at ((s bytes) size) ; its index, or -1 when the padding is malformed
   (let n (len s) (let r (while j 0 (min size n) r -1 (== r -1) (let c (bget s (- (- n 1) j) 0) (if (== c 0) -1 (== c 128) (- (- n 1) j) -2)))
     (if (< r 0) -1 r))))
-; (lockbox.open KEY table column pad text): text is the column's value as stored (base64; "" for an empty or NULL
-; column, which Lockbox leaves unencrypted unless it pads); pad is the attribute's padding size, 0 for none
+; (lockbox.open KEY table column pad text): text is the column's value as stored (base64; "" for a NULL
+; column, or an empty one, which Lockbox leaves unencrypted unless it pads); pad is the attribute's padding size, 0 for none
 ; (padding: true is 16).  column is the stored column's name, with its _ciphertext suffix.
 (def lockbox.open ((key bytes) (table bytes) (column bytes) pad (text bytes)) lockbox.value
-  (if (and (== (len text) 0) (== pad 0)) (make lockbox.value ok "")
+  (if (== (len text) 0) (make lockbox.value ok "")
     (let p (decrypt-hkdf384 key table (lockbox.info column) (codec.unb64 text))
       (if (== (len p) 0) (make lockbox.value bad)
         (let m (bytes.slice p 1 (len p))
@@ -34,4 +34,5 @@
 (test lockbox-wrong-column (bytes.eq (lockbox.text "lockbox" "patreon_credentials" "refresh_token_ciphertext" 0 "raH/a9rZsdBLNLFEYSL4tl7TZ3M4r6BwT1YMkM7Yzs4anJI=" "?") "?"))
 (test lockbox-wrong-key (bytes.eq (lockbox.text "other" "patreon_credentials" "access_token_ciphertext" 0 "raH/a9rZsdBLNLFEYSL4tl7TZ3M4r6BwT1YMkM7Yzs4anJI=" "?") "?"))
 (test lockbox-empty (bytes.eq (lockbox.text "lockbox" "users" "token_ciphertext" 0 "" "?") ""))
+(test lockbox-null-padded (bytes.eq (lockbox.text "lockbox" "team_medical_infos" "payload_ciphertext" 64 "" "?") ""))
 (test lockbox-pad-at (and (== (lockbox.pad-at "ab\x80\x00\x00" 16) 2) (== (lockbox.pad-at "ab\x00" 16) -1) (and (== (lockbox.pad-at "a\x80\x00\x00" 2) -1) (== (lockbox.pad-at "a\x80" 2) 1))))
