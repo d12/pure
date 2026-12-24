@@ -37,24 +37,35 @@
   (let h (bytes.concat head "\r\n") (let cd (http.header-in h "content-disposition")
     (new multipart.part 1 (multipart.param cd "name") (multipart.param cd "filename") (http.header-in h "content-type") ""))))
 
-; the scan: pos is the index of the next delimiter "--boundary" in the body, -1 when done; hit the part found
-(rec multipart.scan (pos int) (hit multipart.part))
+; the scan: pos is the index of the next delimiter "--boundary" in the body, -1 when done; hit the part found, next the delimiter after it (-1: none found)
+(rec multipart.scan (pos int) (hit multipart.part) (next int))
 (def multipart.step ((b bytes) (d bytes) (want bytes) (s multipart.scan)) multipart.scan
   (let p (. multipart.scan pos s) (let after (+ p (len d))
-    (if (not (bytes.eq (blob-read b after 2) "\r\n")) (new multipart.scan -1 (multipart.none)) ; "--": the closing delimiter (or garbage)
+    (if (not (bytes.eq (blob-read b after 2) "\r\n")) (new multipart.scan -1 (multipart.none) -1) ; "--": the closing delimiter (or garbage)
       (let hs (+ after 2) (let he (blob-find b "\r\n\r\n" hs)
-        (if (or (< he 0) (> (- he hs) (multipart.max-head))) (new multipart.scan -1 (multipart.none))
+        (if (or (< he 0) (> (- he hs) (multipart.max-head))) (new multipart.scan -1 (multipart.none) -1)
           (let ds (+ he 4) (let nx (blob-find b (bytes.concat "\r\n" d) ds)
-            (if (< nx 0) (new multipart.scan -1 (multipart.none))
+            (if (< nx 0) (new multipart.scan -1 (multipart.none) -1)
               (let h (multipart.head (blob-read b hs (- he hs)))
                 (if (bytes.eq (. multipart.part name h) want)
-                  (new multipart.scan -1 (new multipart.part 1 want (. multipart.part filename h) (. multipart.part content-type h) (blob.slice b ds (- nx ds))))
-                  (new multipart.scan (+ nx 2) (multipart.none))))))))))))))
+                  (new multipart.scan -1 (new multipart.part 1 want (. multipart.part filename h) (. multipart.part content-type h) (blob.slice b ds (- nx ds))) (+ nx 2))
+                  (new multipart.scan (+ nx 2) (multipart.none) -1)))))))))))))
+(def multipart.from ((b bytes) (d bytes) (want bytes) p0) multipart.scan ; the first part named want at or after the delimiter at p0
+  (while i 0 (multipart.max-parts) s (new multipart.scan p0 (multipart.none) -1) (>= (. multipart.scan pos s) 0) (multipart.step b d want s)))
 (def multipart.find ((b bytes) (boundary bytes) (want bytes)) multipart.part
   (if (== (len boundary) 0) (multipart.none)
-    (let d (bytes.concat "--" boundary) (let p0 (blob-find b d 0)
-      (if (< p0 0) (multipart.none)
-        (. multipart.scan hit (while i 0 (multipart.max-parts) s (new multipart.scan p0 (multipart.none)) (>= (. multipart.scan pos s) 0) (multipart.step b d want s))))))))
+    (let d (bytes.concat "--" boundary) (. multipart.scan hit (multipart.from b d want (blob-find b d 0))))))
+; every field of one name (tags[]), in order: out holds the values end to end, ends where each stops ("3,9,")
+(rec multipart.all (pos int) (n int) (out bytes) (ends bytes))
+(def multipart.texts ((b bytes) (ctype bytes) (want bytes) max) (arr bytes) ; each value at most max bytes
+  (let bd (multipart.boundary ctype) (let d (bytes.concat "--" bd)
+    (let a (while i 0 (multipart.max-parts) a (new multipart.all (if (len bd) (blob-find b d 0) -1) 0 "" "") (>= (. multipart.all pos a) 0)
+             (let s (multipart.from b d want (. multipart.all pos a)) (let h (. multipart.scan hit s)
+               (if (not (. multipart.part ok h)) (with multipart.all a (pos -1))
+                 (let out (bytes.concat (. multipart.all out a) (blob-read (. multipart.part data h) 0 max))
+                   (new multipart.all (. multipart.scan next s) (+ (. multipart.all n a) 1) out (bytes.cat3 (. multipart.all ends a) (bytes.format-int (len out)) ",")))))))
+      (let at (arr (. multipart.all n a) j (bytes.parse-int (bytes.split-nth (. multipart.all ends a) 44 j)))
+        (arr (len at) j (bytes.slice (. multipart.all out a) (if (== j 0) 0 (get at (- j 1) 0)) (get at j 0))))))))
 (def multipart.get ((body bytes) (ctype bytes) (name bytes)) multipart.part (multipart.find body (multipart.boundary ctype) name))
 (def multipart.text ((body bytes) (ctype bytes) (name bytes) max) bytes
   (let p (multipart.get body ctype name) (if (. multipart.part ok p) (blob-read (. multipart.part data p) 0 max) "")))
@@ -81,3 +92,5 @@
 (test multipart-of-request (let r (http.parse (http.input (bytes.cat3 "POST /avatar HTTP/1.1\r\ncontent-type: multipart/form-data; boundary=----X42\r\ncontent-length: "
     (bytes.format-int (len (multipart.t-body))) (bytes.concat "\r\n\r\n" (multipart.t-body)))))
   (== (multipart.size (multipart.of r "avatar")) 21)))
+(test multipart-texts (let b "--X\r\nContent-Disposition: form-data; name=\"t[]\"\r\n\r\n\r\n--X\r\nContent-Disposition: form-data; name=\"o\"\r\n\r\nz\r\n--X\r\nContent-Disposition: form-data; name=\"t[]\"\r\n\r\n12\r\n--X--\r\n"
+  (let a (multipart.texts (blob-of b) "multipart/form-data; boundary=X" "t[]" 100) (and (== (len a) 2) (and (bytes.eq (get a 0 "-") "") (bytes.eq (get a 1 "-") "12"))))))
