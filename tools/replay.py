@@ -358,6 +358,9 @@ def run(trace, a, cols, files, keys, worker=None):
         diffs.append(f"status: Rails {rs['status']}, Pure {status}")
     if rloc and ploc != rloc and not (ploc and rloc.endswith(ploc)):
         diffs.append(f"location: Rails {rloc}, Pure {ploc}")
+    if a.drop_re:
+        rx = re.compile("|".join(a.drop_re))
+        rs["body"], body = rx.sub("", rs["body"]), rx.sub("", body)
     if a.html_loose:
         rs["body"], body = loose(rs["body"]), loose(body)
     if a.root_attr:
@@ -393,6 +396,7 @@ def main():
     ap.add_argument("--ignore-col", action="append", default=[], help="TABLE.COLUMN not compared")
     ap.add_argument("--alias", action="append", default=[], help="OLD=NEW: read OLD in Rails' responses and rows as NEW (a setting that differs on purpose, such as an account id kept out of the repository)")
     ap.add_argument("--spec-header", action="append", default=[], help="SPEC_REGEX=NAME: VALUE: add that request header to traces whose spec (file:line and description) matches, for an adapter to mirror a stub that example had")
+    ap.add_argument("--drop-re", action="append", default=[], metavar="REGEX", help="remove matches from both bodies before comparing: a part one side leaves out on purpose (e.g. a menu item for a feature not ported)")
     ap.add_argument("--fresh-re", action="append", default=[], metavar="REGEX", help="like --fresh-uuids for other random tokens both apps make (e.g. 'manual_[0-9a-f]{16}(?![0-9a-f])')")
     ap.add_argument("--fresh-uuids", action="store_true", help="a UUID neither the request nor the rows before it hold (a random one both apps make) is compared by where it first appears, not by value")
     ap.add_argument("--html-loose", action="store_true", help="compare HTML pages without the white space, attribute order and void-tag slashes a browser ignores")
@@ -444,7 +448,7 @@ def main():
     cur = {x[2]: x[0] for x in sh}
     ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
                         h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose]).encode())
+                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose, a.drop_re]).encode())
     cpath = os.path.join(ROOT, "build", "replay", "cache.json")
     try:
         cache = json.load(open(cpath)) if not a.all else {}
