@@ -25,6 +25,7 @@ static i64 dinv(DN *x, int root, int depth, int *leafdepth, i64 *prev) {
 }
 static int height(i64 d) { int h = 0; for (DN *x = (DN *)d; x; x = x->leaf ? NULL : (DN *)DV(x, 0)) h++; return h; }
 static void check_tree(i64 d, i64 want) { if (!d) { CHECK(want == 0, "empty"); return; } int ld = -1; i64 prev = 0; CHECK(dinv((DN *)d, 1, 0, &ld, &prev) == want, "size"); }
+static i64 wu0(i64 d, i64 k) { int full = db_wlog_full, n = db_wlog_n; i64 v = dbl_get(d, k, 0), w = db_get(d, k, 0); db_wlog_n = n; db_wlog_full = full; return v && w ? beq(v, w) : v == w; }
 int main(int argc, char **argv) {
     N = argc > 1 ? atoi(argv[1]) : 1000000; int B = 1000; /* puts per committed transaction */
     sym_init(); runtime_init(); db_init();
@@ -96,9 +97,10 @@ int main(int argc, char **argv) {
     arena_ctl[2] = 1; dbn_at(snap); db_wlog_n = db_wlog_full = db_wkn = 0; t = now(); long nq = 0, inlog = 0;
     for (int r = 0; r < 200000; r++) { if (r % 400 == 0) { arena_reset(); dbn_at(snap); db_wlog_n = db_wlog_full = 0; }
         u64 h = rnd(); int j = h % 5, i0 = rnd() % 40 - 3; i64 lo = ablock(sk[(h >> 8) % 30 * (N / 31)]), hi = ablock(sk[(h >> 8) % 30 * (N / 31) + j * 9]), rl = db_rank(snap, lo);
+        if (r % 7 == 0) { *(i64 *)lo = 1 + r % 6; rl = db_rank(snap, lo); }
         if (j == 4) { ((u8 *)lo)[7 + *(i64 *)lo]++; rl = db_rank(snap, lo); }
-        i64 c = dbn_count_in(snap, lo, hi), up = dbn_nth_from(snap, lo, i0), dn = dbn_nth_before(snap, lo, i0), wu = db_nth(snap, rl + i0, 0), wd = db_nth(snap, rl - 1 - i0, 0);
-        CHECK(c == db_rank(snap, hi) - rl, "count-in"); CHECK(wu ? beq(up, wu) : !*(i64 *)up, "nth-from"); CHECK(wd ? beq(dn, wd) : !*(i64 *)dn, "nth-before"); nq += 3;
+        i64 c = dbn_count_in(snap, lo, hi), up = dbn_nth_from(snap, lo, i0), gu = wu0(snap, up), dn = dbn_nth_before(snap, lo, i0), gd = wu0(snap, dn), wu = db_nth(snap, rl + i0, 0), wd = db_nth(snap, rl - 1 - i0, 0);
+        CHECK(c == db_rank(snap, hi) - rl, "count-in"); CHECK(wu ? beq(up, wu) : !*(i64 *)up, "nth-from"); CHECK(gu == 1 && gd == 1, "the row at a position"); CHECK(wd ? beq(dn, wd) : !*(i64 *)dn, "nth-before"); nq += 3;
         i64 iv[3][2] = { { kcmp(lo, hi) <= 0 ? lo : hi, kcmp(lo, hi) <= 0 ? hi : lo }, { i0 >= 0 ? lo : wu, i0 >= 0 ? wu : lo }, { i0 >= 0 ? wd : lo, i0 >= 0 ? lo : wd } };
         for (int q = 0; q < 3 && !db_wlog_full; q++) { int in = 0; for (int e = 0; e < db_wlog_n && !in; e++) { i64 a = db_wlog[2 * e], b = db_wlog[2 * e + 1];
             in = (!a || (iv[q][0] && kcmp(a, iv[q][0]) <= 0)) && (!b || (iv[q][1] && kcmp(iv[q][1], b) <= 0)); } CHECK(in, "logged interval"); inlog += in; } }
