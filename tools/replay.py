@@ -257,6 +257,8 @@ def request_of(tr, a):
     hdr += "".join(f"{x.partition('=')[2]}\r\n" for x in a.spec_header if re.search(x.partition("=")[0], tr.get("spec") or ""))
     # the outside calls the recording's spec stubbed (tools/railsrecord.rb "calls"), as JSON in base64 for the adapter to
     # answer the port's own contract calls from
+    if tr.get("files"):  # files the app had stored (railsrecord.rb RECORD_FILES), as [path, base64, ...], for the adapter to put where the port keeps them
+        hdr += "x-replay-files: " + base64.b64encode(json.dumps([x for kv in tr["files"].items() for x in kv], separators=(",", ":")).encode()).decode() + "\r\n"
     if tr.get("calls"):
         hdr += "x-replay-calls: " + base64.b64encode(json.dumps(doubles_resolved(tr["calls"]), separators=(",", ":")).encode()).decode() + "\r\n"
     body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]

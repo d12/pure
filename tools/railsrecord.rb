@@ -53,6 +53,7 @@ module PureRecord
         elsif double?(v) then { "double" => v.instance_variable_get(:@name).to_s, "ref" => v.object_id }
         elsif defined?(ActiveRecord::Base) && v.is_a?(ActiveRecord::Base) then { "record" => v.class.name, "id" => v.id }
         elsif defined?(Net::HTTPResponse) && v.is_a?(Net::HTTPResponse) then { "http_status" => v.code.to_i, "body" => val(v.body.to_s, depth + 1) } # an HTTP-level stub (e.g. Stripe::ConnectionManager#execute_request)
+        elsif defined?(Data) && v.is_a?(Data) then val(v.to_h, depth + 1)
         else { "object" => v.class.name, "inspect" => v.inspect.to_s[0, 200] }
         end
       end
@@ -96,12 +97,20 @@ module PureRecord
       end
     end
 
+    # RECORD_FILES: directories (comma-separated) whose files are part of the state, as the app's local file storage under test;
+    # what they hold before the request goes into the trace, { path under the directory => base64 }, files of at most 64 KB
+    def files
+      ENV["RECORD_FILES"].to_s.split(",").flat_map { |dir|
+        Dir.glob("**/*", base: dir).filter_map { |f| p = File.join(dir, f); [f, [File.binread(p)].pack("m0")] if File.file?(p) && File.size(p) <= 65_536 }
+      }.to_h
+    end
+
     # a spec that froze or moved the clock itself keeps it (travel_to does not nest)
     def stubbed? = Time.singleton_methods.any? { |m| m.to_s.start_with?("__simple_stub__now") }
 
     def record(session, spec)
       pin_sequences
-      pre = snapshot
+      pre, kept = snapshot, files
       self.calls, self.effects = [], []
       if stubbed?
         now_ms = (Time.now.to_r * 1000).floor
@@ -122,7 +131,7 @@ module PureRecord
       b64 = !text.valid_encoding?
       FileUtils.mkdir_p(DIR)
       self.n += 1
-      File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate(
+      File.write(File.join(DIR, format("%05d.json", n)), JSON.pretty_generate({
         spec: spec, now_ms: now_ms, viewer: viewer,
         route: "#{req.request_method} #{(req.route_uri_pattern rescue nil).to_s.sub("(.:format)", "")}",
         action: req.path_parameters.values_at(:controller, :action).compact.join("#"),
@@ -131,7 +140,7 @@ module PureRecord
                    body: b64 ? "" : text, body_base64: (b64 ? [body].pack("m0") : nil) }.compact,
         response: { status: res.status, headers: res.headers.to_h.select { |k, _| KEEP.include?(k.downcase) }.transform_keys(&:downcase),
                     body: res.body.to_s.dup.force_encoding("UTF-8").then { |t| t.valid_encoding? ? t : t.scrub } },
-        calls: made, effects: work, pre: pre, post: snapshot))
+        calls: made, files: kept, effects: work, pre: pre, post: snapshot }))
       status
     end
 
