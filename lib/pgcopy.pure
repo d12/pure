@@ -78,6 +78,25 @@
     (bytes.cat3 (if (< n 0) "-" "") (bytes.format-int (/ a q)) (bytes.concat "." (time.pad (% a q) p)))))))
 (def pg.w-bytea ((s bytes)) bytes (bytes.concat "\\\\x" (bytes.hex s)))
 
+; ---- a loaded row held to the line it came from (check.T, made by tools/railsschema.py): column i as written, against the
+; field written back (w), equal but for what the reader folds: NULL for "", 0 or false, and time below a millisecond.
+; An empty or false field for a value that is there never passes.
+(def pg.same ((l bytes) i (w bytes)) (bytes.eq (pg.raw l i) w))
+(def pg.same-text ((l bytes) i (s bytes)) (or (and (pg.null l i) (== (len s) 0)) (pg.same l i (pg.w-text s))))
+(def pg.same-bytea ((l bytes) i (s bytes)) (or (and (pg.null l i) (== (len s) 0)) (pg.same l i (pg.w-bytea s))))
+(def pg.same-bool ((l bytes) i (w bytes)) (or (and (pg.null l i) (bytes.eq w "f")) (pg.same l i w)))
+; w has at most 3 digits of the 6 Postgres may write, none for zero: every byte of w is the line's, and the rest is below 1 ms
+(def pg.same-time ((l bytes) i (w bytes)) (let s (pg.raw l i) (or (bytes.eq s w)
+  (and (not (pg.null l i)) (and (> (len s) 19) (== (bget s 19 0) 46))
+    (bytes.eq (pg.ms3 w) (pg.ms3 s))))))
+(def pg.ms3 ((s bytes)) bytes (let t (if (> (len s) 19) s (bytes.concat s ".")) (bytes 23 k (bget t k 48)))) ; to 3 places
+(def pg.held (ok (why bytes)) pg.row (if ok (make pg.row skip) (make pg.row bad why)))
+(test pg-same (let l "\\N\ta\\tb\tt\t2026-12-13 23:44:01.100456\t2026-12-13 23:44:01.000009\t2026-12-13 23:44:01"
+  (and (and (pg.same-text l 0 "") (pg.same-text l 1 "a\tb")) (and (not (pg.same-text l 1 "")) (not (pg.same-text l 0 "x")))
+    (and (pg.same-bool l 0 "f") (and (not (pg.same-bool l 0 "t")) (not (pg.same-bool l 2 "f"))))
+    (and (pg.same-time l 3 "2026-12-13 23:44:01.1") (and (not (pg.same-time l 3 "2026-12-13 23:44:01.101")) (not (pg.same-time l 3 "\\N"))))
+    (and (pg.same-time l 4 "2026-12-13 23:44:01") (and (pg.same-time l 5 "2026-12-13 23:44:01") (not (pg.same-time l 5 "2026-12-13 23:44:02")))))))
+
 (test pg-columns (let l "7\tAda \\\\ \\tB\t\\N\tt\t2026-12-13 23:44:01.123456\t2026-02-28\t-12.5"
   (and (== (pg.cols l) 7) (== (pg.int l 0) 7) (and (bytes.eq (pg.text l 1) "Ada \\ \tB") (pg.null l 2))
        (and (bytes.eq (pg.text l 2) "") (== (pg.int l 2) (pg.none)) (and (== (pg.id l 2) 0) (pg.bool l 3))))))
