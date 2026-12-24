@@ -37,7 +37,17 @@ static Conn *hst_cur; /* the connection whose state the entry, framer or push se
 static char rl_hex[33]; static const char *hst_stale; /* the live app version; why a message cannot run (src/reload.c) */
 static u64 hst_calls, hst_sync; static int hst_locked; /* hst_sync: the commit a response waits for (group commit) */
 static sigjmp_buf hst_jmp; static volatile sig_atomic_t hst_in_handler; static int hst_sig; static const char *hst_err; /* hst_sig: what ended the last trapped call; hst_err: why, for the trap's (error bytes) */
-static void hst_trap_sig(int sig) { if (hst_in_handler) { hst_sig = sig; siglongjmp(hst_jmp, sig); } _exit(3); }
+static u64 hst_pc, hst_fp; /* the generated code the last trap was in; the frame that called the handler */
+#if defined(__aarch64__)
+static int is_ret(u64 a) { return !(a & 3) && *(u32 *)(a - 4) == (0xD63F0000 | 16 << 5); } /* after blr x16, how gen calls */
+#else
+static int is_ret(u64 a) { const u8 *p = (const u8 *)a - 7; return p[0] == 0xFF && p[1] == 0x14 && p[2] == 0x25; } /* after call [slot] */
+#endif
+/* a trap in a primitive is named by the Pure code that called it: the first return address into the code region above it */
+static void hst_trap_sig(int sig, siginfo_t *si, void *uc) { (void)si; if (hst_in_handler) {
+    hst_pc = os_trap_pc(uc); u64 r = (u64)code_region;
+    if (hst_pc - r >= code_used) for (u64 *p = (u64 *)(((u64)__builtin_frame_address(0) + 7) & ~7UL); (u64)p < hst_fp; p++) if (*p - r < code_used && *p - r >= 8 && is_ret(*p)) { hst_pc = *p - 1; break; }
+    hst_sig = sig; siglongjmp(hst_jmp, sig); } _exit(3); }
 #define HST_DBFAIL() do { hst_sig = -1; siglongjmp(hst_jmp, 1); } while (0)
 static void cbuf(char **p, size_t *n, size_t *cap, const void *s, size_t k) { if (!k) return;
     if (*n + k > *cap) { while (*n + k > *cap) *cap = *cap ? *cap * 2 : 4096; *p = realloc(*p, *cap); if (!*p) die("oom"); }
@@ -172,7 +182,7 @@ static void hst_plain(void) { arena_reset(); if (pl_end) arena_ctl[1] = pl_end; 
 static void fl_enter(Flow *f) { arena_ctl[0] = f->bump; arena_ctl[1] = (u64)arena_base + (u64)(f->slot + 1) * fl_slice; }
 static void fl_leave(Flow *f) { f->bump = arena_ctl[0]; }
 static int fl_call(void *code, i64 a, i64 *r) { /* a trap anywhere in Pure code ends the flow with a 500 */
-    if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; return 0; }
+    hst_pc = 0; hst_fp = (u64)__builtin_frame_address(0); if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; return 0; }
     hst_in_handler = 1; *r = ((i64(*)(i64, i64))code)(a, hst_cfg); hst_in_handler = 0; return 1; /* the config record: a last parameter, or ignored (C ABI) */
 }
 static void put_clean_buf(Buf *b, const u8 *s, i64 k) { for (i64 i = 0; i < k; i++) { char ch = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i]; bput(b, &ch, 1); } }
@@ -325,7 +335,7 @@ static void fl_setup(const char *hname, int dbh) {
 static int tx_db; /* the db field of the result being committed, while a transaction runs */
 static u64 hst_ran_seq; /* the database version the handler's last run read: recorded with its input (src/debug.c) */
 static i64 txn(void *code, int dbf, i64 x) { /* 0 after a trap */
-    i64 rs; tx_db = dbf; if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; memo_root = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
+    i64 rs; tx_db = dbf; hst_pc = 0; hst_fp = (u64)__builtin_frame_address(0); if (sigsetjmp(hst_jmp, 0)) { hst_in_handler = 0; memo_root = 0; if (tx_db >= 0) { if (hst_locked) dbs_unlock(); hst_locked = 0; dbs_unpin(); } return 0; }
     if (dbf < 0) { hst_in_handler = 1; rs = ((i64(*)(i64, i64))code)(x, hst_cfg); hst_in_handler = 0; return rs; }
     if (dn_paddr) { /* --primary: run on the local copy; a write commits on the primary or reruns on a newer copy (src/dbnet.c) */
         typedef i64 (*hfn)(i64, i64, i64); int fresh = !dn_linear; DbSnap v; i64 nd;
@@ -396,9 +406,10 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
 /* a --trap FN that takes a db runs as a transaction of its own on the current version (the trapped call's writes are
  * gone), so it can record an error report that a --tick job delivers later (docs/logging.md) */
 static int trap_call(i64 x, i64 *rs) { if (hst_to.db >= 0) { *rs = txn(hst_t->code[0], hst_to.db, x); return *rs != 0; } return fl_call(hst_t->code[0], x, rs); }
+static const char *hst_at(void) { static char b[700]; char w[600]; if (!hst_pc) return ""; trap_where(hst_pc, w, sizeof w); snprintf(b, sizeof b, " at=\"%s\"", w + 4); return b; } /* the definition it was in */
 static void trapped(Conn *c, Flow *f) {
     const char *why = hst_why(hst_sig); hst_traps++;
-    if (!hst_t || hst_to.log < 0) lg_host("level=error source=host msg=trap error=%s entry=%s peer=%s%s", why, sym_name[hst_h->sym], c->peer[0] ? c->peer : "-", hst_t ? "" : " closed=1");
+    if (!hst_t || hst_to.log < 0) lg_host("level=error source=host msg=trap error=%s entry=%s%s peer=%s%s", why, sym_name[hst_h->sym], hst_at(), c->peer[0] ? c->peer : "-", hst_t ? "" : " closed=1");
     if (!hst_t) { c->close = 1; return; }
     if (f) { arena_ctl[0] = (u64)arena_base + (u64)f->slot * fl_slice; arena_ctl[1] = arena_ctl[0] + fl_slice; } else hst_plain(); /* a flow's own slice: others are live */
     hst_bref = c->bready ? c->bref : 0; hst_err = why; i64 x = mk_input(c->in, c->mlen), rs; hst_bref = 0; hst_err = 0;
@@ -491,7 +502,7 @@ static void tk_setup(const char *n) {
     char who[300]; snprintf(who, sizeof who, "--tick %s", n); fl_endpoints(); fl_contracts(who, E, N, tk_done_v, tk_k, &tk_nk, &tk_in);
 }
 static void tk_finish(Flow *f, const char *why) {
-    if (why) { tk_traps++; lg_host("level=error source=host msg=\"tick trapped\" tick=%s error=%s next_ms=1000", sym_name[tk_h->sym], why); tk_at = now_ms() + 1000; } /* this step committed nothing */
+    if (why) { tk_traps++; lg_host("level=error source=host msg=\"tick trapped\" tick=%s error=%s%s next_ms=1000", sym_name[tk_h->sym], why, hst_at()); tk_at = now_ms() + 1000; } /* this step committed nothing */
     else if (f->steps > 1) tk_at = 0; /* a run that made calls finished: more work may be due */
     fl_finish(f, 0, 0, 0);
 }
@@ -686,13 +697,14 @@ static void host_setup(const char *hname, const char *tname, const char *fname) 
             die("serve: --trap %s must be (def %s ((x %s)) O ...)%s", tname, tname, sym_name[hst_in.r->sym], hst_dbon ? " or (def FN ((d db) (x I)) O ...)" : "");
         out_bind(&hst_to, defs[telem[hst_t->rty]], tdb, hst_f != 0); }
     if (hst_f && telem[hst_f->pty[0]] != hst_in.r->sym) die("serve: --frame %s must take the entry's input record %s", fname, sym_name[hst_in.r->sym]);
-    struct sigaction sa = { 0 }; sa.sa_handler = hst_trap_sig; sa.sa_flags = SA_NODEFER; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
+    struct sigaction sa = { 0 }; sa.sa_sigaction = hst_trap_sig; sa.sa_flags = SA_NODEFER | SA_SIGINFO; sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGSEGV, &sa, 0);
 }
 static void hst_stop_sig(int sig) { (void)sig; hst_stop = 1; }
 static const char *hst_push_name; /* --push FN */
 static int serve(const char *hname, int port, int workers, const char *dbdir, const char *tname, const char *fname, int hport, const char *tick) {
     host_setup(hname, tname, fname); lv_setup(hst_push_name, workers); lg_setup(); lm_setup();
     if (tick) { if (!dbdir) die("serve: --tick needs --db DIR: its work is kept in the database"); tk_setup(tick); }
+    arena_ctl[2] = rc_allowed(); /* a request's loops reclaim their garbage: its logs keep copies (db_lk) */
     if ((cf_n || cf_env) && !hst_cfr) die("serve: --config given, but no entry takes a config record");
     if ((hst_dbon || tick) && workers > DBS_MAXW) die("serve: at most %d workers", DBS_MAXW);
     if (dbdir && !hst_pidfile) { snprintf(hst_pidbuf, sizeof hst_pidbuf, "%s/serve.pid", dbdir); hst_pidfile = hst_pidbuf; }

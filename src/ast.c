@@ -57,6 +57,7 @@ typedef struct Def {
     u8 smt_abs;           /* solver-side: the encoding abstracts something (a loop remainder, an opaque callee), so a model may be spurious */
     int sumof;            /* a summary (summary NAME f params r post): 1 + f's symbol; its claim is (let r (f params...) post) */
     u8 sum_state;         /* a summary: 0 not yet proved here, 1 being proved, 2 proved (assumed at f's call sites), 3 not proved */
+    u8 nint;              /* a primitive whose result is an int */
     u8 native;            /* a primitive with C code and no body (src/db.c): 1 + its index */
     int fix; i64 froot;   /* a fixture (src/dbfile.c): 1 + its stub slot, and its database */
     struct Def *prev;     /* version this one replaced */

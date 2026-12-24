@@ -364,7 +364,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_WATCH, DB_SEEN, DB_MAC1, DB_GCMS, DB_GCMO, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_WATCH, DB_SEEN, DB_MAC1, DB_GCMS, DB_GCMO, DB_KEEP, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -712,6 +712,24 @@ static i64 aappi_prim(i64 a, i64 b) {
     memcpy((i64 *)a + 1 + la, (i64 *)b + 1, 8 * lb); *(i64 *)a = n; return a;
 }
 static i64 apushi_prim(i64 a, i64 x) { i64 la = *(i64 *)a; if (la + 1 > ((i64 *)a)[-1]) a = aroom_new((i64 *)a + 1, la, 2 * la + 2); ((i64 *)a)[1 + la] = x; *(i64 *)a = la + 1; return a; }
+/* keep in place (src/codegen.c rc_keep): v's blocks that lie at m or above, moved down to m, and the arena given back
+ * after them.  Copied as a tree: a value that shares blocks so much that it would take more than half of what is there,
+ * or nests too deep, stays as it is. */
+static u8 *kp_b; static size_t kp_n, kp_cap, kp_max; static u64 kp_m, kp_top; static int kp_bad;
+static i64 kp_walk(i64 v, int t, int dep) {
+    if (!tkind[t] || (u64)v < kp_m || (u64)v >= kp_top || kp_bad) return v;
+    i64 n = *(i64 *)v; size_t sz = 8 + (t == T_BYTES ? ((size_t)n + 7) & ~(size_t)7 : 8 * (size_t)n), at = kp_n;
+    if (dep > 500 || sz > kp_max - at) { kp_bad = 1; return v; }
+    if (at + sz > kp_cap) { size_t c = 2 * (at + sz) + 65536; u8 *b = realloc(kp_b, c); if (!b) { kp_bad = 1; return v; } kp_b = b; kp_cap = c; }
+    kp_n += sz; memcpy(kp_b + at, (void *)v, sz); if (t == T_BYTES) return (i64)(kp_m + at);
+    const i64 *w = (i64 *)v + 1; Def *r = tkind[t] == 3 ? defs[telem[t]] : 0; const int *ft = r ? r->fty : 0; i64 i0 = 0;
+    if (r && r->nv) { ft = r->vfty[w[0]] - 1; i0 = 1; } else if (!r && !tkind[telem[t]]) return (i64)(kp_m + at);
+    for (i64 i = i0; i < n; i++) { int ct = r ? ft[i] : telem[t]; if (!tkind[ct]) continue; i64 x = kp_walk(w[i], ct, dep + 1); ((i64 *)(kp_b + at))[1 + i] = x; }
+    return (i64)(kp_m + at);
+}
+static i64 keep_prim(i64 v, i64 m, i64 t) {
+    kp_m = m; kp_top = arena_ctl[0]; kp_max = (kp_top - kp_m) / 2; kp_n = 0; kp_bad = 0; i64 r = kp_walk(v, (int)t, 0); if (kp_bad) return v;
+    memcpy((void *)kp_m, kp_b, kp_n); arena_ctl[0] = kp_m + kp_n; if (kp_cap > 16 << 20) { free(kp_b); kp_b = 0; kp_cap = 0; } return r; }
 static i64 bset_prim(i64 s, i64 i, i64 v) { return bseti_prim(bcopy_prim(s), i, v); }
 static i64 sett_prim(i64 a, i64 i, i64 v) { DB_MARK(DB_SET); return set_prim(a, i, v); }
 static i64 bsett_prim(i64 s, i64 i, i64 v) { DB_MARK(DB_BSET); return bset_prim(s, i, v); }
@@ -848,8 +866,8 @@ static i64 decht_prim(i64 nm, i64 sa, i64 in, i64 cv) { DB_MARK(DB_DECH); return
 /* ---- the write log of `pure serve`: what a handler observed of its snapshot, as closed intervals (0: unbounded),
  * so that a handler raced by other commits can keep its result when none of them touched what it read or wrote
  * (src/host.c, src/dbstore.c dbs_conflict).  Production code calls these instead of the plain primitives.  The
- * keys are the handler's own blocks or keys inside pinned nodes, alive until the request's arena is reset, so
- * nothing is copied.  Puts and deletes are logged too: a blind write to a key another commit changed is a
+ * keys are the handler's own blocks or keys inside pinned nodes, alive until the request's arena is reset
+ * (or copied, db_lk).  Puts and deletes are logged too: a blind write to a key another commit changed is a
  * conflict, which keeps the replayed write set equal to what a rerun would write. */
 #define DB_WLOG (1 << 14)
 static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
@@ -857,8 +875,18 @@ static i64 db_wlog[2 * DB_WLOG]; static int db_wlog_n; static int db_wlog_full;
  * whose result can drop keys nobody wrote */
 #define DB_WKEYS 64
 static i64 db_wkeys[DB_WKEYS]; static int db_wkn, db_wk_full;
-static inline void db_wk(i64 k) { if (db_wkn == DB_WKEYS) db_wk_full = 1; else db_wkeys[db_wkn++] = k; }
-static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
+/* a loop's step may give back the memory a key it read lies in (ARENA[2], src/codegen.c rc_scalar), so a key in the arena
+ * is logged as a copy; one inside a pinned node or a literal stays put.  Out of room counts as a full log. */
+#define DB_LKB (4 << 20)
+static u8 db_lkb[DB_LKB] __attribute__((aligned(8))); static size_t db_lkn;
+static i64 db_lk(i64 k) {
+    if (!arena_ctl[2] || (u64)k - (u64)arena_base >= arena_size) return k;
+    if (!db_wlog_n && !db_wkn) db_lkn = 0;
+    size_t l = 8 + (size_t)*(i64 *)k, r = (l + 7) & ~(size_t)7; if (r > DB_LKB - db_lkn) { db_wlog_full = db_wk_full = 1; return 0; }
+    u8 *p = db_lkb + db_lkn; memcpy(p, (void *)k, l); db_lkn += r; return (i64)p; }
+static inline void db_wk(i64 k) { if (db_wkn == DB_WKEYS) db_wk_full = 1; else { k = db_lk(k); if (!db_wk_full) db_wkeys[db_wkn++] = k; } }
+static inline void db_wl(i64 lo, i64 hi) { if (db_wlog_n == DB_WLOG) { db_wlog_full = 1; return; } if (db_wlog_full) return;
+    int one = lo == hi; lo = db_lk(lo); hi = one ? lo : db_lk(hi); if (db_wlog_full) return; db_wlog[2 * db_wlog_n] = lo; db_wlog[2 * db_wlog_n + 1] = hi; db_wlog_n++; }
 static i64 dbl_empty(void) { db_wl(0, 0); db_wk_full = 1; return 0; } /* a result built from scratch can ignore the snapshot entirely: never rebased */
 static i64 dbl_put(i64 d, i64 k, i64 v) { db_wl(k, k); db_wk(k); return db_put(d, k, v); }
 static i64 dbl_del(i64 d, i64 k) { db_wl(k, k); db_wk(k); return db_del(d, k); }
@@ -977,12 +1005,14 @@ static void db_init(void) {
         [DB_AROOM] = { "copy arr room", aroom_prim, aroom_prim, 1, { T_INT }, T_INT },
         [DB_AAPPI] = { "arr append in place", aappi_prim, aappi_prim, 2, { T_INT, T_INT }, T_INT },
         [DB_APUSHI] = { "push in place", apushi_prim, apushi_prim, 2, { T_INT, T_INT }, T_INT },
+        [DB_KEEP] = { "keep in place", keep_prim, keep_prim, 3, { T_INT, T_INT, T_INT }, T_INT }, /* production code only */
         [DB_GRPI] = { "group-ints", grpi_prim, grpit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
         [DB_GRPB] = { "group-bytes", grpb_prim, grpbt_prim, 1, { T_INT }, T_INT }, /* (arr bytes) -> (arr int) */
     };
     for (int p = 0; p < DB_NPRIM; p++) {
         Def *d = xcalloc(1, sizeof *d); d->sym = db_sym[p] = intern(P[p].name, strlen(P[p].name)); d->kind = D_FN; d->native = 1 + p;
         d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
+        d->nint = p == DB_HAS || p == DB_COUNT || p == DB_RANK || p == DB_CRC32 || p == DB_FLT || p == DB_FLE || p == DB_FEQ || p == DB_FNAN || p == DB_FTOI || p == DB_FBITS;
         if (p == DB_ORDI || p == DB_ORDB || p == DB_GRPI || p == DB_GRPB) { d->pty[0] = arr_of(p == DB_ORDI || p == DB_GRPI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
         Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;

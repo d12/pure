@@ -43,7 +43,7 @@ The host adds nothing to a line unless asked. `--log-format FN` names a formatte
 at=2026-12-14T05:40:34.380Z method=GET path=/hello status=429 bytes=18 ip=198.51.100.4 req=6dbd8ecf3cc552e4 peer=127.0.0.1 dur=0.019 sent=115
 ```
 
-The host's own lines (a trap nobody answered, a tick that trapped, dropped lines) are logfmt too (`level=error source=host msg=trap error=arena entry=main peer=...`) and go through the formatter. The health port reports `traps`, `log-lines` and `log-dropped`. `lib/log.pure` also builds logfmt for programs that are not web apps (`log.kv`, `log.kvi`, `log.ms`, `log.line`); its quoting escapes rather than replaces, and `log-esc-no-break` proves no value ends a line.
+The host's own lines (a trap nobody answered, a tick that trapped, dropped lines) are logfmt too (`level=error source=host msg=trap error=arena entry=main at="NAME (FILE:LINE)" peer=...`: `at` is the definition that trapped, or that called the primitive that did) and go through the formatter. The health port reports `traps`, `log-lines` and `log-dropped`. `lib/log.pure` also builds logfmt for programs that are not web apps (`log.kv`, `log.kvi`, `log.ms`, `log.line`); its quoting escapes rather than replaces, and `log-esc-no-break` proves no value ends a line.
 
 ## The client's address
 
