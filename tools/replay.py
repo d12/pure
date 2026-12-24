@@ -536,7 +536,7 @@ def main():
     else:
         for r in results:
             mark = "error" if r.get("error") else r["kind"]
-            print(f"{os.path.relpath(r["trace"], os.path.dirname(os.path.dirname(r["trace"])))} {r['request']}: {mark}   ({r['spec']})")
+            print(f"{os.path.relpath(r['trace'], os.path.dirname(os.path.dirname(r['trace'])))} {r['request']}: {mark}   ({r['spec']})")
             for d in ([r["error"]] if r.get("error") else r["diffs"] if r["kind"] == "differs" else []):
                 print("   ", d)
         lossy = sorted({f"{d.split(' ')[0]}.{d.split(':')[0].rsplit('.', 1)[-1]}" for r in results for d in r.get("fidelity", []) if "." in d.split(":")[0]})
