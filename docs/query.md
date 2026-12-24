@@ -1,7 +1,7 @@
 # Questions to a live database: `pure query`
 
 ```
-pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...]
+pure query FILES --db DIR [--at SEQ] [--changes] [--key NAME=FILE]... [EXPR...]
 pure query FILES --db DIR --write EXPR [--commit --why TEXT] [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]]
 pure query FILES --db DIR --audit
 ```
@@ -29,6 +29,11 @@ close, `;` starts a comment, and a `(def ...)` adds a helper that later forms ca
 (big d)
 (len (big d))
 ```
+
+With `--changes`, a form of type `db` prints what it would change instead of the value: `[+KEY VALUE ... -KEY ...]`, keys
+and values in hex, in key order, `+` for a key added or given a new value and `-` for one removed (`[]` when nothing
+changes). The cost follows the size of the change, not of the database. `tools/shadow.py` compares a handler's writes
+with another program's this way.
 
 ## What it guarantees
 
