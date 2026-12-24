@@ -89,7 +89,13 @@ class Console(replay.Worker):
                                   stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1)
 
     def one(self, form):
-        v, err, _ = self.ask(form)
+        try:
+            v, err, _ = self.ask(form)
+        except BrokenPipeError:  # it never started: a key it refuses, a file it cannot load
+            self.p.wait()
+            self.err.seek(0)
+            os.write(2, ("shadow: the port did not start: " + self.err.read().strip()[-600:] + "\n").encode())
+            os._exit(2)
         if v is None:
             raise RuntimeError(err.strip().split("\n")[-1][-300:] or "no answer")
         return v
