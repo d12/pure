@@ -198,7 +198,7 @@ def main():
     ap.add_argument("--trace-sql", help="the export railsshadow.rb ran with (SHADOW_SQL), when it holds more columns than --sql")
     ap.add_argument("--app", required=True, help="the port's adapter defining replay.tx, with a ; load: line")
     ap.add_argument("--key", action="append", default=[], metavar="NAME=FILE")
-    ap.add_argument("--alias", action="append", default=[], metavar="OLD=NEW", help="read OLD in the traces as NEW (a setting that differs on purpose)")
+    ap.add_argument("--alias", action="append", default=[], metavar="OLD=NEW", help="read OLD in the traces, and with --load in the rows, as NEW (a setting that differs on purpose)")
     ap.add_argument("--header", action="append", default=[], metavar="NAME: VALUE", help="add a header to every request, for the adapter")
     ap.add_argument("--ignore-json", action="append", default=[])
     ap.add_argument("--ignore-col", action="append", default=[])
@@ -222,8 +222,19 @@ def main():
             f.write(secrets.token_hex(32))
         if not any(k.startswith("lockbox=") for k in a.key):  # only a row that holds a Lockbox column needs the real one (--key lockbox=FILE)
             a.key.append("lockbox=" + own)
+        if a.alias:  # the rows too: a URL stored with the setting must read as the traces will
+            src = a.load
+            a.load = tempfile.mkdtemp(prefix="shadow-", dir=os.path.dirname(os.path.abspath(a.db)))
+            for t in cols:
+                with open(os.path.join(src, t + ".copy"), encoding="utf-8", newline="") as f, open(os.path.join(a.load, t + ".copy"), "w", encoding="utf-8", newline="") as g:
+                    for line in f:
+                        for al in a.alias:
+                            line = line.replace(*al.split("=", 1))
+                        g.write(line)
         r = subprocess.run([replay.PURE, "load", *files, "--db", a.db, "--key", "fields=" + own, *[x for k in a.key for x in ("--key", k)],
                             *[x for t in cols for x in ("--rows", f"load.{t}={os.path.join(a.load, t + '.copy')}")]], capture_output=True, text=True)
+        if a.alias:
+            shutil.rmtree(a.load, ignore_errors=True)
         if r.returncode:
             shutil.rmtree(a.db, ignore_errors=True)
             sys.exit("shadow: pure load failed: " + (r.stdout + r.stderr).strip()[-600:])
