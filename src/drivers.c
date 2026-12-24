@@ -155,6 +155,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "dap")) return dap_main(); /* src/dap.c: the launch request names the files */ /* src/lsp.c: each check loads the files in a child */
     if (argc < 3) usage();
     die_hint = fmt_die_hint; dbg_rec = getenv("PURE_RECORD"); if (dbg_rec && !*dbg_rec) dbg_rec = 0; if (dbg_rec) mkdir(dbg_rec, 0755);
+    if (!strcmp(argv[1], "serve")) arena_size = 1UL << 37; /* address space only: 512 MB for each of host.c's 256 flow slices */
     pack_open(); sym_init(); runtime_init(); db_init();
     dn_argv = xmalloc((argc + 1) * sizeof *argv); memcpy(dn_argv, argv, argc * sizeof *argv); dn_argv[argc] = 0; /* a copy that falls behind restarts itself (src/dbnet.c) */
     if (!strcmp(argv[1], "db")) return dbnet_main(argc, argv); /* no program: the database as a server */
