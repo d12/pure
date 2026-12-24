@@ -234,8 +234,12 @@ static int sync_call(Endp *e, const char *method, Buf *req, int tmo_ms, Resp *r,
     tls_free(t); close(fd); return tr;
 }
 /* oauth2: POST the refresh token to the token endpoint, keep the access token until it expires */
+static const char *oauth_env(Endp *e, const char *var) { /* VAR_NAME for endpoint NAME (gmail.second: _GMAIL_SECOND), so two endpoints can be two accounts, else VAR */
+    char k[256]; int n = snprintf(k, sizeof k, "%s_", var); for (const char *p = e->name; *p && n < (int)sizeof k - 1; p++) k[n++] = isalnum((u8)*p) ? toupper((u8)*p) : '_'; k[n] = 0;
+    const char *v = getenv(k); return v && *v ? v : getenv(var);
+}
 static int oauth_refresh(Endp *e) {
-    const char *id = getenv("OAUTH_CLIENT_ID"), *sec = getenv("OAUTH_CLIENT_SECRET"), *rt = getenv("OAUTH_REFRESH_TOKEN");
+    const char *id = oauth_env(e, "OAUTH_CLIENT_ID"), *sec = oauth_env(e, "OAUTH_CLIENT_SECRET"), *rt = oauth_env(e, "OAUTH_REFRESH_TOKEN");
     if (!id || !sec || !rt) { fprintf(stderr, "pure serve: %s: oauth2 needs OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and OAUTH_REFRESH_TOKEN\n", e->name); return 0; }
     Buf body = { 0 }, rq = { 0 }, raw = { 0 }; bput(&body, "grant_type=refresh_token&client_id=", 35); uri_enc(&body, (u8 *)id, strlen(id), 0);
     bput(&body, "&client_secret=", 15); uri_enc(&body, (u8 *)sec, strlen(sec), 0); bput(&body, "&refresh_token=", 15); uri_enc(&body, (u8 *)rt, strlen(rt), 0);
