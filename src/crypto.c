@@ -352,6 +352,39 @@ static void x25519(u8 *out, const u8 *scalar, const u8 *point) {
     fe_mul(x2, x2, r); fe_tobytes(out, x2);
 }
 
+/* ---- Ed25519 verification (RFC 8032, cofactorless, canonical encodings only), on the field above: the oracle of
+ * src/foreign.c's ed25519_verify.  Points are extended (X:Y:Z:T), x = X/Z, y = Y/Z, xy = T/Z; public data only. */
+typedef struct { fe x, y, z, t; } Ge;
+static void fe_powb(fe r, const fe a, int hi, u64 lo5) { /* a^e, e = 2^hi - 32 + lo5 (all ones above the low five bits) */
+    fe x = { 1 }; for (int i = hi - 1; i >= 0; i--) { fe_mul(x, x, x); if (i >= 5 || (lo5 >> i & 1)) fe_mul(x, x, a); } memcpy(r, x, sizeof x); }
+static int fe_same(const fe a, const fe b) { u8 x[32], y[32]; fe_tobytes(x, a); fe_tobytes(y, b); return !memcmp(x, y, 32); }
+static void ge_add(Ge *r, const Ge *p, const Ge *q, const fe d2) { /* complete: also doubles */
+    fe a, b, c, d, e, f, g, h, s, t; fe_sub(s, p->y, p->x); fe_sub(t, q->y, q->x); fe_mul(a, s, t); fe_add(s, p->y, p->x); fe_carry(s); fe_add(t, q->y, q->x); fe_carry(t); fe_mul(b, s, t);
+    fe_mul(c, p->t, d2); fe_mul(c, c, q->t); fe_mul(d, p->z, q->z); fe_add(d, d, d); fe_carry(d);
+    fe_sub(e, b, a); fe_sub(f, d, c); fe_add(g, d, c); fe_carry(g); fe_add(h, b, a); fe_carry(h);
+    fe_mul(r->x, e, f); fe_mul(r->y, g, h); fe_mul(r->z, f, g); fe_mul(r->t, e, h); }
+static int ge_decode(Ge *r, const u8 *s, const fe d) { /* 0 unless s encodes a point canonically */
+    u8 c[32], y8[32]; memcpy(c, s, 32); c[31] &= 127; fe one = { 1 }, zero = { 0 }, y, u, v, v3, x, t; fe_frombytes(y, c); fe_tobytes(y8, y); if (memcmp(c, y8, 32)) return 0;
+    fe_mul(t, y, y); fe_sub(u, t, one); fe_mul(v, t, d); fe_add(v, v, one); fe_carry(v); fe_mul(v3, v, v); fe_mul(v3, v3, v);
+    fe_mul(x, v3, v3); fe_mul(x, x, v); fe_mul(x, x, u); fe_powb(x, x, 252, 29); fe_mul(x, x, v3); fe_mul(x, x, u); /* u v^3 (u v^7)^((p-5)/8), (p-5)/8 = 2^252 - 3 */
+    fe_mul(t, x, x); fe_mul(t, t, v); if (!fe_same(t, u)) { fe nu, two = { 2 }, i; fe_sub(nu, zero, u); if (!fe_same(t, nu)) return 0; fe_powb(i, two, 253, 27); fe_mul(x, x, i); } /* sqrt(-1) = 2^((p-1)/4), 2^253 - 5 */
+    u8 x8[32]; fe_tobytes(x8, x); if (fe_same(x, zero) && s[31] >> 7) return 0; if ((x8[0] & 1) != s[31] >> 7) fe_sub(x, zero, x);
+    memcpy(r->x, x, sizeof x); memcpy(r->y, y, sizeof y); memcpy(r->z, one, sizeof one); fe_mul(r->t, x, y); return 1; }
+static int own_ed25519_verify(const u8 *pub, const u8 *msg, size_t mn, const u8 *sig) {
+    static const u8 L[32] = { 0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10 };
+    int lt = 0; for (int i = 31; i >= 0 && !lt; i--) { if (sig[32 + i] > L[i]) return 0; lt = sig[32 + i] < L[i]; } if (!lt) return 0;
+    fe d, d2, t, u, one = { 1 }, zero = { 0 }; fe k = { 121665 }, k1 = { 121666 }; fe_powb(t, k1, 255, 11); fe_sub(u, zero, k); fe_mul(d, u, t); fe_add(d2, d, d); fe_carry(d2); /* d = -121665/121666; p-2 = 2^255 - 21 */
+    Ge A, B, Q; if (!ge_decode(&A, pub, d)) return 0; u8 b8[32]; memset(b8, 0x66, 32); b8[0] = 0x58; if (!ge_decode(&B, b8, d)) return 0; /* y = 4/5, x even */
+    fe_sub(A.x, zero, A.x); fe_sub(A.t, zero, A.t);
+    OwnSha512 S; u8 h[64], r[33] = { 0 }; sha512_init(&S, 64); sha512_up(&S, sig, 32); sha512_up(&S, pub, 32); sha512_up(&S, msg, mn); sha512_fin(&S, h);
+    for (int i = 511; i >= 0; i--) { int c = h[i >> 3] >> (i & 7) & 1; for (int j = 0; j < 33; j++) { int x = r[j] << 1 | c; r[j] = (u8)x; c = x >> 8; } /* h mod L, bit by bit */
+        int ge = r[32] != 0; if (!ge) { ge = 1; for (int j = 31; j >= 0; j--) if (r[j] != L[j]) { ge = r[j] > L[j]; break; } }
+        if (ge) { int b = 0; for (int j = 0; j < 33; j++) { int x = r[j] - (j < 32 ? L[j] : 0) - b; r[j] = (u8)x; b = x < 0; } } }
+    memset(&Q, 0, sizeof Q); Q.y[0] = Q.z[0] = 1;
+    for (int i = 255; i >= 0; i--) { ge_add(&Q, &Q, &Q, d2); if (sig[32 + (i >> 3)] >> (i & 7) & 1) ge_add(&Q, &Q, &B, d2); if (r[i >> 3] >> (i & 7) & 1) ge_add(&Q, &Q, &A, d2); }
+    fe zi, x, y; fe_powb(zi, Q.z, 255, 11); fe_mul(x, Q.x, zi); fe_mul(y, Q.y, zi); (void)one; u8 o[32], x8[32]; fe_tobytes(o, y); fe_tobytes(x8, x); o[31] |= (x8[0] & 1) << 7; return !memcmp(o, sig, 32);
+}
+
 /* ---- bignum: Montgomery arithmetic on 32-bit limbs, for public-key verification (public data only) */
 #define BN 130 /* limbs: up to 4096-bit moduli, plus slack */
 typedef struct { int k; u32 n[BN], rr[BN], one[BN], n0; } Mont;

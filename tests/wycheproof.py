@@ -26,4 +26,6 @@ for bits in (2048, 3072, 4096):
         if not os.path.exists(os.path.join(D, f)): continue
         for g in load(f)['testGroups']:
             for t in g['tests']: emit('rsa%d' % hl, t['tcId'], t['result'], g['publicKey']['modulus'], g['publicKey']['publicExponent'], h(t['msg']), h(t['sig']))
+for g in load('ed25519_test.json')['testGroups']:
+    for t in g['tests']: emit('ed25519', t['tcId'], t['result'], g['publicKey']['pk'], h(t['msg']), h(t['sig']))
 print('\n'.join(out))

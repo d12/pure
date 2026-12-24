@@ -71,7 +71,7 @@
     "run.strings": 33000698,
     "size.pure-rt": 3690192,
     "size.pure-rt-lite": 330848,
-    "warm.reuse": 470,
+    "warm.reuse": 471,
     "warm.test": 217675801,
     "warm.verify": 0
   },
@@ -109,7 +109,7 @@
     "run.strings": 33001032,
     "size.pure-rt": 3690192,
     "size.pure-rt-lite": 330848,
-    "warm.reuse": 470,
+    "warm.reuse": 471,
     "warm.test": 216116753,
     "warm.verify": 0
   }

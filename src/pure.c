@@ -53,6 +53,7 @@
 #ifndef PURE_OWN_CRYPTO /* the vetted library behind src/foreign.c (docs/foreign.md); its headers before any of ours */
 #include <openssl/aead.h>
 #include <openssl/bn.h>
+#include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/ecdh.h>

@@ -1,0 +1,18 @@
+; load: lib/bytes.pure
+; Simple proofs.  A test checks one input; a claim (prove NAME (params) expr) must hold for EVERY value of its
+; parameters, and the prover either proves it or shows a counterexample.  Integers are 64-bit and wrap, as on ARM64.
+;   PURE_PROVE_ONLY=demo- build/pure prove examples/demo/proofs.pure    (claims named wrong- must be refuted)
+(def demo.max (a b) (if (> a b) a b))
+(def demo.clamp (x lo hi) (demo.max lo (if (< x hi) x hi)))
+(def demo.abs (x) (if (< x 0) (neg x) x))
+
+(prove demo-max-is-upper-bound (a b) (and (>= (demo.max a b) a) (>= (demo.max a b) b)))
+(prove demo-max-is-one-of-them (a b) (or (== (demo.max a b) a) (== (demo.max a b) b)))
+(prove demo-clamp-in-range (x lo hi) (or (> lo hi) (and (>= (demo.clamp x lo hi) lo) (<= (demo.clamp x lo hi) hi))))
+(prove demo-concat-length ((a bytes) (b bytes)) (== (len (bytes.concat a b)) (+ (len a) (len b))))
+(prove demo-concat-starts-with-a ((a bytes) (b bytes)) (bytes.starts-with (bytes.concat a b) a))
+
+; Looks true, is false: the prover finds x = -9223372036854775808, whose negation wraps to itself.
+(prove wrong-demo-abs-never-negative (x) (>= (demo.abs x) 0))
+; The fixed claim: abs is never negative except at that one value.
+(prove demo-abs-never-negative-but-min (x) (or (== x (shl 1 63)) (>= (demo.abs x) 0)))

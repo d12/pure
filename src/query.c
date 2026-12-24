@@ -1,12 +1,13 @@
 /* ------------------------------------------------------------ pure query: questions to a live database (docs/query.md)
- * pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...]
+ * pure query FILES --db DIR [--at SEQ] [--changes] [--key NAME=FILE]... [EXPR...]
  * Each EXPR is evaluated with d bound to one snapshot of the database (read-only: the store is opened without its
  * write lock, beside a running pure serve), in the program's own production code, and printed by type.  Without EXPR,
  * standard input is a console: one form per line (a form may span lines until its parentheses close); (def ...)
  * adds a helper for the forms after it.  A snapshot is a value, so nothing a query does can change the database,
  * and every query of one run sees the same state.  Each form is first tried in a forked child, so a type error, a
- * trap or an exhausted arena costs that form only. */
-static i64 q_root; static int q_n, q_ok = 1;
+ * trap or an exhausted arena costs that form only.  With --changes a form of type db prints what it changes instead of
+ * the value: one line [+KEY VALUE ... -KEY ...], hex, in key order (tools/shadow.py compares writes by it). */
+static i64 q_root; static int q_n, q_ok = 1, q_changes;
 static Def *q_parse(const char *src, size_t n) { const char *srp = rp, *srend = rend; rp = src; rend = src + n; SX *x = readx(); Def *d = x ? parse_def(x) : 0; rp = srp; rend = srend; return d; }
 static int q_head_def(const char *s, size_t n) { size_t i = 0; while (i < n && isspace((u8)s[i])) i++; return n - i > 5 && !strncmp(s + i, "(def ", 5); }
 static int q_add_def(const char *s, size_t n, int loud) { /* a helper: checked and compiled like a loaded definition */
@@ -24,13 +25,20 @@ static Def *q_compile(const char *s, size_t n, int *ty) { /* (def %qN ((d db)) F
     d->rty = t; if (!put_def(d, 1)) { fprintf(stderr, "query: %s\n", err ? err : terr ? terr : "rejected"); return 0; }
     compile_def(d, 0); arena_reset(); db_rlog_reset(); blob_reset(); *ty = t; return d;
 }
+static void q_hex(char c, i64 b) { putchar(c); for (i64 i = 0; i < *(i64 *)b; i++) printf("%02x", ((u8 *)b)[8 + i]); }
+static void q_print(i64 v, int t) {
+    if (!q_changes || t != T_DB) { print_val(stdout, v, t); fputc('\n', stdout); return; }
+    int n = db_diff(q_root, v); putchar('[');
+    for (int i = 0; i < n; i++) { i64 k = db_dk[i], b = db_find(v, k); if (i) putchar(' '); q_hex(b ? '+' : '-', k); if (b) q_hex(' ', b); }
+    puts("]");
+}
 static int q_eval(const char *s, size_t n) { /* in a child: prints the value or why there is none */
     int t; Def *d = q_compile(s, n, &t); if (!d) return 0;
     if (getenv("PURE_EXEC_TRACE")) { /* traced code (never inlined) marks what ran: tools/replay.py reruns a trace only when that changed */
         compile_def(d, 1); volatile u8 *tr = (u8 *)TRACE; int nc = closure(d->sym); for (int i = 0; i < nc; i++) tr[tc_out[i]] = 0;
         i64 v = ((i64(*)(i64))d->code[1])(q_root); int h = 0; for (int i = 0; i < nc; i++) if (tr[tc_out[i]] && tc_out[i] != d->sym) tc_hit[h++] = tc_out[i];
-        exec_note(tc_hit, h); print_val(stdout, v, t); fputc('\n', stdout); return 1; }
-    i64 v = ((i64(*)(i64))d->code[0])(q_root); print_val(stdout, v, t); fputc('\n', stdout); return 1;
+        exec_note(tc_hit, h); q_print(v, t); return 1; }
+    i64 v = ((i64(*)(i64))d->code[0])(q_root); q_print(v, t); return 1;
 }
 static void q_form(const char *s, size_t n) {
     int def = q_head_def(s, n); fflush(stdout); fflush(stderr); pid_t p = fork();
@@ -88,11 +96,11 @@ static int query_main(int argc, char **argv) {
     const char *dir = 0, *wexpr = 0, *why = 0; u64 at = 0; int first = -1, commit = 0, audit = 0, lock_s = 10;
     for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--db") && i + 1 < argc) dir = argv[++i]; else if (!strcmp(argv[i], "--at") && i + 1 < argc) at = strtoull(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--key") && i + 1 < argc) mac_add_key(argv[++i]); else if (!strcmp(argv[i], "--write") && i + 1 < argc) wexpr = argv[++i];
-        else if (!strcmp(argv[i], "--commit")) commit = 1; else if (!strcmp(argv[i], "--why") && i + 1 < argc) why = argv[++i]; else if (!strcmp(argv[i], "--audit")) audit = 1;
+        else if (!strcmp(argv[i], "--commit")) commit = 1; else if (!strcmp(argv[i], "--why") && i + 1 < argc) why = argv[++i]; else if (!strcmp(argv[i], "--audit")) audit = 1; else if (!strcmp(argv[i], "--changes")) q_changes = 1;
         else if (!strcmp(argv[i], "--primary") && i + 1 < argc) dn_paddr = argv[++i]; else if (!strcmp(argv[i], "--db-key") && i + 1 < argc) dn_load_key(argv[++i]);
         else if (!strcmp(argv[i], "--db-ca") && i + 1 < argc) dn_tls_ca(argv[++i]); else if (!strcmp(argv[i], "--lock-s") && i + 1 < argc) { lock_s = atoi(argv[++i]); if (lock_s < 1) lock_s = 1; }
         else if (!strncmp(argv[i], "--", 2)) usage(); else { first = i; break; } }
-    if (!dir) die("usage: pure query FILES --db DIR [--at SEQ] [--key NAME=FILE]... [EXPR...] | --write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit");
+    if (!dir) die("usage: pure query FILES --db DIR [--at SEQ] [--changes] [--key NAME=FILE]... [EXPR...] | --write EXPR [--commit --why TEXT] [--primary HOST:PORT] | --audit");
     if ((commit || why) && !wexpr) die("query: --commit and --why go with --write EXPR");
     if (dn_paddr && !wexpr) die("query: --primary is for --write (reads use a replica's or server's own directory)");
     mac_serving = 1; double tc0; compile_all(0, &tc0);
