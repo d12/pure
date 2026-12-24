@@ -307,15 +307,16 @@ def run(trace, a, cols, files, keys, worker=None):
     diffs = []
     rs = dict(tr["response"])
     pure_post, rails_dump = tables_of(rest), rails_post
+    ploc = next((l.split(":", 1)[1].strip() for l in headers.split("\r\n") if l.lower().startswith("location:")), None)
+    rloc = rs["headers"].get("location")
     if a.fresh_uuids or a.fresh_re:
         rx = re.compile("|".join(([UUID.pattern] if a.fresh_uuids else []) + a.fresh_re))
         known = set(m.group(0) for m in rx.finditer(json.dumps(tr["pre"]) + json.dumps(q)))
-        rs["body"], rails_post = fresh(rs["body"], rails_post, known, rx)
-        body, pure_post = fresh(body, pure_post, known, rx)
+        # Location after the body, so a one-time token or state in a redirect is named too
+        (rs["body"], rloc), rails_post = (lambda v: (v[0].split("\0"), v[1]))(fresh(rs["body"].replace("\0", "") + "\0" + (rloc or ""), rails_post, known, rx))
+        (body, ploc), pure_post = (lambda v: (v[0].split("\0"), v[1]))(fresh(body.replace("\0", "") + "\0" + (ploc or ""), pure_post, known, rx))
     if int(status) != rs["status"]:
         diffs.append(f"status: Rails {rs['status']}, Pure {status}")
-    ploc = next((l.split(":", 1)[1].strip() for l in headers.split("\r\n") if l.lower().startswith("location:")), None)
-    rloc = rs["headers"].get("location")
     if rloc and ploc != rloc and not (ploc and rloc.endswith(ploc)):
         diffs.append(f"location: Rails {rloc}, Pure {ploc}")
     try:
