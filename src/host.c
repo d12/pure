@@ -24,9 +24,9 @@
 #include <netdb.h>
 struct Spool; struct Conn; static void spool_drain(struct Conn *c); static struct Spool *spool_start(u64 n); static void blob_sweep(void); static u64 blob_max_spool; static int blob_serving; static void blob_dir_init(const char *dbdir); static const u8 *blob_slice(i64 r, size_t *s, size_t *e); static void out_blob(struct Conn *c, i64 r); static void fs_index(void);
 struct Sub; typedef struct Conn { int kind, fd; char *in; size_t nin, capin; char *out; size_t nout, capout, sent; int close, mclose; size_t need, mlen; struct Flow *flow; u64 dneed; struct Spool *sp; int bready; u8 bref[48];
-    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; char peer[48]; double t0; Buf lq; char lim[48]; struct Conn *nx, *pv; double last, at0; int served; } Conn; /* nx, pv: the open connections (hst_conns); last: its last byte in; at0: the first unanswered message's first byte, for the latency histogram */ /* peer: the client's address; t0: when its current message's first byte arrived; lq: log entries waiting for their answers to leave (src/hostlog.c) */ /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
+    char *st; size_t nst; struct Sub *subs; int nsub, woken, nfired, fall, rdy; u64 fired[64]; int parked; double park_t0; struct Tail *tl; int ntl, captl; int dnwait; char peer[48]; double t0; Buf lq; char lim[48]; struct LmHit *lh; int nlh; struct Conn *nx, *pv; double last, at0; int served; } Conn; /* nx, pv: the open connections (hst_conns); last: its last byte in; at0: the first unanswered message's first byte, for the latency histogram */ /* peer: the client's address; t0: when its current message's first byte arrived; lq: log entries waiting for their answers to leave (src/hostlog.c) */ /* parked: its message waits for a version (src/reload.c) */ /* st: the connection's state (docs/live.md); subs: its topics; fired: topics that woke it since its last push (fall: too many, all of them) */ /* sp: a body being spooled to a blob file; bready: bref is the spooled body of the framed message */ /* kind 0; an outgoing connection (src/client.c) is kind 1, a health-port connection kind 2 */
 typedef struct { Def *r; int in, now, entropy, blob, state, version, stale, peer, error, limited; } InK;           /* field indices, -1 when the record lacks one */
-typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob, log, limit; } OutK;
+typedef struct { Def *r; int used, out, close, need, db, spool, state, topics, notify, want, oblob, log, limit, uncount; } OutK;
 /* a slice of a --files mapping (src/blob.c, never unmapped) to send after the first `at` bytes of out: no copy */
 typedef struct Tail { size_t at; const u8 *p; size_t n; } Tail;
 static Def *hst_h, *hst_t, *hst_f; static InK hst_in; static OutK hst_o, hst_to, hst_fo;
@@ -63,14 +63,15 @@ static void in_bind(InK *k, Def *r) { in_bind_opt(k, r, 1); }
 /* mode 0: a stream entry's output (used, out, close, need); 1: a framed entry's (out, close); 2: the framer's
  * (len, out, close, need), with len kept in k->used */
 static void out_bind(OutK *k, Def *r, int db, int mode) {
-    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = k->oblob = k->log = k->limit = -1; const char *un = mode == 2 ? "len" : "used";
+    k->r = r; k->used = k->out = k->close = k->need = k->db = k->spool = k->state = k->topics = k->notify = k->want = k->oblob = k->log = k->limit = k->uncount = -1; const char *un = mode == 2 ? "len" : "used";
     for (int i = 0; i < r->nf; i++) { if (mode != 1 && bind_field(r, i, un, T_INT, "int")) k->used = i; else if (bind_field(r, i, "out", T_BYTES, "bytes")) k->out = i;
         else if (bind_field(r, i, "close", T_INT, "int")) k->close = i; else if (mode != 1 && bind_field(r, i, "need", T_INT, "int")) k->need = i;
         else if (r->fty[i] == T_DB && mode != 2) k->db = i; else if (mode == 2 && bind_field(r, i, "spool", T_INT, "int")) k->spool = i; else if (mode == 2 && bind_field(r, i, "want", T_BYTES, "bytes")) k->want = i;
         else if (mode != 2 && bind_field(r, i, "state", T_BYTES, "bytes")) k->state = i; else if (mode != 2 && bind_field(r, i, "topics", T_BYTES, "bytes")) k->topics = i;
         else if (bind_field(r, i, "log", T_BYTES, "bytes")) k->log = i; else if (mode == 2 && bind_field(r, i, "limit", T_BYTES, "bytes")) k->limit = i;
+        else if (mode != 2 && bind_field(r, i, "uncount", T_BYTES, "bytes")) k->uncount = i;
         else if (mode != 2 && bind_field(r, i, "notify", T_BYTES, "bytes")) k->notify = i; else if (mode != 2 && bind_field(r, i, "out-blob", T_BYTES, "bytes")) k->oblob = i;
-        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, out-blob, close, need, state, topics, notify, log and a db" : mode == 1 ? "out, out-blob, close, state, topics, notify, log and a db (with --frame or for --push)" : "len, out, close, need, spool, want, log and limit (a --frame result)"); }
+        else die("serve: output record %s has field %s; the host reads only %s", sym_name[r->sym], sym_name[r->fname[i]], mode == 0 ? "used, out, out-blob, close, need, state, topics, notify, log, uncount and a db" : mode == 1 ? "out, out-blob, close, state, topics, notify, log, uncount and a db (with --frame or for --push)" : "len, out, close, need, spool, want, log and limit (a --frame result)"); }
     if (k->out < 0 || (mode != 1 && k->used < 0)) die("serve: output record %s needs %s", sym_name[r->sym], mode == 0 ? "(used int) and (out bytes)" : mode == 1 ? "(out bytes)" : "(len int) and (out bytes)");
     if ((k->db >= 0) != db) die(db ? "serve: the entry takes a db, so %s needs a db field" : "serve: %s has a db field but the entry takes no db", sym_name[r->sym]);
 }
@@ -154,7 +155,8 @@ static int hdr_get(const char *hdr, size_t hl, const char *f, const char **vs, s
 #include "client.c"
 #include "dbnet.c"
 typedef struct { int nxv, evv, ncv, origin; Def *c, *req, *raw, *out; Endp *e; InK *xin; } FlowK; /* origin: the request field naming the host, for a public endpoint */ /* xin: the event variant also takes a fresh input (now, entropy) */
-static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16, fl_db = -1, fl_nxf = -1; static Def *fl_ev, *fl_nx; /* fl_db, fl_nxf: a db flow's result record fields */
+static FlowK fl_k[64]; static int fl_nk, fl_on, fl_start_v, fl_reply_v, fl_max = 16, fl_db = -1, fl_nxf = -1, fl_unc = -1; static Def *fl_ev, *fl_nx; /* fl_db, fl_nxf, fl_unc: a db flow's result record fields */
+static void lm_uncount(struct Conn *c, i64 v); /* src/limit.c */
 #define hst_dbon (hst_o.db >= 0 || fl_db >= 0) /* the entry runs on the database: a handler or a db flow */
 static char *fl_end[64], *fl_sign[64]; static int fl_nend, fl_nsign; static FILE *fl_vlog; static u64 fl_calls, fl_viol, fl_busy;
 static Endp fl_eps[64]; static int fl_neps;
@@ -237,6 +239,7 @@ static void fl_advance(Flow *f) {
         i64 nx;
         if (fl_db >= 0) { /* a db flow: every step is a transaction of its own, as a --tick step is */
             i64 rs = txn(hst_h->code[0], fl_db, f->ev); if (!rs) { fl_finish(f, 0, 500, "resource trap\n"); return; }
+            if (fl_unc >= 0 && f->c) lm_uncount(f->c, FLD(rs, fl_unc));
             if (f->c && hst_sync > f->c->dneed) f->c->dneed = hst_sync; /* the reply waits for every commit the flow made */
             nx = FLD(rs, fl_nxf); }
         else if (!fl_call(hst_h->code[0], f->ev, &nx)) { fl_finish(f, 0, 500, "resource trap\n"); return; }
@@ -305,10 +308,10 @@ static void fl_contracts(const char *hname, Def *E, Def *N, int skip, FlowK *ks,
 /* dbh: a db flow (def FN ((d db) (ev E)) T ...), T a record of (db db) and (next N); every step commits like a --tick step */
 static void fl_setup(const char *hname, int dbh) {
     Def *E = defs[telem[hst_h->pty[dbh]]], *N = defs[telem[hst_h->rty]];
-    if (dbh) { Def *R = N; fl_db = fl_nxf = -1;
+    if (dbh) { Def *R = N; fl_db = fl_nxf = fl_unc = -1;
         for (int i = 0; i < R->nf; i++) { const char *f = sym_name[R->fname[i]];
-            if (R->fty[i] == T_DB) fl_db = i; else if (!strcmp(f, "next") && tkind[R->fty[i]] == 3 && defs[telem[R->fty[i]]]->nv) fl_nxf = i;
-            else die("serve: flow %s: result record %s has field %s; the host reads only a db and (next N) with N a sum", hname, sym_name[R->sym], f); }
+            if (R->fty[i] == T_DB) fl_db = i; else if (!strcmp(f, "next") && tkind[R->fty[i]] == 3 && defs[telem[R->fty[i]]]->nv) fl_nxf = i; else if (bind_field(R, i, "uncount", T_BYTES, "bytes")) fl_unc = i;
+            else die("serve: flow %s: result record %s has field %s; the host reads only a db, (next N) with N a sum and (uncount bytes)", hname, sym_name[R->sym], f); }
         if (fl_db < 0 || fl_nxf < 0) die("serve: flow %s: result record %s needs (db db) and (next N) (docs/effects.md)", hname, sym_name[R->sym]);
         N = defs[telem[R->fty[fl_nxf]]]; }
     fl_ev = E; fl_nx = N; fl_on = 1;
@@ -376,6 +379,7 @@ static int apply_out(Conn *c, i64 rs, OutK *o, size_t rem) {
     size_t n0 = c->nout; int t0n = c->ntl;
     cbuf(&c->out, &c->nout, &c->capout, (u8 *)w + 8, *(i64 *)w); if (o->oblob >= 0) out_blob(c, FLD(rs, o->oblob)); lv_apply(c, rs, o);
     if (o->log >= 0) { u64 sent = c->nout - n0; for (int i = t0n; i < c->ntl; i++) sent += c->tl[i].n; lg_take(&c->lq, FLD(rs, o->log), c->peer, c->t0, sent); }
+    if (o->uncount >= 0) lm_uncount(c, FLD(rs, o->uncount)); /* --limit: hits this message shouldn't have made */
     if (hst_f && c->mclose) { c->close = 1; c->mclose = 0; } /* the framer said this message ends the connection */
     if (o != &hst_fo) { c->bready = 0; c->lim[0] = 0; } /* the message, and its spooled body, are done */
     if (used < 0) used = 0; if ((size_t)used > rem) used = rem;
@@ -560,7 +564,7 @@ static void spool_abort(struct Spool *s);
 static Conn **ready; static int *rdead, nready;
 static void rl_park_del(Conn *c);
 static void hst_unlink(Conn *c);
-static void conn_free(int ep, Conn *c) { hst_unlink(c); if (c->lq.n) lg_conn(&c->lq); free(c->lq.p); rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c->tl); free(c); }
+static void conn_free(int ep, Conn *c) { hst_unlink(c); free(c->lh); if (c->lq.n) lg_conn(&c->lq); free(c->lq.p); rl_park_del(c); if (c->flow) c->flow->c = 0; spool_abort(c->sp); lv_forget(c); if (c->rdy) for (int i = 0; i < nready; i++) if (ready[i] == c) { ready[i] = ready[--nready]; rdead[i] = rdead[nready]; break; } /* the flow finishes its calls; its answer is dropped */ ev_del(ep, c->fd); close(c->fd); free(c->in); free(c->out); free(c->tl); free(c); }
 /* connections to flush at the end of this loop turn: each at most once, so none is freed while still listed */
 static Conn hst_hc; /* the health socket's marker */
 static int cready; static int srv_ep; /* grows: a push can make every connection ready at once */
