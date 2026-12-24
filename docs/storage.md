@@ -56,7 +56,7 @@ Measured on the sandbox Xeon, loopback, one worker (`curl --data-binary @200MB`)
 
 ## Presigned URLs
 
-`(presign name target now)` is a SigV4 query-string URL for the endpoint `name` (`--endpoint s3=https://BUCKET.s3.REGION.amazonaws.com --sign s3=aws4:REGION:s3`). `target` is `"METHOD /path?query"` (encoded as on the wire); `X-Amz-Expires` defaults to 900 and may be set in the query, as may `response-content-*`. `now` is the signing time, an input the program got from the host, so the URL is a pure function of its arguments and a key no value holds, as with `mac`. Under `pure test` the URL names `NAME.test` and is signed with a fixed public key. The signature was checked against an independent SigV4 implementation (Python `hmac`/`hashlib`, same canonical request) and is byte-identical.
+`(presign name target now)` is a SigV4 query-string URL for the endpoint `name` (`--endpoint s3=https://BUCKET.s3.REGION.amazonaws.com --sign s3=aws4:REGION:s3`). `target` is `"METHOD /path?query"` (encoded as on the wire); `X-Amz-Expires` defaults to 900 and may be set in the query, as may `response-content-*`. `now` is the signing time, an input the program got from the host, so the URL is a pure function of its arguments and a key no value holds, as with `mac`. Under `pure test` the URL names `NAME.test` and is signed with a fixed public key. Lines after the query, `"\ncontent-length: 1000\ncontent-type: application/pdf"`, are headers the request must send exactly (lower case, sorting before `host`, at most four): an upload URL made that way takes one file of that size and type. The signature was checked against an independent SigV4 implementation (Python `hmac`/`hashlib`, same canonical request) and is byte-identical.
 
 ## Proofs and tests
 

@@ -285,6 +285,10 @@
     (deny (s) 0)))))
 
 ; ---- proofs
+;; headers the upload must send are signed with the URL (the signature is what an independent SigV4 implementation gives)
+(test storage-presign-headers
+  (bytes.eq (presign "s3" "PUT /teams/1/a.pdf?X-Amz-Expires=600\ncontent-length: 1000\ncontent-type: application/pdf" 1700000000000)
+    "https://s3.test/teams/1/a.pdf?X-Amz-Expires=600&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=TEST%2F20231114%2Ftest%2Fs3%2Faws4_request&X-Amz-Date=20231114T221320Z&X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost&X-Amz-Signature=0d399f78b3271f9dac7e8c849f3f171206bc5e7b6e39be7fc0b11aed95258b5b"))
 ; a private file is readable only by its owner: decide allows nobody else, whatever the database holds
 (prove storage-private-owner-only ((d db) viewer id)
   (or (not (storage.allowed (storage.decide d viewer id))) (or (!= (storage.public d id) 0) (and (>= viewer 0) (== (storage.owner d id) viewer)))))
