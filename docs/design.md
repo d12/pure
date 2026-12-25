@@ -168,7 +168,7 @@ expr: int | "string" | var | (if c t e) | (let x v body) | (and a b ...) | (or a
 keyed primitives: (blake3 s) 32-byte hash; (mac name msg) HMAC-SHA256 under the runtime-held key name (pure serve --key); (mac-sha1 name msg) HMAC-SHA1 under the same key, for tokens a peer fixed on SHA-1 (Rails' message_verifier);
   (encrypt name ctx plain), (decrypt name ctx c) AES-256-GCM under a runtime-held key, deterministic, bound to ctx, rotation (docs/encryption.md);
   (gcm-seal name nonce12 msg), (gcm-open name nonce12 c) AES-256-GCM under the held key's first 32 bytes as they are, for formats shared with the system a port replaces (Rails' encrypted cookies): c = ciphertext tag16; open answers 01 plain or "";
-  (decrypt-hkdf384 name salt info c) Lockbox's column encryption, for imports (docs/import.md);
+  (decrypt-hkdf384 name salt info c), (encrypt-hkdf384 name salt info m) Lockbox's column encryption, for imports and going back (docs/import.md); the nonce is derived from the key and the message, so sealing is a function;
   (sign name msg) ES256 (P-256, r || s, 64 bytes; RFC 6979 deterministic outside pure serve, hedged under it) under the runtime-held EC key name (--key NAME=PEM);
   (public-key name) that key's public point (65 bytes, 04 X Y)
   (sig-verify key msg sig) 1 if sig is valid for msg under a public key: "R" be16(len n) n e (RS256) "E" 04 X Y (ES256) or "D" and 32 bytes (Ed25519); else 0 (lib/jwt.pure builds keys from JWKs)

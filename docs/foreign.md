@@ -88,6 +88,7 @@ Each wrapper checks what the library hands back before Pure sees it. A failure s
 | `encrypt` | len p + 33, first byte 01; `(decrypt n x (encrypt n x p)) = 01 ++ p` | enc_prim opens everything it seals |
 | `decrypt` | "" or len c − 32, first byte 01 or 02 | by construction |
 | `decrypt-hkdf384` | "" or len c − 27, first byte 01 | by construction |
+| `encrypt-hkdf384` | len m + 28 for an info of at most 256 bytes, else "" | by construction |
 
 The prover side is `fx_smt_call` in `src/db.c`. Each primitive is an uninterpreted function of its arguments,
 and its value is made canonical to exactly what the contract allows: a length, a leading byte, or a 0/1 result.

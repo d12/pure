@@ -14,7 +14,7 @@ cd out && DATABASE_URL=... PURE_HOME=~/pure PURE_DB=/var/lib/pure.new LOCKBOX_KE
 ```
 
 1. **Export.** One `\copy (SELECT cols... FROM T ORDER BY pk) TO 'T.copy'` per table in text format, with `DateStyle ISO`, `TimeZone UTC` and hex `bytea`. Take it from a replica or with the app stopped.
-2. **Load.** `pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]` reads each file a line at a time (`-` is standard input), calls the row function, and commits every N rows (default 20000, sooner once a batch has read 64 MB) durably. Before the first row it stamps empty tables (a pending migration refuses the load); after the last it runs `T.valid` over every table. A refused line is printed with its number and reason and skipped; any refusal makes the exit status 1. Each file's line ends with the SHA-256 of what was read, to compare with the export.
+2. **Load.** `pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N] [--no-valid]` reads each file a line at a time (`-` is standard input), calls the row function, and commits every N rows (default 20000, sooner once a batch has read 64 MB) durably. Before the first row it stamps empty tables (a pending migration refuses the load); after the last it runs `T.valid` over every table (`--no-valid` leaves that out, for a small load into a large database whose rows something else checks). A refused line is printed with its number and reason and skipped; any refusal makes the exit status 1. Each file's line ends with the SHA-256 of what was read, to compare with the export.
 3. **Check.** Compare each table's saved count with `SELECT count(*)` and the input hash with `sha256sum T.copy`. `pure migrate FILES --db DIR --check --key ...` reruns `T.valid` at any time.
 4. **Round trip.** Each table also gets `dump.T` (a row as a COPY line again, written by the `pg.w-*` writers in `lib/pgcopy.pure`) and `dump.all`. Dumping the loaded database and diffing it with the export names every column the mapping changes; `tools/replay.py` does this for every trace (`docs/porting-equivalence.md`).
 5. **Serve** the new directory (`pure serve --db`); keep the Postgres dump until the app has run on Pure for a while.
@@ -44,6 +44,37 @@ python3 tools/pgmove.py apply D E2 --db new ... ; python3 tools/pgmove.py check 
 - **What the mapping folds** is reported, not hidden: `folds.txt` counts, for each text, boolean or id column, the rows that are NULL and those that are `""`, `false` or 0 when a column has both (the program reads them alike), and the time columns with digits below a millisecond. Keep the export: it is the archive of those.
 - **Catching up.** `delta` merges two exports, both ordered by key, into rows to cut (as they were) and rows to put. `cut.T` refuses when the stored row is not what the older export said, so a delta can be applied only to the database it belongs to. All cuts come before all puts, so a unique value may move from one row to another. A join table without an id is named with `--join` (every column is its key).
 
+### The last catch-up, in seconds
+
+`delta` and `check` read everything, twice, while the old application is stopped. `follow` reads what changed:
+
+```
+DATABASE_URL=... python3 tools/pgmove.py follow E1 E2 --sql ... --sql ... --db new --app "$APP" --key ...   # E2 is what the next follow starts from
+```
+
+- **What changed** comes from Postgres itself. Every row version carries the transaction that wrote it (`xmin`), and `export` keeps the oldest transaction still open in its snapshot (`horizon`): a version older than that was in the export, so only `age(xmin) <= age(horizon)` is read. That takes a scan of each table, but nothing leaves Postgres except the rows written since. No trigger, publication or replication slot is added to the database.
+- **What was deleted** leaves no version behind. After the changed rows are cut from the Pure database, each table's count must equal Postgres's count of unchanged rows; only for a table where it does not are the ids read, and `gap.T` names the rows that are gone.
+- **It ends in a check**: every row written is compared column by column, and every table's count and every sequence, against the same snapshot. Rows that did not change were compared by the full `check` of the export it started from, so run that once before.
+- Run it as often as wanted with the application up (each run leaves less for the next), then once more with it stopped. A run that is interrupted is run again from the same `E1`.
+- The horizon is a transaction id: `follow` needs the same Postgres server the export read (or a physical replica), not a dump restored elsewhere, and a horizon less than 2 billion transactions old.
+
+## Going back
+
+After the switch, new writes land only in the Pure database. `back` carries them to the Postgres the application came from, so that the old application can be started again without losing them:
+
+```
+DATABASE_URL=... python3 tools/pgmove.py back STATE --db new --app "$APP" --key ... --cols out/app.back.tsv --start   # after the last follow, before the program starts
+DATABASE_URL=... python3 tools/pgmove.py back STATE --db new --app "$APP" --key ... --cols out/app.back.tsv           # every minute, beside the running program
+```
+
+- `pure changes` (`docs/query.md`) hands the generated `back.row` each key committed since the last run, and `back.row` answers with the row as it is now, or that it is gone, or a table's id numbering. The rows and the commit they stand for (schema `pure_back`) are written in one Postgres transaction. A run that fails or is repeated therefore changes nothing it should not: rows are states, not steps.
+- Only a column whose value differs *as the program reads it* is written. A row the program never touched keeps its microseconds and its NULLs; a column it did change gets the program's value.
+- Lockbox columns are sealed again under the Lockbox key (`lockbox.seal`: the `encrypt-hkdf384` primitive, with the attribute's padding), so the Rails app opens them. `OUT.back.tsv`, written by the generator, says which columns go where.
+- Triggers and foreign keys are off while it writes (`SET session_replication_role = replica`, which the database user must be allowed to do: `--start` tries it), since rows arrive in key order, not in the order they were made. A row that Postgres refuses (a constraint the program doesn't have) is named, everything else is written, and the run exits 1 without moving on, so the next run tries again. Foreign keys that lead nowhere are printed as notes.
+- Exit status 3: the log no longer reaches back to the last run (`back` was off for a long time), or the database was restored to an earlier commit. `--all` compares every row instead of the changed ones.
+- Tables only the program has are not carried. Neither is anything outside the tables, such as waiting background jobs: that is the application's to do (`crux-app-pure/jobsback.rb` for Sidekiq).
+- `check STATE_EXPORT --only out/app.back.tsv` compares a fresh export with the Pure database afterwards, both stopped.
+
 `tests/pgmove.py` runs all of it against a Postgres, with edited, deleted and swapped rows; `tools/pgfill.py` fills a scratch database of any size from a schema (escapes, NULLs, extremes, microseconds).
 
 ## Row functions
@@ -62,7 +93,7 @@ A row function is the app's own mapping, in Pure: `((d db) (line bytes)) pg.row`
 | `pg.bytea l i` | bytea (hex output): the bytes | `""` |
 | `pg.null l i`, `pg.raw l i`, `pg.cols l` | NULL test, the column as written, column count | |
 
-A Lockbox column (`NAME_ciphertext`, base64 of nonce, ciphertext and tag) is opened with `(lockbox.open KEY table column pad text)`: `(ok plain)` or `(bad)`. The primitive behind it, `(decrypt-hkdf384 name salt info value)`, is AES-256-GCM under HKDF-SHA384 of the key the runtime holds for `name`, which is Lockbox's key per table and column; a key file of 64 hex digits (`LOCKBOX_MASTER_KEY`) is decoded as Lockbox does. `pad` is the attribute's padding size (`padding: 4096` for Crux's medical payload), 0 for none. The plaintext then goes into an `(encrypted ...)` field and is encrypted again under Pure's own key (`docs/encryption.md`), so the Lockbox key is needed only for the load.
+A Lockbox column (`NAME_ciphertext`, base64 of nonce, ciphertext and tag) is opened with `(lockbox.open KEY table column pad text)`: `(ok plain)` or `(bad)`. The primitive behind it, `(decrypt-hkdf384 name salt info value)`, is AES-256-GCM under HKDF-SHA384 of the key the runtime holds for `name`, which is Lockbox's key per table and column (`(encrypt-hkdf384 name salt info value)` seals a value the same way, for Going back); a key file of 64 hex digits (`LOCKBOX_MASTER_KEY`) is decoded as Lockbox does. `pad` is the attribute's padding size (`padding: 4096` for Crux's medical payload), 0 for none. The plaintext then goes into an `(encrypted ...)` field and is encrypted again under Pure's own key (`docs/encryption.md`), so the Lockbox key is needed only for the load.
 
 ## What the generator decides
 

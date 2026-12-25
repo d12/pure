@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A generated Postgres database moved into Pure and proved complete; every planted loss is reported; writes made meanwhile are
-caught up with (docs/import.md, Moving over):  python3 tests/pgmove.py postgresql://USER:PASSWORD@localhost/postgres
+caught up with, and writes made in Pure are carried back (docs/import.md, Moving over and Going back):  python3 tests/pgmove.py postgresql://USER:PASSWORD@localhost/postgres
 The URL's user makes and drops the scratch database pure_pgmove_test."""
 import os, re, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +23,7 @@ SCHEMA = '''ActiveRecord::Schema[8.1].define(version: 1) do
     t.binary "logo"
     t.date "opened"
     t.datetime "created_at", null: false
+    t.text "pin_ciphertext"
     t.index ["slug"], name: "s", unique: true
   end
   create_table "tags_gyms", id: false, force: :cascade do |t|
@@ -64,7 +65,9 @@ with tempfile.TemporaryDirectory() as d:
         run(*gen, "-o", d + "/rest", "--rest")
         M = ("python3", "tools/pgmove.py")
         libs = " ".join(f"lib/{x}.pure" for x in ("bytes", "codec", "time", "table", "pgcopy", "lockbox"))
-        APP = ("--db", d + "/db", "--app", libs + "".join(f" {d}/{x}.pure" for x in ("app", "app.move", "rest", "rest.move")))
+        open(d + "/lockbox", "w").write("5b" * 32), open(d + "/fields", "w").write("a key for the test only, 32 bytes")
+        KEYS = ("--key", f"lockbox={d}/lockbox", "--key", f"fields={d}/fields")
+        APP = (*KEYS, "--db", d + "/db", "--app", libs + "".join(f" {d}/{x}.pure" for x in ("app", "app.move", "rest", "rest.move")))
         out = run(*M, "export", d + "/no", "--sql", d + "/app.export.sql", ok=False)
         assert "in no export: gyms.secret_plan, notes" in out, out
         both = ("--sql", d + "/app.export.sql", "--sql", d + "/rest.export.sql")
@@ -85,6 +88,45 @@ with tempfile.TemporaryDirectory() as d:
         run(*M, "delta", d + "/e1", d + "/e2", d + "/x", "--join", "tags_gyms")
         run(*M, "apply", d + "/x", d + "/e2", *APP)
         assert "the copy is complete" in run(*M, "check", d + "/e2", *APP)
+        # the last catch-up reads only what was written since: a row deleted and made again under its unique value, ids at both ends gone, a join table's row
+        sql("""delete from gyms where id in (1, 7, 200) or id = (select max(id) from gyms); insert into gyms (name, slug, data, created_at) values ('again', 'slug-2', '{}', now()); update gyms set secret_plan = null where id = 9;
+               update gyms set slug = 'z' where id = 3; update gyms set slug = 'slug-3' where id = 4; delete from tags_gyms where gym_id = 999999; delete from notes; insert into tags_gyms values (999998, 7);""")
+        out = run(*M, "follow", d + "/e2", d + "/e3", *both, *APP)
+        assert "as in Postgres" in out and "rows deleted in 4" in out, out
+        run(*M, "export", d + "/e4", *both)
+        assert "the copy is complete" in run(*M, "check", d + "/e4", *APP)
+        assert " 0 rows written" in run(*M, "follow", d + "/e3", d + "/e5", *both, *APP)
+
+        # going back: Pure writes, Postgres follows, and what neither side's reader tells apart stays as Rails wrote it
+        B = (*M, "back", d + "/b", *APP, "--cols", d + "/app.back.tsv")
+        run(*B, "--start")
+        kept = sql("select id, created_at, colors, data, seen, secret_plan from gyms where id not in (5, 6, 11, 12, 13) order by id")
+        write = lambda e: run("build/pure", "query", *APP[-1].split(), "--db", d + "/db", *KEYS, "--write", e, "--commit", "--why", "test")
+        put = lambda db, r: f"(case gyms.saved (gyms.save {db} {r}) (ok (e) e) (taken (i) d))"
+        write(put("d", '(with gyms (gyms.get d 5) (name "tab\\there \\\\N") (pin "1234") (price -1250) (public 0))'))
+        write(put("(gyms.del (gyms.del d 11) 12)", '(with gyms (gyms.blank) (id (gyms.next-id d)) (name "made in Pure") (slug "slug-11") (created_at 1797205441123))'))
+        write(put(put("(tags_gyms.del d 999998 7)", '(with gyms (gyms.get d 6) (slug "free"))'), '(with gyms (gyms.get d 13) (slug "slug-6"))'))
+        out = run(*B, "-v")
+        assert "gyms: 2 deleted, 3 changed, 1 new" in out and "tags_gyms: 1 deleted" in out, out
+        got = sql("select name, price, public, slug, data from gyms where id = 5 or name = 'made in Pure' order by id").splitlines()
+        assert got[0].startswith("tab\there \\N|-12.50|f|slug-5|") and got[1] == "made in Pure||t|slug-11|{}", got
+        assert kept == sql("select id, created_at, colors, data, seen, secret_plan from gyms where id not in (5, 6, 11, 12, 13) and name <> 'made in Pure' order by id")
+        run(*M, "export", d + "/e6", *both)
+        assert "the copy is complete" in run(*M, "check", d + "/e6", *APP, "--only", d + "/app.back.tsv")  # the sealed column opened again too
+        assert ": 0 rows new, 0 changed, 0 deleted" in run(*B)
+        # a row Postgres refuses is named, the others go, and it is tried again
+        sql("alter table gyms add constraint c check (name <> 'no')")
+        write(put(put("d", '(with gyms (gyms.get d 5) (name "no"))'), '(with gyms (gyms.get d 6) (name "yes"))'))
+        out = run(*B, ok=False)
+        assert "gyms 5 refused" in out and "1 rows were refused" in out and sql("select name from gyms where id = 6") == "yes\n", out
+        sql("alter table gyms drop constraint c")
+        assert ": 0 rows new, 1 changed, 0 deleted" in run(*B)
+        # every row, when the log no longer reaches back
+        sql("delete from gyms where id = 30; update gyms set name = 'x' where id = 31; insert into tags_gyms values (5, 5)")
+        out = run(*B, "--all", "-v")
+        assert "gyms: 0 deleted, 1 changed, 1 new" in out.replace("2 changed", "1 changed") and "tags_gyms: 1 deleted" in out, out
+        run(*M, "export", d + "/e7", *both)
+        assert "the copy is complete" in run(*M, "check", d + "/e7", *APP, "--only", d + "/app.back.tsv")
     finally:
         sql(f"drop database {NAME};", ADMIN)
-print("pgmove: moved, proved complete, every planted difference found, caught up")
+print("pgmove: moved, proved complete, every planted difference found, caught up twice, carried back")

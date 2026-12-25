@@ -14,6 +14,7 @@
 (prove decrypt-tags-the-key ((x bytes) (c bytes)) (let p (decrypt "k" x c) (or (== (len p) 0) (or (== (bget p 0 0) 1) (== (bget p 0 0) 2)))))
 (prove gcm-seal-adds-a-tag ((iv bytes) (m bytes)) (== (len (gcm-seal "k" iv m)) (if (== (len iv) 12) (+ (len m) 16) 0)))
 (prove gcm-open-tags ((iv bytes) (c bytes)) (let p (gcm-open "k" iv c) (or (== (len p) 0) (and (== (len p) (- (len c) 15)) (== (bget p 0 0) 1)))))
+(prove encrypt-hkdf384-adds-28 ((s bytes) (i bytes) (m bytes)) (== (len (encrypt-hkdf384 "k" s i m)) (if (<= (len i) 256) (if (>= (len i) 0) (+ (len m) 28) 0) 0)))
 ; nothing more is assumed: the library could return any 32 bytes
 (prove wrong-hmac-is-zero ((k bytes) (m bytes)) (== (bget (hmac-sha256 k m) 0 0) 0))
 
@@ -28,6 +29,7 @@
 (test sign-then-verify (let s (sign "vapid" "payload") (and (== (sig-verify (es256-key "vapid") "payload" s) 1) (== (sig-verify (es256-key "vapid") "payloaD" s) 0))))
 (test sign-deterministic-under-test (bytes.eq (sign "k" "m") (sign "k" "m")))
 (test encrypt-roundtrip (bytes.eq (decrypt "f" "ctx" (encrypt "f" "ctx" "secret")) "\x01secret"))
+(test hkdf384-roundtrip (bytes.eq (decrypt-hkdf384 "f" "salt" "info" (encrypt-hkdf384 "f" "salt" "info" "secret")) "\x01secret"))
 (test hmac-rfc4231-2 (bytes.eq (bytes.hex (hmac-sha256 "Jefe" "what do ya want for nothing?")) "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
 (test gcm-spec-2 (bytes.eq (bytes.hex (aes128gcm (bytes.unhex "00000000000000000000000000000000") (bytes.unhex "000000000000000000000000") (bytes.unhex "00000000000000000000000000000000")))
   "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"))

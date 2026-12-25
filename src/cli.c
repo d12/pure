@@ -897,7 +897,7 @@ static const char image_magic[8] = { 'P', 'U', 'R', 'E', 'I', 'M', 'G', '1' };
 static void iput(Buf *b, i64 v) { int32_t x = (int32_t)v; bput(b, &x, 4); }
 static void iputs(Buf *b, const int *a, int n) { for (int i = 0; i < n; i++) iput(b, a ? a[i] : 0); }
 static int image_crypto(const u8 *keep, Def *root) { /* the closure reaches crypto (AWS-LC) or a fetch (TLS) */
-    static const char *cx[] = { "mac", "presign", "sig-verify", "sign", "public-key", "hmac-sha256", "sha256", "sha256-more", "sha256-end", "md5", "hmac-md5", "sha1", "hmac-sha1", "mac-sha1", "p256-ecdh", "p256-public", "aes128gcm", "encrypt", "decrypt", "decrypt-hkdf384", "gcm-seal", "gcm-open", 0 };
+    static const char *cx[] = { "mac", "presign", "sig-verify", "sign", "public-key", "hmac-sha256", "sha256", "sha256-more", "sha256-end", "md5", "hmac-md5", "sha1", "hmac-sha1", "mac-sha1", "p256-ecdh", "p256-public", "aes128gcm", "encrypt", "decrypt", "decrypt-hkdf384", "encrypt-hkdf384", "gcm-seal", "gcm-open", 0 };
     for (int i = 0; cx[i]; i++) { int y = intern(cx[i], strlen(cx[i])); if (keep[y]) return 1; }
     Def *O = cli_rec(root->rty); for (int i = 0; O && i < O->nf; i++) if (!strcmp(sym_name[O->fname[i]], "fetch")) return 1;
     return 0;
