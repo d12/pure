@@ -13,6 +13,11 @@ PURE      := build/pure
 SRCS     := $(wildcard src/*.c)
 # Cached machine code is keyed by this: a compiler whose sources differ never reuses another's code.
 BUILD_ID := $(shell cat $(SRCS) tools/aws-lc.sh | cksum | cut -d' ' -f1)
+# Proof verdicts are keyed by this instead: every source but those that only serve, store, ship or print, whose code no
+# proof and no sampled run of a claim can enter.  A new file counts until it is listed here.
+PROVE_NO := $(addprefix src/,$(addsuffix .c,host hostops hostlog live limit reload client dbnet dbstore backup migrate query changes calls cli blob sign tls foreign_tls elf macho wasm fmt lsp map drivers dap debug))
+PROVE_ID := $(shell cat $(filter-out $(PROVE_NO),$(SRCS)) tools/aws-lc.sh | cksum | cut -d' ' -f1)
+IDS      := -DPURE_BUILD_ID=$(BUILD_ID)ULL -DPURE_PROVE_ID=$(PROVE_ID)ULL
 # AWS-LC, the vetted crypto and TLS behind src/foreign.c (docs/foreign.md): fetched once at the pinned version and
 # hash in tools/aws-lc.sh, built into build/aws-lc/TARGET (cmake; about 25 s).  -DPURE_OWN_CRYPTO builds without it.
 FX        = build/aws-lc/$(1)
@@ -52,18 +57,18 @@ build/deptrace.so: tools/deptrace.c
 
 $(PURE): $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) -Werror=implicit-function-declaration $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host)
+	+$(CC) $(CFLAGS) $(LTO) -Werror=implicit-function-declaration $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host)
 
 # The runtime alone, for programs pure build compiles (src/cli.c, image_write): the same source with PURE_RT, so
 # main only runs an appended image, and the linker drops the reader, compiler and prover it no longer reaches.
 RT_FLAGS = -DPURE_RT -ffunction-sections -fdata-sections
 build/pure-rt: $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
 # and without AWS-LC, for programs that reach no crypto primitive and no fetch (it refuses any other image)
 build/pure-rt-lite: $(SRCS)
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
 # Pure Draw on this machine: server, database (build/draw-db) and live rooms at http://localhost:$(PORT)/
@@ -110,16 +115,16 @@ check: test prove
 # ARM64 build, for running under qemu-aarch64 on x86-64 hosts.
 arm64: build/aws-lc/a64/libcrypto.a
 	@mkdir -p build
-	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
-	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
-	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -static -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
+	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) $(IDS) -static -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) $(IDS) -static -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -static -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
 
 # macOS (Apple silicon) from Linux: zig cc carries the Darwin headers and libSystem stubs, so this compiles
 # and links the real port (src/os.c, the MAP_JIT path) without a Mac.  It cannot run here: docs/macos.md.
 ZIG ?= zig
 macos: build/aws-lc/macos/libcrypto.a
 	@mkdir -p build
-	$(ZIG) cc -target aarch64-macos -O2 -w -Werror=implicit-function-declaration $(call FX_FLAGS,macos) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-macos src/pure.c $(call FX_LIBS,macos)
+	$(ZIG) cc -target aarch64-macos -O2 -w -Werror=implicit-function-declaration $(call FX_FLAGS,macos) $(IDS) -o build/pure-macos src/pure.c $(call FX_LIBS,macos)
 
 # src/blake3.c against the official test vectors.
 blake3-check:
@@ -170,7 +175,7 @@ dbstore-check: build/aws-lc/host/libcrypto.a
 SAN := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment
 asan: build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	$(CC) $(SAN) -w $(call FX_FLAGS,host) -DPURE_BUILD_ID=$(BUILD_ID)ULL -o build/pure-asan src/pure.c $(call FX_LIBS,host)
+	$(CC) $(SAN) -w $(call FX_FLAGS,host) $(IDS) -o build/pure-asan src/pure.c $(call FX_LIBS,host)
 
 # Coverage-guided fuzzing (tests/fuzz.c, in-tree, no libFuzzer) of everything that reads bytes Pure did not
 # write: HTTP requests, node-log and dbstore recovery, backup restore.  FUZZ_SECS per target; inputs that
@@ -179,7 +184,7 @@ FUZZ_SECS ?= 60
 FUZZ_TARGETS ?= http dbfile dbstore backup
 build/fuzz: tests/fuzz.c tests/fuzz-cov.c $(SRCS)
 	@mkdir -p build
-	$(CC) $(SAN) -w -fsanitize-coverage=trace-pc -DPURE_OWN_CRYPTO -DPURE_BUILD_ID=$(BUILD_ID)ULL -c -o build/fuzz.o tests/fuzz.c
+	$(CC) $(SAN) -w -fsanitize-coverage=trace-pc -DPURE_OWN_CRYPTO $(IDS) -c -o build/fuzz.o tests/fuzz.c
 	$(CC) $(SAN) -c -o build/fuzz-cov.o tests/fuzz-cov.c
 	$(CC) $(SAN) -o $@ build/fuzz.o build/fuzz-cov.o
 fuzz: build/fuzz

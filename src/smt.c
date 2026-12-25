@@ -709,15 +709,15 @@ static H prove_deps(Def *p, H *full) {
     merkle(p); bput(&kb, &p->mk, 16); *full = hbytes(kb.p, kb.n); free(kb.p); return k;
 }
 typedef struct { H k; int r; char *cex; } PV; static PV *pv; static int npv, cappv;
-/* Verdicts persist across runs in $PURE_CACHE/proofs under the proof key and the compiler (PURE_BUILD_ID, which covers
- * the encoder and the solver).  The key names the claim's whole closure and every summary it may assume, so a recorded
+/* Verdicts persist across runs in $PURE_CACHE/proofs under the proof key and PURE_PROVE_ID (the compiler's sources less
+ * those no proof enters: the Makefile's PROVE_NO).  The key names the claim's whole closure and every summary it may assume, so a recorded
  * verdict is a fact about exactly this code: proved, bounded and refuted are kept.  Unknown and outside the fragment are
  * kept too: each is a failure wherever it is read, so a recorded one can never let a claim pass, and asking the solvers
  * again with the same closure spends their whole budget (20 s per claim on crux-app-pure's codec claims) to answer the same.
- * PURE_PROOF_RETRY=1 asks them again (after a solver change that keeps PURE_BUILD_ID, or on a faster machine).
+ * PURE_PROOF_RETRY=1 asks them again (after a solver change that keeps PURE_PROVE_ID, or on a faster machine).
  * record: key 16, verdict 4, model length 4, model.  PURE_PROOF_CACHE=off (any value) proves everything again. */
 static int pcx_on = -1; static u64 pcx_hits, pcx_open; /* pcx_open: unknown or outside-fragment verdicts reused */
-static H pcx_key(H k) { u8 b[25]; memcpy(b, &k, 16); u64 bid = PURE_BUILD_ID; memcpy(b + 16, &bid, 8); b[24] = 'P'; return hbytes(b, 25); }
+static H pcx_key(H k) { u8 b[25]; memcpy(b, &k, 16); u64 bid = PURE_PROVE_ID; memcpy(b + 16, &bid, 8); b[24] = 'P'; return hbytes(b, 25); }
 static void pcx_put(H k, int r, const char *cex);
 static void pcx_load(void) {
     pcx_on = pack_on && !getenv("PURE_PROOF_CACHE"); if (!pcx_on) return;
