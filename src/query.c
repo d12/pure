@@ -34,10 +34,6 @@ static void q_print(i64 v, int t) {
 }
 static int q_eval(const char *s, size_t n) { /* in a child: prints the value or why there is none */
     int t; Def *d = q_compile(s, n, &t); if (!d) return 0;
-    if (getenv("PURE_EXEC_TRACE")) { /* traced code (never inlined) marks what ran: tools/replay.py reruns a trace only when that changed */
-        compile_def(d, 1); volatile u8 *tr = (u8 *)TRACE; int nc = closure(d->sym); for (int i = 0; i < nc; i++) tr[tc_out[i]] = 0;
-        i64 v = ((i64(*)(i64))d->code[1])(q_root); int h = 0; for (int i = 0; i < nc; i++) if (tr[tc_out[i]] && tc_out[i] != d->sym) tc_hit[h++] = tc_out[i];
-        exec_note(tc_hit, h); q_print(v, t); return 1; }
     i64 v = ((i64(*)(i64))d->code[0])(q_root); q_print(v, t); return 1;
 }
 static void q_form(const char *s, size_t n) {
@@ -104,7 +100,6 @@ static int query_main(int argc, char **argv) {
     if ((commit || why) && !wexpr) die("query: --commit and --why go with --write EXPR");
     if (dn_paddr && !wexpr) die("query: --primary is for --write (reads use a replica's or server's own directory)");
     mac_serving = 1; double tc0; compile_all(0, &tc0);
-    if (getenv("PURE_EXEC_TRACE")) compile_all(1, 0); /* once, before the forms' children fork (tools/replay.py --one-process sends thousands) */
     if (wexpr) { if (first >= 0 || at || audit) die("query: --write takes one expression and no --at or --audit"); return q_write(dir, wexpr, commit, why, lock_s); }
     q_root = dbstore_open(dir, 0, 0, at, 1);
     fprintf(stderr, "query: %s at seq %llu\n", dir, (unsigned long long)dbs->seq);

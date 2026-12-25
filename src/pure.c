@@ -153,6 +153,7 @@ static const char *dbg_rec; static void dbg_record(Def *e, int ix, i64 v, u64 se
 static void usage(void); static int dbg_main(int argc, char **argv); static int dap_main(void);
 #include "query.c"
 #include "changes.c"
+#include "calls.c"
 #include "wasm.c"
 #include "fmt.c"
 static int is_pure(const char *s);

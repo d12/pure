@@ -4,21 +4,22 @@
   python3 tools/replay.py --sql crux-app-pure/schema.sh --app crux-app-pure/replay.pure TRACE.json|DIR... [--json] [--keep DIR]
       [--ignore-json PATH]... [--ignore-col TABLE.COLUMN]...
 
-For each trace:
-  1. the rows before the request are loaded into a new database with `pure load` and the port's row functions;
-  2. the request runs through the port (`pure query`, its adapter's replay.run: framework/replay.pure), at the trace's
-     clock, as the trace's user, and the port answers its response and every table after it (dump.all);
-  3. the rows Rails left are loaded too and dumped the same way, so both sides pass through the same readers;
+Traces are JSON files, directories of them, or one pack (tools/replaypack.py: a repository can hold a whole suite in a
+few MB).  For each trace, in one long-lived `pure calls` process per core:
+  1. the rows before the request go through the port's row functions into a database value;
+  2. the request runs through the port (its adapter's replay.run: framework/replay.pure), at the trace's clock, as the
+     trace's user, and the port answers its response and every table after it (dump.all);
+  3. the rows Rails left are loaded and dumped the same way, so both sides pass through the same readers;
   4. compared: the status, Location, the body (as JSON when both are JSON: key order is not compared), and every row of
      every table, by column.  Separately, the rows Rails left are compared with their own dump: a difference there is
-     the row mapping losing something (fidelity), not behaviour.
-A trace is replayed only when its result could have changed (on by default; --all replays everything): each run records
-the definitions its queries executed and its row loaders can reach (PURE_EXEC_TRACE), and a rerun reuses the result while
-the trace, the compiler, every record and contract, the options, and every one of those definitions' shallow hashes
-are the same (the rule `pure test` selects by).  Results are kept in build/replay/cache.json.
+     the row mapping losing something (fidelity), not behaviour.  An answer whose hash the pack holds as a known match
+     needs no comparison.
+A trace is replayed only when its result could have changed (--all replays everything): each answer comes with the
+definitions it depends on, and a rerun reuses the result while the trace, the compiler, the options and every one of
+those definitions' shallow hashes are the same (the rule `pure test` selects by).  Results are kept in --cache FILE.
 Exit status 0 when every trace matches.  docs/porting-equivalence.md has the method.
 """
-import html, argparse, base64, functools, glob, hashlib, json, queue, os, re, secrets, shutil, subprocess, sys, tempfile
+import argparse, base64, glob, hashlib, html, json, lzma, multiprocessing, multiprocessing.connection, os, queue, re, secrets, shutil, struct, subprocess, sys, tempfile, threading, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,8 +58,8 @@ def project(text, have, want):
     """COPY rows recorded with columns `have`, cut to `want` (a subset, by name)"""
     if not text or not have or have == want:
         return text
-    ix = [have.index(c) for c in want]
-    return "".join("\t".join(f[i] for i in ix) + "\n" for f in (l.split("\t") for l in text.split("\n") if l))
+    ix = [have.index(c) if c in have else -1 for c in want]  # a column the app gained since: NULL
+    return "".join("\t".join(f[i] if i >= 0 else "\\N" for i in ix) + "\n" for f in (l.split("\t") for l in text.split("\n") if l))
 
 
 def files_of(app):
@@ -95,18 +96,14 @@ def load(files, db, tables, keys, tmp, tag):
         p = os.path.join(tmp, f"{tag}.empty")
         open(p, "w").close()
         rows = ["--rows", f"load.{next(iter(tables))}={p}"]
-    r = subprocess.run([PURE, "load", *files, "--db", db, *keys, *rows], capture_output=True, text=True, env=xenv(tmp))
+    r = subprocess.run([PURE, "load", *files, "--db", db, *keys, *rows], capture_output=True, text=True)
     if r.returncode != 0:
         return (r.stdout + r.stderr).strip()
     return None
 
 
-def xenv(tmp):
-    return dict(os.environ, PURE_EXEC_TRACE=os.path.join(tmp, "exec"))
-
-
-def query(files, db, keys, form, tmp):
-    r = subprocess.run([PURE, "query", *files, "--db", db, *keys, form], capture_output=True, text=True, env=xenv(tmp))
+def query(files, db, keys, form):
+    r = subprocess.run([PURE, "query", *files, "--db", db, *keys, form], capture_output=True, text=True)
     out = r.stdout.strip()
     if r.returncode != 0 or not out.startswith('"'):
         raise RuntimeError((r.stdout + r.stderr).strip()[-2000:])
@@ -199,44 +196,105 @@ def helpers(cols):
         out.append(f'(def rl.{t} ((s rp.st) (text bytes)) rp.st (let ls (text.split text "\\n") (for i 0 (len ls) a s (let l (get ls i "") '
                    f'(if (or (== (len l) 0) (bytes.eq l "\\\\.")) a (case pg.row (load.{t} (. rp.st d a) l) (put (d2) (new rp.st d2 (. rp.st bad a))) (skip () a) '
                    f'(bad (w) (new rp.st (. rp.st d a) (bytes.cat3 (. rp.st bad a) (bytes.cat3 "{t}: " w "\\n") "")))))))))')
-    out.append('(def rp.trace ((pre rp.st) (post rp.st) (r replay.req)) bytes (let bad (bytes.concat (. rp.st bad pre) (. rp.st bad post)) '
-               '(if (> (len bad) 0) (bytes.concat "E" bad) (bytes.cat3 "O" (replay.run (. rp.st d pre) r) (bytes.concat "\\n\\x01\\n" (dump.all (. rp.st d post)))))))')
+    ts = sorted(cols)
+    out.append("(def rl.any (i (s rp.st) (text bytes)) rp.st (if " + " ".join(f"(== i {i}) (rl.{t} s text)" for i, t in enumerate(ts)) + " s))")
+    # rp.case reads one input of `pure calls` (case_of): u32-prefixed strings, then three lists of tables (in both
+    # states, before only, after only), so rows the request left alone are loaded once
+    out.append("""(rec rp.in (s rp.st) (at int))
+(def rp.u32 ((x bytes) at) (bin.le x at 4))
+(def rp.str ((x bytes) k) bytes (let at (for i 0 k a 0 (+ (+ a 4) (rp.u32 x a))) (bytes.slice x (+ at 4) (+ (+ at 4) (rp.u32 x at)))))
+(def rp.rows ((x bytes) at (s rp.st)) rp.in (for i 0 (rp.u32 x at) r (new rp.in s (+ at 4))
+  (lets a (. rp.in at r) e (+ (+ a 8) (rp.u32 x (+ a 4))) (new rp.in (rl.any (rp.u32 x a) (. rp.in s r) (bytes.slice x (+ a 8) e)) e))))
+(def rp.case ((x bytes)) bytes
+  (lets at (for i 0 7 a 0 (+ (+ a 4) (rp.u32 x a))) base (rp.rows x at (new rp.st (db-empty) "")) pre (rp.rows x (. rp.in at base) (. rp.in s base)) post (rp.rows x (. rp.in at pre) (. rp.in s base))
+        bad (bytes.concat (. rp.st bad (. rp.in s pre)) (. rp.st bad (. rp.in s post)))
+    (if (> (len bad) 0) (bytes.concat "E" bad)
+      (bytes.cat3 "O" (replay.run (. rp.st d (. rp.in s pre)) (new replay.req (rp.str x 0) (rp.str x 1) (rp.str x 2) (rp.str x 3) (rp.str x 4) (bytes.parse-int (rp.str x 5)) (bytes.parse-int (rp.str x 6))))
+        (bytes.concat "\\n\\x01\\n" (dump.all (. rp.st d (. rp.in s post))))))))""")
     return "\n".join(out) + "\n"
 
 
-class Worker:
-    """one `pure query` console; ask() sends a form and a sentinel (1) and reads up to the sentinel's answer"""
-    def __init__(self, files, keys, d, table):
-        self.d = d
-        db = os.path.join(d, "db")  # `pure query` reads a directory; every trace builds its own database value instead
-        e = load(files, db, {table: ""}, keys, d, "empty")
-        if e:
-            sys.exit("replay: " + e[-2000:])
-        self.err = open(os.path.join(d, "stderr"), "w+")
-        self.p = subprocess.Popen([PURE, "query", *files, "--db", db, *keys], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=self.err, text=True, env=xenv(d), bufsize=1)
-
-    def ask(self, form):
-        open(os.path.join(self.d, "exec"), "w").close()
-        at = self.err.tell()
-        self.p.stdin.write(form + "\n1\n")
-        self.p.stdin.flush()
-        vals = []
-        while True:
-            l = self.p.stdout.readline()
-            if not l:
-                raise RuntimeError("pure query console exited")
-            if l.strip() == "1":
-                break
-            vals.append(l.strip())
-        self.err.seek(at)
-        err = self.err.read()
-        return (vals[-1] if vals else None), err, open(os.path.join(self.d, "exec")).read()
+u32 = struct.Struct("<I")
+lp = lambda x: u32.pack(len(x)) + x
 
 
-def trace_text(trace, a):
+def frame_of(tr, a, load_t):
+    """the trace as one input of rp.case: the request's strings, then the tables both states hold, those only before and
+    those only after (as [index, rows]), so the rows a request left alone load once"""
+    out = [lp(x if isinstance(x, bytes) else x.encode()) for x in request_parts(tr, a)]
+    both, pre, post = [], [], []
+    for i, t in enumerate(load_t):
+        x, y = tr["pre"].get(t, ""), tr["post"].get(t, "")
+        if x == y:
+            both += [(i, x)] if x else []
+        else:
+            pre += [(i, x)] if x else []
+            post += [(i, y)] if y else []
+    for l in (both, pre, post):
+        out.append(u32.pack(len(l)))
+        out += [u32.pack(i) + lp(x.encode()) for i, x in l]
+    return b"".join(out)
+
+
+class Calls:
+    """one `pure calls` process over rp.case (src/calls.c)"""
+    def __init__(self, files, keys, d):
+        self.err = open(os.path.join(d, f"stderr{os.getpid()}"), "w+")
+        self.p = subprocess.Popen([PURE, "calls", *files, *keys, "rp.case"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, bufsize=1 << 20)
+        self.names = self.frame().decode().split("\n")[:-1] if self.p.stdout.peek(1) else None
+        if self.names is None:
+            self.err.seek(0)
+            raise SystemExit("replay: " + self.err.read()[-2000:])
+
+    def get(self, n):
+        x = self.p.stdout.read(n)
+        if len(x) != n:
+            raise SystemExit("replay: pure calls stopped")
+        return x
+
+    def frame(self):
+        return self.get(u32.unpack(self.get(4))[0])
+
+    def answer(self):
+        """(answer or None after a trap, the names it depends on as a bit set, stderr)"""
+        ok = self.get(1) == b"\1"
+        out = self.frame()
+        used = self.frame()
+        err = ""
+        if not ok:
+            self.err.seek(0)
+            err = self.err.read()[-2000:]
+        return (out if ok else None), used, err
+
+
+def bodies(pack):
+    return pack.removesuffix(".xz") + ".bodies.xz"
+
+
+def body_of(name, a):
+    """the response body Rails gave a packed trace, from the pack's second file (read whole, once, when first needed)"""
+    pack, _, line = name.rpartition(":")
+    if pack not in a.bodies:
+        with lzma.open(bodies(next(x for x in a.traces if os.path.basename(x) == pack)), "rt", encoding="utf-8") as f:
+            a.bodies[pack] = f.readlines()
+    return json.loads(a.bodies[pack][int(line) - 2])
+
+
+def sources(a):
+    """(name, text) of every trace: a .json file, the .json files under a directory, or a pack (tools/replaypack.py: a
+    line of settings, then one trace a line, xz), whose traces are named PACK:LINE"""
+    for x in a.traces:
+        if x.endswith(".xz"):
+            with lzma.open(x, "rt", encoding="utf-8") as f:
+                a.trace_cols = json.loads(next(f))["cols"]
+                yield from ((f"{os.path.basename(x)}:{i}", l) for i, l in enumerate(f, 2))
+        else:
+            for t in sorted(glob.glob(os.path.join(x, "**", "*.json"), recursive=True)) if os.path.isdir(x) else [x]:
+                yield t, open(t, encoding="utf-8").read()
+
+
+def trace_text(text, a):
     """the trace as replayed: --alias applied (the cache keys this text)"""
-    text = open(trace, encoding="utf-8").read()
     for al in a.alias:
         old, _, new = al.partition("=")
         text = text.replace(old, new)
@@ -280,8 +338,8 @@ def fresh(body, tables, known, rx=UUID):
     return body, {t: [rx.sub(sub, l) for l in tables[t]] for t in sorted(tables)}
 
 
-def request_of(tr, a):
-    """the trace's request as a Pure (new replay.req ...) form"""
+def request_parts(tr, a):
+    """the trace's request as replay.req's fields: method, path, query, headers, body, now, viewer"""
     q = tr["request"]
     # the old app's own session cookie is left out (the adapter signs the user in its own way); other cookies (a
     # language preference) are passed on
@@ -296,50 +354,101 @@ def request_of(tr, a):
     if tr.get("calls"):
         hdr += "x-replay-calls: " + base64.b64encode(json.dumps(doubles_resolved(tr["calls"]), separators=(",", ":")).encode()).decode() + "\r\n"
     body = base64.b64decode(q["body_base64"]) if q.get("body_base64") else q["body"]
-    return (f"(new replay.req {pstr(q['method'])} {pstr(q['path'])} {pstr(q['query'])} {pstr(hdr)} "
-            f"{pstr(body)} {int(tr['now_ms'])} {int(tr['viewer'] or -1)})")
+    return [q["method"], q["path"], q["query"], hdr, body, str(int(tr["now_ms"])), str(int(tr["viewer"] or -1))]
 
 
-def run(trace, a, cols, files, keys, worker=None):
-    text = trace_text(trace, a)
-    res0 = {"thash": h(text.encode())}
+def request_of(tr, a):
+    """the same as a Pure (new replay.req ...) form"""
+    p = request_parts(tr, a)
+    return "(new replay.req " + " ".join(pstr(x) for x in p[:5]) + f" {p[5]} {p[6]})"
+
+
+def read(name, text, a, cols):
+    """the trace ready to replay, its result so far, and the tables Rails wrote that the port lacks"""
     tr = json.loads(text)
     # a trace may hold every table of the old app (RECORD_SQL of the whole schema); the port loads the ones it has, and a
     # write to one it lacks is reported, since it is behaviour the port cannot show yet
-    missing = sorted(t for t in tr["pre"] if t not in cols and tr["pre"][t] != tr["post"].get(t, ""))
-    tr["pre"] = {t: v for t, v in tr["pre"].items() if t in cols}
-    tr["post"] = {t: v for t, v in tr["post"].items() if t in cols}
+    if "wrote" in tr:  # from a pack: only tables with rows, and after the request only those it changed
+        tr["post"] = {**tr["pre"], **tr["post"]}
+        missing = tr["wrote"]
+    else:
+        missing = sorted(t for t in tr["pre"] if t not in cols and tr["pre"][t] != tr["post"].get(t, ""))
     for side in ("pre", "post"):  # recorded with more columns than the port keeps (--drop): keep the port's, by name
-        tr[side] = {t: project(v, a.trace_cols.get(t), cols[t]) for t, v in tr[side].items()}
-    tmp = None if worker else tempfile.mkdtemp(prefix="replay-", dir=a.keep)
-    res = {"dir": tmp, "trace": trace, "spec": tr.get("spec"), "request": f"{tr['request']['method']} {tr['request']['path']}",
-           "route": tr.get("route") or f"{tr['request']['method']} ?", "action": tr.get("action", ""), **res0}
-    err = None if worker else load(files, os.path.join(tmp, "pre"), tr["pre"], keys, tmp, "pre") or load(files, os.path.join(tmp, "post"), tr["post"], keys, tmp, "post")
+        tr[side] = {t: project(v, a.trace_cols.get(t), cols[t]) for t, v in tr[side].items() if t in cols}
+    return tr, {"trace": name, "spec": tr.get("spec"), "request": f"{tr['request']['method']} {tr['request']['path']}",
+                "route": tr.get("route") or f"{tr['request']['method']} ?", "action": tr.get("action", "")}, missing
+
+
+def run_alone(name, text, a, cols, files, keys):
+    """--per-trace: `pure load` both states into directories, then `pure query`"""
+    tr, res, missing = read(name, text, a, cols)
+    res["dir"] = tmp = tempfile.mkdtemp(prefix="replay-", dir=a.keep)
+    err = load(files, os.path.join(tmp, "pre"), tr["pre"], keys, tmp, "pre") or load(files, os.path.join(tmp, "post"), tr["post"], keys, tmp, "post")
     if err:
-        res["error"] = "load: " + err[-600:]
-        return res
-    q, req = tr["request"], request_of(tr, a)
-    form = f"(bytes.hex (replay.run d {req}))"
-    if worker:
-        chain = lambda rows: functools.reduce(lambda acc, t: f"(rl.{t} {acc} {pstr(rows[t])})", [t for t in rows if rows[t]], '(new rp.st (db-empty) "")')
-        v, err, res["exec"] = worker.ask(f"(bytes.hex (rp.trace {chain(tr['pre'])} {chain(tr['post'])} {req}))")
-        if not v or not v.startswith('"'):
-            res.pop("exec")  # a form that failed may have stopped before recording what it ran
-            res["error"] = "query: " + err.strip()[-2000:]
-            return res
-        out = bytes.fromhex(v.strip('"')).decode("utf-8", "replace")
+        return dict(res, error="load: " + err[-600:])
+    try:
+        out = query(files, os.path.join(tmp, "pre"), keys, f"(bytes.hex (replay.run d {request_of(tr, a)}))")
+        return judge(tr, res, missing, out, query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))"), a, cols)
+    except RuntimeError as e:
+        return dict(res, error="query: " + str(e))
+    finally:
+        if not a.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def worker(todo, a, cols, files, keys, load_t, kd, conn):
+    """one process: a `pure calls` answering the traces todo [(index, name, text, known)] while a thread feeds it; sends
+    [index, result, bit set].  known: {hash of an answer: its result}, so an answer judged before isn't compared again"""
+    c = Calls(files, keys, kd)
+    conn.send(c.names)
+    ready = queue.Queue(64)  # traces read and sent, waiting for their answers
+
+    def feed():
+        for i, name, text, known in todo:
+            try:
+                t = read(name, text, a, cols)
+                f = frame_of(t[0], a, load_t)
+            except Exception as e:  # a malformed trace is reported, not fatal
+                ready.put((i, name, e, None))
+                continue
+            ready.put((i, name, t, known))
+            c.p.stdin.write(lp(f))
+            c.p.stdin.flush()
+        c.p.stdin.close()
+    threading.Thread(target=feed, daemon=True).start()
+    for _ in todo:
+        i, name, t, known = ready.get()
+        if isinstance(t, Exception):
+            conn.send((i, {"trace": name, "request": "?", "route": "?", "spec": "", "error": f"replay: {t}"}, None))
+            continue
+        out, used, err = c.answer()
+        res = t[1]
+        if out is None:
+            conn.send((i, dict(res, error="query: " + err.strip()), None))  # it may have stopped before running all it depends on
+            continue
+        oh = h(out)
+        if oh in known or oh == t[0].get("out"):  # t's own: the answer that was the same when the trace was packed
+            conn.send((i, dict(known.get(oh) or dict(res, kind="same", diffs=[], out=oh), trace=name), used))
+            continue
+        out = out.decode("utf-8", "replace")
         if out.startswith("E"):
             res["error"] = "load: " + out[1:][-600:]
-            return res
-        out, _, dump = out[1:].partition("\n\x01\n")
-        rails_post = tables_of(dump)
-    else:
-        try:
-            out = query(files, os.path.join(tmp, "pre"), keys, form, tmp)
-            rails_post = tables_of(query(files, os.path.join(tmp, "post"), keys, "(bytes.hex (dump.all d))", tmp))
-        except RuntimeError as e:
-            res["error"] = "query: " + str(e)
-            return res
+        else:
+            run, _, dump = out[1:].partition("\n\x01\n")
+            try:
+                res = judge(t[0], res, t[2], run, dump, a, cols)
+            except Exception as e:
+                res["error"] = f"replay: {e}"
+        conn.send((i, dict(res, out=oh), used))
+    c.p.wait()
+    conn.close()
+
+
+def judge(tr, res, missing, out, dump, a, cols):
+    """the port's answer (replay.out) and the rows Rails left, loaded and dumped, against the trace"""
+    if tr["response"]["body"] is None:
+        tr["response"]["body"] = body_of(res["trace"], a)
+    q, rails_post = tr["request"], tables_of(dump)
     status, hx, bx, rest = out.split("\n", 3)
     headers = bytes.fromhex(hx).decode("utf-8", "replace")
     body = bytes.fromhex(bx).decode("utf-8", "replace")
@@ -387,9 +496,128 @@ def run(trace, a, cols, files, keys, worker=None):
     return res
 
 
+class Cache:
+    """Results kept between runs.  defs: the "HASH NAME" lines ever depended on; each trace (by its text's hash) has its last two
+    results, each with a bit set over defs.  A result holds while every line in its set is still a definition of the
+    program, so one test of the stale lines' bits decides it."""
+    def __init__(self, path, ctx):
+        self.path, self.ctx, self.defs, self.by = path, ctx, [], {}
+        try:
+            with open(path, "rb") as f:
+                head = json.loads(zlib.decompress(f.read(u32.unpack(f.read(4))[0])))
+                if head["ctx"] == ctx:
+                    raw, prev, w = zlib.decompress(f.read()), 0, head["width"]
+                    for k, (th, res) in enumerate(head["results"]):  # each set is stored as its difference from the one before
+                        prev ^= int.from_bytes(raw[k * w:(k + 1) * w], "little")
+                        self.by.setdefault(th, []).append((prev, res))
+                    self.defs = head["defs"]
+        except (OSError, ValueError, KeyError, struct.error, zlib.error):
+            self.defs, self.by = [], {}
+        self.at = {d: i for i, d in enumerate(self.defs)}
+
+    def take(self, cur):
+        """{trace hash: result} for the results that still hold under cur, the program's "HASH NAME" lines"""
+        stale = sum(1 << i for i, d in enumerate(self.defs) if d not in cur)
+        return {th: next(r for m, r in rs if not m & stale) for th, rs in self.by.items() if any(not m & stale for m, _ in rs)}
+
+    def table(self, names):
+        """how a bit set over names becomes one over defs: None when they are the same lines"""
+        if not self.defs:
+            self.defs, self.at = list(names), {d: i for i, d in enumerate(names)}
+        if self.defs == names:
+            return None
+        for d in names:
+            if d not in self.at:
+                self.at[d] = len(self.defs)
+                self.defs.append(d)
+        return [self.at[d] for d in names]
+
+    def put(self, th, res, used, to):
+        m = int.from_bytes(used, "little")
+        if to is not None:
+            b = bytearray(len(self.defs) // 8 + 1)
+            for i, x in enumerate(used):
+                while x:
+                    j = to[8 * i + (x & -x).bit_length() - 1]
+                    b[j >> 3] |= 1 << (j & 7)
+                    x &= x - 1
+            m = int.from_bytes(b, "little")
+        self.by[th] = [(m, res)] + [(n, r) for n, r in self.by.get(th, []) if r["out"] != res["out"]][:1]
+
+    def save(self, live):
+        rows = [(th, r, m) for th in live for m, r in self.by.get(th, [])]
+        w, prev, raw = len(self.defs) // 8 + 1, 0, bytearray()
+        for _, _, m in rows:
+            raw += (m ^ prev).to_bytes(w, "little")
+            prev = m
+        head = zlib.compress(json.dumps({"ctx": self.ctx, "width": w, "defs": self.defs, "results": [[th, r] for th, r, _ in rows]}, separators=(",", ":")).encode(), 6)
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        with open(self.path + ".tmp", "wb") as f:
+            f.write(u32.pack(len(head)) + head + zlib.compress(bytes(raw), 6))
+        os.replace(self.path + ".tmp", self.path)
+
+
+def replay_all(traces, a, cols, files, keys, kd):
+    # what a result depends on besides the definitions it used: the compiler, this tool, the schema export and the options
+    # that change a comparison
+    gen = os.path.join(kd, "rp.pure")
+    src = "".join(open(f, encoding="utf-8").read() for f in files)
+    load_t = sorted(t for t in cols if f"(def load.{t} " in src)
+    open(gen, "w").write(helpers(load_t))
+    files = files + [gen]
+    fh = lambda p: h(open(p, "rb").read())
+    ctx = h(json.dumps([fh(PURE), fh(__file__), fh(a.sql), sorted(a.trace_cols.items()), a.ignore_json, a.ignore_col, a.lockbox,
+                        [k.split("=", 1)[0] + "=" + fh(k.split("=", 1)[1]) for k in a.key], a.session_cookie, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose, a.drop_re]).encode())
+    cache = Cache(a.cache, ctx)
+    sh = subprocess.run([PURE, "shallow", *files], capture_output=True, text=True)
+    if sh.returncode:
+        sys.exit("replay: " + sh.stderr[-2000:])
+    hold = {} if a.all else cache.take({l[:33] + l[35:] for l in sh.stdout.split("\n") if l})
+    keys_of = [h(t.encode()) for _, t in traces]
+    results, todo = [None] * len(traces), []
+    for i, (n, t) in enumerate(traces):
+        r = hold.get(keys_of[i])
+        if r:
+            results[i] = dict(r, trace=n)
+        else:
+            todo.append((i, n, t, {r["out"]: r for _, r in cache.by.get(keys_of[i], [])}))
+    procs, to = {}, None
+    for k in range(min(max(1, a.jobs), (len(todo) + 19) // 20)):
+        here, there = multiprocessing.Pipe(False)
+        p = multiprocessing.Process(target=worker, args=(todo[k::max(1, min(a.jobs, (len(todo) + 19) // 20))], a, cols, files, keys, load_t, kd, there))
+        p.start()
+        there.close()
+        procs[here] = [p, None]
+    live = list(procs)
+    while live:
+        for c in multiprocessing.connection.wait(live):
+            try:
+                m = c.recv()
+            except EOFError:
+                live.remove(c)
+                procs[c][0].join()
+                if procs[c][0].exitcode:
+                    sys.exit("replay: a worker stopped")
+                continue
+            if isinstance(m, list):  # the same program in every worker: the same lines
+                procs[c][1] = m
+                to = cache.table(m)
+                continue
+            i, r, used = m
+            results[i] = r
+            if used is not None and "out" in r:
+                cache.put(keys_of[i], {k: v for k, v in r.items() if k != "trace"}, used, to)
+    if todo or len(cache.by) > len(traces):
+        if len(cache.defs) > 3 * len(sh.stdout.split("\n")):
+            cache.by, cache.defs = {}, []  # mostly lines of programs long gone: start again
+        cache.save(dict.fromkeys(keys_of) if not a.route else dict.fromkeys(list(cache.by)))
+    print(f"replay: {len(todo)} traces replayed, {len(traces) - len(todo)} reused (nothing they ran changed)", file=sys.stderr)
+    return results
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("traces", nargs="+")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, fromfile_prefix_chars="@")
+    ap.add_argument("traces", nargs="+", help="trace files, directories of them, or packs (tools/replaypack.py); @FILE: more arguments, one a line")
     ap.add_argument("--sql", required=True, help="the export tools/railsschema.py wrote (OUT.sh): table columns")
     ap.add_argument("--app", required=True, help="the port's adapter defining replay.run, with a ; load: line")
     ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at; ROUTE_REGEX@PATH only on matching routes")
@@ -410,12 +638,13 @@ def main():
     ap.add_argument("--key", action="append", default=[], metavar="NAME=FILE", help="another key the app holds (pure --key), such as a Rails verifier key from tools/railskey.py; repeatable")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
     ap.add_argument("--per-trace", action="store_true", help="the old way: two pure load and two pure query processes per trace, rows in database directories (about 20x slower; adds pure load's table validation pass)")
-    ap.add_argument("--one-process", action="store_true", help="the default (kept so scripts that pass it still work)")
+    ap.add_argument("--one-process", action="store_true", help=argparse.SUPPRESS)  # the default's old name
+    ap.add_argument("--cache", default=os.path.join(ROOT, "build", "replay", "cache"), help="where results are kept between runs (CI saves it)")
     ap.add_argument("--all", action="store_true", help="replay every trace, not only those a change can affect")
     ap.add_argument("--by-route", action="store_true", help="a table of routes instead of one line per trace: traces, same, "
                     "and the most common differences with indexes and ids folded")
     a = ap.parse_args()
-    a.one_process = not a.per_trace
+    a.bodies = {}
     if subprocess.run(["make", "-q", "build/pure"], cwd=ROOT, capture_output=True).returncode == 1:  # a stale compiler (after a pull) replays another program
         print("build/pure is older than its sources: make", file=sys.stderr, flush=True)
         subprocess.run(["make", "all"], cwd=ROOT, stdout=sys.stderr, check=True)
@@ -430,81 +659,16 @@ def main():
         keys += ["--key", f"{name}={p}"]
     for k in a.key:
         keys += ["--key", k]
-    traces = sorted(t for x in a.traces for t in (glob.glob(os.path.join(x, "**", "*.json"), recursive=True) if os.path.isdir(x) else [x]))
+    traces = [(n, trace_text(t, a)) for n, t in sources(a) if '"request":' in t]  # a job or mail trace is tools/replaywork.py's
     if a.route:
         rx = re.compile(a.route)
-        traces = [t for t in traces if rx.search(json.load(open(t, encoding="utf-8")).get("route", ""))]
-
-    # what a recorded result depends on besides its own definitions: the compiler, every record and contract (the
-    # traced definitions are compared by shallow hash, which names types without their layout), this tool, the
-    # schema export and the options that change a comparison
-    if a.one_process:
-        gen = os.path.join(kd, "rp.pure")
-        src = "".join(open(f, encoding="utf-8").read() for f in files)
-        load_t = sorted(t for t in cols if f"(def load.{t} " in src)
-        open(gen, "w").write(helpers(load_t))
-        files = files + [gen]
-    sh = [l.split(" ", 2) for l in subprocess.run([PURE, "shallow", *files], capture_output=True, text=True, check=True).stdout.split("\n") if l]
-    cur = {x[2]: x[0] for x in sh}
-    ctx = h(json.dumps([h(open(PURE, "rb").read()), sorted(x[2] + " " + x[0] for x in sh if x[1] == "r"),
-                        h(open(__file__, "rb").read()), h(open(a.sql, "rb").read()), h(open(a.trace_sql, "rb").read()) if a.trace_sql else "", a.ignore_json, a.ignore_col, a.alias,
-                        a.lockbox, [k.split("=", 1)[0] + "=" + h(open(k.split("=", 1)[1], "rb").read()) for k in a.key], a.session_cookie, a.one_process, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose, a.drop_re]).encode())
-    cpath = os.path.join(ROOT, "build", "replay", "cache.json")
-    try:
-        cache = json.load(open(cpath)) if not a.all else {}
-    except (OSError, ValueError):
-        cache = {}
-    cache = {k: v for k, v in cache.items() if v.get("ctx") == ctx}
-    reused = [0]
-
-    def one(t):
-        try:
-            th = h(trace_text(t, a).encode())
-            c = cache.get(th)
-            if c and all(cur.get(n) == x for n, x in c["x"].items()):
-                reused[0] += 1
-                return dict(c["res"], trace=t)
-            if a.one_process:
-                w = pool.get()
-                try:
-                    r = run(t, a, cols, files, keys, w)
-                finally:
-                    pool.put(w)
-            else:
-                r = run(t, a, cols, files, keys)
-        except Exception as e:  # a malformed trace is reported, not fatal
-            r = {"trace": t, "request": "?", "route": "?", "spec": "", "error": f"replay: {e}", "dir": None}
-        # a result is kept when every process it ran recorded what it executed: a query that failed may have stopped
-        # before writing its line, so only a load error (each load writes first) is kept beside a clean run
-        if (r.get("dir") or "exec" in r) and (not r.get("error") or r["error"].startswith("load:")):
-            try:
-                ex = r.pop("exec") if "exec" in r else open(os.path.join(r["dir"], "exec")).read()
-                x = {l[2:].split(" ", 1)[1]: l[2:].split(" ", 1)[0] for l in ex.split("\n") if l.startswith("X ")}
-                cache[r["thash"]] = {"ctx": ctx, "x": x, "res": {k: v for k, v in r.items() if k not in ("dir", "trace")}}
-            except OSError:
-                pass
-        r.pop("exec", None)
-        if not a.keep and r.get("dir"):
-            shutil.rmtree(r["dir"], ignore_errors=True)
-        r.pop("dir", None)
-        return r
-    pool = queue.Queue()
-    if a.one_process:
-        need = [t for t in traces if not (lambda c: c and all(cur.get(n) == x for n, x in c["x"].items()))(cache.get(h(trace_text(t, a).encode())))]
-        for k in range(min(max(1, a.jobs), len(need))):
-            pool.put(Worker(files, keys, tempfile.mkdtemp(prefix="replay-w-", dir=kd), load_t[0]))
-    with ThreadPoolExecutor(max(1, a.jobs)) as ex:
-        results = list(ex.map(one, traces))
-    while not pool.empty():
-        w = pool.get()
-        w.p.stdin.close()
-        w.p.wait()
+        traces = [(n, t) for n, t in traces if rx.search(json.loads(t).get("route", ""))]
+    if a.per_trace:
+        with ThreadPoolExecutor(max(1, a.jobs)) as ex:
+            results = list(ex.map(lambda t: run_alone(*t, a, cols, files, keys), traces))
+    else:
+        results = replay_all(traces, a, cols, files, keys, kd)
     shutil.rmtree(kd, ignore_errors=True)
-    os.makedirs(os.path.dirname(cpath), exist_ok=True)
-    with open(cpath + ".tmp", "w") as f:
-        json.dump(cache, f)
-    os.replace(cpath + ".tmp", cpath)
-    print(f"replay: {len(results) - reused[0]} traces replayed, {reused[0]} reused (nothing they ran changed)", file=sys.stderr)
     ok = [r for r in results if not r.get("error") and not r["diffs"]]
     if a.json:
         print(json.dumps({"traces": len(results), "match": len(ok), "results": results}, indent=1))
