@@ -29,7 +29,7 @@ JSON), not the document around it, whose script tags and bundle names belong to 
 **Server-rendered pages.** `--html-loose` compares HTML pages without the white space, attribute order and void-tag slashes a browser
 ignores, for pages whose Rails markup comes from a builder that indents (ActiveAdmin) rather than from a template.
 
-**Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in `--cache FILE` (build/replay/cache)
+**Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in `--cache FILE` ($PURE_CACHE/replay, else build/replay/cache)
 with the definitions it depends on, as `pure calls` reports them (docs/tooling.md): every function the request executed and
 the records, sums and contracts those name. A rerun reuses the result while the trace, the compiler, the schema export, the
 options and each of those definitions' shallow hashes are unchanged: the rule `pure test` selects by. An edit to one handler
@@ -41,6 +41,8 @@ frame per trace: the rows go through the port's `load.T` functions into a databa
 are dumped. All 9,600 requests of Crux's suite: 37 s with raw traces, against about 3 min 40 s with a `pure query` console
 per core before (sandbox Xeon, 4 cores), with identical results. `--per-trace` starts `pure load` and `pure query` for every
 trace, which adds one thing: `pure load`'s validation of whole tables.
+
+A request the port answers differently on purpose is left out by `--skip SPEC_REGEX`; an `@FILE` of options takes `#` comments to say why.
 
 **A pack in the repository.** `tools/replaypack.py` writes traces into one `.xz` with the columns the port reads and each
 distinct table state once, and refuses secrets, live ids and mail addresses outside example domains. Given the results of a replay

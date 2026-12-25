@@ -36,6 +36,7 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
           ${{ env.PURE_CACHE_DIR }}/verify.json
+          ${{ env.PURE_CACHE_DIR }}/replay
         key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: pure-results-v1-${{ inputs.scope }}-
     - if: "contains(fromJSON('[\"pull_request_target\",\"workflow_run\"]'), github.event_name)"
@@ -47,6 +48,7 @@ runs:
           ${{ env.PURE_CACHE_DIR }}/unsat
           ${{ env.PURE_CACHE_DIR }}/used
           ${{ env.PURE_CACHE_DIR }}/verify.json
+          ${{ env.PURE_CACHE_DIR }}/replay
         key: pure-results-v1-${{ inputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: pure-results-v1-${{ inputs.scope }}-
     - shell: bash
