@@ -25,7 +25,7 @@ static u64 tbase = 0x1000000000UL;
 #define ARENA   0x24000000UL /* [0] bump pointer, [8] limit; the arena itself is mapped anywhere */
 #endif
 #define MAXLEN  (1LL << 32)  /* longer arrays trap like arena exhaustion: a resource limit, not a value */
-static u8 cb[1 << 22]; static int cpos;
+static u8 cb[1 << 24]; static int cpos;
 static void e8(u8 b) { cb[cpos++] = b; }
 static void e32(u32 w) { memcpy(cb + cpos, &w, 4); cpos += 4; }
 static void ei(u32 w) { e32(w); } /* one ARM64 instruction */
@@ -372,7 +372,7 @@ static int x_short(void) { if (njmp >= 1 << 16) die("too many jumps"); int j = n
 static void jcc(int c, int lab) {
     ev(E_JCC, lab);
     if (ARCH == X64) { if (x_short()) { e8(0x70 + X_CC[c]); jmp_fix(lab, 4); e8(0); } else { e8(0x0F); e8(0x80 + X_CC[c]); jmp_fix(lab, 0); e32(0); } }
-    else { jmp_fix(lab, 1); ei(0x54000000 | A_CC[c]); }
+    else if (x_short()) { jmp_fix(lab, 1); ei(0x54000000 | A_CC[c]); } else { ei(0x54000040 | A_CC[inv(c)]); jmp_fix(lab, 2); ei(0x14000000); } /* past 1 MB (a large literal between): the opposite branch over a b */
 }
 static void jmp(int lab) {
     ev(E_JMP, lab); lastjmp_start = cpos;
@@ -386,7 +386,7 @@ static void resolve_fixups(void) {
         if (fix[i].kind == 0) { int32_t rel = t - (p + 4); memcpy(cb + p, &rel, 4); }
         else if (fix[i].kind == 4) { int rel = t - (p + 1); if (rel < -128 || rel > 127) { jlong[fix[i].j] = 1; relax = 1; } cb[p] = (u8)rel; }
         else { u32 w; memcpy(&w, cb + p, 4); int32_t off = (t - p) / 4;
-            if (fix[i].kind == 1) w |= ((u32)off & 0x7ffff) << 5;
+            if (fix[i].kind == 1) { if (off < -(1 << 18) || off >= 1 << 18) { jlong[fix[i].j] = 1; relax = 1; } w |= ((u32)off & 0x7ffff) << 5; }
             else if (fix[i].kind == 3) { int32_t b = t - p; w |= ((u32)b & 3) << 29 | ((u32)(b >> 2) & 0x7ffff) << 5; } /* adr */
             else w |= (u32)off & 0x3ffffff; memcpy(cb + p, &w, 4); }
     }
@@ -816,7 +816,8 @@ static void jump_if(Node *c, int lab, int want) {
     if (c->k == K_INT) { if ((c->v != 0) == want) jmp(lab); return; }
     Op o = gen(c, REGD(RA()));
     if (ARCH == X64) { int r = opreg(o, XA); x_rr((u8[]){ 0x85 }, 1, r, r); jcc(want ? C_NE : C_EQ, lab); }
-    else { int r = opreg(o, AA); ev(E_JCC, lab); jmp_fix(lab, 1); ei((want ? 0xB5000000 : 0xB4000000) | r); }
+    else { int r = opreg(o, AA); ev(E_JCC, lab);
+        if (x_short()) { jmp_fix(lab, 1); ei((want ? 0xB5000000 : 0xB4000000) | r); } else { ei((want ? 0xB4000040 : 0xB5000040) | r); jmp_fix(lab, 2); ei(0x14000000); } }
 }
 /* A fill loop's body (if (< i X) A B), X invariant, is two loops: A over [lo, m), B over [m, hi), with m = X
  * clamped to [lo, hi]; (bytes.concat a b) and cat3 become one loop per piece.  A piece that copies a run of
@@ -1024,13 +1025,15 @@ static Op gen(Node *e, int dst) {
         int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D); ld_word(d, ra, e->k == K_LEN ? 0 : 8 + 8 * e->ix); return done(D, d);
     }
     case K_STR: { /* immutable, so the block lives in the code itself: jump over it, take its address */
-        int ldata = newlab(), lover = newlab(); jmp(lover);
+        int ldata = newlab(), lover = newlab(), D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
+        if (ARCH == A64) { jmp_fix(ldata, 3); ei(0x10000000 | d); } /* before the data: adr reaches 1 MB, and a literal may be larger */
+        jmp(lover);
         if (ARCH == A64) while (cpos & 3) e8(0); else while (cpos & 7) e8(0x90);
+        if (e->v > (i64)sizeof cb - (1 << 20) - cpos) die("definition too large: its literals pass 15 MB (read a file instead)");
         place(ldata); memcpy(cb + cpos, &e->v, 8); cpos += 8; if (e->v) memcpy(cb + cpos, e->str, e->v); cpos += e->v;
         if (ARCH == A64) while (cpos & 3) e8(0);
         place(lover);
-        int D = dst == ANY ? alloc_tmp() : dst, d = dst_reg(D);
-        if (ARCH == X64) { e8(0x48 | (d >> 3) << 2); e8(0x8D); e8(0x05 | (d & 7) << 3); jmp_fix(ldata, 0); e32(0); } else { jmp_fix(ldata, 3); ei(0x10000000 | d); }
+        if (ARCH == X64) { e8(0x48 | (d >> 3) << 2); e8(0x8D); e8(0x05 | (d & 7) << 3); jmp_fix(ldata, 0); e32(0); }
         return done(D, d);
     }
     case K_GET: case K_BGET: { /* (get a i d): element i, or d when i is outside [0, len) (one unsigned compare) */
