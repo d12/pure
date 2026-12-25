@@ -156,7 +156,7 @@ mv /var/lib/pure/data /var/lib/pure/data.damaged; mv /var/lib/restored/data /var
 systemctl start pure
 ```
 
-A restored database continues the backup's commit numbers, but its history starts at that checkpoint, so the next backup into the same directory is a full: an incremental's header names its base's TXN record, which does not exist in the new file. The server holds an exclusive lock on `DIR/data`, so a restore always writes a new directory.
+A restored database continues the backup's commit numbers and its chain: a commit is named by the hash of the record it was written as, which the superblock keeps across checkpoints, restarts and restores, so the next export is an incremental again (before December 25, 2026 every clean restart or restore cost a full). Compaction does not carry over the names of the commits it copies, so an export whose base was compacted away is a full. The server holds an exclusive lock on `DIR/data`, so a restore always writes a new directory.
 
 Because the log is append-only and recovers to its last complete commit, a crash-consistent EBS snapshot of the data volume is also a valid backup, and the cheapest one to restore on AWS (a new volume from the snapshot, mounted, opened). Logical backups remain the portable, verifiable copy that outlives the account, the volume and the engine's format.
 
@@ -187,6 +187,6 @@ Still to set up on the AWS side, as designed: a bucket with versioning and Objec
 
 - **Incrementals from a directory** diff two rebuilt roots; they share the checkpoint's mapped nodes, so the walk costs the commits replayed since the checkpoint plus the changes. Reading the TXN records between the two commits instead would cost only the changes.
 - **No compression.** Files are 35.6 MB for 1M keys where `pg_dump -Z6` writes 8.8 MB. An in-tree block compressor per frame (frames are already independent) is the next step; it matters for storage and transfer cost, not for correctness.
-- **Restore holds the tree in memory** before writing it, and the writer buffers the whole commit: a database must fit in memory twice to be restored. Streaming the bulk load straight into the file (children are always written before their parents, which is what the log wants) removes both.
+- **Restore needs no memory of its own.** Restoring into a directory writes each node into the file as soon as it is full, children first, so it holds one path of the tree and an 8 MB record; the checkpoint and superblock that name the tree are written only after the state check passes. 14 million keys (a 297 MB backup, sandbox Xeon): 4.6 s and 295 MB resident, which is the mapped backup file, against 7.2 s and 1.8 GB before. `--fixture` still builds the tree in memory.
 - **Single-threaded.** Export and restore use one core. Frames decode independently and subtrees are independent, so both parallelise by key range.
 - **No wall-clock point in time** until the engine's records carry commit times.
