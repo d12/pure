@@ -4,6 +4,10 @@ CFLAGS   ?= -O2 -w
 # One translation unit (src/pure.c includes the rest), so GCC would optimise it on one core: -flto splits the -O2 back
 # end over every core (link-time partitions of the same unit).  build/pure 24 s -> 10 s on the 4-core sandbox, the
 # same code speed (docs/agent-loop.md).  Clang (macOS) builds as before.
+# Position independent whatever the compiler's default (Amazon Linux's gcc is not): a program at a fixed address has its heap
+# started at random within 1 GB of it, where it sometimes covers the slot tables' fixed address (SLOTS_P), and pure can't start.
+PIE_Linux := -fPIE -pie
+PIE      := $(PIE_$(shell uname -s))
 LTO      ?= $(if $(shell $(CC) --version 2>/dev/null | grep -i 'free software foundation'),-flto=auto)
 NPROC    := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
 # the three binaries build at once: `make` alone is parallel
@@ -57,18 +61,18 @@ build/deptrace.so: tools/deptrace.c
 
 $(PURE): $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) -Werror=implicit-function-declaration $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host)
+	+$(CC) $(CFLAGS) $(PIE) $(LTO) -Werror=implicit-function-declaration $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host)
 
 # The runtime alone, for programs pure build compiles (src/cli.c, image_write): the same source with PURE_RT, so
 # main only runs an appended image, and the linker drops the reader, compiler and prover it no longer reaches.
 RT_FLAGS = -DPURE_RT -ffunction-sections -fdata-sections
 build/pure-rt: $(SRCS) build/aws-lc/host/libcrypto.a
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(PIE) $(LTO) $(RT_FLAGS) $(call FX_FLAGS,host) $(IDS) -o $@ src/pure.c $(call FX_LIBS,host) $(LD_GC_$(shell uname -s)) -s
 # and without AWS-LC, for programs that reach no crypto primitive and no fetch (it refuses any other image)
 build/pure-rt-lite: $(SRCS)
 	@mkdir -p build
-	+$(CC) $(CFLAGS) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
+	+$(CC) $(CFLAGS) $(PIE) $(LTO) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -o $@ src/pure.c -lpthread -lm $(LD_GC_$(shell uname -s)) -s
 
 # Run every example's tests natively.
 # Pure Draw on this machine: server, database (build/draw-db) and live rooms at http://localhost:$(PORT)/
