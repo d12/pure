@@ -29,23 +29,24 @@ JSON), not the document around it, whose script tags and bundle names belong to 
 **Server-rendered pages.** `--html-loose` compares HTML pages without the white space, attribute order and void-tag slashes a browser
 ignores, for pages whose Rails markup comes from a builder that indents (ActiveAdmin) rather than from a template.
 
-**Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in build/replay/cache.json with
-the definitions its run executed (`pure query` under `PURE_EXEC_TRACE` runs the form as traced code and lists every
-definition it entered with its shallow hash; `pure load` lists what its row functions can reach). A rerun reuses the
-result while the trace, the compiler, every record and contract (`pure shallow`), the schema export, the options and
-each of those definitions are unchanged: the rule `pure test` selects by. An edit to one handler replays only the
-traces that entered it (on four synthetic traces, changing `api-climb`'s 404 replayed 1 and reused 3; a comment edit
-replayed none). `--all` replays everything.
+**Replaying only what a change reaches.** `tools/replay.py` keeps each trace's result in `--cache FILE` (build/replay/cache)
+with the definitions it depends on, as `pure calls` reports them (docs/tooling.md): every function the request executed and
+the records, sums and contracts those name. A rerun reuses the result while the trace, the compiler, the schema export, the
+options and each of those definitions' shallow hashes are unchanged: the rule `pure test` selects by. An edit to one handler
+replays only the traces that entered it; a comment edit replays none. `--all` replays everything. The cache holds a trace's
+last two results, so going back to main after a branch replays nothing. It is small (1.4 MB for 8,293 traces), so CI keeps it.
 
-**One process (the default; `--per-trace` is the old way).** Each trace used to start four processes (two `pure load`, two `pure query`), and a
-start, which loads and compiles the port, is about 90 ms of the ~0.1 s each takes. With `--one-process` every job keeps
-one `pure query` console open; per trace it sends one form that loads the rows into a database value (`db-empty` and
-the port's `load.T` functions, through loaders tools/replay.py generates per table), runs the request and dumps both
-sides. Traced code is compiled once per console, before the forms fork. 400 synthetic Crux traces (rows in `gyms`, four
-routes) take 1.7 s instead of 42 s (sandbox Xeon, -j 4), with identical results; an edit to one handler then replays
-only its traces. It skips one thing `pure load` does: the whole-table validation pass after loading. On the 1,492 real
-Crux traces (with `--alias` and `--lockbox`, -j 4) both modes gave identical results, 3 min 0.7 s against 8.3 s, so it is the
-default; `--per-trace` runs the old way.
+**How it runs.** Each core holds one `pure calls` process, which loads and compiles the port once (traced) and then takes a
+frame per trace: the rows go through the port's `load.T` functions into a database value, the request runs, and both sides
+are dumped. All 9,600 requests of Crux's suite: 37 s with raw traces, against about 3 min 40 s with a `pure query` console
+per core before (sandbox Xeon, 4 cores), with identical results. `--per-trace` starts `pure load` and `pure query` for every
+trace, which adds one thing: `pure load`'s validation of whole tables.
+
+**A pack in the repository.** `tools/replaypack.py` writes traces into one `.xz` with the columns the port reads and each
+distinct table state once, and refuses secrets, live ids and mail addresses outside example domains. Given the results of a replay
+(`--same RESULTS.json`) it keeps the traces that match and the hash of the port's matching answer, so a check needs no
+comparison unless that hash changes; Rails' own bodies sit in a second file that is only read then. Crux's 8,293 matching
+requests are 3.8 MB + 0.4 MB, and all of them replay in 10.1 s from nothing (4 cores) and 2.1 s when nothing changed.
 
 **Replay.** 299 traces take 51 s, 0.17 s each. Each trace costs two `pure load` runs and two `pure query` runs, every one of them loading the port from scratch. Result:
 

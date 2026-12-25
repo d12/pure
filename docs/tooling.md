@@ -231,6 +231,16 @@ asks for an expression), "Pure: Replay Test Under Cursor" does the same from the
 snippets cover expressions, tests and recorded inputs. Not yet run inside VS Code itself: checked with a
 scripted DAP client (initialize, launch, breakpoints, all step requests both ways, stack, variables, evaluate).
 
+## `pure calls`: one function over many inputs
+
+`build/pure calls FILES [--key NAME=FILE]... FN < FRAMES` compiles the program once and applies `FN` (bytes -> bytes) to each input on
+standard input, for tools that check a program against thousands of recorded cases. Frames are a little-endian u32 length and that many
+bytes. Output: first a frame of `HASH NAME` lines, the definitions `FN` can reach with their shallow hashes; then per input a byte (1, or
+0 when the call trapped, reason on stderr), the answer's frame, and a frame holding a bit set over those lines: the functions the call
+executed and the records, sums and contracts they name. An answer holds for the same input while every definition in its set keeps its
+hash, so a caller can keep answers and rerun only what an edit reaches (`tools/replay.py` does: 8,293 recorded Rails requests in 10 s
+from nothing and 2 s when nothing changed, 4 sandbox cores). A trap ends its own call only. `src/calls.c`; `python3 tests/calls.py`.
+
 ## `pure map`: planning queries for agents
 
 `build/pure map FILES` prints one line per definition of the files named (file:line, kind, parameters, result, how many definitions use it, the header comment; a table or migration on one line with what it generates, tests as one list). `build/pure map FILES NAME...` prints a name's source, every line that uses it (file:line), what it uses, the tests and claims that reach it through calls (static, so a superset of what selection reruns after an edit) and the `PURE_TEST_ONLY=... build/pure test` / `PURE_PROVE_ONLY=... build/pure prove` commands for exactly those. `REC.FIELD` lists a field's reads and `with` writes; a record lists its `(new R ...)` sites, a sum its `case` and `make` sites; `PREFIX.` lists names by prefix; an unknown name lists names containing it. `src/map.c`; measured in `docs/language.md`.

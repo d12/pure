@@ -23,6 +23,7 @@ The full map of the repository and every check command, moved out of `AGENTS.md`
 | `src/memo.c` | `(cached NAME F)` under `pure serve`: NAME's production slot goes to a per-worker cache keyed by the bytes of its int/bytes arguments, CLOCK eviction under `--cache-mb`; views (F takes a db first) also keep their read intervals and commit, checked against the TXN records of commits since. `docs/caching.md`. |
 | `src/migrate.c` | Layout stamps and `pure migrate FILES --db DIR [--check]`: runs pending migrations, `T.valid`, one durable commit; `pure serve --db` refuses mismatched layouts. `pure load FILES --db DIR --rows FN=PATH...`: rows exported from Postgres saved through the program's row functions in batches (`docs/import.md`). |
 | `src/changes.c` | `pure changes FILES --db DIR --since SEQ --with FN` (`docs/query.md`): the keys written since a commit, read from the log beside a running server, each answered by a program function; for keeping another system up to date. |
+| `src/calls.c` | `pure calls FILES FN < FRAMES` (`docs/tooling.md`): one function over many inputs in one process, each answer with the definitions it depends on (what `tools/replay.py` runs on). |
 | `src/query.c` | `pure query FILES --db DIR [--at SEQ] [EXPR...]` (`docs/query.md`): expressions over one read-only snapshot of a live store (`d`), in production code beside a running server; a console on stdin, `(def ...)` helpers, each form tried in a forked child; `--write EXPR`: an audited change (the keys it changes; `--commit --why` commits it with an audit entry, locally or through `--primary`), `--audit`. |
 | `src/tests.c` | Test tracing (closure-sized) and the selection rule. |
 | `src/session.c` | `pure session`: the edit loop, per-edit timing, early cutoff, full-rerun soundness check. |
@@ -142,6 +143,7 @@ make db-check      # src/db.c on 1M keys against a reference, with timings
 make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recovery, diff
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
 make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
+python3 tests/calls.py         # pure calls: answers, exact dependencies, a trap ends one call (0.1 s)
 python3 tests/swap.py          # pure serve --swap under load: a release swapped in, refused, rolled back (docs/deploy-aws.md)
 python3 tests/deploy-fleet.py  # fleet.sh/publish/fetch/activate/rollback on two servers against a fake aws CLI
 python3 tests/takeover.py      # stop and takeover under load, acknowledged writes read back (docs/deploy.md)

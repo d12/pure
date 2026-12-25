@@ -33,16 +33,6 @@ static i64 exec_traced(Test *t, int *nhit) {
     int h = 0; for (int i = 0; i < n; i++) if (tr[tc_out[i]]) tc_hit[h++] = tc_out[i];
     trace_bytes_scanned += n; qsort(tc_hit, h, sizeof(int), icmp); *nhit = h; return r;
 }
-/* PURE_EXEC_TRACE=FILE (tools/replay.py): the definitions a `pure query` form executed, or a `pure load` row function can
- * reach, each with its shallow hash, appended as "X HASH NAME" lines (a generated name may hold spaces).  The rule `pure test` selects by holds for any run:
- * with the same inputs, a run whose executed definitions all keep their shallow hashes gives the same result (calls
- * resolve statically by name).  Records and contracts are not traced: their caller compares every one (pure merkle). */
-static void exec_note(int *syms, int n) {
-    const char *p = getenv("PURE_EXEC_TRACE"); if (!p || !*p) return;
-    Buf b = { 0 }; for (int i = 0; i < n; i++) { Def *d = defs[syms[i]]; if (!d) continue; bprintf(&b, "X %016llx%016llx %s\n", (unsigned long long)d->sh.a, (unsigned long long)d->sh.b, sym_name[d->sym]); }
-    int fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
-    if (fd >= 0) { if (write(fd, b.p, b.n) != (ssize_t)b.n) {} close(fd); } free(b.p);
-}
 static i64 run_test(int ti) {
     Test *t = &tests[ti]; int n; double t0 = now(); i64 r = exec_traced(t, &n); t->secs = now() - t0;
     int *tr = xmalloc(n * sizeof(int) + 1); H *sh = xmalloc(n * sizeof(H) + 1);
