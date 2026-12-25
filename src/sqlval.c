@@ -3,6 +3,8 @@
  * timestamps (microseconds), intervals, text, json, arrays; their casts, text forms and comparisons, each as PostgreSQL
  * defines it (tests/sql.py compares the two).  Everything a query allocates comes from bump arenas (QAr) whose pages count
  * against one limit, and every error leaves through sq_err: nothing here ends the process or reads past a value's end. */
+/* no <math.h>: src/float.c says why */
+double rint(double), floor(double), ceil(double), trunc(double), fabs(double), fmod(double, double), sqrt(double), cbrt(double), exp(double), log(double), log10(double), pow(double, double), sin(double), cos(double), tan(double), asin(double), acos(double), atan(double), atan2(double, double);
 enum { Q_NUL, Q_UNK, Q_BOOL, Q_I4, Q_I8, Q_NUM, Q_FLT, Q_TEXT, Q_DATE, Q_TIME, Q_TS, Q_TZ, Q_IVL, Q_JSON, Q_JSONB, Q_UUID, Q_BYTEA, Q_NTY, Q_ARR = 32 };
 static const char *sq_tyn[] = { "unknown", "unknown", "boolean", "integer", "bigint", "numeric", "double precision", "text", "date", "time without time zone", "timestamp without time zone", "timestamp with time zone", "interval", "json", "jsonb", "uuid", "bytea" };
 typedef __int128 I128;
