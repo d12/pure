@@ -13,8 +13,8 @@ work the change reaches: on `lib/bytes.pure lib/sort.pure` (sandbox Xeon), a col
 | Log | Key | Record |
 |---|---|---|
 | `tests` | Merkle hash of the test + `PURE_BUILD_ID` | result, time, trace (`src/tests.c`) |
-| `proofs` | proof key (closure and assumed summaries) + `PURE_BUILD_ID` | proved, bounded, refuted (with the model), unknown or outside the fragment (`src/smt.c`; `PURE_PROOF_RETRY=1` re-asks the last two) |
-| `unsat` | structural hash of a solver query + `PURE_BUILD_ID` | the query is unsat (or sat) (`src/solver.c`) |
+| `proofs` | proof key (closure and assumed summaries) + `PURE_PROVE_ID` (the compiler's sources less the host, store server and tools: Makefile, `PROVE_NO`) | proved, bounded, refuted (with the model), unknown or outside the fragment (`src/smt.c`; `PURE_PROOF_RETRY=1` re-asks the last two) |
+| `unsat` | structural hash of a solver query + `PURE_PROVE_ID` | the query is unsat (or sat) (`src/solver.c`) |
 
 A key names exactly the code the result is about and the compiler that produced it, so a record cannot go stale:
 after an edit or a new compiler its key is never looked up again. Two caches merge by taking the union of their

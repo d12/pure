@@ -1071,7 +1071,7 @@ static void db_init(void) {
         d->np = P[p].np; memcpy(d->pty, P[p].pty, sizeof P[p].pty); d->rty = P[p].rty; d->callees = xmalloc(1);
         d->nint = p == DB_HAS || p == DB_COUNT || p == DB_RANK || p == DB_CRC32 || p == DB_FLT || p == DB_FLE || p == DB_FEQ || p == DB_FNAN || p == DB_FTOI || p == DB_FBITS;
         if (p == DB_ORDI || p == DB_ORDB || p == DB_GRPI || p == DB_GRPB) { d->pty[0] = arr_of(p == DB_ORDI || p == DB_GRPI ? T_INT : T_BYTES); d->rty = arr_of(T_INT); }
-        Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_BUILD_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
+        Buf b = { 0 }; bprintf(&b, "native %s %d", P[p].name, (int)PURE_PROVE_ID); d->sh = d->mk = hbytes(b.p, b.n); free(b.p); d->mk_state = 2;
         d->code[0] = P[p].p; d->code[1] = P[p].t; slots[0][d->sym] = (u64)P[p].p; slots[1][d->sym] = (u64)P[p].t; defs[d->sym] = d;
     }
     for (int i = 0; i < 3; i++) memo_mark[intern(dbn_name[i], strlen(dbn_name[i]))] = 1; /* their production slots may hold the native copies (db_serve_logged) */
