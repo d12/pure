@@ -18,6 +18,10 @@ Every request starts from the same state, so the order does not matter, one diff
 - **The run cannot touch production.** The runner refuses a database without the table `pure_shadow_copy`, which only whoever makes the copy creates; it refuses a Redis that is not loopback, every outgoing connection except the database, and keeps jobs and mail in memory. Run it without any service's key and in a network with no way out as well: a C library could connect without Ruby's sockets.
 - **The data stays where it is.** Copies, traces and the Pure database hold real data and belong on a machine made for the run and deleted after it. The report holds none: routes, JSON paths, columns, types, lengths and request ids. A JSON key prints only if it is a word of the two programs' sources, since a key can be data. `--values` prints values, for looking into one request on that machine.
 
+## Reading the report
+
+List items with an `id` are compared with their own counterpart, so "the same 40 items in another order" is one difference and not one per field; two texts say how they differ when that gives nothing away (only spaces or case, times under a second apart, JSON whose differing path follows). Two orders to suspect first: the old app's query has no `ORDER BY` (any order is right), or it orders by text and the copy's database has a language's collation where the port compares bytes. RDS PostgreSQL's en_US.UTF-8 is `lib/collate.pure`; a development database is often C, which hides the difference until real data shows it.
+
 ## What it does not show
 
 - Requests the log cannot rebuild: uploads, filtered text, long parameters; and headers and cookies it does not hold (language, idempotency keys, API keys).

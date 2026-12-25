@@ -1,0 +1,46 @@
+; load: lib/bytes.pure lib/utf8.pure lib/colldata.pure
+; Pure standard library: the order PostgreSQL's en_US.UTF-8 collation gives text (glibc 2.26's rules, which Amazon RDS
+; and Aurora keep for every version), for programs that must list names as a Postgres they replace did.  Load with
+; lib/bytes.pure, lib/utf8.pure and lib/colldata.pure:
+;   pure test lib/bytes.pure lib/utf8.pure lib/colldata.pure lib/collate.pure my.pure
+; (collate.key s): bytes whose order is ORDER BY s: letters first whatever their case and accents, then accents,
+; then case (lower before upper), then punctuation and spaces, which count only here, then the bytes of s.  Sort by it
+; with (sort.order-bytes keys).  (collate.weight s) is the key without the last part: strxfrm's bytes, equal for texts
+; the collation calls equal.  Checked against that strxfrm on 6,000 random strings: tests/collate.py.
+
+(def collate.b (o) (bget (colldata.blob) o 0))
+(def collate.u32 (o) (bor (shl (collate.b o) 24) (bor (shl (collate.b (+ o 1)) 16) (bor (shl (collate.b (+ o 2)) 8) (collate.b (+ o 3))))))
+(def collate.start (k) (shr (collate.u32 (+ 4 (* 8 k))) 8))
+; a code point's weights: -1 none in the locale; -2 - cp Han, level 1 only, the UTF-8 of cp; else pool offset << 8 | length
+(def collate.find (cp)
+  (let n (collate.u32 0) (let k (for t 0 13 k 0 (let b (shl 1 (- 12 t)) (if (and (< (+ k b) n) (<= (collate.start (+ k b)) cp)) (+ k b) k)))
+    (let e (+ 4 (* 8 k)) (let kind (collate.b (+ e 3)) (let d (collate.u32 (+ e 4))
+      (if (== kind 0) -1 (== kind 2) (- -2 (- cp d)) (+ d (shl (+ 4 (* 8 n)) 8)))))))))
+(def collate.part (w l) bytes ; level l (0 to 2) of weights w, or its last-level mark (3)
+  (if (== w -1) "" (< w 0) (if (== l 0) (utf8.char (- -2 w)) "")
+    (let o (shr w 8) (let x (collate.b o) (let y (collate.b (+ o 1)) (let z (collate.b (+ o 2))
+      (let at (+ (+ o 3) (if (== l 0) 0 (== l 1) x (== l 2) (+ x y) (+ (+ x y) z)))
+        (bytes (if (== l 0) x (== l 1) y (== l 2) z (- (- (- (band w 255) 3) (+ x y)) z)) j (collate.b (+ at j))))))))))
+(def collate.gone (w) ; ignored but at the last level
+  (or (== w -1) (and (>= w 0) (== 0 (+ (collate.b (shr w 8)) (+ (collate.b (+ (shr w 8) 1)) (collate.b (+ (shr w 8) 2))))))))
+; Accents compare backwards in a run of Latin or Greek and forwards in the scripts of these ranges (as in the locale)
+(def collate.fwd (cp) (or (and (>= cp 1024) (< cp 7680)) (and (>= cp 9772) (< cp 11568)) (and (>= cp 13312) (< cp 40960))))
+(def collate.accents ((cps (arr int)) (ws (arr int))) bytes
+  (let n (len cps)
+    (let stop (arr n i (and (collate.fwd (get cps i 0)) (not (collate.gone (get ws i 0)))))
+      (let lo (for i 0 n a (arr n j 0) (set a i (if (or (== i 0) (get stop i 0) (get stop (- i 1) 0)) i (get a (- i 1) 0))))
+        (let hi (for t 0 n a (arr n j 0) (let i (- (- n 1) t) (set a i (if (or (== t 0) (get stop i 0) (get stop (+ i 1) 0)) i (get a (+ i 1) 0)))))
+          (flat n i (collate.part (get ws (- (+ (get lo i 0) (get hi i 0)) i) 0) 1)))))))
+(def collate.mark ((cps (arr int)) (ws (arr int)) (since (arr int)) i) bytes ; the last level: how far since the last mark, and the mark
+  (let w (get ws i 0) (let d (utf8.char (+ (get since i 0) 1))
+    (if (== w -1) (flat (utf8.cp-len (get cps i 0)) j (bytes.concat (if (== j 0) d "\x01") "\xc2\xb6"))
+      (let m (collate.part w 3) (if (and (== 0 (len m)) (not (collate.gone w))) "" (bytes.concat d m)))))))
+(def collate.weight ((s bytes)) bytes
+  (if (== 0 (len s)) "" (let cps (utf8.decode s) (let ws (arr (len cps) i (collate.find (get cps i 0)))
+    (let n (len cps)
+      (let since (for i 1 n a (arr n j 0) (let w (get ws (- i 1) 0)
+          (set a i (if (or (collate.gone w) (> (len (collate.part w 3)) 0)) 0 (+ (get a (- i 1) 0) 1)))))
+        (let marks (flat n i (collate.mark cps ws since i))
+          (bytes.concat (flat n i (collate.part (get ws i 0) 0)) (bytes.concat "\x01" (bytes.concat (collate.accents cps ws)
+            (bytes.concat "\x01" (bytes.concat (flat n i (collate.part (get ws i 0) 2)) (if (== 0 (len marks)) "" (bytes.concat "\x01" marks))))))))))))))
+(def collate.key ((s bytes)) bytes (bytes.concat (collate.weight s) (bytes.concat "\x00" s)))
