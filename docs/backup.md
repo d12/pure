@@ -170,18 +170,19 @@ Backups leave the machine through S3 with the runtime's own HTTPS client and Sig
 
 ```
 pure backup ship DIR https://BUCKET.s3.REGION.amazonaws.com/PREFIX [--ca FILE]
-pure backup fetch https://BUCKET.s3.REGION.amazonaws.com/PREFIX DIR [--ca FILE]    # then: pure backup restore -d DIR -o NEWDB
+pure backup fetch https://BUCKET.s3.REGION.amazonaws.com/PREFIX DIR [--to COMMIT] [--all] [--ca FILE]    # then: pure backup restore -d DIR -o NEWDB
 ```
 
-- Files are immutable once renamed, so shipping is upload-only: `ship` lists the prefix (ListObjectsV2, every page) and uploads every file in `DIR` that the bucket lacks, oldest first, so a base always arrives before the incrementals on top of it, and it stops at the first failure for the same reason. Object key: `PREFIX/SEQ.kind.pbk`, the same name. Running it again uploads nothing.
-- Each upload carries the file's SHA-256 as `x-amz-checksum-sha256`, so S3 refuses a damaged transfer; the BLAKE3 checks inside the file are verified again on every restore.
+- Files are immutable once renamed, so shipping is upload-only: `ship` lists the prefix from `DIR`'s oldest file on (ListObjectsV2, every page; what the bucket keeps beyond that costs nothing) and uploads every file in `DIR` that the bucket lacks, oldest first, so a base always arrives before the incrementals on top of it, and it stops at the first failure for the same reason. Object key: `PREFIX/SEQ.kind.pbk`, the same name. Running it again uploads nothing.
+- A file moves in parts of 16 MB: a larger one is a multipart upload, which S3 shows as an object only once it is complete, so memory stays at a part or two whatever the size. A bucket lifecycle rule should abort incomplete uploads after a day.
+- Each upload carries the bytes' SHA-256 as `x-amz-checksum-sha256`, so S3 refuses a damaged transfer; the BLAKE3 checks inside the file are verified again on every restore.
 - Every call here is idempotent (a PUT of the same immutable bytes, a GET, a list), so failures and 5xx/429 answers are retried up to five times with backoff.
 - Keys: the EC2 instance role through IMDSv2 (temporary keys, refreshed before they expire), or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`. The region comes from the host name or `AWS_REGION`.
 - `deploy/pure-backup-ship.service` runs `ship` after every successful backup (`OnSuccess=` on `pure-backup.service`, which itself keeps `PrivateNetwork=yes`) when `/etc/pure/backup.env` sets `PURE_BACKUP_URL`.
-- `fetch` downloads every object under the prefix that `DIR` lacks (written to `NAME.part`, then renamed), so a fresh node gets the chain and restores it with `restore -d DIR`.
-- Checked by `tests/services.sh` against the HTTPS S3 stand-in (`tests/fakes.py`, which verifies each SigV4 signature with botocore and each checksum): ship, ship again (nothing uploaded), fetch, a paged listing, keys from a stand-in instance-metadata service, and a restore from the fetched copy. Not yet run against AWS itself.
+- `fetch` downloads what a restore needs and `DIR` lacks: the newest full (at or below `--to`) and every incremental after it; `--all` takes every file. 16 processes share the parts of all files, so a big full and a day of small incrementals both come at the network's speed. Files appear under their name only once all of them are complete.
+- Checked by `tests/services.sh` against the HTTPS S3 stand-in (`tests/fakes.py`, which verifies each SigV4 signature with botocore and each checksum): ship, ship again (nothing uploaded), fetch, a paged listing, the newest chain, a chain up to a commit, parts both ways, keys from a stand-in instance-metadata service, and a restore from the fetched copy. Not yet run against AWS itself.
 
-Still to set up on the AWS side, as designed: a bucket with versioning and Object Lock in compliance mode for the retention period, so neither a bug nor a stolen credential on the node can delete or overwrite backups; an instance role that may only `PutObject` and `ListBucket` under its prefix (restore uses a different role); lifecycle rules that move fulls and incrementals to a colder class after 30 days and expire them chain by chain; and a periodic drill that fetches and restores the newest chain on a scratch machine. Files over 5 GB need multipart upload, which is not built (1M keys is 35.6 MB).
+Still to set up on the AWS side, as designed: a bucket with versioning and Object Lock in compliance mode for the retention period, so neither a bug nor a stolen credential on the node can delete or overwrite backups; an instance role that may only `PutObject` and `ListBucket` under its prefix (restore uses a different role); lifecycle rules that move fulls and incrementals to a colder class after 30 days and expire them chain by chain; and a periodic drill that fetches and restores the newest chain on a scratch machine.
 
 ## Limits and next steps
 

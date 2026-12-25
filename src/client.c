@@ -406,44 +406,88 @@ static void s3_endpoint(const char *url, Endp *e, char *prefix, size_t pn) {
     char spec[80]; snprintf(spec, sizeof spec, "aws4:%s:s3", rg); endpoint_sign(e, spec);
     const char *p = path; while (*p == '/') p++; snprintf(prefix, pn, "%s", p); size_t l = strlen(prefix); while (l && prefix[l - 1] == '/') prefix[--l] = 0;
 }
-static int s3_list(Endp *e, const char *prefix, char ***names) { /* object names under PREFIX/ (ListObjectsV2, every page); -1 on failure */
-    int n = 0; char tok[1024] = ""; *names = 0;
+typedef struct { char *name; u64 size; } S3Obj;
+static int s3_list(Endp *e, const char *prefix, const char *after, S3Obj **objs) { /* objects under PREFIX/ (ListObjectsV2, every page), from the name AFTER (0: all), in name order; -1 on failure */
+    int n = 0, cap = 0; char tok[1024] = ""; *objs = 0;
     for (;;) { Buf q = { 0 }; char pf[1100]; snprintf(pf, sizeof pf, "%s%s", prefix, *prefix ? "/" : "");
         if (tok[0]) { bput(&q, "continuation-token=", 19); uri_enc(&q, (u8 *)tok, strlen(tok), 0); bput(&q, "&", 1); }
         bput(&q, "list-type=2&prefix=", 19); uri_enc(&q, (u8 *)pf, strlen(pf), 0);
+        if (after && !tok[0]) { bput(&q, "&start-after=", 13); uri_enc(&q, (u8 *)pf, strlen(pf), 0); uri_enc(&q, (u8 *)after, strlen(after), 0); }
         Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(e, "GET", "/", q.p, 0, 0, (u8 *)"", 0, &r, &raw); free(q.p);
         if (tr || r.status != 200) { fprintf(stderr, "list %s: transport %d, status %d\n", prefix, tr, r.status); free(raw.p); free(r.body.p); return -1; }
         bput(&r.body, "", 0); char *s = r.body.p;
-        for (char *k = s; (k = strstr(k, "<Key>"));) { k += 5; char *z = strstr(k, "</Key>"); if (!z) break; const char *b = k + strlen(pf);
-            if ((size_t)(z - k) > strlen(pf) && !memchr(b, '/', z - b)) { *names = realloc(*names, (n + 1) * sizeof(char *)); (*names)[n++] = strndup(b, z - b); } k = z; }
+        for (char *k = s; (k = strstr(k, "<Key>"));) { k += 5; char *z = strstr(k, "</Key>"); if (!z) break; const char *b = k + strlen(pf); char *x = strstr(z, "<Key>"), *sz = strstr(z, "<Size>"); if (sz && x && sz > x) sz = 0;
+            if ((size_t)(z - k) > strlen(pf) && !memchr(b, '/', z - b)) { if (n == cap) *objs = realloc(*objs, (cap = cap ? cap * 2 : 64) * sizeof(S3Obj)); (*objs)[n++] = (S3Obj){ strndup(b, z - b), sz ? strtoull(sz + 6, 0, 10) : 0 }; } k = z; }
         char *t = strstr(s, "<NextContinuationToken>"); int more = strstr(s, "<IsTruncated>true</IsTruncated>") != 0; tok[0] = 0;
         if (more && t) { t += 23; char *z = strstr(t, "</"); if (z && z - t < (long)sizeof tok) { memcpy(tok, t, z - t); tok[z - t] = 0; } }
         free(raw.p); free(r.body.p); if (!more || !tok[0]) return n; }
 }
+/* A file moves in parts of S3_PART, so memory stays at a part or two whatever the file's size, and a retry repeats one part.
+ * $PURE_S3_PART (tests): the part's size; S3 itself wants at least 5 MB for every part but the last, and at most 10,000 parts. */
+static u64 s3_part(u64 n) { const char *v = getenv("PURE_S3_PART"); u64 p = v ? strtoull(v, 0, 10) : 16u << 20; if (!p) p = 16u << 20; while (n / p >= 10000) p *= 2; return p; }
+static void s3_key(Buf *kb, const char *prefix, const char *name) { char key[2200]; bput(kb, "/", 1); snprintf(key, sizeof key, "%s%s%s", prefix, *prefix ? "/" : "", name); uri_enc(kb, (u8 *)key, strlen(key), 1); }
+static int s3_put(Endp *e, const char *path, const char *query, const u8 *d, size_t n, Resp *r, Buf *raw) { /* the checksum makes S3 refuse a damaged transfer */
+    u8 h[32]; sha256(d, n, h); static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; char c64[48]; int o = 0;
+    for (int k = 0; k < 33; k += 3) { u32 w = h[k] << 16 | (k + 1 < 32 ? h[k + 1] << 8 : 0) | (k + 2 < 32 ? h[k + 2] : 0); c64[o++] = b64[w >> 18 & 63]; c64[o++] = b64[w >> 12 & 63]; c64[o++] = k + 1 < 32 ? b64[w >> 6 & 63] : '='; c64[o++] = k + 2 < 32 ? b64[w & 63] : '='; }
+    c64[o] = 0; Hdr hd[2] = { { "content-type", 12, (u8 *)"application/octet-stream", 24 }, { "x-amz-checksum-sha256", 21, (u8 *)c64, 44 } };
+    return s3_call(e, "PUT", path, query, *query ? hd + 1 : hd, *query ? 1 : 2, d, n, r, raw);
+}
+/* one file to PATH: a PUT, or a multipart upload that S3 shows as an object only once it is complete */
+static int s3_upload(Endp *e, const char *path, const char *name, int fd, u64 n) {
+    u64 P = s3_part(n); u8 *d = xmalloc(n < P ? n + 1 : P); Buf raw = { 0 }, done = { 0 }; Resp r = { 0 }; char id[1024] = "", q[3400]; int ok = 0, tr = 0;
+    if (n > P) { Hdr hd[2] = { { "content-type", 12, (u8 *)"application/octet-stream", 24 }, { "x-amz-checksum-algorithm", 24, (u8 *)"SHA256", 6 } };
+        tr = s3_call(e, "POST", path, "uploads=", hd, 2, (u8 *)"", 0, &r, &raw); if (tr || r.status != 200) goto out;
+        bput(&r.body, "", 0); char *a = strstr(r.body.p, "<UploadId>"), *z = a ? strstr(a, "</UploadId>") : 0; if (!z || z - a - 10 >= (long)sizeof id) goto out; memcpy(id, a + 10, z - a - 10); id[z - a - 10] = 0;
+        bprintf(&done, "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"); }
+    for (u64 at = 0, k = 1; at < n || !n; at += P, k++) { size_t m = n - at < P ? n - at : P;
+        for (size_t g = 0; g < m;) { ssize_t x = pread(fd, d + g, m - g, at + g); if (x <= 0) { fprintf(stderr, "%s: short read\n", name); goto out; } g += x; }
+        q[0] = 0; if (id[0]) { Buf u = { 0 }; uri_enc(&u, (u8 *)id, strlen(id), 0); bput(&u, "", 0); snprintf(q, sizeof q, "partNumber=%llu&uploadId=%s", (unsigned long long)k, u.p); free(u.p); }
+        free(raw.p); free(r.body.p); raw = (Buf){ 0 }; r = (Resp){ 0 }; tr = s3_put(e, path, q, d, m, &r, &raw); if (tr || r.status != 200) goto out;
+        if (id[0]) { const char *v; size_t vn; u8 h[32]; sha256(d, m, h); if (!hdr_get(r.hdr, r.hl, "etag", &v, &vn)) goto out; const char *cs; size_t cn; int hc = hdr_get(r.hdr, r.hl, "x-amz-checksum-sha256", &cs, &cn);
+            bprintf(&done, "<Part>"); if (hc) bprintf(&done, "<ChecksumSHA256>%.*s</ChecksumSHA256>", (int)cn, cs); bprintf(&done, "<ETag>%.*s</ETag><PartNumber>%llu</PartNumber></Part>", (int)vn, v, (unsigned long long)k); }
+        if (!n) break; }
+    if (id[0]) { bprintf(&done, "</CompleteMultipartUpload>"); Buf u = { 0 }; uri_enc(&u, (u8 *)id, strlen(id), 0); bput(&u, "", 0); snprintf(q, sizeof q, "uploadId=%s", u.p); free(u.p); Hdr hd = { "content-type", 12, (u8 *)"application/xml", 15 };
+        free(raw.p); free(r.body.p); raw = (Buf){ 0 }; r = (Resp){ 0 }; tr = s3_call(e, "POST", path, q, &hd, 1, (u8 *)done.p, done.n, &r, &raw); bput(&r.body, "", 0);
+        if (tr || r.status != 200 || !strstr(r.body.p, "<CompleteMultipartUploadResult")) goto out; } /* S3 may answer 200 with an error in the body */
+    ok = 1;
+out: if (!ok) fprintf(stderr, "upload %s: transport %d, status %d %.*s\n", name, tr, r.status, (int)(r.body.n < 300 ? r.body.n : 300), r.body.p ? r.body.p : "");
+    free(d); free(raw.p); free(r.body.p); free(done.p); return ok;
+}
 static int bk_ship(const char *dir, const char *url) {
-    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); BkFile *fl; int nf = bk_list(dir, &fl); char **have; int nh = s3_list(&e, prefix, &have);
+    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); BkFile *fl; int nf = bk_list(dir, &fl); S3Obj *have; char from[32] = "";
+    if (nf) snprintf(from, sizeof from, "%.21s", fl[0].name); /* "SEQ.": nothing older than what is here needs listing, however much the bucket keeps */
+    int nh = nf ? s3_list(&e, prefix, from, &have) : 0;
     if (nh < 0) return 1; int up = 0, bad = 0; u64 bytes = 0; double t0 = now();
-    for (int i = 0; i < nf; i++) { int there = 0; for (int j = 0; j < nh && !there; j++) there = !strcmp(have[j], fl[i].name); if (there) continue;
-        char p[4200], key[2200]; snprintf(p, sizeof p, "%s/%s", dir, fl[i].name); FILE *f = fopen(p, "rb"); if (!f) { bad++; continue; }
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); u8 *d = xmalloc(n ? n : 1); size_t got = fread(d, 1, n, f); fclose(f); if (got != (size_t)n) { free(d); bad++; continue; }
-        u8 h[32]; sha256(d, n, h); static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; char c64[48]; int o = 0;
-        for (int k = 0; k < 33; k += 3) { u32 w = h[k] << 16 | (k + 1 < 32 ? h[k + 1] << 8 : 0) | (k + 2 < 32 ? h[k + 2] : 0); c64[o++] = b64[w >> 18 & 63]; c64[o++] = b64[w >> 12 & 63]; c64[o++] = k + 1 < 32 ? b64[w >> 6 & 63] : '='; c64[o++] = k + 2 < 32 ? b64[w & 63] : '='; }
-        c64[o] = 0; Hdr hd[2] = { { "content-type", 12, (u8 *)"application/octet-stream", 24 }, { "x-amz-checksum-sha256", 21, (u8 *)c64, 44 } };
-        Buf kb = { 0 }; bput(&kb, "/", 1); snprintf(key, sizeof key, "%s%s%s", prefix, *prefix ? "/" : "", fl[i].name); uri_enc(&kb, (u8 *)key, strlen(key), 1);
-        Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(&e, "PUT", kb.p, "", hd, 2, d, n, &r, &raw);
-        if (tr || r.status != 200) { fprintf(stderr, "upload %s: transport %d, status %d %.*s\n", fl[i].name, tr, r.status, (int)(r.body.n < 300 ? r.body.n : 300), r.body.p ? r.body.p : ""); bad++; free(d); free(kb.p); free(raw.p); free(r.body.p); break; } /* stop: later files depend on this one */
-        up++; bytes += n; free(d); free(kb.p); free(raw.p); free(r.body.p); }
+    for (int i = 0; i < nf; i++) { int there = 0; for (int j = 0; j < nh && !there; j++) there = !strcmp(have[j].name, fl[i].name); if (there) continue;
+        char p[4200]; snprintf(p, sizeof p, "%s/%s", dir, fl[i].name); int fd = open(p, O_RDONLY); struct stat st; if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); bad++; continue; }
+        Buf kb = { 0 }; s3_key(&kb, prefix, fl[i].name); int ok = s3_upload(&e, kb.p, fl[i].name, fd, st.st_size); close(fd); free(kb.p);
+        if (!ok) { bad++; break; } /* stop: later files depend on this one */
+        up++; bytes += st.st_size; }
     printf("shipped %d of %d files (%llu bytes) to %s in %.2f s; %d already there%s\n", up, nf, (unsigned long long)bytes, url, now() - t0, nf - up - bad, bad ? "; FAILED" : "");
     return bad != 0;
 }
-static int bk_fetch(const char *url, const char *dir) {
-    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); char **have; int nh = s3_list(&e, prefix, &have); if (nh < 0) return 1;
-    mkdir(dir, 0755); int got = 0, bad = 0;
-    for (int i = 0; i < nh; i++) { char p[4200], tmp[4300], key[2200]; snprintf(p, sizeof p, "%s/%s", dir, have[i]); if (!access(p, F_OK)) continue;
-        Buf kb = { 0 }; bput(&kb, "/", 1); snprintf(key, sizeof key, "%s%s%s", prefix, *prefix ? "/" : "", have[i]); uri_enc(&kb, (u8 *)key, strlen(key), 1);
-        Resp r = { 0 }; Buf raw = { 0 }; int tr = s3_call(&e, "GET", kb.p, "", 0, 0, (u8 *)"", 0, &r, &raw); free(kb.p);
-        if (tr || r.status != 200) { fprintf(stderr, "download %s: transport %d, status %d\n", have[i], tr, r.status); bad++; }
-        else { snprintf(tmp, sizeof tmp, "%s.part", p); FILE *f = fopen(tmp, "wb"); if (!f || fwrite(r.body.p, 1, r.body.n, f) != r.body.n || fclose(f) || rename(tmp, p)) { bad++; unlink(tmp); } else got++; }
-        free(raw.p); free(r.body.p); }
-    printf("fetched %d of %d files from %s into %s%s\n", got, nh, url, dir, bad ? "; FAILED" : ""); return bad != 0;
+/* What restoring needs: the newest full at or below TO and every incremental after it up to TO (ALL: every file).  The parts of
+ * all files are one list of work for FETCHERS processes, each with its own connections, so neither one big file nor a day of
+ * small ones waits for the rest. */
+enum { FETCHERS = 16 };
+static int bk_fetch(const char *url, const char *dir, u64 to, int all) {
+    Endp e; char prefix[1024]; s3_endpoint(url, &e, prefix, sizeof prefix); S3Obj *o; int no = s3_list(&e, prefix, 0, &o), n = 0, lo = 0; if (no < 0) return 1; double t0 = now();
+    for (int i = 0; i < no; i++) { unsigned long long s; char k[8]; int len; if (sscanf(o[i].name, "%20llu.%4[a-z].pbk%n", &s, k, &len) != 2 || o[i].name[len] || (!all && s > to)) continue; if (!all && !strcmp(k, "full")) lo = n; o[n++] = o[i]; }
+    typedef struct { int f; u64 at, n; } Unit; Unit *w = 0; int nw = 0, cap = 0, files = 0; u64 bytes = 0; mkdir(dir, 0755); char p[4200], tmp[4300];
+    for (int i = lo; i < n; i++) { snprintf(p, sizeof p, "%s/%s", dir, o[i].name); if (!access(p, F_OK)) { o[i].size = 0; continue; }
+        snprintf(tmp, sizeof tmp, "%s.part", p); int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (fd < 0 || ftruncate(fd, o[i].size)) die("cannot write %s", tmp); close(fd); files++; bytes += o[i].size; u64 P = s3_part(o[i].size);
+        for (u64 at = 0; at < o[i].size; at += P) { if (nw == cap) w = realloc(w, (cap = cap ? cap * 2 : 256) * sizeof *w); w[nw++] = (Unit){ i, at, o[i].size - at < P ? o[i].size - at : P }; } }
+    int bad = 0, np = nw < FETCHERS ? nw : FETCHERS; int *next = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (next == MAP_FAILED) die("mmap");
+    if (np) { aws_creds(); if (e.tls) cl_ca_load(); if (!e.resolved) ep_resolve(&e); } fflush(0);
+    for (int c = 0; c < np; c++) if (!fork()) { int fail = 0;
+        for (int k; !fail && (k = __atomic_fetch_add(next, 1, __ATOMIC_RELAXED)) < nw;) { Unit *u = w + k; S3Obj *x = o + u->f; char rg[64]; Buf kb = { 0 }, raw = { 0 }; Resp r = { 0 }; s3_key(&kb, prefix, x->name);
+            Hdr hd = { "range", 5, (u8 *)rg, snprintf(rg, sizeof rg, "bytes=%llu-%llu", (unsigned long long)u->at, (unsigned long long)(u->at + u->n - 1)) };
+            int tr = s3_call(&e, "GET", kb.p, "", &hd, 1, (u8 *)"", 0, &r, &raw); snprintf(tmp, sizeof tmp, "%s/%s.part", dir, x->name);
+            if (tr || r.status != 206 || r.body.n != u->n) { fprintf(stderr, "download %s at %llu: transport %d, status %d, %zu of %llu bytes\n", x->name, (unsigned long long)u->at, tr, r.status, r.body.n, (unsigned long long)u->n); fail = 1; }
+            else { int fd = open(tmp, O_WRONLY); for (size_t g = 0; !fail && g < u->n;) { ssize_t m = fd < 0 ? -1 : pwrite(fd, r.body.p + g, u->n - g, u->at + g); if (m <= 0) { fprintf(stderr, "cannot write %s\n", tmp); fail = 1; } else g += m; } if (fd >= 0) close(fd); }
+            free(kb.p); free(raw.p); free(r.body.p); }
+        _exit(fail); }
+    for (int st; wait(&st) > 0;) bad += !WIFEXITED(st) || WEXITSTATUS(st);
+    for (int i = lo; i < n; i++) if (o[i].size) { snprintf(p, sizeof p, "%s/%s", dir, o[i].name); snprintf(tmp, sizeof tmp, "%s.part", p); if (bad ? unlink(tmp) : rename(tmp, p)) bad++; }
+    printf("fetched %d of %d files (%llu bytes) from %s into %s in %.2f s%s\n", bad ? 0 : files, n - lo, (unsigned long long)bytes, url, dir, now() - t0, bad ? "; FAILED" : ""); return bad != 0;
 }

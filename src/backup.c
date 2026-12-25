@@ -407,20 +407,20 @@ static void bk_usage(void) {
         "  pure backup restore (FILE... | -d DIR [--to SEQ]) [-o NEWDBDIR | --fixture NEWLOGFILE]   neither: verify the chain end to end only\n"
         "  pure backup list DIR\n"
         "  pure backup ship DIR URL [--ca FILE]       upload every file the bucket lacks, oldest first; URL https://BUCKET.s3.REGION.amazonaws.com/PREFIX\n"
-        "  pure backup fetch URL DIR [--ca FILE]      download every file DIR lacks (then restore -d DIR); keys from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY\n"
+        "  pure backup fetch URL DIR [--to COMMIT] [--all] [--ca FILE]   download the newest chain (then restore -d DIR), or every file; keys from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY\n"
         "  pure backup import (FILE | -)... -o NEWDBDIR   a new database from entries in any order: [len][key][len][value], 8-byte lengths, padded to 8");
 }
-static int bk_ship(const char *dir, const char *url); static int bk_fetch(const char *url, const char *dir); static char cl_ca[1024];
+static int bk_ship(const char *dir, const char *url); static int bk_fetch(const char *url, const char *dir, u64 to, int all); static char cl_ca[1024];
 static int backup_main(int argc, char **argv) {
     if (argc < 3) bk_usage(); const char *cmd = argv[2]; char err[512] = ""; arena_reset(); /* bulk load builds each node in the arena first */
-    const char *o = 0, *dir = 0, *since = 0; u64 at = ~0ULL, to = ~0ULL, at_time = 0; const char *fix = 0; int full_every = 0, keep = 0; char *pos[256]; int np = 0;
+    const char *o = 0, *dir = 0, *since = 0; u64 at = ~0ULL, to = ~0ULL, at_time = 0; const char *fix = 0; int full_every = 0, keep = 0, all = 0; char *pos[256]; int np = 0;
     for (int i = 3; i < argc; i++) {
         const char *a = argv[i]; const char *nx = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "-o") && nx) o = argv[++i]; else if (!strcmp(a, "-d") && nx) dir = argv[++i]; else if (!strcmp(a, "--since") && nx) since = argv[++i];
         else if (!strcmp(a, "--at") && nx) at = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--to") && nx) to = strtoull(argv[++i], 0, 10);
         else if (!strcmp(a, "--at-time") && nx) at_time = strtoull(argv[++i], 0, 10); else if (!strcmp(a, "--fixture") && nx) fix = argv[++i];
         else if (!strcmp(a, "--full-every") && nx) full_every = atoi(argv[++i]); else if (!strcmp(a, "--keep-fulls") && nx) keep = atoi(argv[++i]);
-        else if (!strcmp(a, "--ca") && nx) snprintf(cl_ca, sizeof cl_ca, "%s", argv[++i]);
+        else if (!strcmp(a, "--all")) all = 1; else if (!strcmp(a, "--ca") && nx) snprintf(cl_ca, sizeof cl_ca, "%s", argv[++i]);
         else if (a[0] == '-' && a[1]) bk_usage(); else if (np < 256) pos[np++] = argv[i];
     }
     if (!strcmp(cmd, "export")) {
@@ -487,7 +487,7 @@ static int backup_main(int argc, char **argv) {
     }
     if (!strcmp(cmd, "import")) { if (!np || !o) bk_usage(); return bk_import(pos, np, o); }
     if (!strcmp(cmd, "ship")) { if (np != 2) bk_usage(); return bk_ship(pos[0], pos[1]); }
-    if (!strcmp(cmd, "fetch")) { if (np != 2) bk_usage(); return bk_fetch(pos[0], pos[1]); }
+    if (!strcmp(cmd, "fetch")) { if (np != 2) bk_usage(); return bk_fetch(pos[0], pos[1], to, all); }
     if (!strcmp(cmd, "list")) {
         if (np != 1) bk_usage(); BkFile *fl; int n = bk_list(pos[0], &fl);
         for (int i = 0; i < n; i++) printf("%020llu %s %s\n", (unsigned long long)fl[i].seq, fl[i].kind == BK_FULL ? "full" : "inc ", fl[i].name);
