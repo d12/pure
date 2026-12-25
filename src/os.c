@@ -8,9 +8,14 @@
  *     equivalent that skips the size update on sync, so it reports failure and callers append.
  *   os_punch(fd, off, len): give the blocks of a range back to the file system (reads as zeros; the size stays).
  *     F_PUNCHHOLE on APFS wants block-aligned ranges, which segments are.
+ *   os_no_core(): a crash of this process from now on leaves no core dump (its arena is gigabytes of address space).
  *   os_accept(fd): a non-blocking accepted socket. */
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/resource.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <netinet/in.h>
 /* ev_bits: what an event reports, the same on both: EV_IN readable (or closed), EV_OUTB writable, EV_HUP closed or failed */
@@ -25,6 +30,7 @@ kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t *, mach_vm_size_t, in
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0 /* SIGPIPE is ignored by pure serve, and outgoing sockets set SO_NOSIGPIPE */
 #endif
+static void os_no_core(void) { struct rlimit r = { 0, 0 }; setrlimit(RLIMIT_CORE, &r); }
 /* zero-filled RW pages at exactly a, failing (not moving, not replacing) if any page there is taken:
  * mmap without MAP_FIXED treats the address as a hint, with it replaces what is there */
 static int os_map_fixed(u64 a, u64 n) { mach_vm_address_t x = a; return mach_vm_allocate(mach_task_self(), &x, n, VM_FLAGS_FIXED) == KERN_SUCCESS && x == a; }
@@ -87,6 +93,7 @@ static u64 os_heap_bytes(void) { return 0; }
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+static void os_no_core(void) { prctl(PR_SET_DUMPABLE, 0); } /* no core, not even to a core_pattern pipe, which RLIMIT_CORE lets through */
 static int os_map_fixed(u64 a, u64 n) { void *p = mmap((void *)a, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == (void *)a) return 1; if (p != MAP_FAILED) munmap(p, n); return 0; } /* kernels before 4.17 take the flag as a hint */
 static int os_datasync(int fd) { return fdatasync(fd); }

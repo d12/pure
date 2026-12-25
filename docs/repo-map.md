@@ -144,6 +144,7 @@ make dbfile-check  # src/dbfile.c: durable commits, reopen in place, crash recov
 make dbstore-check # src/dbstore.c: kill -9 crash recovery, torn/corrupt copies, concurrent workers
 make backup-check  # src/backup.c: export -> restore round trips on 1M keys, damage refused
 python3 tests/calls.py         # pure calls: answers, exact dependencies, a trap ends one call (0.1 s)
+python3 tests/bigliteral.py    # literals past 1 MB on x86-64 and, after make arm64, ARM64 under qemu (1 s)
 python3 tests/swap.py          # pure serve --swap under load: a release swapped in, refused, rolled back (docs/deploy-aws.md)
 python3 tests/deploy-fleet.py  # fleet.sh/publish/fetch/activate/rollback on two servers against a fake aws CLI
 python3 tests/takeover.py      # stop and takeover under load, acknowledged writes read back (docs/deploy.md)

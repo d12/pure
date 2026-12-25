@@ -233,7 +233,7 @@ scripted DAP client (initialize, launch, breakpoints, all step requests both way
 
 ## `pure calls`: one function over many inputs
 
-`build/pure calls FILES [--key NAME=FILE]... FN < FRAMES` compiles the program once and applies `FN` (bytes -> bytes) to each input on
+`build/pure calls FILES [--db DIR] [--config FILE]... [--files NAME=DIR]... [--key NAME=FILE]... FN < FRAMES` compiles the program once and applies `FN` (bytes -> bytes; with `--db` its first parameter is that store's current version, read-only, and with `--config` its last is the settings record, as `pure serve`'s entry) to each input on
 standard input, for tools that check a program against thousands of recorded cases. Frames are a little-endian u32 length and that many
 bytes. Output: first a frame of `HASH NAME` lines, the definitions `FN` can reach with their shallow hashes; then per input a byte (1, or
 0 when the call trapped, reason on stderr), the answer's frame, and a frame holding a bit set over those lines: the functions the call
