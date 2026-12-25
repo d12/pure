@@ -1,3 +1,9 @@
+#ifndef PURE_PROVE_ID /* the sources a verdict depends on (Makefile, PROVE_ID): a change to the host or the tools keeps every proof */
+#ifndef PURE_BUILD_ID
+#define PURE_BUILD_ID 0
+#endif
+#define PURE_PROVE_ID PURE_BUILD_ID
+#endif
 typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
 
 /* die_jmp: pure serve --reload parses a saved file under it, so a syntax error rejects the reload instead of ending the server */

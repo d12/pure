@@ -617,7 +617,8 @@ def replay_all(traces, a, cols, files, keys, kd):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, fromfile_prefix_chars="@")
-    ap.add_argument("traces", nargs="+", help="trace files, directories of them, or packs (tools/replaypack.py); @FILE: more arguments, one a line")
+    ap.convert_arg_line_to_args = lambda l: [l] if l.strip() and not l.startswith("#") else []
+    ap.add_argument("traces", nargs="+", help="trace files, directories of them, or packs (tools/replaypack.py); @FILE: more arguments, one a line, # for a comment")
     ap.add_argument("--sql", required=True, help="the export tools/railsschema.py wrote (OUT.sh): table columns")
     ap.add_argument("--app", required=True, help="the port's adapter defining replay.run, with a ; load: line")
     ap.add_argument("--ignore-json", action="append", default=[], help="a body path not compared, e.g. $.gym.updated_at; ROUTE_REGEX@PATH only on matching routes")
@@ -634,12 +635,14 @@ def main():
     ap.add_argument("--json", action="store_true", help="one JSON summary on stdout")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="traces replayed at once")
     ap.add_argument("--route", help="only traces whose recorded route (e.g. 'GET /api/climbs/:id') matches this regex")
+    ap.add_argument("--skip", action="append", default=[], metavar="SPEC_REGEX", help="leave out traces whose spec (file:line and description) matches: the port differs there on purpose")
     ap.add_argument("--trace-sql", help="the export the traces were recorded with (RECORD_SQL), when --sql leaves columns out (railsschema.py --drop)")
     ap.add_argument("--key", action="append", default=[], metavar="NAME=FILE", help="another key the app holds (pure --key), such as a Rails verifier key from tools/railskey.py; repeatable")
     ap.add_argument("--lockbox", help="the recording's LOCKBOX_MASTER_KEY (hex), so encrypted columns load; a random key otherwise")
     ap.add_argument("--per-trace", action="store_true", help="the old way: two pure load and two pure query processes per trace, rows in database directories (about 20x slower; adds pure load's table validation pass)")
     ap.add_argument("--one-process", action="store_true", help=argparse.SUPPRESS)  # the default's old name
-    ap.add_argument("--cache", default=os.path.join(ROOT, "build", "replay", "cache"), help="where results are kept between runs (CI saves it)")
+    ap.add_argument("--cache", default=os.path.join(os.environ["PURE_CACHE"], "replay") if os.environ.get("PURE_CACHE", "off") != "off" else os.path.join(ROOT, "build", "replay", "cache"),
+                    help="where results are kept between runs (default $PURE_CACHE/replay, which ci/github saves, or build/replay/cache)")
     ap.add_argument("--all", action="store_true", help="replay every trace, not only those a change can affect")
     ap.add_argument("--by-route", action="store_true", help="a table of routes instead of one line per trace: traces, same, "
                     "and the most common differences with indexes and ids folded")
@@ -663,6 +666,10 @@ def main():
     if a.route:
         rx = re.compile(a.route)
         traces = [(n, t) for n, t in traces if rx.search(json.loads(t).get("route", ""))]
+    if a.skip:
+        rx = re.compile("|".join(f"(?:{x})" for x in a.skip))
+        spec = re.compile(r'"spec": ?"((?:[^"\\]|\\.)*)"')  # read from the text: parsing every trace costs a warm run half its time
+        traces = [(n, t) for n, t in traces if not rx.search((spec.search(t) or [""] * 2)[1])]
     if a.per_trace:
         with ThreadPoolExecutor(max(1, a.jobs)) as ex:
             results = list(ex.map(lambda t: run_alone(*t, a, cols, files, keys), traces))

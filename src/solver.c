@@ -1070,7 +1070,7 @@ static int sv_rkey(int root, u64 *ka, u64 *kb) { /* 0: the cone still holds a st
         for (int i = 0; i < ar; i++) { int c = x->a[i]; u64 c1 = c >= 0 ? sv_uh[2 * c] : 1, c2 = c >= 0 ? sv_uh[2 * c + 1] : 2;
             h1 = fmix(h1 * 0x9E3779B97F4A7C15ULL ^ c1 ^ (u64)i << 61); h2 = fmix(h2 * 0xD6E8FEB86659FD93ULL ^ c2 ^ (u64)i << 59); }
         sv_uh[2 * t] = h1; sv_uh[2 * t + 1] = h2; sv_ug[t] = sv_ugen; }
-    u64 bid = PURE_BUILD_ID; *ka = fmix(sv_uh[2 * root] ^ bid) ^ 0x5555; *kb = fmix(sv_uh[2 * root + 1] + bid); return 1;
+    u64 bid = PURE_PROVE_ID; *ka = fmix(sv_uh[2 * root] ^ bid) ^ 0x5555; *kb = fmix(sv_uh[2 * root + 1] + bid); return 1;
 }
 /* PURE_SOLVER_DUMP: the root handed to bit-blasting, one shared term per line (debugging rewrites) */
 static void sv_dump(int root) {
