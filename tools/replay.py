@@ -488,7 +488,8 @@ def judge(tr, res, missing, out, dump, a, cols):
     diffs += rowdiff(cols, rails_post, pure_post, set(a.ignore_col), ("Rails", "Pure"))
     diffs += [f"{t} (no table in the port): Rails writes it" for t in missing]
     raw = {t: [l for l in v.split("\n") if l] for t, v in tr["post"].items()}
-    res["fidelity"] = rowdiff(cols, raw, rails_dump, set(), ("Postgres", "load+dump"))
+    lossy = rowdiff(cols, raw, rails_dump, set(), ("Postgres", "load+dump"))
+    res["fidelity"] = sorted({f"{d.split(' ')[0]}.{d.split(':')[0].rsplit('.', 1)[-1]}" for d in lossy if "." in d.split(":")[0]})  # TABLE.COLUMN: rows repeat across thousands of traces
     res["diffs"] = diffs
     # why it differs, for the summary: the port does not answer the route, or it answers it differently
     res["kind"] = ("same" if not diffs else "not ported" if int(status) == 404 and rs["status"] != 404 and body.strip() in ('{"errors":["Not found"]}', '')
@@ -500,8 +501,8 @@ class Cache:
     """Results kept between runs.  defs: the "HASH NAME" lines ever depended on; each trace (by its text's hash) has its last two
     results, each with a bit set over defs.  A result holds while every line in its set is still a definition of the
     program, so one test of the stale lines' bits decides it."""
-    def __init__(self, path, ctx):
-        self.path, self.ctx, self.defs, self.by = path, ctx, [], {}
+    def __init__(self, path, ctx, bin):
+        self.path, self.ctx, self.bin, self.defs, self.by, self.known = path, ctx, bin, [], {}, {}
         try:
             with open(path, "rb") as f:
                 head = json.loads(zlib.decompress(f.read(u32.unpack(f.read(4))[0])))
@@ -512,6 +513,10 @@ class Cache:
                         self.by.setdefault(th, []).append((prev, res))
                     self.defs = head["defs"]
         except (OSError, ValueError, KeyError, struct.error, zlib.error):
+            self.defs, self.by = [], {}
+        for th, rs in self.by.items():
+            self.known[th] = {r["out"]: r for _, r in rs}  # what comparing these answers said, whatever compiler gave them
+        if self.defs and head["bin"] != bin:  # another compiler may answer otherwise: every trace runs again
             self.defs, self.by = [], {}
         self.at = {d: i for i, d in enumerate(self.defs)}
 
@@ -550,7 +555,7 @@ class Cache:
         for _, _, m in rows:
             raw += (m ^ prev).to_bytes(w, "little")
             prev = m
-        head = zlib.compress(json.dumps({"ctx": self.ctx, "width": w, "defs": self.defs, "results": [[th, r] for th, r, _ in rows]}, separators=(",", ":")).encode(), 6)
+        head = zlib.compress(json.dumps({"ctx": self.ctx, "bin": self.bin, "width": w, "defs": self.defs, "results": [[th, r] for th, r, _ in rows]}, separators=(",", ":")).encode(), 6)
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
         with open(self.path + ".tmp", "wb") as f:
             f.write(u32.pack(len(head)) + head + zlib.compress(bytes(raw), 6))
@@ -558,17 +563,17 @@ class Cache:
 
 
 def replay_all(traces, a, cols, files, keys, kd):
-    # what a result depends on besides the definitions it used: the compiler, this tool, the schema export and the options
-    # that change a comparison
+    # what a result depends on besides the definitions it used and the compiler: this tool, the schema export and the
+    # options that change a comparison
     gen = os.path.join(kd, "rp.pure")
     src = "".join(open(f, encoding="utf-8").read() for f in files)
     load_t = sorted(t for t in cols if f"(def load.{t} " in src)
     open(gen, "w").write(helpers(load_t))
     files = files + [gen]
     fh = lambda p: h(open(p, "rb").read())
-    ctx = h(json.dumps([fh(PURE), fh(__file__), fh(a.sql), sorted(a.trace_cols.items()), a.ignore_json, a.ignore_col, a.lockbox,
+    ctx = h(json.dumps([fh(__file__), fh(a.sql), sorted(a.trace_cols.items()), a.ignore_json, a.ignore_col, a.lockbox,
                         [k.split("=", 1)[0] + "=" + fh(k.split("=", 1)[1]) for k in a.key], a.session_cookie, a.fresh_uuids, a.spec_header, a.fresh_re, a.root_attr, a.html_loose, a.drop_re]).encode())
-    cache = Cache(a.cache, ctx)
+    cache = Cache(a.cache, ctx, fh(PURE))
     sh = subprocess.run([PURE, "shallow", *files], capture_output=True, text=True)
     if sh.returncode:
         sys.exit("replay: " + sh.stderr[-2000:])
@@ -580,7 +585,7 @@ def replay_all(traces, a, cols, files, keys, kd):
         if r:
             results[i] = dict(r, trace=n)
         else:
-            todo.append((i, n, t, {r["out"]: r for _, r in cache.by.get(keys_of[i], [])}))
+            todo.append((i, n, t, cache.known.get(keys_of[i], {})))
     procs, to = {}, None
     for k in range(min(max(1, a.jobs), (len(todo) + 19) // 20)):
         here, there = multiprocessing.Pipe(False)
@@ -710,7 +715,7 @@ def main():
             print(f"{os.path.relpath(r['trace'], os.path.dirname(os.path.dirname(r['trace'])))} {r['request']}: {mark}   ({r['spec']})")
             for d in ([r["error"]] if r.get("error") else r["diffs"] if r["kind"] == "differs" else []):
                 print("   ", d)
-        lossy = sorted({f"{d.split(' ')[0]}.{d.split(':')[0].rsplit('.', 1)[-1]}" for r in results for d in r.get("fidelity", []) if "." in d.split(":")[0]})
+        lossy = sorted({c for r in results for c in r.get("fidelity", [])})
         if lossy:
             print("row mapping folds (Postgres vs load+dump):", ", ".join(lossy))
         kinds = {}
