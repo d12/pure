@@ -29,4 +29,14 @@ with tempfile.TemporaryDirectory() as d:
     out = p.stdout.split("\n")
     assert out[0] == out[2] == "[]" and out[3] == "3", p.stdout + p.stderr
     assert shadow.changed(out[1]) == {b"a": b"xy", b"b": b""}, out[1]
+    w = shadow.Console([ROOT + "/" + f for f in files], d + "/db", [], d)  # the long-lived one the comparison asks
+    assert shadow.changed(w.one('(db-put d "a" "xy")')) == {b"a": b"xy"} and w.one("(+ 1 2)") == "3"
+    try:
+        w.one("(nothing)")
+        raise SystemExit("not refused: (nothing)")
+    except RuntimeError:
+        pass
+    assert w.one("(+ 2 2)") == "4"
+    w.p.stdin.close()
+    w.p.wait()
 print("shadow: ok")
