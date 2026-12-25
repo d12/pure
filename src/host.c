@@ -287,7 +287,7 @@ static void fl_endpoints(void) { /* --endpoint and --sign, once, for flows and -
     for (int j = 0; j < fl_nend; j++) { char *eq = strchr(fl_end[j], '='); if (!eq || eq - fl_end[j] >= 64) die("--endpoint NAME=https://HOST[:PORT] | NAME=HOST:PORT");
         Endp *e = &fl_eps[fl_neps++]; memcpy(e->name, fl_end[j], eq - fl_end[j]);
         if (!strcmp(eq + 1, "public")) { e->pub = 1; cl_ca_load(); continue; } /* the host comes from each request (client.c) */
-        parse_url(eq + 1, e, 0, 0); if (!ep_resolve(e)) die("serve: cannot resolve %s", e->host); if (e->tls) cl_ca_load(); }
+        parse_url(eq + 1, e, 0, 0); if (!ep_resolve(e)) fprintf(stderr, "serve: cannot resolve %s yet: calls to it fail until it does\n", e->host); /* one outside service gone from DNS must not keep the server from starting */ if (e->tls) cl_ca_load(); }
     for (int j = 0; j < fl_nsign; j++) { char *eq = strchr(fl_sign[j], '='); int hit = 0; if (!eq) die("--sign NAME=SPEC");
         for (int i = 0; i < fl_neps; i++) if (strlen(fl_eps[i].name) == (size_t)(eq - fl_sign[j]) && !memcmp(fl_eps[i].name, fl_sign[j], eq - fl_sign[j])) { endpoint_sign(&fl_eps[i], eq + 1); hit = 1; }
         if (!hit) die("--sign %.*s: no --endpoint of that name", (int)(eq - fl_sign[j]), fl_sign[j]); }

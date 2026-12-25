@@ -14,7 +14,7 @@
 #include <fcntl.h>
 typedef struct Out Out;
 typedef struct Endp {
-    char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved;
+    char name[64], host[256]; int port, tls; struct sockaddr_in addr; double resolved, tried;
     int auth, basic; char region[32], service[32], tokvar[64]; struct Endp *tokep; char tokpath[512]; char tok[4096]; double tokexp; /* auth: 0 none, 1 aws4, 2 bearer from env, 3 oauth2 refresh, 4 gcp-sa, 5 tokvar: tok (a header of its own), 6 tokvar=tok appended to a form body, 7 tokvar: tok added to a JSON object body */
     Out *idle[16]; int nidle; u64 opened, reused;
     int pub, dyn, refs; double dns_exp; struct Endp *tmpl; PKey *sa; char saemail[256], sascope[256], saaud[512]; /* pub: --endpoint NAME=public; dyn: one host reached through it; sa: gcp-sa key */
@@ -41,7 +41,7 @@ static void parse_url(const char *s, Endp *e, char *path, size_t pn) {
 }
 static int ep_resolve(Endp *e) {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai; char port[16]; snprintf(port, sizeof port, "%d", e->port);
-    if (getaddrinfo(e->host, port, &hints, &ai)) return 0; memcpy(&e->addr, ai->ai_addr, sizeof e->addr); freeaddrinfo(ai); e->resolved = now(); return 1;
+    e->tried = now(); if (getaddrinfo(e->host, port, &hints, &ai)) return 0; memcpy(&e->addr, ai->ai_addr, sizeof e->addr); freeaddrinfo(ai); e->resolved = now(); return 1;
 }
 
 /* ---- addresses that come from data (--endpoint NAME=public; docs/effects.md, "Calls to addresses from data")
@@ -328,7 +328,9 @@ static int out_connect(Out *o) { /* 0 if no connection could be started */
     o->fd = fd; o->st = 0; e->opened++; ev_add(cl_ep, fd, OS_IN | OS_OUT, o); return 1;
 }
 static Out *out_new(Endp *e) {
-    if (!e->dyn && now() - e->resolved > 60) ep_resolve(e); /* addresses move (S3 rotates them); blocking, at most once a minute */
+    /* addresses move (S3 rotates them); blocking, at most once a minute (while resolving fails: the last address, or a refusal, and another try after 60 or 5 s) */
+    if (!e->dyn && now() - e->resolved > 60 && now() - e->tried > (e->resolved ? 60 : 5)) ep_resolve(e);
+    if (!e->dyn && !e->resolved) return 0;
     Out *o = xcalloc(1, sizeof *o); o->kind = 1; o->fd = -1; o->e = e; e->refs++;
     if (e->dyn && now() > e->dns_exp ? !dns_query(o) : !out_connect(o)) { out_close(o); return 0; }
     return o;
