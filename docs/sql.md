@@ -62,6 +62,6 @@ There are no statistics to keep: the B-tree counts its subtrees, so the exact si
 The planner starts from the smallest exact range and joins along indexes; a join step that has read a quarter of a table's rows through its index switches to a hash table of
 all of it while the query runs, so a wrong guess costs little. A program that asks for a table another release has laid out differently is refused.
 
-`python3 tests/sql.py postgresql://...` puts the same generated rows into Postgres 16 and Pure and runs 138 queries on both, which must agree, and 32 that must be refused.
+`python3 tests/sql.py postgresql://...` puts the same generated rows into Postgres 16 and Pure and runs 138 queries on both, which must agree, and 32 it must refuse.
 Measured in the sandbox (4 shared Xeon vCPUs), 1 million rows in the largest table and 16 typical questions: 0.6 to 1.5 s each, of which 0.6 s was replaying a log
 no server had checkpointed; Postgres with a warm cache took 0.04 to 3.8 s on the same questions. Loading 197 table declarations takes 0.4 s.
