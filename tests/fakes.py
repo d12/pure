@@ -5,7 +5,7 @@
 # Faults by object key: slow-* answers after 2 s, throttle-* answers 503 SlowDown on the first try,
 # teapot-* answers 418, reset-* closes the connection without answering.  Gmail: a recipient containing
 # "ratelimit" gets 429, "bounce" gets 400; the token from /token is required and expires on request.
-import base64, hashlib, json, ssl, sys, threading, time, urllib.parse
+import base64, hashlib, json, re, ssl, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
@@ -13,7 +13,7 @@ from botocore.credentials import Credentials
 
 AKID, SECRET, REGION = "AKIDPURETEST", "pure-test-secret-key", "us-east-1"
 CLIENT_ID, CLIENT_SECRET, REFRESH = "pure-client", "pure-client-secret", "pure-refresh-token"
-objects, seen, mail, lock = {}, set(), [], threading.Lock()
+objects, parts, seen, mail, lock = {}, {}, set(), [], threading.Lock()
 state = {"token": None, "tokens_issued": 0}
 
 class H(BaseHTTPRequestHandler):
@@ -63,7 +63,7 @@ class H(BaseHTTPRequestHandler):
         if base.startswith("throttle-") and (self.command, key) not in seen:
             seen.add((self.command, key)); return self.s3err(503, "SlowDown")
         if key == "" and self.command == "GET" and "list-type=2" in u.query:  # ListObjectsV2, two keys a page
-            q = dict(urllib.parse.parse_qsl(u.query)); pre = q.get("prefix", ""); ks = sorted(k for k in objects if k.startswith(pre))
+            q = dict(urllib.parse.parse_qsl(u.query)); pre = q.get("prefix", ""); ks = sorted(k for k in objects if k.startswith(pre) and k > q.get("start-after", ""))
             start = int(q.get("continuation-token", "0")); page = ks[start:start + 2]; more = start + 2 < len(ks)
             body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult><Name>b</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><IsTruncated>%s</IsTruncated>%s%s</ListBucketResult>" % (
                 pre, len(page), "true" if more else "false", "<NextContinuationToken>%d</NextContinuationToken>" % (start + 2) if more else "",
@@ -71,6 +71,17 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, body.encode(), [("Content-Type", "application/xml")])
         cs = self.headers.get("x-amz-checksum-sha256")
         if cs and cs != base64.b64encode(hashlib.sha256(b).digest()).decode(): return self.s3err(400, "BadDigest")
+        q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
+        if self.command == "POST" and "uploads" in q:  # multipart: S3 asks 5 MB of every part but the last; here any size
+            i = "up/%d+=" % len(parts); parts[i] = {}; return self.send(200, ("<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>" % i).encode())
+        if "uploadId" in q and q["uploadId"] not in parts: return self.s3err(404, "NoSuchUpload")
+        if self.command == "PUT" and "partNumber" in q:
+            if not cs: return self.s3err(400, "InvalidRequest")
+            parts[q["uploadId"]][int(q["partNumber"])] = b; return self.send(200, b"", [("ETag", '"%s"' % hashlib.md5(b).hexdigest()), ("x-amz-checksum-sha256", cs)])
+        if self.command == "POST" and "uploadId" in q:
+            got = re.findall(r'<Part><ChecksumSHA256>([^<]+)</ChecksumSHA256><ETag>"(\w+)"</ETag><PartNumber>(\d+)</PartNumber></Part>', b.decode()); ps = parts.pop(q["uploadId"])
+            if [(base64.b64encode(hashlib.sha256(ps[k]).digest()).decode(), hashlib.md5(ps[k]).hexdigest(), str(k)) for k in sorted(ps)] != got: return self.send(200, b"<Error><Code>InvalidPart</Code></Error>")
+            objects[key] = b"".join(ps[k] for k in sorted(ps)); return self.send(200, b"<CompleteMultipartUploadResult><Key>x</Key></CompleteMultipartUploadResult>")
         if self.command == "PUT":
             with lock:
                 if self.headers.get("If-None-Match") == "*" and key in objects: return self.s3err(412, "PreconditionFailed")
@@ -78,6 +89,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, b"", [("ETag", '"%s"' % hashlib.md5(b).hexdigest())])
         if self.command in ("GET", "HEAD"):
             if key not in objects: return self.s3err(404, "NoSuchKey")
+            m = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range") or "")
+            if m: return self.send(206, objects[key][int(m[1]):int(m[2]) + 1], [("Content-Range", "bytes %s-%s/%d" % (m[1], m[2], len(objects[key])))])
             return self.send(200, objects[key] if self.command == "GET" else b"", [("ETag", '"%s"' % hashlib.md5(objects[key]).hexdigest()), ("Content-Type", "application/octet-stream")], chunked=self.command == "GET")
         if self.command == "DELETE":
             with lock: objects.pop(key, None)

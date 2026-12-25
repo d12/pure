@@ -46,8 +46,12 @@ out=$(build/pure backup ship $D/bk $B --ca $D/ca.pem); echo "$out" | grep -q "sh
 out=$(build/pure backup ship $D/bk $B --ca $D/ca.pem); echo "$out" | grep -q "shipped 0 of" && echo "ok   again: $out" || { echo "FAIL reship: $out"; fail=1; }
 out=$(build/pure backup fetch $B $D/got --ca $D/ca.pem); echo "$out" | grep -q "fetched" && echo "ok   $out" || { echo "FAIL fetch: $out"; fail=1; }
 mkdir $D/many; f=$(ls $D/bk | head -1); for s in 7 8 9; do cp $D/bk/$f $D/many/0000000000000000000$s.full.pbk; done  # three files: the stand-in lists two a page
-build/pure backup ship $D/many $B-many --ca $D/ca.pem >/dev/null; out=$(build/pure backup fetch $B-many $D/got-many --ca $D/ca.pem)
+build/pure backup ship $D/many $B-many --ca $D/ca.pem >/dev/null; out=$(build/pure backup fetch $B-many $D/got-many --all --ca $D/ca.pem)
 echo "$out" | grep -q "fetched 3 of 3" && echo "ok   paged listing: $out" || { echo "FAIL paged listing: $out"; fail=1; }
+out=$(build/pure backup fetch $B-many $D/got-last --ca $D/ca.pem); [ "$(ls $D/got-last)" = 00000000000000000009.full.pbk ] && echo "ok   only the newest chain: $out" || { echo "FAIL newest chain: $out"; fail=1; }
+out=$(build/pure backup fetch $B-many $D/got-8 --to 8 --ca $D/ca.pem); [ "$(ls $D/got-8)" = 00000000000000000008.full.pbk ] && echo "ok   the chain up to a commit" || { echo "FAIL chain to a commit: $out"; fail=1; }
+export PURE_S3_PART=30000; build/pure backup ship $D/bk $B-parts --ca $D/ca.pem >/dev/null; out=$(build/pure backup fetch $B-parts $D/got-parts --ca $D/ca.pem); unset PURE_S3_PART
+cmp -s "$D/bk/$f" "$D/got-parts/$f" && echo "ok   in parts, up and down: $out" || { echo "FAIL parts: $out"; fail=1; }
 out=$(env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY PURE_IMDS=127.0.0.1:$((P+2)) build/pure backup ship $D/bk $B-role --ca $D/ca.pem 2>&1)
 echo "$out" | grep -q "shipped 1 of 1" && echo "ok   instance-role keys (IMDSv2): $out" || { echo "FAIL instance role: $out"; fail=1; }
 if cmp -s "$D/bk/$(ls $D/bk | head -1)" "$D/got/$(ls $D/got | head -1)" && build/pure backup restore -d $D/got -o $D/db2 >/dev/null; then echo "ok   restored from the fetched copy"; else echo "FAIL restore from fetched copy"; fail=1; fi
