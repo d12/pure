@@ -276,6 +276,7 @@ def gen(tables, a):
         ks = [next(i for i, f in enumerate(fields) if f["f"] == k) for k in keyf]
         ka = " ".join(f"(pg.int l {i})" for i in ks)
         bad = lambda c: f"(make pg.row bad \"{T}.{c} differs\")"
+        named = lambda ts: f"(make pg.row bad (bytes.join (arr {len(ts)} i " + nest([(f"(== i {i})", f'(if {x} "{T}.{c} differs, " "")') for i, (x, c) in enumerate(ts)], '""') + ")))"  # every column that differs
         tests, lets, closes = [], [], 0
         cols = {c["name"]: c for c in t["cols"]}
         for i, f in enumerate(fields):
@@ -287,23 +288,23 @@ def gen(tables, a):
                 lets.append(f"(case lockbox.value (lockbox.open \"{a.lockbox}\" \"{src}\" \"{f['col']}\" {pad} (pg.text l {i})) "
                             f"(bad () {bad(f['col'])}) (ok (x{i})")
                 closes += 2
-                tests.append((f"(not (bytes.eq x{i} {v}))", bad(f["col"])))
+                tests.append((f"(not (bytes.eq x{i} {v}))", f["col"]))
                 continue
-            w = {"id": f"(pg.w-id {v})", "bool": f"(pg.w-bool {v})", "time": f"(pg.w-time {v})"}.get(f["rd"])
+            w = {"id": v, "bool": f"(pg.w-bool {v})", "time": f"(pg.w-time {v})"}.get(f["rd"])
             if f.get("opt"):
                 o = {"int": "(pg.w-int v)", "time": "(pg.w-time v)", "date": "(pg.w-date v)", "fixed": f"(pg.w-fixed v {f['scale']})", "bytea": "(pg.w-bytea v)"}.get(f["rd"], "(pg.w-text v)")
                 sm = "pg.same-time" if f["rd"] == "time" else "pg.same"
-                tests.append((f"(not ({sm} l {i} (case {f['opt']} {v} (none () (pg.nul)) (some (v) {o}))))", bad(f["col"])))
+                tests.append((f"(not ({sm} l {i} (case {f['opt']} {v} (none () (pg.nul)) (some (v) {o}))))", f["col"]))
             elif f.get("braces"):  # NOT NULL with the default {}: a row the program made may hold "" for it, and back writes {}
-                tests.append((f"(not (or (pg.same-text l {i} {v}) (and (== (len {v}) 0) (pg.same l {i} \"{{}}\"))))", bad(f["col"])))
+                tests.append((f"(not (or (pg.same-text l {i} {v}) (and (== (len {v}) 0) (pg.same l {i} \"{{}}\"))))", f["col"]))
             elif f["ty"] == "bytes":
-                tests.append((f"(not (pg.same-{'bytea' if f['rd'] == 'bytea' else 'text'} l {i} {v}))", bad(f["col"])))
+                tests.append((f"(not (pg.same-{'bytea' if f['rd'] == 'bytea' else 'text'} l {i} {v}))", f["col"]))
             else:
                 w = w or {"nbool": f"(pg.w-nbool {v})", "date": f"(pg.w-date {v})", "fixed": f"(pg.w-fixed {v} {f['scale']})"}.get(f["rd"], f"(pg.w-int {v})")
-                sm = {"bool": "pg.same-bool", "time": "pg.same-time"}.get(f["rd"], "pg.same")
-                tests.append((f"(not ({sm} l {i} {w}))", bad(f["col"])))
+                sm = {"id": "pg.same-id", "bool": "pg.same-bool", "time": "pg.same-time"}.get(f["rd"], "pg.same")
+                tests.append((f"(not ({sm} l {i} {w}))", f["col"]))
         mv.append(f"(def check.{T} ((d db) (l bytes)) pg.row\n  (if (!= (pg.cols l) {len(fields)}) (make pg.row bad \"{T}: not {len(fields)} columns\") (not ({T}.has d {ka})) (make pg.row bad \"{T}: no such row\")\n    (let r ({T}.get d {ka}) "
-                   + " ".join(lets) + nest(tests, "(make pg.row skip)") + ")" * closes + ")))")
+                   + " ".join(lets) + (f"(if {tests[0][0] if len(tests) == 1 else '(or ' + ' '.join(x for x, _ in tests) + ')'} {named(tests)} (make pg.row skip))" if tests else "(make pg.row skip)") + ")" * closes + ")))")
         mv.append(f"(def cut.{T} ((d db) (l bytes)) pg.row (if ({T}.has d {ka}) (make pg.row put ({T}.del d {ka})) (make pg.row bad \"{T}: no such row\")))")
         # drop.T: a line's row deleted if it is there; gap.T: every row between two keys (exclusive, \\N: no bound) deleted
         nk = len(ks)

@@ -75,16 +75,22 @@ with tempfile.TemporaryDirectory() as d:
         run(*M, "load", d + "/e1", *APP)
         out = run(*M, "check", d + "/e1", *APP)
         assert "the copy is complete" in out and re.search(r"notes\.body: \d+ rows NULL, \d+ empty", out), out
-        assert "gyms.owner_id" not in out, out
+        assert re.search(r"gyms\.owner_id: \d+ rows NULL, \d+ zero", out), out  # a 0 that is there is no difference
         # changes of every kind, a unique value moved between rows among them
-        sql("""update gyms set name = 'new' where id = 5; update gyms set secret_plan = 'x' where id = 6; update notes set body = '' where id = 14; delete from notes where id = 20;
+        sql("""update gyms set name = 'new' where id = 5; update gyms set secret_plan = 'x' where id = 6; update gyms set owner_id = 7777, lat = 5 where id = 9; update notes set body = '' where id = 14; delete from notes where id = 20;
                update gyms set created_at = created_at + interval '1 millisecond' where id = 7; update gyms set "public" = not "public" where id = 8; insert into tags_gyms values (999999, 1);
                update gyms set slug = 't' where id = 1; update gyms set slug = 'slug-1' where id = 2; update gyms set slug = 'slug-2' where id = 1; select nextval('gyms_id_seq');""")
         run(*M, "export", d + "/e2", *both)
         out = run(*M, "check", d + "/e2", *APP, ok=False)
-        for want in ("line 5 refused: gyms.name differs", "gyms.slug differs", "gyms_rest.secret_plan differs", "line 7 refused: gyms.created_at differs", "line 8 refused: gyms.public differs",
+        for want in ("line 5 refused: gyms.name differs", "gyms.slug differs", "gyms_rest.secret_plan differs", "line 7 refused: gyms.created_at differs", "line 8 refused: gyms.public differs", "line 9 refused: gyms.owner_id differs, gyms.lat differs",
                      "tags_gyms: no such row", "notes: another number of rows", "gyms: an id its sequence gave out is free", "THE COPY DIFFERS"):
             assert want in out, (want, out)
+        # --go-on: a row that can't be loaded is named, and everything else still goes in
+        run("cp", "-r", d + "/e1", d + "/eb")
+        g = open(d + "/eb/gyms.copy", encoding="utf-8").read().split("\n", 1)
+        open(d + "/eb/gyms.copy", "w", encoding="utf-8").write(g[0].replace("\t", "\tx\t", 1) + "\n" + g[1])
+        out = run(*M, "load", d + "/eb", *[d + "/dbb" if x == d + "/db" else x for x in APP], "--go-on", ok=False)
+        assert "line 1 refused: gyms.pin_ciphertext does not decrypt" in out and "lines loaded" in out, out
         run(*M, "delta", d + "/e1", d + "/e2", d + "/x", "--join", "tags_gyms")
         run(*M, "apply", d + "/x", d + "/e2", *APP)
         assert "the copy is complete" in run(*M, "check", d + "/e2", *APP)

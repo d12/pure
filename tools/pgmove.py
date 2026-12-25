@@ -15,6 +15,8 @@
   pgmove.py back DIR --db DB --app 'FILES' --key N=F... --cols OUT.back.tsv --start      once, when DB and the Postgres at DATABASE_URL hold the same
   pgmove.py back DIR --db DB --app 'FILES' --key N=F... --cols OUT.back.tsv [--all]      what the program wrote to DB since the last run, into that
         Postgres, in one transaction with the commit it reached (schema pure_back); beside a running server.  --all: every row (after exit 3)
+  --go-on (load, follow): a rehearsal's, to hear of everything at once: what is refused is reported and left out, the rest is done,
+        and the exit status is still 1.  Never for the database that will serve.
 
 PURE is the binary (default build/pure).  Exit status 0 only when nothing is missing, extra or different.
 """
@@ -125,7 +127,7 @@ def follow(a):
         list(ex.map(read, [p for p in parts if p]))
     puts = [(t, f"{a.new}/{t}.put") for t in sorted(sel) if os.path.getsize(f"{a.new}/{t}.put")]
     n = {t: sum(1 for _ in open(f, "rb")) for t, f in puts}
-    t1 = time.time()
+    t1, bad = time.time(), []
 
     def go(rows, what):
         out = []
@@ -133,7 +135,8 @@ def follow(a):
             ok, err = pure_load(a, a.db, b, quiet=True)
             if not ok:
                 print("\n".join(l for l in err.splitlines() if "refused:" in l))
-                die(f"{what}: lines were refused: DB is not what {a.dir} left")
+                bad.append(what)
+                a.go_on or die(f"{what}: lines were refused: DB is not what {a.dir} left")
             out.append(err)
         return "\n".join(out)
 
@@ -148,11 +151,14 @@ def follow(a):
                 o.write(f"{t}\t{int(c) - n.get(t, 0)}\n")
         while True:
             ok, err = pure_load(a, a.db, [(f"check.{f}", f"{a.new}/{f}.left")], quiet=True)
-            ts = re.findall(r"refused: (\S+): another number of rows", err)  # at most 20 at a time
+            ts = re.findall(r"refused: (\S+): another number of rows", err)  # at most 256 at a time
             if ok:
                 break
             if not ts or seen & set(ts):
-                die("rows are missing from DB, or it was written to since: " + ", ".join(ts))
+                bad.append("counting")
+                print("\n".join(l for l in err.splitlines() if "refused:" in l))
+                a.go_on or die("rows are missing from DB, or it was written to since: " + ", ".join(ts))
+                break
             seen |= set(ts)
             gap = []
             for t in ts:
@@ -175,6 +181,9 @@ def follow(a):
     t2 = time.time()
     go([(f"check.{t}", f) for t, f in puts] + [(f"check.{s}", f"{a.new}/{s}.copy") for w in ("counts", "sequences") for s in whole(a.new, w)], "checking")
     open(a.new + "/horizon", "w").write(hz + "\n")
+    if bad:
+        print(f"pgmove: {sum(n.values())} rows written since {a.dir} in {len(n)} tables (read {t1 - t0:.1f} s, applied {t2 - t1:.1f} s, checked {time.time() - t2:.1f} s)")
+        die("lines were refused while " + ", ".join(dict.fromkeys(bad)))
     print(f"pgmove: {sum(n.values())} rows written since {a.dir} in {len(n)} tables, rows deleted in {len(seen)}; every one, every table's count and every sequence is as in Postgres "
           f"(read {t1 - t0:.1f} s, applied {t2 - t1:.1f} s, checked {time.time() - t2:.1f} s)")
 
@@ -226,6 +235,7 @@ def back_sql(cols, cat, t, at, rows, cuts, everything):
     L = [f"CREATE TEMP TABLE {N} ({', '.join(q(c) + ' text' for c in names)}); CREATE TEMP TABLE {K} ({', '.join(q(k[2]) + ' text' for k in ks)});"]
     if rows:
         L.append(f"\\copy {N} FROM '{rows}'")
+        L += [f"UPDATE {N} SET {q(k[2])} = '0' WHERE {q(k[2])} IS NULL;" for k in ks]  # an id of 0 is written as NULL (pg.w-id)
     if cuts:
         L.append(f"\\copy {K} FROM '{cuts}'")
     L.append(f"ANALYZE {N}; ANALYZE {K};")
@@ -382,13 +392,16 @@ def batches(rows, n=200):
 def load(a):
     if os.path.exists(a.db):
         die(f"{a.db} exists: load into a new directory")
-    t0, n = time.time(), 0
+    t0, n, bad = time.time(), 0, False
     for b in batches([(f"load.{t}", f"{a.dir}/{t}.copy") for t in tables(a.dir)] + [(f"load.{s}", f"{a.dir}/{s}.copy") for s in whole(a.dir, "sequences")]):
         ok, err = pure_load(a, a.db, b)
         if not ok:
-            die("lines were refused: fix the mapping and start from an empty directory")
+            bad = True
+            a.go_on or die("lines were refused: fix the mapping and start from an empty directory")
         n += lines(err)
     print(f"pgmove: {n} lines loaded in {time.time() - t0:.1f} s")
+    if bad:
+        die("lines were refused: fix the mapping and start from an empty directory")
 
 
 def delta(a):
@@ -489,6 +502,8 @@ def main():
             p.add_argument("--join", action="append", default=[], help="a table without an id: every column is its key")
         if name in ("export", "follow"):
             p.add_argument("--sql", action="append", required=True)
+        if name in ("load", "follow"):
+            p.add_argument("--go-on", action="store_true")
         if name == "back":
             p.add_argument("--cols", required=True)
             p.add_argument("--start", action="store_true")

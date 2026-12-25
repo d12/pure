@@ -6,7 +6,7 @@
 
 Every table gets N rows (default 200), each a function of its number n.  The values are the ones exports get wrong: NULL
 beside "", tabs, newlines, backslashes, a literal \\N, other scripts, false beside NULL, microseconds, dates before 1970, negative
-and long decimals, quoted array elements, binary bytes.  A column of each unique index holds n, so none clashes, and the ids
+and long decimals, the largest integers, an id column holding 0, quoted array elements, binary bytes.  A column of each unique index holds n, so none clashes, and the ids
 have gaps, with the sequence past the last (rows deleted since).  Foreign keys are not enforced while filling.
 --set gives a column's own SQL, over n (a check constraint's columns, or a realistic size).  Refuses to touch a table with rows.
 """
@@ -29,13 +29,14 @@ def value(c, unique):
         e = ("ARRAY[n, -n, 0]::bigint[]" if t in ("bigint", "integer") else "ARRAY['plain', 'with, comma', 'quo\"te', E'back\\\\slash', '', 'NULL', 'n' || n]")
         v = f"CASE n % 3 WHEN 0 THEN '{{}}' ELSE {e} END"
     elif t in ("bigint", "integer"):
-        v = "(n * 7919) % 30011 + 1" if n.endswith("_id") else "CASE n % 5 WHEN 0 THEN 0 WHEN 1 THEN -n ELSE n % 1000 END"
+        top = {1: 127, 2: 32767}.get(c.get("limit") or 0) or 2 ** (63 if t == "bigint" else 31) - 1
+        v = "CASE n % 13 WHEN 5 THEN 0 ELSE (n * 7919) % 30011 + 1 END" if n.endswith("_id") else f"CASE n % 5 WHEN 0 THEN 0 WHEN 1 THEN {'-(n % 100)' if top < 128 else '-(n % 30000)'} WHEN 2 THEN {top} ELSE n % 100 END"
     elif t == "boolean":
         v = "n % 2 = 0"
     elif t in ("datetime", "timestamp", "timestamptz"):
-        v = "CASE n % 50 WHEN 0 THEN timestamp '1969-12-31 23:59:59.5' WHEN 1 THEN timestamp '2024-02-29 00:00:00' ELSE timestamp '2023-01-01' + n * interval '61.234567 seconds' END"
+        v = "CASE n % 50 WHEN 0 THEN timestamp '1969-12-31 23:59:59.5' WHEN 1 THEN timestamp '2024-02-29 00:00:00' WHEN 2 THEN timestamp '0001-01-01 00:00:00' WHEN 3 THEN timestamp '9999-12-31 23:59:59.999999' ELSE timestamp '2023-01-01' + n * interval '61.234567 seconds' END"
     elif t == "date":
-        v = "date '2020-02-29' + (n % 3000)::int"
+        v = "CASE n % 50 WHEN 0 THEN date '0001-01-01' WHEN 1 THEN date '9999-12-31' WHEN 2 THEN date '1969-12-31' ELSE date '2020-02-29' + (n % 3000)::int END"
     elif t == "decimal":
         s = c["scale"] or 0
         v = f"round((((n * 37) % 1999 - 999) / 100.0)::numeric, {s})"
