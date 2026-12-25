@@ -751,6 +751,7 @@ static i64 dbstore_open(const char *dir, int shared, int writable, u64 at_seq, i
         u8 *t = shared ? mmap(NULL, z, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) : xcalloc(1, z); if (t == MAP_FAILED) die("mmap segment table");
         dbs_sqe = (u64 *)t; dbs_segt = (u32 *)(t + 8 * dbs_nseg); dbs_sst = t + 12 * dbs_nseg; }
     { char rp[4200]; dbs_path(rp, sizeof rp, "readers"); dbs_rfd = open(rp, O_RDWR | O_CREAT, 0644); /* a backup reading beside the server holds it shared: no punching meanwhile */
+      if (!writable && dbs_rfd < 0) dbs_rfd = open(rp, O_RDONLY); /* a reader that may not write there locks the file all the same */
       if (!writable && dbs_rfd >= 0) flock(dbs_rfd, LOCK_SH); }
     if (ndbmaps == 64) die("too many database files"); dbmaps[ndbmaps].base = rs; dbmaps[ndbmaps].n = 2 * dbs_slotn; dbmaps[ndbmaps].dev = st.st_dev; dbmaps[ndbmaps++].ino = st.st_ino;
     /* the newest superblock whose checkpoint record checks */
