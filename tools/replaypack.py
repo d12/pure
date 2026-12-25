@@ -2,11 +2,14 @@
 """Packs traces recorded by tools/railsrecord.rb into one small file a repository can keep, for tools/replay.py and CI.
 
   python3 tools/replaypack.py TRACES... -o requests.xz --sql schema.sh --trace-sql RECORD_SQL --same RESULTS.json
-      [--alias OLD=NEW]... [--refuse REGEX]... [--email-ok REGEX]
+      [--alias OLD=NEW]... [--refuse REGEX]... [--email-ok REGEX] [--merge PACK --replaced SPEC_REGEX]
 
 --same is what `replay.py TRACES --json` wrote: the traces it found the same are packed, each with the hash of the port's
 answer.  A replay that gives that answer again needs no comparison, so Rails' response bodies, most of the bytes, go in a
 second file beside the first (requests.bodies.xz) that is read only when an answer changed.
+
+--merge PACK keeps that pack's traces but those whose spec matches --replaced, the specs TRACES were recorded from again:
+a change to a few specs then needs a recording of those alone.  The kept rows are cut to --sql's columns, NULL where a column is new.
 
 One JSON trace a line, compressed together (rows and pages repeat, so 9,600 traces of 180 MB come to a few MB).  Kept: the
 port's columns of the tables that hold rows, and after the request only the tables it changed.  --alias replaces a value
@@ -33,7 +36,11 @@ def main():
     ap.add_argument("--refuse", action="append", default=[], help="leave out traces matching this (case ignored)")
     ap.add_argument("--email-ok", default=r"(^|\.)(example\.(com|org|net)|test)$")
     ap.add_argument("--same", required=True, help="replay.py --json output for these traces")
+    ap.add_argument("--merge", metavar="PACK", help="a pack whose other traces stay (it may be -o itself)")
+    ap.add_argument("--replaced", metavar="SPEC_REGEX", help="with --merge: the specs recorded again, whose old traces go")
     a = ap.parse_args()
+    if bool(a.merge) != bool(a.replaced):
+        ap.error("--merge and --replaced go together")
     cols, a.trace_cols = replay.columns(a.sql), replay.columns(a.trace_sql)
     same = {r["trace"]: r["out"] for r in json.load(open(a.same))["results"] if r.get("kind") == "same"}
     refuse = re.compile("|".join(a.refuse), re.I) if a.refuse else None
@@ -59,6 +66,22 @@ def main():
         t["response"], body = dict(t["response"], body=None), t["response"]["body"]
         t["out"] = same[name]
         out.append((tr.get("spec") or "", name, json.dumps(t, ensure_ascii=False, separators=(",", ":")), json.dumps(body, ensure_ascii=False)))
+    if a.merge:
+        gone, was = re.compile(a.replaced), collections.Counter()
+        with lzma.open(a.merge, "rt", encoding="utf-8") as f, lzma.open(replay.bodies(a.merge), "rt", encoding="utf-8") as g:
+            had = json.loads(next(f))["cols"]
+            for i, (line, body) in enumerate(zip(f, g, strict=True), 2):
+                t = json.loads(line)
+                hit = bool(gone.search(t.get("spec") or ""))
+                was["replaced" if hit else "kept"] += 1
+                if hit:
+                    continue
+                if had != cols:
+                    for k in ("pre", "post"):
+                        t[k] = {x: replay.project(v, had[x], cols[x]) for x, v in t[k].items() if x in cols}
+                    line = json.dumps(t, ensure_ascii=False, separators=(",", ":"))
+                out.append((t.get("spec") or "", f"{i:08}", line.rstrip("\n"), body.rstrip("\n")))
+        print(f"{a.merge}: {dict(was)}")
     if bad:
         sys.exit("replaypack: not written; these need an --alias, a --refuse or --email-ok:\n" + "\n".join(f"{n:6} {k}" for k, n in bad.most_common(60)))
     out.sort()
