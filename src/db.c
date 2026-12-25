@@ -364,7 +364,7 @@ static void db_read(i64 lo, i64 hi) {
     if (db_rlog_n == db_rlog_cap) { db_rlog_cap = db_rlog_cap ? 2 * db_rlog_cap : 64; db_rlog = realloc(db_rlog, db_rlog_cap * sizeof *db_rlog); }
     i64 l = key_copy(lo); db_rlog[db_rlog_n].lo = l; db_rlog[db_rlog_n].hi = hi == lo ? l : key_copy(hi); db_rlog_n++;
 }
-enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_WATCH, DB_SEEN, DB_MAC1, DB_GCMS, DB_GCMO, DB_KEEP, DB_NPRIM };
+enum { DB_EMPTY, DB_PUT, DB_DEL, DB_GET, DB_HAS, DB_SEEK, DB_COUNT, DB_NEXT, DB_PREV, DB_RANK, DB_NTH, DB_B3, DB_FNIL, DB_FLINK, DB_FJOIN, DB_MAC, DB_BLOB_OF, DB_BLOB_READ, DB_BLOB_FIND, DB_PRESIGN, DB_SAME, DB_SIGN, DB_PUBKEY, DB_FILE_REF, DB_SIGV, DB_HMAC, DB_ECDH, DB_ECPUB, DB_GCM, DB_ORDI, DB_ORDB, DB_SET, DB_BSET, DB_SETI, DB_BSETI, DB_ACOPY, DB_BCOPY, DB_ENC, DB_DEC, DB_DECH, DB_SHA256, DB_FADD, DB_FSUB, DB_FMUL, DB_FDIV, DB_FMIN, DB_FMAX, DB_FNEG, DB_FABS, DB_FSQRT, DB_FFLOOR, DB_FCEIL, DB_FTRUNC, DB_FROUND, DB_FLT, DB_FLE, DB_FEQ, DB_FNAN, DB_ITOF, DB_FTOI, DB_FBITS, DB_BITSF, DB_FTOS, DB_STOF, DB_FSIN, DB_FCOS, DB_FTAN, DB_FATAN, DB_FEXP, DB_FLOG, DB_FATAN2, DB_FPOW, DB_INFL, DB_DEFL, DB_CRC32, DB_MD5, DB_HMD5, DB_SHA1, DB_HSHA1, DB_SCRYPT, DB_PUTI, DB_DELI, DB_DCOPY, DB_BROOM, DB_BAPPI, DB_AROOM, DB_AAPPI, DB_APUSHI, DB_GRPI, DB_GRPB, DB_SHA256M, DB_SHA256E, DB_BROT, DB_WATCH, DB_SEEN, DB_MAC1, DB_GCMS, DB_GCMO, DB_ENCH, DB_KEEP, DB_NPRIM };
 static int db_sym[DB_NPRIM];
 #define DB_MARK(p) (((volatile u8 *)TRACE)[db_sym[p]] = 1)
 static i64 dbt_empty(void) { DB_MARK(DB_EMPTY); return 0; }
@@ -851,15 +851,31 @@ static i64 dec_prim(i64 nm, i64 cx, i64 cv) {
  * import and encrypted again with encrypt (lib/lockbox.pure).  A key file of 64 hex digits is decoded, as Lockbox
  * reads its master key. */
 static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
-static i64 dech_prim(i64 nm, i64 sa, i64 in, i64 cv) {
-    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; u8 ikm[64], tk[32]; int ikn = 0; i64 n = *(i64 *)cv, inn = *(i64 *)in;
+/* the master key held for name: how many of its bytes are in ikm (64) */
+static int hkd_master(i64 nm, const char *who, u8 *ikm) {
+    i64 nn = *(i64 *)nm; const char *ns = (const char *)nm + 8; u8 tk[32]; int ikn = 0;
     for (int i = 0; i < mac_nkeys; i++) if ((i64)strlen(mac_keys[i].name) == nn && !memcmp(mac_keys[i].name, ns, nn)) { int ok = mac_keys[i].rawn == 64; for (int j = 0; ok && j < 64; j++) ok = hexv(mac_keys[i].raw[j]) >= 0;
         if (ok) { for (int j = 0; j < 32; j++) ikm[j] = hexv(mac_keys[i].raw[2 * j]) << 4 | hexv(mac_keys[i].raw[2 * j + 1]); ikn = 32; } else { memcpy(ikm, mac_keys[i].raw, mac_keys[i].rawn); ikn = mac_keys[i].rawn; } }
-    if (!ikn) { const u8 *k[16]; int kn[16]; keys_for(nm, "decrypt-hkdf384", k, kn, tk); memcpy(ikm, k[0], 32); ikn = 32; }
-    if (n < 28 || inn > 256) return bytes_alloc(0);
+    if (!ikn) { const u8 *k[16]; int kn[16]; keys_for(nm, who, k, kn, tk); memcpy(ikm, k[0], 32); ikn = 32; }
+    return ikn;
+}
+static i64 dech_prim(i64 nm, i64 sa, i64 in, i64 cv) {
+    u8 ikm[64]; int ikn = hkd_master(nm, "decrypt-hkdf384", ikm); i64 n = *(i64 *)cv, inn = *(i64 *)in;
+    if (n < 28 || inn > 256) { memset(ikm, 0, sizeof ikm); return bytes_alloc(0); }
     u8 key[32]; hkdf_n(48, ikm, ikn, (u8 *)sa + 8, *(i64 *)sa, (u8 *)in + 8, inn, key, 32); memset(ikm, 0, sizeof ikm);
     u8 *o = xmalloc(n); Gcm g; gcm_init256(&g, key); i64 r = gcm_open(&g, (u8 *)cv + 8, 0, 0, (u8 *)cv + 8 + 12, n - 12, o + 1) ? (o[0] = 1, bytes_new(o, n - 27)) : bytes_alloc(0);
     memset(key, 0, 32); memset(&g, 0, sizeof g); free(o); return r;
+}
+/* (encrypt-hkdf384 name salt info m): what decrypt-hkdf384 opens, nonce(12) ciphertext tag(16), for handing data back to
+ * the system it came from; "" when info is over 256 bytes.  The nonce is synthetic as encrypt's is: HMAC of the plaintext
+ * under a nonce key derived beside the cipher's, so it repeats only where the key and the plaintext do. */
+static i64 ench_prim(i64 nm, i64 sa, i64 in, i64 m) {
+    u8 ikm[64], key[32], nk[32], iv[32]; int ikn = hkd_master(nm, "encrypt-hkdf384", ikm); i64 n = *(i64 *)m, inn = *(i64 *)in;
+    if (inn > 256) { memset(ikm, 0, sizeof ikm); return bytes_alloc(0); }
+    hkdf_n(48, ikm, ikn, (u8 *)sa + 8, *(i64 *)sa, (u8 *)in + 8, inn, key, 32); memset(ikm, 0, sizeof ikm);
+    hmac256(key, 32, "pure hkdf384 nonce", 18, nk); hmac256(nk, 32, (u8 *)m + 8, n, iv);
+    i64 r = bytes_alloc(28 + n); u8 *o = (u8 *)r + 8; memcpy(o, iv, 12); Gcm g; gcm_init256(&g, key); gcm_seal(&g, iv, 0, 0, (u8 *)m + 8, n, o + 12);
+    memset(key, 0, 32); memset(nk, 0, 32); memset(&g, 0, sizeof g); return r;
 }
 /* (gcm-seal name nonce msg), (gcm-open name nonce c): AES-256-GCM as another system defined it, no associated data:
  * the key is the first 32 bytes held for name as they are (encrypt derives its own), the nonce the caller's 12 bytes,
@@ -875,6 +891,7 @@ static i64 gcmo_prim(i64 nm, i64 iv, i64 cv) {
     u8 *o = xmalloc(n); for (int i = c - 1; i >= 0 && !r; i--) { Gcm g; gcm_init256(&g, k[i]); if (gcm_open(&g, (u8 *)iv + 8, 0, 0, (u8 *)cv + 8, n, o + 1)) { o[0] = 1; r = bytes_new(o, n - 15); } memset(&g, 0, sizeof g); }
     free(o); return r ? r : bytes_alloc(0);
 }
+static i64 encht_prim(i64 nm, i64 sa, i64 in, i64 m) { DB_MARK(DB_ENCH); return ench_prim(nm, sa, in, m); }
 static i64 gcmst_prim(i64 nm, i64 iv, i64 m) { DB_MARK(DB_GCMS); return gcms_prim(nm, iv, m); }
 static i64 gcmot_prim(i64 nm, i64 iv, i64 cv) { DB_MARK(DB_GCMO); return gcmo_prim(nm, iv, cv); }
 static i64 enct_prim(i64 nm, i64 cx, i64 m) { DB_MARK(DB_ENC); return enc_prim(nm, cx, m); }
@@ -989,6 +1006,7 @@ static void db_init(void) {
         [DB_ENC] = { "encrypt", enc_prim, enct_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_DEC] = { "decrypt", dec_prim, dect_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_DECH] = { "decrypt-hkdf384", dech_prim, decht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
+        [DB_ENCH] = { "encrypt-hkdf384", ench_prim, encht_prim, 4, { T_BYTES, T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_GCMS] = { "gcm-seal", gcms_prim, gcmst_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_GCMO] = { "gcm-open", gcmo_prim, gcmot_prim, 3, { T_BYTES, T_BYTES, T_BYTES }, T_BYTES },
         [DB_ORDI] = { "order-ints", ordi_prim, ordit_prim, 1, { T_INT }, T_INT }, /* (arr int) -> (arr int): types set below */
@@ -1177,6 +1195,7 @@ static int fx_uf(Buf *b, int p, const char *args) { /* the canonical value of pr
     case DB_ENC: bprintf(&n, "(bvadd %s %s)", L[2], c33); first = "#x01"; break;
     case DB_DEC: bprintf(&n, "(ite (and (bvuge %s %s) (= %s (bvsub %s %s))) (bvsub %s %s) %s)", L[2], c33, LC, L[2], c32, L[2], c32, ZERO); break;
     case DB_DECH: bprintf(&n, "(ite (and (bvuge %s %s) (= %s (bvsub %s %s))) (bvsub %s %s) %s)", L[3], c28, LC, L[3], c27, L[3], c27, ZERO); first = "#x01"; break;
+    case DB_ENCH: bprintf(&n, "(ite (bvule %s #x0000000000000100) (bvadd %s %s) %s)", L[2], L[3], c28, ZERO); break;
     default: free(n.p); return 0; }
     Buf d = { 0 }; char F[96]; snprintf(F, sizeof F, "(ite (= (select (datT%d cv%d) %s) #x02) #x02 #x01)", T, t, ZERO); if (p == DB_DEC) first = F; /* 01 current key, 02 an older one */
     if (first) bprintf(&d, "(ite (= cj%d %s) %s (select (datT%d cv%d) cj%d))", t, ZERO, first, T, t, t); else bprintf(&d, "(select (datT%d cv%d) cj%d)", T, t, t);
@@ -1209,7 +1228,7 @@ static int db_smt_call(Buf *b, Node *e) {
     case DB_GET: bprintf(b, "(let ((dq%d (select ", t); K(0); bput(b, " ", 1); K(1); bprintf(b, "))) (ite ((_ is dbsome) dq%d) (dbsv dq%d) ", t, t); K(2); bput(b, "))", 2); return 1;
     case DB_HAS: bput(b, "(ite ((_ is dbsome) (select ", 28); K(0); bput(b, " ", 1); K(1); bprintf(b, ")) %s %s)", ONE, ZERO); return 1;
     case DB_SAME: bput(b, "(ite (= ", 8); K(0); bput(b, " ", 1); K(1); bprintf(b, ") %s %s)", ONE, ZERO); return 1;
-    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_GCMS: case DB_GCMO: case DB_ENC: case DB_DEC: case DB_DECH: case DB_SHA256: case DB_SHA256M: case DB_SHA256E: case DB_MD5: case DB_HMD5: case DB_SHA1: case DB_HSHA1: case DB_MAC1: case DB_SCRYPT: return fx_smt_call(b, e);
+    case DB_B3: case DB_MAC: case DB_SIGN: case DB_PUBKEY: case DB_SIGV: case DB_HMAC: case DB_ECDH: case DB_ECPUB: case DB_GCM: case DB_GCMS: case DB_GCMO: case DB_ENC: case DB_DEC: case DB_DECH: case DB_ENCH: case DB_SHA256: case DB_SHA256M: case DB_SHA256E: case DB_MD5: case DB_HMD5: case DB_SHA1: case DB_HSHA1: case DB_MAC1: case DB_SCRYPT: return fx_smt_call(b, e);
     case DB_FILE_REF: return smt_ufcall(b, defs[e->a], e); /* functions of their inputs */
     case DB_FNIL: smt_dflt(b, T_BYTES); return 1;
     case DB_FJOIN: K(0); return 1;

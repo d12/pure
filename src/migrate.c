@@ -95,11 +95,12 @@ static int migrate_main(const char *dbdir, int check) {
  * rollup and encrypted field is kept by the same generated save as at run time.  Lines go through FN in order and
  * commit every N rows (default 20000: one transaction is bounded by the arena), each commit durable.  A bad row is
  * reported and skipped and makes the exit status 1.  Before the first row empty tables are stamped (a pending
- * migration refuses the load); after the last, T.valid runs over every table, as pure migrate --check does.  Keys
+ * migration refuses the load); after the last, T.valid runs over every table, as pure migrate --check does (not with --no-valid,
+ * for a few rows more in a large database: a catch-up that is checked otherwise, tools/pgmove.py).  Keys
  * are real (--key, as pure serve): encrypted fields are encrypted under them, Lockbox columns read with them. */
 static int load_main(int argc, char **argv) {
-    const char *dbdir = NULL, *rows[256]; int nrows = 0; long batch = 20000;
-    for (int i = 3; i < argc; i++) { if (i + 1 >= argc) die("usage: pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]");
+    const char *dbdir = NULL, *rows[256]; int nrows = 0, novalid = 0; long batch = 20000;
+    for (int i = 3; i < argc; i++) { if (!strcmp(argv[i], "--no-valid")) { novalid = 1; continue; } if (i + 1 >= argc) die("usage: pure load FILES --db DIR --rows FN=PATH... [--key NAME=FILE]... [--batch N]");
         if (!strcmp(argv[i], "--db")) dbdir = argv[++i]; else if (!strcmp(argv[i], "--rows") && nrows < 256) rows[nrows++] = argv[++i];
         else if (!strcmp(argv[i], "--key")) mac_add_key(argv[++i]); else if (!strcmp(argv[i], "--batch")) { batch = atol(argv[++i]); if (batch < 1) batch = 1; }
         else die("pure load: unknown option %s", argv[i]); }
@@ -128,6 +129,7 @@ static int load_main(int argc, char **argv) {
         fprintf(stderr, "load: %s: %lld lines, %lld saved, %lld skipped, %lld refused in %.1f ms; input sha256 %s\n", nm, n, put, skip, bad, (now() - t0) * 1e3, hx);
         bad_all += bad; put_all += put; }
     free(line); if (!put_all) { fprintf(stderr, "load: nothing saved\n"); return bad_all != 0; } /* the database is what it was: its validity is what the load that wrote it found */
+    if (novalid) return bad_all != 0;
     verify_all = 1;
     if (tables_commit(0, 1, 0) < 0) return 1;
     fprintf(stderr, "load: every table is valid%s\n", bad_all ? "; some lines were refused" : "");

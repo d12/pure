@@ -104,6 +104,26 @@ Checked on the sandbox: the dry run, the refusal without `--why`, a commit and i
 refusal beside a running `pure db serve` (20 ms, with the hint); and a dry run and a commit through `--primary`
 against that server, both audit entries then listed from the primary's own directory.
 
+## What was written since: `pure changes`
+
+```
+pure changes FILES --db DIR                          # changes: 0 keys, commit SEQ
+pure changes FILES --db DIR --since SEQ --with FN [--key NAME=FILE]...
+```
+
+Hands a database's writes to another system. `FN` is `((d db) (key bytes)) bytes`; it is called once, in key order, for every
+key that a commit after `SEQ` wrote or deleted, with `d` the newest commit, and what it answers goes to standard output. The
+last line on standard error names that commit, which is the `SEQ` of the next run. A key that is gone is one `d` no longer
+has. Since `FN` sees states and not steps, handing over the same commits twice is harmless.
+
+- The keys come from the log's own records, so a run costs what was written, not what is stored. It reads beside a running
+  `pure serve`, and syncs the file first, so nothing is handed on that a crash of this machine could take back.
+- `--since 0` hands over every key.
+- The log is whole from the older of the last two checkpoints. A `SEQ` before that, or one the database hasn't reached
+  (restored from a backup), is refused with exit status 3: start again from 0.
+
+`tools/pgmove.py back` carries a program's writes to a Postgres this way (`docs/import.md`, Going back).
+
 ## Limits
 
 - Forms are read one per line; a multi-line form is found by counting parentheses outside strings and comments.

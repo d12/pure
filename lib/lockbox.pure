@@ -27,6 +27,12 @@
 (def lockbox.text ((key bytes) (table bytes) (column bytes) pad (text bytes) (bad bytes)) bytes
   (case lockbox.value (lockbox.open key table column pad text) (ok (v) v) (bad () bad)))
 
+; the other way, for rows handed back to the Rails app (tools/pgmove.py back): the column's value as the gem would open it, ""
+; (written NULL) for no text at all.  The nonce comes from the text, so the same value is the same ciphertext.
+(def lockbox.padded ((s bytes) size) bytes (if (<= size 0) s (bytes.concat s (bytes (- size (% (len s) size)) i (if (== i 0) 128 0)))))
+(def lockbox.seal ((key bytes) (table bytes) (column bytes) pad (text bytes)) bytes
+  (if (== (len text) 0) "" (codec.b64 (encrypt-hkdf384 key table (lockbox.info column) (lockbox.padded text pad)))))
+
 ; made by the lockbox gem (2.3.0) with the master key pure test uses for "lockbox": sha256("pure test key lockbox") in hex
 (test lockbox-open (bytes.eq (lockbox.text "lockbox" "patreon_credentials" "access_token_ciphertext" 0 "raH/a9rZsdBLNLFEYSL4tl7TZ3M4r6BwT1YMkM7Yzs4anJI=" "?") "tok-123"))
 (test lockbox-open-padded
@@ -36,3 +42,6 @@
 (test lockbox-empty (bytes.eq (lockbox.text "lockbox" "users" "token_ciphertext" 0 "" "?") ""))
 (test lockbox-null-padded (bytes.eq (lockbox.text "lockbox" "team_medical_infos" "payload_ciphertext" 64 "" "?") ""))
 (test lockbox-pad-at (and (== (lockbox.pad-at "ab\x80\x00\x00" 16) 2) (== (lockbox.pad-at "ab\x00" 16) -1) (and (== (lockbox.pad-at "a\x80\x00\x00" 2) -1) (== (lockbox.pad-at "a\x80" 2) 1))))
+(test lockbox-seal (and (bytes.eq (lockbox.text "lockbox" "t" "c_ciphertext" 0 (lockbox.seal "lockbox" "t" "c_ciphertext" 0 "tok-123") "?") "tok-123")
+  (and (== (len (lockbox.seal "lockbox" "t" "c_ciphertext" 64 "")) 0) (bytes.eq (lockbox.text "lockbox" "t" "c_ciphertext" 64 (lockbox.seal "lockbox" "t" "c_ciphertext" 64 "peanuts") "?") "peanuts"))))
+(test lockbox-padded (and (== (len (lockbox.padded "abc" 4)) 4) (== (len (lockbox.padded "abcd" 4)) 8) (== (bget (lockbox.padded "abcd" 4) 4 0) 128)))
