@@ -156,7 +156,7 @@ mv /var/lib/pure/data /var/lib/pure/data.damaged; mv /var/lib/restored/data /var
 systemctl start pure
 ```
 
-A restored database continues the backup's commit numbers, but its history starts at that checkpoint, so the next backup into the same directory is a full: an incremental's header names its base's TXN record, which does not exist in the new file. The server holds an exclusive lock on `DIR/data`, so a restore always writes a new directory.
+A restored database continues the backup's commit numbers and its chain: a commit is named by the hash of the record it was written as, which the superblock keeps across checkpoints, restarts and restores, so the next export is an incremental again (before December 25, 2026 every clean restart or restore cost a full). Compaction does not carry over the names of the commits it copies, so an export whose base was compacted away is a full. The server holds an exclusive lock on `DIR/data`, so a restore always writes a new directory.
 
 Because the log is append-only and recovers to its last complete commit, a crash-consistent EBS snapshot of the data volume is also a valid backup, and the cheapest one to restore on AWS (a new volume from the snapshot, mounted, opened). Logical backups remain the portable, verifiable copy that outlives the account, the volume and the engine's format.
 

@@ -116,6 +116,9 @@ static i64 bk_root_ptr(DbFile *f, DbRoot *r) { return r->root ? (i64)(f->map + r
  * there is no TXN, as after a restore); in a node log, its root record. */
 typedef struct { i64 root; u64 seq; H src; } BkSrc;
 static int bk_isdir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
+/* A commit is named by the hash of the record it was written as.  A checkpoint (every clean stop writes one) leaves that
+ * record behind, so the superblock carries the name on: an incremental can still build on a backup taken before a restart. */
+#define BK_TXN 0x54584eULL
 /* the commit to export from a directory: the newest at or below at (0: any) and written at or before at_time
  * (0: any).  Records are walked by header and chain link (each one's prev is the stored hash of the one
  * before), which costs a header read per record; only the chosen record is hashed in full, and if it fails
@@ -125,23 +128,24 @@ static int bk_dbs_pick(const char *dir, u64 at, u64 at_time, u64 *seq, H *src, c
     if (fd < 0 || fstat(fd, &st) || st.st_size < DBS_HDR) { if (fd >= 0) close(fd); snprintf(err, 256, "%s: not a database", path); return 0; }
     u64 size = st.st_size; u8 *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
     if (m == MAP_FAILED || *(u64 *)m != DBS_MAGIC) { if (m != MAP_FAILED) munmap(m, size); snprintf(err, 256, "%s: not a database (magic)", path); return 0; }
-    u64 cand[2] = { 0, 0 }, cs[2] = { 0, 0 }; H prev = { 0, 0 }; int first = 1; /* cand[0]: offset of the newest commit's record, cand[1]: the one before */
+    u64 cand[2] = { 0, 0 }, cs[2] = { 0, 0 }, id = 0, ids[2] = { 0, 0 }; H prev = { 0, 0 }; int first = 1; /* cand[0]: offset of the newest commit's record, cand[1]: the one before */
     /* from the newest checkpoint that is not past at: a file cut into segments has holes before it (src/dbstore.c,
      * Segments), and only the two checkpoints the superblocks name, with the log after them, are kept whole */
     u64 start = DBS_HDR, sh = ((u64 *)m)[3], bn = 0; int nsb = 0, got = 0; /* got: a small restored database's checkpoint starts at DBS_HDR itself */
     for (int i = 0; i < 2; i++) { DbSuper *s = (DbSuper *)(m + 1024 + 64 * i); if (s->magic != DBS_SUPM || !heq(hbytes((u8 *)s + 16, sizeof *s - 16), s->hash)) continue; nsb++;
         if (s->ckpt < DBS_HDR || s->ckpt + sizeof(DbRec) > size || (got && s->n < bn)) continue;
         DbRec *r = (DbRec *)(m + s->ckpt); if (r->kind != REC_CKPT || r->seq != s->seq || r->len > size - s->ckpt - sizeof *r || (at && s->seq > at) || (at_time && r->time > at_time)) continue;
-        if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { start = s->ckpt; bn = s->n; got = 1; } }
+        if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { start = s->ckpt; bn = s->n; got = 1; id = s->pad[1]; } }
     if (!got && sh && nsb) { munmap(m, size); snprintf(err, 256, "%s: no checkpoint at or before the given commit or time is kept", path); return 0; }
     for (u64 off = start; off + sizeof(DbRec) <= size;) { DbRec *r = (DbRec *)(m + off);
         if (r->magic != DBS_RECM || r->kind < REC_TXN || r->kind > REC_NODES || r->len > size - off - sizeof *r || (r->len & 7) || (!first && !heq(r->prev, prev))) break;
         if ((at && r->seq > at) || (at_time && r->time > at_time)) break;
-        if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; cand[0] = off; cs[0] = r->seq; } else if (r->kind != REC_NODES) cand[0] = off; /* a large checkpoint's NODES records precede its CKPT */
+        if (r->kind == REC_TXN) id = r->hash.a;
+        if (r->seq != cs[0]) { cand[1] = cand[0]; cs[1] = cs[0]; ids[1] = ids[0]; ids[0] = id; cand[0] = off; cs[0] = r->seq; } else if (r->kind != REC_NODES) cand[0] = off; /* a large checkpoint's NODES records precede its CKPT */
         prev = r->hash; first = 0; off += sizeof *r + r->len; }
     int ok = 0;
     for (int i = 0; i < 2 && !ok; i++) { if (!cs[i]) { if (!cand[i] && !at) { *seq = 0; *src = (H){ 0, 0 }; ok = 1; } break; }
-        DbRec *r = (DbRec *)(m + cand[i]); if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { *seq = r->seq; *src = r->hash; ok = 1; } }
+        DbRec *r = (DbRec *)(m + cand[i]); if (heq(hbytes((u8 *)r + 16, sizeof *r - 16 + r->len), r->hash)) { *seq = r->seq; *src = ids[i] ? (H){ ids[i], BK_TXN } : r->hash; ok = 1; } }
     munmap(m, size);
     if (ok && at && *seq != at) ok = 0;
     if (!ok) snprintf(err, 256, "%s: no complete commit %s%llu", path, at ? "" : "at or before the given time, latest ", (unsigned long long)(at ? at : cs[0]));
@@ -256,7 +260,7 @@ static u64 bk_emit(int leaf, int n, i64 *e) {
 }
 static void bk_seal(u64 ro) {
     u64 begin = bk_em->begin, at = em_ckpt(bk_em, ro); DbLog *l = bk_em->l; dbs->prev = l->prev; dbs->end = l->end;
-    dbs_fsync(); dbs_super(dbsf.fd, dbs->seq, at, dbs->nsuper + 1, dbs->live); dbs_fsync(); dbs->nsuper++;
+    dbs_fsync(); dbs_super(dbsf.fd, dbs->seq, at, dbs->nsuper + 1, dbs->live, dbs->txh); dbs_fsync(); dbs->nsuper++;
     dbs->ck_root = ro; dbs->ck_begin = begin; dbs->ck_bytes = l->end - begin; dbs->ckpt_off = at; dbs->root = ro ? (i64)(dbsf.map + ro) : 0;
 }
 static DN *bk_node(int leaf, int n, i64 *e) {
@@ -290,6 +294,10 @@ static i64 bk_finish(void) {
     bknl = 0; return 0;
 }
 
+static int bk_before(BkR *R, int a, int b) { int c = kcmp((i64)R[a].k.p, (i64)R[b].k.p); return c ? c < 0 : a > b; }
+static void bk_sift(BkR *R, int *q, int m, int i) {
+    for (int c; (c = 2 * i + 1) < m; i = c) { if (c + 1 < m && bk_before(R, q[c + 1], q[c])) c++; if (!bk_before(R, q[c], q[i])) return; int t = q[i]; q[i] = q[c]; q[c] = t; }
+}
 /* ---- restore a chain: verify every file and the links between them, merge (the newest file wins each
  * key; a delete drops it), bulk-load unless dry, and check the state of the result against the last
  * trailer.  Returns the root (in the committed heap) or -1 with err set. */
@@ -301,17 +309,17 @@ static i64 bk_restore(char **paths, int n, int dry, BkState *out, u64 *seq, char
         if (i > 0 && (R[i].h.kind != BK_INC || R[i].h.base_seq != R[i - 1].h.seq || !heq(R[i].h.base_src, R[i - 1].h.src) || !heq(R[i].h.base_state, R[i - 1].e.state) || R[i].h.base_count != R[i - 1].e.count)) {
             snprintf(err, 256, "%s: not an incremental on top of %s", paths[i], paths[i - 1]); goto done; }
     }
-    int *act = xmalloc(n * sizeof(int));
-    for (int i = 0; i < n; i++) { int r = bk_next(&R[i]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[i]); free(act); goto done; } act[i] = r; }
-    for (;;) {
-        int w = -1; for (int i = 0; i < n; i++) if (act[i] && (w < 0 || kcmp((i64)R[i].k.p, (i64)R[w].k.p) <= 0)) w = i; /* the newest of the least keys */
-        if (w < 0) break;
-        if (R[w].op == BK_PUT) { const u8 *k = (u8 *)R[w].k.p + 8; i64 kl = *(i64 *)R[w].k.p; bk_st(&s, k, kl, R[w].v, R[w].vl, 1); if (!dry) bk_load(k, kl, R[w].v, R[w].vl); }
-        Buf wk = { 0 }; bput(&wk, R[w].k.p, R[w].k.n);
-        for (int i = 0; i < n; i++) if (act[i] && !kcmp((i64)R[i].k.p, (i64)wk.p)) { int r = bk_next(&R[i]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[i]); free(wk.p); free(act); goto done; } act[i] = r; }
-        free(wk.p);
+    int *q = xmalloc(n * sizeof(int)), m = 0; /* a heap of the files by their next key, the newest first among equals: a day of minute files costs a full's record two comparisons, not one per file */
+    for (int i = 0; i < n; i++) { int r = bk_next(&R[i]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[i]); free(q); goto done; } if (r) q[m++] = i; }
+    for (int i = m / 2; i-- > 0;) bk_sift(R, q, m, i);
+    Buf wk = { 0 };
+    while (m) {
+        int w = q[0]; if (R[w].op == BK_PUT) { const u8 *k = (u8 *)R[w].k.p + 8; i64 kl = *(i64 *)R[w].k.p; bk_st(&s, k, kl, R[w].v, R[w].vl, 1); if (!dry) bk_load(k, kl, R[w].v, R[w].vl); }
+        wk.n = 0; bput(&wk, R[w].k.p, R[w].k.n);
+        while (m && !kcmp((i64)R[q[0]].k.p, (i64)wk.p)) { int r = bk_next(&R[q[0]]); if (r < 0) { snprintf(err, 256, "%s: malformed record", paths[q[0]]); free(wk.p); free(q); goto done; }
+            if (!r) q[0] = q[--m]; if (m) bk_sift(R, q, m, 0); }
     }
-    free(act);
+    free(wk.p); free(q);
     root = dry ? 0 : bk_finish();
     if (s.count != R[n - 1].e.count || !heq(s.sum, R[n - 1].e.state)) {
         snprintf(err, 256, "restored state differs from %s's (%llu keys, want %llu): a file in the chain is not what its base says", paths[n - 1], (unsigned long long)s.count, (unsigned long long)R[n - 1].e.count);
@@ -464,7 +472,7 @@ static int backup_main(int argc, char **argv) {
         char dp[4200]; if (o) snprintf(dp, sizeof dp, "%s/data", o); struct stat st;
         if ((o && !stat(dp, &st)) || (fix && !stat(fix, &st))) die("%s exists: restore writes a new database", o && !stat(dp, &st) ? dp : fix);
         BkState s; u64 seq = 0; double t0 = now(); DbLog l; Em m = { 0 };
-        if (o) { BkHdr h; if (!bk_peek(paths[n - 1], &h)) die("%s: not a Pure backup", paths[n - 1]); dbstore_open(o, 0, 1, 0, 1); dbs->seq = h.seq;
+        if (o) { BkHdr h; if (!bk_peek(paths[n - 1], &h)) die("%s: not a Pure backup", paths[n - 1]); dbstore_open(o, 0, 1, 0, 1); dbs->seq = h.seq; dbs->txh = h.src.b == BK_TXN ? h.src.a : 0; /* the same commit: the chain goes on */
             l = (DbLog){ dbsf.fd, dbs->end, dbs->prev, dbs_segt, (int)dbs->fsh }; m = (Em){ &l, &dbs_em, h.seq, 1, dbsf.map, dbsf.mapn, dbs_segt, dbs->end, 0, 0 }; em_start(&m); bk_em = &m; }
         i64 root = bk_restore(paths, n, !o && !fix, &s, &seq, err); if (root < 0) { if (o) unlink(dp); die("restore failed: %s", err); }
         double tm = now() - t0, tw = 0;
