@@ -1,5 +1,7 @@
 # Questions to a live database: `pure query`
 
+For a question in SQL (joins, grouping, dates, JSON), use `pure sql` (`docs/sql.md`).
+
 ```
 pure query FILES --db DIR [--at SEQ] [--changes] [--key NAME=FILE]... [EXPR...]
 pure query FILES --db DIR --write EXPR [--commit --why TEXT] [--primary HOST:PORT [--db-key FILE] [--db-ca FILE] [--lock-s N]]
