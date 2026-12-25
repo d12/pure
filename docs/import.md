@@ -85,7 +85,7 @@ A row function is the app's own mapping, in Pure: `((d db) (line bytes)) pg.row`
 |---|---|---|
 | `pg.text l i` | text, varchar, json, jsonb, uuid, float, arrays (`{a,b}` as written): the bytes, unescaped | `""` |
 | `pg.int l i` | integer, bigint | `pg.none` (the most negative int) |
-| `pg.id l i` | an id or foreign key | 0 (Rails' nil; ids start at 1) |
+| `pg.id l i` | an id or foreign key | 0 (Rails' nil; ids start at 1, and a 0 that is there is kept as 0) |
 | `pg.bool l i` | boolean: 1 for `t` | 0 |
 | `pg.time l i` | timestamp, timestamptz: ms since the epoch (`lib/time.pure` instants) | `pg.none` |
 | `pg.date l i` | date: day number | `pg.none` |

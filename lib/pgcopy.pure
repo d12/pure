@@ -85,6 +85,8 @@
 (def pg.same-text ((l bytes) i (s bytes)) (or (and (pg.null l i) (== (len s) 0)) (pg.same l i (pg.w-text s))))
 (def pg.same-bytea ((l bytes) i (s bytes)) (or (and (pg.null l i) (== (len s) 0)) (pg.same l i (pg.w-bytea s))))
 (def pg.same-bool ((l bytes) i (w bytes)) (or (and (pg.null l i) (bytes.eq w "f")) (pg.same l i w)))
+; an id column read with pg.id: a 0 that is there is held as 0 (one of Rails' own records may be numbered 0), as NULL is
+(def pg.same-id ((l bytes) i n) (or (and (== n 0) (or (pg.null l i) (pg.same l i "0"))) (pg.same l i (pg.w-int n))))
 ; w has at most 3 digits of the 6 Postgres may write, none for zero: every byte of w is the line's, and the rest is below 1 ms
 (def pg.same-time ((l bytes) i (w bytes)) (let s (pg.raw l i) (or (bytes.eq s w)
   (and (not (pg.null l i)) (and (> (len s) 19) (== (bget s 19 0) 46))
@@ -96,6 +98,9 @@
     (and (pg.same-bool l 0 "f") (and (not (pg.same-bool l 0 "t")) (not (pg.same-bool l 2 "f"))))
     (and (pg.same-time l 3 "2026-12-13 23:44:01.1") (and (not (pg.same-time l 3 "2026-12-13 23:44:01.101")) (not (pg.same-time l 3 "\\N"))))
     (and (pg.same-time l 4 "2026-12-13 23:44:01") (and (pg.same-time l 5 "2026-12-13 23:44:01") (not (pg.same-time l 5 "2026-12-13 23:44:02")))))))
+
+(test pg-same-id (let l "\\N\t0\t7\tx" (and (and (pg.same-id l 0 0) (pg.same-id l 1 0) (pg.same-id l 2 7))
+  (and (not (pg.same-id l 2 0)) (not (pg.same-id l 0 7)) (and (not (pg.same-id l 1 7)) (not (pg.same-id l 3 0)))))))
 
 (test pg-columns (let l "7\tAda \\\\ \\tB\t\\N\tt\t2026-12-13 23:44:01.123456\t2026-02-28\t-12.5"
   (and (== (pg.cols l) 7) (== (pg.int l 0) 7) (and (bytes.eq (pg.text l 1) "Ada \\ \tB") (pg.null l 2))

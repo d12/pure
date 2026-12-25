@@ -114,14 +114,16 @@ static int load_main(int argc, char **argv) {
     long long bad_all = 0, put_all = 0; char *line = NULL; size_t cap = 0;
     for (int r = 0; r < nrows; r++) { const char *path = strchr(rows[r], '=') + 1, *nm = sym_name[fn[r]->sym];
         FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin; if (!f) die("pure load: cannot open %s", path);
-        Sha256 h; sha256_init(&h); long long n = 0, put = 0, skip = 0, bad = 0; double t0 = now(); int eof = 0;
+        Sha256 h; sha256_init(&h); long long n = 0, put = 0, skip = 0, bad = 0; u64 why[256]; int nwhy = 0; /* the first 20 refused lines, then each further reason once */ double t0 = now(); int eof = 0;
         i64 (*F)(i64, i64) = (i64 (*)(i64, i64))fn[r]->code[0];
         while (!eof) { dbs_lock(); DbSnap v = dbs_cur(); arena_reset(); i64 cur = v.root;
             for (long b = 0, by = 0; b < batch && by < 64 << 20; b++) { ssize_t len = getline(&line, &cap, f); if (len <= 0) { eof = 1; break; }
                 sha256_up(&h, line, len); if (line[len - 1] == '\n') len--; if (len == 2 && line[0] == '\\' && line[1] == '.') { eof = 1; break; } /* psql's end-of-data marker */
                 by += len; n++; i64 *w = (i64 *)F(cur, bytes_new((u8 *)line, len));
                 if (w[1] == 0) { cur = w[2]; put++; } else if (w[1] == 1) skip++;
-                else { bad++; if (bad <= 20) fprintf(stderr, "load: %s: line %lld refused: %.*s\n", nm, n, (int)*(i64 *)w[2], (char *)w[2] + 8); } }
+                else { bad++; u64 hw = 1469598103934665603ull; for (i64 i = 0, m = *(i64 *)w[2]; i < m; i++) hw = (hw ^ ((u8 *)w[2])[8 + i]) * 1099511628211ull;
+                    int k = 0; while (k < nwhy && why[k] != hw) k++; int fresh = k == nwhy && nwhy < 256; if (fresh) why[nwhy++] = hw;
+                    if (bad <= 20 || fresh) fprintf(stderr, "load: %s: line %lld refused: %.*s\n", nm, n, (int)*(i64 *)w[2], (char *)w[2] + 8); } }
             if (cur != v.root) { u64 c = dbs_commit(v.root, cur); if (c == DBS_FULL) die("load: disk full: this batch not committed (earlier ones are)"); if (c) dbs_sync(c); }
             dbs_unlock(); }
         if (f != stdin) fclose(f); u8 d[32]; char hx[65]; sha256_fin(&h, d); for (int i = 0; i < 32; i++) sprintf(hx + 2 * i, "%02x", d[i]);
