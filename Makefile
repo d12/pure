@@ -119,9 +119,9 @@ check: test prove
 # ARM64 build, for running under qemu-aarch64 on x86-64 hosts.
 arm64: build/aws-lc/a64/libcrypto.a
 	@mkdir -p build
-	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) $(IDS) -static -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
-	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) $(IDS) -static -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
-	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -static -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
+	$(A64CC) $(CFLAGS) $(call FX_FLAGS,a64) $(IDS) -fPIE -static-pie -o build/pure-a64 src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) $(call FX_FLAGS,a64) $(IDS) -fPIE -static-pie -s -o build/pure-a64-rt src/pure.c $(call FX_LIBS,a64)
+	$(A64CC) $(CFLAGS) $(RT_FLAGS) -DPURE_RT_LITE -DPURE_OWN_CRYPTO $(IDS) -fPIE -static-pie -s -o build/pure-a64-rt-lite src/pure.c -lpthread -lm -Wl,--gc-sections
 
 # macOS (Apple silicon) from Linux: zig cc carries the Darwin headers and libSystem stubs, so this compiles
 # and links the real port (src/os.c, the MAP_JIT path) without a Mac.  It cannot run here: docs/macos.md.
