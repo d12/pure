@@ -17,7 +17,7 @@ The report is safe to take off the machine that holds the data: it names routes,
 lengths, and request ids, never a value.  --values prints the values too (to look into one request, with --only).
 Exit status 0 when every trace behaves the same.
 """
-import argparse, collections, json, os, queue, re, secrets, shutil, struct, subprocess, sys, tempfile, time
+import argparse, collections, datetime, json, os, queue, re, secrets, shutil, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -43,6 +43,42 @@ def shape(v):
     return f"{len(v)} {'keys' if isinstance(v, dict) else 'items'}"
 
 
+def when(v):
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(\.\d+)?(Z| UTC)?", v)
+    try:
+        return m and datetime.datetime.fromisoformat(f"{m[1]} {m[2]}") + datetime.timedelta(seconds=float(m[3] or 0))
+    except ValueError:
+        return None
+
+
+def told(a, b, path, ign, out, values):
+    """two values that differ: what, and for two texts how, when that can be said without them"""
+    say = (lambda v: json.dumps(v, ensure_ascii=False)[:160]) if values else shape
+    how = ""
+    if isinstance(a, str) and isinstance(b, str):
+        s, t = when(a), when(b)
+        if s and t:
+            d = abs((s - t).total_seconds())
+            how = " (times under " + next((n for x, n in ((1, "a second"), (60, "a minute"), (3600, "an hour"), (86401, "a day")) if d < x), "") + " apart)" if d < 86401 else " (times days apart)"
+        elif a[:1] in "{[" and b[:1] in "{[" and a and b:
+            try:
+                x, y = json.loads(a), json.loads(b)
+            except ValueError:
+                x = y = None
+            if x is not None or y is not None:
+                if x == y:
+                    how = " (the same JSON, written differently)"
+                else:
+                    return jdiff(x, y, path + " as JSON $", ign, out, values)
+        elif a.strip() == b.strip():
+            how = " (only spaces at the ends)"
+        elif a.casefold() == b.casefold():
+            how = " (only case)"
+        elif sorted(a) == sorted(b):
+            how = " (the same characters in another order)"
+    out.append((path, f"Rails {say(a)}, Pure {say(b)}{how}"))
+
+
 def jdiff(a, b, path, ign, out, values):
     """like replay.jdiff, each difference as (path with indexes and data-like keys folded, what)"""
     if path in ign:
@@ -60,10 +96,25 @@ def jdiff(a, b, path, ign, out, values):
     elif isinstance(a, list) and isinstance(b, list):
         if len(a) != len(b):
             out.append((path, f"{len(a)} items in Rails, {len(b)} in Pure"))
+        # items that say who they are are compared with their own counterpart: a list in another order is one difference
+        x, y = ([v.get("id") if isinstance(v, dict) else v if isinstance(v, (int, str)) else None for v in l] for l in (a, b))
+        if x != y and None not in x + y and len({repr(v) for v in x}) == len(x) and len({repr(v) for v in y}) == len(y):
+            both = [v for v in x if v in y]
+            if len(both) == len(x) == len(y):
+                out.append((path, f"the same {shape(a)} in another order"))
+            else:
+                if len(a) == len(b):
+                    out.append((path, "items that only one side has"))
+                if both != [v for v in y if v in x]:
+                    out.append((path, "the items both have are in another order"))
+            if a and isinstance(a[0], dict):
+                a, b = ([l[k.index(v)] for v in both] for l, k in ((a, x), (b, y)))
+            else:
+                return
         for x, y in zip(a, b):
             jdiff(x, y, path + "[]", ign, out, values)
     elif a != b or type(a) is not type(b):
-        out.append((path, f"Rails {say(a)}, Pure {say(b)}"))
+        told(a, b, path, ign, out, values)
 
 
 def schema_of(files):
@@ -187,7 +238,7 @@ def run(line, a, cols, schema, pool):
                     continue
                 for c, x, y in zip(cols[t], r, p):
                     if x != y and f"{t}.{c}" not in a.ignore_col:
-                        d.append((f"{t}.{c}", f"Rails {say(x)}, Pure {say(y)}"))
+                        told(x, y, f"{t}.{c}", ign, d, a.values)
         except RuntimeError as e:
             d.append(("rows", "could not be compared" + (f": {e}" if a.values else "")))
     finally:

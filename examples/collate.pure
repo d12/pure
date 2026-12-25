@@ -1,0 +1,16 @@
+; load: lib/bytes.pure lib/utf8.pure lib/colldata.pure lib/collate.pure lib/sys.pure lib/sort.pure
+; `sort` in the order of PostgreSQL's en_US.UTF-8 on RDS (lib/collate.pure).  col.keys prints each line's sort weight
+; in hex instead (what tests/collate.py compares with glibc's strxfrm).
+;   pure run lib/bytes.pure lib/utf8.pure lib/colldata.pure lib/collate.pure lib/sys.pure lib/sort.pure examples/collate.pure col.main < FILE
+(def col.sorted ((a (arr bytes))) (arr bytes) (sort.permute-bytes a (sort.order-bytes (arr (len a) i (collate.key (get a i ""))))))
+(def col.main ((x sys.in)) sys.out (sys.ok (let a (col.sorted (sys.lines (. sys.in stdin x))) (flat (len a) i (bytes.concat (get a i "") "\n")))))
+(def col.hex ((s bytes)) bytes (bytes (* 2 (len s)) i (let c (bget s (/ i 2) 0) (bget "0123456789abcdef" (if (band i 1) (band c 15) (shr c 4)) 0))))
+(def col.keys ((x sys.in)) sys.out (sys.ok (let a (sys.lines (. sys.in stdin x)) (flat (len a) i (bytes.concat (col.hex (collate.weight (get a i ""))) "\n")))))
+
+(def col.run ((s bytes)) bytes (. sys.out out (col.main (new sys.in (arr 0 i "") (arr 0 i "") s))))
+; what that Postgres gives: punctuation and spaces do not separate words, case only breaks ties
+(test col-names (bytes.eq (col.run "Z\n#q\na b\nél\nab\na-c\nA d\nem\n1 z\n") "1 z\nab\na b\na-c\nA d\nél\nem\n#q\nZ\n"))
+(test col-case (bytes.eq (col.run "B\nb\nA\na\n") "a\nA\nb\nB\n"))
+(test col-accents-backwards (bytes.eq (col.run "coté\ncôte\ncote\ncôté\n") "cote\ncôte\ncoté\ncôté\n"))
+(test col-ties-by-bytes (and (bytes.eq (collate.weight "a ") (collate.weight "a ")) (== 0 (len (collate.weight "")))))
+(test col-strxfrm (bytes.eq (collate.weight "a-b") "\x0c\x0d\x01\x09\x09\x01\x09\x09\x01\x02:"))
